@@ -21,6 +21,9 @@ use tracing::{error, info, warn};
 
 use crate::policy_admin::apply_config_event;
 
+mod transaction_limits;
+pub(super) use transaction_limits::LimitTrial;
+
 use super::ManagedPeerState;
 use super::bfd::BfdHold;
 use super::conditional::{
@@ -120,7 +123,7 @@ impl LimitReport<'_> {
 
     fn stopped(
         &mut self,
-        peer: &PeerKey,
+        peer: &impl std::fmt::Display,
         latch: &super::MaxPrefixLatch,
         reason: std::fmt::Arguments<'_>,
     ) {
@@ -143,10 +146,10 @@ struct TightenedLimit {
     prior: Option<u32>,
 }
 
-impl LimitRollback {
+impl ImportLimitPair {
     fn tightened(&self) -> impl Iterator<Item = TightenedLimit> {
-        let new = &self.limits.change;
-        let old = &self.limits.restore;
+        let new = &self.change;
+        let old = &self.restore;
         let v4 = Some((Afi::Ipv4, Safi::Unicast));
         let v6 = Some((Afi::Ipv6, Safi::Unicast));
         [
@@ -189,7 +192,7 @@ impl LimitRollback {
         })
     }
 
-    pub(super) fn covers(
+    fn covers(
         &self,
         family: Option<(Afi, Safi)>,
         received: bool,
@@ -202,6 +205,18 @@ impl LimitRollback {
             (limit.family, limit.received, limit.bound) == (family, received, bound)
                 && limit.prior.is_none_or(|max| count <= max as usize)
         })
+    }
+}
+
+impl LimitRollback {
+    pub(super) fn covers(
+        &self,
+        family: Option<(Afi, Safi)>,
+        received: bool,
+        bound: u32,
+        count: usize,
+    ) -> bool {
+        self.limits.covers(family, received, bound, count)
     }
 }
 
@@ -554,6 +569,8 @@ pub(super) struct PurgedCandidate {
 pub(super) struct DetachedRegistration {
     pub(super) registration: rustbgpd_transport::handle::RibRegistrationState,
     pub(super) session_id: u64,
+    /// A terminal notice may arrive during the join, after removal from `peers`.
+    limits: ImportLimits,
     /// The RIB peer the detached actor emitted for. Captured here: the re-add
     /// may have removed the manager's peer entry by the time a fallback ends
     /// the joined final cell.
@@ -763,6 +780,10 @@ impl PeerManager {
         let deadline = restart_seconds.map(|seconds| {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
+        // A crash latch or a dampening block needs an explicit enable, so no
+        // timed restart can end this stop.
+        let restart_owed =
+            !self.trial_disabled(&peer) && self.explicit_enable_hold(&peer).is_none();
         self.publish_max_prefix_latched_metric(&peer, true);
         self.max_prefix_latches.insert(
             peer,
@@ -771,6 +792,7 @@ impl PeerManager {
                 generation,
                 source_session_id,
                 deadline,
+                restart_owed,
             },
         );
         if deadline.is_some_and(|candidate| {
@@ -780,6 +802,14 @@ impl PeerManager {
             self.next_max_prefix_restart_deadline = deadline;
         }
         true
+    }
+
+    /// `peer`'s stop used its automatic restart, or lost it to an operator
+    /// disable or another hold: no rollback arms it again.
+    pub(super) fn forfeit_max_prefix_restart(&mut self, peer: &PeerKey) {
+        if let Some(latch) = self.max_prefix_latches.get_mut(peer) {
+            latch.restart_owed = false;
+        }
     }
 
     pub(super) fn invalidate_max_prefix_restart(&mut self, peer: &PeerKey) {
@@ -809,7 +839,8 @@ impl PeerManager {
     /// countdown, which the replacement must not inherit. So does a prior that
     /// carried none and restores the peer to disabled: the countdown is from
     /// an incident since then and would start the peer again. `replay` is the
-    /// admin state a replay restored.
+    /// admin state a replay restored. A countdown it leaves running is from an
+    /// incident during the change, so it follows the restored interval.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
@@ -832,6 +863,12 @@ impl PeerManager {
                 latch.generation = carried.generation;
                 latch.deadline = carried.deadline;
                 self.recompute_next_max_prefix_restart_deadline();
+                return;
+            }
+            let restored =
+                (self.peers.get(peer)).and_then(|managed| managed.max_prefix_restart_seconds);
+            if restored != previous.max_prefix_restart_seconds {
+                self.rearm_max_prefix_restart(peer, restored);
             }
             return;
         }
@@ -1015,7 +1052,7 @@ impl PeerManager {
             candidate_only: false,
             bfd_failure: false,
         };
-        if watch.tightened().next().is_some() {
+        if watch.limits.tightened().next().is_some() {
             self.limit_rollback.insert(peer.clone(), watch);
         }
         peer
@@ -1049,16 +1086,13 @@ impl PeerManager {
             // The change can have disabled the peer before its breach was
             // handled, which arms no restart. That disable is undone. Only
             // the undone settings can have armed one without an interval.
-            let restart_seconds = (self.peers.get(&peer))
-                .and_then(|managed| managed.max_prefix_restart_seconds)
-                .map(|seconds| std::time::Duration::from_secs(seconds.into()));
+            let restart_seconds =
+                (self.peers.get(&peer)).and_then(|managed| managed.max_prefix_restart_seconds);
             let latch = self
                 .max_prefix_latches
                 .get_mut(&peer)
                 .expect("only latched peers are kept");
-            latch.deadline = restart_seconds.map(|delay| {
-                (latch.deadline).unwrap_or_else(|| tokio::time::Instant::now() + delay)
-            });
+            latch.settle_deadline(false, restart_seconds);
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)
@@ -1144,6 +1178,7 @@ impl PeerManager {
                         && self.dynamic_restart_policy_still_current(managed)
                 });
             if !latch_matches || !peer_matches {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
                 if let Some(report) = rollback.as_deref_mut()
                     && let Some(latch) = self.max_prefix_latches.get(&peer)
@@ -1175,6 +1210,7 @@ impl PeerManager {
             // Only a timer wake consumes the one scheduled attempt. A failed
             // rollback Start leaves the original deadline in force.
             if rollback.is_none() {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
             }
             let address = peer.address;
@@ -3920,6 +3956,7 @@ impl PeerManager {
                 DetachedRegistration {
                     registration: primary.rib_registration_state(),
                     session_id: primary_session_id,
+                    limits: ImportLimits::from(&managed.transport_config),
                     rib_peer: managed.transport_config.rib_peer.current(peer.address),
                     retained: carry_retained.then(|| primary.retained_connection_state()),
                 },

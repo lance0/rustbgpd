@@ -2218,6 +2218,16 @@ Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 preventing the over-limit routes from being retained as stale. By default the
 peer is not automatically re-enabled — use `rbgp neighbor <addr> enable` or the
 gRPC `EnableNeighbor` RPC to restart it.
+
+If a trial limit stopped a neighbor and the save failed, or a confirmed
+transaction was aborted or expired, check the rejection or rollback result
+before enabling it. After restoring the previous settings, rustbgpd requests
+one restart if the reported count fits those settings. A restart request
+does not mean the session is Established. Dynamic neighbors must reconnect
+and interface-only neighbors need a binding. Earlier stops, later operator
+actions and Add-Path violations still require normal recovery. See the
+[reload matrix](reload-matrix.md).
+
 `max_prefix_action` selects a non-teardown response instead. Under `"block"`,
 a net-new prefix that would take a slot beyond a full per-family bound is
 withheld — never installed, never delivered to the RIB — while the session

@@ -103,7 +103,7 @@ async fn ended(mut session: TcpStream) {
 }
 
 /// The member connects again once its session was reset.
-async fn reconnect(daemon: &Daemon, old: TcpStream) -> Client {
+pub(super) async fn reconnect(daemon: &Daemon, old: TcpStream) -> Client {
     ended(old).await;
     for _ in 0..200 {
         if let Some(client) = Client::connect(&daemon.peers).await {
