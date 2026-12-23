@@ -1525,10 +1525,21 @@ struct Slots {
 impl Slots {
     /// Join through a queue of `capacity` messages.
     fn join(
+        manager: RibManager,
+        capacity: usize,
+        others: &[(Afi, Safi)],
+        vantage: Option<IpAddr>,
+    ) -> Self {
+        Self::join_gated(manager, capacity, others, vantage, &[])
+    }
+
+    /// The same, with the tables of `orf` waiting for the client's ORF.
+    fn join_gated(
         mut manager: RibManager,
         capacity: usize,
         others: &[(Afi, Safi)],
         vantage: Option<IpAddr>,
+        orf: &[(Afi, Safi)],
     ) -> Self {
         let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
         let (outbound_tx, output) = mpsc::channel(capacity);
@@ -1541,11 +1552,13 @@ impl Slots {
         let RibUpdate::PeerUp {
             sendable_families,
             orr_vantage,
+            negotiated_orf_recv,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
+        *negotiated_orf_recv = orf.to_vec();
         *sendable_families = [&[V4], others].concat();
         *orr_vantage = vantage;
         manager.handle_update(registration);
@@ -1585,6 +1598,20 @@ impl Slots {
                 assert_eq!(rows, due, "rows ahead of the End-of-RIB of {family:?}");
                 self.markers.push(family);
             }
+        }
+    }
+
+    /// Read without a check of the rows ahead of each End-of-RIB, for routes
+    /// that leave meanwhile.
+    fn drain(&mut self) {
+        while let Ok(update) = self.output.try_recv() {
+            for row in &update.withdraw {
+                self.rows.remove(row);
+            }
+            let rows = update.announce.iter();
+            self.rows
+                .extend(rows.map(|route| (route.prefix, route.path_id)));
+            self.markers.extend(&update.end_of_rib);
         }
     }
 
@@ -1763,6 +1790,88 @@ fn a_row_sent_between_the_unlock_and_its_resync_is_withdrawn() {
     client.finish(3, |_, _| {});
     let out = &client.manager.adj_ribs_out[&client.peer];
     assert_eq!(out.iter_prefix(&prefix).count(), 0, "it keeps the route");
+}
+
+/// The join leaves a `FlowSpec` message in the queue, so the resync of the
+/// unlock waits. A refresh then opens the ORF gate of IPv6 and sends its whole
+/// table. The resync owes at most a page of those rows by key; with more, the
+/// table goes out in one counted turn. Withdrawals arrive either way.
+#[test]
+fn a_refresh_ahead_of_the_unlocks_resync_does_not_grow_its_keys() {
+    use super::super::outbound_owing::OwedFamily;
+    const FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+    const PAGE: usize = REGISTRATION_PAGE_SIZE;
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let withdraw_ipv6 = |manager: &mut RibManager, routes: usize| {
+        let mut update = test_routes_received(source, Vec::new());
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        *withdrawn = (0..routes).map(|i| (ipv6_route(i).prefix, 0)).collect();
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+    };
+    for (routes, early) in [
+        (1, false),
+        (PAGE, false),
+        (PAGE + 1, false),
+        (4 * PAGE, true),
+        (16 * PAGE, false),
+    ] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = seeded(rx, TABLE);
+        let announced = (0..routes).map(ipv6_route).collect();
+        manager.handle_update(test_routes_received(source, announced));
+        drain_route_chunks(&mut manager);
+        change_other(&mut manager, FLOWSPEC, 0);
+        let mut client = Slots::join_gated(manager, 4096, &[FLOWSPEC], None, &[V6]);
+        let peer = client.peer;
+        assert!(client.manager.outbound_operation_live(peer));
+        client.unlock_ipv6();
+        assert!(client.manager.dirty_peers.contains(&peer));
+        client.ipv6 = 0;
+        client.read();
+        client.ipv6 = routes;
+        client
+            .manager
+            .handle_update(RibUpdate::RouteRefreshRequest {
+                peer,
+                session_id: 1,
+                afi: V6.0,
+                safi: V6.1,
+                queued: Arc::default(),
+            });
+        if early {
+            withdraw_ipv6(&mut client.manager, routes);
+        }
+        client.read();
+        assert!(client.manager.dirty_peers.contains(&peer));
+        client.manager.resync_dirty_peers_bounded();
+        let owed = client
+            .manager
+            .owed_key_count(peer, OwedFamily::IPV6_UNICAST);
+        assert!(owed <= PAGE, "{owed} keys owed of {routes} rows");
+        let paged = client.manager.loc_rib.first_table_open(peer);
+        assert_eq!(paged, routes <= PAGE, "{routes} rows");
+        let one_turn = [("initial_replay", "already_dirty", 1.0)];
+        assert_paced_fallbacks(&client.manager.metrics, if paged { &[] } else { &one_turn });
+        if !early {
+            withdraw_ipv6(&mut client.manager, routes);
+        }
+        for _ in 0..150 {
+            client.drain();
+            client.manager.resync_dirty_peers_bounded();
+        }
+        client.drain();
+        assert_eq!(client.rows.len(), TABLE * LIMIT as usize);
+        assert!(client.rows.iter().all(|row| matches!(row.0, Prefix::V4(_))));
+        assert!(client.markers.contains(&V4) && client.markers.contains(&V6));
+        assert!(client.manager.owing(peer).is_none());
+        assert!(!client.manager.dirty_peers.contains(&peer));
+        let out = &client.manager.adj_ribs_out[&peer];
+        assert_eq!(out.unicast_prefix_count(Afi::Ipv6), 0);
+    }
 }
 
 /// A family whose table waits for the client's ORF does not hold the pages of

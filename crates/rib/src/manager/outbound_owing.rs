@@ -132,6 +132,7 @@ use super::distribution::OutboundCommitFailure;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::outbound_credit::{CHUNK_ROWS, OutboundOperation, OutboundSlot};
 use crate::route::FlowSpecKey;
 
@@ -1595,6 +1596,29 @@ impl RibManager {
             self.end_first_table(peer, cause);
             return false;
         };
+        // One that became sendable since the join is part of the table too. No
+        // log has the changes that the client missed while it was dirty, so
+        // the rows it already holds of that family are owed by key: at most a
+        // page of them. A refresh behind its ORF gate can have sent more.
+        let mut held = Vec::new();
+        for &family in &families {
+            if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
+                continue;
+            }
+            let (afi, _) = family.afi_safis()[0];
+            let out = self.adj_ribs_out.get(&peer).into_iter();
+            let prefixes = out.flat_map(|out| out.unicast_prefixes(afi));
+            let before = held.len();
+            held.extend(
+                prefixes
+                    .take(REGISTRATION_PAGE_SIZE + 1)
+                    .map(OwedKey::Unicast),
+            );
+            if held.len() - before > REGISTRATION_PAGE_SIZE {
+                self.end_first_table(peer, cause);
+                return false;
+            }
+        }
         // Resyncs that arrive faster than the pages end in one turn, as they
         // do for a grouped member's replay.
         let limit = super::initial_member_replay::MAX_REARMS;
@@ -1604,24 +1628,10 @@ impl RibManager {
             self.end_first_table(peer, PacedFallbackCause::Lag);
             return false;
         };
-        // One that became sendable since the join is part of the table too. No
-        // log has the changes that the client missed while it was dirty, so
-        // the rows it already holds of that family are owed by key.
         for family in families {
-            if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
-                continue;
-            }
             self.owe_whole_family(peer, family);
-            let (afi, _) = family.afi_safis()[0];
-            let out = self.adj_ribs_out.get(&peer).into_iter();
-            let held = out
-                .flat_map(|out| out.iter_ordered_family_from(None, Some(afi)))
-                .map(|route| route.prefix)
-                .take_while(|prefix| OwedKey::Unicast(*prefix).family() == family)
-                .map(OwedKey::Unicast)
-                .collect();
-            self.reinsert_owed(peer, held);
         }
+        self.reinsert_owed(peer, held);
         if resend && let Some(mut owing) = self.take_owing(peer) {
             // Until each family's walk ends: a route can leave ahead of the
             // scan and come back as it was behind it.

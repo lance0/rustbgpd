@@ -1776,6 +1776,14 @@ impl AdjRibOut {
         self.prefix_path_ids.family_len(afi)
     }
 
+    /// The distinct unicast prefixes advertised in one address family.
+    pub(crate) fn unicast_prefixes(&self, afi: Afi) -> impl Iterator<Item = Prefix> {
+        self.prefix_path_ids
+            .iter_from(crate::update::route_query_start_prefix(None, Some(afi)))
+            .map(|(prefix, _)| prefix)
+            .take_while(move |prefix| afi_slot(afi) == Some(unicast_slot(prefix)))
+    }
+
     /// Return the number of admitted unicast host keys (`/32` or `/128`) in
     /// one address family, independent of prefix count and path rank. O(1).
     pub(crate) fn unicast_host_key_count(&self, afi: Afi) -> usize {
