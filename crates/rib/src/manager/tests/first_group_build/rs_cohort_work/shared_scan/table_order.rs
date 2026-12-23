@@ -470,4 +470,176 @@ fn a_key_the_table_gains_behind_a_page_reaches_a_rider_yet_to_take_it() {
     }
 }
 
+/// The rows a client holds as sent: source and attributes.
+type Wire = HashMap<Prefix, (PeerId, Vec<PathAttribute>)>;
+
+/// Apply what the client was sent. Returns the envelopes that carry both rows
+/// it held before and rows it did not, and whether End-of-RIB came.
+fn receive(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Wire) -> (usize, bool) {
+    let (mut mixed, mut end) = (0, false);
+    while let Ok(update) = rx.try_recv() {
+        for (prefix, _) in update.unicast_withdrawals() {
+            assert!(wire.remove(prefix).is_some(), "{prefix} was not held");
+        }
+        let held = update
+            .announce
+            .iter()
+            .filter(|row| wire.contains_key(&row.prefix))
+            .count();
+        mixed += usize::from(held != 0 && held != update.announce.len());
+        for row in update.announce.iter() {
+            wire.insert(row.prefix, (row.peer, row.attributes.to_vec()));
+        }
+        end |= !update.end_of_rib.is_empty();
+    }
+    (mixed, end)
+}
+
+/// A client that leaves the shared scan with the table's first `pages` pages
+/// and starts over on its own scan, whose order is another.
+fn restarted_after(pages: usize) -> (Published, mpsc::Receiver<OutboundRouteUpdate>, Wire) {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+
+    TEST_PAGE_ROWS.set(PAGE);
+    let mut published = published();
+    let manager = &mut published.manager;
+    let mut rx = rs_client(manager, 1, 1 << 12);
+    let mut wire = Wire::new();
+    while wire.len() < pages * PAGE {
+        turn(manager);
+        assert_eq!(receive(&mut rx, &mut wire), (0, false));
+    }
+    assert!(manager.recover_initial_member_replay(receiver(1), PacedFallbackCause::CohortLag));
+    (published, rx, wire)
+}
+
+/// One turn of the restart. The admitted counts stay the rows the client has.
+fn restart_turn(
+    manager: &mut RibManager,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    wire: &mut Wire,
+) -> (usize, bool) {
+    turn(manager);
+    let received = receive(rx, wire);
+    if let Some(counts) = manager.initial_group_admitted_counts(receiver(1)) {
+        assert_eq!([counts[0], counts[4]], [wire.len(); 2]);
+    }
+    received
+}
+
+// A client holds the lowest prefixes when it starts over, and its own scan
+// meets some of them on nearly every page. A page looks each key up once and
+// reserves, counts and admits the rows from those positions, held or not.
+#[test]
+fn a_restart_looks_each_key_up_once_whatever_the_client_holds() {
+    use crate::manager::update_groups::admitted_recovery::KEY_COMPARISONS;
+
+    for pages in [1, 16] {
+        let (mut published, mut rx, mut wire) = restarted_after(pages);
+        let before = KEY_COMPARISONS.with(std::cell::Cell::get);
+        let (mut mixed, mut turns) = (0, 0);
+        loop {
+            let (more, end) = restart_turn(&mut published.manager, &mut rx, &mut wire);
+            mixed += more;
+            turns += 1;
+            assert!(turns < 10_000, "no End-of-RIB");
+            if end {
+                break;
+            }
+        }
+        let probes = KEY_COMPARISONS.with(std::cell::Cell::get) - before;
+        eprintln!("{pages} pages held: {probes} probes, {mixed} mixed envelopes, {turns} turns");
+        assert_eq!(wire.len(), ROWS);
+        assert!(mixed > ROWS / PAGE / 4, "FIXTURE: {mixed} mixed envelopes");
+        assert!(probes <= 2 * ROWS, "{pages} pages held: {probes} probes");
+    }
+}
+
+// Rows the client holds change before its own scan starts and during it: new
+// attributes, another source, gone. A key the proof has no position for joins
+// them. The client ends with the group's table.
+#[test]
+fn a_restart_sends_the_held_rows_that_changed() {
+    let (mut published, mut rx, mut wire) = restarted_after(16);
+    let manager = &mut published.manager;
+    let gid = manager.grouped_member_of(receiver(1)).unwrap();
+    let mut held: Vec<_> = wire.keys().copied().collect();
+    held.sort_unstable();
+    let mut gained = u16::try_from(ROWS).unwrap();
+    let mut change = |manager: &mut RibManager, at: usize| {
+        let new = prefixes(gained)[0];
+        gained += 1;
+        let mut gone = test_routes_received(peer_v4(SOURCE), vec![route(held[at], SOURCE, 200)]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+            unreachable!()
+        };
+        withdrawn.push((held[at + 1], 0));
+        manager.handle_update(gone);
+        drain_route_chunks(manager);
+        let moved = route(held[at + 2], OTHER, 200);
+        announce(manager, OTHER, vec![moved, route(new, OTHER, 100)]);
+        [held[at], held[at + 1], held[at + 2], new]
+    };
+    let mut changed = vec![change(manager, 0)];
+    for turns in 0.. {
+        assert!(turns < 10_000, "no End-of-RIB");
+        if (1..=40).contains(&turns) && turns % 4 == 0 {
+            changed.push(change(manager, turns * 8));
+        }
+        if restart_turn(manager, &mut rx, &mut wire).1 {
+            break;
+        }
+    }
+    assert!(changed.len() > 10, "FIXTURE: End-of-RIB before the changes");
+    let table = &manager.group_ribs[&gid].table;
+    let expected: Wire = table
+        .iter()
+        .map(|row| (row.prefix, (row.peer, row.attributes.to_vec())))
+        .collect();
+    assert_eq!([expected.len(), wire.len()], [ROWS; 2]);
+    let wrong: Vec<_> = expected
+        .iter()
+        .filter(|(prefix, row)| wire.get(prefix) != Some(row))
+        .collect();
+    assert_eq!(wrong, []);
+    for [attributes, gone, moved, new] in changed {
+        assert_eq!(
+            wire[&attributes].1,
+            route(attributes, SOURCE, 200).attributes.to_vec()
+        );
+        assert!(!wire.contains_key(&gone));
+        assert_eq!(wire[&moved].0, peer_v4(OTHER));
+        assert_eq!(wire[&new].0, peer_v4(OTHER));
+    }
+}
+
+// An outbound limit with room for a few more rows than the client holds is
+// reached in the middle of a page of held and new rows. The held rows stay,
+// and exactly the rows that fit join them.
+#[test]
+fn a_restart_stops_at_the_outbound_limit_inside_a_mixed_page() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    for room in [0, 1, 10] {
+        let (mut published, mut rx, mut wire) = restarted_after(16);
+        let manager = &mut published.manager;
+        let held: BTreeSet<_> = wire.keys().copied().collect();
+        let limit = held.len() + room;
+        let config = u32::try_from(limit).unwrap();
+        let config = limit_config(&[(receiver(1), Some(config), None)], &[]);
+        prepare(manager, 1, config).unwrap();
+        apply(manager, 1, true).unwrap();
+        for turns in 0.. {
+            assert!(turns < 10_000, "no End-of-RIB");
+            let end = restart_turn(manager, &mut rx, &mut wire).1;
+            assert!(wire.len() <= limit);
+            if end {
+                break;
+            }
+        }
+        assert_eq!(wire.len(), limit);
+        assert!(held.iter().all(|key| wire.contains_key(key)));
+    }
+}
+
 mod random;

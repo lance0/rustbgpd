@@ -391,7 +391,9 @@ impl<'a> AdmittedKeyView<'a> {
             .count()
     }
 
-    fn admitted_at(self, position: u32, prefix: Prefix) -> bool {
+    /// Whether the unicast key of `prefix` at path ID zero is admitted, given
+    /// its position in this view's universe.
+    pub(in crate::manager) fn admitted_at(self, position: u32, prefix: Prefix) -> bool {
         if position == EMPTY_SLOT {
             !self.sparse.is_empty() && self.sparse.binary_search(&Key::Unicast(prefix, 0)).is_ok()
         } else {
@@ -3066,30 +3068,45 @@ impl AdmittedRecovery {
         self.reserve_len(index, len, on_refusal, checkpoint)
     }
 
-    /// [`Self::reserve_admitted_with_checkpoint`] for keys the member holds
-    /// none of, given each key's position in the member's universe as the
-    /// caller resolved it, or `None` for a key it did not resolve. Only a
-    /// key outside the universe needs a slot, so no key is looked up. A
-    /// key that was not resolved is counted as one.
+    /// [`Self::reserve_admitted_with_checkpoint`] given each key's position in
+    /// the member's universe as the caller resolved it, or `None` for a key it
+    /// did not resolve. Only a key outside both the universe and the overlay
+    /// needs a slot, so no universe key is looked up. A key that was not
+    /// resolved is counted as one outside the universe.
     pub(in crate::manager) fn reserve_fresh_with_checkpoint(
         &mut self,
         peer: PeerId,
-        positions: impl Iterator<Item = Option<u32>>,
+        rows: impl Clone + Iterator<Item = (Key, Option<u32>)>,
         on_refusal: OnReservationRefusal,
         checkpoint: &mut impl FnMut(bool),
     ) -> Result<bool, Failure> {
         let Some(index) = self.complete_index(peer, checkpoint)? else {
             return Ok(false);
         };
-        let outside = positions
-            .filter(|position| position.is_none_or(|position| position == EMPTY_SLOT))
+        let keys = &self.records[index].keys.0;
+        #[cfg(test)]
+        let exact = {
+            let universe = Self::universe(&self.snapshots, self.records[index].snapshot);
+            let mut len = None;
+            uncounted(|| {
+                let keys_only = rows.clone().map(|(key, _)| key);
+                len = Self::union_len(keys, universe, keys_only, &mut |_| {}).ok();
+            });
+            len
+        };
+        let outside = rows
+            .filter(|(key, position)| {
+                position.is_none_or(|position| position == EMPTY_SLOT)
+                    && keys.binary_search(key).is_err()
+            })
             .count();
-        let len = self.records[index]
-            .keys
-            .0
-            .len()
-            .checked_add(outside)
-            .ok_or_else(Self::overflow);
+        let len = keys.len().checked_add(outside).ok_or_else(Self::overflow);
+        #[cfg(test)]
+        assert_eq!(
+            len.ok(),
+            exact,
+            "{peer}: not what a lookup per key reserves"
+        );
         self.reserve_len(index, len, on_refusal, checkpoint)
     }
 

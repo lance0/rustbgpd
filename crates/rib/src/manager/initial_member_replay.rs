@@ -1789,14 +1789,12 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("initial_member_replay_units", units);
         if !routes.is_empty() || !withdraw.is_empty() {
-            // A withdrawal is of a held key, so an empty prior means the page
-            // resends and withdraws nothing the member holds.
             let batch = OutboundCommitBatch {
                 slot: operation.slot(),
                 force_unicast_replay: true,
                 unicast_otc_prechecked: true,
+                fresh_unicast: FreshUnicast::page(replay.universe, withdraw.is_empty(), positions),
                 withdraw,
-                fresh_unicast: FreshUnicast::page(replay.universe, prior.is_empty(), positions),
                 ..OutboundCommitBatch::with_unicast(routes.into(), actions.into())
             };
             if !self.commit_initial_member_batch(peer, batch, prior, None) {
