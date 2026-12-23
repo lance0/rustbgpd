@@ -2170,6 +2170,10 @@ impl World {
             return;
         }
         self.drain_rib();
+        // A limit that went up can end the time over it before the step does.
+        if !self.over(&self.rib.keys().copied().collect()) {
+            self.over_since = None;
+        }
         for (family, name) in self.negotiated().into_iter().enumerate() {
             if !self.f.session.retained_input_covers(name) {
                 self.leave_to_peer(family);
