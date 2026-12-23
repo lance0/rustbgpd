@@ -878,6 +878,7 @@ mod tests {
                 HelperStaleExempt {
                     ended: ended.downgrade(),
                     keys: (keys..2 * keys).map(|i| (prefix(i), 0).into()).collect(),
+                    after: None,
                     settled: true,
                     release_changed: [false; 2],
                     orf_blocked: vec![],

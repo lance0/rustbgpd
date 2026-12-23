@@ -240,17 +240,33 @@ pub(super) fn prefix_keys(prefix: Prefix) -> std::ops::RangeInclusive<ExemptKey>
 }
 
 /// Whether any carried key's prefix is in `changed`, walking the smaller
-/// side.
+/// side. Keys that `counts` refuses must follow those it accepts.
 fn touches_changed(
     keys: &std::collections::BTreeSet<ExemptKey>,
     changed: &HashSet<Prefix>,
+    counts: impl Fn(&ExemptKey) -> bool,
 ) -> bool {
     if changed.len() < keys.len() {
         changed
             .iter()
-            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some())
+            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some_and(&counts))
     } else {
-        keys.iter().any(|key| names_changed(key, changed))
+        keys.iter()
+            .take_while(|key| counts(key))
+            .any(|key| names_changed(key, changed))
+    }
+}
+
+impl super::HelperStaleExempt {
+    /// Whether the current scan is past `key`, or none is open. An open one
+    /// still reaches the keys after its cursor and sees their latest state.
+    fn scanned(&self, key: &ExemptKey) -> bool {
+        self.after.as_ref().is_none_or(|after| key <= after)
+    }
+
+    /// Whether a change of `changed` needs another scan.
+    pub(super) fn passed_change(&self, changed: &HashSet<Prefix>) -> bool {
+        touches_changed(&self.keys, changed, |key| self.scanned(key))
     }
 }
 
@@ -262,16 +278,19 @@ fn names_changed(key: &ExemptKey, changed: &HashSet<Prefix>) -> bool {
 fn changed_keys(
     keys: &std::collections::BTreeSet<ExemptKey>,
     changed: &HashSet<Prefix>,
+    limit: usize,
 ) -> Vec<ExemptKey> {
     if changed.len() < keys.len() {
         changed
             .iter()
             .flat_map(|&prefix| keys.range(prefix_keys(prefix)))
+            .take(limit)
             .cloned()
             .collect()
     } else {
         keys.iter()
             .filter(|key| names_changed(key, changed))
+            .take(limit)
             .cloned()
             .collect()
     }
@@ -1381,7 +1400,8 @@ impl RibManager {
     fn carry_helper_stale_exempt(&mut self, peer: PeerId, session_id: u64) {
         let queued = self
             .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+            .unwrap_or_default();
         let helper = self
             .live_sessions
             .get(&peer)
@@ -1396,16 +1416,18 @@ impl RibManager {
             self.peer_may_hold_stale.insert(peer);
         } else {
             self.peer_may_hold_stale.remove(&peer);
+            self.retire_helper_set(queued);
             return;
         }
         // Carry while our next End-of-RIB toward the peer may be held: by a
         // selection hold, armed now or later, by its replay grace window, or
         // by the wait for returning route sources.
         if !self.helper_stale_may_hold(peer) {
+            self.retire_helper_set(queued);
             return;
         }
         self.with_peer_teardown_readiness(|manager| {
-            manager.carry_helper_stale_exempt_owned(peer, queued.unwrap_or_default());
+            manager.carry_helper_stale_exempt_owned(peer, queued);
         });
     }
 
@@ -1469,6 +1491,7 @@ impl RibManager {
             }
         }
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
+            self.retire_helper_set(keys);
             return;
         };
         // An earlier session's carry also moves to this session when it
@@ -1480,12 +1503,14 @@ impl RibManager {
                     .or_insert_with(|| super::HelperStaleExempt {
                         ended: ended.clone(),
                         keys: std::collections::BTreeSet::new(),
+                        after: None,
                         settled: false,
                         release_changed: [false; 2],
                         orf_blocked: Vec::new(),
                         gate_blocked: Vec::new(),
                     });
             carried.ended = ended;
+            carried.after = None;
             carried.settled = false;
             carried.orf_blocked.clear();
             carried.gate_blocked.clear();
@@ -1553,9 +1578,19 @@ impl RibManager {
     /// A deleted or rebound neighbor's next session is a different peer's.
     fn forget_helper_stale_exempt(&mut self, peer: PeerId) {
         self.peer_may_hold_stale.remove(&peer);
-        self.helper_stale_exempt.remove(&peer);
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        if let Some(carried) = self.helper_stale_exempt.remove(&peer) {
+            self.retire_helper_set(carried.keys);
+        }
+        self.retire_peer_hold_ledger(peer);
+    }
+
+    fn retire_peer_hold_ledger(&mut self, peer: PeerId) {
+        if let Some(ledger) = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+        {
+            self.retire_helper_set(ledger);
+        }
     }
 
     /// Whether the prefix still has a candidate route this peer could be
@@ -1665,14 +1700,15 @@ impl RibManager {
                     .iter()
                     .rev()
                     .inspect(|_| checkpoint())
-                    .map_while(ExemptKey::flowspec)
-                    .any(|key| changed.contains(&key))
+                    .map_while(|row| row.flowspec().map(|key| (row, key)))
+                    .any(|(row, key)| carried.scanned(row) && changed.contains(&key))
             } else {
                 changed.iter().any(|key| {
                     checkpoint();
                     let row = ExemptKey::from(key.clone());
-                    carried.keys.contains(&row)
-                        || carried.keys.contains(&row.with_replacement(true))
+                    [row.clone(), row.with_replacement(true)]
+                        .iter()
+                        .any(|row| carried.scanned(row) && carried.keys.contains(row))
                 })
             };
             if touched {
@@ -1721,51 +1757,43 @@ impl RibManager {
         }
     }
 
-    /// Send `rows` (each wire row with the carried keys it withdraws) as
-    /// chunks admitted and retired one at a time, adding each admitted
-    /// chunk's keys to `done`: a set larger than the peer's credit drains a
-    /// chunk per credit window instead of waiting for room for all of it.
-    /// Returns `false` at the first refused chunk (a full writer or spent
-    /// credit), which keeps it and the rest for the next tick.
-    fn send_helper_stale_chunks(
+    /// The scan has already limited the page to one envelope. Only retire
+    /// its keys on admission; a refusal leaves them for the next tick.
+    fn send_helper_stale_page(
         &mut self,
         peer: PeerId,
         snapshot: &Arc<dyn crate::update::ExactExportSnapshot>,
         rows: std::collections::BTreeMap<ExemptKey, Vec<ExemptKey>>,
         done: &mut Vec<ExemptKey>,
     ) -> bool {
-        let mut rows = rows.into_iter().peekable();
-        while rows.peek().is_some() {
-            let chunk: Vec<_> = rows
-                .by_ref()
-                .take(crate::outbound_credit::CHUNK_ROWS)
-                .collect();
-            let mut update = OutboundRouteUpdate {
-                exact_export_snapshot: Some(Arc::clone(snapshot)),
-                ..OutboundRouteUpdate::default()
-            };
-            for (row, _) in &chunk {
-                match row {
-                    ExemptKey::Unicast(prefix, path_id) => {
-                        update.withdraw.push((*prefix, *path_id));
-                    }
-                    ExemptKey::FlowSpec(..) => update.flowspec_withdraw.extend(row.flowspec()),
-                }
-            }
-            if !self.send_helper_stale_withdrawals(peer, update) {
-                return false;
-            }
-            // Queued, or the channel already closed: either way the session
-            // may end before the peer reads it, so the hold's ledger keeps
-            // the keys for the next carry.
-            let withdrawn: Vec<_> = chunk.into_iter().flat_map(|(_, keys)| keys).collect();
-            done.extend(withdrawn.iter().cloned());
-            self.record_hold_exempt_withdrawn(
-                super::HoldWithdrawOwner::Peer(peer),
-                withdrawn.into_iter().map(|key| key.with_replacement(false)),
-                "helper_stale_exempt",
-            );
+        if rows.is_empty() {
+            return true;
         }
+        debug_assert!(rows.len() <= crate::outbound_credit::CHUNK_ROWS);
+        let mut update = OutboundRouteUpdate {
+            exact_export_snapshot: Some(Arc::clone(snapshot)),
+            ..OutboundRouteUpdate::default()
+        };
+        for row in rows.keys() {
+            match row {
+                ExemptKey::Unicast(prefix, path_id) => update.withdraw.push((*prefix, *path_id)),
+                ExemptKey::FlowSpec(..) => update.flowspec_withdraw.extend(row.flowspec()),
+            }
+        }
+        if !self.send_helper_stale_withdrawals(peer, update) {
+            return false;
+        }
+        // A flap can lose even an admitted page. Keep its keys for the next carry.
+        let start = done.len();
+        done.extend(rows.into_values().flatten());
+        self.record_hold_exempt_withdrawn(
+            super::HoldWithdrawOwner::Peer(peer),
+            done[start..]
+                .iter()
+                .cloned()
+                .map(|key| key.with_replacement(false)),
+            "helper_stale_ledger",
+        );
         true
     }
 
@@ -1777,15 +1805,11 @@ impl RibManager {
     fn helper_stale_flush_refused(&mut self, peer: PeerId, changed: &HashSet<Prefix>) -> bool {
         if self.outbound_credit_exhausted(peer) {
             self.refuse_outbound_for_credit(peer);
-            if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
-                && carried.settled
-                && touches_changed(&carried.keys, changed)
-            {
-                carried.settled = false;
-            }
-            return true;
+        } else if !self.outbound_channel_full(peer) || self.outbound_channel_gone(peer) {
+            return false;
         }
-        false
+        self.flush_departure_helper_stale(peer, changed);
+        true
     }
 
     /// Record one receiver's changed carry in a single-family release batch.
@@ -1800,7 +1824,8 @@ impl RibManager {
             && let Some(prefix) = changed.iter().next()
         {
             let family = usize::from(matches!(prefix, Prefix::V6(_)));
-            if !carried.release_changed[family] && touches_changed(&carried.keys, changed) {
+            if !carried.release_changed[family] && touches_changed(&carried.keys, changed, |_| true)
+            {
                 carried.release_changed[family] = true;
             }
         }
@@ -1825,12 +1850,20 @@ impl RibManager {
         targets: Option<&HashSet<PeerId>>,
     ) {
         if self.helper_stale_exempt.is_empty() {
+            self.helper_retry_after = None;
             return;
         }
         self.retire_helper_stale_exempt();
         let mut ready = self.helper_stale_exempt_ready(changed);
         if let Some(targets) = targets {
             ready.retain(|peer| targets.contains(peer));
+        }
+        if let Some(last) = self.helper_retry_after {
+            let start = ready.partition_point(|&peer| peer <= last);
+            ready.rotate_left(start);
+            if targets.is_none() && self.helper_rows_left != Some(0) {
+                self.helper_retry_after = None;
+            }
         }
         self.flush_ready_helper_stale_exempt(&ready, changed);
     }
@@ -1840,7 +1873,7 @@ impl RibManager {
     pub(super) fn flush_departure_helper_stale(&mut self, peer: PeerId, changed: &HashSet<Prefix>) {
         if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
             && carried.settled
-            && touches_changed(&carried.keys, changed)
+            && carried.passed_change(changed)
         {
             carried.settled = false;
         }
@@ -1888,120 +1921,153 @@ impl RibManager {
     }
 
     fn flush_ready_helper_stale_exempt(&mut self, peers: &[PeerId], changed: &HashSet<Prefix>) {
+        let mut left = self
+            .helper_rows_left
+            .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
         for &peer in peers {
-            // An independent UPDATE can apply between departure batches.
-            // It must retain any touched carry for the same retry.
-            if self.source_departure.is_some() {
+            // Even after the page fills, a changed prefix must invalidate
+            // any settled proof that the remainder of this pass skips.
+            if left == 0 || self.source_departure.is_some() {
+                if changed.is_empty() {
+                    break;
+                }
                 self.flush_departure_helper_stale(peer, changed);
                 continue;
             }
             if self.helper_stale_flush_refused(peer, changed) {
                 continue;
             }
-            self.note_outbound_staging(peer);
-            // A route-bearing envelope carries the current session's export
-            // snapshot, or the transport resets the session.
-            let Some(encoder) = self.peer_export_encoders.get(&peer) else {
-                continue;
-            };
             let carried = &self.helper_stale_exempt[&peer];
-            // A settled set re-checks only the keys a change can release:
-            // all of them once an ORF gate it waited on opens, else those
-            // whose prefix this pass changed.
-            let rescan = self.helper_stale_needs_rescan(peer, carried);
-            let candidates = if rescan {
-                carried.keys.iter().cloned().collect()
-            } else {
-                changed_keys(&carried.keys, changed)
-            };
+            let mut rescan = self.helper_stale_needs_rescan(peer, carried);
+            let mut candidates = Vec::new();
+            if !rescan {
+                candidates = changed_keys(&carried.keys, changed, left + 1);
+                // A wide delta (including many paths at one prefix) uses
+                // the same ordered walk rather than saving a change list.
+                rescan = candidates.len() > left;
+            }
+            let first = rescan && carried.after.is_none();
+            let mut after = None;
+            if rescan {
+                use std::ops::Bound::{Excluded, Unbounded};
+                candidates.clear();
+                let start = carried.after.as_ref().map_or(Unbounded, Excluded);
+                candidates.extend(carried.keys.range((start, Unbounded)).take(left).cloned());
+                if candidates.last() != carried.keys.last() {
+                    after = candidates.last().cloned();
+                }
+            }
             if candidates.is_empty() {
                 continue;
             }
-            let (mut orf_blocked, mut gate_blocked) = if rescan {
-                (Vec::new(), Vec::new())
+            let invalidated =
+                !first && rescan && (!carried.settled || carried.passed_change(changed));
+            left -= candidates.len();
+            if left == 0 {
+                self.helper_retry_after = Some(peer);
+            }
+            self.flush_helper_page(peer, candidates, first, after, invalidated);
+        }
+        if self.helper_rows_left.is_some() {
+            self.helper_rows_left = Some(left);
+        }
+    }
+
+    fn flush_helper_page(
+        &mut self,
+        peer: PeerId,
+        candidates: Vec<ExemptKey>,
+        first: bool,
+        after: Option<ExemptKey>,
+        invalidated: bool,
+    ) {
+        self.note_outbound_staging(peer);
+        let carried = &self.helper_stale_exempt[&peer];
+        let (mut orf_blocked, mut gate_blocked) = if first {
+            (Vec::new(), Vec::new())
+        } else {
+            (carried.orf_blocked.clone(), carried.gate_blocked.clone())
+        };
+        let snapshot = self.peer_export_encoders[&peer].snapshot();
+        // Each wire row with the carried keys it withdraws: without
+        // Add-Path, every path of a prefix is its one row.
+        let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
+        let mut done = Vec::new();
+        let mut refreshed = Vec::new();
+        let mut modes = Vec::new();
+        for key in candidates {
+            self.replacement_checkpoint_at("helper_stale_exempt", false);
+            let family = key.family();
+            let mode = if let Some(&(_, mode)) = modes.iter().find(|(seen, _)| *seen == family) {
+                mode
             } else {
-                (carried.orf_blocked.clone(), carried.gate_blocked.clone())
+                let mode = self.helper_withdrawal_mode(peer, family, snapshot.as_ref());
+                modes.push((family, mode));
+                mode
             };
-            let snapshot = encoder.snapshot();
-            // Each wire row with the carried keys it withdraws: without
-            // Add-Path, every path of a prefix is its one row.
-            let mut withdraw = std::collections::BTreeMap::<ExemptKey, Vec<ExemptKey>>::new();
-            let mut done = Vec::new();
-            let mut refreshed = Vec::new();
-            let mut modes = Vec::new();
-            for key in candidates {
-                self.replacement_checkpoint_at("helper_stale_exempt", false);
-                let family = key.family();
-                let mode = if let Some(&(_, mode)) = modes.iter().find(|(seen, _)| *seen == family)
-                {
-                    mode
-                } else {
-                    let mode = self.helper_withdrawal_mode(peer, family, snapshot.as_ref());
-                    modes.push((family, mode));
-                    mode
-                };
-                let row = match (mode, &key) {
-                    (HelperWithdrawal::Retire, _) => {
-                        done.push(key);
-                        continue;
-                    }
-                    (HelperWithdrawal::WaitForReconnect, _) => continue,
-                    (HelperWithdrawal::Send { add_path: false }, ExemptKey::Unicast(prefix, _)) => {
-                        ExemptKey::Unicast(*prefix, 0)
-                    }
-                    _ => key.clone(),
-                };
-                let Some(advertised) = self.advertises_exempt_row(peer, &row) else {
-                    continue;
-                };
-                if advertised {
-                    // Admission can itself be lost in another flap.
-                    refreshed.push(key.clone().with_replacement(false));
+            let row = match (mode, &key) {
+                (HelperWithdrawal::Retire, _) => {
                     done.push(key);
-                } else if !self.eor_withheld(peer, family) {
-                    // Only the selection, RTC, grace and route-source holds
-                    // withhold the marker. An End-of-RIB owed behind an ORF table, a
-                    // resync or a refused send is neither withheld nor
-                    // sent: its keys wait here, and
-                    // `helper_stale_needs_rescan` re-walks them once a
-                    // hold covers the family or it retires.
-                    if !gate_blocked.contains(&family) {
-                        gate_blocked.push(family);
-                    }
-                } else if !self.helper_stale_family_flushable(peer, family) {
-                    if !orf_blocked.contains(&family) {
-                        orf_blocked.push(family);
-                    }
-                } else if !self.desires_exempt_row(peer, &row) {
-                    withdraw.entry(row).or_default().push(key);
+                    continue;
                 }
-            }
-            if !refreshed.is_empty() {
-                self.record_hold_exempt_withdrawn(
-                    super::HoldWithdrawOwner::Peer(peer),
-                    refreshed,
-                    "helper_stale_exempt",
-                );
-            }
-            let refused = !self.send_helper_stale_chunks(peer, &snapshot, withdraw, &mut done);
-            let Some(carried) = self.helper_stale_exempt.get_mut(&peer) else {
+                (HelperWithdrawal::WaitForReconnect, _) => continue,
+                (HelperWithdrawal::Send { add_path: false }, ExemptKey::Unicast(prefix, _)) => {
+                    ExemptKey::Unicast(*prefix, 0)
+                }
+                _ => key.clone(),
+            };
+            let Some(advertised) = self.advertises_exempt_row(peer, &row) else {
                 continue;
             };
-            for key in &done {
-                carried.keys.remove(key);
-            }
-            if carried.keys.is_empty() {
-                self.helper_stale_exempt.remove(&peer);
-            } else if refused {
-                carried.settled = false;
-            } else {
-                carried.settled = true;
-                if rescan {
-                    carried.release_changed = [false; 2];
+            if advertised {
+                // Admission can itself be lost in another flap.
+                refreshed.push(key.clone().with_replacement(false));
+                done.push(key);
+            } else if !self.eor_withheld(peer, family) {
+                // Only the selection, RTC, grace and route-source holds
+                // withhold the marker. An End-of-RIB owed behind an ORF table, a
+                // resync or a refused send is neither withheld nor
+                // sent: its keys wait here, and
+                // `helper_stale_needs_rescan` re-walks them once a
+                // hold covers the family or it retires.
+                if !gate_blocked.contains(&family) {
+                    gate_blocked.push(family);
                 }
-                carried.orf_blocked = orf_blocked;
-                carried.gate_blocked = gate_blocked;
+            } else if !self.helper_stale_family_flushable(peer, family) {
+                if !orf_blocked.contains(&family) {
+                    orf_blocked.push(family);
+                }
+            } else if !self.desires_exempt_row(peer, &row) {
+                withdraw.entry(row).or_default().push(key);
             }
+        }
+        if !refreshed.is_empty() {
+            self.record_hold_exempt_withdrawn(
+                super::HoldWithdrawOwner::Peer(peer),
+                refreshed,
+                "helper_stale_ledger",
+            );
+        }
+        let refused = !self.send_helper_stale_page(peer, &snapshot, withdraw, &mut done);
+        let carried = self
+            .helper_stale_exempt
+            .get_mut(&peer)
+            .expect("scanned carry");
+        for key in &done {
+            carried.keys.remove(key);
+        }
+        if carried.keys.is_empty() {
+            self.helper_stale_exempt.remove(&peer);
+        } else if refused {
+            carried.settled = false;
+        } else {
+            carried.after = after;
+            carried.settled = !invalidated;
+            if first {
+                carried.release_changed = [false; 2];
+            }
+            carried.orf_blocked = orf_blocked;
+            carried.gate_blocked = gate_blocked;
         }
     }
 
@@ -2015,7 +2081,7 @@ impl RibManager {
         for (&peer, carried) in &self.helper_stale_exempt {
             if self.helper_stale_flush_candidate(peer) {
                 ready.push(peer);
-            } else if carried.settled && touches_changed(&carried.keys, changed) {
+            } else if carried.settled && carried.passed_change(changed) {
                 skipped_touched.push(peer);
             }
         }
@@ -2085,20 +2151,60 @@ impl RibManager {
                 .as_ref()
                 .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
         {
+            // A second window can end behind either cursor. Revisit the
+            // owners, but never replenish this turn's allowance.
             self.release_helper_retirement = Some(ReleaseHelperRetirement::Carries(None));
-            self.advance_release_helper_retirement();
+            self.with_peer_teardown_readiness(Self::advance_release_helper_retirement);
         }
     }
 
     pub(super) fn release_helper_retirement_pending(&self) -> bool {
-        self.release_helper_retirement.is_some()
+        self.release_helper_retirement.is_some() || !self.helper_retired.is_empty()
+    }
+
+    /// Free a record its owner left behind: now what this turn's allowance
+    /// still covers, the rest in the retirement lane.
+    pub(super) fn retire_helper_set(&mut self, mut keys: std::collections::BTreeSet<ExemptKey>) {
+        let mut budget = self
+            .helper_rows_left
+            .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
+        if !retire_helper_keys(&mut keys, &mut budget) {
+            self.helper_retired.push(keys);
+        }
+        if self.helper_rows_left.is_some() {
+            self.helper_rows_left = Some(budget);
+        }
+    }
+
+    /// Whether a returned helper's record waits for a recheck it can take.
+    pub(super) fn helper_recheck_due(&self) -> bool {
+        self.helper_stale_exempt.iter().any(|(&peer, carried)| {
+            self.replacement_checkpoint(false);
+            self.helper_stale_needs_rescan(peer, carried) && self.helper_stale_exempt_runnable(peer)
+        })
+    }
+
+    /// The last page ran out before the rechecks did. The rotation cursor
+    /// alone can outlive them: a page can end exactly at the last key.
+    pub(super) fn helper_page_due(&self) -> bool {
+        self.helper_retry_after.is_some() && self.helper_recheck_due()
     }
 
     pub(super) fn advance_release_helper_retirement(&mut self) {
         use std::ops::Bound::{Excluded, Unbounded};
-        let mut budget = crate::outbound_credit::CHUNK_ROWS;
+        let mut budget = self
+            .helper_rows_left
+            .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
         while budget > 0 {
+            if let Some(keys) = self.helper_retired.last_mut() {
+                if !retire_helper_keys(keys, &mut budget) {
+                    break;
+                }
+                self.helper_retired.pop();
+                continue;
+            }
             budget -= 1; // the owner lookup, even when a grace window keeps it
+            self.replacement_checkpoint_at("helper_stale_retire", false);
             match self.release_helper_retirement {
                 Some(ReleaseHelperRetirement::Carries(after)) => {
                     let next = self
@@ -2117,9 +2223,10 @@ impl RibManager {
                             .get_mut(&peer)
                             .expect("owner found above");
                         if !retire_helper_keys(&mut carried.keys, &mut budget) {
-                            return;
+                            break;
                         }
                         self.helper_stale_exempt.remove(&peer);
+                        self.replacement_checkpoint_at("helper_stale_retire", false);
                     }
                     self.release_helper_retirement =
                         Some(ReleaseHelperRetirement::Carries(Some(peer)));
@@ -2132,7 +2239,7 @@ impl RibManager {
                         .map(|(&owner, _)| owner);
                     let Some(owner) = next else {
                         self.release_helper_retirement = None;
-                        return;
+                        break;
                     };
                     let keep = match owner {
                         super::HoldWithdrawOwner::Peer(peer) => self.helper_stale_may_hold(peer),
@@ -2144,104 +2251,27 @@ impl RibManager {
                             .get_mut(&owner)
                             .expect("owner found above");
                         if !retire_helper_keys(ledger, &mut budget) {
-                            return;
+                            break;
                         }
                         self.hold_exempt_withdrawn.remove(&owner);
+                        self.replacement_checkpoint_at("helper_stale_retire", false);
                     }
                     self.release_helper_retirement =
                         Some(ReleaseHelperRetirement::Ledgers(Some(owner)));
                 }
-                None => return,
+                None => break,
             }
+        }
+        if self.helper_rows_left.is_some() {
+            self.helper_rows_left = Some(budget);
         }
     }
 
-    /// Retire what no held End-of-RIB can still need: every carry and ledger
-    /// once no peer's End-of-RIB can be held, else each carry and private
-    /// ledger of a peer whose End-of-RIB can no longer be held. A carry
-    /// whose families' End-of-RIB went out retires key by key in the flush.
-    /// Constant time unless something can retire: an owner only becomes
-    /// retirable when a hold source goes away, which requests a pass, and
-    /// none can while a selection gate is unreleased.
+    /// A batch of grace windows or a selection transition ended. The
+    /// existing release lane owns any remainder, even for a dormant gate.
     pub(super) fn retire_helper_stale_exempt(&mut self) {
-        if self.release_helper_retirement_pending() {
-            if self.helper_stale_hold_ends != 0 {
-                // A grace window could have ended behind the current cursor.
-                self.schedule_release_helper_retirement();
-                self.helper_stale_hold_ends = 0;
-            }
-            return;
-        }
-        if self.helper_stale_exempt.is_empty() && self.hold_exempt_withdrawn.is_empty() {
-            self.helper_stale_hold_ends = 0;
-            return;
-        }
-        let any = self.helper_stale_may_hold_any();
-        if any
-            && (self.helper_stale_hold_ends == 0
-                || self.release_markers_active()
-                || self
-                    .selection_deferral
-                    .as_ref()
-                    .is_some_and(super::selection_deferral::SelectionDeferral::may_hold))
-        {
-            // Every peer's End-of-RIB may still be held, or nothing
-            // changed since the last pass.
-            self.helper_stale_hold_ends = 0;
-            return;
-        }
-        self.helper_stale_hold_ends = 0;
-        self.with_peer_teardown_readiness(|manager| {
-            manager.retire_helper_stale_exempt_owned(any);
-        });
-    }
-
-    /// [`Self::retire_helper_stale_exempt`]'s walk, under a readiness owner,
-    /// checkpointing every owner it inspects or drops. A walk driven by a
-    /// timer (grace or selection expiry) or a command (replay complete)
-    /// reports as `peer_teardown` readiness too: it is the same teardown
-    /// state, and a separate owner kind would add a metric label for it.
-    fn retire_helper_stale_exempt_owned(&mut self, any: bool) {
-        let readiness = self.replacement_readiness.clone();
-        let checkpoint = || {
-            super::replacement_readiness_checkpoint_at(&readiness, "helper_stale_retire", false);
-        };
-        if !any {
-            for (_, carried) in std::mem::take(&mut self.helper_stale_exempt) {
-                checkpoint();
-                drop(carried);
-            }
-            for (_, ledger) in std::mem::take(&mut self.hold_exempt_withdrawn) {
-                checkpoint();
-                drop(ledger);
-            }
-            checkpoint();
-            return;
-        }
-        let peers: Vec<PeerId> = self
-            .helper_stale_exempt
-            .keys()
-            .copied()
-            .inspect(|_| checkpoint())
-            .filter(|&peer| !self.helper_stale_may_hold(peer))
-            .collect();
-        for peer in peers {
-            checkpoint();
-            self.helper_stale_exempt.remove(&peer);
-        }
-        let ledgers: Vec<super::HoldWithdrawOwner> = self
-            .hold_exempt_withdrawn
-            .keys()
-            .copied()
-            .inspect(|_| checkpoint())
-            .filter(|owner| match *owner {
-                super::HoldWithdrawOwner::Peer(peer) => !self.helper_stale_may_hold(peer),
-                super::HoldWithdrawOwner::Group(_) => false,
-            })
-            .collect();
-        for owner in ledgers {
-            checkpoint();
-            self.hold_exempt_withdrawn.remove(&owner);
+        if std::mem::take(&mut self.helper_stale_hold_ends) != 0 {
+            self.schedule_release_helper_retirement();
         }
     }
 
@@ -2288,7 +2318,7 @@ impl RibManager {
         peer: PeerId,
         carried: &super::HelperStaleExempt,
     ) -> bool {
-        !carried.settled
+        carried.after.is_some() || !carried.settled
             || (carried.release_changed[0] && !self.unicast_release_in_progress(Afi::Ipv4))
             || (carried.release_changed[1] && !self.unicast_release_in_progress(Afi::Ipv6))
             || carried.orf_blocked.iter().any(|family| {
@@ -2640,8 +2670,7 @@ impl RibManager {
         }
         // After leaving the group, which hands the group's hold ledger to
         // the peer's.
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        self.retire_peer_hold_ledger(peer);
         // The extra-withdraw drop above mutates residue even for a peer
         // whose membership removal doesn't touch a group.
         self.refresh_group_residue_gauge();

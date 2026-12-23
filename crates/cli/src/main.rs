@@ -1565,6 +1565,16 @@ enum NeighborAction {
     ///
     /// Reports scheduling only. Terminal BMP EoRs mark replay completion.
     ReplayOut,
+    /// Compare inbound prefix limits with current counts and suggest values
+    ///
+    /// Lists every neighbor, or only the selected one. Each limit is compared
+    /// with the count it is enforced against, before or after import policy.
+    /// Read-only: nothing changes a limit or the configuration.
+    PrefixLimits {
+        /// Print the suggestions as arouteserver clients.yml entries
+        #[arg(long)]
+        clients_yml: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -5204,6 +5214,9 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             }
             (Some(addr), Some(NeighborAction::ReplayOut)) => {
                 commands::neighbor::replay_outbound(connection, &addr, json).await
+            }
+            (addr, Some(NeighborAction::PrefixLimits { clients_yml })) => {
+                commands::prefix_limits::run(connection, addr.as_deref(), clients_yml, json).await
             }
             (None, Some(_)) => Err(CliError::Argument(
                 "neighbor address required for this action".into(),
