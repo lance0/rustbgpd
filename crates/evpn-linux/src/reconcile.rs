@@ -8760,7 +8760,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .map(|error| (failure.sequence, error));
             }
         }
-        for op in self.state.l3_permanent_failures.values() {
+        // A refusal that a check cleared stays one until its write has run.
+        let refused = self.state.l3_permanent_failures.values();
+        for op in refused.chain(self.state.l3_refusals_cleared.values()) {
             let vni = l3_op_vrf_id(op).and_then(|vrf| EvpnInstanceId::new(vrf.as_u32()).ok());
             *current_apply_failures
                 .entry((vni, "l3", current_failure_class(FailureClass::Permanent)))

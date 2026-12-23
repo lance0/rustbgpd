@@ -14164,6 +14164,77 @@ async fn refused_writes_run_once_per_check() {
     }
 }
 
+/// The check that would try a refused route again can't read which L3 rows are
+/// there, so the write waits. The route still counts as refused.
+#[tokio::test(start_paused = true)]
+async fn refused_route_counts_while_its_retry_waits() {
+    let mut h = spawn_l3_group_harness();
+    let routes = l3_r2_table(1, 1, false);
+    let route = DataplaneOp::AddRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix: routes.iter().next().unwrap().0.1,
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.4"),
+        router_mac: l3_r2_mac(0),
+    };
+    h.handle.inject_failure_permission_denied(Some(route));
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), routes))
+        .unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    let scope = Some(vni(l3_vrf_id().as_u32()));
+    let refused = BTreeMap::from([((scope, "l3", "permanent"), 1)]);
+    assert_eq!(first.current_apply_failures, refused);
+    drain_reports_for(&mut h, 50).await;
+    h.handle.inject_l3_adoption_dump_failure();
+    let withheld = tokio::time::timeout(Duration::from_secs(15), h.report_rx.recv());
+    let withheld = withheld.await.expect("no check").unwrap();
+    assert!(h.handle.l3_routes().is_empty(), "the write has to wait");
+    assert_eq!(withheld.current_apply_failures, refused);
+    drain_reports_for(&mut h, 61).await;
+    assert_eq!(h.handle.l3_routes().len(), 1);
+    h.shutdown().await;
+}
+
+/// A MAC is withdrawn while its VLAN is off the VXLAN port, where its VXLAN
+/// row is read without the VLAN. Both rows go once the instance is ready.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_mac_goes_once_its_instance_is_ready_again() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    let send = |h: &Harness, generation, macs| {
+        let wanted = intent(generation, skipped_row_instances(), macs);
+        h.intent_tx.send(wanted).unwrap();
+    };
+    send(&h, 1, macs.build());
+    let _ = wait_for_generation(&mut h, 1).await;
+    let pair = h.handle.kernel_snapshot();
+    let pair = pair.find_fdb(vni(100), mac(1)).unwrap().clone();
+    let mut bridge_row = pair.clone();
+    bridge_row.dst = None;
+    bridge_row.flags.self_flag = false;
+    h.handle.pre_load_fdb(vni(100), bridge_row);
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "no VLAN".into(),
+        },
+    );
+    send(&h, 2, RemoteMacTable::new());
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.handle.pre_load_fdb(vni(100), pair);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    send(&h, 3, RemoteMacTable::new());
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.shutdown().await;
+}
+
 /// Refused writes come back also after the kernel's nexthop list was refused,
 /// which ends the nexthop checks of this process. Group writes then come back
 /// without those checks.
