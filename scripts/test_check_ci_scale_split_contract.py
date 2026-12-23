@@ -627,8 +627,15 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("  msrv:\n", "  renamed_msrv:\n"),
             ("  evpn_bum_filter_kernel:\n", "  renamed_evpn:\n"),
             ("- run: cargo test --locked --workspace --doc", "- run: true"),
-            ("cargo nextest run --locked --workspace --no-run", "true"),
-            ("cargo nextest run --locked --workspace --no-run", 'cargo nextest run --locked --workspace --no-run\n          cargo nextest run --locked --workspace --no-run'),
+            ("cargo nextest run --locked --workspace --bins --no-run", "true"),
+            ("cargo nextest run --locked --workspace --no-run --build-jobs 2", "true"),
+            ("--no-run --build-jobs 2", "--no-run"),
+            (
+                "cargo nextest run --locked --workspace --bins --no-run\n"
+                "          cargo nextest run --locked --workspace --no-run --build-jobs 2",
+                "cargo nextest run --locked --workspace --no-run --build-jobs 2\n"
+                "          cargo nextest run --locked --workspace --bins --no-run",
+            ),
             ("cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter", "true"),
             (
                 "cargo build --locked -p rustbgpctl --bin rbgp\n"

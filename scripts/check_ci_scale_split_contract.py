@@ -52,10 +52,10 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[0], "bench_smoke"): Counter(test=3),
     (WORKFLOWS[0], "core_tests"): Counter(doc=2, test=3),
     (WORKFLOWS[0], "msrv"): Counter(check=1),
-    (WORKFLOWS[1], None): Counter(test=1),
+    (WORKFLOWS[1], None): Counter(test=3),
     (WORKFLOWS[2], None): Counter(test=6),
     (WORKFLOWS[3], None): Counter(build=1, test=2),
-    (WORKFLOWS[4], None): Counter(build=2, test=1),
+    (WORKFLOWS[4], None): Counter(build=2, test=3),
     (WORKFLOWS[5], None): Counter(test=3),
     (WORKFLOWS[6], None): Counter(test=1),
 }
@@ -92,7 +92,10 @@ BENCH_SMOKE_COMMANDS = (
 # The binaries root tests start through a nested Cargo `run -p` build first,
 # one package per command, so no test compiles them inside its own timeout.
 CORE_TESTS_COMMANDS = (
-    "cargo nextest run --locked --workspace --no-run",
+    # In this order and with this job limit: the largest test builds do not fit
+    # the runner's memory together.
+    "cargo nextest run --locked --workspace --bins --no-run\n"
+    "          cargo nextest run --locked --workspace --no-run --build-jobs 2\n",
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
