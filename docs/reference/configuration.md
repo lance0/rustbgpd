@@ -2554,6 +2554,12 @@ Dynamic peers:
   [`[global]`](#global))
 - count against `global.dynamic_neighbor_limit`, including idle peers kept
   for graceful restart retention
+- give way to a static neighbor at the same address. When a reload or a config
+  transaction adds one, or a rollback puts one back, the dynamic session ends,
+  its routes go, and the static neighbor starts with its own settings. A runtime
+  `disable` or graceful-shutdown drain set on the dynamic peer carries over.
+  `AddNeighbor` refuses the address with `ALREADY_EXISTS` while the dynamic peer
+  is connected
 
 | Field         | Type   | Required | Default | Description |
 |---------------|--------|----------|---------|-------------|

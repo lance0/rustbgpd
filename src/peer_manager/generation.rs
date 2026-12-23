@@ -141,6 +141,10 @@ struct AppliedEffects {
     reshape_priors: Option<Vec<PeerManagerNeighborConfig>>,
     removed: Vec<RemovedPeer>,
     added: Vec<PeerKey>,
+    /// Where a neighbor was added, or failed to be: a dynamic member there has
+    /// given way to it. The unwind has no session to restore a policy on; the
+    /// router connects again.
+    ended_members: BTreeSet<PeerKey>,
 }
 
 impl AppliedEffects {
@@ -504,7 +508,12 @@ impl PeerManager {
         if external_change {
             // Gate changes resync the still-registered writer before its
             // replacement. Hold both incarnations through apply or unwind.
-            holds.extend(resolved.replace.iter().map(|next| {
+            let replaced_members = resolved.add.iter().filter(|next| {
+                resolved
+                    .retiring
+                    .contains(&PeerKey::new(next.address, None))
+            });
+            holds.extend(resolved.replace.iter().chain(replaced_members).map(|next| {
                 rustbgpd_rib::PeerEndpoint::new(next.address, next.interface.as_deref())
             }));
         }
@@ -991,6 +1000,7 @@ impl PeerManager {
         // 6. Additions.
         for config in resolved.add {
             let peer = PeerKey::new(config.address, config.interface.clone());
+            applied.ended_members.insert(peer.clone());
             if let Err(error) = self.add_peer(config, false).await {
                 return self
                     .fail_reload_generation(applied, format!("add {peer}: {error}"), false)
@@ -1140,7 +1150,8 @@ impl PeerManager {
             let managed = self.peers.get(peer);
             match kind {
                 ReloadPeerActionKind::Add => {
-                    if managed.is_some() {
+                    // A dynamic member gives way to a static neighbor.
+                    if managed.is_some_and(|managed| !managed.is_dynamic) {
                         return Err(format!("peer {peer} to add is already managed"));
                     }
                     resolved.add.push(resolve(peer)?);
@@ -1201,10 +1212,13 @@ impl PeerManager {
             .collect();
         hot_groups.sort_unstable();
         for &name in &hot_groups {
-            resolved.hot.extend(
-                self.peer_group_hot_cohort(candidate, name, &[])
-                    .map_err(|error| error.to_string())?,
-            );
+            let cohort = self
+                .peer_group_hot_cohort(candidate, name, &[])
+                .map_err(|error| error.to_string())?;
+            // Not a member that an added neighbor is about to replace.
+            resolved.hot.extend(cohort.into_iter().filter(|(next, _)| {
+                !kinds.contains_key(&PeerKey::new(next.address, next.interface.clone()))
+            }));
         }
 
         // Skipping a policy install alone would leave the old session reading
@@ -1244,7 +1258,12 @@ impl PeerManager {
         for peer in live {
             let retiring = matches!(
                 kinds.get(peer),
-                Some(ReloadPeerActionKind::Replace | ReloadPeerActionKind::Remove)
+                Some(
+                    // An addition here ends the dynamic member at its address.
+                    ReloadPeerActionKind::Replace
+                        | ReloadPeerActionKind::Remove
+                        | ReloadPeerActionKind::Add
+                )
             );
             let managed = &self.peers[peer];
             let needs_pin =
@@ -1402,6 +1421,15 @@ impl PeerManager {
                 self.dynamic_peer_count,
                 self.dynamic_neighbor_limit,
             );
+        }
+        let ended = &applied.ended_members;
+        if let Some(priors) = &mut applied.policy_priors {
+            priors.retain(|prior| {
+                !ended.contains(&PeerKey::new(prior.address, prior.interface.clone()))
+            });
+        }
+        if let Some(dependents) = &mut applied.dataset_dependents {
+            dependents.retain(|dependent| !ended.contains(&dependent.peer));
         }
         let mut failures = Vec::new();
         for peer in applied.added.into_iter().rev() {

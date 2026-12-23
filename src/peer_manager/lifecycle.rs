@@ -523,6 +523,13 @@ pub(super) struct PreparedDelete {
     carry_retained: bool,
 }
 
+/// What an operator set on a dynamic member that a static neighbor replaces.
+/// It is about the neighbor at the address, so the static one takes it over.
+struct ReplacedMember {
+    disabled: bool,
+    drained: bool,
+}
+
 impl PreparedDelete {
     pub(super) fn peer(&self) -> &PeerKey {
         &self.peer
@@ -1857,10 +1864,16 @@ impl PeerManager {
         &mut self,
         mut config: PeerManagerNeighborConfig,
         sync_config_snapshot: bool,
-        enabled: bool,
+        mut enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
+        // First of all: neither the member's latches nor its presence may
+        // stand in for the static neighbor's own below.
+        if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
+            enabled &= !member.disabled;
+            config.restore_graceful_shutdown |= member.drained;
+        }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
@@ -4015,6 +4028,42 @@ impl PeerManager {
             removed.push(self.settle_peer_delete(settlement, shutdown, purged));
         }
         removed
+    }
+
+    /// End the live dynamic member at `peer`, where a static neighbor is
+    /// about to start: a static neighbor owns its address, so a connected
+    /// member cannot refuse it, and a rollback in particular. The member goes
+    /// as a deleted neighbor does, with its routes, latches and RIB identity,
+    /// and gives back its BFD session and its slot under the limit. `None`
+    /// when no member is live there.
+    async fn end_replaced_dynamic_member(&mut self, peer: &PeerKey) -> Option<ReplacedMember> {
+        if !self.peers.get(peer)?.is_dynamic {
+            return None;
+        }
+        // The session may have reported its end already, and the member then
+        // leaves by itself.
+        self.drain_ready_session_notifications(Some(peer)).await;
+        let held = self.explicit_enable_hold(peer).is_some();
+        let managed = self.peers.get(peer)?;
+        let member = ReplacedMember {
+            disabled: !managed.enabled && !held,
+            drained: managed.advertise_graceful_shutdown,
+        };
+        let slot = managed.transport_config.rib_peer.clone();
+        self.take_dormant_retained_dynamic(peer, slot);
+        let prepared = PreparedDelete {
+            peer: peer.clone(),
+            next_config: None,
+            purge_reset: false,
+            carry_retained: false,
+        };
+        let detached = self.detach_prepared(prepared, true, None).ok()?;
+        self.delete_detached_peers(vec![detached]).await;
+        self.release_dynamic_bfd(peer.address);
+        self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
+        self.refresh_dynamic_neighbor_capacity_metrics();
+        info!(%peer, "dynamic peer replaced by a static neighbor");
+        Some(member)
     }
 
     pub(super) async fn finish_stopped_peer_delete(&mut self, stopped: StoppedPeerDelete) {

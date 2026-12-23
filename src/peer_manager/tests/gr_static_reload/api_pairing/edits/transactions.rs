@@ -13,6 +13,7 @@ use rustbgpd_api::server::ConfigTransactionApplyError;
 mod disable_timeout;
 mod member_without_range;
 mod range_members;
+mod static_over_member;
 
 /// A daemon with one Established client.
 pub(super) struct Daemon {
@@ -245,7 +246,10 @@ pub(super) async fn persist(
         panic!("a transaction stages its candidate file");
     };
     staged.send(Ok(())).unwrap();
-    let reply = commit.await.expect("the transaction publishes its file");
+    // A transaction that fails before it publishes its file says why itself.
+    let Ok(reply) = commit.await else {
+        return;
+    };
     let _ = reply.send(if before_publish.await {
         ConfigPersistCommitOutcome::PublishedDurable
     } else {
