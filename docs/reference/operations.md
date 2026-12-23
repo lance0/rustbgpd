@@ -1940,6 +1940,36 @@ Multiple recovered panics use `task=Multiple` and `outcome=multiple_panics`;
 not claim causal order. An incomplete receipt instead reports the
 still-unaccounted task classes and count.
 
+### RPKI cache loses records
+
+A connected cache can lose a region's data. Routes that were `Invalid`
+can become `NotFound`, and a second cache can hide the loss in the merged
+VRP count. Compare `rbgp rpki caches` with the validator logs. Check that
+the caches use the same trust anchors and have completed their updates.
+
+- `RpkiCacheRecordDrop` fires when a cache loses **more than 2%** of its
+  records in one accepted full table or serial update. The daemon logs
+  the cache address and the previous and current counts once. The warning
+  clears when the count reaches at least 98% of the pre-drop count.
+- `RpkiCacheRecordDisagreement` names each cache with more than 10% fewer
+  records than the largest cache on the same daemon for five minutes.
+  It misses smaller differences, including a cache that never had a
+  region accounting for only 3% of the total.
+
+`rbgp doctor` checks both conditions from one metrics snapshot, without
+the five-minute wait. If you deliberately removed a trust anchor, the
+drop warning can persist while the cache keeps supplying the lower count.
+After verifying the change, restart rustbgpd during maintenance to set a
+new baseline. There is no manual reset. Expiry or flush also clears the
+baseline.
+
+Both checks count distinct IPv4 and IPv6 VRPs plus ASPA customer ASNs,
+not individual providers. Equal counts do not prove equal records. The
+first accepted set establishes a baseline. A disconnect or Cache Reset
+alone does not change it. Expiry or flush removes the counts; an
+accepted empty set counts as zero. These warnings do not
+change validation or keep withdrawn records.
+
 ### RPKI cache unreachable
 
 Each RTR client reconnects independently after a fixed `retry_interval`
@@ -2304,6 +2334,62 @@ paths separately. All capacity families are
 removed when the session goes down and republished from fresh actor state on
 reconnect; GR-retained RIB rows therefore never appear as live session usage.
 
+### Prefix limits far above real use
+
+A limit far above what a neighbor sends does not stop a leak. This happens when
+the number comes from PeeringDB, a peer group or a generator default rather
+than from the session. `rbgp neighbor prefix-limits` compares every finite
+inbound limit with the count it is enforced against, and suggests a lower one:
+
+```text
+$ rbgp neighbor prefix-limits
+Neighbor    Family        Counted   Count  Limit   Ratio  Suggested  Note
+192.0.2.11  ipv4_unicast  received    400  50000  125.0x        800  limit is more than 10 times the count
+192.0.2.12  ipv4_unicast  accepted      3    100   33.3x          -
+192.0.2.13  ipv4_unicast  accepted      -  50000       -          -  no suggestion: session is down
+```
+
+`Counted` is the limit's `stage`: `received` limits count routes before import
+policy, `accepted` limits after it. The command is read-only. Name a neighbor
+(`rbgp neighbor 192.0.2.11 prefix-limits`) to see only that one.
+
+The suggestion is twice the current count and at least 100 above it. It is
+shown only when it is below the limit; the command never suggests a higher
+limit, because a count close to its limit can be a leak. The factor of two is
+a rustbgpd choice. It uses one reading, so compare it with the neighbor's peak
+in `bgp_max_prefix_usage` before you lower a limit: under the default
+`shutdown` action, a limit below current usage tears the session down.
+
+A limit is high when it is more than ten times the count, with counts below
+100 treated as 100, so a limit of 1,000 or less is never high. In JSON the
+result is `status`, and `note` gives the reason in words:
+
+| `status` | Meaning | `suggested_limit` | In `rbgp doctor` |
+|---|---|---|---|
+| `ok` | The limit is not high | when below the limit | no |
+| `high` | The limit is high | yes | yes |
+| `few_routes` | The limit is high, but fewer than 10 routes are counted | yes | no |
+| `no_routes` | The session is up and no routes are counted | no | no |
+| `just_established` | The session has been up for less than 5 minutes | no | no |
+| `session_down` | The session is not Established; `count` is absent | no | no |
+| `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
+| `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
+
+The daemon reports the limit in force, not where it was set. A limit inherited
+from a peer group or taken from arouteserver's general limit is judged like any
+other.
+
+`--clients-yml` prints the suggestions as arouteserver `clients.yml` entries.
+Add the keys to the client's existing `max_prefix` block and keep its other
+keys: replacing the block drops a client's own `action` and `restart_after`. A
+client limit takes precedence over PeeringDB and the general limit.
+
+`count_rejected_routes` covers both address families, including one that has no
+limit in rustbgpd but gets one from PeeringDB or the general limit. A client
+whose IPv4 and IPv6 limits use different counting stages is therefore left out.
+Comments name every suggestion left out and why; the aggregate, other families
+and neighbors that are not route-server clients have no place in the file.
+
 ### SRv6 service route is visible but cannot be selected
 
 An accepted route with a semantically unusable applicable SRv6 Service TLV
@@ -2618,7 +2704,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
 | `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
-| `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
+| `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
@@ -2697,7 +2783,8 @@ control communities are unchanged move with the shared cohort under shared
 rules. `rs_control_member` counts each route-server member that the shared
 move hands to its own whole-table resync instead: one held by selection
 deferral, or one holding an exact-export refusal, while the moved routes
-carry RFC 7947 control communities. A held member whose admission proof was
+carry RFC 7947 control communities, or one left over after earlier members'
+control-tagged routes used up the turn's lookups. A held member whose admission proof was
 refused takes the paced per-member policy change instead. Each such handback
 counts once under `peer_limit`, `daemon_limit` or `allocation_failure`, even
 when other members move together. These decisions are separate from an earlier
@@ -3123,7 +3210,7 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Inbound connection drops, on accept or later while competing with an existing session, by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting), or `session_state_unknown` (the neighbor's existing session did not answer a state query in time and was kept). All seven series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
-| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down or after a family passed its ceiling; absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
+| `bgp_import_retained_routes{peer}` | IPv4 and IPv6 unicast routes the session keeps under [`retain_pre_policy`](configuration.md#keep-pre-policy-routes-retain_pre_policy), accepted or rejected by import policy. About 210 bytes each besides their attributes. 0 while the session is down; a family whose routes were dropped at its ceiling adds nothing. Absent while the setting is off, also when `[rpki] local_revalidation` keeps routes. |
 | `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
@@ -3160,14 +3247,14 @@ name it.
 | `bgp_rib_route_refresh_actor_duration_seconds{operation}` | Wall-clock RIB-actor time for accepted inbound Enhanced Route Refresh work. The closed `operation` label is `begin` (BoRR's full stale snapshot/count/gauge update), `eorr` (an active EoRR's complete stale sweep, recompute, distribution, and cleanup), or `timeout` (the same active finisher after expiry). Duplicate accepted BoRRs are counted; stale-session markers and EoRR/timeout markers without an active family are not. Uses the standard RIB actor duration buckets. |
 | `bgp_rib_outbound_registered_peers` | Global count of peers currently registered for outbound route distribution. It has no `peer` label and cannot identify an unregistered Established peer. Confirm a suspected gap with the peer's session state and `bgp_peer_update_group{peer}`: its series is absent when no outbound membership exists; absence can also persist while initial registration is deferred behind queued imports; there is no fixed maximum delay |
 | `bgp_rib_outbound_registration_pending_peers` | Established sessions the RIB holds a live-session record for but has not registered for outbound distribution: an initial registration deferred behind queued imports, or one that never completed. Counted from the session records rather than the deferral queue, so a registration lost from the queue stays counted. Unlabeled; sampled at most once per second. See [delayed outbound registration](#delayed-outbound-registration) |
-| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: import deferral is bounded only for a client whose table goes out in pages |
+| `bgp_rib_outbound_registration_pending_oldest_seconds` | Age in whole seconds of the oldest wait counted above, 0 when none. A wait starts at the session's `PeerUp`, or at a collision failback onto a survivor whose earlier registration had completed, and ends when the registration completes or the session goes down. It keeps rising while the actor is otherwise idle. An investigation signal, not a readiness condition: import deferral is bounded only for a client whose update group table is ready and goes out in pages |
 | `bgp_rib_outbound_registration_replaced_total{peer}` | `PeerUp` re-registrations that replaced a still-registered outbound sender for the same address — two sessions overlapped (collision window); the replacement resets the prior session's RIB state and keeps the superseded session live for failover; its `PeerDown` is matched by session identity. Also counts a replacement that registers before the retired session it names has ended; that session is not kept for failover |
 | `bgp_rib_stale_peer_down_ignored_total{peer}` | `PeerDown`/`PeerGracefulRestart` events discarded because their session id didn't match the registered session — a stale teardown from a superseded collision-loser session; the surviving session's state is untouched. Also counts a late `PeerDown`, delivered for an aborted session after its task ended, that finds no session registered while the peer's graceful-restart retention was created by a different session, and the same for any `PeerDown` from a session its replacement named as superseded |
 | `bgp_rib_stale_session_message_ignored_total{peer,kind}` | Session-scoped RIB messages discarded because they belong to a superseded session or a peer with no registered session. This includes route data and End-of-RIB or route-refresh begin/end/timeout markers from an unregistered peer whose routes are retained under Graceful Restart. A deferred `PeerUp` already owns ingress and remains accepted. `kind` labels: `routes`, `bgpls`, `vpn`, `labeled`, `rtc`, `eor`, `refresh`, `orf`, `policy_context`, `slow_peer`, `family_sendable`. These identify the combined unicast / FlowSpec / EVPN `RoutesReceived` envelope, the separate BGP-LS, VPN, labeled-unicast, and RT-Constrain route-message variants, End-of-RIB, route-refresh request / RFC 7313 BoRR/EoRR, RFC 5291 ORF push, peer-group policy identity, slow-peer state, and a family made sendable mid-session (IPv6 unicast unlocked by a reloaded `local_ipv6_nexthop`) respectively. The registered session's state is untouched |
 | `bgp_rib_outbound_registration_failover_total{peer}` | Outbound registrations handed to another live session for the same address after the active session's `PeerDown`/GR-down (the symmetric collision interleaving: the loser's `PeerUp` replaced the winner's registration before the loser went down). The exact nonzero, unambiguous survivor enters `awaiting_refresh`, is re-registered, receives the staged initial table without EoR, and is asked for an inbound ROUTE-REFRESH; matching post-failback BoRR/EoRR completes convergence |
 | `bgp_rib_dirty_resync_total{outcome}` | Dirty-peer resync timer outcomes: `still_dirty` when a tick leaves a dirty peer or another retry pending and the timer re-arms; `owing` when a tick leaves only owed private-family routes. A drain that ran out of time can resume between polls after queued updates get a turn. The RIB still polls every 10 ms for returned credit or channel capacity. A whole-family drain behind a live operation wakes when that operation completes. `cleared` means a tick drained the work, or the RIB loop noticed at the end of an iteration that a message handler such as session teardown drained it. A drain on a loop path that continues before that check is not counted, so a missing `cleared` does not prove that resync is stalled. Retries of a refused End-of-RIB marker and the paced release of markers after selection run on their own timers and record no outcome here. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_owing_fallback_total` | Peers that owed private-family routes and fell back to a whole-peer resync instead: the owed routes could not be sent for a reason other than a full channel or spent credit (a missing export encoder, EVPN recovery admission), or a gated update was refused for credit, or a receiver that fell behind (it stopped reading, or read more slowly than new routes replaced old ones) had more of the list of changed unicast, labeled-unicast, VPN or EVPN routes still to read than twice the family's peak plus 4,096 routes, where the peak is the most routes one pass accounted for while a receiver was owed the family: the family's table after the pass plus the routes the pass carried. That takes one to three tables' worth of prefixes the list has not held before (three after a selection release); one large withdrawal, a peer loss or a selection release does not reach that cap. Every receiver that far behind is counted and marked for resync after the pass, and the list is cut back to the cap there. Each such resync is one whole-table operation outside the receiver's credit, in one RIB turn that grows with the table; only the resync tick runs it, one receiver per unit, and no update pass does. A receiver with a live whole-table operation or a full channel waits at the ordinary retry interval. While receivers wait for it, the other receivers' drain steps still run on every tick, for about 25 ms per resync. A ROUTE-REFRESH from a receiver waiting for it is answered after the resync and the initial End-of-RIB, with its BoRR and EoRR. The recovery build is timed in `bgp_rib_outbound_eviction_recovery_seconds`. Expected to stay at 0 |
-| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table from 10,000 routes. An IPv4 or IPv6 unicast, labeled-unicast or VPN family, or EVPN, owed whole drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. Any other family (FlowSpec, BGP-LS, RT-Constrain) drains by one family-scoped diff once credit and channel capacity are available |
+| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table if that [goes out in pages](rib-lifecycle.md#session-comes-up). An IPv4 or IPv6 unicast, labeled-unicast or VPN family, or EVPN, owed whole drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. Any other family (FlowSpec, BGP-LS, RT-Constrain) drains by one family-scoped diff once credit and channel capacity are available |
 | `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
 | `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of an IPv4 or IPv6 unicast, labeled-unicast or VPN family, or of EVPN, owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
@@ -3374,7 +3461,7 @@ without a `reason` label encode the mechanism in the metric name.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `bgp_otc_routes_blocked_total{peer,reason}` | RFC 9234 Only-to-Customer route-leak blocks (ADR-0071). `reason` is `ingress_from_customer_rsclient` (OTC-tagged route arrived while we act as Provider / Route Server), `ingress_peer_mismatch` (lateral Peer session, OTC value is not the peer's ASN), `malformed_length` (OTC attribute undecodable; announcements dropped treat-as-withdraw style per RFC 7606), or `egress_to_upstream_via_otc` (post-policy route rejected before grouped/private Adj-RIB-Out commit toward a Provider / Peer / Route Server). Ingress remains per rejected UPDATE decision; egress increments once per transition of a peer/route identity into the blocked disposition, and permit, withdrawal, or session reset re-arms it. Export explain remains current decision truth; transport retains a defense-only check. |
+| `bgp_otc_routes_blocked_total{peer,reason}` | Only-to-Customer route-leak blocks (ADR-0071). `reason` is `ingress_from_customer_rsclient` (OTC-tagged route arrived while we act as Provider / Route Server), `ingress_peer_mismatch` (lateral Peer session, OTC value is not the peer's ASN), `ingress_rs_mismatch` (local RS-Client role, OTC value is not the route server's ASN), `malformed_length` (OTC attribute undecodable; announcements dropped treat-as-withdraw style per RFC 7606), or `egress_to_upstream_via_otc` (post-policy route rejected before grouped/private Adj-RIB-Out commit toward a Provider / Peer / Route Server). Ingress counts rejected unicast announcements; egress increments once per transition of a peer/route identity into the blocked disposition, and permit, withdrawal, or session reset re-arms it. Export explain remains current decision truth; transport retains a defense-only check. |
 | `bgp_next_hop_ownership_blocked_total{peer,reason}` | Strict-peer next-hop ownership unicast announcements rejected before import policy (ADR-0107). `reason` is `foreign_next_hop`, `unverified_link_local_companion`, or `unscoped_link_local`. Counts every rejected route identity, not only logged WARNs; the WARN schedule stays 1, 2, 4, 8, ... per reason per connection and reconnect re-arms it. Configured-peer deletion reaps the peer's series. |
 | `bgp_role_mismatch_total{peer,local_role,remote_role}` | OPENs refused with RFC 9234 Role Mismatch (NOTIFICATION 2/11). `local_role` is the configured Role, or `none`. `remote_role` is the first assigned Role in the OPEN (`provider`, `route_server`, `route_server_client`, `customer`, `peer`); `unrecognized` when the OPEN carries Role capabilities with only unassigned values (5-255) or a length other than 1, with the raw value in the warning log's `remote_role_raw` field; `none` when the OPEN carries no Role capability (a `strict_role` rejection). See [RFC notes](rfc-notes.md#rfc-9234--roles-and-only-to-customer). |
 | `bgp_as_path_loop_detected_total{peer}` | Announced NLRI rejected because our own ASN appears in the received `AS_PATH` (RFC 4271 §9.1.2), counted across every address family, including EVPN and FlowSpec. No `reason` label — the mechanism is the metric name; withdrawals in the same UPDATE are still processed |
@@ -3446,6 +3533,11 @@ editable Prometheus rule, not daemon configuration. Unlimited and disconnected
 scopes cannot fire because their limit series is absent. After a teardown,
 the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach and resolves
 10 minutes later; `BgpMaxPrefixLatched` holds while the peer stays latched.
+
+The shipped `BgpMaxPrefixLimitTooHigh` example alert applies the
+[high-limit test](#prefix-limits-far-above-real-use) to the highest usage of
+the last 30 days. Prometheus keeps 15 days by default; with a shorter retention
+the rule uses the samples it has.
 
 ### Event Streams
 
@@ -4172,6 +4264,8 @@ batches run between messages.
 |--------|-------------------|
 | `bgp_rpki_vrps{afi="ipv4"}` | IPv4 VRP entries loaded |
 | `bgp_rpki_vrps{afi="ipv6"}` | IPv6 VRP entries loaded |
+| `bgp_rpki_cache_records{cache,kind}` | Distinct retained `ipv4` VRPs, `ipv6` VRPs or `aspa` customers per cache (`IP:port`), before merging. Absent without an accepted contribution. |
+| `bgp_rpki_cache_record_drop{cache}` | `1` during a [large record loss](#rpki-cache-loses-records), otherwise `0` while the cache has an accepted contribution. |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective RTR expire per cache (`IP:port`): the cache-advertised expire after the RFC 8210 two-day maximum and the configured `max_expire_interval` ceiling. Set at client start and after every End of Data |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
@@ -4588,7 +4682,16 @@ the peer and each unbounded family with the keys that would bound it. A bound
 on one family does not satisfy the check for another. Static,
 API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients, down sessions, and stale snapshots
 are excluded; the check also requires the daemon's global ASN and peer
-configuration to be available. This advisory warning retains exit status 0.
+configuration to be available. It and the EVPN check below skip a daemon older
+than 0.79.0 that does not report limits by family. This advisory warning
+retains exit status 0.
+
+`peers.high_prefix_limits` is yellow when an inbound prefix limit is more than
+ten times the count it is enforced against, so a large route leak could stay
+under it. One check covers the daemon: its detail gives the number of such
+limits and names the three with the highest ratio. See
+[Prefix limits far above real use](#prefix-limits-far-above-real-use) for what
+is left out. This advisory warning retains exit status 0.
 
 `peer.<scoped-address>.evpn_prefix_bound` is yellow for an enabled iBGP
 neighbor or route-reflector client whose configuration (or negotiated session)
@@ -4679,6 +4782,8 @@ First-deploy checks (network probes are bounded to a 2s timeout; all are read-on
 | `bgp.listener` | Daemon up: compare configured endpoints with the startup binds in `GetGlobal`, then probe TCP. Older daemons report no binds: a successful connection only proves that something answers. Daemon down: test-bind each `[global].listen_addresses` entry on the listen port (`0.0.0.0` when the list is unset) and release it | A missing wildcard family is yellow. A missing explicit bind or failed local explicit-address probe is red. Remote CLI reachability failures are yellow. On a test-bind, an address not assigned on the host is red (the daemon exits at startup), `CAP_NET_BIND_SERVICE` is needed for ports below 1024, and port-in-use is yellow |
 | `rpki.vrp_table` | With configured caches and a reachable daemon, requires a nonzero complete IPv4 + IPv6 `bgp_rpki_vrps` snapshot and retained accepted complete End-of-Data readiness for every configured cache | yellow when the merged table is zero/missing/malformed/unavailable or a configured cache is not ready/missing from the readiness snapshot; this is retained readiness, not current RTR connectivity |
 | `rpki.cache.<addr>.session` | With configured caches and a reachable daemon, the daemon's `ListCaches` row for each `[rpki] cache_servers` entry | yellow when the RTR session is down (the detail says whether a contribution is still retained and its age), when the cache has no inventory row, or when `ListCaches` fails, for example because the token cannot read RPKI cache state |
+| `rpki.cache.<addr>.record_drop` | Per-cache loss warning from `bgp_rpki_cache_record_drop` | yellow while the count remains more than 2% below its pre-drop value |
+| `rpki.cache.<addr>.record_disagreement` | Sum of `bgp_rpki_cache_records` across all three kinds per configured cache | yellow for a cache more than 10% below the largest retained total |
 | `rpki.cache.<addr>.reachable_from_cli` | TCP connect from the `rbgp` process to each `[rpki] cache_servers` entry | yellow on failure because this is CLI-network-vantage evidence, not daemon-side connectivity; use `rpki.cache.<addr>.session` and `rpki.vrp_table` for the daemon's state |
 | `evpn.es.<interface>.auto_esi` | With a reachable daemon, the `evpn_es_auto_esi_state` series at 1 for each `esi = "auto-lacp"` segment in the effective config | yellow when the segment is not ready (the detail names the reason, such as `no_partner` or `down`), when no readiness is reported for it yet, or when the metrics snapshot is unavailable; a not-ready segment originates nothing and is absent from `rbgp evpn es list` |
 | `evpn.es.<interface>.core_isolation` | With `[evpn_core_isolation] enabled = true`, the `evpn_es_core_isolation_state` series at 1 for each bound segment in the effective config | yellow for `isolated`, `backstop_released`, `suppressed_no_peer` or `overridden`, when no state is reported yet, or when the metrics snapshot is unavailable; red for `action_failed`, `ownership_ambiguous` or `uplink_overlap`. The two failure states `action_failed` and `ownership_ambiguous` are reported for any interface even with the table disabled or the binding removed, because a failed release can leave a link down |
@@ -5032,7 +5137,8 @@ While a large unicast resend runs in pages, a ROUTE-REFRESH request from
 that peer waits for the resend to finish. This also applies to a resend
 after a graceful shutdown toggle. As during a paged initial table, the
 RIB can refuse `replay-out` even when the writer has room. Retry
-`replay-out` after the resend; the peer need not repeat its request.
+`replay-out` after the resend. The peer does not have to repeat its
+ROUTE-REFRESH.
 
 ### Replay outbound unicast with a completion boundary
 
@@ -5198,7 +5304,7 @@ and RPKI/ASPA validation states at rejection time:
 | Reason | Meaning / detail field |
 |---|---|
 | `policy_reject` | The import chain denied it (detail: `policy:term` when a named `.rpol` term decided, otherwise the matched policy name; anonymous policies remain empty). The field is bounded to 64 bytes. The row's RPKI/ASPA columns show whether validation drove the deny. Follow up with `rbgp policy explain` on the prefix for the full statement trace. |
-| `otc_route_leak` | RFC 9234 Only-to-Customer ingress drop (detail: the canonical OTC sub-reason, e.g. `ingress_from_customer_rsclient`). |
+| `otc_route_leak` | Only-to-Customer ingress drop. Detail: `ingress_from_customer_rsclient`, `ingress_peer_mismatch`, or `ingress_rs_mismatch` (a route server sent OTC with another ASN). |
 | `next_hop_ownership` | Strict-peer next-hop ownership gate, RFC 7948 §4.8 / ADR-0107 (detail: e.g. `foreign_next_hop`; the next-hop column shows the violating value). |
 | `as_path_loop` | Our ASN in the received AS_PATH (RFC 4271 §9.1.2). |
 | `rr_loop` | Reflection loop, RFC 4456 §8 (detail: `originator_id` or `cluster_list`). |

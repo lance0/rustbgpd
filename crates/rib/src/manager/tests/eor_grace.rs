@@ -1197,14 +1197,13 @@ async fn deadline_release_names_the_controllers_that_never_signalled() {
     tokio::time::advance(LONG_WINDOW).await;
 
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = CaptureSubscriber {
+    let capture = CaptureSubscriber {
         level: tracing::Level::WARN,
         events: Arc::clone(&captured),
-    };
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        manager.expire_eor_holds(tokio::time::Instant::now());
-    });
+    }
+    .scoped();
+    manager.expire_eor_holds(tokio::time::Instant::now());
+    drop(capture);
     assert_eq!(rx.try_recv().unwrap().end_of_rib, vec![V4]);
     assert!((eor_count(&metrics, UPSTREAM) - 1.0).abs() < f64::EPSILON);
     assert!(released_count(&metrics, UPSTREAM, "replay_complete") < 0.5);
@@ -1275,14 +1274,13 @@ async fn a_signal_after_the_deadline_does_not_claim_the_release() {
     assert!(released_count(&metrics, UPSTREAM, "replay_complete") < 0.5);
 
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = CaptureSubscriber {
+    let capture = CaptureSubscriber {
         level: tracing::Level::WARN,
         events: Arc::clone(&captured),
-    };
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        manager.expire_eor_holds(tokio::time::Instant::now());
-    });
+    }
+    .scoped();
+    manager.expire_eor_holds(tokio::time::Instant::now());
+    drop(capture);
     assert_eq!(rx.try_recv().unwrap().end_of_rib, vec![V4]);
     assert!((eor_count(&metrics, UPSTREAM) - 1.0).abs() < f64::EPSILON);
     let events = captured.lock().unwrap();
@@ -1318,14 +1316,13 @@ async fn a_late_signal_is_named_by_the_window_it_missed() {
     assert_no_eor(&mut short, "the expired window, released by the signal");
 
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = CaptureSubscriber {
+    let capture = CaptureSubscriber {
         level: tracing::Level::WARN,
         events: Arc::clone(&captured),
-    };
-    tracing::subscriber::with_default(subscriber, || {
-        tracing::callsite::rebuild_interest_cache();
-        manager.expire_eor_holds(start + WINDOW);
-    });
+    }
+    .scoped();
+    manager.expire_eor_holds(start + WINDOW);
+    drop(capture);
     assert_eq!(short.try_recv().unwrap().end_of_rib, vec![V4]);
     assert!((eor_count(&metrics, UPSTREAM) - 1.0).abs() < f64::EPSILON);
     assert!((released_count(&metrics, CLIENT, "replay_complete") - 1.0).abs() < f64::EPSILON);
