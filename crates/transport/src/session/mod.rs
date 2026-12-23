@@ -931,6 +931,9 @@ struct ImportAllowance {
     /// The deadline passed before all kept routes were done. Nothing more is
     /// allowed until they are, whatever changes.
     expired: bool,
+    /// The action alone changed to `"shutdown"` after the last import policy.
+    /// The path limit then also covers paths that the peer owes again.
+    stops: bool,
 }
 
 type PrefixBounds = [usize; MaxPrefixScope::ALL.len()];
@@ -948,6 +951,7 @@ impl ImportAllowance {
             deadline: expires.deadline(),
             expires,
             expired: false,
+            stops: false,
         }
     }
 
@@ -2068,6 +2072,7 @@ impl PeerSession {
     /// Every kept route has its result: the limits apply as configured. Only
     /// routes the peer was asked to send again may still drain.
     async fn settle_import_allowance(&mut self) {
+        let awaits_peer = !self.import_allowance.as_ref().is_some_and(|a| a.stops);
         if let Some(allowance) = &mut self.import_allowance {
             allowance.held = None;
             allowance.expired = false;
@@ -2079,13 +2084,13 @@ impl PeerSession {
             }
         }
         // For a change since then, which gets what is left of the time.
-        if (self.over_accepted_limit() || self.over_path_limit(true).is_some())
+        if (self.over_accepted_limit() || self.over_path_limit(awaits_peer).is_some())
             && self.hold_limits_for_replay()
         {
             return;
         }
         self.reduce_import_replay_excess(None);
-        self.enforce_limits_after_replay(true).await;
+        self.enforce_limits_after_replay(awaits_peer).await;
     }
 
     async fn enforce_limits_after_replay(&mut self, awaits_peer: bool) {
@@ -2100,11 +2105,13 @@ impl PeerSession {
     /// also covers the paths over the path limit that the one before let in or
     /// kept waiting, once a replay in progress is done.
     async fn enforce_path_limit_now(&mut self) {
-        if !self.holds_import_limits()
-            && self.over_path_limit(false).is_some()
-            && !self.hold_limits_for_replay()
-        {
+        if self.over_path_limit(false).is_none() {
+            return;
+        }
+        if !self.holds_import_limits() && !self.hold_limits_for_replay() {
             self.enforce_path_limit(false).await;
+        } else if let Some(allowance) = &mut self.import_allowance {
+            allowance.stops = true;
         }
     }
 

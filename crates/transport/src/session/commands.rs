@@ -284,7 +284,10 @@ impl PeerSession {
 
     /// A changed install on an Established session owes a replay on this
     /// connection for every family the peer can actually be asked about.
-    fn record_import_refresh_debt(&self) {
+    fn record_import_refresh_debt(&mut self) {
+        if let Some(allowance) = &mut self.import_allowance {
+            allowance.stops = false;
+        }
         self.gr_retained_connection.arm_import_replay_debt(
             self.negotiated_families()
                 .iter()
