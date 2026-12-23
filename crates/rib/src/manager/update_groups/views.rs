@@ -627,7 +627,7 @@ impl RibManager {
         // substituted lane slot carries the group's one permit label.
         debug_assert!(!group.per_client_best || group.export_chain.is_none());
         let permits = group.unicast_permit_count(peer, None);
-        let mut rows = Vec::with_capacity(1 + group.single_best_denials.labels.len());
+        let mut rows = Vec::with_capacity(1 + group.denial_counts.labels.len());
         if permits != 0 {
             rows.push((
                 group.permit_policy_label.as_deref().map(str::to_owned),
@@ -644,9 +644,7 @@ impl RibManager {
                 "replay permit synthesis diverged from the adv(m) walk"
             );
         }
-        group
-            .single_best_denials
-            .extend_counter_rows(peer, &mut rows);
+        group.denial_counts.extend_counter_rows(peer, &mut rows);
         self.bump_export_counters(peer, &rows);
     }
 

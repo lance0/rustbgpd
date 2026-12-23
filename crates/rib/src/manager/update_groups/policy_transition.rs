@@ -45,7 +45,7 @@ enum InventoryEntry {
 }
 
 /// The change at one member's own slot, where the shared delta excludes it.
-enum OwnSlot<'a> {
+pub(super) enum OwnSlot<'a> {
     Same,
     /// The lane entry goes out unmodified.
     Announce(&'a RunnerUp),
@@ -55,25 +55,25 @@ enum OwnSlot<'a> {
 }
 
 /// What one destination row contributes to a shared policy move.
-struct BatchedRow<'a> {
+pub(super) struct BatchedRow<'a> {
     /// The source group stages the key too.
-    matched: bool,
+    pub(super) matched: bool,
     /// The row rides the shared delta, with `next_hop`.
-    changed: bool,
-    next_hop: Option<NextHopAction>,
+    pub(super) changed: bool,
+    pub(super) next_hop: Option<NextHopAction>,
     /// The ranked fallback list, or the entry it starts from, changed.
-    fallback_changed: bool,
+    pub(super) fallback_changed: bool,
     /// The slot of the row's own source.
-    own: OwnSlot<'a>,
+    pub(super) own: OwnSlot<'a>,
 }
 
 /// The one rule for a row of a shared policy move, read from the two tables
 /// alone, so that a walk may take rows in any order and take a row again.
-struct BatchedRowRule<'a> {
-    source: &'a GroupRibOut,
-    destination: &'a GroupRibOut,
-    rs_asns: &'a [u32],
-    rs_control: &'a dyn Fn(PeerId) -> Option<(u32, u32)>,
+pub(super) struct BatchedRowRule<'a> {
+    pub(super) source: &'a GroupRibOut,
+    pub(super) destination: &'a GroupRibOut,
+    pub(super) rs_asns: &'a [u32],
+    pub(super) rs_control: &'a dyn Fn(PeerId) -> Option<(u32, u32)>,
 }
 
 impl<'a> BatchedRowRule<'a> {
@@ -105,7 +105,7 @@ impl<'a> BatchedRowRule<'a> {
     }
 
     /// The control rule of a changed row, `0` for an untagged one.
-    fn class(&self, route: &Route, classes: &mut RuleClasses) -> u32 {
+    pub(super) fn class(&self, route: &Route, classes: &mut RuleClasses) -> u32 {
         let control = self
             .destination
             .source_control((route.prefix, route.path_id));
@@ -116,7 +116,7 @@ impl<'a> BatchedRowRule<'a> {
     /// Compare the destination's `route` with the source's row at its key,
     /// or refuse the shared move. A caller that already found a changed
     /// fallback list passes `fallback_known` to skip that comparison.
-    fn row(
+    pub(super) fn row(
         &self,
         route: &Route,
         fallback_known: bool,
@@ -770,7 +770,10 @@ pub(super) fn retire_inventory_vec<T>(items: &mut Vec<T>, budget: &mut usize) ->
 /// entries. Hashbrown drops such a table by freeing its allocation, without
 /// iterating or clearing buckets. Only the fixed shard headers are inspected
 /// here, even when a mostly empty shard retains a large allocation.
-fn retire_plain_shards<K: Copy, V: Copy>(map: &mut ShardedMap<K, V>, budget: &mut usize) -> bool {
+pub(super) fn retire_plain_shards<K: Copy, V: Copy>(
+    map: &mut ShardedMap<K, V>,
+    budget: &mut usize,
+) -> bool {
     for shard in map.shards_mut() {
         if shard.allocation_size() == 0 {
             continue;
@@ -1763,7 +1766,7 @@ impl RibManager {
             return true;
         }
         let own: u64 = group
-            .single_best_denials
+            .denial_counts
             .labels
             .values()
             .filter_map(|(_, sources)| sources.get(&peer))
@@ -1813,9 +1816,7 @@ impl RibManager {
         if group.policy_filtered.is_empty() {
             self.clear_policy_filtered_routes_for_peer(peer);
         } else {
-            group
-                .single_best_denials
-                .extend_counter_rows(peer, &mut rows);
+            group.denial_counts.extend_counter_rows(peer, &mut rows);
             if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
                 // The verified OLD history contains no newly denied key.
                 // Remove only releases; insertions use the usual event publisher.

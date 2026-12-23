@@ -122,11 +122,11 @@ impl ExactSizeIterator for RetiringDenials {}
 /// Initial replay counts the group's current denials at enrollment, before
 /// a live change can replace a denial whose prefix has not been replayed.
 #[derive(Default)]
-pub(super) struct SingleBestDenials {
+pub(super) struct DenialCounts {
     pub(super) labels: BTreeMap<Option<PolicyLabel>, (u64, BTreeMap<PeerId, u64>)>,
 }
 
-impl SingleBestDenials {
+impl DenialCounts {
     pub(super) fn extend_counter_rows(
         &self,
         peer: PeerId,

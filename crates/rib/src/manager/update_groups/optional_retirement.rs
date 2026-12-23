@@ -401,9 +401,7 @@ impl OptionalGroupRetirement {
         // The single-best stager replaces each prefix's entire denial map
         // with at most one (source, path ID) and its Arc<str> policy label.
         let retire = |denials| {
-            self.group
-                .single_best_denials
-                .retire_prefix(denials, checkpoint);
+            self.group.denial_counts.retire_prefix(denials, checkpoint);
         };
         let denials_retired = match &mut self.group.policy_filtered {
             PolicyRows::Sharded(map) => self.denials.drain(map, budget, retire),

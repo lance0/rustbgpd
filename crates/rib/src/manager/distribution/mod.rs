@@ -10784,13 +10784,15 @@ impl RibManager {
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
         let mut paged_build = false;
+        let mut comparison = None;
         let mut adopted_prepared = false;
         if !destination_owned {
             if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
-            if let Some(table) = self.take_authoritative_destination(destination) {
+            if let Some((table, compared)) = self.take_authoritative_destination(destination) {
                 paged_build = true;
+                comparison = compared;
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -10818,6 +10820,11 @@ impl RibManager {
             .collect();
         rs_asns.sort_unstable();
         rs_asns.dedup();
+        // A paged reload brings the move that its pages compared.
+        let compared = comparison.and_then(|comparison| {
+            let pair = (source, destination);
+            self.finish_reload_comparison(comparison, pair, members, &mut rs_asns)
+        });
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
                 self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
@@ -10840,25 +10847,28 @@ impl RibManager {
             // (ADR-0126 Decision 5). A role-bearing route-server fleet
             // with no OTC-attributed routes — the rendered default —
             // shares normally.
-            match Self::batched_transition_inventory(
-                source_group,
-                destination_group,
-                &rs_asns,
-                &|peer| self.rs_control_context(peer),
-                speculative,
-                |prefix| {
-                    if destination_existed && self.loc_rib.get(&prefix).is_none() {
-                        filtered_scope.insert(prefix);
-                    }
-                },
-                &mut |force| {
-                    if force {
-                        self.replacement_checkpoint(true);
-                    } else {
-                        self.replacement_checkpoint_at("shared_inventory", false);
-                    }
-                },
-            ) {
+            let walked = compared.unwrap_or_else(|| {
+                Self::batched_transition_inventory(
+                    source_group,
+                    destination_group,
+                    &rs_asns,
+                    &|peer| self.rs_control_context(peer),
+                    speculative,
+                    |prefix| {
+                        if destination_existed && self.loc_rib.get(&prefix).is_none() {
+                            filtered_scope.insert(prefix);
+                        }
+                    },
+                    &mut |force| {
+                        if force {
+                            self.replacement_checkpoint(true);
+                        } else {
+                            self.replacement_checkpoint_at("shared_inventory", false);
+                        }
+                    },
+                )
+            });
+            match walked {
                 Ok(inventory) => inventory,
                 Err((cause, scratch)) => {
                     self.note_authoritative_cohort_refusal(cause);
@@ -10881,6 +10891,12 @@ impl RibManager {
                 }
             }
         };
+        if paged_build {
+            let group = self.group_ribs.get_mut(&destination);
+            group
+                .expect("ensured destination")
+                .stop_private_denial_counts();
+        }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
             let readiness = &self.replacement_readiness;

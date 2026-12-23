@@ -1438,7 +1438,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   started, which can be lower than the routes it has since been sent, and
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
-  the destination. Inventory comparison, membership changes and outbound
+  the destination. Each page also compares the rows it built with the old
+  table, and one page of rows that input changed in the old table since. The
+  commit starts only once both are used up, and takes the finished comparison
+  without reading the tables
+  ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
+  If the comparison no longer fits the tables, one turn compares them again
+  and counts the cause under `reload_build`. Membership changes and outbound
   commit still run in one shared turn. In that turn the RIB also updates
   each client's record of denied routes. The work grows with the number
   of clients times the number of changed denials per client. With 2,048

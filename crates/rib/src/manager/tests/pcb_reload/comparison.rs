@@ -1,0 +1,159 @@
+//! The old and new tables of a reload, compared while the new one is built.
+//! Every move that a test commits this way is also checked against the walk
+//! of both tables that it replaces.
+use super::*;
+use crate::loc_rib::TEST_PAGE_ROWS;
+use crate::manager::slice_timing::{checkpoint_count, group_work};
+
+fn compared() -> [usize; 2] {
+    ["reload_compared_rows", "reload_old_slots"]
+        .map(|stage| group_work().get(stage).copied().unwrap_or(0))
+}
+
+/// The path of `source` for row `i`, best from the lowest source on.
+fn path(i: u16, source: u8, med: u32) -> Route {
+    let pref = 400 - 50 * u32::from(source);
+    let mut route = make_route_with_lp(prefix(i), source_address(source), pref);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        attrs.push(PathAttribute::Med(med));
+    });
+    route
+}
+
+fn send(exchange: &mut Exchange, source: u8, rows: std::ops::Range<u16>, med: u32) {
+    let routes = rows.map(|i| path(i, source, med)).collect();
+    let peer = peer_v4(source_address(source));
+    let update = test_routes_received(peer, routes);
+    exchange.manager.handle_update(update);
+    drain_route_chunks(&mut exchange.manager);
+}
+
+/// `clients` and a paged reload of all of them that has not staged a row.
+fn reloading(
+    clients: u8,
+    rows: u16,
+) -> (
+    Exchange,
+    oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>,
+) {
+    let ids: Vec<u8> = (1..=clients).collect();
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &ids, PER_CLIENT_BEST);
+    for source in 1..=3 {
+        send(&mut exchange, source, 0..rows, 0);
+        exchange.read();
+    }
+    let manager = &mut exchange.manager;
+    manager.first_group_build_min_routes = 1;
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&exchange.members, &community_chain(NEW)),
+        reply,
+    });
+    assert!(manager.first_group_build.is_some());
+    (exchange, response)
+}
+
+fn finish(exchange: &mut Exchange) {
+    while exchange.manager.first_group_build.is_some() {
+        exchange.manager.advance_first_group_build();
+    }
+    exchange.read();
+}
+
+/// The best path's own source holds the second one. A change that only it
+/// sees, on rows that were compared already, still reaches it.
+#[test]
+fn a_second_path_that_changes_between_pages_reaches_its_client() {
+    TEST_PAGE_ROWS.set(256);
+    let (mut exchange, mut response) = reloading(3, 2048);
+    for med in 1..=12 {
+        exchange.manager.advance_first_group_build();
+        send(&mut exchange, 2, 0..200, med);
+    }
+    assert!(exchange.manager.first_group_build.is_some());
+    // The last path of client 1 is gone, and another gets the third best.
+    let mut gone = test_routes_received(peer_v4(source_address(2)), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.extend((0..50).map(|i| (Prefix::V4(prefix(i)), 0)));
+    exchange.manager.handle_update(gone);
+    drain_route_chunks(&mut exchange.manager);
+    finish(&mut exchange);
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert_paced_fallbacks(&exchange.manager.metrics, &[]);
+    assert_eq!(exchange.wire[0].len(), 2048);
+    for i in 0..2048 {
+        let (source, attributes, _) = &exchange.wire[0][&(Prefix::V4(prefix(i)), 0)];
+        let (expected, med) = match i {
+            0..50 => (3, 0),
+            50..200 => (2, 12),
+            _ => (2, 0),
+        };
+        assert_eq!(*source, peer_v4(source_address(expected)), "row {i}");
+        assert!(attributes.contains(&PathAttribute::Med(med)), "row {i}");
+        let communities = |attr: &PathAttribute| matches!(attr, PathAttribute::Communities(tags) if tags.contains(&NEW));
+        assert!(attributes.iter().any(communities), "row {i}");
+    }
+}
+
+/// Input keeps writing to the old table for as long as its clients stay on
+/// it. An abandoned build must not leave it a log that nobody reads.
+#[test]
+fn an_abandoned_comparison_leaves_no_log_behind() {
+    TEST_PAGE_ROWS.set(256);
+    for turns in [0, 1, 5] {
+        let (mut exchange, mut response) = reloading(3, 2048);
+        let old = exchange.manager.grouped_member_of(exchange.members[0]);
+        let old = old.unwrap();
+        for _ in 0..turns {
+            exchange.manager.advance_first_group_build();
+        }
+        assert!(exchange.manager.group_ribs[&old].inventory_log.is_some());
+        exchange.manager.vrp_table = Some(Arc::new(rustbgpd_rpki::VrpTable::new(vec![])));
+        while exchange.manager.first_group_retiring_slots().is_none() {
+            assert!(exchange.manager.group_ribs[&old].inventory_log.is_some());
+            exchange.manager.advance_first_group_build();
+        }
+        assert!(exchange.manager.group_ribs[&old].inventory_log.is_none());
+        finish(&mut exchange);
+        assert!(response.try_recv().unwrap().is_ok());
+        assert_paced_fallbacks_where(
+            &exchange.manager.metrics,
+            |job| job == "reload_build",
+            &[("reload_build", "source_changed", 1.0)],
+        );
+    }
+}
+
+/// The turn that moves the clients compares its own last page and nothing
+/// again. No turn compares more than one page of staged rows, one of changed
+/// rows and one of the old table, however many clients move.
+#[test]
+fn every_row_is_compared_once_in_its_page() {
+    const ROWS: u16 = 8192;
+    let work = [8, 32].map(|clients| {
+        let (mut exchange, mut response) = reloading(clients, ROWS);
+        let manager = &mut exchange.manager;
+        let (mut most, mut last) = (0, [0; 2]);
+        let start = compared();
+        while manager.first_group_build.is_some() {
+            let (before, visits) = (compared(), checkpoint_count());
+            manager.advance_first_group_build();
+            let after = compared();
+            last = [after[0] - before[0], after[1] - before[1]];
+            assert!(last[0] <= 2 * 1024 && last[1] <= 1024, "{last:?}");
+            if manager.first_group_build.is_some() {
+                most = most.max(checkpoint_count() - visits);
+            }
+        }
+        assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        eprintln!("clients={clients} longest page={most} last turn={last:?}");
+        assert!(last[0] <= 1024, "{last:?}");
+        assert!(most <= 8192, "{most}");
+        let total = compared();
+        [total[0] - start[0], total[1] - start[1], most]
+    });
+    assert_eq!(work[0], work[1]);
+    assert_eq!(work[0][0], usize::from(ROWS));
+}
