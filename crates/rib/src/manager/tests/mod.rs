@@ -28,6 +28,40 @@ use crate::update::{
     EffectiveDistributionMode, PageSource, RibRowsPage, RouteQueryScope, route_query_key,
 };
 
+fn local_route(prefix: Prefix, local_pref: u32) -> Route {
+    let mut route = match prefix {
+        Prefix::V4(v4) => make_route(v4, Ipv4Addr::UNSPECIFIED),
+        Prefix::V6(v6) => make_v6_route(v6, Ipv6Addr::UNSPECIFIED),
+    };
+    set_peer(&mut route, PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(local_pref),
+    ]);
+    route
+}
+
+fn inject_local(manager: &mut RibManager, route: Route) {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    response.try_recv().unwrap().unwrap();
+}
+
+fn withdraw_local(manager: &mut RibManager, prefix: Prefix) {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix,
+        path_id: 0,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(response.try_recv().unwrap().unwrap().removed);
+}
+
 // The OPEN metadata and PeerUp in the order emitted by PeerSession.
 fn reconnect_registration(peer: PeerId, session_id: u64, up: RibUpdate) -> [RibUpdate; 9] {
     let encoder = exportability::MockExactExportEncoder::accepting(1);
