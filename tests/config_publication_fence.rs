@@ -134,6 +134,17 @@ principal = "rustbgpd://operator/publication-fence"
     let sock_path = runtime.join("grpc.sock");
     support::wait_until_grpc_socket_accepts(&sock_path, &mut daemon.0);
     let sock = format!("unix://{}", sock_path.display());
+    // gRPC serves before the daemon accepts changes.
+    wait_for(
+        "the ready line",
+        Duration::from_secs(30),
+        &mut daemon,
+        || {
+            std::fs::read_to_string(root.join("rustbgpd.log"))
+                .unwrap()
+                .contains("rustbgpd ready:")
+        },
+    );
 
     let plan = rbgp(
         &sock,

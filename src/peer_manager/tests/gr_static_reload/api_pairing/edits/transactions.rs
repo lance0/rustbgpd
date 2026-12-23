@@ -81,7 +81,7 @@ impl Daemon {
             .await
     }
 
-    async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
+    pub(super) async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
         let (reply, plan) = oneshot::channel();
         let command = PeerManagerCommand::PlanConfigTransaction {
             candidate_toml: candidate_toml.to_owned(),
@@ -493,6 +493,73 @@ async fn every_edit_can_be_aborted_beside_a_member_of_a_replaced_range() {
 #[tokio::test]
 async fn every_edit_can_be_aborted_beside_a_member_of_a_removed_range() {
     Box::pin(abort_every_edit(None)).await;
+}
+
+/// An abort restores the gate, not the routes it saw before the trial.
+#[tokio::test]
+async fn an_aborted_gate_edit_observes_a_route_injected_during_the_trial() {
+    let mut config = gated_group_with(&format!(
+        "[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\npeer_group = \"edge\""
+    ));
+    let (f, _socket) = Box::pin(client(&config)).await;
+    let mut daemon = run(f);
+    daemon.rib_tx.send(from_observer(target())).await.unwrap();
+    config
+        .policy
+        .conditional_advertisements
+        .get_mut("backup")
+        .unwrap()
+        .advertise_if = crate::config::ConditionalAdvertiseIf::Absent;
+    let result = daemon
+        .apply(&config, "trial", async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    // The session is established. Let the RIB's resync tick run on
+    // virtual time when the watched prefix appears or disappears.
+    tokio::time::pause();
+    daemon.sends(1, &"the condition is absent").await;
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(172, 20, 0, 0), 16));
+    let route = route_from_peer(
+        prefix,
+        "10.0.0.4".parse().unwrap(),
+        rustbgpd_rib::RouteOrigin::Local,
+        0,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    );
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::InjectRoute { route, reply })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the trial suppresses both routes").await;
+    daemon.abort("trial").await.unwrap();
+    daemon
+        .sends(2, &"the restored gate sees the local route")
+        .await;
+
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::WithdrawInjected {
+            prefix,
+            path_id: 0,
+            allow_missing: false,
+            owner: String::new(),
+            override_owner: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the condition disappeared").await;
+    daemon.stop();
 }
 
 fn static_config(hold_time: u16) -> Config {

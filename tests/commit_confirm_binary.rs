@@ -154,12 +154,14 @@ fn actual_binary_rejects_retired_config_from_file_aliases() {
     }
 }
 
+/// gRPC serves before the daemon accepts changes, so wait for its ready line.
 fn wait_until_serving(grpc_addr: &str, daemon: &mut Daemon) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if rbgp(grpc_addr, &["--json", "config", "status"])
             .status
             .success()
+            && daemon.stderr().contains("rustbgpd ready:")
         {
             return;
         }

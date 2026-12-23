@@ -6,6 +6,8 @@ use rustbgpd_api::peer_types::{
     OwnedNeighborMutationOutcome, PeerLifecycleError, PresenceAwareNeighborCreate, RemoteAsnMode,
 };
 
+#[cfg(target_os = "linux")]
+mod run_walk;
 mod transactions;
 mod walk;
 

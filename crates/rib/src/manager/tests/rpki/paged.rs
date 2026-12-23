@@ -125,6 +125,43 @@ fn retained_add_paths_change_together_before_selection() {
 }
 
 #[test]
+fn a_refresh_ending_during_validation_keeps_only_the_repeated_path() {
+    let mut m = baseline();
+    let peer = peer_v4(A);
+    let mut repeated = row(A, vec![64512, 65002]);
+    let key = repeated.prefix;
+    repeated.path_id = 7;
+    routes(&mut m, A, vec![repeated.clone()]);
+    assert_eq!(m.loc_rib.get(&key).unwrap().path_id, 0);
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    pending(&mut m);
+    routes(&mut m, A, vec![repeated]);
+    assert!(m.validation_walk.is_some());
+    assert_eq!(
+        m.ribs[&peer].get(&key, 7).unwrap().validation_state,
+        RpkiValidation::Valid
+    );
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    while m.advance_validation_walk() {}
+    assert!(m.ribs[&peer].get(&key, 0).is_none());
+    let best = m.loc_rib.get(&key).unwrap();
+    assert_eq!(
+        (best.path_id, best.validation_state),
+        (7, RpkiValidation::Valid)
+    );
+}
+
+#[test]
 fn changed_loser_reaches_the_first_group_candidate_journal() {
     let mut m = baseline();
     let loser = row(B, vec![64512, 65001, 65002]);
