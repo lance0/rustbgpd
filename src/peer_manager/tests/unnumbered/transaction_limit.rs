@@ -785,3 +785,40 @@ async fn an_undone_edit_ends_only_its_own_ports_countdown() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// An operator's disable waits with its neighbor for discovery to start, after
+/// an abort. A second trial that sets `admin_down` is undone: the disable
+/// stays, whether the neighbor gets an address during that trial or after it.
+#[tokio::test]
+async fn a_waiting_disable_survives_a_second_undone_admin_down() {
+    let down = config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 100\nmax_prefix_restart_seconds = 60\nadmin_down = true\n",
+    ));
+    for bound_during in [false, true] {
+        let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+        h.reload(timed()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        hold(&mut h, &swp1_key(2), "operator").await;
+        let trial = begin(&mut h, config_with("")).await;
+        h.mgr.unnumbered_runtime.spawn = Box::new(|_, _| Err("injected".into()));
+        undo(&mut h, timed(), trial).await;
+        assert!(h.mgr.unnumbered.is_none());
+        let discard = Publication::Discard(trial);
+        (h.mgr.configured_owner_publication(discard).await).unwrap();
+
+        let trial = begin(&mut h, down.clone()).await;
+        if !bound_during {
+            undo(&mut h, timed(), trial).await;
+        }
+        let _launched = recording_launcher(&mut h.mgr);
+        h.mgr.unnumbered_retry_due();
+        h.reconcile().await;
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        if bound_during {
+            undo(&mut h, timed(), trial).await;
+        }
+        let peer = &h.mgr.peers[&swp1_key(3)];
+        assert!(!peer.enabled && peer.admin_down.is_none(), "{bound_during}");
+    }
+}

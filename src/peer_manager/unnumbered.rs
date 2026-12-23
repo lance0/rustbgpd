@@ -1134,8 +1134,11 @@ impl PeerManager {
     /// a latch nor `admin_down` alone holds them.
     pub(super) fn operator_disabled_unbound_ports(&self) -> impl Iterator<Item = &str> {
         let ports = self.unnumbered.iter().flat_map(|u| u.ports.iter());
-        ports.filter_map(|(name, port)| {
-            let held = port.held.as_ref()?;
+        let ports = ports.map(|(name, port)| (name, &port.held));
+        let waiting = self.unnumbered_runtime.trial_deleted.iter();
+        let waiting = waiting.map(|(name, port)| (name, &port.held));
+        ports.chain(waiting).filter_map(|(name, held)| {
+            let held = held.as_ref()?;
             let configured_down = held.config_admin_down || held.adopted_admin_down;
             (!held.enabled && held.latch.is_none() && !configured_down).then_some(name.as_str())
         })

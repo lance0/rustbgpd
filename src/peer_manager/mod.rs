@@ -150,7 +150,11 @@ mod unnumbered {
         }
         pub(super) fn held_latches(
             &mut self,
-        ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        ) -> impl Iterator<Item = (&String, &mut super::MaxPrefixLatch, bool, Option<u32>)>
+        {
+            std::iter::empty()
+        }
+        pub(super) fn operator_disabled_unbound_ports(&self) -> impl Iterator<Item = &str> {
             std::iter::empty()
         }
         pub(super) fn unnumbered_bound_peer(&self, _: &str) -> Option<PeerKey> {

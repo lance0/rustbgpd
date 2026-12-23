@@ -764,3 +764,48 @@ async fn an_undone_edit_of_another_neighbor_leaves_the_countdown_alone() {
         daemon.stop();
     }
 }
+
+/// An operator enabled a neighbor over its `admin_down`. Its limit stops it
+/// during a trial of other settings, and its session does not take the stop, so
+/// another task replaces that session. The undo still leaves the countdown
+/// alone: it does not touch this neighbor.
+#[tokio::test]
+async fn an_untouched_countdown_survives_a_replaced_session() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+    let config = with_timer(limited(1, "shutdown"), 40);
+    for replaced in [false, true] {
+        let (mut f, _socket) = Box::pin(client(&config)).await;
+        let mgr = &mut f.mgr;
+        let peer = key(SOURCE);
+        let trial = mgr
+            .configured_owner_publication(Publication::Begin)
+            .await
+            .unwrap();
+        mgr.stage_transaction_config(config.clone(), Full)
+            .await
+            .unwrap();
+        mgr.finish_snapshot_stage();
+        // A session that began during the trial.
+        mgr.replace_unstoppable_primary(&peer, true).await;
+        let managed = mgr.peers.get_mut(&peer).unwrap();
+        managed.admin_down = Some(String::default());
+        managed.enabled = false;
+        let session = mgr.peers[&peer].session_id();
+        let error = "stopped".to_owned();
+        assert!(mgr.install_max_prefix_latch(peer.clone(), session, error, Some(40)));
+        if replaced {
+            mgr.replace_unstoppable_primary(&peer, true).await;
+        }
+        assert!(mgr.max_prefix_latches[&peer].deadline.is_some());
+        mgr.stage_transaction_config(config.clone(), FullRestore)
+            .await
+            .unwrap();
+        mgr.finish_snapshot_stage();
+        let _ = Box::pin(mgr.finish_limit_trial(trial, true)).await;
+        assert!(
+            mgr.max_prefix_latches[&peer].deadline.is_some(),
+            "{replaced}"
+        );
+    }
+}

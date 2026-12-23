@@ -338,7 +338,12 @@ impl PeerManager {
     /// itself must not restart it. A neighbor restored to `admin_down` is owed
     /// none: it only keeps the countdown of a session from before the trial,
     /// or the one it has if the rollback did not touch the neighbor.
-    fn settle_restored_timers(&mut self, first_session: u64, undone_ports: &BTreeSet<String>) {
+    fn settle_restored_timers(
+        &mut self,
+        first_session: u64,
+        undone_ports: Option<&BTreeSet<String>>,
+    ) {
+        let undone_port = |name: &str| undone_ports.is_some_and(|ports| ports.contains(name));
         let settle = |latch: &mut MaxPrefixLatch, undone: bool, admin_down: bool, seconds| {
             if undone && admin_down && latch.source_session_id >= first_session {
                 latch.deadline = None;
@@ -350,13 +355,15 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer) else {
                 continue;
             };
-            // The rollback replaces the session of a static neighbor it
-            // changes. A port's session can also end with its binding.
+            // An abort or expiry cancels the countdown of a static neighbor
+            // itself when it replaces the session. A refused save leaves it
+            // running, and only the new session tells that it did.
             let session = managed.session_id();
-            let mut undone = (self.max_prefix_latches.get(&peer))
-                .is_some_and(|latch| latch.source_session_id != session);
+            let mut undone = undone_ports.is_none()
+                && (self.max_prefix_latches.get(&peer))
+                    .is_some_and(|latch| latch.source_session_id != session);
             let (admin_down, seconds) = if let Owner::Port(name) = self.trial_owner(&peer) {
-                undone = undone_ports.contains(&name);
+                undone = undone_port(&name);
                 // The port can still be bound with the trial settings.
                 let Some(restored) = self
                     .current_config
@@ -385,7 +392,7 @@ impl PeerManager {
             }
         }
         for (name, latch, admin_down, seconds) in self.held_latches() {
-            settle(latch, undone_ports.contains(name), admin_down, seconds);
+            settle(latch, undone_port(name), admin_down, seconds);
         }
         self.recompute_next_max_prefix_restart_deadline();
     }
@@ -426,8 +433,7 @@ impl PeerManager {
         }
         let trial = self.limit_trial.take().expect("matching trial");
         self.settle_trial_deleted_ports();
-        let undone_ports = trial.undone_ports.unwrap_or_default();
-        self.settle_restored_timers(trial.first_session, &undone_ports);
+        self.settle_restored_timers(trial.first_session, trial.undone_ports.as_ref());
         let mut message = String::new();
         let mut report = LimitReport {
             message: &mut message,
