@@ -9,10 +9,11 @@
 - A refused write to block a port no longer outlives a change of role. If Linux
   refused it for good and the port then became forwarding again without a new
   write, the daemon never tried to block the port again and did not report it.
-  The same applies to the creation of a managed device that existed in between.
+  Likewise, the daemon now tries again to create a managed device that Linux
+  refused for good if the device appeared and went away in between.
 - An incomplete kernel link list no longer counts as proof that an Ethernet
   Segment port or a managed device is gone. The failure of a port or device
   that such a list hides stays in `evpn_current_apply_failures` and
-  `rbgp evpn diagnose`, and its retry keeps the backoff. A synchronized MAC
-  that is withdrawn while its port is hidden is now removed once the port is
+  `rbgp evpn diagnose`, and its retry keeps the backoff. A peer-sync MAC
+  row that is withdrawn while its port is hidden is now removed once the port is
   visible again, instead of staying in the kernel.

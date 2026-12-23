@@ -331,6 +331,8 @@ fn prune_settles_dead_unindexed_family_rejections_in_one_walk_per_family() {
         flowspec.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
             rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 10, row, 0), 24)),
         )];
+        // Only a rule with a path ID makes the prune walk the rules.
+        flowspec.path_id = u32::from(row == 0);
         let bgpls = make_bgpls_route(source_addr, row, 100);
         let rtc = make_rtc_rib_route(source_addr, u16::from(row), 100);
         if row < ROWS {
