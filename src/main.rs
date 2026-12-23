@@ -25,7 +25,6 @@ mod confirm_journal;
 mod dampening_control;
 mod evpn_ack;
 mod evpn_auto_esi;
-#[cfg(target_os = "linux")]
 mod evpn_core_isolation;
 mod evpn_dataplane;
 mod evpn_es_drain;
@@ -43,12 +42,9 @@ mod fib_runtime;
 mod fib_table_control;
 mod forwarding_state;
 mod gnmi_set_bridge;
-#[cfg(target_os = "linux")]
 mod host_ipv6;
-#[cfg(target_os = "linux")]
 mod host_ipv6_runtime;
 mod kernel_route_notify;
-#[cfg(target_os = "linux")]
 mod link_failover;
 mod metrics_server;
 #[cfg(target_os = "linux")]
@@ -1891,11 +1887,8 @@ fn listener_mss_clamps(
 fn check_warnings(config: &Config, listeners: &[GrpcListenerConfig]) -> usize {
     let mut warnings = warn_unpoliced_ebgp(config)
         + check_tls_expiry_warnings(listeners)
-        + check_credential_file_warnings(listeners);
-    #[cfg(target_os = "linux")]
-    {
-        warnings += host_ipv6_runtime::check(config);
-    }
+        + check_credential_file_warnings(listeners)
+        + host_ipv6_runtime::check(config);
     for advisory in config.advisories() {
         print_framed_warning(advisory.headline, &advisory.detail);
         warnings += 1;
@@ -2399,7 +2392,6 @@ fn zero_static_peer_summary(dynamic_range_count: usize) -> String {
 
 /// `[global.unnumbered]` as the discovery engine takes it; validation has
 /// already bounded `ra_interval_secs`.
-#[cfg(target_os = "linux")]
 pub(crate) fn unnumbered_discovery_config(config: &Config) -> ra_discovery::DiscoveryConfig {
     let unnumbered = config.global.unnumbered.clone().unwrap_or_default();
     ra_discovery::DiscoveryConfig {
@@ -3190,16 +3182,9 @@ fn main() -> ExitCode {
         if args.len() != 4 {
             invalid_invocation("--release-core-isolation takes only --runtime-state-dir DIR");
         }
-        #[cfg(target_os = "linux")]
         return ExitCode::from(evpn_core_isolation::release_core_isolation(Path::new(
             &directory,
         )));
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = directory;
-            eprintln!("error: --release-core-isolation needs Linux");
-            return ExitCode::from(1);
-        }
     }
     if runtime_state_dir_flag.is_some()
         && (diff_path.is_some() || init_profile.is_some() || dump_schema)
@@ -3404,7 +3389,6 @@ fn main() -> ExitCode {
     // ADR-0142: interface-only neighbors receive Router Advertisements on a
     // raw ICMPv6 socket. Without CAP_NET_RAW, `--check` and startup fail
     // here instead of running without discovery.
-    #[cfg(target_os = "linux")]
     if diff_path.is_none()
         && !config.neighbors.interface_only().is_empty()
         && let Err(error) = ra_discovery::probe_raw_socket()
@@ -5961,10 +5945,8 @@ async fn run<T>(
 
     // The interface-only neighbors the peer manager runs, published as its
     // ports follow reloads; the host IPv6 monitor inspects their interfaces.
-    #[cfg(target_os = "linux")]
     let (running_interface_only_tx, running_interface_only_rx) =
         watch::channel(Arc::new(config.neighbors.interface_only().to_vec()));
-    #[cfg(target_os = "linux")]
     let _host_ipv6_monitor = accepted_watch
         .as_ref()
         .map(|(_, rx)| host_ipv6_runtime::spawn(rx.clone(), running_interface_only_rx.clone()));
@@ -6016,7 +5998,6 @@ async fn run<T>(
         .with_bfd_reload(bfd_reload_tx);
     // Fast external failover: confirmed interface-down events. Without the
     // monitor, sessions keep relying on the hold timer and BFD.
-    #[cfg(target_os = "linux")]
     let (peer_mgr, link_monitor) = match link_failover::spawn(metrics.clone()).await {
         Some(events) => (peer_mgr.with_link_failover(events), true),
         None => (peer_mgr, false),
@@ -6024,11 +6005,9 @@ async fn run<T>(
     // ADR-0142: interface-only neighbors learn their peer from Router
     // Advertisements and follow carrier through the link monitor; without
     // either, refuse to start rather than run them blind.
-    #[cfg(target_os = "linux")]
     let peer_mgr = peer_mgr
         .with_running_interface_only(running_interface_only_tx)
         .with_listener_gtsm(tcp_ao_listener_handle.clone());
-    #[cfg(target_os = "linux")]
     let peer_mgr = if config.neighbors.interface_only().is_empty() {
         peer_mgr
     } else {
@@ -6539,7 +6518,6 @@ async fn run<T>(
         evpn_auto_esi_shutdown.clone(),
     ));
     evpn_runtime_reload_apply.start_auto_esi_probe_if_needed(&config);
-    #[cfg(target_os = "linux")]
     let core_isolation_handle = evpn_core_isolation::spawn(
         core_isolation_rx,
         evpn_core_isolation::CoreIsolationDeps {
@@ -6551,8 +6529,6 @@ async fn run<T>(
             start: start_time,
         },
     );
-    #[cfg(not(target_os = "linux"))]
-    drop(core_isolation_rx);
 
     // RFC 7999 BLACKHOLE kernel-discard reconciler (ADR-0060 FIB
     // slice). Completely opt-in: `install_blackhole_discard = true`
@@ -8282,7 +8258,6 @@ async fn run<T>(
     evpn_auto_esi_shutdown.cancel();
     // ADR-0140: stop deciding; held links stay down until the sessions
     // are closed (2.3 below).
-    #[cfg(target_os = "linux")]
     core_isolation_handle.freeze();
     // Admission closure for the segment actor: an apply that outlived
     // the fence can no longer start it, and one it already started is
@@ -8397,7 +8372,6 @@ async fn run<T>(
     // raise every link the core-isolation hold took down, through the
     // fresh checks, and remove the receipt. Bounded; the stop hook or the
     // next start releases whatever this does not.
-    #[cfg(target_os = "linux")]
     if tokio::time::timeout(Duration::from_secs(10), core_isolation_handle.release())
         .await
         .is_err()
@@ -14875,7 +14849,6 @@ link_local_next_hop = true
 
     /// The IPv6 listener sends Hop Limit 255 from startup exactly when an
     /// interface-only neighbor runs GTSM, directly or from its peer group.
-    #[cfg(target_os = "linux")]
     #[test]
     fn interface_only_gtsm_sets_the_listener_outbound_hop_limit() {
         let config = |neighbor: &str| -> Config {
@@ -14896,7 +14869,6 @@ link_local_next_hop = true
     /// An interface-only neighbor whose port is absent (allowed at load)
     /// still counts toward the startup inventories: the GR restart window and
     /// the listener MSS clamp. The warm checkpoint uses the same resolution.
-    #[cfg(target_os = "linux")]
     #[test]
     fn interface_only_neighbors_count_toward_startup_inventories_with_their_port_absent() {
         let config: Config = toml::from_str(
@@ -15003,7 +14975,6 @@ tcp_mss = 1200
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn interface_only_eor_grace_uses_startup_deadlines_and_effective_families() {
         let config: Config = toml::from_str(

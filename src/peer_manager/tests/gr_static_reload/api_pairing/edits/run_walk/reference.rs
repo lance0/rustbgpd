@@ -918,17 +918,7 @@ impl World {
             current.disabled = off;
         }
         let stops = trial.stops.get(name).copied().unwrap_or(0);
-        let mut stop_ends = self.undone_stop(before, restored, &current, from, stops, acted, undo);
-        if trial.kind == Kind::Transaction && stops > 0 && current.port.is_none() {
-            // Open: taking the change back rebuilds the session, and that
-            // starts the countdown of a stop during the change again, although
-            // only a change that canceled it should.
-            let again = stop_ends.clone().into_iter().flatten();
-            stop_ends.extend(again.filter(|stop| stop.restart_at.is_some()).map(|stop| {
-                let restart_at = due(restored.restart, self.now);
-                Some(Stop { restart_at, ..stop })
-            }));
-        }
+        let stop_ends = self.undone_stop(before, restored, &current, from, stops, acted, undo);
         let replaced = if current.port.is_some() {
             !from.differs_in_policy_only(restored)
         } else {

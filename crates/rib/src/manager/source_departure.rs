@@ -8,10 +8,11 @@
 use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 
 use super::distribution::ReleaseDistribution;
-use super::graceful_restart::{RetentionMark, RetentionPages};
+use super::graceful_restart::{EndOfRibSweep, RetentionMark, RetentionPages};
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::intake::{RouteInput, operation};
+use super::peer_lifecycle::AfterDeparture;
 use super::private_departure::PrivateTables;
 use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
@@ -491,14 +492,24 @@ impl RibManager {
         mark: Option<RetentionMark>,
         promote: Vec<(Afi, Safi)>,
     ) {
+        self.start_retention_pages(source, RetentionPages::new(mark, promote));
+    }
+
+    /// Resolve in pages the routes that `source`, connected again, did not
+    /// send before its End-of-RIB.
+    pub(super) fn start_paged_end_of_rib(&mut self, source: PeerId, sweep: EndOfRibSweep) {
+        let owed =
+            (self.ribs.get(&source)).is_some_and(|rib| rib.owes_end_of_rib(sweep.family, sweep.gr));
+        self.start_retention_pages(source, RetentionPages::for_end_of_rib(sweep, owed));
+    }
+
+    fn start_retention_pages(&mut self, source: PeerId, pages: RetentionPages) {
         self.install_source_departure(
             source,
             HashSet::new(),
             HashSet::new(),
             &HashSet::new(),
-            Some(SourceInput::Retained(Box::new(RetentionPages::new(
-                mark, promote,
-            )))),
+            Some(SourceInput::Retained(Box::new(pages))),
         );
     }
 
@@ -582,8 +593,16 @@ impl RibManager {
                 family_keys.insert(prefix_family(key), keys.len());
             }
         }
+        let end_of_rib = retention.as_ref().and_then(|pages| pages.end_of_rib());
         let retained = retention.as_ref().and_then(|_| self.ribs.get(&source));
-        if let Some(rib) = detached.as_deref().or(retained) {
+        if let Some(sweep) = end_of_rib {
+            // The source's other family does not change. This one is held
+            // even if empty, so that the job completes it.
+            let held = retained.map_or(0, |rib| {
+                rib.unicast_lens()[usize::from(sweep.family.0 == Afi::Ipv6)]
+            });
+            family_keys.insert(sweep.family, held);
+        } else if let Some(rib) = detached.as_deref().or(retained) {
             for (afi, count) in [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()) {
                 if count != 0 {
                     family_keys.insert((afi, Safi::Unicast), count);
@@ -593,11 +612,14 @@ impl RibManager {
         if detached.is_none() && family_keys.is_empty() {
             return;
         }
+        // At End-of-RIB the source is back and may get another path to a
+        // prefix it no longer announces.
+        let absent = end_of_rib.is_none().then_some(source);
         let mut peers: Vec<_> = self
             .outbound_peers
             .keys()
             .copied()
-            .filter(|&peer| peer != source)
+            .filter(|&peer| Some(peer) != absent)
             .collect();
         peers.sort_unstable();
         let exporters = [Afi::Ipv4, Afi::Ipv6].map(|afi| self.departure_exporters(&peers, afi));
@@ -618,9 +640,10 @@ impl RibManager {
         let primary = PrimaryTurn::with_head(pages, None, 0);
         let mut work = Box::new(SourceDeparture {
             source,
-            after: retention
-                .is_some()
-                .then_some(super::peer_lifecycle::AfterDeparture::Retention),
+            after: retention.is_some().then_some(match end_of_rib {
+                Some(sweep) => AfterDeparture::EndOfRib(sweep),
+                None => AfterDeparture::Retention,
+            }),
             peers,
             affected,
             detached,
@@ -636,7 +659,7 @@ impl RibManager {
             flowspec: flowspec.into_iter(),
             family_keys,
             page: None,
-            refusals: self.departure_refusals(source, fs_affected),
+            refusals: self.departure_refusals(absent, fs_affected),
             primary,
             page_rows: 0,
             progress: 0,
@@ -913,12 +936,17 @@ impl RibManager {
         self.forget_page_refusals(&page);
     }
 
-    /// Choose the clients whose refusals the pages look up.
-    fn departure_refusals(&self, source: PeerId, rules: &HashSet<FlowSpecKey>) -> RefusalCleanup {
+    /// Choose the clients whose refusals the pages look up. `absent` is a
+    /// source that receives nothing.
+    fn departure_refusals(
+        &self,
+        absent: Option<PeerId>,
+        rules: &HashSet<FlowSpecKey>,
+    ) -> RefusalCleanup {
         let path_id_max = self.refused_path_id_max;
         let mut looked_up: Vec<_> = (self.peer_unexportable.iter())
             .filter(|&(&peer, keys)| {
-                peer != source && keys.len() > super::ROUTES_RECEIVED_CHUNK_SIZE
+                Some(peer) != absent && keys.len() > super::ROUTES_RECEIVED_CHUNK_SIZE
             })
             .map(|(&peer, _)| peer)
             .collect();
