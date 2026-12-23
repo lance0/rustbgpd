@@ -11,6 +11,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
+use nix::fcntl::{FcntlArg, fcntl};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use rustbgpd_api::proto;
@@ -72,11 +73,15 @@ struct Daemon {
     bgp: SocketAddr,
     metrics: SocketAddr,
     dir: support::RetainOnPanic,
+    /// The output that `spawn` has read.
+    startup: String,
 }
 
 /// Start a daemon and read its log only until every listener is known.
 /// Every `RUST_LOG` here is verbose, so that a load of RPCs fills the queue
-/// quickly. `merged_stderr` sends stderr to the same pipe, as `2>&1` does.
+/// quickly. `merged_stderr` sends stderr to the same pipe, as `2>&1` does,
+/// and that pipe is full at first: the log lines of the startup are still
+/// queued when the daemon wants to print its banner.
 fn spawn(rust_log: &str, merged_stderr: bool, extra_config: &str) -> Daemon {
     let dir = support::RetainOnPanic::new(support::private_tempdir());
     let path = dir.path();
@@ -112,8 +117,12 @@ hold_time = {HOLD_TIME}
         dir = path.display()
     );
     std::fs::write(path.join("config.toml"), config).expect("write config");
-    let (reader, writer) = std::io::pipe().expect("log pipe");
+    let (reader, mut writer) = std::io::pipe().expect("log pipe");
     let stderr = if merged_stderr {
+        let size = fcntl(&writer, FcntlArg::F_GETPIPE_SZ).expect("pipe size");
+        let mut filler = vec![b' '; size.try_into().expect("pipe size")];
+        *filler.last_mut().expect("pipe size") = b'\n';
+        writer.write_all(&filler).expect("fill the log pipe");
         Stdio::from(writer.try_clone().expect("clone log pipe"))
     } else {
         Stdio::from(std::fs::File::create(path.join("stderr.log")).expect("create stderr log"))
@@ -130,6 +139,11 @@ hold_time = {HOLD_TIME}
             .spawn()
             .expect("spawn rustbgpd"),
     );
+    if merged_stderr {
+        // Time to get to the banner, but well below the second that it waits
+        // for the queue. A slower daemon only makes the test easier to pass.
+        std::thread::sleep(Duration::from_millis(200));
+    }
     let mut stdout = BufReader::new(reader);
     let mut log = String::new();
     loop {
@@ -147,6 +161,7 @@ hold_time = {HOLD_TIME}
                 bgp,
                 metrics,
                 dir,
+                startup: log,
             };
         }
     }
@@ -366,6 +381,37 @@ async fn lines_lost_to_a_closed_log_reader_are_counted() {
     let stderr =
         std::fs::read_to_string(daemon.dir.path().join("stderr.log")).expect("read stderr");
     assert_eq!(stderr.matches("Unable to write").count(), 1, "{stderr}");
+}
+
+/// With stdout and stderr on one pipe, the banner is one block after every
+/// line logged before it: tools that read such a file rely on it.
+#[test]
+fn no_log_line_lands_in_the_startup_banner() {
+    let mut daemon = spawn("info", true, "");
+    let mut lines = daemon.startup.lines().skip(1);
+    let is_log = |line: &str| line.starts_with('{') && line.ends_with('}');
+    let before: Vec<_> = lines.by_ref().take_while(|line| is_log(line)).collect();
+    assert!(
+        before.iter().any(|line| line.contains("starting rustbgpd")),
+        "{}",
+        daemon.startup
+    );
+    // The empty line that starts the banner is taken already.
+    assert!(
+        lines
+            .next()
+            .is_some_and(|line| line.starts_with("  rustbgpd ")),
+        "{}",
+        daemon.startup
+    );
+    let topology = lines
+        .by_ref()
+        .take_while(|line| line.starts_with("  |- "))
+        .count();
+    assert_eq!(topology, 4, "{}", daemon.startup);
+    // The empty line that ends it is taken too.
+    assert!(lines.all(is_log), "{}", daemon.startup);
+    daemon.process.stop_unread();
 }
 
 /// With stdout and stderr on one pipe, a reload that warns about `RUST_LOG`
