@@ -4770,12 +4770,21 @@ impl RibManager {
             }
         }
 
-        let all_flowspec_rules: HashSet<crate::route::FlowSpecKey> = self
-            .loc_rib
-            .iter_flowspec()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(crate::route::FlowSpecRoute::selection_key)
-            .collect();
+        // Read only the tables of families this session is sent. Staging would
+        // drop every row of another one, and this view holds none to withdraw.
+        let sends = |wanted: fn(Safi) -> bool| {
+            sendable
+                .as_ref()
+                .is_some_and(|families| families.iter().any(|family| wanted(family.1)))
+        };
+        let all_flowspec_rules: HashSet<crate::route::FlowSpecKey> =
+            sends(|safi| matches!(safi, Safi::FlowSpec | Safi::FlowSpecVpn))
+                .then(|| self.loc_rib.iter_flowspec())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(crate::route::FlowSpecRoute::selection_key)
+                .collect();
         if !all_flowspec_rules.is_empty() {
             Self::stage_flowspec_rules_with_checkpoint(
                 loc_rib,
@@ -4815,12 +4824,14 @@ impl RibManager {
         // fabric has converged see an EoR with zero EVPN routes and
         // operate with no EVPN reachability until unrelated RIB churn
         // forces redistribution. Mirrors the FlowSpec staging block.
-        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> = self
-            .loc_rib
-            .iter_evpn()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(crate::route::EvpnRibRoute::key)
-            .collect();
+        let mut all_evpn_keys: HashSet<rustbgpd_wire::EvpnRouteKey> =
+            sends(|safi| safi == Safi::Evpn)
+                .then(|| self.loc_rib.iter_evpn())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(crate::route::EvpnRibRoute::key)
+                .collect();
         if let Some(handle) = private_evpn_recovery
             && let Ok(Some(proof)) = self.evpn_recovery.proof(handle)
         {
@@ -4878,12 +4889,14 @@ impl RibManager {
             evpn_complete_feed = private_evpn_feed;
         }
 
-        let all_bgpls_keys: HashSet<crate::route::BgpLsRouteKey> = self
-            .loc_rib
-            .iter_bgpls()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(crate::route::BgpLsRibRoute::key)
-            .collect();
+        let all_bgpls_keys: HashSet<crate::route::BgpLsRouteKey> =
+            sends(|safi| matches!(safi, Safi::BgpLs | Safi::BgpLsVpn))
+                .then(|| self.loc_rib.iter_bgpls())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(crate::route::BgpLsRibRoute::key)
+                .collect();
         if !all_bgpls_keys.is_empty() {
             Self::stage_bgpls_routes_with_checkpoint(
                 loc_rib,
@@ -4915,12 +4928,14 @@ impl RibManager {
         // has converged must still receive it before EoR. Mirrors the BGP-LS
         // staging block. For an Add-Path-send peer the staged top-N draws
         // from every Adj-RIB-In identity, not just the Loc-RIB bests.
-        let mut all_l3vpn_keys: HashSet<rustbgpd_wire::VpnRouteKey> = self
-            .loc_rib
-            .iter_vpn()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(|route| route.nlri.key())
-            .collect();
+        let mut all_l3vpn_keys: HashSet<rustbgpd_wire::VpnRouteKey> =
+            sends(|safi| safi == Safi::MplsVpn)
+                .then(|| self.loc_rib.iter_vpn())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(|route| route.nlri.key())
+                .collect();
         let vpn_v4_add_path =
             self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::MplsVpn)) > 0;
         let vpn_v6_add_path =
@@ -4997,12 +5012,14 @@ impl RibManager {
         // table has converged must still receive it before EoR. Mirrors the
         // VPN staging block. For an Add-Path-send peer the staged top-N
         // draws from every Adj-RIB-In identity, not just the Loc-RIB bests.
-        let mut all_labeled_keys: HashSet<rustbgpd_wire::Prefix> = self
-            .loc_rib
-            .iter_labeled()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(|route| route.nlri.key())
-            .collect();
+        let mut all_labeled_keys: HashSet<rustbgpd_wire::Prefix> =
+            sends(|safi| safi == Safi::LabeledUnicast)
+                .then(|| self.loc_rib.iter_labeled())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(|route| route.nlri.key())
+                .collect();
         let labeled_v4_add_path =
             self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::LabeledUnicast)) > 0;
         let labeled_v6_add_path =
@@ -5060,12 +5077,14 @@ impl RibManager {
         // RT-Constrain initial dump — a peer that joins after RTC state has
         // converged (incl. the locally-originated default) must receive it
         // before EoR. Mirrors the VPN staging block.
-        let all_rtc_keys: HashSet<crate::route::RtcRibRouteKey> = self
-            .loc_rib
-            .iter_rtc()
-            .inspect(|_| checkpoint_at("initial_inventory"))
-            .map(crate::route::RtcRibRoute::key)
-            .collect();
+        let all_rtc_keys: HashSet<crate::route::RtcRibRouteKey> =
+            sends(|safi| safi == Safi::RtConstrain)
+                .then(|| self.loc_rib.iter_rtc())
+                .into_iter()
+                .flatten()
+                .inspect(|_| checkpoint_at("initial_inventory"))
+                .map(crate::route::RtcRibRoute::key)
+                .collect();
         if !all_rtc_keys.is_empty() {
             Self::stage_rtc_routes_with_checkpoint(
                 loc_rib,
