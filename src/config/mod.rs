@@ -8352,14 +8352,65 @@ fn group_or_empty<'a>(
         .unwrap_or(empty)
 }
 
+/// Policy edits that may move the import chain of any peer.
+fn shared_import_inputs_changed(diff: &PolicyDiff) -> bool {
+    diff.import_chain_changed
+        || diff.rpol_changed
+        || diff.datasets_changed
+        || !diff.neighbor_sets_changed.is_empty()
+}
+
+/// Whether the sequential route would run a new import policy on a session that
+/// still normalizes and checks its routes by its old settings. The catalog,
+/// group and neighbor steps run in that order, and a record that changes both
+/// rebuilds its session once. A `shared` policy edit counts for every session.
+fn inbound_checks_follow_policy(
+    old: &Config,
+    new: &Config,
+    shared: bool,
+    changed: impl Fn(&String) -> bool,
+) -> bool {
+    // Neighbor and PeerGroupConfig share these fields in the schema.
+    macro_rules! checks_changed {
+        ($a:expr, $b:expr) => {
+            $a.discard_path_attributes != $b.discard_path_attributes
+                || $a.accept_origin_validation_state != $b.accept_origin_validation_state
+                || $a.next_hop_ownership != $b.next_hop_ownership
+        };
+    }
+    let group_early = old.peer_groups.iter().any(|(name, prior)| {
+        (shared || prior.import_policy_chain.iter().any(&changed))
+            && (new.peer_groups.get(name)).is_some_and(|next| checks_changed!(prior, next))
+    });
+    let empty = PeerGroupConfig::default();
+    let next_by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    group_early
+        || old.neighbors.iter().any(|prior| {
+            let before = group_or_empty(old, prior, &empty);
+            // Removed groups go last, after the neighbor step.
+            let staged = (prior.peer_group.as_ref())
+                .and_then(|name| new.peer_groups.get(name))
+                .unwrap_or(before);
+            let catalog = shared
+                || (prior.import_policy_chain.iter())
+                    .chain(&before.import_policy_chain)
+                    .any(&changed);
+            let group = before.import_policy != staged.import_policy
+                || before.import_policy_chain != staged.import_policy_chain;
+            // A leaving neighbor still runs through the group step.
+            (catalog && checks_changed!(before, staged))
+                || ((catalog || group)
+                    && next_by_key.get(&neighbor_key(prior)).is_some_and(|next| {
+                        checks_changed!(prior, next)
+                            || checks_changed!(staged, group_or_empty(new, next, &empty))
+                    }))
+        })
+}
+
 /// Sequential reload publishes the catalog, groups and neighbors in separate
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
 /// entire candidate, without trying to prove two edits affect disjoint peers.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one field-by-field comparison, kept together so a new field has one place"
-)]
 fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str> {
     let diff = diff_policy(&old.policy, &new.policy);
     let mut policy = diff.has_changes();
@@ -8367,12 +8418,16 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
     // A catalog edit can move an import chain before the group or neighbor
     // step. An export-only named definition does not affect admission.
     let changed = |name: &String| diff.definitions_changed.binary_search(name).is_ok();
-    let mut imports = diff.import_chain_changed
-        || diff.rpol_changed
-        || diff.datasets_changed
-        || !diff.neighbor_sets_changed.is_empty()
-        || old.policy.import_chain.iter().any(changed);
-    let (mut limits, mut inbound) = (false, false);
+    let shared = shared_import_inputs_changed(&diff) || old.policy.import_chain.iter().any(changed);
+    // A leaving neighbor runs through the catalog and group steps as well.
+    let mut imports = shared
+        || (old.neighbors.iter())
+            .flat_map(|neighbor| &neighbor.import_policy_chain)
+            .any(changed);
+    if inbound_checks_follow_policy(old, new, shared, changed) {
+        return Some("inbound route checks");
+    }
+    let mut limits = false;
     // Neighbor and PeerGroupConfig share these fields in the schema. An
     // absent record has no explicit overrides or policy attachments.
     macro_rules! compare_export {
@@ -8432,14 +8487,6 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
                 || a.max_prefix_action != b.max_prefix_action;
             if imports && limits {
                 return Some("inbound prefix limits");
-            }
-            // The old session would judge its routes by the new policy, but
-            // normalize and check them by its own settings, until its rebuild.
-            inbound |= a.discard_path_attributes != b.discard_path_attributes
-                || a.accept_origin_validation_state != b.accept_origin_validation_state
-                || a.next_hop_ownership != b.next_hop_ownership;
-            if imports && inbound {
-                return Some("inbound route checks");
             }
         }};
     }

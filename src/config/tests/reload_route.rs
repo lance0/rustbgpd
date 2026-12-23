@@ -708,6 +708,106 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
     ));
 }
 
+/// Only a session that a catalog or group step gives a new import policy ahead
+/// of its new inbound settings blocks the reload. A record that changes both
+/// rebuilds its session once.
+#[test]
+fn sequential_inbound_checks_follow_only_an_earlier_policy_step() {
+    let prior = rs(&format!("{RS_TOML}\n[peer_groups.other]\nhold_time = 90\n"));
+    let blocks = |edit: &dyn Fn(&mut Config)| {
+        let mut next = prior.clone();
+        edit(&mut next);
+        sequential_policy_conflict(&prior, &next) == Some("inbound route checks")
+    };
+    let chain = || vec!["members-in".to_owned()];
+    let discard = |config: &mut Config, member: usize| {
+        config.neighbors[member].discard_path_attributes = Some([8].into());
+    };
+    let deny = |config: &mut Config| {
+        let policy = config.policy.definitions.get_mut("members-in").unwrap();
+        policy.default_action = "deny".into();
+    };
+    let group = |config: &mut Config, name: &str, edit: fn(&mut PeerGroupConfig)| {
+        edit(config.peer_groups.get_mut(name).unwrap());
+    };
+    // One rebuild: the neighbor's own record, or one group definition.
+    assert!(!blocks(&|next| {
+        discard(next, 2);
+        next.neighbors[2].import_policy_chain = chain();
+    }));
+    assert!(!blocks(&|next| {
+        group(next, "members", |group| {
+            group.import_policy_chain.clear();
+            group.discard_path_attributes = Some([8].into());
+        });
+    }));
+    // The policy that moves is not the one this neighbor runs.
+    assert!(!blocks(&|next| {
+        discard(next, 2);
+        deny(next);
+        group(next, "members", |group| group.import_policy_chain.clear());
+        next.neighbors[0].import_policy_chain = chain();
+    }));
+    // The catalog or group step moves the policy of the old session.
+    assert!(blocks(&|next| {
+        discard(next, 0);
+        deny(next);
+    }));
+    assert!(blocks(&|next| {
+        discard(next, 0);
+        group(next, "members", |group| group.import_policy_chain.clear());
+    }));
+    assert!(blocks(&|next| {
+        deny(next);
+        group(next, "members", |group| {
+            group.discard_path_attributes = Some([8].into());
+        });
+    }));
+    // A reassignment brings the new group's settings with the neighbor step.
+    assert!(blocks(&|next| {
+        deny(next);
+        group(next, "other", |group| {
+            group.discard_path_attributes = Some([8].into());
+        });
+        next.neighbors[0].peer_group = Some("other".into());
+    }));
+    // So does a neighbor that leaves: it runs until the neighbor step.
+    let departing = |next: &mut Config| {
+        next.neighbors.remove(2);
+        next.policy
+            .definitions
+            .get_mut("unused")
+            .unwrap()
+            .default_action = "deny".into();
+    };
+    let mut leaver = prior.clone();
+    let unused = leaver.policy.definitions["members-in"].clone();
+    leaver.policy.definitions.insert("unused".into(), unused);
+    leaver.neighbors[2].import_policy_chain = vec!["unused".into()];
+    leaver.neighbors[2].peer_group = Some("other".into());
+    for (edit, conflict) in [
+        ((|_| {}) as fn(&mut PeerGroupConfig), None),
+        (
+            |group| group.discard_path_attributes = Some([8].into()),
+            Some("inbound route checks"),
+        ),
+        (
+            |group| group.max_prefixes = Some(9),
+            Some("inbound prefix limits"),
+        ),
+    ] {
+        let mut next = leaver.clone();
+        departing(&mut next);
+        group(&mut next, "other", edit);
+        assert_eq!(sequential_policy_conflict(&leaver, &next), conflict);
+    }
+    // A shared edit may reach every neighbor.
+    assert!(blocks(&|next| {
+        discard(next, 2);
+        next.policy.import_chain = chain();
+    }));
+}
+
 #[test]
 fn sequential_auth_edit_can_add_or_remove_a_neighbor_with_import_limits() {
     let prior = rs(RS_TOML);
