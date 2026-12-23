@@ -3120,19 +3120,74 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         assert!(!h.mgr.peers[&next].enabled, "no automatic restart");
         assert!(h.mgr.max_prefix_latches.contains_key(&next));
     }
-    // Without an incident, an operator's own disable survives both edits.
-    let mut h = harness(&[], &[("swp1", 7, true)]);
-    h.reload(config("")).await;
-    h.bind("swp1", Some(endpoint(2, 7))).await;
-    h.mgr.disable_peer(swp1_key(2), None).await.unwrap();
-    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
-    h.reconcile().await;
-    for edit in [down, ""] {
-        h.reload(config(edit)).await;
+    // Without an incident, an operator's own disable survives both edits, but
+    // an enable ends with the `admin_down` it overrode.
+    for (before, operator, edits, enabled) in [
+        ("", None, [down, ""], true),
+        ("", Some(false), [down, ""], false),
+        (down, Some(true), ["", down], false),
+        (down, None, [down, ""], true),
+    ] {
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        h.reload(config(before)).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        match operator {
+            Some(true) => h.mgr.enable_peer(swp1_key(2)).await.unwrap(),
+            Some(false) => h.mgr.disable_peer(swp1_key(2), None).await.unwrap(),
+            None => {}
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+        h.reconcile().await;
+        for edit in edits {
+            h.reload(config(edit)).await;
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        assert_eq!(
+            h.mgr.peers[&swp1_key(3)].enabled,
+            enabled,
+            "{before:?} {operator:?} {edits:?}"
+        );
     }
-    h.links_changed(snapshot(true, &[("swp1", 7, true)]));
-    h.bind("swp1", Some(endpoint(3, 7))).await;
-    assert!(!h.mgr.peers[&swp1_key(3)].enabled);
+}
+
+/// `admin_down` reaches the countdown of a neighbor that loses its endpoint in
+/// the same round, and of one that learns its next while the edit is staged.
+#[tokio::test(start_paused = true)]
+async fn admin_down_cancels_the_restart_across_a_rebind() {
+    let config = |line: &str| {
+        config_with(&port_stanza(
+            "swp1",
+            &format!("max_prefix_restart_seconds = 60\n{line}"),
+        ))
+    };
+    let down = "admin_down = true\n";
+    for staged in [false, true] {
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        h.reload(config("")).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let key = swp1_key(2);
+        let session = h.mgr.peers[&key].session_id();
+        h.mgr
+            .install_max_prefix_latch(key.clone(), session, "max-prefix".into(), Some(60));
+        h.mgr.peers.get_mut(&key).unwrap().enabled = false;
+        h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+        if staged {
+            h.reconcile().await;
+            h.mgr.config_snapshot_staged = true;
+            h.reload(config(down)).await;
+        } else {
+            h.reload(config(down)).await;
+            h.reload(config("")).await;
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        h.mgr.config_snapshot_staged = false;
+        h.reconcile().await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        assert!(!h.mgr.peers[&swp1_key(3)].enabled, "staged {staged}");
+    }
 }
 
 /// Configuring `admin_down` on a latched neighbor cancels its restart, as on

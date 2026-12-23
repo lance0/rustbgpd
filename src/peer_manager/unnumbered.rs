@@ -512,13 +512,14 @@ struct HeldState {
 
 impl HeldState {
     /// Note an adopted `admin_down`. Setting it cancels the neighbor's
-    /// automatic restart, for good: clearing it later revives nothing.
+    /// automatic restart, for good: clearing it later revives nothing. It also
+    /// ends an operator's enable of an earlier `admin_down`.
     fn follow_admin_down(&mut self, down: bool) {
-        if down
-            && !self.adopted_admin_down
-            && let Some(latch) = &mut self.latch
-        {
-            latch.deadline = None;
+        if down && !self.adopted_admin_down {
+            self.enabled &= !self.config_admin_down;
+            if let Some(latch) = &mut self.latch {
+                latch.deadline = None;
+            }
         }
         self.adopted_admin_down = down;
     }
@@ -1670,10 +1671,12 @@ impl PeerManager {
             match configured.get(name) {
                 None => self.remove_port(name).await,
                 Some(settings) => {
+                    // First, so that the next step finds the held state of a
+                    // neighbor whose next binding may come much later.
+                    self.rebind_reconfigured_port(name, settings.as_ref()).await;
                     if let Some(settings) = settings {
                         self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
                     }
-                    self.rebind_reconfigured_port(name, settings.as_ref()).await;
                 }
             }
         }
@@ -1730,12 +1733,6 @@ impl PeerManager {
     ) {
         let bound = self.port_mut(name).bound.clone();
         if let Some(key) = bound {
-            // The rebind that disables the peer may have to be retried.
-            if admin_down
-                && (self.peers.get(&key)).is_some_and(|managed| managed.admin_down.is_none())
-            {
-                self.invalidate_max_prefix_restart(&key);
-            }
             if self
                 .peers
                 .get(&key)
@@ -3189,7 +3186,7 @@ impl PeerManager {
         }
         // Carry the previous endpoint's state: a disable stays, and a latch
         // keeps the new peer down until its restart deadline or an enable.
-        let mut held = self.port_mut(name).held.take();
+        let held = self.port_mut(name).held.take();
         let graceful_shutdown = std::mem::take(&mut self.port_mut(name).graceful_shutdown);
         // A changed configured admin state takes effect; an unchanged one
         // keeps the operator's toggle. The max-prefix latch is separate.
@@ -3198,10 +3195,6 @@ impl PeerManager {
             Some(held) if held.config_admin_down == next_down => held.enabled,
             _ => !next_down,
         };
-        // An incident reported while the peer retired is still armed.
-        if let Some(held) = &mut held {
-            held.follow_admin_down(next_down);
-        }
         let mut carried_latch = false;
         if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
             self.max_prefix_latches.insert(key.clone(), latch);
