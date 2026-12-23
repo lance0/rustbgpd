@@ -190,6 +190,7 @@ It leaves out:
   with many routes
 - the grace period of the deadline while input waits for the RIB
 - a received-prefix limit with `"shutdown"`, and what `"warning"` reports
+- an edit that adds, removes or changes a received-prefix limit
 - an action that an edit of the limits alone changes from `"block"` to
   `"shutdown"`, or to `"warning"` and back, while a path or route waits
 - a limit per family for both families at once, and one that counts other

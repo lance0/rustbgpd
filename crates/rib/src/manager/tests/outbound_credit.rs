@@ -2213,9 +2213,7 @@ async fn an_unsent_resync_reservation_keeps_the_ordinary_retry_interval() {
         let mut out = up(&mut manager, peer, ipv4_sendable(), 64, 0);
         send_all(&mut out);
         if orr {
-            manager
-                .peer_orr_vantage
-                .insert(peer, std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 51, 99)));
+            manager.bind_orr_vantage(peer, std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 51, 99)));
         }
         manager.peer_export_encoders.remove(&peer);
         routes_received(&mut manager, vec![source_route(1)], vec![], vec![], vec![]);
