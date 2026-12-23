@@ -1388,22 +1388,23 @@ fn an_uncapped_table_is_not_sent_a_prefix_at_a_time() {
     assert!(updates <= 2 * pages + 2, "{updates} updates");
 }
 
+/// The `index`th IPv6 route of the first source.
+fn ipv6_route(index: usize) -> Route {
+    let mut route = make_route(prefix(index), Ipv4Addr::new(10, 0, 0, 1));
+    let index = u128::try_from(index).unwrap();
+    route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        std::net::Ipv6Addr::from((0x2001_0db8 << 96) | (index << 80)),
+        48,
+    ));
+    route.next_hop = "2001:db8::1".parse().unwrap();
+    route
+}
+
 /// [`TABLE`] IPv6 routes from the first source.
 fn announce_ipv6(manager: &mut RibManager) {
-    let source = Ipv4Addr::new(10, 0, 0, 1);
-    let announced = (0..TABLE)
-        .map(|index| {
-            let mut route = make_route(prefix(index), source);
-            let index = u128::try_from(index).unwrap();
-            route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
-                std::net::Ipv6Addr::from((0x2001_0db8 << 96) | (index << 80)),
-                48,
-            ));
-            route.next_hop = "2001:db8::1".parse().unwrap();
-            route
-        })
-        .collect();
-    manager.handle_update(test_routes_received(peer_v4(source), announced));
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let announced = (0..TABLE).map(ipv6_route).collect();
+    manager.handle_update(test_routes_received(source, announced));
     drain_route_chunks(manager);
 }
 
@@ -1562,6 +1563,9 @@ impl Slots {
 
     fn read(&mut self) {
         while let Ok(update) = self.output.try_recv() {
+            for row in &update.withdraw {
+                self.rows.remove(row);
+            }
             let rows = update.announce.iter();
             self.rows
                 .extend(rows.map(|route| (route.prefix, route.path_id)));
@@ -1721,6 +1725,44 @@ fn a_family_unlocked_amid_the_table_joins_it() {
             assert!(client.manager.owing(client.peer).is_none());
         }
     }
+}
+
+/// A client with optimal route reflection is sent small changes while its
+/// resync waits for room. One that it was sent of the unlocked family and that
+/// leaves before the resync is in no page: the client still has to lose it.
+#[test]
+fn a_row_sent_between_the_unlock_and_its_resync_is_withdrawn() {
+    use super::orr::{ORR_FEED, feed_update};
+    use crate::orr::fixtures::{A, X, square_topology};
+
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    register_test_peer(&mut manager, peer_v4(ORR_FEED), 0);
+    manager.handle_update(feed_update(square_topology(ORR_FEED), vec![]));
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    let mut client = Slots::join(manager, 2, &[], Some(vantage));
+    client.manager.resync_dirty_peers_bounded();
+    assert_eq!(client.output.len(), 2, "no room for the unlock's resync");
+    client.unlock_ipv6();
+    client.ipv6 = 0;
+    client.read();
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let route = ipv6_route(0);
+    let prefix = route.prefix;
+    let manager = &mut client.manager;
+    manager.handle_update(test_routes_received(source, vec![route]));
+    drain_route_chunks(manager);
+    assert_eq!(client.output.len(), 1, "the change goes out");
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((prefix, 0));
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+    client.finish(3, |_, _| {});
+    let out = &client.manager.adj_ribs_out[&client.peer];
+    assert_eq!(out.iter_prefix(&prefix).count(), 0, "it keeps the route");
 }
 
 /// A family whose table waits for the client's ORF does not hold the pages of

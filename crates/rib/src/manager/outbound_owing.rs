@@ -1604,9 +1604,23 @@ impl RibManager {
             self.end_first_table(peer, PacedFallbackCause::Lag);
             return false;
         };
-        // One that became sendable since the join is part of the table too.
+        // One that became sendable since the join is part of the table too. No
+        // log has the changes that the client missed while it was dirty, so
+        // the rows it already holds of that family are owed by key.
         for family in families {
+            if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
+                continue;
+            }
             self.owe_whole_family(peer, family);
+            let (afi, _) = family.afi_safis()[0];
+            let out = self.adj_ribs_out.get(&peer).into_iter();
+            let held = out
+                .flat_map(|out| out.iter_ordered_family_from(None, Some(afi)))
+                .map(|route| route.prefix)
+                .take_while(|prefix| OwedKey::Unicast(*prefix).family() == family)
+                .map(OwedKey::Unicast)
+                .collect();
+            self.reinsert_owed(peer, held);
         }
         if resend && let Some(mut owing) = self.take_owing(peer) {
             // Until each family's walk ends: a route can leave ahead of the
