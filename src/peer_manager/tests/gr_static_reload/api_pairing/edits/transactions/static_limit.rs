@@ -331,6 +331,113 @@ async fn a_timer_the_trial_removed_is_armed_again() {
     daemon.stop();
 }
 
+fn with_timer(mut config: Config, seconds: u32) -> Config {
+    config.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(seconds);
+    config
+}
+
+fn with_hold_time(mut config: Config, seconds: u16) -> Config {
+    config.neighbors[0].hold_time = Some(seconds);
+    config
+}
+
+/// The restore requests no restart, but the stop follows the restored timer.
+async fn abort_keeps_the_stop(daemon: &mut Daemon) -> Option<u64> {
+    let response = Box::pin(daemon.abort("limit")).await.unwrap();
+    let text = response.human_text;
+    assert!(!text.contains("restart requested"), "{text}");
+    let info = daemon.info().await;
+    assert!(!info.enabled, "{text}");
+    info.max_prefix_restart_remaining_millis
+}
+
+/// What came before a stop does not cost it its timed restart: an operator
+/// enable, or an earlier stop of the same trial that restarted.
+#[tokio::test]
+async fn a_later_stop_gets_the_restored_timer() {
+    let before = with_timer(limited(1, "shutdown"), 600);
+    let enabled = with_hold_time(limited(1, "shutdown"), 45);
+    let restarted = with_timer(enabled.clone(), 1);
+    let mut remaining = Vec::new();
+    for (next, restarted) in [(enabled, false), (restarted, true)] {
+        let (f, _socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        if restarted {
+            Box::pin(breach(&daemon.peers)).await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !daemon.info().await.enabled {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the trial's timer restarts the neighbor");
+        } else {
+            Daemon::disable(daemon.peers.clone()).await;
+            Daemon::enable(daemon.peers.clone()).await;
+        }
+        Box::pin(breach(&daemon.peers)).await;
+        remaining.push(Box::pin(abort_keeps_the_stop(&mut daemon)).await);
+        daemon.stop();
+    }
+    // The trial's own interval was one second.
+    assert!(
+        remaining.iter().all(|left| *left > Some(60_000)),
+        "{remaining:?}"
+    );
+}
+
+/// The same after an operator enable during a change whose save is refused.
+#[tokio::test]
+async fn a_later_stop_gets_the_restored_timer_after_a_refused_save() {
+    let before = with_timer(limited(1, "shutdown"), 600);
+    let next = with_hold_time(limited(1, "shutdown"), 45);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    let refused = daemon
+        .apply(&next, "", async {
+            Daemon::enable(peers.clone()).await;
+            breach(&peers).await;
+            false
+        })
+        .await;
+    let text = refused.unwrap_err().to_string();
+    assert!(!text.contains("restart requested"), "{text}");
+    let info = daemon.info().await;
+    assert!(!info.enabled, "{text}");
+    assert!(info.max_prefix_restart_remaining_millis.is_some(), "{text}");
+    daemon.stop();
+}
+
+/// The abort of a trial returns the timer of a neighbor stopped before it, but
+/// gives none to one that was already waiting for an explicit enable.
+#[tokio::test]
+async fn an_earlier_stop_keeps_only_the_timer_it_had() {
+    let mut armed = Vec::new();
+    for had_timer in [true, false] {
+        let mut before = limited(1, "shutdown");
+        if had_timer {
+            before = with_timer(before, 600);
+        }
+        let (f, mut socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+        let _stopped = latched(&daemon.peers).await;
+        if !had_timer {
+            // Too late for this stop.
+            before = with_timer(before, 600);
+            daemon.apply(&before, "", async { true }).await.unwrap();
+        }
+        let next = with_hold_time(limited(1, "shutdown"), 45);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        let remaining = Box::pin(abort_keeps_the_stop(&mut daemon)).await;
+        armed.push(remaining.is_some());
+        daemon.stop();
+    }
+    assert_eq!(armed, [true, false]);
+}
+
 /// The operator disables the stopped neighbor between the breach and the
 /// abort, and separately while the restore is already being saved.
 #[tokio::test]

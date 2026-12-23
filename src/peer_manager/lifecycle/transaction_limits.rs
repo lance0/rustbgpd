@@ -38,12 +38,22 @@ impl Breach {
     }
 }
 
+/// What the trial did to one owner, for the restart the rollback requests at
+/// once. The timed restart is separate (`MaxPrefixLatch::settle_deadline`).
+enum Incident {
+    First(Breach),
+    /// No restart for the rest of the trial, even across an explicit enable
+    /// or a second shutdown on the same session.
+    Excluded,
+    /// Excluded, and an operator disabled it. A stop reported later is not
+    /// owed a timed restart either.
+    Disabled,
+}
+
 pub(in crate::peer_manager) struct LimitTrial {
     receipt: Receipt,
     first_session: u64,
-    // None excludes the owner for the rest of the trial, even across an
-    // explicit enable or a second shutdown on the same session.
-    incidents: BTreeMap<Owner, Option<Breach>>,
+    incidents: BTreeMap<Owner, Incident>,
 }
 
 impl PeerManager {
@@ -57,6 +67,13 @@ impl PeerManager {
     }
 
     pub(in crate::peer_manager) fn begin_limit_trial(&mut self) {
+        // A stop that already waits for an explicit enable keeps waiting.
+        for latch in self.max_prefix_latches.values_mut() {
+            latch.restart_owed &= latch.deadline.is_some();
+        }
+        for (latch, ..) in self.held_latches() {
+            latch.restart_owed &= latch.deadline.is_some();
+        }
         self.limit_trial = self
             .configured_owners
             .pending_receipt()
@@ -67,18 +84,47 @@ impl PeerManager {
                     .peers
                     .iter()
                     .filter(|(_, peer)| !peer.enabled)
-                    .map(|(peer, _)| (self.trial_owner(peer), None))
+                    .map(|(peer, _)| {
+                        let incident = if self.max_prefix_latches.contains_key(peer) {
+                            Incident::Excluded
+                        } else {
+                            Incident::Disabled
+                        };
+                        (self.trial_owner(peer), incident)
+                    })
                     .collect(),
             });
     }
 
     pub(in crate::peer_manager) fn exclude_trial_restart(&mut self, peer: &PeerKey) {
-        if self.limit_trial.is_some() {
-            let owner = self.trial_owner(peer);
-            if let Some(trial) = &mut self.limit_trial {
-                trial.incidents.insert(owner, None);
-            }
+        self.note_trial_incident(peer, Incident::Excluded);
+    }
+
+    /// An operator's enable or disable owns the neighbor from here on.
+    pub(in crate::peer_manager) fn note_trial_admin(&mut self, peer: &PeerKey, enabled: bool) {
+        if enabled || !self.peers.contains_key(peer) {
+            self.exclude_trial_restart(peer);
+        } else {
+            self.forfeit_max_prefix_restart(peer);
+            self.note_trial_incident(peer, Incident::Disabled);
         }
+    }
+
+    fn note_trial_incident(&mut self, peer: &PeerKey, incident: Incident) {
+        let owner = self.trial_owner(peer);
+        if let Some(trial) = &mut self.limit_trial {
+            trial.incidents.insert(owner, incident);
+        }
+    }
+
+    /// Whether an operator disabled `peer` before the stop now reported.
+    pub(in crate::peer_manager) fn trial_disabled(&self, peer: &PeerKey) -> bool {
+        self.limit_trial.as_ref().is_some_and(|trial| {
+            matches!(
+                trial.incidents.get(&self.trial_owner(peer)),
+                Some(Incident::Disabled)
+            )
+        })
     }
 
     pub(in crate::peer_manager) fn note_trial_breach(
@@ -127,8 +173,12 @@ impl PeerManager {
             trial
                 .incidents
                 .entry(owner)
-                .and_modify(|entry| *entry = None)
-                .or_insert(Some(Breach {
+                .and_modify(|entry| {
+                    if matches!(entry, Incident::First(_)) {
+                        *entry = Incident::Excluded;
+                    }
+                })
+                .or_insert(Incident::First(Breach {
                     source: session_id,
                     limits,
                     family,
@@ -177,6 +227,49 @@ impl PeerManager {
         None
     }
 
+    /// Settle every countdown from the restored settings. A stop is owed one
+    /// automatic restart whatever came before it, and even if the rollback
+    /// itself must not restart it.
+    fn settle_restored_timers(&mut self) {
+        let latched: Vec<PeerKey> = self.max_prefix_latches.keys().cloned().collect();
+        for peer in latched {
+            let Some(managed) = self.peers.get(&peer) else {
+                continue;
+            };
+            let (admin_down, seconds) = if let Owner::Port(name) = self.trial_owner(&peer) {
+                // The port can still be bound with the trial settings.
+                let Some(restored) = self
+                    .current_config
+                    .neighbors
+                    .interface_only_on(&name)
+                    .and_then(|port| {
+                        (self.current_config.resolve_unbound_interface_neighbor(port)).ok()
+                    })
+                else {
+                    continue;
+                };
+                (
+                    restored.admin_down.is_some(),
+                    restored.max_prefix_restart_seconds,
+                )
+            } else {
+                // The same checks as when a dynamic member's countdown ends.
+                let current = !managed.is_dynamic
+                    || (self.dynamic_peer_still_allowed_by_current_ranges(managed)
+                        && self.dynamic_restart_policy_still_current(managed));
+                let seconds = managed.max_prefix_restart_seconds.filter(|_| current);
+                (managed.admin_down.is_some(), seconds)
+            };
+            if let Some(latch) = self.max_prefix_latches.get_mut(&peer) {
+                latch.settle_deadline(admin_down, seconds);
+            }
+        }
+        for (latch, admin_down, seconds) in self.held_latches() {
+            latch.settle_deadline(admin_down, seconds);
+        }
+        self.recompute_next_max_prefix_restart_deadline();
+    }
+
     pub(in crate::peer_manager) async fn finish_limit_trial(
         &mut self,
         receipt: Receipt,
@@ -203,6 +296,7 @@ impl PeerManager {
             Box::pin(self.handle_session_notification(notice)).await;
         }
         let trial = self.limit_trial.take().expect("matching trial");
+        self.settle_restored_timers();
         let mut message = String::new();
         let mut report = LimitReport {
             message: &mut message,
@@ -210,8 +304,10 @@ impl PeerManager {
             omitted: 0,
         };
         let mut due = Vec::new();
-        for (owner, breach) in trial.incidents {
-            let Some(breach) = breach else { continue };
+        for (owner, incident) in trial.incidents {
+            let Incident::First(breach) = incident else {
+                continue;
+            };
             let Some(peer) = self.restored_trial_peer(owner, &breach, &mut report) else {
                 continue;
             };
@@ -225,7 +321,7 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer) else {
                 continue;
             };
-            let (restored, restart_seconds) = if managed.is_dynamic {
+            let restored = if managed.is_dynamic {
                 // Disabled members missed the bounce. They still carry the
                 // trial settings, but passive Start retires them without a dial.
                 let Some(next) = self
@@ -237,26 +333,11 @@ impl PeerManager {
                     report.stopped(&peer, latch, format_args!(": no matching enabled range"));
                     continue;
                 };
-                (
-                    ImportLimits::from(&next.transport_config),
-                    next.max_prefix_restart_seconds,
-                )
+                ImportLimits::from(&next.transport_config)
             } else {
-                (
-                    ImportLimits::from(&managed.transport_config),
-                    managed.max_prefix_restart_seconds,
-                )
+                ImportLimits::from(&managed.transport_config)
             };
-            let start = managed.admin_down.is_none();
-            let latch = self
-                .max_prefix_latches
-                .get_mut(&peer)
-                .expect("the latch was matched above");
-            // Arm no new countdown for a neighbor restored to disabled.
-            if start || latch.deadline.is_some() {
-                latch.settle_deadline(restart_seconds);
-            }
-            if start && breach.covered_by(restored) {
+            if managed.admin_down.is_none() && breach.covered_by(restored) {
                 due.push(PrefixRestart {
                     peer,
                     generation: latch.generation,
@@ -266,7 +347,6 @@ impl PeerManager {
                 report.stopped(&peer, latch, format_args!(""));
             }
         }
-        self.recompute_next_max_prefix_restart_deadline();
         if !due.is_empty() {
             self.restart_max_prefix_peers(due, tokio::time::Instant::now(), Some(&mut report))
                 .await;

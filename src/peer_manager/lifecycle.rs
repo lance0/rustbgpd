@@ -780,6 +780,7 @@ impl PeerManager {
         let deadline = restart_seconds.map(|seconds| {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
+        let restart_owed = !self.trial_disabled(&peer);
         self.publish_max_prefix_latched_metric(&peer, true);
         self.max_prefix_latches.insert(
             peer,
@@ -788,6 +789,7 @@ impl PeerManager {
                 generation,
                 source_session_id,
                 deadline,
+                restart_owed,
             },
         );
         if deadline.is_some_and(|candidate| {
@@ -797,6 +799,14 @@ impl PeerManager {
             self.next_max_prefix_restart_deadline = deadline;
         }
         true
+    }
+
+    /// `peer`'s stop used its automatic restart, or lost it to an operator
+    /// disable or another hold: no rollback arms it again.
+    pub(super) fn forfeit_max_prefix_restart(&mut self, peer: &PeerKey) {
+        if let Some(latch) = self.max_prefix_latches.get_mut(peer) {
+            latch.restart_owed = false;
+        }
     }
 
     pub(super) fn invalidate_max_prefix_restart(&mut self, peer: &PeerKey) {
@@ -1072,7 +1082,7 @@ impl PeerManager {
                 .max_prefix_latches
                 .get_mut(&peer)
                 .expect("only latched peers are kept");
-            latch.settle_deadline(restart_seconds);
+            latch.settle_deadline(false, restart_seconds);
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)
@@ -1158,6 +1168,7 @@ impl PeerManager {
                         && self.dynamic_restart_policy_still_current(managed)
                 });
             if !latch_matches || !peer_matches {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
                 if let Some(report) = rollback.as_deref_mut()
                     && let Some(latch) = self.max_prefix_latches.get(&peer)
@@ -1189,6 +1200,7 @@ impl PeerManager {
             // Only a timer wake consumes the one scheduled attempt. A failed
             // rollback Start leaves the original deadline in force.
             if rollback.is_none() {
+                self.forfeit_max_prefix_restart(&peer);
                 let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
             }
             let address = peer.address;
