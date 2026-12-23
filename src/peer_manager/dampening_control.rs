@@ -76,6 +76,7 @@ impl PeerManager {
         {
             return Outcome::Applied;
         }
+        self.forfeit_max_prefix_restart(&peer);
         self.invalidate_max_prefix_restart(&peer);
         let pending = {
             let managed = self

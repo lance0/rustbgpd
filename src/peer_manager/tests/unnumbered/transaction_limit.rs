@@ -1,6 +1,8 @@
 use super::*;
 use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
-use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+use rustbgpd_api::peer_types::{
+    ConfiguredOwnerPublicationOperation as Publication, ConfiguredOwnerPublicationReceipt,
+};
 
 fn limit(bound: u32, action: &str) -> Config {
     config_with(&port_stanza(
@@ -9,7 +11,7 @@ fn limit(bound: u32, action: &str) -> Config {
     ))
 }
 
-async fn commit_stage(h: &mut Harness) {
+async fn commit(h: &mut Harness) {
     let (reply, committed) = oneshot::channel();
     let _ = Box::pin(
         h.mgr
@@ -17,7 +19,29 @@ async fn commit_stage(h: &mut Harness) {
     )
     .await;
     committed.await.unwrap().unwrap();
+}
+
+async fn commit_stage(h: &mut Harness) {
+    commit(h).await;
     h.reconcile().await;
+}
+
+/// Publish the trial's owners, which the RIB acknowledges.
+async fn publish(h: &mut Harness, trial: ConfiguredOwnerPublicationReceipt) {
+    let (published, ()) = tokio::join!(
+        h.mgr
+            .configured_owner_publication(Publication::Publish(trial)),
+        async {
+            while let Some(update) = h.rib_rx.recv().await {
+                if let RibUpdate::PublishDampeningOwners { reply, .. } = update {
+                    reply.send(Ok(())).unwrap();
+                    return;
+                }
+            }
+            panic!("the replacement needs its admission acknowledged");
+        }
+    );
+    published.unwrap();
 }
 
 #[tokio::test]
@@ -59,7 +83,17 @@ async fn refused_limit_edit_never_rebinds_the_port() {
     }
 }
 
-async fn revert(old: Config, earlier: bool, lose_binding: bool) -> bool {
+/// What happens to the binding between the trial's breach and the restore.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Binding {
+    Kept,
+    Lost,
+    /// The restore has not rebound the port yet when the trial settles.
+    Late,
+}
+
+async fn revert(old: Config, earlier: bool, binding: Binding) -> (Harness, PeerKey) {
+    let lose_binding = binding == Binding::Lost;
     let mut h = harness(&[], &[("swp1", 7, true)]);
     h.reload(old.clone()).await;
     h.bind("swp1", Some(endpoint(2, 7))).await;
@@ -85,20 +119,7 @@ async fn revert(old: Config, earlier: bool, lose_binding: bool) -> bool {
         .unwrap();
     h.mgr.stage_transaction_config(next, Full).await.unwrap();
     commit_stage(&mut h).await;
-    let (published, ()) = tokio::join!(
-        h.mgr
-            .configured_owner_publication(Publication::Publish(trial)),
-        async {
-            while let Some(update) = h.rib_rx.recv().await {
-                if let RibUpdate::PublishDampeningOwners { reply, .. } = update {
-                    reply.send(Ok(())).unwrap();
-                    return;
-                }
-            }
-            panic!("the replacement needs its admission acknowledged");
-        }
-    );
-    published.unwrap();
+    publish(&mut h, trial).await;
     assert_ne!(h.session(&key), session);
     assert_eq!(h.mgr.peers[&key].max_prefixes, Some(1));
     if !earlier {
@@ -127,8 +148,18 @@ async fn revert(old: Config, earlier: bool, lose_binding: bool) -> bool {
         .stage_transaction_config(old.clone(), FullRestore)
         .await
         .unwrap();
-    commit_stage(&mut h).await;
-    Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+    if binding == Binding::Late {
+        commit(&mut h).await;
+        h.mgr.unnumbered_runtime.config_due = false;
+    } else {
+        commit_stage(&mut h).await;
+    }
+    let message = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+    if binding == Binding::Late {
+        assert!(message.contains("binding not restored"), "{message}");
+        h.mgr.unnumbered_runtime.config_due = true;
+        h.reconcile().await;
+    }
     let key = if lose_binding {
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
         h.bind("swp1", Some(endpoint(3, 7))).await;
@@ -148,14 +179,15 @@ async fn revert(old: Config, earlier: bool, lose_binding: bool) -> bool {
         assert_eq!(h.mgr.max_prefix_restart_wake(), deadline);
         assert_eq!(h.mgr.max_prefix_latches[&key].error, "earlier");
     }
-    h.mgr.peers[&key].enabled
+    (h, key)
 }
 
 #[tokio::test]
 async fn expired_limit_releases_only_the_candidate_incident() {
-    for lose_binding in [false, true] {
+    for binding in [Binding::Kept, Binding::Lost] {
         for old in [limit(100, "shutdown"), limit(1, "warning")] {
-            assert!(Box::pin(revert(old, false, lose_binding)).await);
+            let (h, key) = Box::pin(revert(old, false, binding)).await;
+            assert!(h.mgr.peers[&key].enabled);
         }
     }
 }
@@ -166,7 +198,26 @@ async fn earlier_incident_keeps_its_countdown() {
         "swp1",
         "max_prefixes = 100\nmax_prefix_restart_seconds = 60\n",
     ));
-    for lose_binding in [false, true] {
-        assert!(!Box::pin(revert(old.clone(), true, lose_binding)).await);
+    for binding in [Binding::Kept, Binding::Lost] {
+        let (h, key) = Box::pin(revert(old.clone(), true, binding)).await;
+        assert!(!h.mgr.peers[&key].enabled);
+    }
+}
+
+/// The trial removed only the timer (and rebound the port). The restored timer
+/// restarts the neighbor, wherever its binding is by then.
+#[tokio::test(start_paused = true)]
+async fn a_timer_the_trial_removed_is_armed_again() {
+    let old = config_with(&port_stanza(
+        "swp1",
+        "hold_time = 45\nmax_prefixes = 1\nmax_prefix_restart_seconds = 60\n",
+    ));
+    for binding in [Binding::Kept, Binding::Lost, Binding::Late] {
+        let (mut h, key) = Box::pin(revert(old.clone(), false, binding)).await;
+        assert!(!h.mgr.peers[&key].enabled, "{binding:?}");
+        assert!(h.mgr.max_prefix_restart_wake().is_some(), "{binding:?}");
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        assert!(h.mgr.peers[&key].enabled, "{binding:?}");
     }
 }

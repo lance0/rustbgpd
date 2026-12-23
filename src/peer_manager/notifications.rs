@@ -439,6 +439,7 @@ impl PeerManager {
         stop_primary: bool,
         retirements: &mut Vec<NotificationRetirement>,
     ) {
+        self.forfeit_max_prefix_restart(peer_key);
         self.invalidate_max_prefix_restart(peer_key);
         self.publish_peer_lifecycle_event(
             peer_key,

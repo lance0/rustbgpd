@@ -397,10 +397,16 @@ reported count fits the restored settings. This includes a change from
 `warning` to `shutdown`. A dynamic neighbor must reconnect under the
 restored range. One that exceeds the trial limit while the rollback is
 already resetting its session can stay stopped until you enable it. An
-interface-only neighbor with no address waits for its next binding. An
-operator enable or disable during the trial, or a second shutdown, takes
-precedence. Confirming the change keeps the trial limit and does not
-restart the neighbor.
+interface-only neighbor with no address waits for its next binding. After
+an operator enable or disable during the trial, or a second shutdown, the
+rollback requests no restart.
+
+A neighbor that stays stopped follows the restored
+`max_prefix_restart_seconds`. If the change had canceled its countdown, or
+had no interval, a new countdown starts at the rollback. None starts if the
+timed restart already failed, if an operator disabled the neighbor, or if it
+was waiting for an explicit enable before the change. Confirming the change
+keeps the trial limit and does not restart the neighbor.
 
 ### Administrative state
 
