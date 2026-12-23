@@ -5334,7 +5334,10 @@ an incomplete list. A query with `--path-id` still resolves that one path.
 `--direction export` runs the
 [export dry run](#explain-an-export-decision-why-diddidnt-route-x-go-to-peer-y)
 under the same verb (identical to `rbgp rib --prefix <cidr> advertised <peer>
---explain` without RD, labeled, or source flags); it needs no configuration.
+--explain` without RD, labeled, or source flags); it needs no
+`[policy.explain]` configuration, but the peer must be registered for outbound
+updates (a configured peer that is down or not yet registered returns
+`NOT_FOUND`).
 
 The address family is inferred from the prefix (IPv4 / IPv6 unicast).
 Each result reports an outcome:
@@ -6015,6 +6018,11 @@ rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.2 --explain --labeled
 # JSON for scripting
 rbgp --json rib --prefix 203.0.113.0/24 advertised 10.0.0.2 --explain
 ```
+
+The target peer must be registered for outbound updates. A configured peer
+that is down or whose outbound registration is still pending fails with
+`NOT_FOUND` (`not found: peer not registered for outbound updates`) rather
+than returning a ladder.
 
 The gate ladder, in live evaluation order (unicast single-best):
 `best_route` (Loc-RIB best exists) -> `split_horizon` (not sent back to
