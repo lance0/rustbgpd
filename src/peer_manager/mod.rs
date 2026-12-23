@@ -3419,6 +3419,9 @@ impl PeerManager {
                 let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
                 self.retention.claim_on_retirement = until_reset;
+                if result.is_ok() {
+                    self.metrics.record_policy_generation_loaded();
+                }
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3959,7 +3962,6 @@ impl PeerManager {
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
         self.staged_operator_admin.clear();
-        self.metrics.record_policy_generation_loaded();
         Ok(TransactionConfigRollbackToken {
             previous,
             live_restore_failed: false,
@@ -3978,7 +3980,6 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        self.metrics.record_policy_generation_loaded();
         let imports = self.rollback_import_retention().await;
         if rollback.live_restore_failed || imports.is_err() {
             self.conditional_reconcile_fenced = true;

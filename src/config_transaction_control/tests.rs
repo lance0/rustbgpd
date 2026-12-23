@@ -14846,7 +14846,8 @@ async fn error_means_unchanged_failed_transaction_freezes_policy_generation_time
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_secs() as i64;
+            .as_secs()
+            .cast_signed();
         if now > before {
             break;
         }
@@ -14857,5 +14858,14 @@ async fn error_means_unchanged_failed_transaction_freezes_policy_generation_time
         edit.metrics.policy_generation_loaded_timestamp_seconds(),
         before,
         "a failed config transaction must not advance the accepted-generation timestamp"
+    );
+}
+
+#[tokio::test]
+async fn error_means_unchanged_successful_transaction_stamps_policy_generation() {
+    let edit = confirmed_import_edit(60, false, false).await;
+    assert!(
+        edit.metrics.policy_generation_loaded_timestamp_seconds() > 0,
+        "a successful config transaction must stamp the accepted policy generation at commit"
     );
 }
