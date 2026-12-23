@@ -2172,6 +2172,12 @@ impl PeerSession {
     /// Anything less would leave routes on an older chain's result, or, for
     /// those a limit withheld, needs a peer that can send them again.
     pub(super) fn retained_input_covers(&self, family: (Afi, Safi)) -> bool {
+        self.retained_input_covers_session(family) && !self.rib_may_retain(family)
+    }
+
+    /// The same for the routes of this session alone. Until End-of-RIB the RIB
+    /// may also hold routes from before a graceful restart.
+    fn retained_input_covers_session(&self, family: (Afi, Safi)) -> bool {
         let refreshes = self
             .negotiated
             .as_ref()
@@ -2179,15 +2185,36 @@ impl PeerSession {
         self.config.retain_pre_policy
             && self.fsm.state() == SessionState::Established
             && self.negotiated_unicast().contains(&family)
-            && !self.rib_may_retain(family)
             && self.validation_retention.as_ref().is_some_and(|store| {
                 store.gap(family.0).is_none() || !refreshes && store.lacks_only_withheld(family.0)
             })
     }
 
+    /// Whether running the kept input again settles what the family is asked
+    /// for now. A changed chain needs every row of the RIB evaluated. Changed
+    /// data does not: rows from before a graceful restart keep their result
+    /// until End-of-RIB, as they do while the peer is away.
+    fn retained_input_settles(&self, family: (Afi, Safi)) -> bool {
+        self.retained_input_covers(family)
+            || self.retained_input_covers_session(family)
+                && !self
+                    .gr_retained_connection
+                    .import_replay_owed(|owed| owed == family)
+    }
+
     /// Whether every accepted route can be evaluated again under a new import
     /// chain: the peer can send it again, or it is kept.
     pub(super) fn import_replay_available(&self) -> bool {
+        self.replay_available(Self::retained_input_covers)
+    }
+
+    /// Whether every route of this session can be evaluated again with new
+    /// data: a dataset, or RPKI or ASPA tables.
+    pub(super) fn import_data_replay_available(&self) -> bool {
+        self.replay_available(Self::retained_input_settles)
+    }
+
+    fn replay_available(&self, kept: impl Fn(&Self, (Afi, Safi)) -> bool) -> bool {
         self.negotiated.as_ref().is_some_and(|n| {
             n.peer_route_refresh
                 || self.config.retain_pre_policy
@@ -2195,15 +2222,15 @@ impl PeerSession {
                         .negotiated_families()
                         .iter()
                         .filter(|&&family| super::commands::requests_route_refresh(family))
-                        .all(|&family| self.retained_input_covers(family))
+                        .all(|&family| kept(self, family))
         })
     }
 
     /// Run the kept input of one family through import policy again, in
     /// chunks from the run loop. Returns false, with nothing queued, when that
-    /// input does not cover the family: only the peer can replay it then.
+    /// does not settle the family: only the peer can replay it then.
     pub(super) fn replay_retained_family(&mut self, family: (Afi, Safi)) -> bool {
-        if !self.retained_input_covers(family) {
+        if !self.retained_input_settles(family) {
             return false;
         }
         let (afi, safi) = family;
