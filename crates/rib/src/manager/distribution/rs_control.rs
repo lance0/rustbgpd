@@ -11,8 +11,8 @@
 //! [`crate::update::RibUpdate::SetPeerRsControl`].
 //!
 //! The recognized matrix, with `RS` the route server's ASN and `PEER`
-//! the target peer's ASN (standard forms exist only when both ASNs fit
-//! 16 bits; the large forms are the RFC 8195 idiom and work for 4-byte
+//! the target peer's ASN (a standard form exists when every ASN in it
+//! fits 16 bits; the large forms are the RFC 8195 idiom and work for 4-byte
 //! ASNs — extended-community control forms are deliberately not
 //! implemented; draft-ietf-grow-ixp-ext-comms, an expired WG draft, is
 //! retained as rationale, not as a normative requirement):
