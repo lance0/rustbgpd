@@ -10,6 +10,8 @@
 pub mod codec;
 /// MRT dump manager: periodic + on-demand RIB snapshots.
 pub mod manager;
+/// Recorded BGP message (`BGP4MP`) reader (RFC 6396).
+pub mod messages;
 /// MRT `TABLE_DUMP_V2` reader (RFC 6396).
 pub mod reader;
 mod stream;
@@ -21,6 +23,7 @@ pub mod warm_bundle;
 pub mod writer;
 
 pub use manager::MrtManager;
+pub use messages::{MessageReadError, MessageReader, RecordedEvent, RecordedMessage};
 pub use reader::{ReadError, SnapshotEntry, SnapshotNlri, SnapshotReader};
 pub use types::MrtWriterConfig;
 pub use warm_bundle::{

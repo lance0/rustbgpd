@@ -349,6 +349,62 @@ deployment gates that must not accept a valid-but-risky config.
 workflow table in [deployment.md](../how-to/deployment.md) for the full exit-code
 contract.
 
+## Offline import check
+
+`rustbgpd --check-mrt FILE [--json] [CONFIG_PATH]` runs recorded BGP messages
+through the import path of the configured neighbors and reports, per neighbor,
+the accepted and rejected routes. It starts no session, opens no socket and
+does not touch `runtime_state_dir`. It takes no other option.
+
+- **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
+  Add-Path), plain or gzip. Received UPDATEs are evaluated. The markers of an
+  enhanced route refresh (RFC 7313) are applied: its end removes the routes it
+  did not repeat. A received OPEN or NOTIFICATION, or a state change out of
+  Established, ends that neighbor's session and removes its routes. So does
+  another AS number or AS number width for the same address, and NLRI of one
+  family with path IDs after NLRI without, or the reverse. Other records are
+  skipped and counted.
+- **Matching:** by peer address, against `[[neighbors]]` entries with an
+  address. Peers without an entry are listed, not evaluated.
+- **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
+  IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
+  export. An accepted route is not necessarily announced to anyone.
+- **Time:** not modeled. The times in the records are ignored, and no timeout
+  applies. A running daemon can end a session on its hold timer, or remove the
+  routes a refresh did not repeat after five minutes without its end marker;
+  the check does neither.
+- **Complete or `partial`:** after each UPDATE the check looks up every route it
+  named. An announced route must be accepted or rejected, and a withdrawn one
+  gone. A route that is not, for example a path withheld by the Add-Path limit
+  per prefix, or one of a family the entry does not configure, makes the result
+  `partial`.
+- **Limits:** one record in memory at a time, and at most 2,000,000 routes plus
+  unmatched peers per run.
+
+JSON fields (`schema` is `rustbgpd-check-mrt/1`):
+
+| Field | Meaning |
+|---|---|
+| `input` | `messages`. |
+| `records`, `other_records` | MRT records read, and those that were not relevant. |
+| `assumptions`, `not_checked` | What the result rests on and leaves out, as text. |
+| `neighbors[].status` | `evaluated`, `partial` (see `notes`), `not_evaluated` or `no_updates`. |
+| `neighbors[].updates` | Recorded UPDATEs of this neighbor. |
+| `neighbors[].accepted`, `rejected` | Routes at the end of the file, by prefix and path ID. |
+| `neighbors[].session_ends` | Session ends in the file; the counts start after the last one. |
+| `neighbors[].reasons[]` | `reason` as in `rbgp rib received PEER --rejected`, `detail` when there is one, `count`, and up to five `examples`. |
+| `neighbors[].notes` | What could change the result. |
+| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or a message would reset it: `updates` (the number of such messages), `first_record`, `peer_asn`, `reason`. |
+| `unmatched_peers[]` | One entry per `address` and `asn`, with `updates` and `in_dynamic_range`. |
+
+Exit codes: 0 = the file was read to the end and a configured neighbor has an
+UPDATE, whatever the verdicts; 1 = the config was rejected; 2 = invalid
+arguments, a damaged or unreadable file, too many routes, or no UPDATE from a
+configured neighbor.
+
+See [Check a config against recorded routes](../how-to/offline-import-check.md)
+for making a recording and reading the result.
+
 ## Config diff (dry-run reload)
 
 Preview what a SIGHUP reload would change before sending it:

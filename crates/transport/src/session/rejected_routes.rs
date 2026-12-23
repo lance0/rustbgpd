@@ -345,6 +345,15 @@ impl RejectedRouteStore {
         }
     }
 
+    /// Whether `key` is retained, without touching LRU recency.
+    #[allow(
+        dead_code,
+        reason = "the isolated store-allocation tool omits the offline import caller"
+    )]
+    pub(super) fn contains(&self, key: &ImportDecisionKey) -> bool {
+        (self.entries.as_ref()).is_some_and(|entries| entries.contains(key))
+    }
+
     /// Retained identities of one family, unordered, without touching LRU
     /// recency. Bounded by the cap; used to snapshot an RFC 7313 refresh.
     #[allow(
