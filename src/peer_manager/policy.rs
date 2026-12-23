@@ -10,7 +10,8 @@ use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
     ImportValidationDependency, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
     PeerGroupDefinition, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
-    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot, RpolSnapshot,
+    PolicySnapshotApplyError, PolicySnapshotRejectionClass, ResolvedPeerPolicy,
+    RestoredPolicySnapshot, RpolSnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
@@ -588,36 +589,6 @@ pub(super) enum PolicySnapshotFailureKind {
     CompensationAmbiguous,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum PolicySnapshotRejectionClass {
-    NotFound,
-    InvalidArgument,
-    FailedPrecondition,
-    Internal,
-}
-
-impl PolicySnapshotRejectionClass {
-    fn from_error(error: &CatalogMutationError) -> Self {
-        match error {
-            CatalogMutationError::NotFound(_) => Self::NotFound,
-            CatalogMutationError::Invalid(_) => Self::InvalidArgument,
-            CatalogMutationError::StillReferenced { .. }
-            | CatalogMutationError::FailedPrecondition(_)
-            | CatalogMutationError::RestartRequired(_) => Self::FailedPrecondition,
-            CatalogMutationError::Internal(_) => Self::Internal,
-        }
-    }
-
-    fn closed_error(self, code: RuntimeConfigPolicyFailureCode) -> CatalogMutationError {
-        match self {
-            Self::NotFound => CatalogMutationError::not_found(code.as_str()),
-            Self::InvalidArgument => CatalogMutationError::invalid(code.as_str()),
-            Self::FailedPrecondition => CatalogMutationError::failed_precondition(code.as_str()),
-            Self::Internal => CatalogMutationError::internal(code.as_str()),
-        }
-    }
-}
-
 #[derive(Debug)]
 pub(super) struct PolicySnapshotFailure {
     pub(super) kind: PolicySnapshotFailureKind,
@@ -635,7 +606,7 @@ impl PolicySnapshotFailure {
     fn rejected(error: &CatalogMutationError) -> Self {
         Self {
             kind: PolicySnapshotFailureKind::RejectedNoEffect,
-            rejection_class: PolicySnapshotRejectionClass::from_error(error),
+            rejection_class: PolicySnapshotRejectionClass::from_catalog_error(error),
             code: RuntimeConfigPolicyFailureCode::PreflightRejected,
             message: error.to_string(),
         }
@@ -696,7 +667,7 @@ impl PolicySnapshotFailure {
     fn closed_catalog_error(&self) -> CatalogMutationError {
         match self.kind {
             PolicySnapshotFailureKind::RejectedNoEffect => {
-                self.rejection_class.closed_error(self.code)
+                self.rejection_class.closed_catalog_error(self.code)
             }
             PolicySnapshotFailureKind::FullyCompensated
             | PolicySnapshotFailureKind::CompensationAmbiguous => {
@@ -709,9 +680,10 @@ impl PolicySnapshotFailure {
     /// keeps its classification across the actor boundary.
     pub(super) fn into_apply_error(self) -> PolicySnapshotApplyError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect => {
-                PolicySnapshotApplyError::NoEffect(self.message)
-            }
+            PolicySnapshotFailureKind::RejectedNoEffect => PolicySnapshotApplyError::NoEffect {
+                message: self.message,
+                rejection: self.rejection_class,
+            },
             PolicySnapshotFailureKind::FullyCompensated => {
                 PolicySnapshotApplyError::FullyCompensated(self.message)
             }

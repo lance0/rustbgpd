@@ -9047,7 +9047,10 @@ async fn live_policy_impact_mid_fanout_failure_rolls_back_snapshot() {
     // The apply itself fails; the peer-manager command self-heals its live
     // mutations, so the executor only rolls back the snapshot.
     let apply_results = Arc::new(Mutex::new(VecDeque::from([Err(
-        PolicySnapshotApplyError::NoEffect("peer apply failed".to_string()),
+        PolicySnapshotApplyError::NoEffect {
+            message: "peer apply failed".to_string(),
+            rejection: rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Internal,
+        },
     )])));
     let captured_priors = Arc::new(Mutex::new(VecDeque::new()));
     let apply_calls = Arc::new(Mutex::new(Vec::new()));
@@ -9189,9 +9192,10 @@ async fn live_policy_impact_compound_rollback_failure_reports_internal() {
     // commit apply succeeds; the rollback restore apply FAILS too.
     let apply_results = Arc::new(Mutex::new(VecDeque::from([
         Ok(()),
-        Err(PolicySnapshotApplyError::NoEffect(
-            "restore failed".to_string(),
-        )),
+        Err(PolicySnapshotApplyError::NoEffect {
+            message: "restore failed".to_string(),
+            rejection: rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Internal,
+        }),
     ])));
     let apply_calls = Arc::new(Mutex::new(Vec::new()));
     let dynamic_calls = Arc::new(Mutex::new(Vec::new()));

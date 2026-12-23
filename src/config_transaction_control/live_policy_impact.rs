@@ -290,9 +290,20 @@ async fn send_restore_resolved_policy_snapshot(
 /// the owner fences instead of rolling back.
 fn snapshot_apply_error(error: PolicySnapshotApplyError) -> ConfigTransactionApplyError {
     match error {
-        PolicySnapshotApplyError::NoEffect(message) => {
-            ConfigTransactionApplyError::Internal(message)
-        }
+        PolicySnapshotApplyError::NoEffect { message, rejection } => match rejection {
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::NotFound => {
+                ConfigTransactionApplyError::NotFound(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::InvalidArgument => {
+                ConfigTransactionApplyError::InvalidArgument(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::FailedPrecondition => {
+                ConfigTransactionApplyError::FailedPrecondition(message)
+            }
+            rustbgpd_api::peer_types::PolicySnapshotRejectionClass::Internal => {
+                ConfigTransactionApplyError::Internal(message)
+            }
+        },
         PolicySnapshotApplyError::FullyCompensated(message) => {
             ConfigTransactionApplyError::Internal(message).fully_compensated()
         }

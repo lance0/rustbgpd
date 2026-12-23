@@ -4872,6 +4872,7 @@ fn apply_error_to_gnmi_set_error(error: ConfigTransactionApplyError) -> GnmiSetE
         ConfigTransactionApplyError::InvalidArgument(message) => {
             GnmiSetError::InvalidArgument(message)
         }
+        ConfigTransactionApplyError::NotFound(message) => GnmiSetError::NotFound(message),
         ConfigTransactionApplyError::FailedPrecondition(message) => {
             GnmiSetError::FailedPrecondition(message)
         }
@@ -5005,6 +5006,7 @@ fn confirm_abort_rollback_error(
         ConfigTransactionApplyError::InvalidArgument(_) => {
             ConfigTransactionApplyError::Internal(message)
         }
+        ConfigTransactionApplyError::NotFound(_) => ConfigTransactionApplyError::NotFound(message),
         ConfigTransactionApplyError::FailedPrecondition(_) => {
             ConfigTransactionApplyError::FailedPrecondition(message)
         }
