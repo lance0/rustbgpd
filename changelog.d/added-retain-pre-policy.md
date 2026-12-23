@@ -11,8 +11,8 @@
   an accepted-prefix or path limit withholds is kept too, and accepted once
   there is room. Under `"shutdown"`, these limits allow for the previously
   accepted routes until the kept routes have been evaluated again, for at most
-  five minutes. With a received-prefix limit, the routes that it or the path
-  limit withholds are not kept.
+  five minutes. With a received-prefix limit, new routes that it or the path
+  limit withholds are not kept; routes kept from before the limit stay.
   The import policy of a peer without Route Refresh can change all the same;
   such routes stay missing until the limit is raised and the peer announces
   them again or its session resets. A kept route costs about 210 bytes besides

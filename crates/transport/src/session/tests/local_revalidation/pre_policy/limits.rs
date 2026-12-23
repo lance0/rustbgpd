@@ -13,6 +13,7 @@ use super::*;
 use crate::PeerCommandError;
 use crate::handle::{ImportLimits, ImportPolicyInstall};
 use crate::session::MaxPrefixScope;
+use crate::session::tests::max_prefix::add_path_receive_attempts;
 use crate::session::validation_retention::{
     REPLAY_CHUNK, ROOM_PROBES, SIBLING_VISITS, ValidationRetention,
 };
@@ -36,6 +37,14 @@ fn covering(routes: &[[u8; 4]]) -> Vec<VrpEntry> {
 fn without_refresh(session: &mut PeerSession) {
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![V4, V6];
+    install_test_negotiated_session(session, negotiated);
+}
+
+/// The same with Add-Path receive.
+fn without_refresh_for_paths(session: &mut PeerSession) {
+    let mut negotiated = session.negotiated.as_deref().unwrap().clone();
+    negotiated.peer_route_refresh = false;
+    negotiated.peer_enhanced_route_refresh = false;
     install_test_negotiated_session(session, negotiated);
 }
 
@@ -1124,6 +1133,657 @@ async fn a_replay_that_withholds_a_route_leaves_the_policy_changeable() {
     assert_eq!(f.retained(TWO), Some(false));
     assert!(f.session.import_replay_available());
     assert!(!owed(&f.session));
+}
+
+async fn one_path(action: MaxPrefixAction, policy: PolicyChain) -> Fixture {
+    let mut f = limited(action, 10, policy).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    f
+}
+
+/// The path limit counts refused paths under a received-prefix limit, whichever
+/// of the three came last: the paths, that limit or the action.
+#[tokio::test]
+async fn a_shutdown_path_limit_counts_the_refused_paths_in_any_order() {
+    for order in [
+        "paths last",
+        "action last",
+        "received limit last",
+        "received limit with a policy",
+    ] {
+        let mut f = one_path(MaxPrefixAction::Warning, deny(&[v4(ONE)])).await;
+        without_refresh_for_paths(&mut f.session);
+        if order == "paths last" {
+            receive_at_most(&mut f, Some(10)).await;
+            stop_at_limits(&mut f.session).await;
+        }
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), id).await;
+        }
+        if order == "action last" {
+            receive_at_most(&mut f, Some(10)).await;
+            assert_eq!(f.session.counted_paths(v4(ONE)), 2);
+            assert_eq!(f.session.fsm.state(), SessionState::Established);
+            stop_at_limits(&mut f.session).await;
+        } else if order == "received limit last" {
+            stop_at_limits(&mut f.session).await;
+            assert_eq!(f.session.fsm.state(), SessionState::Established);
+            receive_at_most(&mut f, Some(10)).await;
+        } else if order == "received limit with a policy" {
+            stop_at_limits(&mut f.session).await;
+            let mut limits = ImportLimits::from(&f.session.config);
+            limits.max_prefixes_received_ipv4 = Some(10);
+            let policy = deny(&[v4(ONE), v4(THREE)]);
+            f.install_with(policy, limits).await.unwrap();
+        }
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{order}");
+    }
+}
+
+/// The peer has to send the family again for a new policy. Under a received-prefix
+/// limit that policy cannot bring the number of paths down, so the edit that
+/// brings the limit or `"shutdown"` closes the session.
+#[tokio::test]
+async fn a_policy_left_to_the_peer_does_not_hide_refused_paths() {
+    for limit_last in [true, false] {
+        let mut f = split_replay(MaxPrefixAction::Warning).await;
+        f.install(deny(&[v4(ONE)])).await.unwrap();
+        f.drain().await;
+        assert!(!f.session.retained_input_covers(V4));
+        let mut limits = ImportLimits::from(&f.session.config);
+        if limit_last {
+            // Refused, the paths do not count yet.
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+            for id in [1, 2] {
+                f.announce_path((v4(ONE), id), id).await;
+            }
+            stop_at_limits(&mut f.session).await;
+            limits = ImportLimits::from(&f.session.config);
+            limits.max_prefixes_received_ipv4 = Some(10);
+        } else {
+            receive_at_most(&mut f, Some(10)).await;
+            limits.max_prefixes_received_ipv4 = Some(10);
+            limits.max_prefix_action = MaxPrefixAction::Shutdown;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        let policy = deny(&[v4(ONE), v4(THREE)]);
+        f.install_with(policy, limits).await.unwrap();
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Idle,
+            "limit last: {limit_last}"
+        );
+    }
+}
+
+/// A prefix counts as received until the last of its kept routes leaves.
+#[tokio::test]
+async fn a_prefix_counts_as_received_while_one_of_its_paths_is_kept() {
+    for withdrawn in [2, 1] {
+        let mut f = one_path(MaxPrefixAction::Block, deny(&[v4(ONE)])).await;
+        without_refresh_for_paths(&mut f.session);
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), id).await;
+        }
+        receive_at_most(&mut f, Some(1)).await;
+        assert_eq!(received(&f), 1);
+        f.session
+            .process_update(model_withdraw((v4(ONE), withdrawn), true))
+            .await;
+        f.drain().await;
+        let left = 3 - withdrawn;
+        assert_eq!(f.retained_path(ONE, left), Some(false));
+        let before = received(&f);
+        f.announce_path((v4(TWO), 1), 1).await;
+        f.drain().await;
+        let delivered = f.delivered_paths(v4(TWO));
+        f.install(deny(&[])).await.unwrap();
+        f.finish().await;
+        let after = f.retained_path(ONE, left);
+        assert_eq!(
+            (before, delivered, after),
+            (1, vec![], Some(true)),
+            "withdrew {withdrawn}"
+        );
+    }
+}
+
+/// Refused paths kept from before a received-prefix limit are more than the path
+/// limit. One of them that import policy now accepts needs none of the others to
+/// leave first.
+#[tokio::test]
+async fn a_kept_path_accepted_in_a_refresh_needs_no_other_to_leave() {
+    for explicit in [true, false] {
+        let chain = import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(3),
+            ..deny_invalid_statement(true)
+        }]);
+        let mut f = one_path(MaxPrefixAction::Block, chain).await;
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), 3).await;
+        }
+        receive_at_most(&mut f, Some(2)).await;
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        f.announce_path((v4(ONE), 2), 1).await;
+        assert_eq!(f.retained_path(ONE, 2), Some(true));
+        if explicit {
+            f.session
+                .process_update(model_withdraw((v4(ONE), 1), true))
+                .await;
+        }
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.retained_path(ONE, 1), None);
+        assert_eq!(
+            f.delivered_paths(v4(ONE)),
+            [2],
+            "explicit={explicit}, received={}",
+            received(&f)
+        );
+    }
+}
+
+/// `[rpki] local_revalidation` keeps the routes that validation refused, which
+/// count at the change like those of `retain_pre_policy`.
+#[tokio::test]
+async fn a_received_limit_counts_the_routes_kept_for_validation() {
+    for (limit, state) in [(2, SessionState::Established), (1, SessionState::Idle)] {
+        let mut f = fixture_with(vrps(covering(&[TWO])), deny_invalid(true), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+        })
+        .await;
+        without_refresh(&mut f.session);
+        assert!(!f.session.config.retain_pre_policy);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        assert_eq!(f.retained(TWO), Some(false));
+        assert_eq!(received(&f), 1);
+        receive_at_most(&mut f, Some(limit)).await;
+        assert_eq!(f.session.fsm.state(), state);
+        if state == SessionState::Established {
+            assert_eq!(received(&f), 2);
+        }
+    }
+}
+
+/// A policy that reads no validation state keeps no refused route. Changed with
+/// it or after it, the limit counts none, until the peer sends them again.
+#[tokio::test]
+async fn a_received_limit_counts_what_the_new_policy_keeps() {
+    for together in [true, false] {
+        let mut f = fixture_with(vrps(covering(&[TWO])), deny_invalid(true), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        assert_eq!(f.retained(TWO), Some(false));
+        let mut limits = ImportLimits::from(&f.session.config);
+        if !together {
+            f.install_with(deny(&[v4(TWO)]), limits).await.unwrap();
+        }
+        limits.max_prefixes_received_ipv4 = Some(1);
+        f.install_with(deny(&[v4(TWO)]), limits).await.unwrap();
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        assert_eq!(f.next_refresh_request().await, Some(V4.0));
+        f.announce(TWO).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{together}");
+    }
+}
+
+#[tokio::test]
+async fn a_received_limit_counts_each_family_through_a_refresh_and_a_stop() {
+    let v6 = nth(Afi::Ipv6, 0);
+    let mut f = one_path(MaxPrefixAction::Block, deny(&[v4(ONE), v6.0])).await;
+    f.session.config.peer.paths_limit_receive_max = 3;
+    let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
+    negotiated
+        .add_path_families
+        .insert(V6, AddPathMode::Receive);
+    install_test_negotiated_session(&mut f.session, negotiated);
+    for id in [1, 2] {
+        f.announce_path((v4(ONE), id), 1).await;
+        f.session
+            .process_update(UpdateMessage::build(
+                &[],
+                &[],
+                &[
+                    PathAttribute::Origin(Origin::Igp),
+                    PathAttribute::AsPath(sent_as_path(65010)),
+                    v6_reach(vec![NlriEntry {
+                        path_id: id,
+                        prefix: v6.0,
+                    }]),
+                ],
+                true,
+                true,
+                Ipv4UnicastMode::Body,
+            ))
+            .await;
+    }
+    for limit in [Some(2), None, Some(2)] {
+        set_limits(&mut f.session, |c| {
+            c.max_prefixes_received_ipv4 = limit;
+            c.max_prefixes_received_ipv6 = limit;
+        })
+        .await;
+        for p in [v4(ONE), v6.0] {
+            assert_eq!(
+                f.session.counted_paths(p),
+                if limit.is_some() { 2 } else { 0 }
+            );
+        }
+    }
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    receive_at_most(&mut f, None).await;
+    receive_at_most(&mut f, Some(2)).await;
+    f.announce_path((v4(ONE), 2), 1).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    assert_eq!(f.session.counted_paths(v4(ONE)), 1);
+    assert_eq!(f.session.counted_paths(v6.0), 2);
+    receive_at_most(&mut f, None).await;
+    receive_at_most(&mut f, Some(2)).await;
+    assert_eq!(f.session.counted_paths(v4(ONE)), 1);
+    f.finish_sweep().await;
+    f.session
+        .process_update(model_withdraw((v4(ONE), 2), true))
+        .await;
+    f.session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &[v6_unreach(v6.0, 2)],
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    assert_eq!(f.session.counted_paths(v6.0), 1);
+    assert_eq!((received(&f), f.session.received_unicast_v6()), (0, 1));
+    f.session
+        .drive_fsm(Event::ManualStop { reason: None })
+        .await;
+    assert_eq!((received(&f), f.session.received_unicast_v6()), (0, 0));
+    assert_eq!(
+        f.session.validation_retention.as_ref().unwrap().len(),
+        (0, 0)
+    );
+}
+
+/// A route repeated in a refresh while there was no received-prefix limit is
+/// still announced at the end of that refresh.
+#[tokio::test]
+async fn a_route_repeated_without_a_received_limit_counts_after_the_refresh() {
+    for while_off in [false, true] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[v4(ONE)])).await;
+        negotiate(&mut f.session, true, false);
+        receive_at_most(&mut f, Some(1)).await;
+        f.announce(ONE).await;
+        assert_eq!(received(&f), 1);
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        receive_at_most(&mut f, None).await;
+        if while_off {
+            f.announce(ONE).await;
+        }
+        receive_at_most(&mut f, Some(1)).await;
+        if !while_off {
+            f.announce(ONE).await;
+        }
+        assert_eq!(received(&f), 1);
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.retained(ONE), Some(false));
+        let after = received(&f);
+        f.announce(TWO).await;
+        assert_eq!(
+            (after, f.rib_routes().0),
+            (1, vec![]),
+            "replayed while untracked: {while_off}"
+        );
+    }
+}
+
+async fn roll_back(f: &mut Fixture, chain: PolicyChain, limits: ImportLimits) {
+    let (reply, answer) = oneshot::channel();
+    let _ = f
+        .session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(chain)),
+            limits: Some(Box::new(limits)),
+            install: ImportPolicyInstall::Restore,
+            reply,
+        })
+        .await;
+    answer.await.unwrap().unwrap();
+    f.finish().await;
+}
+
+/// No other limit costs a kept route either while it is tried.
+#[tokio::test]
+async fn a_rolled_back_limit_keeps_every_route() {
+    let trials: [fn(&mut ImportLimits); 4] = [
+        |limits| limits.max_prefixes_ipv4 = Some(1),
+        |limits| limits.max_prefixes = Some(1),
+        |limits| limits.max_prefix_action = MaxPrefixAction::Warning,
+        |limits| {
+            limits.max_prefix_action = MaxPrefixAction::Warning;
+            limits.max_prefixes_received_ipv4 = Some(1);
+        },
+    ];
+    for received_limit in [None, Some(10)] {
+        for (index, trial) in trials.iter().enumerate() {
+            for denied in [&[][..], &[v4(ONE), v4(THREE)]] {
+                let context = format!("{received_limit:?}, trial {index}, denied {denied:?}");
+                let mut f = limited(MaxPrefixAction::Block, 2, deny(&[])).await;
+                f.session.config.peer.paths_limit_receive_max = 3;
+                f.session.config.max_prefixes_received_ipv4 = received_limit;
+                negotiate(&mut f.session, true, true);
+                without_refresh_for_paths(&mut f.session);
+                let paths = [ONE, TWO, THREE].map(|route| [1, 2, 3].map(|id| (route, id)));
+                for (route, id) in paths.into_iter().flatten() {
+                    f.announce_path((v4(route), id), id).await;
+                }
+                let prior = ImportLimits::from(&f.session.config);
+                let mut limits = prior;
+                trial(&mut limits);
+                let mut chain = denied.to_vec();
+                chain.push(Prefix::V4(v4_prefix(7)));
+                f.install_with(deny(&chain), limits).await.unwrap();
+                f.finish().await;
+                roll_back(&mut f, deny(&[]), prior).await;
+                for (route, id) in paths.into_iter().flatten() {
+                    assert!(
+                        f.retained_path(route, id).is_some(),
+                        "{context}: {route:?} {id}"
+                    );
+                }
+                assert_eq!(
+                    coverage(&f.session, Afi::Ipv4),
+                    Coverage::Complete,
+                    "{context}"
+                );
+            }
+        }
+    }
+}
+
+/// No peer UPDATE between the paired install and its rollback. The second
+/// route was already kept before the temporary received limit took effect.
+#[tokio::test]
+async fn a_rolled_back_received_limit_keeps_the_waiting_prefix() {
+    for received in [None, Some(1)] {
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        assert_eq!(f.rib_routes().0, vec![v4(ONE)]);
+        assert_eq!(f.retained(TWO), Some(false));
+
+        let prior = ImportLimits::from(&f.session.config);
+        let mut trial = prior;
+        trial.max_prefixes_received_ipv4 = received;
+        f.install_with(deny(&[v4(THREE)]), trial).await.unwrap();
+        f.finish().await;
+
+        roll_back(&mut f, deny(&[]), prior).await;
+        f.rib_routes();
+        f.session
+            .process_update(ipv4_withdraw(prefix(ONE), 0, false))
+            .await;
+        f.drain().await;
+        assert_eq!(f.rib_routes().0, vec![v4(TWO)], "trial cap {received:?}");
+    }
+}
+
+async fn receive_at_most(f: &mut Fixture, limit: Option<u32>) {
+    set_limits(&mut f.session, |config| {
+        config.max_prefixes_received_ipv4 = limit;
+    })
+    .await;
+}
+
+fn received(f: &Fixture) -> usize {
+    f.session.received_unicast_v4()
+}
+
+/// A received-prefix limit comes without a policy, and the peer goes on sending
+/// until it is taken back. Routes kept from before it count and stay, also if
+/// the peer sends them again. Only a new prefix is withheld for good.
+#[tokio::test]
+async fn a_received_limit_counts_the_routes_kept_before_it() {
+    const FOUR: [u8; 4] = [220, 9, 0, 0];
+    for received_limit in [1, 3, 4] {
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[v4(THREE)])).await;
+        for route in [ONE, TWO, THREE] {
+            f.announce(route).await;
+        }
+        receive_at_most(&mut f, Some(received_limit)).await;
+        assert_eq!(received(&f), 3, "limit {received_limit}");
+        for route in [TWO, THREE] {
+            f.session
+                .process_update(announce_from(route, vec![65002, 65003]))
+                .await;
+        }
+        f.announce(FOUR).await;
+        f.drain().await;
+        assert_eq!(received(&f), 3 + usize::from(received_limit == 4));
+        receive_at_most(&mut f, None).await;
+        f.drain().await;
+        for route in [TWO, THREE] {
+            assert_eq!(f.retained(route), Some(false), "limit {received_limit}");
+        }
+        let gap = f.retained(FOUR).is_none();
+        assert_eq!(gap, received_limit != 4);
+        assert_eq!(
+            coverage(&f.session, Afi::Ipv4) == Coverage::Complete,
+            !gap,
+            "limit {received_limit}"
+        );
+        f.rib_routes();
+        f.session
+            .process_update(ipv4_withdraw(prefix(ONE), 0, false))
+            .await;
+        f.drain().await;
+        assert_eq!(f.rib_routes().0, vec![v4(TWO)], "limit {received_limit}");
+    }
+}
+
+/// A path over the path limit was kept before the received-prefix limit, under
+/// which such a path is not. It stays, and has room once no accepted path is in
+/// its way.
+#[tokio::test]
+async fn a_received_limit_leaves_the_paths_kept_before_it() {
+    let deny_med = |med| {
+        import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(med),
+            match_med_le: Some(med),
+            ..deny_invalid_statement(true)
+        }])
+    };
+    for replay in [false, true] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny_med(3)).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        without_refresh_for_paths(&mut f.session);
+        for (route, id, med) in [(ONE, 1, 1), (ONE, 2, 2), (TWO, 1, 3), (TWO, 2, 3)] {
+            f.announce_path((v4(route), id), med).await;
+        }
+        f.drain().await;
+        assert_eq!(f.delivered_paths(v4(ONE)), [1]);
+        receive_at_most(&mut f, Some(1)).await;
+        assert_eq!(received(&f), 2);
+        assert_eq!(f.session.counted_paths(v4(TWO)), 2);
+        if replay {
+            f.install(deny(&[v4(TWO)])).await.unwrap();
+            f.finish().await;
+            // Refused, and over the path limit as well.
+            let mut rows = f
+                .session
+                .validation_retention
+                .as_ref()
+                .unwrap()
+                .rows(None, None);
+            assert!(rows.all(|(key, route)| route.permitted() == (key.0 == v4(ONE))));
+        }
+        f.delivered_paths(v4(ONE));
+        // The first path is refused now, which leaves room for the second.
+        f.install(deny_med(1)).await.unwrap();
+        f.finish().await;
+        assert_eq!(f.retained_path(ONE, 1), Some(false));
+        assert_eq!(f.retained_path(ONE, 2), Some(true), "replay {replay}");
+        assert_eq!(f.delivered_paths(v4(ONE)), [2], "replay {replay}");
+        for id in [1, 2] {
+            assert!(f.retained_path(TWO, id).is_some(), "path {id}");
+        }
+        assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    }
+}
+
+/// A prefix has more refused paths than the path limit from before a
+/// received-prefix limit. Import policy now accepts all: one gets the room, and
+/// the others wait for it to leave.
+#[tokio::test]
+async fn refused_paths_over_the_path_limit_take_turns_once_accepted() {
+    let mut f = one_path(MaxPrefixAction::Block, deny(&[v4(ONE)])).await;
+    without_refresh_for_paths(&mut f.session);
+    for id in [1, 2, 3] {
+        f.announce_path((v4(ONE), id), 1).await;
+    }
+    receive_at_most(&mut f, Some(1)).await;
+    assert_eq!(f.session.counted_paths(v4(ONE)), 3);
+    // Refused once more, they only count.
+    f.install(deny(&[v4(ONE)])).await.unwrap();
+    f.finish().await;
+    let store = f.session.validation_retention.as_ref().unwrap();
+    assert!(store.rows(None, None).all(|(_, route)| !route.permitted()));
+    let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "block");
+    assert!(attempts.abs() < f64::EPSILON, "{attempts} attempts");
+
+    f.install(deny(&[])).await.unwrap();
+    f.finish().await;
+    for (id, left) in [(1, 2), (2, 1), (3, 0)] {
+        assert_eq!(f.delivered_paths(v4(ONE)), [id]);
+        assert_eq!(received(&f), 1);
+        f.session
+            .process_update(ipv4_withdraw(prefix(ONE), id, true))
+            .await;
+        f.drain().await;
+        assert_eq!(f.session.counted_paths(v4(ONE)), left);
+    }
+    assert_eq!(received(&f), 0);
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+}
+
+/// A refused path that import policy now accepts keeps its own place: a new one
+/// of the same UPDATE gets the room that is left.
+#[tokio::test]
+async fn a_refused_path_accepted_with_a_new_one_counts_once() {
+    let chain = import_chain(vec![PolicyStatement {
+        match_rpki_validation: None,
+        match_med_ge: Some(3),
+        ..deny_invalid_statement(true)
+    }]);
+    let mut f = one_path(MaxPrefixAction::Block, chain).await;
+    f.session.config.peer.paths_limit_receive_max = 2;
+    receive_at_most(&mut f, Some(1)).await;
+    f.announce_path((v4(ONE), 1), 3).await;
+    assert_eq!(f.session.counted_paths(v4(ONE)), 1);
+    let paths = [1, 2].map(|path_id| Ipv4NlriEntry {
+        path_id,
+        prefix: prefix(ONE),
+    });
+    let attributes = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(sent_as_path(65010)),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        PathAttribute::Med(1),
+    ];
+    f.session
+        .process_update(UpdateMessage::build(
+            &paths,
+            &[],
+            &attributes,
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    f.drain().await;
+    assert_eq!(f.delivered_paths(v4(ONE)), [1, 2]);
+}
+
+/// The routes kept from before a limit are more than it allows. A path that the
+/// limits still admit does not cost the family those routes.
+#[tokio::test]
+async fn a_path_admitted_under_a_received_limit_drops_no_kept_route() {
+    for (paths, limit, before, new) in [
+        (1, 2, [(ONE, 1), (ONE, 2), (ONE, 3)], (TWO, 1)),
+        (2, 1, [(ONE, 1), (TWO, 1), (THREE, 1)], (ONE, 2)),
+    ] {
+        let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+        f.session.config.peer.paths_limit_receive_max = paths;
+        negotiate(&mut f.session, true, true);
+        without_refresh_for_paths(&mut f.session);
+        for (route, id) in before {
+            f.announce_path((v4(route), id), 1).await;
+        }
+        receive_at_most(&mut f, Some(limit)).await;
+        f.announce_path((v4(new.0), new.1), 1).await;
+        assert_eq!(f.retained_path(new.0, new.1), Some(true));
+        assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+        for (route, id) in before {
+            assert!(f.retained_path(route, id).is_some(), "{route:?} {id}");
+        }
+    }
+}
+
+/// `shutdown` counts the kept routes at the change, also the refused one.
+#[tokio::test]
+async fn a_received_limit_below_the_kept_routes_closes_the_session() {
+    for (limit, state) in [(2, SessionState::Idle), (3, SessionState::Established)] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 10, deny(&[v4(THREE)])).await;
+        for route in [ONE, TWO, THREE] {
+            f.announce(route).await;
+        }
+        receive_at_most(&mut f, Some(limit)).await;
+        assert_eq!(f.session.fsm.state(), state, "limit {limit}");
+    }
+}
+
+/// The limit comes during a refresh. A kept route that the peer has yet to send
+/// again counts only until the refresh ends without it.
+#[tokio::test]
+async fn a_received_limit_during_a_refresh_counts_a_route_until_its_end() {
+    for sent_again in [false, true] {
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[v4(THREE)])).await;
+        negotiate(&mut f.session, true, false);
+        for route in [ONE, TWO, THREE] {
+            f.announce(route).await;
+        }
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        f.announce(ONE).await;
+        receive_at_most(&mut f, Some(1)).await;
+        assert_eq!(received(&f), 3);
+        if sent_again {
+            f.announce(TWO).await;
+        }
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        assert_eq!(received(&f), 1 + usize::from(sent_again));
+        // What the refresh ended does not count again, though it is not
+        // removed yet.
+        receive_at_most(&mut f, None).await;
+        receive_at_most(&mut f, Some(1)).await;
+        assert_eq!(received(&f), 1 + usize::from(sent_again));
+        f.finish_sweep().await;
+        assert_eq!(f.retained(TWO), sent_again.then_some(false));
+        assert_eq!(f.retained(THREE), None);
+    }
 }
 
 /// At the received stage a route is withheld for good, but the kept ones, all
@@ -2220,6 +2880,8 @@ struct World {
     told: ValidationSnapshot,
     /// The setting goes off and on.
     switches: bool,
+    /// The received-prefix limits, when they go off and on.
+    toggles: Option<[Option<u32>; 2]>,
     /// Announced over a limit that also bounds the store.
     unkept: BTreeSet<Key>,
     /// Since when more is accepted than a shutdown limit allows, and how often
@@ -2282,6 +2944,7 @@ impl World {
             starts_reading: false,
             told,
             switches: false,
+            toggles: None,
             unkept: BTreeSet::new(),
             over_since: None,
             expired: 0,
@@ -2359,6 +3022,30 @@ impl World {
         };
         let kept = |key: &&Key| store.retained(key).is_some() && !store.is_dead(key);
         self.sent.keys().filter(kept).copied().collect()
+    }
+
+    /// With a received-prefix limit, every kept route counts, and no refused
+    /// path that the peer has withdrawn, or left out of a refresh, does.
+    fn check_received(&self, context: &str) {
+        let session = &self.f.session;
+        let plain = session.rejected_plain_prefixes.iter().map(|&p| (p, 0));
+        for key in session.rejected_paths.iter().copied().chain(plain) {
+            assert!(
+                self.sent.contains_key(&key) || self.gone.contains(&key),
+                "{context}: {key:?} is counted and not announced"
+            );
+        }
+        for key in &self.kept() {
+            let counted = if session.receives_add_path_for_prefix(key.0) {
+                session.known_paths.contains(key) || session.rejected_paths.contains(key)
+            } else {
+                session.has_accepted_identity(key.0) || session.has_rejected_identity(key.0)
+            };
+            assert!(
+                !session.tracks_received(key.0) || counted,
+                "{context}: {key:?} is kept and not counted"
+            );
+        }
     }
 
     fn drain_rib(&mut self) {
@@ -2539,7 +3226,8 @@ impl World {
             med,
             origin: 65010 + self.rng.below(2),
         };
-        let fit = !self.may_close();
+        // Blocking keeps the session, so with limits that come and go all are.
+        let fit = self.toggles.is_none() && !self.may_close();
         let before = self.sent.insert(key, sent);
         if fit && self.may_close() && self.rng.below(20) != 0 {
             match before {
@@ -2603,6 +3291,12 @@ impl World {
                 let count = u32::try_from(count).unwrap();
                 *limit = Some((2 + self.rng.below(4)).max(count));
             }
+        }
+        if let Some(received) = self.toggles {
+            let on = self.rng.below(2) == 0;
+            let [ipv4, ipv6] = received.map(|limit| limit.filter(|_| on));
+            limits.max_prefixes_received_ipv4 = ipv4;
+            limits.max_prefixes_received_ipv6 = ipv6;
         }
         limits
     }
@@ -2843,9 +3537,14 @@ impl World {
             35..=42 => {
                 self.sent.remove(&key);
                 self.unkept.remove(&key);
+                let store = self.f.session.validation_retention.as_ref();
                 let unsent = self.stale[family]
                     .as_ref()
-                    .is_some_and(|keys| keys.contains(&key));
+                    .is_some_and(|keys| keys.contains(&key))
+                    || self.open[family].is_some()
+                        && store.is_some_and(|store| {
+                            !store.is_dead(&key) && store.awaits_refresh(&key)
+                        });
                 if unsent && self.rng.below(2) == 0 {
                     // The refresh ends without it.
                     self.gone.insert(key);
@@ -2968,7 +3667,7 @@ impl World {
         );
         let config = &session.config;
         // Only a limit that also bounds the store can leave it incomplete.
-        let bounded = config.max_prefixes_received_ipv4.is_some();
+        let bounded = config.max_prefixes_received_ipv4.is_some() || self.toggles.is_some();
         let store = session.validation_retention.as_ref();
         assert!(
             !self.retain
@@ -3015,7 +3714,7 @@ impl World {
                     "{context}: {key:?} is withheld with room left"
                 );
                 withheld[family] |= full;
-            } else if self.refresh && !self.add_path {
+            } else if self.refresh && !self.add_path && self.toggles.is_none() {
                 assert!(
                     full || received.is_some_and(|b| sent[family] > b as usize),
                     "{context}: {key:?} is missing with room left"
@@ -3038,7 +3737,7 @@ impl World {
 }
 
 /// One random history, which ends as in a new session if it does not close.
-async fn random_session(seed: u64) -> World {
+async fn random_session(seed: u64, toggles: bool) -> World {
     let block = seed % 4 < 2;
     let limit = seed / 4 % 6;
     // The setting is on, `local_revalidation` is alone, or it switches.
@@ -3058,6 +3757,9 @@ async fn random_session(seed: u64) -> World {
             2 if !block => config.max_prefixes = Some(5),
             2 => config.max_prefixes_ipv6 = Some(2),
             3 => {
+                if toggles {
+                    config.peer.paths_limit_receive_max = 1;
+                }
                 config.max_prefixes_received_ipv4 = Some(5);
                 config.max_prefixes_received_ipv6 = Some(5);
             }
@@ -3071,6 +3773,13 @@ async fn random_session(seed: u64) -> World {
     })
     .await;
     world.switches = retention == 2;
+    if toggles {
+        let limits = ImportLimits::from(&world.f.session.config);
+        world.toggles = Some([
+            limits.max_prefixes_received_ipv4,
+            limits.max_prefixes_received_ipv6,
+        ]);
+    }
     let context = format!(
         "seed {seed} block {block} limit {limit} retention {retention} families {} add_path {} \
          refresh {} enhanced {} silent {}",
@@ -3080,12 +3789,18 @@ async fn random_session(seed: u64) -> World {
     let steps = 20 + world.rng.below(120);
     for step in 2..steps {
         world.step(step, &context).await;
+        if toggles && world.up() && world.rng.below(8) == 0 {
+            world.asked[0] |= world.refresh;
+            world.change_limits(step, &context).await;
+        }
+        world.check_received(&context);
         if !world.up() {
             break;
         }
     }
     if world.up() {
         world.settle(&context).await;
+        world.check_received(&context);
     }
     tokio::time::resume();
     if world.up() {
@@ -3104,7 +3819,7 @@ async fn random_session(seed: u64) -> World {
 async fn a_replay_ends_as_a_new_session_whatever_its_order() {
     let (mut settled, mut closed, mut withheld, mut expired) = (0, 0, 0, 0);
     for seed in 0..864 {
-        let world = random_session(seed).await;
+        let world = random_session(seed, false).await;
         expired += world.expired;
         if world.up() {
             settled += 1;
@@ -3120,6 +3835,19 @@ async fn a_replay_ends_as_a_new_session_whatever_its_order() {
         "only {withheld} sessions met a blocking limit"
     );
     assert!(expired > 20, "only {expired} deadlines passed");
+}
+
+/// The same while received-prefix limits go off and on. No route that is kept
+/// leaves the received count.
+#[tokio::test]
+async fn kept_routes_count_whenever_a_received_limit_comes() {
+    let blocks_received = |seed: &u64| seed % 4 < 2 && matches!(seed / 4 % 6, 3 | 5);
+    let mut withheld = 0;
+    for seed in (0..864).filter(blocks_received) {
+        let world = random_session(seed, true).await;
+        withheld += usize::from(world.rib.len() < world.accepted().len());
+    }
+    assert!(withheld > 30, "only {withheld} sessions met a limit");
 }
 
 /// The peer owes the only family. The new policy refuses the accepted path,
@@ -3197,4 +3925,73 @@ async fn a_kept_path_counts_in_a_refresh_once_the_peer_sends_it() {
         assert_eq!(f.session.fsm.state(), SessionState::Established);
         assert_eq!(f.retained_path(ONE, 2), None);
     }
+}
+
+/// A path over the path limit is kept and counts, and the peer opens a refresh,
+/// in which it sends that path again or not.
+async fn refreshed_capped_path(repeat: bool, toggle: bool) -> Fixture {
+    let mut f = one_path(MaxPrefixAction::Block, deny(&[])).await;
+    for id in [1, 2] {
+        f.announce_path((v4(ONE), id), id).await;
+    }
+    assert_eq!(f.delivered_paths(v4(ONE)), [1]);
+    receive_at_most(&mut f, Some(1)).await;
+    assert_eq!(f.session.counted_paths(v4(ONE)), 2);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    if toggle {
+        receive_at_most(&mut f, None).await;
+        receive_at_most(&mut f, Some(1)).await;
+    }
+    f.announce_path((v4(ONE), 1), 1).await;
+    if repeat {
+        f.announce_path((v4(ONE), 2), 4).await;
+    }
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.finish_sweep().await;
+    f.drain().await;
+    f.rib_routes();
+    assert_eq!(f.retained_path(ONE, 1), Some(true));
+    assert_eq!(f.retained_path(ONE, 2), repeat.then_some(false));
+    f
+}
+
+#[tokio::test]
+async fn a_capped_path_counts_after_a_refresh_that_repeats_it() {
+    for (repeat, toggle) in [(false, false), (true, false), (true, true)] {
+        let f = refreshed_capped_path(repeat, toggle).await;
+        let counted = f.session.counted_paths(v4(ONE));
+        assert_eq!(counted, 1 + usize::from(repeat), "{repeat} {toggle}");
+        assert_eq!(received(&f), 1);
+    }
+}
+
+/// The kept path takes the place of the accepted one, ahead of a new prefix.
+#[tokio::test]
+async fn a_repeated_capped_path_comes_before_a_new_prefix() {
+    let mut f = refreshed_capped_path(true, false).await;
+    let nlri = |addr| Ipv4NlriEntry {
+        prefix: prefix(addr),
+        path_id: 1,
+    };
+    let attrs = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(sent_as_path(65010)),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ];
+    f.session
+        .process_update(UpdateMessage::build(
+            &[nlri(TWO)],
+            &[nlri(ONE)],
+            &attrs,
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    f.drain().await;
+    let (announced, _) = f.rib_routes();
+    assert_eq!(
+        (announced, f.retained_path(ONE, 2), f.retained_path(TWO, 1)),
+        (vec![v4(ONE)], Some(true), None)
+    );
 }

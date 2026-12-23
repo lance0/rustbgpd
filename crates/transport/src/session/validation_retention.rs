@@ -1345,7 +1345,6 @@ impl ValidationRetention {
     }
 
     /// Whether an ended refresh left this retained identity to be removed.
-    #[cfg(test)]
     pub(super) fn is_dead(&self, key: &RetainedKey) -> bool {
         let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
         self.family(key)
@@ -1769,11 +1768,13 @@ impl PeerSession {
         }
     }
 
-    /// Whether `prefix` is accepted, and how many more paths it can have.
+    /// Whether `prefix` is accepted, and how many of its kept paths can be, too.
+    /// Rejected ones take up no room of theirs: either they do not count, or
+    /// the kept paths count with them.
     fn path_room(&self, prefix: Prefix) -> (bool, usize) {
         #[cfg(test)]
         ROOM_PROBES.set(ROOM_PROBES.get() + 1);
-        let free = usize::from(self.path_cap()).saturating_sub(self.counted_paths(prefix));
+        let free = usize::from(self.path_cap()).saturating_sub(self.accepted_paths(prefix));
         (self.has_accepted_identity(prefix), free)
     }
 
@@ -1828,11 +1829,38 @@ impl PeerSession {
     /// Whether a path over the path limit is kept, as import policy may still
     /// refuse another path of its prefix. With a received-prefix limit refused
     /// paths count too, and both limits together bound the store.
-    pub(super) fn keeps_capped(&self, prefix: Prefix) -> bool {
-        !self.tracks_received(prefix)
+    /// Then only one that is counted stays: it was kept before that limit.
+    pub(super) fn keeps_capped(&self, key: RetainedKey) -> bool {
+        (!self.tracks_received(key.0) || self.rejected_paths.contains(&key))
             && (self.keeps_withheld()
                 || self.config.max_prefix_action == MaxPrefixAction::Shutdown
                     && self.validation_retention.is_some())
+    }
+
+    /// A received-prefix limit was added. While there is one, each kept route
+    /// that is not accepted counts as a rejected path, and leaves that count
+    /// when the peer withdraws it or a refresh ends without it. The peer
+    /// announced these before the limit, so all count, also those over the path
+    /// limit: a prefix must not leave the count, or be new to an evaluation,
+    /// while one of its routes is kept.
+    ///
+    /// One turn walks the kept routes, as the start of a refresh does.
+    pub(super) fn count_kept_rejects(&mut self, afi: Afi) {
+        let Some(store) = &self.validation_retention else {
+            return;
+        };
+        let kept: Vec<_> = store
+            .rows(Some(afi), None)
+            .filter(|(key, route)| !route.accepted() && !store.is_dead(key))
+            .map(|(key, _)| (*key, store.awaits_refresh(key)))
+            .collect();
+        for ((prefix, path_id), awaits_refresh) in kept {
+            self.count_rejected_path(prefix, path_id);
+            if awaits_refresh {
+                self.refresh_accounting_await_rejected(prefix, path_id);
+            }
+            self.log_counted_excess(prefix, path_id);
+        }
     }
 
     /// Whether paths over the path limit may only be so until a replay is done.
@@ -1887,6 +1915,13 @@ impl PeerSession {
         received_at: impl Fn(RetainedKey) -> ReceivedAt,
         attrs: impl FnOnce() -> Arc<AttrSet>,
     ) {
+        // Kept again, whatever the reason that it is not accepted: it counts
+        // as received beyond the refresh that is open.
+        for (key, retain) in &evaluated {
+            if retain.is_some_and(|(_, verdict)| verdict != RetainedVerdict::Accepted) {
+                self.refresh_accounting_replay_rejected(key.0, key.1);
+            }
+        }
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
@@ -1907,7 +1942,7 @@ impl PeerSession {
             store.routes[family_index(afi)].is_empty()
                 && evaluated.iter().any(|(key, _)| prefix_afi(key.0) == afi)
         });
-        let ceilings = (store.rule == RetentionRule::All).then(|| self.pre_policy_ceilings());
+        let ceilings = (store.rule == RetentionRule::All).then(|| self.insert_ceilings());
         let inputs = first.contains(&true).then(|| self.import_inputs());
         let Some(store) = self.validation_retention.as_mut() else {
             return;
@@ -2004,6 +2039,20 @@ impl PeerSession {
             match self.config.peer.paths_limit_receive_max {
                 0 => bound.max(PRE_POLICY_CEILING),
                 paths => bound.saturating_mul(usize::from(paths)),
+            }
+        })
+    }
+
+    /// The bound at which a new route costs the family its kept routes. Where
+    /// `block` limits both prefixes and paths, only routes kept from before a
+    /// limit was set or lowered are above [`Self::pre_policy_ceilings`], and a
+    /// route the limits still admit must not drop them.
+    fn insert_ceilings(&self) -> [usize; 2] {
+        self.pre_policy_ceilings().map(|ceiling| {
+            if self.blocks_over_limit() {
+                ceiling.max(PRE_POLICY_CEILING)
+            } else {
+                ceiling
             }
         })
     }
