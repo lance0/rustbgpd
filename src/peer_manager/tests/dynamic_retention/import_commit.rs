@@ -769,15 +769,19 @@ async fn check_pre_apply_disconnect(retire_between_restores: bool) {
         // policy restore replies. Hold just that command at the mailbox
         // until the manager has processed the real idle notification.
         let forward = async {
+            let mut retire = Some(Box::pin(retire));
             while let Some(command) = commands.recv().await {
-                if matches!(command, InternalCommand::RestoreTransactionConfig { .. }) {
+                if matches!(command, InternalCommand::RestoreTransactionConfig { .. })
+                    && let Some(retire) = retire.take()
+                {
                     retire.await;
-                    internal.send(command).await.unwrap();
-                    return;
                 }
                 internal.send(command).await.unwrap();
             }
-            panic!("publication failure did not restore the config snapshot");
+            assert!(
+                retire.is_none(),
+                "publication failure did not restore the config snapshot"
+            );
         };
         tokio::join!(apply, forward).0
     } else {
