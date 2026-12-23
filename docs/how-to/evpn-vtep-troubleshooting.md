@@ -871,7 +871,10 @@ or installs remote prefixes.
 6. `L3 op failed permanently` means the kernel refused an L3 route,
    neighbor or Router MAC write; the log line names the error and
    `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes
-   that are still refused. Common causes are IPv6 turned off on the L3VXLAN
+   that are still refused. It also counts refused repairs of rows that the
+   kernel lost; their log lines start with `drift:`. While the IP-VRF is
+   not `Ready`, nothing is tried and the count can drop to 0 (step 1).
+   Common causes are IPv6 turned off on the L3VXLAN
    device (or an MTU below 1280) and a remote VTEP address that is also a
    local address in the VRF. Correct the cause; the daemon tries each refused
    write again at the next periodic kernel check, within 60 seconds.

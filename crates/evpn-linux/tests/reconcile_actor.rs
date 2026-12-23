@@ -14247,6 +14247,107 @@ async fn refused_route_counts_while_its_retry_waits() {
     h.shutdown().await;
 }
 
+/// Rows that were installed vanish, and the kernel refuses each repair. They
+/// count as refused until they are back, also while a retry waits.
+#[tokio::test(start_paused = true)]
+async fn refused_repairs_count_until_the_rows_are_back() {
+    let [single_mac, group_mac] = [l3_r2_mac(0), l3_r2_mac(1)];
+    let routes = mixed_l3_prefixes(single_mac, group_mac);
+    let (mut h, first) = spawn_l3_ready(routes.clone()).await;
+    assert_eq!(first.current_apply_failures, BTreeMap::new());
+    let vrf_id = l3_vrf_id();
+    let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new([203, 0, 113, 0].into(), 24));
+    h.handle.force_remove_l3_route(L3_TABLE_ID, prefix);
+    h.handle
+        .force_remove_l3_neighbor(L3_IFINDEX, ipa("10.0.0.2"));
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, single_mac);
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, group_mac);
+    for repair in [
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.4"),
+            router_mac: single_mac,
+        },
+        DataplaneOp::AddL3Neighbor {
+            vrf_id,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.2"),
+            router_mac: group_mac,
+        },
+        DataplaneOp::AddL3VxlanFdb {
+            vrf_id,
+            l3vxlan_ifindex: L3_IFINDEX,
+            router_mac: single_mac,
+            next_hop: ipa("10.0.0.4"),
+        },
+    ] {
+        h.handle.inject_failure_permission_denied(Some(repair));
+    }
+    h.handle.reject_l3_fdb_nhg_rows(1);
+    // The next pass repairs the route and the neighbor. The Router MACs wait
+    // for their retry.
+    for (generation, refused) in [(2, 4), (3, 2)] {
+        h.intent_tx
+            .send(l3_intent(generation, l3_ip_vrfs(), routes.clone()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, generation).await;
+        let key = (Some(vni(vrf_id.as_u32())), "l3", "permanent");
+        assert_eq!(report.current_apply_failures, [(key, refused)].into());
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let repaired = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv());
+    let repaired = repaired.await.expect("no retry").unwrap();
+    assert_eq!(repaired.fdb_nhg_drift_counters.l3_fdb_repaired, 2);
+    assert_eq!(repaired.current_apply_failures, BTreeMap::new());
+    h.shutdown().await;
+}
+
+/// The kernel refuses to delete a withdrawn route, and something else removes
+/// it. The report of the pass that finds it gone no longer counts it.
+#[tokio::test(start_paused = true)]
+async fn refused_delete_stops_counting_once_the_route_is_gone() {
+    let (capture, _guards) = capture_logs("op");
+    let mut h = spawn_l3_group_harness();
+    let routes = l3_r2_table(1, 1, false);
+    let prefix = routes.iter().next().unwrap().0.1;
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), routes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.l3_routes().len(), 1);
+    let delete = DataplaneOp::RemoveRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix,
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.4"),
+    };
+    h.handle.inject_failure_permission_denied(Some(delete));
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let mut report = wait_for_generation(&mut h, 2).await;
+    let scope = Some(vni(l3_vrf_id().as_u32()));
+    let refused = BTreeMap::from([((scope, "l3", "permanent"), 1)]);
+    h.handle.force_remove_l3_route(L3_TABLE_ID, prefix);
+    let retired = || {
+        let lines = capture.lines.lock().unwrap();
+        lines
+            .iter()
+            .any(|(_, line)| line.contains("retiring bookkeeping") && line.contains("IpRoute"))
+    };
+    while !retired() {
+        assert_eq!(report.current_apply_failures, refused);
+        let next = tokio::time::timeout(Duration::from_secs(300), h.report_rx.recv());
+        report = next.await.expect("no check").unwrap();
+    }
+    assert_eq!(report.current_apply_failures, BTreeMap::new());
+    h.shutdown().await;
+}
+
 /// A MAC is withdrawn while its VLAN is off the VXLAN port, where its VXLAN
 /// row is read without the VLAN. Both rows go once the instance is ready.
 #[tokio::test(start_paused = true)]

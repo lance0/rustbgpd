@@ -1187,6 +1187,9 @@ struct ActorState {
     /// and must stay at `debug!` until one full census observes the expected
     /// kernel row intact.
     warned_l3_fdb_drift: BTreeSet<(u32, MacAddress)>,
+    /// Router MAC rows whose repair the kernel refused, for the report. Their
+    /// retry runs on backoff.
+    refused_l3_fdb_repairs: BTreeMap<(u32, MacAddress), IpVrfId>,
     /// LAN-290: NHIDs inside rustbgpd's reserved ranges whose kernel
     /// object is shape-conflicting (written by a co-resident netlink
     /// agent in violation of the single-writer contract). Each ID is
@@ -1274,7 +1277,8 @@ struct ActorState {
     /// retry when the desired op changes, suppress when the exact
     /// permanent-failed op recurs.
     l3_permanent_failures: BTreeMap<L3OpKey, DataplaneOp>,
-    /// Refused ops that a periodic check cleared and that have not run since.
+    /// Refused ops that the next pass may run: a periodic check cleared them,
+    /// or they repair a lost route or neighbor, which no pass suppresses.
     /// A group op among them still blocks adoption cleanup, and a repeated
     /// refusal logs at debug. A key leaves when its op succeeds, is refused
     /// again or leaves the plan. Any install of the same group row counts as
@@ -1524,6 +1528,7 @@ impl ActorState {
             l3_repair_errors: BTreeSet::new(),
             l3_neighbors_tried: BTreeMap::new(),
             warned_l3_fdb_drift: BTreeSet::new(),
+            refused_l3_fdb_repairs: BTreeMap::new(),
             foreign_nhids: BTreeSet::new(),
             foreign_since_report: ForeignStateCounters::default(),
             warned_managed_netdevs: BTreeSet::new(),
@@ -3524,6 +3529,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             if let Some(key) = l3_key.as_ref() {
                                 self.state.l3_permanent_failures.remove(key);
+                                self.state.l3_refusals_cleared.remove(key);
                                 self.state.l3_retry.record_success(*key);
                             }
                             continue;
@@ -4052,9 +4058,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                     // A lost row was written before, so the
                                     // kernel can take it again, for example
                                     // once IPv6 is back on.
-                                    if restore.is_none() {
-                                        self.state.l3_permanent_failures.insert(key, op.clone());
-                                    }
+                                    let refused = if restore.is_none() {
+                                        &mut self.state.l3_permanent_failures
+                                    } else {
+                                        &mut self.state.l3_refusals_cleared
+                                    };
+                                    refused.insert(key, op.clone());
                                 }
                                 if repeated {
                                     tracing::debug!(?op, error = %e, "L3 op is still refused");
@@ -4149,6 +4158,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.l3_repair_errors.clear();
             self.state.l3_neighbors_tried.clear();
             self.state.warned_l3_fdb_drift.clear();
+            self.state.refused_l3_fdb_repairs.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
             // actor.
@@ -6015,6 +6025,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             .hold_l3_fdb(candidate.vrf_id, key, target, lookup_cache);
                         break;
                     }
+                    if e.class() == FailureClass::Permanent {
+                        let refused = &mut self.state.refused_l3_fdb_repairs;
+                        refused.insert(key, candidate.vrf_id);
+                    }
                     let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     let retry_in_ms =
                         u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
@@ -6052,6 +6066,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state
             .warned_l3_fdb_drift
             .retain(|key| active_l3_fdb_keys.contains(key));
+        // A repair that is still due has a retry. A planned write of the same
+        // row counts by itself.
+        let retries = &self.state.l3_retry;
+        self.state
+            .refused_l3_fdb_repairs
+            .retain(|&(l3vxlan_ifindex, router_mac), vrf_id| {
+                let key = L3OpKey::Fdb {
+                    l3vxlan_ifindex,
+                    router_mac,
+                };
+                ready_l3vxlan_ifindex.contains_key(vrf_id)
+                    && !planned_l3_keys.contains(&key)
+                    && retries.next_due_for(key).is_some()
+            });
     }
 
     async fn repair_l3_nhg_members(
@@ -8893,8 +8921,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         // A refusal that a check cleared stays one until its write has run.
         let refused = self.state.l3_permanent_failures.values();
-        for op in refused.chain(self.state.l3_refusals_cleared.values()) {
-            let vni = l3_op_vrf_id(op).and_then(|vrf| EvpnInstanceId::new(vrf.as_u32()).ok());
+        let refused = refused.chain(self.state.l3_refusals_cleared.values());
+        let repairs = self.state.refused_l3_fdb_repairs.values().copied();
+        for vrf in refused.map(l3_op_vrf_id).chain(repairs.map(Some)) {
+            let vni = vrf.and_then(|vrf| EvpnInstanceId::new(vrf.as_u32()).ok());
             *current_apply_failures
                 .entry((vni, "l3", current_failure_class(FailureClass::Permanent)))
                 .or_insert(0) += 1;
