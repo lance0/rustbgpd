@@ -853,13 +853,28 @@ async fn caught_up_client_without_the_family_gets_no_flowspec_withdrawal() {
 
 /// A scoped IPv4 session without Extended Next Hop cannot encode even
 /// withdrawals. Keep the key for a capable reconnect inside the same hold.
-#[test]
-fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+fn withheld_ipv4_withdrawal(awaited: bool) {
     const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
-    let mut manager = holding_manager(FAMILY);
+    let mut manager = if awaited {
+        let start = tokio::time::Instant::now();
+        let missing = SelectionDeferralWaiterConfig {
+            peer: peer_v4(WAITER).into(),
+            families: vec![FAMILY],
+        };
+        RibManager::new(
+            mpsc::channel(8).1,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(10, 255, 0, 254)),
+            BgpMetrics::new(),
+        )
+        .with_eor_source_wait([missing], start, start + Duration::from_secs(60))
+    } else {
+        holding_manager(FAMILY)
+    };
     let (_old_tx, mut old_rx, _) =
         connect_with(&mut manager, SESSION, &[FAMILY], false, true, None);
-    let _waiter = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
+    let _waiter = (!awaited).then(|| connect_waiter_for(&mut manager, WAITER, &[FAMILY]));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 32);
     let key = (Prefix::V4(prefix), 0);
     let mut rib = PeerRib::new();
@@ -889,7 +904,13 @@ fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
         connect_with(&mut manager, SESSION + 2, &[FAMILY], false, true, None);
     manager.resync_dirty_peers_bounded();
     assert_eq!(count_withdrawals(&mut new_rx, &mut rib, key), (1, 0));
-    assert!(manager.selection_deferred(FAMILY));
+    assert!(manager.eor_withheld(peer_v4(OBSERVER), FAMILY));
+}
+
+#[test]
+fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+    withheld_ipv4_withdrawal(false);
+    withheld_ipv4_withdrawal(true);
 }
 
 /// A family that is negotiated but withheld from export, as IPv6 without a
