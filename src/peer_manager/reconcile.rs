@@ -82,7 +82,8 @@ impl PeerManager {
             .filter_map(|cfg| {
                 let peer = PeerKey::new(cfg.address, cfg.interface.clone());
                 self.peers.get(&peer).map(|managed| {
-                    let enabled = super::lifecycle::config_admin_enable(managed, cfg)
+                    let enabled = self
+                        .config_admin_enable(managed, cfg)
                         .unwrap_or(managed.enabled);
                     if let Some(reason) =
                         super::lifecycle::replacement_stop(managed.enabled, enabled, cfg)

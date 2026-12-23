@@ -150,7 +150,11 @@ mod unnumbered {
         }
         pub(super) fn held_latches(
             &mut self,
-        ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        ) -> impl Iterator<Item = (&String, &mut super::MaxPrefixLatch, bool, Option<u32>)>
+        {
+            std::iter::empty()
+        }
+        pub(super) fn operator_disabled_unbound_ports(&self) -> impl Iterator<Item = &str> {
             std::iter::empty()
         }
         pub(super) fn unnumbered_bound_peer(&self, _: &str) -> Option<PeerKey> {
@@ -4009,8 +4013,10 @@ impl PeerManager {
         self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
-        if scope == TransactionConfigScope::Full {
-            self.begin_limit_trial();
+        match scope {
+            TransactionConfigScope::Full => self.begin_limit_trial(),
+            TransactionConfigScope::FullRestore => self.begin_trial_undo(&previous),
+            TransactionConfigScope::FibTablesOnly => {}
         }
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
@@ -4027,6 +4033,7 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
+        self.cancel_trial_undo();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
