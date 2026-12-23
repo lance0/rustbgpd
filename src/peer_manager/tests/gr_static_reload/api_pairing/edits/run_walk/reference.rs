@@ -8,7 +8,13 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Seconds since the walk began.
 pub(super) type Seconds = u64;
 
-pub(super) const CRASH_WINDOW: Seconds = 600;
+/// The neighbor that a dynamic range accepts. Its settings are those of the
+/// peer group.
+pub(super) const DYNAMIC: &str = "member";
+/// The interface-only neighbor.
+pub(super) const PORT: &str = "port";
+
+const CRASH_WINDOW: Seconds = 600;
 const CRASHES: usize = 3;
 /// How long routes above a new limit may take to leave when the import policy
 /// that denies them changes with the limit.
@@ -36,6 +42,11 @@ pub(super) struct Settings {
 impl Settings {
     fn accepts(self, routes: u32) -> u32 {
         if self.narrow { routes.min(1) } else { routes }
+    }
+
+    fn differs_in_policy_only(self, other: Self) -> bool {
+        let narrow = other.narrow;
+        Self { narrow, ..self } == other
     }
 
     /// The limit that stops the session.
@@ -72,8 +83,32 @@ enum Excess {
     Until(Seconds),
 }
 
+/// A neighbor accepted from a dynamic range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Member {
+    /// The daemon lists it while it is connected, disabled or latched.
+    listed: bool,
+    /// The settings of its peer group, for its next connection.
+    group: Settings,
+}
+
+/// The address of an interface-only neighbor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Address {
+    Bound,
+    Lost,
+    /// Found again while a transaction was not published.
+    Found,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Neighbor {
+    member: Option<Member>,
+    port: Option<Address>,
+    /// What a transaction gives an interface-only neighbor once published.
+    staged: Option<Settings>,
+    /// Its countdown ended while it had no address.
+    expired: bool,
     pub(super) settings: Settings,
     /// Disabled by the operator or by `admin_down`.
     off: bool,
@@ -96,7 +131,8 @@ pub(super) enum Held {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct View {
     pub(super) held: Option<Held>,
-    pub(super) limit: Option<u32>,
+    /// `None` if it does not report its limit.
+    pub(super) limit: Option<Option<u32>>,
     pub(super) restart: Option<u32>,
     pub(super) hold: u16,
     /// `max_prefix_action` as `NeighborState` reports it.
@@ -108,8 +144,16 @@ pub(super) struct View {
 
 impl Neighbor {
     /// A neighbor that was just added.
-    fn new(settings: Settings) -> Self {
+    fn new(name: &str, settings: Settings) -> Self {
+        let group = Member {
+            listed: false,
+            group: settings,
+        };
         Self {
+            member: (name == DYNAMIC).then_some(group),
+            port: (name == PORT).then_some(Address::Bound),
+            staged: None,
+            expired: false,
             settings,
             off: settings.down,
             stop: None,
@@ -179,8 +223,16 @@ impl Neighbor {
     /// Take `next`, in place or with a new session. Administrative state
     /// follows `admin_down` only where that changes.
     fn edit(mut self, next: Settings, replace: bool, aggregate: bool, now: Seconds) -> Vec<Self> {
+        if replace && self.port.is_some() {
+            // Open: a new session cancels the countdown, but this neighbor
+            // keeps its shutdown "until the restart hold-down expires".
+            self.session = None;
+            let mut ends = self.clone().edit(next, false, aggregate, now);
+            ends.extend(self.without_countdown().edit(next, false, aggregate, now));
+            return ends;
+        }
         let prev = std::mem::replace(&mut self.settings, next);
-        if replace || prev.hold != next.hold {
+        if replace || prev.hold != next.hold && self.port.is_none() {
             self.session = None;
             self = self.without_countdown();
         }
@@ -243,6 +295,172 @@ impl Neighbor {
         ends
     }
 
+    fn bound(&self) -> bool {
+        self.port.is_none_or(|address| address == Address::Bound)
+    }
+
+    /// An interface-only neighbor takes `next`: any edit but a policy edit
+    /// binds it again.
+    fn edit_port(mut self, next: Settings, kind: Kind, aggregate: bool, now: Seconds) -> Vec<Self> {
+        if self.settings == next {
+            return vec![self];
+        }
+        if self.settings.differs_in_policy_only(next) {
+            return self.edit(next, false, aggregate, now);
+        }
+        let bound = self.bound();
+        if kind == Kind::Reload {
+            return self.edit(next, bound, aggregate, now);
+        }
+        let mut ends = Vec::new();
+        if !bound {
+            // Open: which settings it reports before the publication.
+            ends = self.clone().edit(next, false, aggregate, now);
+        }
+        self.staged = Some(next);
+        ends.push(self);
+        ends
+    }
+
+    /// It has an address again, and a countdown that ended meanwhile starts it.
+    fn binds(mut self, now: Seconds) -> Self {
+        self.port = Some(Address::Bound);
+        self.expired = false;
+        let due = self.stop.and_then(|stop| stop.restart_at);
+        if due.is_some_and(|(_, latest)| latest <= now) {
+            self.stop = None;
+        }
+        self
+    }
+
+    /// The transaction is published, or a change has ended.
+    fn settled(mut self, aggregate: bool, now: Seconds) -> Vec<Self> {
+        let bound = self.bound();
+        if self.port == Some(Address::Found) {
+            self = self.binds(now);
+        }
+        match self.staged.take() {
+            Some(next) => self.edit(next, bound, aggregate, now),
+            None => vec![self],
+        }
+    }
+
+    /// The member's peer group changes to `next`.
+    fn edit_group(
+        mut self,
+        member: Member,
+        next: Settings,
+        kind: Kind,
+        aggregate: bool,
+        now: Seconds,
+    ) -> Vec<Self> {
+        let (prev, runs) = (member.group, self.settings);
+        self.member = Some(Member {
+            group: next,
+            ..member
+        });
+        if !member.listed {
+            self.settings = next;
+            return vec![self];
+        }
+        if prev == next {
+            return vec![self];
+        }
+        if self.session.is_none() {
+            // A held member takes the settings with its next connection. The
+            // documents do not say which of them its report shows, but the
+            // timer moves with the change, or with its publication.
+            let mut waits = vec![self.clone()];
+            waits.extend(self.clone().retimed(next, now));
+            let hold = runs.hold;
+            for settings in [next, Settings { hold, ..next }] {
+                let taken = Self {
+                    settings,
+                    ..self.clone()
+                };
+                waits.extend(taken.retimed_from(runs, now));
+            }
+            return waits;
+        }
+        let policy = Settings {
+            narrow: next.narrow,
+            ..runs
+        };
+        if kind == Kind::Transaction {
+            let takes = prev.differs_in_policy_only(next) && policy == next;
+            let mut ends = vec![self.clone()];
+            if takes {
+                ends = self.edit(next, false, aggregate, now);
+            }
+            return ends;
+        }
+        if prev.hold == next.hold && runs.hold == next.hold {
+            return self.edit(next, false, aggregate, now);
+        }
+        // The session keeps its settings until it reconnects, all but the
+        // restart timer.
+        let timed = Settings {
+            restart: next.restart,
+            ..runs
+        };
+        let policy = Settings {
+            restart: next.restart,
+            ..policy
+        };
+        if policy == next {
+            return self.edit(next, false, aggregate, now);
+        }
+        let mut ends = Vec::new();
+        if prev.hold == next.hold {
+            // Open: whether an edit without a reset reaches a session that
+            // still waits for an earlier one.
+            let limits = Settings {
+                hold: runs.hold,
+                narrow: runs.narrow,
+                ..next
+            };
+            ends.extend(self.clone().edit(limits, false, aggregate, now));
+        }
+        ends.extend(self.edit(timed, false, aggregate, now));
+        ends
+    }
+
+    /// A held member takes another restart time from `next`.
+    fn retimed(self, next: Settings, now: Seconds) -> Vec<Self> {
+        let from = self.settings;
+        let settings = Settings {
+            restart: next.restart,
+            ..from
+        };
+        Self { settings, ..self }.retimed_from(from, now)
+    }
+
+    fn retimed_from(mut self, from: Settings, now: Seconds) -> Vec<Self> {
+        if let Some(stop) = &mut self.stop
+            && stop.restart_at.is_some()
+            && from.restart != self.settings.restart
+        {
+            stop.restart_at = due(self.settings.restart, now);
+        }
+        vec![self]
+    }
+
+    /// A transaction that changed the group's session settings is published.
+    fn reset(mut self, reset: bool, now: Seconds) -> Vec<Self> {
+        let Some(member) = self.member.filter(|member| member.listed && reset) else {
+            return vec![self];
+        };
+        if self.session.is_some() {
+            self.session = None;
+            return vec![self.released()];
+        }
+        let from = self.settings;
+        let mut ends = self.clone().retimed(member.group, now);
+        self.settings = member.group;
+        ends.extend(self.retimed_from(from, now));
+        ends
+    }
+
     /// `now` is later than at the last step.
     fn passed(mut self, now: Seconds) -> Vec<Self> {
         self.crashes.retain(|crash| now < crash + CRASH_WINDOW);
@@ -253,10 +471,14 @@ impl Neighbor {
         }) = self.stop
             && earliest <= now
         {
-            if now < latest {
+            // Open: whether the countdown of a neighbor without an address
+            // ends, or waits for the address and can still be changed.
+            if now < latest || !self.bound() {
                 ends.push(self.clone());
             }
             self.stop = None;
+            self.expired = !self.bound();
+            self = self.released();
         }
         if let Some(Excess::Until(until)) = self.session.and_then(|session| session.excess) {
             ends.extend(self.clone().counted(now));
@@ -273,6 +495,18 @@ impl Neighbor {
         self.session = None;
         self.crashes.push(now);
         self.crash_latched |= self.crashes.len() >= CRASHES;
+        self.released()
+    }
+
+    /// A member with no session and nothing that holds it is removed.
+    fn released(mut self) -> Self {
+        if self.session.is_none()
+            && self.held().is_none()
+            && let Some(member) = &mut self.member
+        {
+            member.listed = false;
+            self.settings = member.group;
+        }
         self
     }
 
@@ -281,7 +515,7 @@ impl Neighbor {
         self.stop = None;
         self.crash_latched = false;
         self.crashes.clear();
-        self
+        self.released()
     }
 
     fn disable(mut self) -> Self {
@@ -293,18 +527,29 @@ impl Neighbor {
         self.without_countdown()
     }
 
-    fn take(self, event: Event, now: Seconds) -> Vec<Self> {
+    fn take(mut self, event: Event, now: Seconds) -> Vec<Self> {
         match event {
+            Event::Enable | Event::Disable if self.member.is_some_and(|m| !m.listed) => vec![self],
+            Event::Enable | Event::Disable | Event::Connect(_) if !self.bound() => vec![self],
+            Event::Lose => {
+                self.session = None;
+                self.port = Some(Address::Lost);
+                vec![self]
+            }
+            Event::Find => vec![self.binds(now)],
             Event::Enable => vec![self.enable()],
             Event::Disable => vec![self.disable()],
             Event::Connect(routes) if self.session.is_none() && self.held().is_none() => {
+                if let Some(member) = &mut self.member {
+                    member.listed = true;
+                }
                 self.announce(routes, now)
             }
             Event::Announce(routes) if self.session.is_some() => self.announce(routes, now),
-            Event::Close => vec![Self {
-                session: None,
-                ..self
-            }],
+            Event::Close => {
+                self.session = None;
+                vec![self.released()]
+            }
             Event::Crash if self.session.is_some() => vec![self.crash(now)],
             _ => vec![self],
         }
@@ -312,11 +557,19 @@ impl Neighbor {
 
     /// `self` with the restart time the daemon reports, if they agree.
     fn seen(&self, view: &View, now: Seconds) -> Option<Self> {
+        // Open: which settings a neighbor without an address reports while a
+        // transaction that changes them is not published.
+        let staged = self.staged.filter(|_| !self.bound());
+        (staged.into_iter().chain([self.settings]))
+            .find_map(|settings| self.seen_with(settings, view, now))
+    }
+
+    fn seen_with(&self, settings: Settings, view: &View, now: Seconds) -> Option<Self> {
         let mut seen = self.clone();
         // A crash latch hides the countdown it blocks.
         let armed = (self.stop.and_then(|stop| stop.restart_at)).filter(|_| !self.crash_latched);
-        let configured = self.stop.is_none() && self.settings.restart.is_some();
-        let action = match self.settings.action {
+        let configured = self.stop.is_none() && settings.restart.is_some();
+        let action = match settings.action {
             Action::Block => "block",
             Action::Warning => "warning",
             Action::Shutdown if configured || armed.is_some() => "restart",
@@ -324,23 +577,37 @@ impl Neighbor {
         };
         // Open: whether a neighbor that is stopped already reports the stop
         // or an action configured since.
-        let action = view.action == action || self.stop.is_some() && view.action == "shutdown";
-        let timer = match (armed, view.restart_in.map(|seconds| now + seconds)) {
+        let stopped = if armed.is_some() {
+            "restart"
+        } else {
+            "shutdown"
+        };
+        let mut action = view.action == action || self.stop.is_some() && view.action == stopped;
+        let mut timer = match (armed, view.restart_in.map(|seconds| now + seconds)) {
+            (Some((_, latest)), Some(due)) if !self.bound() && latest <= now => due == now,
             (Some((earliest, latest)), Some(due)) => {
                 seen.stop.as_mut().unwrap().restart_at = Some((due, due));
                 (earliest..=latest).contains(&due)
             }
             (armed, due) => armed.is_none() && due.is_none(),
         };
+        let mut held = view.held == self.held();
+        if !self.bound() {
+            // Its report can show a disable that ends with its next address,
+            // or not show one, and shows an ended countdown as a stop. How it
+            // runs is compared once it has an address.
+            let disable = |held| !matches!(held, Some(Held::Crash | Held::Limit));
+            held |= disable(view.held) && disable(self.held());
+            if self.expired && view.restart_in == Some(0) {
+                (held, timer) = (view.held == Some(Held::Limit), true);
+                action |= view.action == "restart";
+            }
+        }
         let agrees = timer
-            && view.held == self.held()
+            && held
             && action
-            && (view.limit, view.restart, view.hold)
-                == (
-                    self.settings.limit,
-                    self.settings.restart,
-                    self.settings.hold,
-                )
+            && view.limit.is_none_or(|limit| limit == settings.limit)
+            && (view.restart, view.hold) == (settings.restart, settings.hold)
             && view.accepted == self.session.map(|session| session.accepted);
         agrees.then_some(seen)
     }
@@ -382,6 +649,7 @@ struct Trial {
     untouched: BTreeMap<&'static str, Vec<Neighbor>>,
     /// Neighbors an operator enabled or disabled since.
     operator: BTreeSet<&'static str>,
+    published: bool,
     /// How often a limit stopped each neighbor since.
     stops: BTreeMap<&'static str, u32>,
 }
@@ -398,6 +666,10 @@ pub(super) enum Event {
     Close,
     /// The session's task ends without being told to.
     Crash,
+    /// The interface goes down.
+    Lose,
+    /// It is up again, with an address on the link.
+    Find,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -412,7 +684,7 @@ pub(super) struct World {
 impl World {
     pub(super) fn new(configured: &Candidate, aggregate: bool) -> Self {
         let neighbors =
-            (configured.iter()).map(|(name, settings)| (*name, Neighbor::new(*settings)));
+            (configured.iter()).map(|(name, settings)| (*name, Neighbor::new(name, *settings)));
         Self {
             now: 0,
             neighbors: neighbors.collect(),
@@ -461,7 +733,11 @@ impl World {
     pub(super) fn event(mut self, name: &'static str, event: Event) -> Vec<Self> {
         let now = self.now;
         if let Some(trial) = &mut self.trial {
-            if matches!(event, Event::Enable | Event::Disable) {
+            // The daemon refuses both for a neighbor without an address, and
+            // for a member it does not list.
+            let known = (self.neighbors.get(name))
+                .is_some_and(|n| n.bound() && n.member.is_none_or(|member| member.listed));
+            if known && matches!(event, Event::Enable | Event::Disable) {
                 trial.operator.insert(name);
             }
             if let Some(untouched) = trial.untouched.get_mut(name) {
@@ -469,7 +745,22 @@ impl World {
                 untouched.extend(before.into_iter().flat_map(|n| n.take(event, now)));
             }
         }
-        self.split(name, |neighbor| neighbor.take(event, now))
+        // Open: the documents do not say whether a range accepts connections
+        // while a transaction is not published.
+        let refuses = name == DYNAMIC
+            && matches!(event, Event::Connect(_))
+            && self.trial.as_ref().is_some_and(|trial| !trial.published);
+        let defers = event == Event::Find && self.trial.as_ref().is_some_and(|t| !t.published);
+        self.split(name, |neighbor| {
+            let mut ends = neighbor.clone().take(event, now);
+            if defers {
+                let mut waits = neighbor.clone();
+                waits.port = Some(Address::Found);
+                ends.push(waits);
+            }
+            ends.extend(refuses.then_some(neighbor));
+            ends
+        })
     }
 
     pub(super) fn pass(mut self, seconds: Seconds) -> Vec<Self> {
@@ -496,12 +787,13 @@ impl World {
                 .map(|(name, neighbor)| (*name, vec![neighbor.clone()]))
                 .collect(),
             operator: BTreeSet::new(),
+            published: false,
             stops: BTreeMap::new(),
         });
         self.neighbors
             .retain(|name, _| candidate.contains_key(name));
         for (name, settings) in candidate {
-            (self.neighbors.entry(name)).or_insert_with(|| Neighbor::new(*settings));
+            (self.neighbors.entry(name)).or_insert_with(|| Neighbor::new(name, *settings));
         }
         let (now, aggregate) = (self.now, self.aggregate);
         for neighbor in self.neighbors.values_mut() {
@@ -512,7 +804,11 @@ impl World {
         self.each(|world, name| {
             let next = candidate[name];
             world.split(name, |neighbor| {
-                if neighbor.settings == next {
+                if let Some(member) = neighbor.member {
+                    neighbor.edit_group(member, next, kind, aggregate, now)
+                } else if neighbor.port.is_some() {
+                    neighbor.edit_port(next, kind, aggregate, now)
+                } else if neighbor.settings == next {
                     vec![neighbor]
                 } else {
                     neighbor.edit(next, kind == Kind::Transaction, aggregate, now)
@@ -521,17 +817,36 @@ impl World {
         })
     }
 
+    /// The file is replaced. Only now does a transaction reset the members
+    /// whose session settings it changed, and edit interface-only neighbors.
+    pub(super) fn publish(mut self) -> Vec<Self> {
+        let trial = self.trial.as_mut().expect("a change to publish");
+        trial.published = true;
+        let before = trial.before[DYNAMIC].member.expect("a member").group;
+        let now = self.now;
+        let worlds = self.split(DYNAMIC, |neighbor| {
+            let group = neighbor.member.expect("a member").group;
+            neighbor.reset(!before.differs_in_policy_only(group), now)
+        });
+        worlds.into_iter().flat_map(Self::settled).collect()
+    }
+
+    fn settled(self) -> Vec<Self> {
+        let (aggregate, now) = (self.aggregate, self.now);
+        self.split(PORT, |neighbor| neighbor.settled(aggregate, now))
+    }
+
     /// The change stands.
-    pub(super) fn keep(mut self) -> Self {
+    pub(super) fn keep(mut self) -> Vec<Self> {
         self.trial = None;
-        self
+        self.settled()
     }
 
     /// The change is taken back.
     pub(super) fn undo(mut self, undo: Undo) -> Vec<Self> {
         let trial = self.trial.take().expect("a change to take back");
         let current = std::mem::take(&mut self.neighbors);
-        trial
+        let undone = trial
             .before
             .iter()
             .fold(vec![self], |worlds, (name, before)| {
@@ -549,7 +864,8 @@ impl World {
                     }
                 }
                 ends
-            })
+            });
+        undone.into_iter().flat_map(Self::settled).collect()
     }
 
     fn undone(
@@ -561,9 +877,13 @@ impl World {
         undo: Undo,
     ) -> Vec<Neighbor> {
         let restored = before.settings;
+        if let Some(member) = before.member {
+            let current = current.expect("the walk keeps the range");
+            return self.undone_member(name, before, member, current, trial, undo);
+        }
         let Some(mut current) = current else {
             // The change deleted the neighbor.
-            let fresh = Neighbor::new(restored);
+            let fresh = Neighbor::new(name, restored);
             let prior = Neighbor {
                 session: None,
                 ..before.clone()
@@ -576,6 +896,7 @@ impl World {
                 (_, Kind::Transaction) => vec![prior, fresh],
             };
         };
+        current.staged = None;
         if current.settings == restored {
             return vec![current];
         }
@@ -594,8 +915,12 @@ impl World {
             }
         }
         let stops = trial.stops.get(name).copied().unwrap_or(0);
-        let stop_ends = self.undone_stop(before, &current, from, stops, acted, undo);
-        let replaced = trial.kind == Kind::Transaction || from.hold != restored.hold;
+        let stop_ends = self.undone_stop(before, restored, &current, from, stops, acted, undo);
+        let replaced = if current.port.is_some() {
+            !from.differs_in_policy_only(restored)
+        } else {
+            trial.kind == Kind::Transaction || from.hold != restored.hold
+        };
         let mut ends = Vec::new();
         for off in offs {
             for stop in &stop_ends {
@@ -616,18 +941,93 @@ impl World {
         ends
     }
 
+    /// The peer group of a member gets its settings back.
+    fn undone_member(
+        &self,
+        name: &str,
+        before: &Neighbor,
+        member: Member,
+        mut current: Neighbor,
+        trial: &Trial,
+        undo: Undo,
+    ) -> Vec<Neighbor> {
+        let restored = member.group;
+        let now_member = current.member.as_mut().expect("a member");
+        let tried = std::mem::replace(&mut now_member.group, restored);
+        if !now_member.listed {
+            current.settings = restored;
+            return vec![current];
+        }
+        if tried == restored {
+            return vec![current];
+        }
+        let mut choices = vec![restored];
+        if member.listed && before.settings != restored {
+            // It ran older settings than its group had.
+            choices.push(before.settings);
+        }
+        let from = current.settings;
+        let mut ends = Vec::new();
+        if current.session.is_some() {
+            let policy_only = tried.differs_in_policy_only(restored);
+            let resets = trial.kind == Kind::Transaction && !policy_only;
+            if resets && (undo == Undo::Reverted || from != before.settings) {
+                // A refused transaction keeps the session it found. The
+                // documents leave open what happens to one accepted since.
+                let gone = Neighbor {
+                    session: None,
+                    ..current.clone()
+                };
+                ends.push(gone.released());
+            }
+            if !(resets && undo == Undo::Reverted) {
+                for settings in choices {
+                    let end = Neighbor {
+                        settings,
+                        ..current.clone()
+                    };
+                    ends.extend(end.recount(from, self.aggregate, self.now));
+                }
+            }
+            return ends;
+        }
+        let acted = trial.operator.contains(name);
+        let stops = trial.stops.get(name).copied().unwrap_or(0);
+        let stop_ends = choices.iter().flat_map(|settings| {
+            let restored = Settings {
+                restart: restored.restart,
+                ..*settings
+            };
+            self.undone_stop(before, restored, &current, from, stops, acted, undo)
+        });
+        for stop in stop_ends {
+            for settings in choices.iter().copied().chain([from]) {
+                let end = Neighbor {
+                    stop,
+                    settings: Settings {
+                        restart: restored.restart,
+                        ..settings
+                    },
+                    ..current.clone()
+                };
+                ends.push(end.released());
+            }
+        }
+        ends
+    }
+
     /// What becomes of the stop of `current` when the settings from `before`
     /// return in place of `from`.
     fn undone_stop(
         &self,
         before: &Neighbor,
+        restored: Settings,
         current: &Neighbor,
         from: Settings,
         stops: u32,
         acted: bool,
         undo: Undo,
     ) -> Vec<Option<Stop>> {
-        let restored = before.settings;
         let Some(stop) = current.stop else {
             return vec![None];
         };
@@ -642,6 +1042,21 @@ impl World {
             due(restored.restart, self.now)
         };
         let stays = Some(Stop { restart_at, ..stop });
+        if restored.down && undo != Undo::Failed {
+            // No automatic restart for a neighbor that is `admin_down` again,
+            // even if an operator had enabled it. Only the countdown of a
+            // session from before the change goes on.
+            let held = Some(Stop {
+                restart_at: None,
+                ..stop
+            });
+            return match stops {
+                0 if undo == Undo::Refused || stop.restart_at.is_some() => vec![stays],
+                0 => vec![held],
+                _ if before.session.is_some() => vec![held, stays],
+                _ => vec![held],
+            };
+        }
         let released = stops == 1 && !acted && before.stop.is_none();
         let fits = restored.limit.is_none_or(|limit| stop.count <= limit);
         match restored.action {
@@ -656,13 +1071,14 @@ impl World {
 
     /// `self` as far as the daemon agrees with it.
     pub(super) fn seen(&self, views: &BTreeMap<&'static str, View>) -> Option<Self> {
-        if !self.neighbors.keys().eq(views.keys()) {
-            return None;
-        }
         let mut world = self.clone();
-        for (name, neighbor) in &mut world.neighbors {
-            *neighbor = neighbor.seen(&views[name], self.now)?;
+        let listed = (world.neighbors.iter_mut())
+            .filter(|(_, neighbor)| neighbor.member.is_none_or(|member| member.listed));
+        let mut count = 0;
+        for (name, neighbor) in listed {
+            *neighbor = neighbor.seen(views.get(name)?, self.now)?;
+            count += 1;
         }
-        Some(world)
+        (count == views.len()).then_some(world)
     }
 }

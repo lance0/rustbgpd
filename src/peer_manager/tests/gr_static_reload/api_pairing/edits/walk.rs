@@ -222,14 +222,14 @@ impl Client {
     }
 
     pub(super) async fn connect(peers: &mpsc::Sender<PeerManagerCommand>) -> Option<Self> {
-        let (client, _) = Self::dial(peers, SOURCE, open()).await?;
+        let (client, _) = Self::dial(peers, (SOURCE, 40000).into(), open()).await?;
         Some(client)
     }
 
     /// Connect as `address`. Also the daemon's OPEN.
     pub(super) async fn dial(
         peers: &mpsc::Sender<PeerManagerCommand>,
-        address: IpAddr,
+        address: SocketAddr,
         open: OpenMessage,
     ) -> Option<(Self, OpenMessage)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -237,7 +237,7 @@ impl Client {
         let (socket, accepted) = tokio::join!(socket, listener.accept());
         let command = PeerManagerCommand::AcceptInbound {
             stream: accepted.unwrap().0,
-            peer_addr: SocketAddr::from((address, 40000)),
+            peer_addr: address,
             tcp_ao_info: None,
             tcp_ao_generation: None,
         };

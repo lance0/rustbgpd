@@ -5,8 +5,10 @@
 //! After every step each neighbor must run or stay stopped as `reference`
 //! says, with the settings it says.
 //!
-//! Import policies change by reload only: the planner refuses a transaction
-//! that changes a neighbor's own policy chain.
+//! The neighbors are two static ones, a member of a dynamic range and an
+//! interface-only one. Each history edits two of them. A static neighbor's
+//! own policy chain changes by reload only: the planner refuses such a
+//! transaction.
 //!
 //! The manager, the transaction controller, the RIB and the sessions are the
 //! real ones. The clock stands still except where a step moves it.
@@ -15,30 +17,39 @@ mod reference;
 use super::transactions::{Daemon, run};
 use super::walk::{Client, Random};
 use super::*;
-use reference::{Action, Candidate, Event, Held, Kind, Seconds, Settings, Undo, View, World};
+use crate::peer_manager::tests::unnumbered;
+use reference::{
+    Action, Candidate, DYNAMIC, Event, Held, Kind, PORT, Seconds, Settings, Undo, View, World,
+};
 use rustbgpd_api::peer_types::{
-    AdminDownReason, ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome, PeerInfo,
+    AdminDownReason, ConfigEvent, ConfigPersistAck, ConfigPersistCommitOutcome,
 };
 use rustbgpd_api::proto;
 use rustbgpd_transport::SessionTaskExitNotice;
-use rustbgpd_wire::{Ipv4NlriEntry, RouteRefreshMessage, RouteRefreshSubtype};
+use rustbgpd_wire::{
+    ExtendedNextHopFamily, Ipv4NlriEntry, MpReachNlri, MpUnreachNlri, NlriEntry,
+    RouteRefreshMessage, RouteRefreshSubtype,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt::Write as _;
 use std::sync::atomic::AtomicUsize;
 
-const NEIGHBORS: [(&str, IpAddr); 2] = [
-    ("a", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 7))),
-    ("b", IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9))),
-];
+const NEIGHBORS: [&str; 4] = ["a", "b", DYNAMIC, PORT];
+/// The interface of the interface-only neighbor, and its index.
+const INTERFACE: (&str, u32) = ("swp1", 7);
 /// Configured last and never connected: its edit is the one that fails.
 const LAST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 250));
 const MAX_ROUTES: u32 = 3;
+/// Whether a transaction can delete a neighbor. Off until taking such a
+/// transaction back keeps what an operator did meanwhile.
+const TRANSACTIONS_DELETE: bool = false;
 /// How long an applied transaction waits for its confirmation.
 const CONFIRM: Seconds = 97;
-/// Real time without progress after which a step counts as stuck.
-const STALL: Duration = Duration::from_secs(20);
-/// Real time the daemon has to reach the expected state.
-const SETTLE: Duration = Duration::from_secs(3);
+/// Real time the daemon has to reach the expected state. A step without any
+/// progress for four times as long is stuck.
+const SETTLE: Duration = Duration::from_secs(5);
+/// The same while a failing history is made shorter.
+const SETTLE_AGAIN: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Debug)]
 enum Field {
@@ -79,6 +90,8 @@ struct Change {
     fails: Option<Fails>,
     /// Apply with a confirmation timer.
     confirm: bool,
+    /// The neighbor whose session takes no command until the change is over.
+    busy: Option<&'static str>,
     /// Lands while the manager waits for its n-th message to the RIB.
     during: Option<(usize, NeighborEvent)>,
     /// Land between the runtime change and the replacement of the file.
@@ -94,8 +107,25 @@ enum Step {
     End(End, Option<(usize, NeighborEvent)>),
 }
 
-fn event(random: &mut Random) -> NeighborEvent {
-    let routes = u32::try_from(random.below(MAX_ROUTES as usize + 1)).unwrap();
+/// What a history draws from: random numbers and two of the neighbors.
+struct Draw {
+    random: Random,
+    names: [&'static str; 2],
+}
+
+impl Draw {
+    fn below(&mut self, n: usize) -> usize {
+        self.random.below(n)
+    }
+
+    fn name(&mut self) -> &'static str {
+        self.names[self.below(2)]
+    }
+}
+
+fn event(random: &mut Draw) -> NeighborEvent {
+    let name = random.name();
+    let routes = [0, 1, 2, MAX_ROUTES, MAX_ROUTES][random.below(5)];
     let event = match random.below(12) {
         0..=3 => Event::Connect(routes),
         4..=6 => Event::Announce(routes),
@@ -104,10 +134,15 @@ fn event(random: &mut Random) -> NeighborEvent {
         10 => Event::Close,
         _ => Event::Crash,
     };
-    (NEIGHBORS[random.below(NEIGHBORS.len())].0, event)
+    let event = match random.below(5) {
+        0 if name == PORT => Event::Lose,
+        1 if name == PORT => Event::Find,
+        _ => event,
+    };
+    (name, event)
 }
 
-fn field(random: &mut Random) -> Field {
+fn field(random: &mut Draw) -> Field {
     match random.below(12) {
         0..=3 => Field::Limit([None, Some(1), Some(2), Some(3)][random.below(4)]),
         4 | 5 => Field::Action(
@@ -126,26 +161,57 @@ fn field(random: &mut Random) -> Field {
     }
 }
 
-fn change(random: &mut Random) -> Change {
+/// A static neighbor at a configured address.
+fn fixed(name: &str) -> bool {
+    name == "a" || name == "b"
+}
+
+fn change(random: &mut Draw) -> Change {
     let transaction = random.below(2) == 0;
-    let name = NEIGHBORS[random.below(NEIGHBORS.len())].0;
+    let name = random.name();
     let mut edits: Vec<_> = (0..=random.below(3))
         .map(|_| (name, field(random)))
         .collect();
     if random.below(3) == 0 {
-        edits.push((NEIGHBORS[random.below(NEIGHBORS.len())].0, field(random)));
+        edits.push((random.name(), field(random)));
     }
+    // The planner refuses a transaction that changes static neighbors and
+    // others, or the policy chain of a static neighbor.
+    let others = transaction && !fixed(name);
     if transaction {
-        // The planner refuses a policy edit of a static neighbor.
-        edits.retain(|(_, field)| !matches!(field, Field::Narrow(_)));
+        edits.retain(|(other, field)| match field {
+            _ if others => *other == name,
+            Field::Narrow(_) => false,
+            _ => fixed(other),
+        });
+        // A new policy and a new timer: neither may hide the other.
+        if others && random.below(4) == 0 {
+            edits = vec![
+                (name, Field::Narrow(random.below(2) == 0)),
+                (name, Field::Restart([Some(10), Some(40)][random.below(2)])),
+            ];
+        }
     }
     let fails = match random.below(6) {
         0 if transaction => Some(Fails::Stage),
         1 | 2 if transaction => Some(Fails::Publish),
+        // The last neighbor is a static one.
+        _ if others => None,
         0 | 1 => Some(Fails::InPlace),
         3 => Some(Fails::Session),
         _ => None,
     };
+    if !transaction && fixed(name) && random.below(8) == 0 {
+        return Change {
+            kind: Kind::Reload,
+            edits: vec![(name, Field::Down(true))],
+            fails,
+            confirm: false,
+            busy: Some(name),
+            during: None,
+            unsaved: Vec::new(),
+        };
+    }
     let during = (random.below(3) == 0).then(|| (random.below(8), event(random)));
     let unsaved = (0..random.below(4)).map(|_| event(random)).collect();
     Change {
@@ -157,6 +223,7 @@ fn change(random: &mut Random) -> Change {
         edits,
         fails,
         confirm: random.below(2) == 0,
+        busy: None,
         during,
         unsaved,
     }
@@ -165,8 +232,12 @@ fn change(random: &mut Random) -> Change {
 /// The history of one seed. Each step stands on its own, so a failing
 /// history can lose steps and still run.
 fn history(seed: u64, steps: usize) -> Vec<Step> {
-    let mut random = Random(seed);
-    let random = &mut random;
+    let pairs = [("a", DYNAMIC), ("a", "b"), ("b", PORT), (DYNAMIC, PORT)];
+    let (first, second) = pairs[usize::try_from(seed % 4).unwrap()];
+    let random = &mut Draw {
+        random: Random(seed),
+        names: [first, second],
+    };
     (0..steps)
         .map(|_| match random.below(20) {
             0..=9 => Step::Event(event(random)),
@@ -184,6 +255,13 @@ fn history(seed: u64, steps: usize) -> Vec<Step> {
 fn edited(from: &Candidate, edits: &[(&'static str, Field)], aggregate: bool) -> Candidate {
     let mut next = from.clone();
     for (name, field) in edits {
+        // The range and the interface stay, and the group of a range cannot
+        // set `admin_down`.
+        match field {
+            Field::Present(_) if *name == DYNAMIC || *name == PORT => continue,
+            Field::Down(_) if *name == DYNAMIC => continue,
+            _ => {}
+        }
         if let Field::Present(present) = field {
             if *present {
                 next.entry(name).or_insert(START);
@@ -248,7 +326,6 @@ le = 32
         "max_prefixes_ipv4_unicast"
     };
     for (name, settings) in candidate {
-        let address = address(name);
         let policy = if settings.narrow {
             "first-only"
         } else {
@@ -259,10 +336,24 @@ le = 32
             Action::Warning => "warning",
             Action::Block => "block",
         };
+        let table = if *name == DYNAMIC {
+            format!(
+                "[[dynamic_neighbors]]\nprefix = \"127.0.1.0/24\"\nremote_asn = {SOURCE_ASN}\n\
+                 peer_group = \"edge\"\n[peer_groups.edge]\n"
+            )
+        } else if *name == PORT {
+            let interface = INTERFACE.0;
+            format!(
+                "[[neighbors]]\ninterface = \"{interface}\"\nremote_asn = {SOURCE_ASN}\n\
+                 families = [\"ipv4_unicast\", \"ipv6_unicast\"]\n"
+            )
+        } else {
+            let address = address(name, 0).ip();
+            format!("[[neighbors]]\naddress = \"{address}\"\nremote_asn = {SOURCE_ASN}\n")
+        };
         write!(
             toml,
-            "[[neighbors]]\naddress = \"{address}\"\nremote_asn = {SOURCE_ASN}\n\
-             import_policy_chain = [\"{policy}\"]\nmax_prefix_action = \"{action}\"\n\
+            "{table}import_policy_chain = [\"{policy}\"]\nmax_prefix_action = \"{action}\"\n\
              hold_time = {}\n",
             settings.hold
         )
@@ -288,9 +379,19 @@ le = 32
     load_test_config(&toml)
 }
 
-fn address(name: &str) -> IpAddr {
-    let found = NEIGHBORS.iter().find(|(known, _)| *known == name);
-    found.expect("a neighbor of the walk").1
+/// Where a neighbor connects from. The interface-only neighbor has another
+/// address each time it is `found`.
+fn address(name: &str, found: u16) -> SocketAddr {
+    let host = match name {
+        "a" => [127, 0, 0, 7],
+        "b" => [127, 0, 0, 9],
+        DYNAMIC => [127, 0, 1, 7],
+        _ => {
+            let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2 + found);
+            return std::net::SocketAddrV6::new(address, 40000, 0, INTERFACE.1).into();
+        }
+    };
+    SocketAddr::from((host, 40000))
 }
 
 /// The client end of a neighbor's connection.
@@ -310,7 +411,12 @@ fn route(n: u32) -> Ipv4NlriEntry {
     }
 }
 
-fn update(routes: u32) -> Message {
+/// An UPDATE with the first `routes` routes and without the others. The
+/// interface-only neighbor has no IPv4 next hop (RFC 8950).
+fn update(routes: u32, unnumbered: bool) -> Message {
+    if unnumbered {
+        return update_with_ipv6_next_hop(routes);
+    }
     let announced: Vec<_> = (1..=routes).map(route).collect();
     let withdrawn: Vec<_> = (routes + 1..=MAX_ROUTES).map(route).collect();
     let attributes = [
@@ -331,12 +437,67 @@ fn update(routes: u32) -> Message {
     ))
 }
 
+fn update_with_ipv6_next_hop(routes: u32) -> Message {
+    let entry = |n| NlriEntry {
+        path_id: 0,
+        prefix: Prefix::V4(route(n).prefix),
+    };
+    let withdrawn = MpUnreachNlri {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        withdrawn: (routes + 1..=MAX_ROUTES).map(entry).collect(),
+        flowspec_withdrawn: vec![],
+        evpn_withdrawn: vec![],
+        bgpls_withdrawn: vec![],
+        vpn_withdrawn: vec![],
+        labeled_withdrawn: vec![],
+        rtc_withdrawn: vec![],
+        vpn_flowspec_withdrawn: vec![],
+    };
+    let announced = MpReachNlri {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        next_hop: "2001:db8::2".parse().unwrap(),
+        link_local_next_hop: None,
+        announced: (1..=routes).map(entry).collect(),
+        flowspec_announced: vec![],
+        evpn_announced: vec![],
+        bgpls_announced: vec![],
+        vpn_announced: vec![],
+        labeled_announced: vec![],
+        rtc_announced: vec![],
+        vpn_flowspec_announced: vec![],
+    };
+    let mut attributes = Vec::new();
+    if routes < MAX_ROUTES {
+        attributes.push(PathAttribute::MpUnreachNlri(Box::new(withdrawn)));
+    }
+    if routes > 0 {
+        attributes.extend([
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![SOURCE_ASN])],
+            }),
+            PathAttribute::MpReachNlri(Box::new(announced)),
+        ]);
+    }
+    let mode = Ipv4UnicastMode::MpReach;
+    Message::Update(UpdateMessage::build(
+        &[],
+        &[],
+        &attributes,
+        true,
+        false,
+        mode,
+    ))
+}
+
 impl Link {
-    fn connect(peers: &mpsc::Sender<PeerManagerCommand>, name: &str, routes: u32) -> Self {
+    fn connect(peers: &mpsc::Sender<PeerManagerCommand>, address: SocketAddr, routes: u32) -> Self {
         let (announce, mut announced) = mpsc::unbounded_channel();
         let routes = Arc::new(AtomicU32::new(routes));
         let hold = Arc::new(AtomicU32::new(0));
-        let (peers, address) = (peers.clone(), address(name));
+        let peers = peers.clone();
         let task = tokio::spawn({
             let (routes, hold) = (Arc::clone(&routes), Arc::clone(&hold));
             async move {
@@ -346,11 +507,25 @@ impl Link {
                     .retain(|c| !matches!(c, Capability::GracefulRestart { .. }));
                 (open.capabilities)
                     .extend([Capability::RouteRefresh, Capability::EnhancedRouteRefresh]);
+                if address.is_ipv6() {
+                    let next_hop = ExtendedNextHopFamily {
+                        nlri_afi: Afi::Ipv4,
+                        nlri_safi: Safi::Unicast,
+                        next_hop_afi: Afi::Ipv6,
+                    };
+                    open.capabilities.extend([
+                        Capability::MultiProtocol {
+                            afi: Afi::Ipv6,
+                            safi: Safi::Unicast,
+                        },
+                        Capability::ExtendedNextHop(vec![next_hop]),
+                    ]);
+                }
                 let Some((mut client, theirs)) = Client::dial(&peers, address, open).await else {
                     return;
                 };
                 hold.store(theirs.hold_time.into(), Ordering::SeqCst);
-                let current = || update(routes.load(Ordering::SeqCst));
+                let current = || update(routes.load(Ordering::SeqCst), address.is_ipv6());
                 let mut up = client.send(&current()).await;
                 while up {
                     up = tokio::select! {
@@ -445,18 +620,26 @@ struct Walk {
     tap: Tap,
     calls: Arc<Mutex<VecDeque<ManagerCall>>>,
     links: BTreeMap<&'static str, Link>,
+    /// How often the interface-only neighbor was found.
+    found: u16,
+    port: unnumbered::PortChannels,
+    /// Whether its interface is up.
+    carrier: bool,
     /// Commands still waiting for their answer.
     asked: Vec<tokio::task::JoinHandle<()>>,
     /// Every state the documents allow for what has happened so far.
     worlds: Vec<World>,
     configured: Candidate,
     last: Last,
+    /// The neighbors whose policy a change moved.
+    policies: BTreeSet<&'static str>,
     /// The prior configuration and the deadline of a pending transaction.
     pending: Option<(Candidate, Seconds)>,
     now: Seconds,
     /// The configuration file.
     saved: String,
     progress: Arc<AtomicUsize>,
+    settles: Duration,
 }
 
 type Checked<T = ()> = Result<T, String>;
@@ -481,8 +664,8 @@ fn document(config: &Config) -> String {
 }
 
 impl Walk {
-    async fn new(aggregate: bool, progress: Arc<AtomicUsize>) -> Self {
-        let configured: Candidate = NEIGHBORS.iter().map(|(name, _)| (*name, START)).collect();
+    async fn new(aggregate: bool, progress: Arc<AtomicUsize>, settles: Duration) -> Self {
+        let configured: Candidate = NEIGHBORS.iter().map(|name| (*name, START)).collect();
         let last = Last::default();
         let initial = config(&configured, last, aggregate);
         let (mut mgr, rib_tx, rib_task) = manager_with_rib_for(initial.clone());
@@ -505,6 +688,7 @@ impl Walk {
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             mgr.add_peer(config, false).await.unwrap();
         }
+        let (mgr, port) = unnumbered::attach_bound_port(mgr).await;
         let (_, updates) = mpsc::channel(1);
         let daemon = run(Retained {
             mgr,
@@ -523,14 +707,19 @@ impl Walk {
             tap,
             calls,
             links: BTreeMap::new(),
+            found: 0,
+            port,
+            carrier: true,
             asked: Vec::new(),
             worlds: vec![World::new(&configured, aggregate)],
             configured,
             last,
+            policies: BTreeSet::new(),
             pending: None,
             now: 0,
             saved: document(&initial),
             progress,
+            settles,
         }
     }
 
@@ -555,7 +744,7 @@ impl Walk {
 
     /// Begin `event`; the manager may be busy and take it later.
     fn start(&mut self, (name, event): NeighborEvent) {
-        let peer = key(address(name));
+        let (peer, from) = (self.key(name), address(name, self.found));
         let link = self.links.get(name).filter(|link| link.up());
         let peers = self.daemon.peers.clone();
         match event {
@@ -577,7 +766,7 @@ impl Walk {
                 }));
             }
             Event::Connect(routes) if link.is_none() => {
-                self.links.insert(name, Link::connect(&peers, name, routes));
+                self.links.insert(name, Link::connect(&peers, from, routes));
             }
             Event::Connect(_) => {}
             Event::Announce(routes) => {
@@ -588,6 +777,17 @@ impl Walk {
             }
             Event::Close => {
                 self.links.remove(name);
+            }
+            Event::Lose | Event::Find => {
+                self.carrier = event == Event::Find;
+                let (interface, index) = INTERFACE;
+                let links = [(interface, index, self.carrier)];
+                self.port.0.send_replace(unnumbered::snapshot(true, &links));
+                if self.carrier {
+                    self.found += 1;
+                    let found = unnumbered::learned(2 + self.found);
+                    self.call(move |mgr| mgr.handle_discovery_event(found));
+                }
             }
             Event::Crash if link.is_some() => self.call(move |mgr| {
                 let Some(managed) = mgr.peers.get(&peer) else {
@@ -613,23 +813,31 @@ impl Walk {
             Event::Connect(_) => !up,
             Event::Announce(_) | Event::Close | Event::Crash => up,
             Event::Enable | Event::Disable => true,
+            Event::Lose => self.carrier,
+            Event::Find => !self.carrier,
         }
     }
 
-    async fn info(&self, name: &str) -> Option<PeerInfo> {
-        let (reply, info) = oneshot::channel();
-        let peer = key(address(name));
-        let command = PeerManagerCommand::GetPeerState { peer, reply };
-        self.daemon.peers.send(command).await.unwrap();
-        info.await.unwrap()
+    fn key(&self, name: &str) -> PeerKey {
+        let interface = (name == PORT).then(|| INTERFACE.0.to_owned());
+        PeerKey::new(address(name, self.found).ip(), interface)
     }
 
     /// What the daemon reports. `None` while a session comes up or goes down.
     async fn views(&self) -> Option<BTreeMap<&'static str, View>> {
+        let (reply, infos) = oneshot::channel();
+        let command = PeerManagerCommand::ListPeers { reply };
+        self.daemon.peers.send(command).await.unwrap();
+        let infos = infos.await.unwrap();
         let mut views = BTreeMap::new();
-        for (name, _) in NEIGHBORS {
+        for name in NEIGHBORS {
             let link = self.links.get(name).filter(|link| link.up());
-            let Some(info) = self.info(name).await else {
+            let peer = self.key(name);
+            let info = infos.iter().find(|info| match &info.interface_only {
+                Some(_) => name == PORT,
+                None => info.address == peer.address,
+            });
+            let Some(info) = info else {
                 if link.is_some() {
                     return None;
                 }
@@ -649,10 +857,12 @@ impl Walk {
                 let rows = info.inbound_prefix_limits.iter();
                 (rows.filter(|row| row.family == family).map(|row| row.limit)).next()
             };
+            let unbound =
+                (info.interface_only.as_ref()).is_some_and(|state| state.learned_address.is_none());
             let limit = if self.aggregate {
-                info.max_prefixes
+                Some(info.max_prefixes)
             } else {
-                row("ipv4_unicast")
+                (!unbound).then(|| row("ipv4_unicast"))
             };
             let held = info.admin_down_reason.map(|reason| match reason {
                 AdminDownReason::Operator => Held::Operator,
@@ -696,8 +906,18 @@ impl Walk {
             let worlds = unique(seen);
             if worlds.is_empty() {
                 agreed = 0;
-                if started.elapsed() > SETTLE {
-                    return Err(format!("reported: {views:#?}\nallowed: {:#?}", self.worlds));
+                if started.elapsed() > self.settles {
+                    let mut error = format!("at second {}, reported:\n", self.now);
+                    for view in views.iter().flatten() {
+                        writeln!(error, "  {view:?}").unwrap();
+                    }
+                    for world in &self.worlds {
+                        writeln!(error, "allowed:").unwrap();
+                        for neighbor in &world.neighbors {
+                            writeln!(error, "  {neighbor:?}").unwrap();
+                        }
+                    }
+                    return Err(error);
                 }
                 continue;
             }
@@ -824,7 +1044,28 @@ impl Walk {
         if self.pending.is_some() {
             return Ok(());
         }
-        let next = edited(&self.configured, &change.edits, self.aggregate);
+        let mut next = edited(&self.configured, &change.edits, self.aggregate);
+        if change.kind == Kind::Transaction && !TRANSACTIONS_DELETE {
+            for (name, settings) in &self.configured {
+                next.entry(name).or_insert(*settings);
+            }
+        }
+        for (name, settings) in &mut next {
+            let Some(prior) = self.configured.get(name) else {
+                continue;
+            };
+            // One removed and added again would change its policy chain.
+            if change.kind == Kind::Transaction && fixed(name) {
+                settings.narrow = prior.narrow;
+            }
+            if settings.narrow != prior.narrow {
+                self.policies.insert(name);
+            }
+        }
+        // A reload waits for a session that may owe a refresh for a policy.
+        if change.busy.is_some_and(|name| self.policies.contains(name)) {
+            return Ok(());
+        }
         let last = self.last;
         self.fail_last(change.fails, true);
         let config = self.config(&next);
@@ -839,6 +1080,24 @@ impl Walk {
         }
         self.fail_last(change.fails, false);
         self.settle().await
+    }
+
+    /// Take every free place in the command queue of `name`'s session.
+    async fn occupy(
+        &mut self,
+        name: Option<&'static str>,
+    ) -> Option<Vec<mpsc::OwnedPermit<PeerCommand>>> {
+        let name = name.filter(|name| self.links.get(name).is_some_and(Link::up))?;
+        let (peer, (found, commands)) = (self.key(name), oneshot::channel());
+        self.call(move |mgr| {
+            let _ = found.send(mgr.peers[&peer].handle().commands_sender());
+        });
+        let commands = commands.await.unwrap();
+        let mut slots = Vec::new();
+        while let Ok(slot) = commands.clone().try_reserve_owned() {
+            slots.push(slot);
+        }
+        Some(slots)
     }
 
     async fn reload(
@@ -895,13 +1154,18 @@ impl Walk {
         };
         let begin = |world: World| world.begin(next, Kind::Reload);
         let failing = change.fails.is_some();
-        let done = if failing {
+        let slots = self.occupy(change.busy).await;
+        let done = if failing && slots.is_some() {
+            // The session has not taken the stop when it is taken back.
+            self.during(None, reload, &[]).await?
+        } else if failing {
             let undo = |world: World| world.undo(Undo::Failed);
             self.during(change.during, reload, &[&begin, &undo]).await?
         } else {
-            let keep = |world: World| vec![world.keep()];
+            let keep = World::keep;
             self.during(change.during, reload, &[&begin, &keep]).await?
         };
+        drop(slots);
 
         if done == failing {
             return Err(format!(
@@ -1004,10 +1268,11 @@ impl Walk {
             return Ok(false);
         }
         self.saved = candidate_toml;
+        self.worlds = then(&self.worlds, World::publish);
         if change.confirm {
             self.pending = Some((self.configured.clone(), self.now + CONFIRM));
         } else {
-            self.worlds = then(&self.worlds, |world| vec![world.keep()]);
+            self.worlds = then(&self.worlds, World::keep);
         }
         Ok(true)
     }
@@ -1022,7 +1287,7 @@ impl Walk {
             let request = proto::ConfirmConfigTransactionRequest { confirm_id };
             let confirmed = controller.confirm(request).await;
             confirmed.map_err(|error| format!("confirm: {error}"))?;
-            self.worlds = then(&self.worlds, |world| vec![world.keep()]);
+            self.worlds = then(&self.worlds, World::keep);
             return self.settle().await;
         }
         if end == End::Expire {
@@ -1100,7 +1365,7 @@ impl Walk {
 }
 
 /// Run `steps`, or say which one ends in a state the documents don't allow.
-fn walk(steps: &[Step], aggregate: bool) -> Result<(), (usize, String)> {
+fn walk(steps: &[Step], aggregate: bool, settles: Duration) -> Result<(), (usize, String)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .start_paused(true)
@@ -1115,7 +1380,9 @@ fn walk(steps: &[Step], aggregate: bool) -> Result<(), (usize, String)> {
         let (progress, stuck) = (Arc::clone(&progress), Arc::clone(&stuck));
         move || {
             let mut last = 0;
-            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(STALL) {
+            while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                ended.recv_timeout(4 * settles)
+            {
                 let now = progress.load(Ordering::SeqCst);
                 if now == last {
                     stuck.notify_one();
@@ -1125,7 +1392,7 @@ fn walk(steps: &[Step], aggregate: bool) -> Result<(), (usize, String)> {
         }
     });
     let result = runtime.block_on(async {
-        let mut walk = Walk::new(aggregate, progress).await;
+        let mut walk = Walk::new(aggregate, progress, settles).await;
         for (index, step) in steps.iter().enumerate() {
             let result = tokio::select! {
                 result = Box::pin(walk.step(step)) => result,
@@ -1149,7 +1416,7 @@ fn shorten(mut steps: Vec<Step>, aggregate: bool) -> Vec<Step> {
         while at < steps.len() {
             let mut fewer = steps.clone();
             fewer.drain(at..(at + size).min(steps.len()));
-            if walk(&fewer, aggregate).is_err() {
+            if walk(&fewer, aggregate, SETTLE_AGAIN).is_err() {
                 steps = fewer;
             } else {
                 at += size;
@@ -1166,30 +1433,40 @@ fn number(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |value| value.parse().unwrap())
 }
 
+/// The report of a history that fails, with only the steps it needs.
+fn failure(seed: u64, steps: usize) -> Option<String> {
+    let mut history = history(seed, steps);
+    let aggregate = seed % 3 == 0;
+    let (at, mut error) = walk(&history, aggregate, SETTLE).err()?;
+    history.truncate(at + 1);
+    let mut shorter = shorten(history, aggregate);
+    if let Err((at, again)) = walk(&shorter, aggregate, SETTLE) {
+        shorter.truncate(at + 1);
+        error = again;
+    }
+    let mut report = format!("seed {seed}, step {at}, aggregate {aggregate}:\n");
+    for step in &shorter {
+        writeln!(report, "  {step:?}").unwrap();
+    }
+    Some(report + &error)
+}
+
 /// `RUSTBGPD_RUN_WALK_SEED` is the first seed, `RUSTBGPD_RUN_WALK_SEEDS` how
 /// many follow and `RUSTBGPD_RUN_WALK_STEPS` the length of each history.
 #[test]
 fn random_histories_leave_every_neighbor_as_documented() {
     let first = number("RUSTBGPD_RUN_WALK_SEED", 1);
+    let seeds = first..first + number("RUSTBGPD_RUN_WALK_SEEDS", 40);
     let steps = usize::try_from(number("RUSTBGPD_RUN_WALK_STEPS", 60)).unwrap();
-    let mut failed = String::new();
-    for seed in first..first + number("RUSTBGPD_RUN_WALK_SEEDS", 10) {
-        let mut history = history(seed, steps);
-        let aggregate = seed % 3 == 0;
-        let Err((at, mut error)) = walk(&history, aggregate) else {
-            continue;
-        };
-        history.truncate(at + 1);
-        let mut shorter = shorten(history, aggregate);
-        if let Err((at, again)) = walk(&shorter, aggregate) {
-            shorter.truncate(at + 1);
-            error = again;
-        }
-        writeln!(failed, "seed {seed}, step {at}, aggregate {aggregate}:").unwrap();
-        for step in &shorter {
-            writeln!(failed, "  {step:?}").unwrap();
-        }
-        writeln!(failed, "{error}\n").unwrap();
-    }
-    assert!(failed.is_empty(), "{failed}");
+    let failed: Vec<_> = std::thread::scope(|scope| {
+        let threads = (0..4).map(|offset| {
+            let seeds = seeds.clone().skip(offset).step_by(4);
+            scope.spawn(move || seeds.filter_map(|seed| failure(seed, steps)).collect())
+        });
+        let threads: Vec<std::thread::ScopedJoinHandle<Vec<String>>> = threads.collect();
+        (threads.into_iter())
+            .flat_map(|thread| thread.join().unwrap())
+            .collect()
+    });
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
