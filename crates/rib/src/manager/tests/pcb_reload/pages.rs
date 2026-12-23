@@ -1,0 +1,600 @@
+//! Input between the pages of a per-client-best reload, through the actor's own intake.
+use std::future::{Future, poll_fn};
+use std::sync::atomic::AtomicBool;
+
+use super::super::outbound_prefix_limits::limit_config;
+use super::*;
+use crate::manager::first_group_build::{
+    BEHIND_TURNS_BEFORE_SEAL, authoritative_reload_build_pages,
+};
+use crate::manager::first_group_order::Intake;
+use crate::manager::slice_timing::{checkpoint_count, group_work};
+
+const THIRD: u32 = 0xfde8_000d;
+/// Several pages of up to 1,024 buckets.
+const ROWS: u16 = 3000;
+
+type Pending = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
+
+fn client(n: u8) -> PeerId {
+    peer_v4(Ipv4Addr::new(198, 51, 100, n))
+}
+
+fn reload_command(peers: &[PeerId], policy: &PolicyChain) -> (RibUpdate, Pending) {
+    let (reply, response) = oneshot::channel();
+    let command = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(peers, policy),
+        reply,
+    };
+    (command, response)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Event {
+    /// New preference and tags, or no path, for a block of one source.
+    Replace,
+    /// Other control tags on otherwise unchanged paths, winners or not.
+    Retag,
+    Withdraw,
+    ClientJoins,
+    ClientLeaves,
+    ClientFlaps,
+    SourceLeaves,
+    SecondReload,
+    Refresh,
+    Limit,
+}
+
+const INPUT: [Event; 3] = [Event::Replace, Event::Retag, Event::Withdraw];
+const HELD: [Event; 7] = [
+    Event::ClientJoins,
+    Event::ClientLeaves,
+    Event::ClientFlaps,
+    Event::SourceLeaves,
+    Event::SecondReload,
+    Event::Refresh,
+    Event::Limit,
+];
+
+/// What the peers and the operator last sent, to build the same state afresh.
+struct Model {
+    seed: u32,
+    rows: u16,
+    paths: BTreeMap<(u16, u8), Route>,
+    /// Session of every live source, clients 1 and 2 included.
+    sources: BTreeMap<u8, u64>,
+    policy: PolicyChain,
+    clients: BTreeMap<u8, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
+    replies: Vec<Pending>,
+}
+
+impl Model {
+    /// Tag few paths under odd seeds, so that clients can share the move.
+    fn path(&self, seed: u32, i: u16, source: u8) -> Option<Route> {
+        let mut route = tagged_path(seed, i, source)?;
+        if self.seed % 2 == 1 && !i.is_multiple_of(16) {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.retain(|attr| {
+                    !matches!(
+                        attr,
+                        PathAttribute::Communities(_) | PathAttribute::LargeCommunities(_)
+                    )
+                });
+            });
+        }
+        Some(route)
+    }
+
+    fn receipt(&self, source: u8, announced: Vec<Route>, gone: &[u16]) -> RibUpdate {
+        let mut update = test_routes_received(peer_v4(source_address(source)), announced);
+        let RibUpdate::RoutesReceived {
+            session_id,
+            withdrawn,
+            ..
+        } = &mut update
+        else {
+            unreachable!()
+        };
+        *session_id = self.sources[&source];
+        withdrawn.extend(gone.iter().map(|&i| (path_key(i), 0)));
+        update
+    }
+
+    /// Messages of `event`, which this model then reflects.
+    fn send(&mut self, event: Event, salt: u32) -> Vec<RibUpdate> {
+        let source = *self
+            .sources
+            .keys()
+            .nth(salt as usize % self.sources.len())
+            .unwrap();
+        let block = (0..self.rows).filter(|i| u32::from(*i) % 97 == salt % 97);
+        match event {
+            Event::Replace | Event::Retag => {
+                let (mut announced, mut gone) = (Vec::new(), Vec::new());
+                for i in block {
+                    let mut next = self.path(self.seed + salt, i, source);
+                    if event == Event::Retag {
+                        let old = self.paths.get(&(i, source));
+                        let (Some(old), Some(new)) = (old, &mut next) else {
+                            continue;
+                        };
+                        let pref = old.local_pref();
+                        AttrSet::edit(&mut new.attributes, |attrs| {
+                            attrs.retain(|attr| !matches!(attr, PathAttribute::LocalPref(_)));
+                            attrs.push(PathAttribute::LocalPref(pref));
+                        });
+                    }
+                    if let Some(route) = next {
+                        self.paths.insert((i, source), route.clone());
+                        announced.push(route);
+                    } else {
+                        self.paths.remove(&(i, source));
+                        gone.push(i);
+                    }
+                }
+                vec![self.receipt(source, announced, &gone)]
+            }
+            Event::Withdraw => {
+                let gone: Vec<_> = block
+                    .filter(|&i| self.paths.remove(&(i, source)).is_some())
+                    .collect();
+                vec![self.receipt(source, vec![], &gone)]
+            }
+            Event::ClientJoins => self.join(6, 1),
+            Event::ClientLeaves => vec![self.leave(2)],
+            Event::ClientFlaps => {
+                let mut messages = vec![self.leave(1)];
+                messages.extend(self.join(1, 2));
+                messages
+            }
+            Event::SourceLeaves => vec![self.leave(3)],
+            Event::SecondReload => {
+                self.policy = community_chain(THIRD);
+                let (command, response) = reload_command(&self.peers(), &self.policy);
+                self.replies.push(response);
+                vec![command]
+            }
+            Event::Refresh => [Afi::Ipv4, Afi::Ipv6]
+                .map(|afi| RibUpdate::RouteRefreshRequest {
+                    peer: client(4),
+                    session_id: 1,
+                    afi,
+                    safi: Safi::Unicast,
+                    queued: Arc::new(AtomicBool::new(true)),
+                })
+                .into(),
+            Event::Limit => {
+                let config = limit_config(&[(client(3), Some(65_535), Some(65_535))], &[]);
+                vec![
+                    RibUpdate::PrepareOutboundPrefixLimits {
+                        txn: 1,
+                        config,
+                        reply: oneshot::channel().0,
+                    },
+                    RibUpdate::ApplyOutboundPrefixLimits {
+                        txn: 1,
+                        activate: true,
+                        reply: oneshot::channel().0,
+                    },
+                ]
+            }
+        }
+    }
+
+    fn join(&mut self, n: u8, session: u64) -> Vec<RibUpdate> {
+        let (messages, rx) = client_up(n, session, &self.policy);
+        if n <= 2 {
+            self.sources.insert(n, session);
+        }
+        self.clients.insert(n, (rx, Wire::new()));
+        messages.into()
+    }
+
+    /// Clients 1 and 2 send paths as well; source 3 is no client.
+    fn leave(&mut self, n: u8) -> RibUpdate {
+        self.paths.retain(|key, _| key.1 != n);
+        let session_id = self.sources.remove(&n).unwrap();
+        let peer = peer_v4(source_address(n));
+        if n <= 2 {
+            self.clients.remove(&n);
+        }
+        RibUpdate::PeerDown { peer, session_id }
+    }
+
+    fn peers(&self) -> Vec<PeerId> {
+        self.clients.keys().map(|&n| client(n)).collect()
+    }
+
+    fn read(&mut self) {
+        for (rx, wire) in self.clients.values_mut() {
+            read_feed(rx, wire);
+        }
+    }
+
+    fn announce_all(&self, manager: &mut RibManager) {
+        for &source in self.sources.keys() {
+            let routes = self
+                .paths
+                .iter()
+                .filter(|(key, _)| key.1 == source)
+                .map(|(_, route)| route.clone())
+                .collect();
+            manager.handle_update(self.receipt(source, routes, &[]));
+            drain_route_chunks(manager);
+        }
+    }
+
+    /// Compare every client with one that joins the same state fresh.
+    fn check(&mut self, context: &str) {
+        self.read();
+        let clients: Vec<_> = self.clients.keys().copied().collect();
+        let mut fresh = Exchange::with_clients(&self.policy, &clients);
+        for session in self.sources.values_mut() {
+            *session = 0;
+        }
+        self.announce_all(&mut fresh.manager);
+        fresh.read();
+        for (n, fresh) in clients.iter().zip(&fresh.wire) {
+            let wire = &self.clients[n].1;
+            assert!(!fresh.is_empty());
+            for i in 0..self.rows {
+                let key = (path_key(i), 0);
+                assert_eq!(
+                    wire.get(&key),
+                    fresh.get(&key),
+                    "{context} client {n} row {i}"
+                );
+            }
+            assert_eq!(wire.len(), fresh.len(), "{context} client {n}");
+        }
+    }
+}
+
+/// Five clients under the old policy, with every path delivered.
+fn installed(seed: u32, rows: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
+    let old = community_chain(OLD);
+    let Exchange {
+        mut manager,
+        primary,
+        ..
+    } = Exchange::with_clients(&old, &[]);
+    let mut model = Model {
+        seed,
+        rows,
+        paths: BTreeMap::new(),
+        sources: (3..=5).map(|n| (n, 0)).collect(),
+        policy: old,
+        clients: BTreeMap::new(),
+        replies: Vec::new(),
+    };
+    for n in 1..=5 {
+        for message in model.join(n, 1) {
+            manager.handle_update(message);
+        }
+    }
+    for source in 1..=5 {
+        for i in 0..rows {
+            if let Some(route) = model.path(seed, i, source) {
+                model.paths.insert((i, source), route);
+            }
+        }
+    }
+    model.announce_all(&mut manager);
+    model.read();
+    manager.first_group_build_min_routes = 1;
+    (manager, primary, model)
+}
+
+/// Finish the handed-back clients as the peer manager does.
+fn walk_pending(manager: &mut RibManager, model: &mut Model, mut pending: Vec<PeerId>) {
+    let clients = model.peers();
+    pending.retain(|peer| clients.contains(peer));
+    while manager.optional_destination_retirement_active() {
+        manager.advance_optional_destination_retirement();
+    }
+    finish_paced_replacements(manager, pending, &model.policy);
+    model.read();
+    assert!(manager.dirty_peers.is_empty());
+}
+
+/// Reload every client through the actor. `next` answers each page and each
+/// reply with more input, and with `None` once it has none left.
+async fn reload_with(
+    (manager, primary, mut model): (RibManager, mpsc::Sender<RibUpdate>, Model),
+    policy: &PolicyChain,
+    mut next: impl FnMut(&mut Model, usize, bool) -> Option<Vec<RibUpdate>>,
+) -> (RibManager, Model, Vec<PeerId>, usize) {
+    model.policy = policy.share();
+    let (command, response) = reload_command(&model.peers(), policy);
+    model.replies.push(response);
+    primary.try_send(command).unwrap();
+    let mut primary = Some(primary);
+    let mut pending: Option<Vec<PeerId>> = None;
+    let first = authoritative_reload_build_pages();
+    let (mut pages, mut polls) = (first, 0);
+    let mut actor = Box::pin(manager.run_actor());
+    let manager = poll_fn(|cx| {
+        polls += 1;
+        assert!(polls < 10_000, "the reload never replied");
+        let polled = actor.as_mut().poll(cx);
+        model.read();
+        while let Some(reply) = model.replies.first_mut()
+            && let Ok(result) = reply.try_recv()
+        {
+            pending = Some(result.unwrap());
+            model.replies.remove(0);
+        }
+        let now = authoritative_reload_build_pages();
+        if polled.is_ready() || (now == pages && pending.is_none()) {
+            return polled;
+        }
+        pages = now;
+        if let Some(messages) = next(&mut model, now - first, pending.is_some()) {
+            for message in messages {
+                primary.as_ref().unwrap().try_send(message).unwrap();
+            }
+            cx.waker().wake_by_ref();
+        } else if model.replies.is_empty() {
+            primary.take();
+            cx.waker().wake_by_ref();
+        }
+        polled
+    })
+    .await;
+    (manager, model, pending.unwrap(), pages - first)
+}
+
+/// Each case sends route input, one other event and more route input, each
+/// after another page. Whatever the outcome (repaired in the build, or held
+/// until the commit), every client ends with the table of a fresh one.
+#[tokio::test]
+async fn input_between_pages_matches_fresh_clients() {
+    let policies = [
+        community_chain(NEW),
+        // Shortens the ranked lists and never replaces a winner.
+        denying(NEW, |entry| entry.match_local_pref_le = Some(200)),
+        // Replaces tagged winners, so every client takes its own walk.
+        denying(NEW, |entry| entry.match_local_pref_ge = Some(350)),
+    ];
+    let mut during: BTreeMap<Event, usize> = BTreeMap::new();
+    let mut shared = 0;
+    for case in 0..21_u32 {
+        let held = HELD[case as usize % HELD.len()];
+        let mut events: VecDeque<_> = INPUT.into();
+        events.extend([Event::Retag, held, Event::Replace]);
+        let policy = &policies[case as usize / HELD.len() % 3];
+        let (mut manager, mut model, pending, pages) =
+            reload_with(installed(case, ROWS), policy, |model, _, replied| {
+                let event = events.pop_front()?;
+                *during.entry(event).or_default() += usize::from(!replied);
+                let salt = case * 31 + 7 * u32::try_from(events.len()).unwrap();
+                Some(model.send(event, salt))
+            })
+            .await;
+        assert!(pages > 4, "case {case}: {pages}");
+        if held != Event::SecondReload {
+            shared += 5 - pending.len();
+            assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
+        }
+        walk_pending(&mut manager, &mut model, pending);
+        model.check(&format!("case {case} {held:?}"));
+    }
+    eprintln!("events during the build: {during:?}; shared moves: {shared}");
+    assert_eq!(during.len(), INPUT.len() + HELD.len());
+    assert!(during.values().all(|&n| n >= 3), "{during:?}");
+    assert!(shared > 10, "{shared}");
+}
+
+impl Model {
+    /// Every path of `source` again with a new MED. Mostly losing paths,
+    /// which only candidate tracking sees.
+    fn touch(&mut self, source: u8, med: u32) -> RibUpdate {
+        let mut routes = Vec::new();
+        for (_, route) in self.paths.iter_mut().filter(|(key, _)| key.1 == source) {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.retain(|attr| !matches!(attr, PathAttribute::Med(_)));
+                attrs.push(PathAttribute::Med(med));
+            });
+            routes.push(route.clone());
+        }
+        self.receipt(source, routes, &[])
+    }
+}
+
+/// The build repairs a burst larger than its table. Input that never stops
+/// ends the build within the shared progress bound, and the one-turn commit
+/// then counts the cause and reads the current paths.
+#[tokio::test]
+async fn sustained_input_cannot_starve_the_reload() {
+    const TABLE: u16 = 8192;
+    for endless in [false, true] {
+        let mut sent = 0_u32;
+        let (mut manager, mut model, pending, pages) = reload_with(
+            installed(1, TABLE),
+            &community_chain(NEW),
+            |model, _, replied| {
+                if replied || (sent > 0 && !endless) {
+                    return None;
+                }
+                sent += 2;
+                Some(vec![model.touch(3, sent), model.touch(4, sent + 1)])
+            },
+        )
+        .await;
+        eprintln!("endless={endless}: {pages} pages, {sent} updates");
+        // Pages before the input outruns the scan visit up to 1,024 buckets.
+        let bound = usize::from(BEHIND_TURNS_BEFORE_SEAL) + 3 * usize::from(TABLE) / 1024;
+        assert!(pages <= bound, "{pages} pages");
+        let expected: &[_] = if endless {
+            &[("reload_build", "lag", 1.0)]
+        } else {
+            &[]
+        };
+        assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", expected);
+        walk_pending(&mut manager, &mut model, pending);
+        model.check(&format!("endless={endless}"));
+    }
+}
+
+/// More changes in one turn than the repair log holds abort the build. Its
+/// partial table retires in pages before the one-turn commit.
+#[test]
+fn an_overflowing_turn_aborts_to_the_one_turn_commit() {
+    const TABLE: u16 = 8192;
+    let (mut manager, _primary, mut model) = installed(1, TABLE);
+    model.policy = community_chain(NEW);
+    let (command, mut response) = reload_command(&model.peers(), &model.policy);
+    manager.accept_authoritative_replacement(command);
+    for _ in 0..4 {
+        manager.advance_first_group_build();
+    }
+    manager.handle_update(model.touch(3, 7));
+    drain_route_chunks(&mut manager);
+    let mut turns = 0;
+    while manager.first_group_build.is_some() {
+        assert!(response.try_recv().is_err());
+        manager.advance_first_group_build();
+        turns += 1;
+        assert!(turns < 64);
+    }
+    // The last of them also commits.
+    assert!(turns > 2, "{turns}");
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "reload_build",
+        &[("reload_build", "scan_repair_limit", 1.0)],
+    );
+    let pending = response.try_recv().unwrap().unwrap();
+    walk_pending(&mut manager, &mut model, pending);
+    model.check("overflow");
+}
+
+/// A path sent again behind the cursor can leave the wire unchanged and still
+/// carry a new router ID; the committed table must hold it.
+#[test]
+fn repairs_store_the_newest_path_even_when_the_wire_is_equal() {
+    let (mut manager, _primary, mut model) = installed(1, ROWS);
+    let (command, mut response) = reload_command(&model.peers(), &community_chain(NEW));
+    manager.accept_authoritative_replacement(command);
+    for _ in 0..3 {
+        manager.advance_first_group_build();
+    }
+    let newer = Ipv4Addr::new(203, 0, 113, 9);
+    for source in 1..=5 {
+        for (_, route) in model.paths.iter_mut().filter(|(key, _)| key.1 == source) {
+            route.peer_router_id = newer;
+        }
+        let routes = model
+            .paths
+            .iter()
+            .filter(|(key, _)| key.1 == source)
+            .map(|(_, route)| route.clone())
+            .collect();
+        manager.handle_update(model.receipt(source, routes, &[]));
+        drain_route_chunks(&mut manager);
+    }
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    let gid = manager.grouped_member_of(client(1)).unwrap();
+    let table = &manager.group_ribs[&gid].table;
+    assert!(!table.is_empty());
+    assert!(table.iter().all(|route| route.peer_router_id == newer));
+}
+
+/// Once every client's writer has closed there is nobody to build for.
+#[tokio::test]
+async fn closed_writers_end_the_build_as_source_changed() {
+    let (manager, _, pending, _) = reload_with(
+        installed(1, ROWS),
+        &community_chain(NEW),
+        |model, _, replied| {
+            model.clients.clear();
+            (!replied).then(Vec::new)
+        },
+    )
+    .await;
+    assert_eq!(pending.len(), 5);
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "reload_build",
+        &[("reload_build", "source_changed", 1.0)],
+    );
+}
+
+/// The accepted reload lets route input through and holds everything else
+/// behind its commit; an older command also holds later routes.
+#[test]
+fn the_build_applies_routes_and_holds_other_messages() {
+    let (mut manager, _primary, mut model) = installed(1, ROWS);
+    let (command, _response) = reload_command(&model.peers(), &community_chain(NEW));
+    manager.accept_authoritative_replacement(command);
+    manager.advance_first_group_build();
+    assert!(manager.first_group_build.is_some());
+    for event in INPUT {
+        for message in model.send(event, 3) {
+            assert!(matches!(
+                manager.first_group_primary_intake(&message),
+                Intake::Apply
+            ));
+        }
+    }
+    let mut held: Vec<_> = HELD
+        .iter()
+        .flat_map(|&event| model.send(event, 3))
+        .collect();
+    let peer = client(4);
+    held.push(RibUpdate::EndOfRib {
+        peer,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    for (n, message) in held.iter().enumerate() {
+        assert!(
+            matches!(manager.first_group_primary_intake(message), Intake::Hold),
+            "message {n}"
+        );
+    }
+}
+
+/// No page visits more than its share of rows, nothing is built in one turn,
+/// and a further client adds its tagged rows to the commit, not the table.
+#[test]
+fn the_longest_turn_does_not_grow_with_the_clients() {
+    const TABLE: u16 = 8192;
+    let work = [8, 32].map(|clients| {
+        let (mut manager, _primary, mut model) = installed(1, TABLE);
+        for n in 6..=clients {
+            for message in model.join(n, 1) {
+                manager.handle_update(message);
+            }
+        }
+        model.read();
+        let builds = group_work().get("synchronous_group_builds").copied();
+        let (command, mut response) = reload_command(&model.peers(), &community_chain(NEW));
+        let mut before = checkpoint_count();
+        manager.accept_authoritative_replacement(command);
+        let mut turns = Vec::new();
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+            turns.push(checkpoint_count() - before);
+            before = checkpoint_count();
+        }
+        assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        assert_eq!(
+            group_work().get("synchronous_group_builds").copied(),
+            builds
+        );
+        let commit = turns.pop().unwrap();
+        let page = turns.into_iter().max().unwrap();
+        eprintln!("clients={clients} page={page} commit={commit}");
+        // A bucket, and up to five candidate paths of its prefix.
+        assert!(page <= 8 * 1024, "{page}");
+        commit
+    });
+    // Every 16th row can be tagged: one verdict and two table lookups.
+    let tagged = usize::from(TABLE) / 16;
+    assert!(work[1] - work[0] <= 24 * 3 * tagged, "{work:?}");
+}

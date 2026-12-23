@@ -1123,7 +1123,6 @@ impl RibManager {
         let group = self.group_ribs.get(&source)?;
         let source_key = self.update_groups.group_key(source)?;
         if !source_key.is_unicast_only()
-            || group.per_client_best
             || crate::manager::distribution::otc_role_blocks(group.local_role)
             || (self.cluster_id.is_some() && !group.is_ebgp && !group.is_rr_client)
             || group.export_chain.as_ref() == policy
@@ -1189,10 +1188,12 @@ impl RibManager {
             group.local_role,
             group.sendable.clone(),
             group.llgr.clone(),
-            false,
+            group.per_client_best,
             0,
         );
-        if policy.is_some() {
+        // The paged retirement of a per-client-best table walks its ordinary
+        // sharded side maps.
+        if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
         table

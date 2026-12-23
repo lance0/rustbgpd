@@ -2038,7 +2038,8 @@ impl RibManager {
         let Some(new) = self.group_ribs.get(&destination) else {
             return false;
         };
-        old.retires_in_pages()
+        !old.per_client_best
+            && old.retires_in_pages()
             && new.retires_in_pages()
             && new.evpn_table_stamp != 0
             && !new.members.is_empty()
