@@ -214,7 +214,7 @@ impl Client {
         }
     }
 
-    async fn send(&mut self, message: &Message) -> bool {
+    pub(super) async fn send(&mut self, message: &Message) -> bool {
         use tokio::io::AsyncWriteExt as _;
         let encoded = encode_message(message).unwrap();
         self.socket.write_all(&encoded).await.is_ok()

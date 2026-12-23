@@ -1,0 +1,570 @@
+[2026-12-22T07:31:34Z] reload 1 issued
+[2026-12-22T07:31:41Z] reload 1 complete
+[2026-12-22T07:31:41Z] churn 1 flowspec created
+[2026-12-22T07:31:42Z] churn 1 flowspec selected
+[2026-12-22T07:31:42Z] churn 1 flowspec deleted
+[2026-12-22T07:31:42Z] churn 1 flowspec empty
+[2026-12-22T07:31:42Z] churn 1 admitted
+[2026-12-22T07:31:43Z] churn 1 retained
+[2026-12-22T07:31:43Z] churn 1 restarting
+[2026-12-22T07:31:44Z] churn 1 rejoined
+[2026-12-22T07:31:44Z] churn 1 removed
+[2026-12-22T08:01:44Z] reload 2 issued
+[2026-12-22T08:01:52Z] reload 2 complete
+[2026-12-22T08:01:52Z] churn 2 flowspec created
+[2026-12-22T08:01:52Z] churn 2 flowspec selected
+[2026-12-22T08:01:52Z] churn 2 flowspec deleted
+[2026-12-22T08:01:52Z] churn 2 flowspec empty
+[2026-12-22T08:01:53Z] churn 2 admitted
+[2026-12-22T08:01:54Z] churn 2 retained
+[2026-12-22T08:01:54Z] churn 2 restarting
+[2026-12-22T08:01:55Z] churn 2 rejoined
+[2026-12-22T08:01:55Z] churn 2 removed
+[2026-12-22T08:31:55Z] reload 3 issued
+[2026-12-22T08:32:04Z] reload 3 complete
+[2026-12-22T08:32:04Z] churn 3 flowspec created
+[2026-12-22T08:32:04Z] churn 3 flowspec selected
+[2026-12-22T08:32:04Z] churn 3 flowspec deleted
+[2026-12-22T08:32:04Z] churn 3 flowspec empty
+[2026-12-22T08:32:04Z] churn 3 admitted
+[2026-12-22T08:32:05Z] churn 3 retained
+[2026-12-22T08:32:05Z] churn 3 restarting
+[2026-12-22T08:32:06Z] churn 3 rejoined
+[2026-12-22T08:32:06Z] churn 3 removed
+[2026-12-22T09:02:07Z] reload 4 issued
+[2026-12-22T09:02:14Z] reload 4 complete
+[2026-12-22T09:02:14Z] churn 4 flowspec created
+[2026-12-22T09:02:14Z] churn 4 flowspec selected
+[2026-12-22T09:02:14Z] churn 4 flowspec deleted
+[2026-12-22T09:02:14Z] churn 4 flowspec empty
+[2026-12-22T09:02:14Z] churn 4 admitted
+[2026-12-22T09:02:15Z] churn 4 retained
+[2026-12-22T09:02:15Z] churn 4 restarting
+[2026-12-22T09:02:16Z] churn 4 rejoined
+[2026-12-22T09:02:16Z] churn 4 removed
+[2026-12-22T09:32:18Z] reload 5 issued
+[2026-12-22T09:32:29Z] reload 5 complete
+[2026-12-22T09:32:29Z] churn 5 flowspec created
+[2026-12-22T09:32:29Z] churn 5 flowspec selected
+[2026-12-22T09:32:29Z] churn 5 flowspec deleted
+[2026-12-22T09:32:29Z] churn 5 flowspec empty
+[2026-12-22T09:32:29Z] churn 5 admitted
+[2026-12-22T09:32:30Z] churn 5 retained
+[2026-12-22T09:32:30Z] churn 5 restarting
+[2026-12-22T09:32:31Z] churn 5 rejoined
+[2026-12-22T09:32:31Z] churn 5 removed
+[2026-12-22T10:02:33Z] reload 6 issued
+[2026-12-22T10:02:42Z] reload 6 complete
+[2026-12-22T10:02:42Z] churn 6 flowspec created
+[2026-12-22T10:02:42Z] churn 6 flowspec selected
+[2026-12-22T10:02:42Z] churn 6 flowspec deleted
+[2026-12-22T10:02:42Z] churn 6 flowspec empty
+[2026-12-22T10:02:42Z] churn 6 admitted
+[2026-12-22T10:02:43Z] churn 6 retained
+[2026-12-22T10:02:43Z] churn 6 restarting
+[2026-12-22T10:02:43Z] churn 6 rejoined
+[2026-12-22T10:02:44Z] churn 6 removed
+[2026-12-22T10:32:45Z] reload 7 issued
+[2026-12-22T10:32:56Z] reload 7 complete
+[2026-12-22T10:32:56Z] churn 7 flowspec created
+[2026-12-22T10:32:56Z] churn 7 flowspec selected
+[2026-12-22T10:32:56Z] churn 7 flowspec deleted
+[2026-12-22T10:32:56Z] churn 7 flowspec empty
+[2026-12-22T10:32:56Z] churn 7 admitted
+[2026-12-22T10:32:57Z] churn 7 retained
+[2026-12-22T10:32:57Z] churn 7 restarting
+[2026-12-22T10:32:58Z] churn 7 rejoined
+[2026-12-22T10:32:58Z] churn 7 removed
+[2026-12-22T11:03:00Z] reload 8 issued
+[2026-12-22T11:03:11Z] reload 8 complete
+[2026-12-22T11:03:11Z] churn 8 flowspec created
+[2026-12-22T11:03:11Z] churn 8 flowspec selected
+[2026-12-22T11:03:11Z] churn 8 flowspec deleted
+[2026-12-22T11:03:11Z] churn 8 flowspec empty
+[2026-12-22T11:03:11Z] churn 8 admitted
+[2026-12-22T11:03:12Z] churn 8 retained
+[2026-12-22T11:03:12Z] churn 8 restarting
+[2026-12-22T11:03:13Z] churn 8 rejoined
+[2026-12-22T11:03:13Z] churn 8 removed
+[2026-12-22T11:33:14Z] trip 1 announce_over
+[2026-12-22T11:33:14Z] trip 1 torn_down
+[2026-12-22T11:33:14Z] trip 1 exceeded_total=1
+[2026-12-22T11:33:14Z] trip 1 countdown_ms=118777 action=restart
+[2026-12-22T11:35:14Z] trip 1 reestablished
+[2026-12-22T11:35:14Z] trip 1 reannounced
+[2026-12-22T11:35:15Z] trip 1 complete usage=400 limit=450 headroom=50
+[2026-12-22T11:35:16Z] reload 9 issued
+[2026-12-22T11:35:23Z] reload 9 complete
+[2026-12-22T11:35:23Z] churn 9 flowspec created
+[2026-12-22T11:35:24Z] churn 9 flowspec selected
+[2026-12-22T11:35:24Z] churn 9 flowspec deleted
+[2026-12-22T11:35:24Z] churn 9 flowspec empty
+[2026-12-22T11:35:25Z] churn 9 admitted
+[2026-12-22T11:35:25Z] churn 9 retained
+[2026-12-22T11:35:25Z] churn 9 restarting
+[2026-12-22T11:35:26Z] churn 9 rejoined
+[2026-12-22T11:35:26Z] churn 9 removed
+[2026-12-22T12:05:26Z] reload 10 issued
+[2026-12-22T12:05:38Z] reload 10 complete
+[2026-12-22T12:05:38Z] churn 10 flowspec created
+[2026-12-22T12:05:38Z] churn 10 flowspec selected
+[2026-12-22T12:05:38Z] churn 10 flowspec deleted
+[2026-12-22T12:05:38Z] churn 10 flowspec empty
+[2026-12-22T12:05:38Z] churn 10 admitted
+[2026-12-22T12:05:39Z] churn 10 retained
+[2026-12-22T12:05:39Z] churn 10 restarting
+[2026-12-22T12:05:40Z] churn 10 rejoined
+[2026-12-22T12:05:40Z] churn 10 removed
+[2026-12-22T12:35:40Z] reload 11 issued
+[2026-12-22T12:35:49Z] reload 11 complete
+[2026-12-22T12:35:49Z] churn 11 flowspec created
+[2026-12-22T12:35:49Z] churn 11 flowspec selected
+[2026-12-22T12:35:49Z] churn 11 flowspec deleted
+[2026-12-22T12:35:49Z] churn 11 flowspec empty
+[2026-12-22T12:35:49Z] churn 11 admitted
+[2026-12-22T12:35:49Z] churn 11 retained
+[2026-12-22T12:35:50Z] churn 11 restarting
+[2026-12-22T12:35:50Z] churn 11 rejoined
+[2026-12-22T12:35:50Z] churn 11 removed
+[2026-12-22T13:05:52Z] reload 12 issued
+[2026-12-22T13:06:01Z] reload 12 complete
+[2026-12-22T13:06:01Z] churn 12 flowspec created
+[2026-12-22T13:06:01Z] churn 12 flowspec selected
+[2026-12-22T13:06:01Z] churn 12 flowspec deleted
+[2026-12-22T13:06:01Z] churn 12 flowspec empty
+[2026-12-22T13:06:01Z] churn 12 admitted
+[2026-12-22T13:06:02Z] churn 12 retained
+[2026-12-22T13:06:02Z] churn 12 restarting
+[2026-12-22T13:06:02Z] churn 12 rejoined
+[2026-12-22T13:06:03Z] churn 12 removed
+[2026-12-22T13:36:04Z] reload 13 issued
+[2026-12-22T13:36:12Z] reload 13 complete
+[2026-12-22T13:36:12Z] churn 13 flowspec created
+[2026-12-22T13:36:12Z] churn 13 flowspec selected
+[2026-12-22T13:36:12Z] churn 13 flowspec deleted
+[2026-12-22T13:36:12Z] churn 13 flowspec empty
+[2026-12-22T13:36:12Z] churn 13 admitted
+[2026-12-22T13:36:13Z] churn 13 retained
+[2026-12-22T13:36:13Z] churn 13 restarting
+[2026-12-22T13:36:14Z] churn 13 rejoined
+[2026-12-22T13:36:14Z] churn 13 removed
+[2026-12-22T14:06:15Z] reload 14 issued
+[2026-12-22T14:06:23Z] reload 14 complete
+[2026-12-22T14:06:23Z] churn 14 flowspec created
+[2026-12-22T14:06:23Z] churn 14 flowspec selected
+[2026-12-22T14:06:23Z] churn 14 flowspec deleted
+[2026-12-22T14:06:23Z] churn 14 flowspec empty
+[2026-12-22T14:06:25Z] churn 14 admitted
+[2026-12-22T14:06:25Z] churn 14 retained
+[2026-12-22T14:06:25Z] churn 14 restarting
+[2026-12-22T14:06:26Z] churn 14 rejoined
+[2026-12-22T14:06:26Z] churn 14 removed
+[2026-12-22T14:36:26Z] reload 15 issued
+[2026-12-22T14:36:35Z] reload 15 complete
+[2026-12-22T14:36:35Z] churn 15 flowspec created
+[2026-12-22T14:36:35Z] churn 15 flowspec selected
+[2026-12-22T14:36:35Z] churn 15 flowspec deleted
+[2026-12-22T14:36:35Z] churn 15 flowspec empty
+[2026-12-22T14:36:35Z] churn 15 admitted
+[2026-12-22T14:36:36Z] churn 15 retained
+[2026-12-22T14:36:36Z] churn 15 restarting
+[2026-12-22T14:36:37Z] churn 15 rejoined
+[2026-12-22T14:36:37Z] churn 15 removed
+[2026-12-22T15:06:38Z] reload 16 issued
+[2026-12-22T15:06:47Z] reload 16 complete
+[2026-12-22T15:06:47Z] churn 16 flowspec created
+[2026-12-22T15:06:47Z] churn 16 flowspec selected
+[2026-12-22T15:06:47Z] churn 16 flowspec deleted
+[2026-12-22T15:06:47Z] churn 16 flowspec empty
+[2026-12-22T15:06:48Z] churn 16 admitted
+[2026-12-22T15:06:48Z] churn 16 retained
+[2026-12-22T15:06:48Z] churn 16 restarting
+[2026-12-22T15:06:49Z] churn 16 rejoined
+[2026-12-22T15:06:49Z] churn 16 removed
+[2026-12-22T15:36:50Z] trip 2 announce_over
+[2026-12-22T15:36:50Z] trip 2 torn_down
+[2026-12-22T15:36:50Z] trip 2 exceeded_total=2
+[2026-12-22T15:36:50Z] trip 2 countdown_ms=118946 action=restart
+[2026-12-22T15:38:50Z] trip 2 reestablished
+[2026-12-22T15:38:50Z] trip 2 reannounced
+[2026-12-22T15:38:50Z] trip 2 complete usage=400 limit=450 headroom=50
+[2026-12-22T15:38:51Z] reload 17 issued
+[2026-12-22T15:39:01Z] reload 17 complete
+[2026-12-22T15:39:01Z] churn 17 flowspec created
+[2026-12-22T15:39:01Z] churn 17 flowspec selected
+[2026-12-22T15:39:01Z] churn 17 flowspec deleted
+[2026-12-22T15:39:01Z] churn 17 flowspec empty
+[2026-12-22T15:39:01Z] churn 17 admitted
+[2026-12-22T15:39:02Z] churn 17 retained
+[2026-12-22T15:39:02Z] churn 17 restarting
+[2026-12-22T15:39:03Z] churn 17 rejoined
+[2026-12-22T15:39:03Z] churn 17 removed
+[2026-12-22T16:09:04Z] reload 18 issued
+[2026-12-22T16:09:15Z] reload 18 complete
+[2026-12-22T16:09:15Z] churn 18 flowspec created
+[2026-12-22T16:09:15Z] churn 18 flowspec selected
+[2026-12-22T16:09:15Z] churn 18 flowspec deleted
+[2026-12-22T16:09:15Z] churn 18 flowspec empty
+[2026-12-22T16:09:16Z] churn 18 admitted
+[2026-12-22T16:09:16Z] churn 18 retained
+[2026-12-22T16:09:16Z] churn 18 restarting
+[2026-12-22T16:09:17Z] churn 18 rejoined
+[2026-12-22T16:09:17Z] churn 18 removed
+[2026-12-22T16:39:19Z] reload 19 issued
+[2026-12-22T16:39:31Z] reload 19 complete
+[2026-12-22T16:39:31Z] churn 19 flowspec created
+[2026-12-22T16:39:31Z] churn 19 flowspec selected
+[2026-12-22T16:39:31Z] churn 19 flowspec deleted
+[2026-12-22T16:39:31Z] churn 19 flowspec empty
+[2026-12-22T16:39:31Z] churn 19 admitted
+[2026-12-22T16:39:32Z] churn 19 retained
+[2026-12-22T16:39:32Z] churn 19 restarting
+[2026-12-22T16:39:33Z] churn 19 rejoined
+[2026-12-22T16:39:33Z] churn 19 removed
+[2026-12-22T17:09:34Z] reload 20 issued
+[2026-12-22T17:09:41Z] reload 20 complete
+[2026-12-22T17:09:41Z] churn 20 flowspec created
+[2026-12-22T17:09:41Z] churn 20 flowspec selected
+[2026-12-22T17:09:41Z] churn 20 flowspec deleted
+[2026-12-22T17:09:41Z] churn 20 flowspec empty
+[2026-12-22T17:09:41Z] churn 20 admitted
+[2026-12-22T17:09:41Z] churn 20 retained
+[2026-12-22T17:09:42Z] churn 20 restarting
+[2026-12-22T17:09:42Z] churn 20 rejoined
+[2026-12-22T17:09:42Z] churn 20 removed
+[2026-12-22T17:39:43Z] reload 21 issued
+[2026-12-22T17:39:52Z] reload 21 complete
+[2026-12-22T17:39:52Z] churn 21 flowspec created
+[2026-12-22T17:39:52Z] churn 21 flowspec selected
+[2026-12-22T17:39:52Z] churn 21 flowspec deleted
+[2026-12-22T17:39:52Z] churn 21 flowspec empty
+[2026-12-22T17:39:52Z] churn 21 admitted
+[2026-12-22T17:39:53Z] churn 21 retained
+[2026-12-22T17:39:53Z] churn 21 restarting
+[2026-12-22T17:39:53Z] churn 21 rejoined
+[2026-12-22T17:39:54Z] churn 21 removed
+[2026-12-22T18:09:55Z] reload 22 issued
+[2026-12-22T18:10:04Z] reload 22 complete
+[2026-12-22T18:10:04Z] churn 22 flowspec created
+[2026-12-22T18:10:04Z] churn 22 flowspec selected
+[2026-12-22T18:10:04Z] churn 22 flowspec deleted
+[2026-12-22T18:10:04Z] churn 22 flowspec empty
+[2026-12-22T18:10:04Z] churn 22 admitted
+[2026-12-22T18:10:05Z] churn 22 retained
+[2026-12-22T18:10:05Z] churn 22 restarting
+[2026-12-22T18:10:06Z] churn 22 rejoined
+[2026-12-22T18:10:06Z] churn 22 removed
+[2026-12-22T18:40:06Z] reload 23 issued
+[2026-12-22T18:40:16Z] reload 23 complete
+[2026-12-22T18:40:16Z] churn 23 flowspec created
+[2026-12-22T18:40:16Z] churn 23 flowspec selected
+[2026-12-22T18:40:16Z] churn 23 flowspec deleted
+[2026-12-22T18:40:16Z] churn 23 flowspec empty
+[2026-12-22T18:40:17Z] churn 23 admitted
+[2026-12-22T18:40:18Z] churn 23 retained
+[2026-12-22T18:40:18Z] churn 23 restarting
+[2026-12-22T18:40:19Z] churn 23 rejoined
+[2026-12-22T18:40:20Z] churn 23 removed
+[2026-12-22T19:10:21Z] reload 24 issued
+[2026-12-22T19:10:33Z] reload 24 complete
+[2026-12-22T19:10:33Z] churn 24 flowspec created
+[2026-12-22T19:10:33Z] churn 24 flowspec selected
+[2026-12-22T19:10:33Z] churn 24 flowspec deleted
+[2026-12-22T19:10:33Z] churn 24 flowspec empty
+[2026-12-22T19:10:33Z] churn 24 admitted
+[2026-12-22T19:10:34Z] churn 24 retained
+[2026-12-22T19:10:34Z] churn 24 restarting
+[2026-12-22T19:10:34Z] churn 24 rejoined
+[2026-12-22T19:10:35Z] churn 24 removed
+[2026-12-22T19:40:35Z] trip 3 announce_over
+[2026-12-22T19:40:35Z] trip 3 torn_down
+[2026-12-22T19:40:35Z] trip 3 exceeded_total=3
+[2026-12-22T19:40:35Z] trip 3 countdown_ms=118835 action=restart
+[2026-12-22T19:42:35Z] trip 3 reestablished
+[2026-12-22T19:42:35Z] trip 3 reannounced
+[2026-12-22T19:42:36Z] trip 3 complete usage=400 limit=450 headroom=50
+[2026-12-22T19:42:37Z] reload 25 issued
+[2026-12-22T19:42:46Z] reload 25 complete
+[2026-12-22T19:42:47Z] churn 25 flowspec created
+[2026-12-22T19:42:47Z] churn 25 flowspec selected
+[2026-12-22T19:42:47Z] churn 25 flowspec deleted
+[2026-12-22T19:42:47Z] churn 25 flowspec empty
+[2026-12-22T19:42:47Z] churn 25 admitted
+[2026-12-22T19:42:48Z] churn 25 retained
+[2026-12-22T19:42:48Z] churn 25 restarting
+[2026-12-22T19:42:49Z] churn 25 rejoined
+[2026-12-22T19:42:49Z] churn 25 removed
+[2026-12-22T20:12:50Z] reload 26 issued
+[2026-12-22T20:13:02Z] reload 26 complete
+[2026-12-22T20:13:02Z] churn 26 flowspec created
+[2026-12-22T20:13:02Z] churn 26 flowspec selected
+[2026-12-22T20:13:02Z] churn 26 flowspec deleted
+[2026-12-22T20:13:02Z] churn 26 flowspec empty
+[2026-12-22T20:13:02Z] churn 26 admitted
+[2026-12-22T20:13:03Z] churn 26 retained
+[2026-12-22T20:13:03Z] churn 26 restarting
+[2026-12-22T20:13:03Z] churn 26 rejoined
+[2026-12-22T20:13:04Z] churn 26 removed
+[2026-12-22T20:43:05Z] reload 27 issued
+[2026-12-22T20:43:16Z] reload 27 complete
+[2026-12-22T20:43:16Z] churn 27 flowspec created
+[2026-12-22T20:43:16Z] churn 27 flowspec selected
+[2026-12-22T20:43:16Z] churn 27 flowspec deleted
+[2026-12-22T20:43:16Z] churn 27 flowspec empty
+[2026-12-22T20:43:17Z] churn 27 admitted
+[2026-12-22T20:43:17Z] churn 27 retained
+[2026-12-22T20:43:17Z] churn 27 restarting
+[2026-12-22T20:43:18Z] churn 27 rejoined
+[2026-12-22T20:43:18Z] churn 27 removed
+[2026-12-22T21:13:19Z] reload 28 issued
+[2026-12-22T21:13:28Z] reload 28 complete
+[2026-12-22T21:13:28Z] churn 28 flowspec created
+[2026-12-22T21:13:28Z] churn 28 flowspec selected
+[2026-12-22T21:13:28Z] churn 28 flowspec deleted
+[2026-12-22T21:13:28Z] churn 28 flowspec empty
+[2026-12-22T21:13:28Z] churn 28 admitted
+[2026-12-22T21:13:29Z] churn 28 retained
+[2026-12-22T21:13:29Z] churn 28 restarting
+[2026-12-22T21:13:30Z] churn 28 rejoined
+[2026-12-22T21:13:30Z] churn 28 removed
+[2026-12-22T21:43:31Z] reload 29 issued
+[2026-12-22T21:43:39Z] reload 29 complete
+[2026-12-22T21:43:39Z] churn 29 flowspec created
+[2026-12-22T21:43:39Z] churn 29 flowspec selected
+[2026-12-22T21:43:39Z] churn 29 flowspec deleted
+[2026-12-22T21:43:39Z] churn 29 flowspec empty
+[2026-12-22T21:43:39Z] churn 29 admitted
+[2026-12-22T21:43:40Z] churn 29 retained
+[2026-12-22T21:43:40Z] churn 29 restarting
+[2026-12-22T21:43:40Z] churn 29 rejoined
+[2026-12-22T21:43:41Z] churn 29 removed
+[2026-12-22T22:13:42Z] reload 30 issued
+[2026-12-22T22:13:50Z] reload 30 complete
+[2026-12-22T22:13:50Z] churn 30 flowspec created
+[2026-12-22T22:13:50Z] churn 30 flowspec selected
+[2026-12-22T22:13:50Z] churn 30 flowspec deleted
+[2026-12-22T22:13:50Z] churn 30 flowspec empty
+[2026-12-22T22:13:50Z] churn 30 admitted
+[2026-12-22T22:13:51Z] churn 30 retained
+[2026-12-22T22:13:51Z] churn 30 restarting
+[2026-12-22T22:13:52Z] churn 30 rejoined
+[2026-12-22T22:13:52Z] churn 30 removed
+[2026-12-22T22:43:53Z] reload 31 issued
+[2026-12-22T22:44:02Z] reload 31 complete
+[2026-12-22T22:44:02Z] churn 31 flowspec created
+[2026-12-22T22:44:02Z] churn 31 flowspec selected
+[2026-12-22T22:44:02Z] churn 31 flowspec deleted
+[2026-12-22T22:44:02Z] churn 31 flowspec empty
+[2026-12-22T22:44:02Z] churn 31 admitted
+[2026-12-22T22:44:03Z] churn 31 retained
+[2026-12-22T22:44:03Z] churn 31 restarting
+[2026-12-22T22:44:03Z] churn 31 rejoined
+[2026-12-22T22:44:04Z] churn 31 removed
+[2026-12-22T23:14:06Z] reload 32 issued
+[2026-12-22T23:14:13Z] reload 32 complete
+[2026-12-22T23:14:13Z] churn 32 flowspec created
+[2026-12-22T23:14:13Z] churn 32 flowspec selected
+[2026-12-22T23:14:13Z] churn 32 flowspec deleted
+[2026-12-22T23:14:13Z] churn 32 flowspec empty
+[2026-12-22T23:14:14Z] churn 32 admitted
+[2026-12-22T23:14:14Z] churn 32 retained
+[2026-12-22T23:14:14Z] churn 32 restarting
+[2026-12-22T23:14:15Z] churn 32 rejoined
+[2026-12-22T23:14:15Z] churn 32 removed
+[2026-12-22T23:44:16Z] trip 4 announce_over
+[2026-12-22T23:44:16Z] trip 4 torn_down
+[2026-12-22T23:44:16Z] trip 4 exceeded_total=4
+[2026-12-22T23:44:16Z] trip 4 countdown_ms=119412 action=restart
+[2026-12-22T23:46:16Z] trip 4 reestablished
+[2026-12-22T23:46:16Z] trip 4 reannounced
+[2026-12-22T23:46:17Z] reload 33 issued
+[2026-12-22T23:46:17Z] trip 4 complete usage=400 limit=450 headroom=50
+[2026-12-22T23:46:26Z] reload 33 complete
+[2026-12-22T23:46:26Z] churn 33 flowspec created
+[2026-12-22T23:46:26Z] churn 33 flowspec selected
+[2026-12-22T23:46:26Z] churn 33 flowspec deleted
+[2026-12-22T23:46:26Z] churn 33 flowspec empty
+[2026-12-22T23:46:27Z] churn 33 admitted
+[2026-12-22T23:46:27Z] churn 33 retained
+[2026-12-22T23:46:27Z] churn 33 restarting
+[2026-12-22T23:46:28Z] churn 33 rejoined
+[2026-12-22T23:46:28Z] churn 33 removed
+[2026-12-23T00:16:30Z] reload 34 issued
+[2026-12-23T00:16:38Z] reload 34 complete
+[2026-12-23T00:16:38Z] churn 34 flowspec created
+[2026-12-23T00:16:38Z] churn 34 flowspec selected
+[2026-12-23T00:16:38Z] churn 34 flowspec deleted
+[2026-12-23T00:16:38Z] churn 34 flowspec empty
+[2026-12-23T00:16:38Z] churn 34 admitted
+[2026-12-23T00:16:39Z] churn 34 retained
+[2026-12-23T00:16:39Z] churn 34 restarting
+[2026-12-23T00:16:40Z] churn 34 rejoined
+[2026-12-23T00:16:40Z] churn 34 removed
+[2026-12-23T00:46:41Z] reload 35 issued
+[2026-12-23T00:46:49Z] reload 35 complete
+[2026-12-23T00:46:49Z] churn 35 flowspec created
+[2026-12-23T00:46:49Z] churn 35 flowspec selected
+[2026-12-23T00:46:49Z] churn 35 flowspec deleted
+[2026-12-23T00:46:49Z] churn 35 flowspec empty
+[2026-12-23T00:46:49Z] churn 35 admitted
+[2026-12-23T00:46:50Z] churn 35 retained
+[2026-12-23T00:46:50Z] churn 35 restarting
+[2026-12-23T00:46:51Z] churn 35 rejoined
+[2026-12-23T00:46:51Z] churn 35 removed
+[2026-12-23T01:16:52Z] reload 36 issued
+[2026-12-23T01:17:00Z] reload 36 complete
+[2026-12-23T01:17:00Z] churn 36 flowspec created
+[2026-12-23T01:17:00Z] churn 36 flowspec selected
+[2026-12-23T01:17:00Z] churn 36 flowspec deleted
+[2026-12-23T01:17:00Z] churn 36 flowspec empty
+[2026-12-23T01:17:00Z] churn 36 admitted
+[2026-12-23T01:17:01Z] churn 36 retained
+[2026-12-23T01:17:01Z] churn 36 restarting
+[2026-12-23T01:17:01Z] churn 36 rejoined
+[2026-12-23T01:17:02Z] churn 36 removed
+[2026-12-23T01:47:03Z] reload 37 issued
+[2026-12-23T01:47:12Z] reload 37 complete
+[2026-12-23T01:47:12Z] churn 37 flowspec created
+[2026-12-23T01:47:12Z] churn 37 flowspec selected
+[2026-12-23T01:47:12Z] churn 37 flowspec deleted
+[2026-12-23T01:47:12Z] churn 37 flowspec empty
+[2026-12-23T01:47:12Z] churn 37 admitted
+[2026-12-23T01:47:12Z] churn 37 retained
+[2026-12-23T01:47:12Z] churn 37 restarting
+[2026-12-23T01:47:13Z] churn 37 rejoined
+[2026-12-23T01:47:13Z] churn 37 removed
+[2026-12-23T02:17:15Z] reload 38 issued
+[2026-12-23T02:17:26Z] reload 38 complete
+[2026-12-23T02:17:26Z] churn 38 flowspec created
+[2026-12-23T02:17:27Z] churn 38 flowspec selected
+[2026-12-23T02:17:27Z] churn 38 flowspec deleted
+[2026-12-23T02:17:27Z] churn 38 flowspec empty
+[2026-12-23T02:17:28Z] churn 38 admitted
+[2026-12-23T02:17:28Z] churn 38 retained
+[2026-12-23T02:17:28Z] churn 38 restarting
+[2026-12-23T02:17:29Z] churn 38 rejoined
+[2026-12-23T02:17:29Z] churn 38 removed
+[2026-12-23T02:47:30Z] reload 39 issued
+[2026-12-23T02:47:38Z] reload 39 complete
+[2026-12-23T02:47:38Z] churn 39 flowspec created
+[2026-12-23T02:47:38Z] churn 39 flowspec selected
+[2026-12-23T02:47:38Z] churn 39 flowspec deleted
+[2026-12-23T02:47:38Z] churn 39 flowspec empty
+[2026-12-23T02:47:38Z] churn 39 admitted
+[2026-12-23T02:47:39Z] churn 39 retained
+[2026-12-23T02:47:39Z] churn 39 restarting
+[2026-12-23T02:47:39Z] churn 39 rejoined
+[2026-12-23T02:47:39Z] churn 39 removed
+[2026-12-23T03:17:41Z] reload 40 issued
+[2026-12-23T03:17:49Z] reload 40 complete
+[2026-12-23T03:17:49Z] churn 40 flowspec created
+[2026-12-23T03:17:49Z] churn 40 flowspec selected
+[2026-12-23T03:17:49Z] churn 40 flowspec deleted
+[2026-12-23T03:17:49Z] churn 40 flowspec empty
+[2026-12-23T03:17:49Z] churn 40 admitted
+[2026-12-23T03:17:50Z] churn 40 retained
+[2026-12-23T03:17:50Z] churn 40 restarting
+[2026-12-23T03:17:51Z] churn 40 rejoined
+[2026-12-23T03:17:51Z] churn 40 removed
+[2026-12-23T03:47:52Z] trip 5 announce_over
+[2026-12-23T03:47:52Z] trip 5 torn_down
+[2026-12-23T03:47:52Z] trip 5 exceeded_total=5
+[2026-12-23T03:47:52Z] trip 5 countdown_ms=118936 action=restart
+[2026-12-23T03:49:52Z] trip 5 reestablished
+[2026-12-23T03:49:52Z] trip 5 reannounced
+[2026-12-23T03:49:52Z] trip 5 complete usage=400 limit=450 headroom=50
+[2026-12-23T03:49:53Z] reload 41 issued
+[2026-12-23T03:50:07Z] reload 41 complete
+[2026-12-23T03:50:07Z] churn 41 flowspec created
+[2026-12-23T03:50:07Z] churn 41 flowspec selected
+[2026-12-23T03:50:07Z] churn 41 flowspec deleted
+[2026-12-23T03:50:07Z] churn 41 flowspec empty
+[2026-12-23T03:50:07Z] churn 41 admitted
+[2026-12-23T03:50:08Z] churn 41 retained
+[2026-12-23T03:50:08Z] churn 41 restarting
+[2026-12-23T03:50:09Z] churn 41 rejoined
+[2026-12-23T03:50:09Z] churn 41 removed
+[2026-12-23T04:20:09Z] reload 42 issued
+[2026-12-23T04:20:18Z] reload 42 complete
+[2026-12-23T04:20:18Z] churn 42 flowspec created
+[2026-12-23T04:20:18Z] churn 42 flowspec selected
+[2026-12-23T04:20:18Z] churn 42 flowspec deleted
+[2026-12-23T04:20:18Z] churn 42 flowspec empty
+[2026-12-23T04:20:19Z] churn 42 admitted
+[2026-12-23T04:20:19Z] churn 42 retained
+[2026-12-23T04:20:19Z] churn 42 restarting
+[2026-12-23T04:20:20Z] churn 42 rejoined
+[2026-12-23T04:20:20Z] churn 42 removed
+[2026-12-23T04:50:21Z] reload 43 issued
+[2026-12-23T04:50:29Z] reload 43 complete
+[2026-12-23T04:50:29Z] churn 43 flowspec created
+[2026-12-23T04:50:29Z] churn 43 flowspec selected
+[2026-12-23T04:50:29Z] churn 43 flowspec deleted
+[2026-12-23T04:50:29Z] churn 43 flowspec empty
+[2026-12-23T04:50:30Z] churn 43 admitted
+[2026-12-23T04:50:30Z] churn 43 retained
+[2026-12-23T04:50:30Z] churn 43 restarting
+[2026-12-23T04:50:31Z] churn 43 rejoined
+[2026-12-23T04:50:32Z] churn 43 removed
+[2026-12-23T05:20:33Z] reload 44 issued
+[2026-12-23T05:20:40Z] reload 44 complete
+[2026-12-23T05:20:40Z] churn 44 flowspec created
+[2026-12-23T05:20:40Z] churn 44 flowspec selected
+[2026-12-23T05:20:40Z] churn 44 flowspec deleted
+[2026-12-23T05:20:40Z] churn 44 flowspec empty
+[2026-12-23T05:20:41Z] churn 44 admitted
+[2026-12-23T05:20:41Z] churn 44 retained
+[2026-12-23T05:20:41Z] churn 44 restarting
+[2026-12-23T05:20:42Z] churn 44 rejoined
+[2026-12-23T05:20:43Z] churn 44 removed
+[2026-12-23T05:50:44Z] reload 45 issued
+[2026-12-23T05:50:56Z] reload 45 complete
+[2026-12-23T05:50:56Z] churn 45 flowspec created
+[2026-12-23T05:50:56Z] churn 45 flowspec selected
+[2026-12-23T05:50:56Z] churn 45 flowspec deleted
+[2026-12-23T05:50:56Z] churn 45 flowspec empty
+[2026-12-23T05:50:56Z] churn 45 admitted
+[2026-12-23T05:50:57Z] churn 45 retained
+[2026-12-23T05:50:57Z] churn 45 restarting
+[2026-12-23T05:50:58Z] churn 45 rejoined
+[2026-12-23T05:50:58Z] churn 45 removed
+[2026-12-23T06:20:58Z] reload 46 issued
+[2026-12-23T06:21:07Z] reload 46 complete
+[2026-12-23T06:21:07Z] churn 46 flowspec created
+[2026-12-23T06:21:07Z] churn 46 flowspec selected
+[2026-12-23T06:21:07Z] churn 46 flowspec deleted
+[2026-12-23T06:21:07Z] churn 46 flowspec empty
+[2026-12-23T06:21:07Z] churn 46 admitted
+[2026-12-23T06:21:08Z] churn 46 retained
+[2026-12-23T06:21:08Z] churn 46 restarting
+[2026-12-23T06:21:09Z] churn 46 rejoined
+[2026-12-23T06:21:09Z] churn 46 removed
+[2026-12-23T06:51:10Z] reload 47 issued
+[2026-12-23T06:51:22Z] reload 47 complete
+[2026-12-23T06:51:22Z] churn 47 flowspec created
+[2026-12-23T06:51:22Z] churn 47 flowspec selected
+[2026-12-23T06:51:22Z] churn 47 flowspec deleted
+[2026-12-23T06:51:22Z] churn 47 flowspec empty
+[2026-12-23T06:51:22Z] churn 47 admitted
+[2026-12-23T06:51:23Z] churn 47 retained
+[2026-12-23T06:51:23Z] churn 47 restarting
+[2026-12-23T06:51:23Z] churn 47 rejoined
+[2026-12-23T06:51:24Z] churn 47 removed
+[2026-12-23T07:21:25Z] reload 48 issued
+[2026-12-23T07:21:34Z] reload 48 complete
+[2026-12-23T07:21:34Z] churn 48 flowspec created
+[2026-12-23T07:21:34Z] churn 48 flowspec selected
+[2026-12-23T07:21:34Z] churn 48 flowspec deleted
+[2026-12-23T07:21:34Z] churn 48 flowspec empty
+[2026-12-23T07:21:34Z] churn 48 admitted
+[2026-12-23T07:21:35Z] churn 48 retained
+[2026-12-23T07:21:35Z] churn 48 restarting
+[2026-12-23T07:21:36Z] churn 48 rejoined
+[2026-12-23T07:21:36Z] churn 48 removed
+[2026-12-23T07:51:36Z] trip 6 announce_over
+[2026-12-23T07:51:36Z] trip 6 torn_down
+[2026-12-23T07:51:36Z] trip 6 exceeded_total=6
+[2026-12-23T07:51:36Z] trip 6 countdown_ms=119199 action=restart
+[2026-12-23T07:53:36Z] trip 6 reestablished
+[2026-12-23T07:53:36Z] trip 6 reannounced
+[2026-12-23T07:53:36Z] trip 6 complete usage=400 limit=450 headroom=50
