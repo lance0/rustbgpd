@@ -135,7 +135,7 @@ The pack ships these alert names:
 - **Sessions and peers:** `BgpSessionNotEstablished`, `BgpSessionFlapping`,
   `BgpPeerSlow`, `BgpPeerOutboundUnregistered`, `BgpPeerAdjRibInEmpty`,
   `BgpMaxPrefixLimitExceeded`, `BgpMaxPrefixLatched`, `BgpMaxPrefixBlocking`,
-  `BgpMaxPrefixNearLimit`, `BgpSessionCrashLatched`,
+  `BgpMaxPrefixNearLimit`, `BgpMaxPrefixLimitTooHigh`, `BgpSessionCrashLatched`,
   `BgpInboundNotificationBackoffDrops`, `BgpDynamicNeighborSlotsNearLimit`,
   `BgpDynamicNeighborLimitRejected`, `BgpRfc8212MissingImportPolicy`,
   `BgpRfc8212MissingExportPolicy`, `BgpOutboundPrefixBlocking`,

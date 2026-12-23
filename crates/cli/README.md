@@ -202,6 +202,8 @@ rbgp neighbor <addr> refresh-in             # re-apply import policy via inbound
 rbgp neighbor <addr> refresh-out            # re-send this peer's current exportable outbound routes
 rbgp neighbor <addr> replay-out             # explicit unicast replay; scheduling acknowledgement only
 rbgp neighbor <addr> delete
+rbgp neighbor prefix-limits                 # compare inbound prefix limits with current counts; suggest values
+rbgp neighbor prefix-limits --clients-yml   # the suggestions as arouteserver clients.yml entries
 rbgp neighbor swp1 delete                   # <addr> may name an unnumbered peer by its interface
 
 rbgp dynamic-neighbor list

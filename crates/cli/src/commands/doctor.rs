@@ -1604,6 +1604,7 @@ fn inbound_prefix_bound_check(
     };
     if ibgp
         || neighbor.stale
+        || !super::prefix_limits::limits_reported(neighbor)
         || neighbor.state != crate::proto::SessionState::Established as i32
         || neighbor.route_reflector_client
         || config.max_prefixes != 0
@@ -1742,6 +1743,7 @@ fn evpn_inbound_prefix_bound_check(
 ) -> Option<Check> {
     let config = neighbor.config.as_ref()?;
     if neighbor.stale
+        || !super::prefix_limits::limits_reported(neighbor)
         || matches!(
             crate::proto::NeighborAdminState::try_from(neighbor.admin_state),
             Ok(crate::proto::NeighborAdminState::OperatorDisabled
@@ -5662,6 +5664,9 @@ async fn run_with_deadlines(
                             rib_partial,
                         });
                     }
+                    if let Some(detail) = super::prefix_limits::high_limit_detail(&neighbors) {
+                        reporter.record("peers.high_prefix_limits", CheckStatus::Warn, detail)?;
+                    }
                     if interface_only && let Some(check) = ra_socket_check(&unnumbered) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
@@ -7741,6 +7746,7 @@ remote_asn = 65003
                 remote_asn: 65002,
                 ..Default::default()
             }),
+            reconnect_in_seconds: Some(0),
             state: crate::proto::SessionState::Established as i32,
             negotiated_session: Some(crate::proto::NegotiatedSessionState {
                 families: families.iter().map(ToString::to_string).collect(),
@@ -7757,6 +7763,20 @@ remote_asn = 65003
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// A daemon too old to report limits by family is not told it has none.
+    #[test]
+    fn prefix_bound_checks_need_a_daemon_that_reports_limits() {
+        let mut ebgp = bound_peer(&["l2vpn_evpn"], &[]);
+        let mut ibgp = ebgp.clone();
+        ibgp.config.as_mut().unwrap().remote_asn = 65001;
+        assert!(inbound_prefix_bound_check("10.0.0.2", &ebgp, Some(65001)).is_some());
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.3", &ibgp, Some(65001), None).is_some());
+        ebgp.reconnect_in_seconds = None;
+        ibgp.reconnect_in_seconds = None;
+        assert!(inbound_prefix_bound_check("10.0.0.2", &ebgp, Some(65001)).is_none());
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.3", &ibgp, Some(65001), None).is_none());
     }
 
     /// The warning detail for an eBGP peer, or `None` when it passes.
@@ -11307,6 +11327,7 @@ paths = ["x"]
             state,
             uptime_seconds: 3600,
             flap_count: flaps,
+            reconnect_in_seconds: Some(0),
             ..Default::default()
         }
     }
@@ -14461,6 +14482,7 @@ paths = ["x"]
                     ..Default::default()
                 }),
                 route_reflector_client: rr_client,
+                reconnect_in_seconds: Some(0),
                 state: if negotiated.is_some() {
                     crate::proto::SessionState::Established as i32
                 } else {
@@ -14679,6 +14701,7 @@ paths = ["x"]
         )
         .unwrap();
         let unbound = |iface: &str, group: &str| crate::proto::NeighborState {
+            reconnect_in_seconds: Some(0),
             config: Some(crate::proto::NeighborConfig {
                 interface: iface.to_string(),
                 remote_asn: 65001,

@@ -3202,3 +3202,51 @@ tests:
                 WatchdogSec passes without a ping. The daemon WARN log names the
                 silent actor.
 
+  # ── BgpMaxPrefixLimitTooHigh ──────────────────────────────────
+  # .1 fires. .2 sits at exactly 10 times its peak. .3 is high against its
+  # current usage but not against an earlier peak. .4 has fewer than 10 routes.
+  # .5 is within the 100-route floor.
+  - interval: 1m
+    input_series:
+      - series: 'bgp_max_prefix_usage{peer="192.0.2.1", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "400x360"
+      - series: 'bgp_max_prefix_limit{peer="192.0.2.1", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "50000x360"
+      - series: 'bgp_max_prefix_usage{peer="192.0.2.2", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "400x360"
+      - series: 'bgp_max_prefix_limit{peer="192.0.2.2", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "4000x360"
+      - series: 'bgp_max_prefix_usage{peer="192.0.2.3", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "5000x9 400x360"
+      - series: 'bgp_max_prefix_limit{peer="192.0.2.3", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "50000x360"
+      - series: 'bgp_max_prefix_usage{peer="192.0.2.4", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "9x360"
+      - series: 'bgp_max_prefix_limit{peer="192.0.2.4", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "170000x360"
+      - series: 'bgp_max_prefix_usage{peer="192.0.2.5", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "10x360"
+      - series: 'bgp_max_prefix_limit{peer="192.0.2.5", family="ipv4_unicast", stage="received", instance="rs1:9179"}'
+        values: "1000x360"
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: BgpMaxPrefixLimitTooHigh
+        exp_alerts: []
+      - eval_time: 5h
+        alertname: BgpMaxPrefixLimitTooHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              peer: 192.0.2.1
+              family: ipv4_unicast
+              stage: received
+              instance: rs1:9179
+            exp_annotations:
+              summary: >-
+                Peer 192.0.2.1 max-prefix ipv4_unicast (received) limit is far
+                above use
+              description: >-
+                The ipv4_unicast (received) max-prefix limit of 192.0.2.1 on
+                rs1:9179 is 50000, more than 10 times the highest usage of the
+                last 30 days. A large route leak could stay under it. rbgp
+                neighbor prefix-limits suggests a lower value.
