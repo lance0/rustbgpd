@@ -74,6 +74,32 @@ fn block(
     assert_eq!(response.try_recv().unwrap(), Ok(()));
 }
 
+// Tables that end around a page boundary. Every route goes out once, before
+// the one End-of-RIB.
+#[test]
+fn tables_at_the_edges_of_a_page_go_out_once() {
+    for rows in [3 * PAGE - 1, 3 * PAGE, 3 * PAGE + 1, 4 * PAGE] {
+        // Nothing is denied, or every third route.
+        for deny in [false, true] {
+            TEST_PAGE_ROWS.set(PAGE);
+            let (handle, policy) = blocked_policy();
+            let blocked: Vec<_> = (0..u16::try_from(rows).unwrap())
+                .filter(|index| deny && index % 3 == 1)
+                .map(|index| prefixes(index)[0])
+                .collect();
+            handle.refresh(prefix_dataset(blocked.iter().copied()));
+            let (mut published, mut riders) = published_under(rows, None, &policy);
+            run(&mut published.manager, &mut riders, &[], complete);
+            let mut expected = table_from(SOURCE, rows);
+            expected.retain(|key, _| !blocked.contains(key));
+            assert_eq!(riders[0].rows.len(), expected.len(), "{rows} {deny}");
+            assert_eq!(riders[0].table, expected, "{rows} {deny}");
+            assert_eq!(denials(&published.manager, 1), sourced(blocked));
+            crate::manager::tests::assert_paced_fallbacks(&published.manager.metrics, &[]);
+        }
+    }
+}
+
 // Rider 2 joins in the table part of a pass and rider 3 among the buckets.
 // Each owes itself the rest of that part, and the other part whole.
 #[test]
@@ -163,8 +189,100 @@ fn a_cohort_reads_the_denied_keys_once_whatever_its_size() {
     }
 }
 
+// The group's only denial goes while the cohort still walks its table, after
+// the rider enrolled. Nobody needs the buckets any more, so nobody reads them.
+#[test]
+fn a_denial_lifted_during_the_walk_leaves_the_buckets_out() {
+    TEST_PAGE_ROWS.set(PAGE);
+    let (handle, policy) = blocked_policy();
+    let denied = prefixes(3)[0];
+    handle.refresh(prefix_dataset([denied])).unwrap();
+    let (published, mut riders) = published_under(SMALL, None, &policy);
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published;
+    turn(&mut manager);
+    block(&mut manager, &handle, [], &[200, 1]);
+    let gid = manager.grouped_member_of(receiver(200)).unwrap();
+    assert!(!manager.replay_reconciles_denials(receiver(1), gid));
+    let before = buckets();
+    run(&mut manager, &mut riders, &[], complete);
+    assert_eq!(buckets(), before);
+    assert_eq!(riders[0].table, table_from(SOURCE, SMALL));
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+/// After a client's first page, every round withdraws the lowest page of
+/// routes and adds one behind the highest, so the table keeps its size and
+/// its end moves as fast as the client's scan. With `anchored`, further
+/// routes behind the added ones keep the table's last prefix in place.
+/// Returns the round in which the client has its End-of-RIB. Three turns a
+/// round carry the withdrawn keys, the added keys and one page of the scan.
+fn moving_table(anchored: bool) -> u16 {
+    let page = u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let rows = 12 * page;
+    let Published {
+        mut manager,
+        tx: _tx,
+        _founder: mut founder,
+        ..
+    } = published_with(rows.into());
+    let anchor: Vec<_> = (0..page)
+        .filter(|_| anchored)
+        .map(|i| prefixes(u16::MAX - i)[0])
+        .collect();
+    let held = anchor.iter().map(|key| route(*key, SOURCE, 100)).collect();
+    announce(&mut manager, SOURCE, held);
+    let mut riders = [Rider::join(&mut manager, 1, 32)];
+    run(&mut manager, &mut riders, &[], |_, riders| {
+        !riders[0].table.is_empty()
+    });
+    let rider = &mut riders[0];
+    for round in 1..=50 {
+        let low = (round - 1) * page;
+        let added = (low + rows..low + rows + page)
+            .map(|i| route(prefixes(i)[0], SOURCE, 100))
+            .collect();
+        let mut update = test_routes_received(peer_v4(SOURCE), added);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        withdrawn.extend((low..low + page).map(|i| (prefixes(i)[0], 0)));
+        manager.handle_update(update);
+        drain_route_chunks(&mut manager);
+        while founder.try_recv().is_ok() {}
+        for _ in 0..3 {
+            turn(&mut manager);
+            rider.read();
+            if rider.markers == 0 {
+                continue;
+            }
+            let expected: HashMap<_, _> = (low + page..low + page + rows)
+                .map(|i| prefixes(i)[0])
+                .chain(anchor)
+                .map(|key| (key, peer_v4(SOURCE)))
+                .collect();
+            assert!(rider.table == expected, "round {round}");
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+            return round;
+        }
+    }
+    panic!("no End-of-RIB while the routes change");
+}
+
+// The scan ends whatever the input does. One page of it goes out per round:
+// a quarter more rows than the table has and one page, then the buckets, 16
+// or, if the Loc-RIB grew meanwhile, 32 pages.
+#[test]
+fn a_joiner_finishes_while_input_moves_the_end_of_the_table() {
+    let rounds = [false, true].map(moving_table);
+    eprintln!("End-of-RIB in rounds {rounds:?}");
+}
+
 // The group's first denial comes while the cohort still walks its table,
-// after the rider enrolled. No scan runs yet, so nothing records the change.
+// after the rider enrolled.
 #[test]
 fn a_denial_during_the_walk_reaches_the_rider() {
     TEST_PAGE_ROWS.set(PAGE);

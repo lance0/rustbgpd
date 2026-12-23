@@ -6,7 +6,9 @@ use super::*;
 /// Dual-stack rows per family. A page holds a few of them.
 const KEYS: u16 = 48;
 const CLIENTS: u8 = 6;
-const STEPS: usize = 120;
+/// Keys that [`World::wave`] adds and takes away together.
+const WAVE: u16 = 40;
+const STEPS: usize = 100;
 const SEEDS: u64 = 80;
 /// The first of the communities that the clients' own policies add.
 const OWN_TAG: u32 = 0xfde9_0100;
@@ -23,7 +25,7 @@ struct Client {
     n: u8,
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     table: BTreeMap<Prefix, Row>,
-    markers: usize,
+    markers: Vec<(Afi, Safi)>,
     // Its writer is full: nobody reads it.
     parked: bool,
     policy: PolicyChain,
@@ -43,7 +45,9 @@ impl Client {
                 let value = (row.peer, row.next_hop, Arc::clone(&row.attributes));
                 self.table.insert(row.prefix, value);
             }
-            self.markers += update.end_of_rib.len();
+            self.markers.extend(&update.end_of_rib);
+            self.markers
+                .sort_unstable_by_key(|(afi, _)| *afi == Afi::Ipv6);
         }
     }
 }
@@ -56,6 +60,8 @@ struct World {
     sessions: u64,
     dataset: Arc<DatasetHandle>,
     policy: PolicyChain,
+    // The first key of the current wave.
+    wave: Option<u16>,
     rng: u64,
 }
 
@@ -75,6 +81,7 @@ impl World {
             sessions: 0,
             dataset,
             policy,
+            wave: None,
             rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
         };
         let page = 2 + world.next(8);
@@ -131,6 +138,23 @@ impl World {
         drain_route_chunks(&mut self.manager);
     }
 
+    /// Take the last wave of keys away and add the next, above it, so that a
+    /// scan can find more rows than its table had.
+    fn wave(&mut self) {
+        let keys = |first: u16| (first..first + WAVE).flat_map(prefixes);
+        let last = self.wave;
+        let first = last.map_or(1_000, |first| first + WAVE);
+        let rows = keys(first).map(|key| route(key, SOURCE, 100)).collect();
+        let mut update = test_routes_received(peer_v4(SOURCE), rows);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        withdrawn.extend(last.into_iter().flat_map(keys).map(|key| (key, 0)));
+        self.manager.handle_update(update);
+        drain_route_chunks(&mut self.manager);
+        self.wave = Some(first);
+    }
+
     /// Register a new session of client `n`, which holds nothing yet.
     fn join(&mut self, n: u8, policy: PolicyChain) {
         self.sessions += 1;
@@ -162,7 +186,7 @@ impl World {
             n,
             rx,
             table: BTreeMap::new(),
-            markers: 0,
+            markers: Vec::new(),
             parked: false,
             policy,
         });
@@ -200,7 +224,7 @@ impl World {
         let source = [SOURCE, OTHER][self.next(2)];
         let registered =
             |world: &Self, n: u8| world.manager.outbound_peers.contains_key(&receiver(n));
-        match self.next(16) {
+        match self.next(17) {
             0..=7 => self.turn(),
             8 | 9 => {
                 for _ in 0..=self.next(6) {
@@ -246,6 +270,7 @@ impl World {
                         reply,
                     });
             }
+            16 => self.wave(),
             _ => {}
         }
         self.read();
@@ -261,7 +286,7 @@ impl World {
             self.read();
             if self.manager.dirty_peers.is_empty()
                 && self.clients.iter().all(|client| {
-                    client.markers >= DUAL.len()
+                    client.markers.len() >= DUAL.len()
                         && !self.manager.is_initial_member_replay(receiver(client.n))
                 })
             {
@@ -279,6 +304,7 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         buckets(),
         work("cohort_shared_rows"),
         work("cohort_scan_pages"),
+        work("cohort_scan_cuts"),
     ];
     for seed in 0..SEEDS {
         let mut world = World::start(seed);
@@ -309,7 +335,8 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
             assert!(!world.manager.is_initial_member_replay(receiver(n)));
             world.read();
             let reference = world.clients.last().unwrap();
-            assert_eq!(reference.markers, DUAL.len(), "{context}: client {n}");
+            assert_eq!(reference.markers.len(), DUAL.len(), "{context}: client {n}");
+            assert_eq!(paced.markers, reference.markers, "{context}: client {n}");
             assert!(
                 paced.table == reference.table,
                 "{context}: client {n} has {} rows, not {}",
@@ -328,7 +355,10 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         buckets(),
         work("cohort_shared_rows"),
         work("cohort_scan_pages"),
+        work("cohort_scan_cuts"),
     ];
-    eprintln!("{compared} tables compared; buckets, shared rows, pages: {start:?} to {end:?}");
+    eprintln!(
+        "{compared} tables compared; buckets, shared rows, pages, cuts: {start:?} to {end:?}"
+    );
     assert!(start.iter().zip(&end).all(|(start, end)| start < end));
 }

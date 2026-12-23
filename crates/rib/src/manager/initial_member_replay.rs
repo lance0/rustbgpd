@@ -1,10 +1,11 @@
 //! Replay a published single-best group through the registration lane. A full
 //! writer parks with its exact admitted-key proof and its scan position intact.
 //!
-//! Members that join one group table under the same view ride one scan of
-//! the Loc-RIB. The cohort keeps the pages it took in a log, and each member
-//! works through that log at its own writer's pace. A member that falls a
-//! whole log behind leaves the scan and reconciles on its own.
+//! Members that join one group table under the same view ride one scan: the
+//! table in prefix order, then the Loc-RIB for the keys without a row in it
+//! that a member needs. The cohort keeps the pages it took in a log, and each
+//! member works through that log at its own writer's pace. A member that falls
+//! a whole log behind leaves the scan and reconciles on its own.
 
 mod changes;
 
@@ -49,9 +50,10 @@ enum Phase {
 /// admissions and withdrawals never show in another's. The ledger counts the
 /// members; the last reference retires the universe.
 ///
-/// They also share one scan of the Loc-RIB. The pages the cohort took from
-/// it stay in a log until every rider has worked through them, so the scan
-/// visits each bucket once per pass however many members ride it.
+/// They also share one scan. The pages the cohort took from it stay in a log
+/// until every rider has worked through them, so the scan reads each table
+/// row, and each Loc-RIB bucket if a rider needs them, once per pass however
+/// many members ride it.
 struct Cohort {
     handle: SnapshotHandle,
     key: CohortKey,
@@ -2149,8 +2151,9 @@ impl RibManager {
     }
 
     /// Start the scan of `peer`'s cohort, once it has walked its table and a
-    /// rider is about to send. No scan recorded a change before now, so each
-    /// rider's need for the denied keys is read again.
+    /// rider is about to send. Each rider's need for the denied keys is read
+    /// again. No denial would be missed without that, but if the last one goes
+    /// during the walk, this saves the pass over the buckets.
     fn start_cohort_scan(&mut self, peer: PeerId, gid: usize) {
         let Some((index, None, _)) = self.ride(peer) else {
             return;

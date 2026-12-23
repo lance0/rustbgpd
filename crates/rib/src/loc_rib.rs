@@ -108,8 +108,8 @@ pub(crate) struct ScanBoundary {
     position: ScanPosition,
 }
 
-/// A pass reads the group table first, then, if a rider needs them, the
-/// Loc-RIB buckets.
+/// A pass reads the group table first, then, if a rider needs them or the
+/// pass was cut, the Loc-RIB buckets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum ScanPosition {
     /// Behind this prefix, whether or not the table still holds it.
@@ -145,6 +145,12 @@ pub(crate) struct RegistrationScan {
     // A cohort's scan wraps to its start instead of finishing. `shard` and
     // `bucket` are zero while it reads the group table.
     circle: Option<ScanBoundary>,
+    // How many more table rows this pass reads, fixed when it starts: input
+    // that adds rows ahead of the cursor cannot hold up the scan.
+    table_left: usize,
+    // The last table row of a pass that ran out of them. Its buckets carry
+    // the keys behind it.
+    cut: Option<Prefix>,
     rewinds: u16,
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
@@ -875,9 +881,15 @@ impl LocRib {
         end
     }
 
-    /// Whether cohort `id`'s scan has reached `end`.
+    /// Whether cohort `id`'s scan has reached `end`. A pass cut before `end`
+    /// reaches it only when it wraps. The member may have joined among the
+    /// buckets, behind the shard of a key that had a row then and that lies
+    /// behind the cut now.
     pub(crate) fn cohort_replay_lap_reached(&self, id: u32, end: ScanBoundary) -> bool {
-        self.cohort_scan(id).circle.expect("circular scan") >= end
+        let scan = self.cohort_scan(id);
+        let cursor = scan.circle.expect("circular scan");
+        let cut = scan.cut.filter(|_| cursor.lap == end.lap);
+        cursor >= end && cut.is_none_or(|cut| end.position <= ScanPosition::Table(Some(cut)))
     }
 
     pub(crate) fn cohort_replay_overflowed(&self, id: u32) -> bool {
@@ -911,6 +923,10 @@ impl LocRib {
     /// UPDATEs. With `buckets` it then reads the Loc-RIB for the keys that
     /// have no row there. A page never crosses the end of a pass, and one
     /// without keys does not mean the pass has ended.
+    ///
+    /// A pass reads as many rows as the table had at its start and a quarter
+    /// more, so that ordinary churn does not cut it. If there are still rows
+    /// left, the buckets carry the rest, whatever `buckets` says.
     pub(crate) fn take_cohort_replay_page(
         &mut self,
         id: u32,
@@ -937,16 +953,28 @@ impl LocRib {
             // The cursor is the last prefix visited, not the last one kept: a
             // pending repair owns the others.
             let mut last = after;
-            let mut rows = table.unicast_prefixes_after(after);
-            for prefix in rows.by_ref().take(registration_page_rows()) {
+            if after.is_none() {
+                let rows =
+                    table.unicast_prefix_count(Afi::Ipv4) + table.unicast_prefix_count(Afi::Ipv6);
+                scan.table_left = rows + rows / 4 + registration_page_rows();
+                scan.cut = None;
+            }
+            let limit = registration_page_rows().min(scan.table_left);
+            for prefix in table.unicast_prefixes_after(after).take(limit) {
                 last = Some(prefix);
                 page.bucket_visits += 1;
                 if !scan.queued.contains(&prefix) {
                     page.keys.push(prefix);
                 }
             }
-            if rows.next().is_some() {
+            scan.table_left -= page.bucket_visits;
+            if page.bucket_visits == limit && scan.table_left != 0 {
                 cursor.position = ScanPosition::Table(last);
+            } else if page.bucket_visits == limit {
+                #[cfg(test)]
+                crate::manager::record_work("cohort_scan_cuts", 1);
+                scan.cut = last;
+                cursor.position = ScanPosition::Buckets(0);
             } else if buckets {
                 cursor.position = ScanPosition::Buckets(0);
             } else {
@@ -955,7 +983,7 @@ impl LocRib {
             scan.repair_due = true;
             return page;
         }
-        if !buckets {
+        if !buckets && scan.cut.is_none() {
             // The last member that needed the buckets has left.
             cursor.next_pass();
             (scan.shard, scan.bucket) = (0, 0);
@@ -964,8 +992,9 @@ impl LocRib {
         page = Self::take_scan_page(&self.routes, scan, true, true);
         // The table part of the pass covers these. Reading them twice would
         // send each member that sourced routes its table twice.
-        page.keys
-            .retain(|prefix| table.iter_prefix(prefix).next().is_none());
+        page.keys.retain(|prefix| {
+            scan.cut.is_some_and(|cut| *prefix > cut) || table.iter_prefix(prefix).next().is_none()
+        });
         page
     }
 

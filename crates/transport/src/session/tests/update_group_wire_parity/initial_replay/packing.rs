@@ -96,7 +96,7 @@ impl Client {
 
 #[tokio::test]
 async fn a_first_table_shares_updates_between_neighbors_with_equal_attributes() {
-    tokio::time::timeout(Duration::from_secs(90), async {
+    let run = Box::pin(async {
         let (tx, rx) = mpsc::channel(32);
         let (_queries, queries) = mpsc::channel(1);
         let mut manager = rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new());
@@ -114,17 +114,19 @@ async fn a_first_table_shares_updates_between_neighbors_with_equal_attributes() 
         let mut late = Client::join(&tx, 4).await;
         tokio::join!(joiner.finish(), late.finish());
 
-        let mut updates = Vec::new();
-        for client in [founder, joiner, late] {
-            updates.push(client.updates().await);
-        }
+        let updates = [
+            founder.updates().await,
+            joiner.updates().await,
+            late.updates().await,
+        ];
         actor.abort();
         eprintln!("UPDATEs of the founder, a joiner and a late joiner: {updates:?}");
         assert!(
             updates.iter().all(|count| *count <= MOST_UPDATES),
             "{updates:?}"
         );
-    })
-    .await
-    .expect("the first tables to finish");
+    });
+    tokio::time::timeout(Duration::from_secs(90), run)
+        .await
+        .expect("the first tables to finish");
 }

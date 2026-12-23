@@ -1,4 +1,4 @@
-//! Joiners of one group table ride one scan of the Loc-RIB. Its rows do not
+//! Joiners of one group table ride one scan of that table. Its rows do not
 //! grow with the riders, a late joiner completes one pass after it joined,
 //! and a rider that falls a whole log behind reconciles on its own.
 use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};

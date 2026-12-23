@@ -653,11 +653,8 @@ fn a_cohort_scan_leaves_out_the_buckets_no_member_needs() {
     loc.take_cohort_replay_page(1, true, &table, true);
     assert_ne!(loc.cohort_scan(1).bucket, 0);
     let late = loc.cohort_replay_lap_end(1);
-    assert!(
-        loc.take_cohort_replay_page(1, true, &table, false)
-            .keys
-            .is_empty()
-    );
+    let page = loc.take_cohort_replay_page(1, true, &table, false);
+    assert_eq!(page.keys, []);
     assert_eq!(position(&loc), ScanPosition::Table(None));
     let scan = loc.cohort_scan(1);
     assert_eq!((scan.shard, scan.bucket), (0, 0));
@@ -701,4 +698,126 @@ fn a_page_of_queued_rows_moves_the_cursor_without_ending_the_pass() {
         next.keys.first().copied(),
         table.unicast_prefixes_after(first.last().copied()).next()
     );
+}
+
+// A page charges every row it reads, also where it resumes and where it
+// stops. An exactly full last page is followed by an empty one.
+#[test]
+fn a_cohort_page_charges_each_row_it_reads() {
+    use crate::prefix_map::WALKED;
+    let count = 4 * u32::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let (mut loc, table, _) = table_with_denials(count);
+    loc.start_cohort_replay_scan(1);
+    let mut total = 0;
+    while !loc.cohort_replay_lap_reached(1, ScanBoundary::FIRST_LAP) {
+        let before = WALKED.get();
+        let page = loc.take_cohort_replay_page(1, true, &table, false);
+        assert_eq!(WALKED.get() - before, page.bucket_visits);
+        assert!(page.bucket_visits <= REGISTRATION_PAGE_SIZE);
+        total += page.bucket_visits;
+    }
+    assert_eq!(total, table.len());
+}
+
+/// Two passes with a member joining before every page. On its second page
+/// pass `n` finds `extra[n]` rows more than the table had, just ahead of the
+/// cursor, and loses them when it ends. No other key changes, so the scan owes
+/// each member all of them, by the end of the pass after the one it joined.
+/// Returns whether each of the two was cut.
+fn passes_with(extra: [usize; 2], denied: bool) -> [bool; 2] {
+    let count = 3 * crate::fast_hash::SHARD_SPLIT_AT / 2;
+    let mut loc = LocRib::new();
+    let mut table = AdjRibOut::new(PeerId::LOCAL);
+    for n in 0..u32::try_from(count).unwrap() {
+        let route = registration_route(4 * n);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        if !denied || n % 5 != 0 {
+            table.insert(route);
+        }
+    }
+    assert!(loc.routes.shards().len() > 1);
+    let address = |prefix: &Prefix| {
+        let Prefix::V4(prefix) = prefix else {
+            unreachable!()
+        };
+        u32::from(prefix.addr)
+    };
+    loc.start_cohort_replay_scan(1);
+    let mut cuts = [false; 2];
+    let mut added: Vec<Prefix> = Vec::new();
+    let mut lap = 0;
+    let mut pages: Vec<Vec<Prefix>> = Vec::new();
+    // Each member's boundary, first page and latest end.
+    let mut members = Vec::new();
+    loop {
+        let cursor = loc.cohort_scan(1).circle.unwrap();
+        members.retain(|&(boundary, joined, latest)| {
+            if !loc.cohort_replay_lap_reached(1, boundary) {
+                assert!(cursor < latest, "a member rides on at {cursor:?}");
+                return true;
+            }
+            let mut seen = vec![false; count];
+            for key in pages[joined..].iter().flatten().map(address) {
+                if key % 4 == 0 {
+                    seen[usize::try_from(key / 4).unwrap()] = true;
+                }
+            }
+            let missed = seen.iter().filter(|seen| !**seen).count();
+            assert_eq!(missed, 0, "{extra:?}: joined before page {joined}");
+            false
+        });
+        if cursor.lap >= 2 && members.is_empty() {
+            return cuts;
+        }
+        if cursor.lap < 2 {
+            let boundary = if pages.is_empty() {
+                ScanBoundary::FIRST_LAP
+            } else {
+                loc.cohort_replay_lap_end(1)
+            };
+            let latest = ScanBoundary {
+                lap: cursor.lap + 2,
+                position: ScanPosition::Table(None),
+            };
+            members.push((boundary, pages.len(), latest));
+        }
+        if cursor.lap != lap {
+            for prefix in added.drain(..) {
+                assert!(table.withdraw(&prefix, 0));
+            }
+            lap = cursor.lap;
+        }
+        let pass = usize::try_from(lap).unwrap();
+        if let ScanPosition::Table(Some(at)) = cursor.position
+            && pass < 2
+            && added.is_empty()
+        {
+            let free = (address(&at) + 1..).filter(|address| address % 4 != 0);
+            for address in free.take(extra[pass]) {
+                let route = registration_route(address);
+                added.push(route.prefix);
+                table.insert(route);
+            }
+        }
+        pages.push(loc.take_cohort_replay_page(1, true, &table, denied).keys);
+        if pass < 2 {
+            cuts[pass] |= loc.cohort_scan(1).cut.is_some();
+        }
+    }
+}
+
+// Rows added ahead of the cursor cut a pass once it has read a quarter more
+// than the table had. A member that joined among the buckets of an uncut pass
+// owes itself the keys behind the cut of the next, also in earlier shards.
+#[test]
+fn a_member_sees_every_unchanged_key_whichever_passes_are_cut() {
+    for denied in [false, true] {
+        assert_eq!(passes_with([0, 0], denied), [false; 2]);
+        assert_eq!(passes_with([4_000, 0], denied), [false; 2]);
+        assert_eq!(passes_with([0, 20_000], denied), [false, true]);
+        assert_eq!(passes_with([20_000, 0], denied), [true, false]);
+        // More rows cut the pass at a lower key.
+        assert_eq!(passes_with([12_000, 24_000], denied), [true, true]);
+        assert_eq!(passes_with([24_000, 12_000], denied), [true, true]);
+    }
 }

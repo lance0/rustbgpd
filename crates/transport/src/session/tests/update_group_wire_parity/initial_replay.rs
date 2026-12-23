@@ -17,9 +17,10 @@ enum Changes {
     SourceDeparture,
 }
 
-const DEPARTED_ROUTES: u16 = 600;
+const DEPARTED_ROUTES: u16 = 1_200;
 
-/// Ahead of the other routes in prefix order: the first page carries some.
+/// Ahead of the other routes in prefix order. The first page carries 1,024 of
+/// them and no other route.
 fn departed_prefixes() -> impl Iterator<Item = Ipv4Prefix> {
     (0..DEPARTED_ROUTES).map(|i| Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + u32::from(i)), 32))
 }
@@ -663,17 +664,24 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
             "final wire table differs from the one-turn reference"
         );
         let departed: std::collections::BTreeSet<_> = departed_prefixes().map(wire_key).collect();
-        let mut withdrawn = 0;
+        let mut withdrawn = std::collections::BTreeSet::new();
         for (key, events) in &candidate.events {
             if departed.contains(key) {
                 assert_eq!(events.len(), 2, "departed {key:?}: announce then withdraw");
                 assert!(events[0].1.is_some() && events[1].1.is_none());
-                withdrawn += 1;
+                withdrawn.insert(key.clone());
             } else {
                 assert_eq!(events.len(), 1, "base row {key:?} repeated");
             }
         }
-        assert!(withdrawn > 0, "the first page carried departed rows");
+        let sent: std::collections::BTreeSet<_> =
+            departed_prefixes().take(1_024).map(wire_key).collect();
+        assert!(
+            withdrawn == sent,
+            "{} withdrawn of the {} departed rows on the first page",
+            withdrawn.len(),
+            sent.len()
+        );
         assert_terminal_ipv4_eor(&candidate);
     })
     .await
