@@ -8030,6 +8030,9 @@ pub fn describe_peer_group_changes(
     cmp_field!(hold_time);
     cmp_field!(min_hold_time);
     cmp_field!(send_hold_time);
+    cmp_field!(slow_peer_threshold_pct);
+    cmp_field!(slow_peer_duration);
+    cmp_field!(slow_peer_isolation);
     cmp_field!(fast_external_failover);
     cmp_field!(max_prefixes);
     cmp_field!(max_prefixes_ipv4_unicast);
@@ -8230,7 +8233,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
 /// Names of the config-file-only fields (see
 /// [`copy_peer_group_file_only_fields`]) that differ between `old` and
 /// `new`. The copy is the only classification, so every field it covers is
-/// compared, including those `describe_peer_group_changes` leaves out.
+/// compared, including any `describe_peer_group_changes` leaves out.
 fn peer_group_file_only_differences(old: &PeerGroupConfig, new: &PeerGroupConfig) -> Vec<String> {
     let mut kept = new.clone();
     copy_peer_group_file_only_fields(&mut kept, old);
@@ -8511,10 +8514,9 @@ pub fn reject_unappliable_sequential_reload(
 ///
 /// The peer-group sibling of [`neighbor_change_hot_applicable`], and
 /// conservative on exactly the same edges: an empty change list (a
-/// runtime-relevant field `describe_peer_group_changes` doesn't cover,
-/// e.g. the `slow_peer_*` trio) and any field whose impact class is
-/// unknown or non-`HotApplied` both return `false`, keeping the reshape
-/// path as the fallback.
+/// runtime-relevant field `describe_peer_group_changes` doesn't cover)
+/// and any field whose impact class is unknown or non-`HotApplied` both
+/// return `false`, keeping the reshape path as the fallback.
 pub fn peer_group_change_hot_applicable(old: &PeerGroupConfig, new: &PeerGroupConfig) -> bool {
     let changes = describe_peer_group_changes(old, new);
     !changes.is_empty()

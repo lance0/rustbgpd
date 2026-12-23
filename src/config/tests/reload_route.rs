@@ -930,9 +930,8 @@ fn diff_rejects_sequential_candidate_adding_group_with_file_only_fields() {
     ));
 }
 
-/// `describe_peer_group_changes` leaves the slow-peer knobs out, so the
-/// sequential check must not depend on it: a candidate that changes only a
-/// slow-peer field is still rejected and the field is named. So is a group
+/// A sequential candidate that changes only one config-file-only field, such
+/// as a slow-peer knob, is rejected and the field is named. So is a group
 /// `admin_down`: no sequential group step disables a member.
 #[test]
 fn diff_rejects_sequential_candidate_changing_only_one_file_only_field() {

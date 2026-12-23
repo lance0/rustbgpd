@@ -1865,6 +1865,18 @@ fn slow_peer_edit_on_peer_group_keeps_conservative_reshape() {
         vec!["ixp".to_string()],
         "a group slow_peer edit must be reported as changed"
     );
+    let fields: Vec<_> = super::describe_peer_group_changes(&old_group, &new_group)
+        .into_iter()
+        .map(|change| change.field)
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "slow_peer_threshold_pct",
+            "slow_peer_duration",
+            "slow_peer_isolation"
+        ]
+    );
 
     // Applied: the group path stays on the conservative reshape
     // (delete + re-add) fallback — never hot-applied to members in place.

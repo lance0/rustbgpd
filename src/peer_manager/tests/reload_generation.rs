@@ -2365,33 +2365,38 @@ remote_asn = 65030"#,
 
 #[tokio::test]
 async fn generation_dynamic_hot_group_keeps_mixed_reshape_deferred() {
-    let fixture = RsFixture::new();
-    let prior = fixture.load();
-    let mut harness = GenerationHarness::new(&prior);
-    let peer = harness.add_dynamic("10.9.0.2", "members", true);
-    let session = harness.mgr.peers[&peer].session_id();
-    let cap = harness.mgr.peers[&peer]
-        .transport_config
-        .gr_peer_restart_time_max;
-    let mut candidate = prior.clone();
-    let group = candidate.peer_groups.get_mut("members").unwrap();
-    group.gr_peer_restart_time_max = Some(1800);
-    group.hold_time = Some(45);
-    let outcome = harness.apply(&candidate).await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(harness.runtime_config_updates("10.9.0.2"), 0);
-    assert_eq!(harness.mgr.peers[&peer].session_id(), session);
-    assert_eq!(
-        harness.mgr.peers[&peer]
+    for reshape in [
+        (|group| group.hold_time = Some(45)) as fn(&mut crate::config::PeerGroupConfig),
+        |group| group.slow_peer_duration = Some(10),
+    ] {
+        let fixture = RsFixture::new();
+        let prior = fixture.load();
+        let mut harness = GenerationHarness::new(&prior);
+        let peer = harness.add_dynamic("10.9.0.2", "members", true);
+        let session = harness.mgr.peers[&peer].session_id();
+        let cap = harness.mgr.peers[&peer]
             .transport_config
-            .gr_peer_restart_time_max,
-        cap
-    );
-    assert_eq!(harness.mgr.current_config, candidate);
-    harness.shutdown().await;
+            .gr_peer_restart_time_max;
+        let mut candidate = prior.clone();
+        let group = candidate.peer_groups.get_mut("members").unwrap();
+        group.gr_peer_restart_time_max = Some(1800);
+        reshape(group);
+        let outcome = harness.apply(&candidate).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(harness.runtime_config_updates("10.9.0.2"), 0);
+        assert_eq!(harness.mgr.peers[&peer].session_id(), session);
+        assert_eq!(
+            harness.mgr.peers[&peer]
+                .transport_config
+                .gr_peer_restart_time_max,
+            cap
+        );
+        assert_eq!(harness.mgr.current_config, candidate);
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
