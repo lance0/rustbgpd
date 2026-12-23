@@ -17,10 +17,12 @@ enum Changes {
     SourceDeparture,
 }
 
-const DEPARTED_ROUTES: u16 = 600;
+const DEPARTED_ROUTES: u16 = 1_200;
 
+/// Ahead of the other routes in prefix order. The first page carries 1,024 of
+/// them and no other route.
 fn departed_prefixes() -> impl Iterator<Item = Ipv4Prefix> {
-    (0..DEPARTED_ROUTES).map(|i| prefix(ROUTES + 1 + i))
+    (0..DEPARTED_ROUTES).map(|i| Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + u32::from(i)), 32))
 }
 
 /// Take the second source down without graceful restart and wait until its
@@ -472,7 +474,11 @@ async fn deliver_around_departure(
     }
 }
 
-async fn read_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> WireTrace {
+async fn read_until_fence(wire: TcpStream, frames: Vec<Vec<u8>>) -> WireTrace {
+    trace(&frames_until_fence(wire, frames).await)
+}
+
+async fn frames_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
     loop {
         let frame = read_single_raw_bgp_message(&mut wire).await;
         if frame[18] == 2 {
@@ -483,7 +489,21 @@ async fn read_until_fence(mut wire: TcpStream, mut frames: Vec<Vec<u8>>) -> Wire
             frames.push(frame);
         }
     }
-    trace(&frames)
+    frames
+}
+
+/// Send the route [`frames_until_fence`] stops at.
+async fn send_fence(session: &mut PeerSession) {
+    let mut fence = empty_outbound_update();
+    fence.exact_export_snapshot = Some(session.publish_export_profile());
+    fence.announce = vec![make_sourced_route(
+        A,
+        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
+        65021,
+    )]
+    .into();
+    fence.next_hop_override = vec![None].into();
+    session.test_drain_outbound(fence).await;
 }
 
 async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
@@ -564,16 +584,7 @@ async fn replay(paced: bool, policy: bool, changes: Changes) -> WireTrace {
     } else {
         assert_eq!(pages, 1, "reference must exercise the one-turn dump");
     }
-    let mut fence = empty_outbound_update();
-    fence.exact_export_snapshot = Some(session.publish_export_profile());
-    fence.announce = vec![make_sourced_route(
-        A,
-        Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 128), 25),
-        65021,
-    )]
-    .into();
-    fence.next_hop_override = vec![None].into();
-    session.test_drain_outbound(fence).await;
+    send_fence(&mut session).await;
     let mut wire = reader.await.unwrap();
     actor.abort();
     let _ = actor.await;
@@ -653,17 +664,24 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
             "final wire table differs from the one-turn reference"
         );
         let departed: std::collections::BTreeSet<_> = departed_prefixes().map(wire_key).collect();
-        let mut withdrawn = 0;
+        let mut withdrawn = std::collections::BTreeSet::new();
         for (key, events) in &candidate.events {
             if departed.contains(key) {
                 assert_eq!(events.len(), 2, "departed {key:?}: announce then withdraw");
                 assert!(events[0].1.is_some() && events[1].1.is_none());
-                withdrawn += 1;
+                withdrawn.insert(key.clone());
             } else {
                 assert_eq!(events.len(), 1, "base row {key:?} repeated");
             }
         }
-        assert!(withdrawn > 0, "the first page carried departed rows");
+        let sent: std::collections::BTreeSet<_> =
+            departed_prefixes().take(1_024).map(wire_key).collect();
+        assert!(
+            withdrawn == sent,
+            "{} withdrawn of the {} departed rows on the first page",
+            withdrawn.len(),
+            sent.len()
+        );
         assert_terminal_ipv4_eor(&candidate);
     })
     .await
@@ -671,4 +689,5 @@ async fn source_departure_mid_replay_matches_the_one_turn_table() {
 }
 
 mod lagged_recovery;
+mod packing;
 mod role;
