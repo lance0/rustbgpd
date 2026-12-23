@@ -427,6 +427,7 @@ impl OfflineImport {
             None,
         ));
         session.fsm = fsm;
+        session.frozen_clock = Some(tokio::time::Instant::now());
         // Only the run loop reopens a gate the budget has closed.
         session.ingest_budget = None;
         Box::pin(session.execute_actions(actions)).await;

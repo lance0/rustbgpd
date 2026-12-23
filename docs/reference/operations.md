@@ -369,6 +369,10 @@ does not touch `runtime_state_dir`. It takes no other option.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
   IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
   export. An accepted route is not necessarily announced to anyone.
+- **Time:** not modeled. The times in the records are ignored, and no timeout
+  applies. A running daemon can end a session on its hold timer, or remove the
+  routes a refresh did not repeat after five minutes without its end marker;
+  the check does neither.
 - **Complete or `partial`:** after each UPDATE the check looks up every route it
   named. An announced route must be accepted or rejected, and a withdrawn one
   gone. A route that is not, for example a path withheld by the Add-Path limit

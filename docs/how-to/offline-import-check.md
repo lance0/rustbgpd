@@ -163,6 +163,10 @@ checked.
   not checked. Neighbors on a link-local address or known only by their
   interface are not checked either.
 - **Other address families.** Only IPv4 and IPv6 unicast are checked.
+- **Time.** Messages count in their recorded order, not by their timestamps, and
+  no timeout applies. For example, a running daemon gives up on a refresh whose
+  end marker is missing after five minutes and removes the routes it did not
+  repeat. The check keeps them and says `partial`.
 - **Everything after import.** Best-path selection, export policy, next-hop
   reachability and what other members receive. Use a shadow trial for that:
   [Compare advertised routes](ribdiff.md).

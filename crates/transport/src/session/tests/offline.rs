@@ -443,3 +443,59 @@ async fn offline_import_starts_over_when_the_peer_as_changes() {
     external.update(65003, true, false, &other).await;
     assert_eq!((external.accepted(), external.rejected()), (1, 0));
 }
+
+/// The result comes from the recording, not from how fast it is read: a day
+/// between any two messages changes nothing, also inside a route refresh.
+#[tokio::test(start_paused = true)]
+async fn offline_import_does_not_depend_on_playback_speed() {
+    let marker = |subtype| [&[0xff; 16][..], &[0, 23, 5, 0, 1, subtype, 1]].concat();
+    let good = |host| update(&[ORIGIN, EBGP_PATH, NEXT_HOP], Some(host));
+    let foreign = |host| {
+        update(
+            &[ORIGIN, EBGP_PATH, &[0x40, 3, 4, 10, 0, 0, 99]],
+            Some(host),
+        )
+    };
+    let mut outcomes = Vec::new();
+    for delay in [Duration::ZERO, Duration::from_hours(24)] {
+        let mut harness = harness(member());
+        let mut steps = Vec::new();
+        for message in [
+            good(1),
+            foreign(2),
+            marker(1),
+            good(3),
+            foreign(4),
+            marker(2),
+        ] {
+            tokio::time::advance(delay).await;
+            let outcome = if message[18] == 5 {
+                harness.refresh_marker(65002, &message).await
+            } else {
+                harness.update(65002, true, false, &message).await
+            };
+            assert_eq!(outcome, OfflineUpdate::Processed);
+            steps.push((
+                harness.accepted(),
+                harness.rejected(),
+                harness.refresh_open(),
+            ));
+        }
+        for message in member_updates() {
+            tokio::time::advance(delay).await;
+            harness.update(65002, true, false, &message).await;
+        }
+        let rejections = harness.rejections();
+        outcomes.push((
+            steps,
+            routes(std::mem::take(&mut harness.to_rib), rejections),
+        ));
+    }
+    let [(steps, verdicts), (slow_steps, slow_verdicts)] = outcomes.as_slice() else {
+        unreachable!("two delays");
+    };
+    assert_eq!(steps[4], (2, 2, true), "nothing is removed before the end");
+    assert_eq!(steps[5], (1, 1, false));
+    assert_eq!(steps, slow_steps);
+    assert!(verdicts == slow_verdicts, "a verdict depends on the delay");
+}
