@@ -666,14 +666,24 @@ impl PolicySnapshotFailure {
 
     fn closed_catalog_error(&self) -> CatalogMutationError {
         match self.kind {
-            PolicySnapshotFailureKind::RejectedNoEffect => {
+            PolicySnapshotFailureKind::RejectedNoEffect
+            | PolicySnapshotFailureKind::FullyCompensated => {
                 self.rejection_class.closed_catalog_error(self.code)
             }
-            PolicySnapshotFailureKind::FullyCompensated
-            | PolicySnapshotFailureKind::CompensationAmbiguous => {
+            PolicySnapshotFailureKind::CompensationAmbiguous => {
                 CatalogMutationError::internal(self.code.as_str())
             }
         }
+    }
+
+    /// After a conditional-advertisement install was restored, a clean
+    /// rejection is no longer a no-effect refusal: return the compensated
+    /// outcome while preserving the original rejection class.
+    fn compensated_after_restore(mut self) -> Self {
+        if self.kind == PolicySnapshotFailureKind::RejectedNoEffect {
+            self.kind = PolicySnapshotFailureKind::FullyCompensated;
+        }
+        self
     }
 
     /// The reply a config transaction settles from: an ambiguous restore
@@ -8436,9 +8446,10 @@ impl PeerManager {
                 Err(failure)
             }
             Err(failure) => {
-                if let Some(prior) = conditional_prior
-                    && let Err(error) = self.restore_conditional_advertisements(prior).await
-                {
+                let Some(prior) = conditional_prior else {
+                    return Err(failure);
+                };
+                if let Err(error) = self.restore_conditional_advertisements(prior).await {
                     self.conditional_reconcile_fenced = true;
                     return Err(PolicySnapshotFailure::ambiguous_code(
                         failure.code,
@@ -8448,7 +8459,7 @@ impl PeerManager {
                         ),
                     ));
                 }
-                Err(failure)
+                Err(failure.compensated_after_restore())
             }
         }
     }

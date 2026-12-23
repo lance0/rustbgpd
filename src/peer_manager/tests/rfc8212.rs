@@ -893,48 +893,19 @@ async fn rfc8212_gate_ignores_an_ordinary_import_edit() {
     rib.await.unwrap();
 }
 
-/// A policy preflight refusal after the conditional gate was installed and
-/// restored is not a clean no-effect refusal: callers must see the shared
-/// fully-compensated marker.
-#[tokio::test]
-async fn error_means_unchanged_conditional_install_then_preflight_refusal_is_compensated() {
-    use rustbgpd_api::peer_types::{
-        ConfigEvent, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
-    };
+fn spawn_conditional_capture_stub(
+    mut rib_rx: mpsc::Receiver<rustbgpd_rib::RibUpdate>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+) {
     use rustbgpd_rib::RibUpdate;
-
-    let config = load_test_config(
-        r#"
-[global]
-asn = 65001
-router_id = "10.0.0.1"
-listen_port = 179
-
-[global.telemetry]
-prometheus_addr = "0.0.0.0:9179"
-log_format = "json"
-
-[policy.definitions.edge-in]
-default_action = "permit"
-
-[policy.conditional_advertisements.gate]
-advertise_policy = "edge-in"
-advertise_if = "absent"
-condition_prefixes = ["198.51.100.0/24"]
-
-[[neighbors]]
-address = "10.0.0.2"
-remote_asn = 65002
-import_policy_chain = ["edge-in"]
-conditional_advertisements = ["gate"]
-"#,
-    );
-    let (rib_tx, mut rib_rx) = mpsc::channel(64);
     let installs = Arc::new(AtomicUsize::new(0));
     let restores = Arc::new(AtomicUsize::new(0));
     let install_count = Arc::clone(&installs);
     let restore_count = Arc::clone(&restores);
-    let rib_task = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
             match update {
                 RibUpdate::InstallConditionalAdvertisements { reply, .. } => {
@@ -961,6 +932,45 @@ conditional_advertisements = ["gate"]
             }
         }
     });
+    (task, installs, restores)
+}
+
+/// A policy preflight refusal after the conditional gate was installed and
+/// restored is not a clean no-effect refusal: callers must see the shared
+/// fully-compensated marker.
+#[tokio::test]
+async fn error_means_unchanged_conditional_install_then_preflight_refusal_is_compensated() {
+    use rustbgpd_api::peer_types::{
+        CatalogMutationError, ConfigEvent, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
+    };
+    let config = load_test_config(
+        r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[policy.definitions.edge-in]
+default_action = "permit"
+
+[policy.conditional_advertisements.gate]
+advertise_policy = "edge-in"
+advertise_if = "absent"
+condition_prefixes = ["198.51.100.0/24"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+import_policy_chain = ["edge-in"]
+conditional_advertisements = ["gate"]
+"#,
+    );
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (rib_task, installs, restores) = spawn_conditional_capture_stub(rib_rx);
     let (_tx, rx) = mpsc::channel(16);
     let mut mgr = PeerManager::new_with_config(
         rx,
@@ -981,7 +991,6 @@ conditional_advertisements = ["gate"]
     let refreshes = Arc::new(AtomicUsize::new(0));
     let handle = scripted_policy_handle(addr, false, usize::MAX, refreshes);
     insert_test_managed_peer(&mut mgr, addr, handle, false);
-
     let outcome = mgr
         .apply_policy_change_owned(
             ConfigEvent::SetPolicy {
@@ -996,11 +1005,21 @@ conditional_advertisements = ["gate"]
         )
         .await;
     assert!(
-        matches!(outcome, OwnedCatalogMutationOutcome::FullyCompensated(_)),
+        matches!(
+            outcome,
+            OwnedCatalogMutationOutcome::FullyCompensated(
+                CatalogMutationError::FailedPrecondition(_)
+            )
+        ),
         "conditional install/restore before preflight refusal must be compensated, got {outcome:?}"
     );
-    assert_eq!(installs.load(Ordering::SeqCst), 1);
-    assert_eq!(restores.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        (
+            installs.load(Ordering::SeqCst),
+            restores.load(Ordering::SeqCst)
+        ),
+        (1, 1)
+    );
     assert_eq!(mgr.conditional_advertisements, prior);
     rib_task.abort();
 }
