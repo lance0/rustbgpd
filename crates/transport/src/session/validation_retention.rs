@@ -286,7 +286,7 @@ impl DeltaScan {
     /// Whether the rest of the lookup can still find routes of `afi`.
     fn reaches(&self, afi: Afi) -> bool {
         match &self.delta {
-            ValidationDelta::Rpki(Some(vrps)) => vrps[self.entry..]
+            ValidationDelta::Rpki(Some((vrps, _))) => vrps[self.entry..]
                 .iter()
                 .filter_map(vrp_covering_prefix)
                 .any(|covering| prefix_afi(covering) == afi),
@@ -1025,7 +1025,7 @@ impl ValidationRetention {
         let mut visited = 0;
         let mut entries = 0;
         let done = match &scan.delta {
-            ValidationDelta::Rpki(Some(vrps)) => {
+            ValidationDelta::Rpki(Some((vrps, _))) => {
                 entries = vrps.len();
                 while visited < limit
                     && let Some(vrp) = vrps.get(scan.entry)
@@ -1046,7 +1046,7 @@ impl ValidationRetention {
                 }
                 scan.entry == vrps.len()
             }
-            ValidationDelta::Aspa(Some(changed)) => {
+            ValidationDelta::Aspa(Some((changed, _))) => {
                 // One AS_PATH check per distinct attribute set of the page.
                 let mut affected: HashMap<*const AttrSet, bool> = HashMap::new();
                 let after = scan.after;
@@ -1348,6 +1348,7 @@ impl PeerSession {
         if self.fsm.state() != SessionState::Established {
             return ImportRevalidation::NotEstablished;
         }
+        let inputs = self.import_inputs();
         let Some(store) = self
             .validation_retention
             .as_mut()
@@ -1356,7 +1357,14 @@ impl PeerSession {
             return ImportRevalidation::Incomplete;
         };
         store.enqueue(delta);
-        if self.holds_import_limits() {
+        // A newer table may be in use already. The change that is yet to come
+        // for it finds what this one does not.
+        match delta {
+            ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => store.judged = inputs,
+            ValidationDelta::Rpki(Some((_, table))) => store.judged.vrps.clone_from(table),
+            ValidationDelta::Aspa(Some((_, table))) => store.judged.aspas.clone_from(table),
+        }
+        if store.has_pending() {
             self.hold_import_limits();
         }
         let Some(store) = self.validation_retention.as_ref() else {
@@ -2366,7 +2374,10 @@ mod tests {
             vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
             vrp("::".parse().unwrap()),
         ];
-        store.enqueue(&ValidationDelta::Rpki(Some(Arc::from(tables))));
+        store.enqueue(&ValidationDelta::Rpki(Some((
+            Arc::from(tables),
+            Weak::new(),
+        ))));
         let mut replays: HashMap<RetainedKey, usize> = HashMap::new();
         let mut peak = 0;
         while store.has_pending() {
@@ -2422,12 +2433,16 @@ mod tests {
     #[test]
     fn a_change_during_a_lookup_loses_nothing() {
         let vrp = |addr: IpAddr, prefix_len| {
-            ValidationDelta::Rpki(Some(Arc::from(vec![rustbgpd_rpki::VrpEntry {
-                prefix: addr,
-                prefix_len,
-                max_len: 32,
-                origin_asn: 1,
-            }])))
+            ValidationDelta::Rpki(Some((
+                vec![rustbgpd_rpki::VrpEntry {
+                    prefix: addr,
+                    prefix_len,
+                    max_len: 32,
+                    origin_asn: 1,
+                }]
+                .into(),
+                Weak::new(),
+            )))
         };
         let v4_table = vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0);
         let mut twice = both_families(2);
@@ -2467,9 +2482,10 @@ mod tests {
         };
         let v4 = vrp(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         let v6 = vrp("::".parse().unwrap());
-        let rpki = |vrps: Vec<_>| ValidationDelta::Rpki(Some(vrps.into()));
+        let rpki = |vrps: Vec<_>| ValidationDelta::Rpki(Some((vrps.into(), Weak::new())));
         // No route has an AS_PATH, so an ASPA lookup visits and queues nothing.
-        let aspa = || ValidationDelta::Aspa(Some(Arc::new([1].into_iter().collect())));
+        let aspa =
+            || ValidationDelta::Aspa(Some((Arc::new([1].into_iter().collect()), Weak::new())));
         for (name, delta, pages, afi, owed) in [
             ("IPv4 VRP", rpki(vec![v4.clone()]), 0, Afi::Ipv4, true),
             ("IPv4 VRP", rpki(vec![v4.clone()]), 0, Afi::Ipv6, false),
@@ -2529,8 +2545,10 @@ mod tests {
                 )
                 .unwrap();
         }
-        let aspa = |asn: u32| ValidationDelta::Aspa(Some(Arc::new([asn].into_iter().collect())));
-        let rpki = |entries: Vec<_>| ValidationDelta::Rpki(Some(entries.into()));
+        let aspa = |asn: u32| {
+            ValidationDelta::Aspa(Some((Arc::new([asn].into_iter().collect()), Weak::new())))
+        };
+        let rpki = |entries: Vec<_>| ValidationDelta::Rpki(Some((entries.into(), Weak::new())));
         let all = routes as usize;
         for (name, delta, covered, most_turns) in [
             ("full VRP", ValidationDelta::Rpki(None), all, PAGES + 2),

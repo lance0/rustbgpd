@@ -464,8 +464,7 @@ async fn an_overflow_in_the_family_a_lookup_does_not_reach_keeps_the_session() {
         max_len: 32,
         origin_asn: 65002,
     };
-    f.session
-        .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![ipv4]))));
+    f.session.revalidate_import(&changed_vrps(vec![ipv4]));
     f.rib_routes();
     f.session
         .process_update(ipv6_announce(v6_prefix(2), 0))

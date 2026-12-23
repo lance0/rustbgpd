@@ -415,7 +415,7 @@ async fn a_withheld_route_does_not_stop_local_revalidation() {
         f.announce(TWO).await;
         assert_eq!(f.rib_routes().0, vec![v4(ONE)], "{why}");
         f.validation.send_replace(vrps(covering(&[ONE])));
-        let delta = ValidationDelta::Rpki(Some(Arc::from(covering(&[ONE]))));
+        let delta = changed_vrps(covering(&[ONE]));
         let answer = f.session.revalidate_import(&delta);
         assert!(
             matches!(answer, ImportRevalidation::Local { .. }),
@@ -585,7 +585,7 @@ async fn an_announcement_ahead_of_a_validation_change_keeps_the_session() {
     f.session
         .process_update(ipv6_announce(v6_prefix(1), 0))
         .await;
-    let delta = ValidationDelta::Rpki(Some(Arc::from(covering(&[ONE]))));
+    let delta = changed_vrps(covering(&[ONE]));
     f.session.revalidate_import(&delta);
     f.drain().await;
     f.survives(0, "the IPv4 route is Invalid now");
@@ -666,6 +666,55 @@ async fn a_replay_does_not_hide_a_route_leak() {
         }
         assert_eq!(f.session.fsm.state(), SessionState::Idle, "{at_once}");
     }
+}
+
+/// A change that is done, also one that touched no route, gives a later leak
+/// no room: the first route over the limit closes the session.
+#[tokio::test]
+async fn a_finished_change_does_not_let_a_leak_in() {
+    for retain in [false, true] {
+        for change in ["none", "validation", "every validation"] {
+            let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+                config.retain_pre_policy = retain;
+                config.max_prefix_action = MaxPrefixAction::Shutdown;
+                config.max_prefixes_ipv4 = Some(1);
+            })
+            .await;
+            negotiate(&mut f.session, false, false);
+            f.announce(ONE).await;
+            let table = vrps(covering(&[THREE]));
+            match change {
+                "validation" => f.revalidate(table, changed_vrps(covering(&[THREE]))).await,
+                "every validation" => f.revalidate(table, ValidationDelta::Rpki(None)).await,
+                _ => {}
+            }
+            f.drain().await;
+            f.rib_routes();
+            f.announce(TWO).await;
+            assert_eq!(f.rib_routes().0, [], "retain {retain}: {change}");
+            assert_eq!(f.session.fsm.state(), SessionState::Idle);
+        }
+    }
+}
+
+/// The session is told of one table while the next is in use already. The
+/// first change being done does not mean that the second one is.
+#[tokio::test]
+async fn a_change_that_is_done_does_not_stand_for_the_next_table() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+    })
+    .await;
+    f.announce(ONE).await;
+    let first = vrps(covering(&[THREE]));
+    let delta = leading_to(&first, changed_vrps(covering(&[THREE])));
+    f.validation.send_replace(vrps(covering(&[ONE])));
+    f.session.revalidate_import(&delta);
+    f.drain().await;
+    f.announce(TWO).await;
+    f.drain().await;
+    f.survives(1, "the first route is Invalid under the table in use");
 }
 
 /// Changes that keep coming raise what a replay may hold, never how long.
@@ -1383,19 +1432,22 @@ impl World {
                 let mut changed = only(&table, &self.table);
                 changed.extend(only(&self.table, &table));
                 snapshot.vrp_table = vrps(self.table.clone()).vrp_table;
-                deltas.push(ValidationDelta::Rpki(
-                    (self.rng.below(3) != 0).then(|| Arc::from(changed)),
-                ));
+                deltas.push(if self.rng.below(3) != 0 {
+                    leading_to(&snapshot, changed_vrps(changed))
+                } else {
+                    ValidationDelta::Rpki(None)
+                });
             }
             if self.rng.below(3) != 0 {
                 snapshot.aspa_table = Some(Arc::new(AspaTable::new(vec![AspaRecord {
                     customer_asn: 65010 + self.rng.below(2),
                     provider_asns: vec![65002 + self.rng.below(2)],
                 }])));
-                deltas.push(ValidationDelta::Aspa(
-                    (self.rng.below(3) != 0)
-                        .then(|| Arc::new([65010, 65011].into_iter().collect())),
-                ));
+                deltas.push(if self.rng.below(3) != 0 {
+                    leading_to(&snapshot, changed_asns(&[65010, 65011]))
+                } else {
+                    ValidationDelta::Aspa(None)
+                });
             }
             self.f.validation.send_replace(snapshot);
             if !self.over(&self.accepted()) {
