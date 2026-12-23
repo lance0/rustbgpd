@@ -10325,8 +10325,9 @@ impl RibManager {
             let marker_due =
                 retry_due || (marker_release_armed && marker_release_sleep.deadline() <= now);
             // A resync can be due again after every turn, for as long as a peer
-            // has no credit. Everything below gets the turn after each tick.
-            let resync_due = !std::mem::take(&mut served_resync)
+            // has no credit. Everything below gets the turn after each tick,
+            // unless the input closed: its end must not pass a due retry.
+            let resync_due = (!std::mem::take(&mut served_resync) || self.rx.is_closed())
                 && resync_armed
                 && resync_sleep.deadline() <= now;
             // Even on a delayed wake, go through the existing expiry and
