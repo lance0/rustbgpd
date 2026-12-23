@@ -95,6 +95,24 @@ pub(super) fn records_config_principal(path: &str) -> bool {
     )
 }
 
+/// Whether a call changes the saved configuration or acts on neighbors, and so
+/// has to wait until the configured neighbors are registered. Route injection,
+/// EVPN runtime control, daemon control and transaction plans do neither. A
+/// new mutating service counts as needing the neighbors until it is listed.
+pub(super) fn needs_configured_neighbors(method: &GrpcMethodAuthz) -> bool {
+    method.tier >= AuthTier::Mutating
+        && match method.service {
+            "rustbgpd.v1.InjectionService"
+            | "rustbgpd.v1.EvpnService"
+            | "rustbgpd.v1.ControlService" => false,
+            "rustbgpd.v1.ConfigService" => !matches!(
+                method.method,
+                "DiffRuntimeConfig" | "PlanConfigTransaction" | "StreamPlanConfigTransaction"
+            ),
+            _ => true,
+        }
+}
+
 pub(super) fn audit_lookup_for_path(path: &str) -> GrpcAuthAuditLookup {
     let method = method_authz(path);
     let decision = if let Some(method) = method {
