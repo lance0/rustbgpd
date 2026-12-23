@@ -1003,7 +1003,7 @@ struct PendingInbound {
 }
 
 #[cfg(test)]
-type CommandHook = Arc<dyn Fn(&PeerManager, &PeerManagerCommand) + Send + Sync>;
+type CommandHook = Arc<dyn Fn(&mut PeerManager, &PeerManagerCommand) + Send + Sync>;
 
 /// Manages the lifecycle of all peer sessions.
 ///
@@ -3029,7 +3029,7 @@ impl PeerManager {
     )]
     async fn dispatch_command(&mut self, cmd: PeerManagerCommand) -> ControlFlow<()> {
         #[cfg(test)]
-        if let Some(hook) = &self.test_command_hook {
+        if let Some(hook) = self.test_command_hook.clone() {
             hook(self, &cmd);
         }
         self.operator_read_seam = OperatorReadSeam::Unfenced;
