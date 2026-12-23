@@ -30,6 +30,12 @@ use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// HTTP/2 PING cadence on a TCP connection with an RPC open, so a long
+/// `watch`, `top` or transaction ends when the daemon's host vanishes instead
+/// of waiting for good. A Unix socket needs none: the kernel closes it.
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for the PONG before failing the open RPCs.
+const TCP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Budget for one completed lightweight read, including the response body.
 pub(crate) const READ_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Allow the server's 30-minute effective-config operation plus response transfer.
@@ -133,15 +139,26 @@ async fn unknown_outcome_rpc<T>(
     rpc_with_timeout(name, mutation_budget(budget), future)
         .await
         .map_err(|status| {
-            if status.code() == tonic::Code::DeadlineExceeded {
-                Status::deadline_exceeded(format!(
-                    "{}; outcome unknown: {outcome}; verify with {verify}",
-                    status.message()
-                ))
+            let cause = if status.code() == tonic::Code::DeadlineExceeded {
+                status.message()
+            } else if keepalive_timed_out(&status) {
+                KEEPALIVE_TIMED_OUT
             } else {
-                status
-            }
+                return status;
+            };
+            Status::deadline_exceeded(format!(
+                "{cause}; outcome unknown: {outcome}; verify with {verify}"
+            ))
         })
+}
+
+pub(crate) const KEEPALIVE_TIMED_OUT: &str = "the daemon stopped answering HTTP/2 PINGs";
+
+/// Whether an RPC failed because the daemon left a keepalive PING unanswered.
+/// hyper's error type for it is private, so this matches its text.
+pub(crate) fn keepalive_timed_out(status: &Status) -> bool {
+    std::iter::successors(std::error::Error::source(status), |error| error.source())
+        .any(|error| error.to_string() == "keep-alive timed out")
 }
 
 /// Bound a unary RPC by a method-specific budget.
@@ -645,14 +662,21 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
     Ok(Some(value))
 }
 
+/// The settings plaintext and TLS connections share.
+fn tcp_endpoint(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(TCP_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(TCP_KEEPALIVE_TIMEOUT)
+}
+
 async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<Channel, CliError> {
     fn invalid_address(error: impl std::fmt::Display) -> CliError {
         CliError::Argument(format!("invalid address: {error}"))
     }
     if !uri.starts_with("https://") {
-        return Endpoint::from_shared(uri.to_string())
-            .map_err(invalid_address)?
-            .connect_timeout(CONNECT_TIMEOUT)
+        let endpoint = Endpoint::from_shared(uri.to_string()).map_err(invalid_address)?;
+        return tcp_endpoint(endpoint)
             .connect()
             .await
             .map_err(|e| connect_error(display_addr, &e));
@@ -680,9 +704,8 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
     };
     let endpoint = Endpoint::from_shared(format!("http://{host_for_uri}:{port}"))
         .map_err(invalid_address)?
-        .origin(origin)
-        .connect_timeout(CONNECT_TIMEOUT);
-    endpoint
+        .origin(origin);
+    tcp_endpoint(endpoint)
         .connect_with_connector(service_fn(move |_: Uri| {
             let connector = connector.clone();
             let server_name = server_name.clone();
@@ -751,6 +774,72 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     use super::*;
+
+    /// A server that accepts every request and never replies; it answers PINGs
+    /// only if `answer`.
+    async fn silent_server(answer: bool) -> Channel {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            server.read_exact(&mut [0; 24]).await.unwrap();
+            server.write_all(b"\0\0\0\x04\0\0\0\0\0").await.unwrap();
+            let mut header = [0; 9];
+            while server.read_exact(&mut header).await.is_ok() {
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                let mut payload = vec![0; len as usize];
+                server.read_exact(&mut payload).await.unwrap();
+                // RFC 9113 section 6.7: type 6 is PING, flag 1 is ACK.
+                if answer && header[3] == 6 {
+                    header[4] = 1;
+                    server.write_all(&header).await.unwrap();
+                    server.write_all(&payload).await.unwrap();
+                }
+            }
+        });
+        let mut client = Some(client);
+        tcp_endpoint(Endpoint::from_static("http://keepalive.test"))
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let io = client.take();
+                async move {
+                    io.map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("disconnected"))
+                }
+            }))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tcp_rpc_ends_when_the_server_stops_answering_pings() {
+        for answer in [false, true] {
+            let mut client = ControlServiceClient::new(silent_server(answer).await);
+            let start = tokio::time::Instant::now();
+            let call = client.get_health(crate::proto::HealthRequest {});
+            let result = tokio::time::timeout(10 * TCP_KEEPALIVE_INTERVAL, call).await;
+            if answer {
+                assert!(result.is_err(), "a slow reply is not a dead server");
+                continue;
+            }
+            let status = result.expect("the RPC must end").unwrap_err();
+            let limit = TCP_KEEPALIVE_INTERVAL + TCP_KEEPALIVE_TIMEOUT;
+            assert!(start.elapsed() < limit + Duration::from_millis(5));
+            assert_eq!(
+                CliError::from(status.clone()).to_string(),
+                "connection lost: the daemon stopped answering HTTP/2 PINGs"
+            );
+            // The daemon may have accepted a mutation before it vanished.
+            let failed = std::future::ready(Err::<(), _>(status));
+            let status = mutation_rpc("peer add", MUTATION_RPC_TIMEOUT, "`rbgp neighbor`", failed)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                CliError::from(status).to_string(),
+                "deadline exceeded: the daemon stopped answering HTTP/2 PINGs; outcome unknown: \
+                 the daemon may still apply this change; verify with `rbgp neighbor`"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn tls_argument_validation_precedes_file_reads_and_dialing() {

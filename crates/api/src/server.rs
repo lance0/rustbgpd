@@ -78,6 +78,13 @@ use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
 const MAX_CONCURRENT_GRPC_TLS_HANDSHAKES: usize = 64;
 const GRPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GRPC_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// HTTP/2 PING cadence on a TCP connection that sends no request data.
+/// Without it, a client that vanishes without closing its connection keeps
+/// its `WatchEvents` and gNMI `Subscribe` slots until the kernel gives up on
+/// the socket, which never happens on an idle one.
+const GRPC_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for the PONG before ending every RPC on the connection.
+const GRPC_TCP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Test-only fault injection for daemon supervision tests; never set this in
 /// production. A positive integer `N` shuts down each gRPC TCP listening
@@ -2137,7 +2144,7 @@ async fn run_tcp_listener(
     let audit_context =
         audit_context.with_dynamic_bearer(credential_store.clone(), credential_index);
     let interceptor = AuthInterceptor::new(credential_store.clone(), credential_index);
-    let builder = grpc_server();
+    let builder = grpc_tcp_server();
     let mut builder = builder.layer(GrpcAuthzLayer::new(audit_context, metrics.clone()));
     let handshake_metrics = metrics.clone();
     let unusable_after = resolve_test_grpc_tcp_listener_unusable_after();
@@ -3158,6 +3165,15 @@ fn accept_end_drain_expired(listener: &str) -> String {
 /// Shared by all RPCs on the connection; no reserved unary capacity.
 pub(crate) fn grpc_server() -> Server {
     Server::builder().max_concurrent_streams(128)
+}
+
+/// [`grpc_server`] plus HTTP/2 keepalive, for TCP listeners only. The kernel
+/// closes a Unix socket when its client dies, and a PING there would cut off
+/// a client that is only suspended.
+pub(crate) fn grpc_tcp_server() -> Server {
+    grpc_server()
+        .http2_keepalive_interval(Some(GRPC_TCP_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_TCP_KEEPALIVE_TIMEOUT))
 }
 
 pub(crate) async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {

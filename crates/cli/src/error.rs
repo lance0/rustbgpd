@@ -65,6 +65,12 @@ impl From<tonic::Status> for CliError {
             // (with address + failure class). Mid-RPC UNAVAILABLE statuses
             // retain an actionable daemon message when one is present.
             tonic::Code::Unavailable => {
+                if crate::connection::keepalive_timed_out(&s) {
+                    return CliError::Rpc(format!(
+                        "connection lost: {}",
+                        crate::connection::KEEPALIVE_TIMED_OUT
+                    ));
+                }
                 return CliError::Rpc(if s.message().trim().is_empty() {
                     "temporarily unavailable".into()
                 } else {

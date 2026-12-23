@@ -3893,6 +3893,26 @@ ordinary calls. A new call can wait for a free stream or hit its deadline
 before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
 separate connection for ordinary calls if you keep many streams open.
 
+On TCP listeners the daemon sends an HTTP/2 PING on a connection that has sent
+no request data for 30 seconds. If the client does not answer within 20
+seconds, the daemon ends every RPC on that connection and releases its
+`WatchEvents` and gNMI `Subscribe` slots. A client that vanishes without
+closing its connection therefore frees its slots within about 50 seconds. The
+gRPC library answers PINGs itself, so they do not end a stream that has no
+events or whose application reads slowly. A client that is suspended or cut
+off for longer loses its streams and must reconnect. So does one behind a link
+so slow that queued response data delays the PING or its answer past the 20
+seconds. Unix socket listeners send no PINGs: the kernel closes the socket when
+the client exits, and a suspended client keeps its streams.
+
+Over TCP, `rbgp` also sends a PING when it has received nothing for 30 seconds
+while an RPC is open. It exits with an error if the daemon does not answer
+within 20 seconds; for a change, the error says that the outcome is unknown.
+`rbgp` cannot answer PINGs while its own output is blocked, for example in a
+paused pager, so the daemon ends an `rbgp watch` over TCP that stays blocked
+for about 50 seconds. Write to a file, or use the Unix socket, if the reader
+can pause that long.
+
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed
