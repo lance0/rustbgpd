@@ -620,9 +620,17 @@ async fn a_waiting_reload_outlives_its_clients() {
 }
 
 /// An UPDATE costs far more than a small page. Were the two to alternate one
-/// by one, a full queue would take most of the time that the reload has.
+/// by one, a full queue would take most of the time that the reload has. A
+/// client that joins meanwhile takes turns with that queue, and not between
+/// the pages either.
 #[tokio::test]
 async fn a_waiting_reload_gets_half_of_the_time() {
+    for joining in [false, true] {
+        half_of_the_time(joining).await;
+    }
+}
+
+async fn half_of_the_time(joining: bool) {
     let (mut manager, primary, mut model) = full_pages(|| installed(1, ROWS));
     TEST_PAGE_ROWS.set(16);
     let deny = |tag| denying(tag, |entry| entry.match_local_pref_le = Some(300));
@@ -630,6 +638,12 @@ async fn a_waiting_reload_gets_half_of_the_time() {
     manager.handle_update(first);
     build(&mut manager);
     let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
+    if joining {
+        for message in model.join(6, 1) {
+            manager.handle_update(message);
+        }
+        assert!(manager.registration_runnable());
+    }
     assert!(!manager.clients_lacking_denials(&second).is_empty());
     manager.first_group_build_min_routes = usize::MAX;
     // With one page in a turn, the pages need many turns to catch up.
@@ -669,7 +683,7 @@ async fn a_waiting_reload_gets_half_of_the_time() {
     assert!(pages > 100);
     assert!(
         pages > 10 * usize::try_from(sent).unwrap(),
-        "{pages} {sent}"
+        "{joining} {pages} {sent}"
     );
 }
 

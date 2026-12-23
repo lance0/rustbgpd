@@ -597,8 +597,7 @@ impl RibManager {
 
     /// The first retained command, if the build slot does not keep it and it
     /// waits for records of denied paths. Route input and reads pass it, and
-    /// what must follow it is retained too. It does nothing any more, and so
-    /// waits for nothing, once the caller of a reload has given up.
+    /// what must follow it is retained too.
     pub(super) fn held_for_denial_records(&self) -> Option<&RibUpdate> {
         let slot = self.first_group_build.as_ref();
         if self.awaited_denials.is_empty()
@@ -606,12 +605,7 @@ impl RibManager {
         {
             return None;
         }
-        let held = self.first_group_deferred_intents.front()?;
-        let abandoned = matches!(
-            operation(held),
-            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } if reply.is_closed()
-        );
-        (!abandoned).then_some(held)
+        self.first_group_deferred_intents.front()
     }
 
     /// The clients that `update` gives another policy while they lack part of

@@ -1379,6 +1379,9 @@ pub struct RibManager {
     /// Runs synchronously at the start of every applied primary update.
     #[cfg(test)]
     test_primary_update_hook: Option<PrimaryUpdateHook>,
+    /// Runs inside an admission, after its check for a due replay.
+    #[cfg(test)]
+    test_admission_hook: Option<PrimaryUpdateHook>,
     /// Rate limit of the slow actor-turn WARN.
     slow_actor_turn_log: actor_turn::SlowActorTurnLog,
     #[cfg(test)]
@@ -3919,6 +3922,8 @@ impl RibManager {
             test_replay_slots_after_accept: None,
             #[cfg(test)]
             test_primary_update_hook: None,
+            #[cfg(test)]
+            test_admission_hook: None,
             #[cfg(feature = "bench-internals")]
             group_capture_observer: None,
             slow_actor_turn_log: actor_turn::SlowActorTurnLog::default(),
@@ -6014,6 +6019,10 @@ impl RibManager {
         {
             self.parked.put_classified(primary);
             return None;
+        }
+        #[cfg(test)]
+        if let Some(hook) = &self.test_admission_hook {
+            hook(&primary.update);
         }
         let input = primary.shape.map_or_else(
             || intake::Input::new(&primary.update),
@@ -10005,7 +10014,8 @@ impl RibManager {
                 // One UPDATE can take a hundred times longer than a page, and
                 // the caller of a waiting reload has a deadline. Give the
                 // pages the time that went to other work since the last ones,
-                // and look at the timers and the service above in between.
+                // one budget a turn. Until then only due timers and reads run
+                // in between.
                 if let Some(ended) = awaited_pages_ended.take() {
                     awaited_pages_owed += pages_started.duration_since(ended);
                 }
@@ -10018,9 +10028,6 @@ impl RibManager {
                 }
                 if self.held_for_denial_records().is_some() {
                     awaited_pages_owed = awaited_pages_owed.saturating_sub(pages_started.elapsed());
-                    if !awaited_pages_owed.is_zero() {
-                        continue;
-                    }
                     awaited_pages_ended = Some(std::time::Instant::now());
                 } else {
                     awaited_pages_owed = std::time::Duration::ZERO;
@@ -10325,7 +10332,9 @@ impl RibManager {
             // On close, keep an already-due shared retry, but never start
             // another continuation ahead of the remaining input and EOF.
             if resync_due && matches!(self.owed_resume, OwedResume::Ready) && !self.rx.is_closed() {
-                if self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0) {
+                let no_input =
+                    self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0);
+                if no_input || !awaited_pages_owed.is_zero() {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
@@ -10440,6 +10449,12 @@ impl RibManager {
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);
+                continue;
+            }
+
+            // A waiting reload still owes pages: they come before the jobs
+            // below, each of which admits ordinary input in between.
+            if !awaited_pages_owed.is_zero() {
                 continue;
             }
 
