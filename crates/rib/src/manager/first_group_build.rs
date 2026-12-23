@@ -1349,7 +1349,7 @@ impl RibManager {
         // lasts. A queued rejoin behind this destination needs the same
         // progress bound. A writer can seal; a founder alone can retire.
         let rejoin = self.slow_rejoin_waits_for(job.gid);
-        let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
+        let writer_wait = job.writer.is_some() && (rejoin || self.input_waits_beside_fifo());
         let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
         let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
         let outrun = self.first_group_outrun(&mut job, allow_finish, rejoin, keeps_waiting);
@@ -1395,9 +1395,9 @@ impl RibManager {
                 self.note_paced_fallback(job.paced_job(), cause, job.peer);
             }
             self.clear_first_group_commit_frontier();
-            // Input that passed a retained session end can overflow the
-            // repair log on every attempt. Give the retry every turn so the
-            // writer commits and the session end is not postponed again.
+            // Input that passed a retained session end or resend request can
+            // overflow the repair log on every attempt. Give the retry every
+            // turn so the writer commits and neither is postponed again.
             if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
@@ -1410,7 +1410,7 @@ impl RibManager {
             return;
         }
         // A writer that input has outrun for the budget gets every turn, so
-        // that it commits and the session end replays.
+        // that it commits and the retained input replays.
         if outrun {
             self.seal_first_group_commit_frontier();
         }
