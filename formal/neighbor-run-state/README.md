@@ -142,6 +142,8 @@ Rollback makes two decisions. It can request a `Start` immediately if the trial 
 
 `g` records what happened independently of the manager's trial record. An exclusion blocks **immediate** recovery for the rest of the transaction. It does not cancel a later stop's timed attempt. For example, after a timed success and a second breach, a replacing abort drops the deadline. The second stop still needs one.
 
+A refused save restores the original deadline for a stop that predates the trial. For a **new** stop, the restored interval decides what happens. If the interval is unchanged, the countdown keeps running. If it changed, the full restored interval starts at rollback. Restoring no interval or `admin_down` cancels the trial countdown, even if an operator enabled the neighbor before the breach.
+
 ### Can a transaction keep pushing the deadline back?
 
 Yes, if it cancels the countdown and is then aborted or times out. Undo starts the full restored interval again. With two ticks left, let one tick pass, replace the session without a timer and abort. The same stop now has two ticks left. Repeat before the second tick and the attempt never comes due.
@@ -158,7 +160,7 @@ The static transaction replaces the session, which can run before the save succe
 
 ### Transaction defects
 
-The recipe requires every action to run and each defect to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all six invariants over 204,423 distinct states. It requires every action to run and each of the 28 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -168,10 +170,13 @@ The recipe requires every action to run and each defect to violate the named inv
 | `late-retirement`: a disabled port gets a deadline during retirement, then restarts after abort and rebind | `Disabled` |
 | `indefinite`: a stop that had no countdown acquires one | `OneAttempt` |
 | `reset-refused`, `lose-canceled`: compensation moves a saved deadline or abort fails to restore a canceled countdown | `OneAttempt` |
+| `refused-retime`: a new stop keeps the trial interval after a refused save restores a different one | `OneAttempt` |
+| `retain-disabled`: after an operator enable and a breach, a refused save restores `admin_down` but leaves the countdown running | `OneAttempt` |
 | `held-timer`: an unbound port misses its restored interval | `OneAttempt` |
 | `later-stop`: an enable hides a later stop when the trial removed the interval | `OneAttempt` |
 | `second-timer`: after a timed success and another breach, a replacing abort loses the second countdown | `OneAttempt` |
-| `keep-added`, `wrong-interval`, `arm-disabled`, `failed-release-spends-timer` | `OneAttempt` |
+| `keep-added`: both interval adjustment and final settlement keep a timer that only the trial configured | `OneAttempt` |
+| `wrong-interval`, `arm-disabled`, `failed-release-spends-timer` | `OneAttempt` |
 | `no-release`, `ignore-count`, `lift-second`, `lift-crash`, `start-unbound` | `Undone` |
 | `forget-enable`, `forget-disable` | `OperatorWins` |
 | `keep-trial`: confirm clears the stop | `Confirmed` |

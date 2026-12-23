@@ -65,9 +65,14 @@ fault lift-crash Undone '/incident.exclude # "earlier"/s/n.hold = "none"/n.hold 
 fault start-unbound Undone 's/"held" -> "wait"/"held" -> "start"/'
 fault forget-enable OperatorWins 's/incident.exclude # "operator"/TRUE/'
 fault forget-disable OperatorWins '/!.cfg = prior/s|!.enabled = @|!.enabled = (@ \\/ n.hold = "disable")|'
-fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/'
+fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/
+    s/ELSE Delay(new)/ELSE IF new = 0 THEN t ELSE Delay(new)/'
 fault wrong-interval OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN candidate.every/'
 fault arm-disabled OneAttempt '/IF ~x.latch/s/prior.down/FALSE/'
-fault reset-refused OneAttempt 's/THEN carried ELSE @/THEN prior.every ELSE @/'
+# A staged enable before the breach must not let a running trial timer
+# survive compensation to admin_down, even after a correct retime.
+fault retain-disabled OneAttempt 's|CASE prior.down -> Off|CASE prior.down -> IF pc = "refused" /\\ incident.exclude = "operator" THEN Retime(@, candidate.every, prior.every) ELSE Off|'
+fault reset-refused OneAttempt 's/THEN carried ELSE/THEN prior.every ELSE/'
+drop refused-retime OneAttempt
 fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
 fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'

@@ -138,7 +138,8 @@ Confirm ==
 Restore ==
     [n EXCEPT !.cfg = prior, !.enabled = @ /\ ~prior.down,
         !.left = CASE prior.down -> Off
-                   [] pc = "refused" -> IF carried # Off THEN carried ELSE @
+                   [] pc = "refused" -> IF carried # Off THEN carried ELSE
+                        IF Rule("refused-retime") THEN Retime(@, candidate.every, prior.every) ELSE @
                    [] n.place = "peer" -> Off
                    [] OTHER -> Retime(@, candidate.every, prior.every)]
 SettleTimer(x) ==
@@ -160,7 +161,7 @@ Expected ==
       [] g.last = "earlier" /\ g.original = Off -> Off
       [] g.last \notin {"limit", "earlier"} -> Off
       [] pc = "refused" /\ g.last = "earlier" -> g.original
-      [] pc = "refused" /\ n.left # Off -> n.left
+      [] pc = "refused" /\ prior.every = candidate.every /\ n.left # Off -> n.left
       [] n.place # "peer" /\ prior.every = candidate.every -> n.left
       [] OTHER -> prior.every
 Undo ==
