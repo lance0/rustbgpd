@@ -222,8 +222,25 @@ impl PeerManager {
             return;
         };
         if restored && first != self.next_session_id {
-            let trial = self.limit_trial.take().expect("staged undo");
+            let mut trial = self.limit_trial.take().expect("staged undo");
             let report = self.settle_trial_limits(&trial, Some(first)).await;
+            // A stop lifted by this settlement cannot turn a later breach
+            // into a repeat. Earlier stops and operator exclusions still count.
+            trial.incidents.retain(|owner, incident| {
+                let Incident::First(breach) = incident else {
+                    return true;
+                };
+                breach.source < first
+                    || match owner {
+                        Owner::Peer(peer) => self.max_prefix_latches.contains_key(peer),
+                        Owner::Port(name) => {
+                            self.held_latch(name).is_some()
+                                || self
+                                    .unnumbered_bound_peer(name)
+                                    .is_some_and(|peer| self.max_prefix_latches.contains_key(&peer))
+                        }
+                    }
+            });
             self.limit_trial = Some(trial);
             if !report.is_empty() {
                 tracing::info!(%report, "settled prefix limits after failed transaction rollback");
