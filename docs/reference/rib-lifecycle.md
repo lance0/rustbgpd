@@ -384,12 +384,14 @@ decides between three cases:
   per 64 turns, so a large fleet that reconnects under such input still joins
   slowly. A client whose table goes out in one turn has no such bound, because
   that turn would hold the queued input. It waits for a turn that finds no
-  input queued. Settings that cause this include the BGP Roles
+  input queued. Settings that cause a one-turn table include the BGP Roles
   `route_server_client`, `customer` and `peer`, an outbound prefix limit,
   ORF, ORR, and most families other than IPv4 and IPv6 unicast. An Add-Path
-  client pages its own unicast table when it is otherwise eligible, and
-  sends it in one turn with any of those settings. A client
-  that leaves loses its place
+  client pages its own IPv4 or IPv6 unicast table when it is otherwise
+  eligible, including with a blocking BGP Role, ORR, or per-client best. It
+  waits for a pause with an outbound prefix limit, ORF, a restart selection
+  hold, or any other negotiated family except an empty FlowSpec table. A
+  client that leaves loses its place
   and the next one takes the turn. A new session or export policy is used
   as it stands when the client registers. Tests:
   [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).

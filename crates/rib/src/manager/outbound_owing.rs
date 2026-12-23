@@ -1710,6 +1710,29 @@ impl RibManager {
         Some(families)
     }
 
+    /// Whether the busy registration walk may take `record` in pages without
+    /// holding queued input. Registration also sends every other negotiated
+    /// family in that turn, so only IPv4/IPv6 unicast may have rows; an empty
+    /// `FlowSpec` table is allowed as in a grouped client's paced shape.
+    pub(super) fn first_table_walk_pages(
+        &self,
+        peer: PeerId,
+        record: &super::LiveSessionRecord,
+    ) -> bool {
+        if self.first_table_page_families(peer, Some(record)).is_none() {
+            return false;
+        }
+        let empty_flowspec = self.loc_rib.flowspec_len() == 0;
+        record.sendable_families.iter().all(|&family| {
+            matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
+                || (empty_flowspec
+                    && matches!(
+                        family,
+                        (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn)
+                    ))
+        })
+    }
+
     /// Whether `peer`'s private first table owes rows after registration.
     /// A waiting registration has no credit entry yet; registration installs
     /// it before the table starts.

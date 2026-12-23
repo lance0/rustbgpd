@@ -475,9 +475,7 @@ impl RibManager {
             .get(&peer)
             .and_then(|sessions| sessions.last())
             .filter(|record| record.registration_wait_since.is_some());
-        if pending
-            .is_some_and(|record| self.first_table_page_families(peer, Some(record)).is_some())
-        {
+        if pending.is_some_and(|record| self.first_table_walk_pages(peer, record)) {
             return true;
         }
         self.pending_replay_rows(peer).1.is_some() && self.paced_replay_room(peer).is_some()

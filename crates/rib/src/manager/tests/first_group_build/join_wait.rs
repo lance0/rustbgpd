@@ -24,6 +24,7 @@ struct ProbeAt {
 struct Probe {
     turns: usize,
     marker: Option<ProbeAt>,
+    vpn: Vec<usize>,
     registered: Vec<Option<ProbeAt>>,
     first: Vec<Option<ProbeAt>>,
     end: Vec<Option<ProbeAt>>,
@@ -260,6 +261,7 @@ async fn probe_joiners(
     PROBE_MARKER_AT.with(|seen| *seen.borrow_mut() = None);
     let mut first = vec![None; receivers.len()];
     let mut end = vec![None; receivers.len()];
+    let mut vpn = vec![0; receivers.len()];
     let mut tx = Some(tx);
     let mut sent = 0;
     let mut polls = 0;
@@ -294,6 +296,7 @@ async fn probe_joiners(
         while incumbent.try_recv().is_ok() {}
         for (index, rx) in receivers.iter_mut().enumerate() {
             while let Ok(update) = rx.try_recv() {
+                vpn[index] += update.vpn_announce.len();
                 if first[index].is_none() && !update.announce.is_empty() {
                     first[index] = Some(at);
                 }
@@ -311,6 +314,7 @@ async fn probe_joiners(
     Probe {
         turns: PROBE_TURN.with(Cell::get),
         marker: PROBE_MARKER_AT.with(|seen| *seen.borrow()),
+        vpn,
         registered: PROBE_REGISTERED.with(|state| state.borrow().clone()),
         first,
         end,
@@ -346,6 +350,38 @@ fn add_path_peer_up(peer: PeerId, limit: u32) -> (RibUpdate, Received) {
     };
     *add_path_send_families = add_path_limits([V4], limit);
     (up, rx)
+}
+
+fn add_path_vpn_joiner_case(
+    vpn_routes: u8,
+) -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    Received,
+    Vec<Vec<RibUpdate>>,
+    Received,
+) {
+    let (mut manager, tx, incumbent) = published(4, false);
+    let announced = (1..=vpn_routes)
+        .map(|index| make_vpn_rib_route(SOURCE, index, 100, 120))
+        .collect();
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+        announced,
+        withdrawn: vec![],
+    });
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.loc_rib.vpn_len(), usize::from(vpn_routes));
+    let (mut up, rx) = add_path_peer_up(receiver(1), 2);
+    let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    sendable_families.push((Afi::Ipv4, Safi::MplsVpn));
+    (manager, tx, incumbent, vec![vec![up]], rx)
 }
 
 fn add_path_joiner_case() -> (
@@ -415,6 +451,93 @@ async fn an_add_path_client_joins_in_pages_while_input_never_pauses() {
         add_path_turn <= group_turn,
         "Add-Path registered on turn {add_path_turn}, group on turn {group_turn}: {add_path:?}"
     );
+}
+
+// A registration turn also sends every other negotiated family whole. A
+// filled VPN table makes that turn too long to take ahead of queued input.
+#[tokio::test]
+async fn an_add_path_client_with_a_filled_vpn_table_waits_for_a_pause() {
+    const VPN_ROUTES: u8 = 64;
+    let (manager, tx, incumbent, clients, rx) = add_path_vpn_joiner_case(VPN_ROUTES);
+    let mut receivers = [rx];
+    let probe = Box::pin(probe_joiners(
+        (manager, tx, incumbent),
+        feed,
+        clients,
+        &[receiver(1)],
+        &mut receivers,
+        1,
+        5_000,
+    ))
+    .await;
+    eprintln!("vpn_join={probe:?}");
+    assert!(!during_feed(probe.registered[0]), "{probe:?}");
+    assert!(!during_feed(probe.first[0]), "{probe:?}");
+    assert!(!during_feed(probe.end[0]), "{probe:?}");
+    assert!(probe.turns > BOUND * 10, "{probe:?}");
+    assert_eq!(probe.vpn[0], usize::from(VPN_ROUTES), "{probe:?}");
+}
+
+// A BGP Role, ORR or per-client best does not turn off the private Add-Path
+// table's pages: those are attributes or per-member selection the page path
+// already applies.
+#[tokio::test]
+async fn add_path_clients_with_role_orr_or_per_client_best_page_in_steady_input() {
+    use rustbgpd_wire::BgpRole;
+    use std::net::IpAddr;
+
+    for kind in ["role", "orr", "per_client_best"] {
+        let (manager, tx, incumbent) = published(4, false);
+        let peer = receiver(1);
+        let (mut up, rx) = add_path_peer_up(peer, 2);
+        let mut client = Vec::new();
+        if kind == "role" {
+            client.push(RibUpdate::SetPeerExportContext {
+                peer,
+                session_id: 1,
+                local_role: Some(BgpRole::Customer),
+            });
+        }
+        let RibUpdate::PeerUp {
+            is_ebgp,
+            route_reflector_client,
+            orr_vantage,
+            per_client_best,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        if kind == "orr" {
+            *is_ebgp = false;
+            *route_reflector_client = true;
+            *orr_vantage = Some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        } else if kind == "per_client_best" {
+            *per_client_best = true;
+        }
+        client.push(up);
+        let mut receivers = [rx];
+        let probe = Box::pin(probe_joiners(
+            (manager, tx, incumbent),
+            feed,
+            vec![client],
+            &[peer],
+            &mut receivers,
+            1,
+            20_000,
+        ))
+        .await;
+        eprintln!("add_path_{kind}={probe:?}");
+        assert!(during_feed(probe.registered[0]), "{kind}: {probe:?}");
+        assert!(during_feed(probe.first[0]), "{kind}: {probe:?}");
+        assert!(during_feed(probe.end[0]), "{kind}: {probe:?}");
+        let first = probe.first[0].unwrap();
+        let end = probe.end[0].unwrap();
+        assert!(
+            first.turn < end.turn,
+            "{kind}: first route and End-of-RIB in one turn: {probe:?}"
+        );
+    }
 }
 
 #[tokio::test]
