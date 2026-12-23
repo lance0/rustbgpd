@@ -818,7 +818,9 @@ Peer-group/session reshape transactions can also rebuild affected sessions
 static neighbors are reconfigured in place with captured prior peer configs and
 rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
-re-accept under the committed config on reconnect (ADR-0086). Mixed-family
+re-accept under the committed config on reconnect (ADR-0086). Until a
+transaction is published, the daemon drops connections that would create a new
+dynamic peer; the peer connects again later. Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
 effective impact, and unsupported sections are rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor

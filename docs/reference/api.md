@@ -790,9 +790,10 @@ diagnostics and explicitly unstable. See
 crossed inbound bound, not a straight echo of the `max_prefix_action`
 configuration key. `block` and `warning` mirror the configured value.
 Configured `shutdown` reports `restart` whenever a timed
-`max_prefix_restart_seconds` is configured, and while a peer latched by a
-max-prefix violation still has a hold-down deadline pending; it reports
-`shutdown` otherwise, including once a latch has become indefinite. The
+`max_prefix_restart_seconds` is configured, and `shutdown` otherwise. While a
+max-prefix violation holds the peer down, the field describes that stop
+instead, even if the key was changed since: `restart` while a hold-down
+deadline is pending, `shutdown` once the latch is indefinite. The
 companion `max_prefix_restart_remaining_millis` is present only while a
 hold-down is counting down. The field is a plain string: an empty value is a
 daemon that predates it, and clients must render an unrecognized value as
