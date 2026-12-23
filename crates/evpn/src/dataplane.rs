@@ -476,7 +476,8 @@ pub struct DataplaneReport {
     /// Operations that failed and are queued for retry.
     pub failed: Vec<FailedOp>,
     /// Still-current L2 apply failures, including operations suppressed or
-    /// deferred on this pass. None identifies host-wide operations.
+    /// deferred on this pass, and L3 writes that the kernel refuses (kind
+    /// `l3`, under the L3VNI). None identifies host-wide operations.
     pub current_apply_failures:
         std::collections::BTreeMap<(Option<EvpnInstanceId>, &'static str, &'static str), u64>,
     /// Host-wide L2 failures (BUM, AC, managed netdev), independent of EVI rows.

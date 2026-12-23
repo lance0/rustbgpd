@@ -2349,6 +2349,7 @@ async fn gr_replay_retained_connection_with_clear_r_bit_withdraws_denied_route()
 #[tokio::test]
 async fn gr_replay_llgr_only_family_stops_withdrawing_unknown_keys_at_its_eor() {
     let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    session.config.peer.graceful_restart = true;
     let mut negotiated = negotiated_session(65002, false);
     negotiated.peer_llgr_capable = true;
     negotiated.peer_restart_state = true;

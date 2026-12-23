@@ -31,6 +31,10 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   255 bytes, `file_prefix` can be at most 220 bytes, or 217 with gzip
 - **NH synthesis** — IPv4 routes get NEXT_HOP attribute, IPv6 get
   MP_REACH_NLRI, RFC 8950 IPv4-with-IPv6-NH get MP_REACH_NLRI
+- **Recorded message reader** — `MessageReader` streams the received
+  UPDATEs and session boundaries of `BGP4MP` / `BGP4MP_ET` message and
+  state-change records, one record in memory at a time; a truncated or
+  damaged record is an error that names it
 - **TABLE_DUMP_V2 reader** — `SnapshotReader` parses `PEER_INDEX_TABLE` +
   `RIB_IPV4_UNICAST` / `RIB_IPV6_UNICAST` records, their RFC 8050 Add-Path
   subtypes 8 and 10, and L2VPN/EVPN `RIB_GENERIC` records (NLRI kept as raw
