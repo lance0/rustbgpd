@@ -3369,6 +3369,7 @@ name it.
 | `bgp_rib_policy_transition_total{outcome}` | Terminal actor-owned policy transitions. `committed` counts each part that commits, not reloads. A group that pauses for a peer event and commits the remaining clients together counts twice. `fallback_handoff` means uncommitted cleanup succeeded and authoritative per-peer apply is required; `fallback_cleanup_error` means that cleanup failed. Empty, rejected, missing, in-progress, abandoned, continued, pre-ownership, and synthetic actor-exit paths do not increment it. `BgpPolicyTransitionFallback` fires when either fallback outcome increased in the last 15 minutes |
 | `bgp_readiness_probe_failures_total{reason}` | Failed `/readyz` probes, one per `503` response, by the closed `reason` set described under [HTTP probes](#http-probes): `deadline`, `peer_manager_unavailable`, `peer_manager_timeout`, `rib_unavailable`, `rib_timeout`, `rib_stalled`, `daemon_unavailable`. All seven series are exported at 0 from startup |
 | `bgp_management_server_crashes_total{server}` | Unexpected exits and failed starts of a management server. The daemon restarts the server in place unless it is shutting down. `server` is `metrics` (the `/metrics`, `/readyz` and `/livez` HTTP server, see [Metrics/readiness server exits unexpectedly](#metricsreadiness-server-exits-unexpectedly)) or `grpc` (the gRPC server with all its listeners, see [gRPC server dies unexpectedly](#grpc-server-dies-unexpectedly)). Both series are exported at 0 from startup. The metrics server reports its own crashes, so that increase is visible only after it is back; while it is down the signal is the failed scrape. `BgpManagementServerCrashed` fires on any increase |
+| `bgp_log_lines_dropped_total` | Log lines, `grpc_authz` audit records included, that could not be written: the reader of the daemon's output had stalled and the queue was full, or the write failed. Exported at 0 from startup. See [gRPC audit and resource guardrails](#grpc-audit-and-resource-guardrails) |
 | `bgp_rib_stalled` | 1 while the daemon's latest sample of the RIB actor (every 5 seconds, 5-second deadline, independent of `/readyz` requests) got a stalled readiness answer: a readiness owner has run for 30 seconds or more. 0 after a ready answer and at startup. A sample that gets no answer leaves the value unchanged; silence is covered by `bgp_systemd_watchdog_pings_skipped_total`. The gauge is always exported but sampled only when the telemetry listener is configured and startup completed; without a sampler it stays 0. `BgpReadinessRibStalled` fires when it reads 1 on every evaluation for ten minutes |
 | `bgp_policy_routes_total{peer,policy,direction,action}` | Routes evaluated through an import or export policy chain, attributed to the denying member (`policy`), `chain_default_permit` for a nonempty-chain Permit, or `inline` for an anonymous denial or an absent or empty chain |
 | `bgp_policy_eval_errors_total{direction,kind}` | Policy evaluation errors by `kind`. With `direction` `import` or `export`, each one denied a route (fail closed); the per-chain policy and term are in `rbgp policy stats --direction both`. `direction="condition"` is described under [Conditional advertisement state](#conditional-advertisement-state) |
@@ -3908,9 +3909,29 @@ is no per-client expiry metric or client certificate inventory.
 ADR-0064 v1 uses the daemon's structured log path plus Prometheus metrics
 as the operational gRPC authorization audit and resource-guardrail surface.
 rustbgpd does not run a separate in-daemon audit file writer or remote audit
-sink in this release. That keeps audit emission on the existing non-blocking
-logging path instead of adding a second I/O path that could wedge
-routing-control tasks if a disk, syslog daemon, or collector stalls.
+sink in this release.
+
+Every log line, audit records included, goes through a bounded in-memory queue
+to one thread that writes stdout. If the reader of stdout stops reading, for
+example because a disk, a syslog daemon or a collector stalls, only that
+thread waits. Routing, gRPC and the probes continue. The queue holds up to
+8 MiB of lines. When it is full, new lines are dropped and counted in
+`bgp_log_lines_dropped_total`, so a long stall can lose audit records. A line
+whose write fails, for example because the reader is gone, is counted too. The
+counter rises at once. Once the queue is empty again, the daemon logs one WARN
+line with the number `dropped`; with a backlog that never empties, that line
+comes late. Alert on any increase of the counter if the audit trail must be
+complete.
+
+An exit waits up to one second for the queued lines, so the last ones can still
+be lost, and are not counted, if the reader is slower. The exit with status 70
+after a failed settlement does not wait.
+
+Panic messages and the `RUST_LOG` warning of a reload go to stderr through a
+queue of their own, of 256 KiB, with the same counter. A panic is also recorded
+in `<runtime_state_dir>/crash/`. Before any session runs, the startup banner
+and startup errors are written directly and wait for a stalled reader. They
+come after the lines logged before them, for which they wait up to one second.
 
 For production, collect stdout/stderr with journald, syslog, or your log agent
 of choice and apply retention outside the daemon:
@@ -4510,6 +4531,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `fast external failover: interface down, purging routes retained from the lost connection` | WARN | A session's earlier connection had already failed and its routes were held under Graceful Restart; its interface is now down, so they are withdrawn |
 | `TCP connect failed` | INFO / WARN | First socket failure in a failed-connect episode; WARN after an Established epoch, INFO for a peer that has not established yet |
 | `TCP connect task failed` | WARN | First internal connect-task failure in a failed-connect episode |
+| `log lines were dropped because the log output could not be written` | WARN | The reader of the log output stalled long enough to fill the queue, or writes failed, and it works again; `dropped` lines are missing before this one. Logged under every `RUST_LOG` level; only a directive for the target `rustbgpd_telemetry::log_writer` or its fields can hide it. Counted in `bgp_log_lines_dropped_total` |
 | `received SIGTERM` / `received SIGINT` | INFO | Process signal received |
 | `shutdown initiated via gRPC` | INFO | `Shutdown` RPC called |
 | `termination signal received during coordinated shutdown; skipping waits that have no deadline` | WARN | A further SIGINT/SIGTERM arrived after shutdown began with no settlement owner; waits without a deadline are skipped |
@@ -4549,6 +4571,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `reload generation left runtime state uncertain; fencing` | ERROR | Generation-route compensation could not be proved; the daemon recovery-fences |
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
 | `GR restart marker` | INFO | Restart marker written or read |
+| `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
 | `max prefix exceeded` | WARN | Peer exceeded its aggregate max-prefix bound and the session closes with Cease. Per-family variants: `per-family max prefix exceeded`, `pre-policy received max prefix exceeded` and `per-prefix Add-Path receive limit exceeded`, each with `afi`/`safi` |
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down; the `error` field carries `max-prefix limit exceeded: …`. The `explicit enable required` variant means no automatic restart is configured |

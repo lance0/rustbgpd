@@ -3995,34 +3995,45 @@ impl RibManager {
     }
 
     /// [`Self::planned_initial_group_admitted_counts`] for a replay page at
-    /// path ID zero that the member holds none of, with nothing withdrawn.
-    /// Each row it does not source is a new key. A grouped unicast identity
-    /// is path ID zero, so it is a new prefix too, and no key needs a
-    /// lookup.
+    /// path ID zero, with nothing withdrawn. With `positions` the member may
+    /// hold some of the rows, and each one's proof position tells which.
+    /// Each other row it does not source is a new key. A grouped unicast
+    /// identity is path ID zero, so it is a new prefix too, and no key needs
+    /// a lookup.
     pub(super) fn planned_fresh_initial_group_admitted_counts(
         &self,
         peer: PeerId,
         announce: &[Route],
+        positions: Option<&[u32]>,
         source_exclusion: Option<PeerId>,
     ) -> Option<[usize; 8]> {
         let mut counts = self.initial_group_admitted_counts(peer)?;
+        let admitted = self.initial_group_admitted(peer);
+        let held = |at: usize, route: &Route| {
+            positions
+                .zip(admitted)
+                .is_some_and(|(positions, admitted)| {
+                    admitted.admitted_at(positions[at], route.prefix)
+                })
+        };
         #[cfg(test)]
-        if let Some(admitted) = self.initial_group_admitted(peer) {
+        if let Some(admitted) = admitted {
             admitted_recovery::uncounted(|| {
-                for route in announce {
+                for (at, route) in announce.iter().enumerate() {
                     assert!(
                         source_exclusion == Some(route.peer)
+                            || held(at, route)
                             || (!admitted.contains(&ExactExportKey::Unicast(route.prefix, 0))
                                 && admitted.unicast_prefix_paths(route.prefix, &mut |_| {}) == 0),
-                        "{peer} already holds {} of a fresh replay page",
+                        "{peer} already holds {}, counted as a fresh row",
                         route.prefix
                     );
                 }
             });
         }
-        for route in announce {
+        for (at, route) in announce.iter().enumerate() {
             self.replacement_checkpoint(false);
-            if source_exclusion == Some(route.peer) {
+            if source_exclusion == Some(route.peer) || held(at, route) {
                 continue;
             }
             let slot = usize::from(matches!(route.prefix, Prefix::V6(_)));

@@ -12,6 +12,7 @@ use super::{PacedFallbackCause, Phase, RibManager, registration_page_rows};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::manager::distribution::OutboundCommitBatch;
+use crate::manager::outbound_prefix_limits::OutboundPrefixLimits;
 use crate::manager::selection_deferral::retained_route_bytes;
 use crate::manager::update_groups::{GroupDelta, GroupStageOutput};
 use crate::outbound_credit::OutboundOperation;
@@ -226,15 +227,21 @@ impl RibManager {
     ) -> Result<(), PacedFallbackCause> {
         let rs_control = self.rs_control_context(peer).is_some();
         let replay = &self.initial_member_replays.members[&peer];
+        // Before its first turn a member has sent nothing, so it only needs
+        // the changes behind a scan that others already ride: the next page
+        // may have been cut before the change and lack a key the table gained.
+        let preparing = matches!(replay.phase, Phase::PrepareProof);
+        let ahead = preparing && !matches!(self.ride(peer), Some((_, Some(_), _)));
         // A pending rewind revisits every key.
-        if matches!(replay.phase, Phase::PrepareProof) || replay.rewind {
+        if ahead || replay.rewind {
             return Ok(());
         }
         let gid = replay.gid;
         let reconcile = replay.mode == super::Mode::Reconcile;
-        // A reconcile reconciles every key it visits, so each change is a
-        // repair whatever the group's shape.
-        if self.group_ribs[&gid].per_client_best || rs_control || reconcile {
+        // A reconcile reconciles every key it visits, and a member that has
+        // sent nothing has no order to keep, so each change is a repair
+        // whatever the group's shape.
+        if self.group_ribs[&gid].per_client_best || rs_control || reconcile || preparing {
             // The member's slot reads the winner, its runner-up and, toward
             // an RS-control receiver, the source tags and fallback rows. The
             // last three change without a Loc-RIB write, so record the keys
@@ -262,6 +269,10 @@ impl RibManager {
             for prefix in keys {
                 if !self.record_replay_scan_change(peer, prefix) {
                     return Err(PacedFallbackCause::ScanRepairLimit);
+                }
+                // The repair sends a member that holds nothing the current row.
+                if preparing {
+                    continue;
                 }
                 self.initial_member_replays
                     .members
@@ -307,8 +318,12 @@ impl RibManager {
     ) {
         // A peer with an outbound prefix limit installed mid-replay drains one
         // entry per turn so withdrawals do not free quota ahead of earlier
-        // announcements in the same batch.
-        let limit = if self.outbound_prefix_limits.contains_key(&peer) {
+        // announcements in the same batch. A removed one withholds nothing.
+        let limit = if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .is_some_and(OutboundPrefixLimits::configured)
+        {
             1
         } else {
             registration_page_rows()

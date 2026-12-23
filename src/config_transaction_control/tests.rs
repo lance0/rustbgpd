@@ -3197,6 +3197,32 @@ async fn overdue_auto_revert_wait_is_reported_without_failing_and_reverts_once_f
     wait.ack_task.abort();
 }
 
+#[tokio::test(start_paused = true)]
+async fn shutdown_releases_a_queued_auto_revert_without_consuming_the_journal() {
+    let wait = overdue_auto_revert_wait().await;
+    let controller = &wait.controller;
+    assert_eq!(overdue_warnings(controller).await, 1);
+    let before = std::fs::read(&wait.metadata_path).unwrap();
+    let timer = controller.state.lock().await.timer.take().unwrap();
+
+    // Main closes admission before it waits for the current owner. A timer
+    // still in the queue must leave the undo to the next boot.
+    controller.deps.lock.close();
+    tokio::time::timeout(Duration::from_secs(1), timer)
+        .await
+        .expect("timer must stop waiting even though the owner is still present")
+        .unwrap();
+    drop(wait.owner);
+    assert_eq!(std::fs::read(&wait.metadata_path).unwrap(), before);
+    assert_snapshot_matches_config(&wait.snapshot_toml.lock().await, &wait.candidate_toml);
+    let state = controller.state.lock().await;
+    let pending = state.pending.as_ref().expect("boot still owes a revert");
+    assert_eq!(pending.confirm_id, "deploy-1");
+    assert_eq!(pending.rollback_failed, None);
+    assert_eq!(pending.auto_revert_overdue_warnings, 0);
+    wait.ack_task.abort();
+}
+
 /// Confirm and abort also need the coordinator, so in production they win
 /// only when queued ahead of the timer; the locked paths model that here.
 #[tokio::test(start_paused = true)]

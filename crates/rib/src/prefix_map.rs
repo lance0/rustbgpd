@@ -19,6 +19,12 @@ use ipnet::{Ipv4Net, Ipv6Net};
 use prefix_trie::PrefixMap;
 use rustbgpd_wire::{Afi, Ipv4Prefix, Ipv6Prefix, Prefix};
 
+#[cfg(test)]
+thread_local! {
+    /// Entries the ordered walks have read on this thread.
+    pub(crate) static WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// A `Prefix`-keyed map backed by per-family prefix tries.
 #[derive(Debug, Clone)]
 pub(crate) struct FamilyPrefixMap<V> {
@@ -196,9 +202,13 @@ impl<V> FamilyPrefixMap<V> {
     /// contains source peer and path ID, so callers must still inspect the
     /// cursor prefix for identities ordered after those secondary fields.
     pub(crate) fn iter_from(&self, prefix: Option<Prefix>) -> impl Iterator<Item = (Prefix, &V)> {
+        self.seek(prefix, true)
+    }
+
+    fn seek(&self, prefix: Option<Prefix>, inclusive: bool) -> impl Iterator<Item = (Prefix, &V)> {
         let v4 = match prefix {
             None => self.v4.iter(),
-            Some(Prefix::V4(prefix)) => self.v4.iter_from(&v4_net(prefix), true),
+            Some(Prefix::V4(prefix)) => self.v4.iter_from(&v4_net(prefix), inclusive),
             Some(Prefix::V6(_)) => self.v4.iter_from(
                 &Ipv4Net::new_assert(std::net::Ipv4Addr::BROADCAST, 32),
                 false,
@@ -206,7 +216,7 @@ impl<V> FamilyPrefixMap<V> {
         };
         let v6 = match prefix {
             None | Some(Prefix::V4(_)) => self.v6.iter(),
-            Some(Prefix::V6(prefix)) => self.v6.iter_from(&v6_net(prefix), true),
+            Some(Prefix::V6(prefix)) => self.v6.iter_from(&v6_net(prefix), inclusive),
         };
         v4.map(|(prefix, value)| {
             (
@@ -220,6 +230,10 @@ impl<V> FamilyPrefixMap<V> {
                 value,
             )
         }))
+        .inspect(|_| {
+            #[cfg(test)]
+            WALKED.set(WALKED.get() + 1);
+        })
     }
 
     /// Iterate strictly after `prefix` in [`Prefix`]'s derived order.
@@ -228,8 +242,7 @@ impl<V> FamilyPrefixMap<V> {
     /// a route identity, so unlike [`Self::iter_from`] they must never revisit
     /// the cursor prefix.
     pub(crate) fn iter_after(&self, prefix: Option<Prefix>) -> impl Iterator<Item = (Prefix, &V)> {
-        self.iter_from(prefix)
-            .filter(move |(candidate, _)| prefix.is_none_or(|cursor| *candidate > cursor))
+        self.seek(prefix, false)
     }
 }
 

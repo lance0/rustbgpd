@@ -30,6 +30,12 @@ use crate::proto::policy_service_client::PolicyServiceClient;
 use crate::proto::rib_service_client::RibServiceClient;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// HTTP/2 PING cadence on a TCP connection with an RPC open, so a long
+/// `watch`, `top` or transaction ends when the daemon's host vanishes instead
+/// of waiting for good. A Unix socket needs none: the kernel closes it.
+const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for the PONG before failing the open RPCs.
+const TCP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 /// Budget for one completed lightweight read, including the response body.
 pub(crate) const READ_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 /// Allow the server's 30-minute effective-config operation plus response transfer.
@@ -133,15 +139,40 @@ async fn unknown_outcome_rpc<T>(
     rpc_with_timeout(name, mutation_budget(budget), future)
         .await
         .map_err(|status| {
-            if status.code() == tonic::Code::DeadlineExceeded {
-                Status::deadline_exceeded(format!(
-                    "{}; outcome unknown: {outcome}; verify with {verify}",
-                    status.message()
-                ))
-            } else {
-                status
-            }
+            let Some((code, cause)) = no_outcome(&status) else {
+                return status;
+            };
+            Status::new(
+                code,
+                format!("{cause}; outcome unknown: {outcome}; verify with {verify}"),
+            )
         })
+}
+
+pub(crate) const CONNECTION_LOST: &str =
+    "connection to the daemon lost before the reply was complete";
+
+/// Whether the transport failed after the RPC may have reached the daemon: a
+/// closed or reset connection, or a keepalive PING without an answer. tonic
+/// sets a source only on errors it builds locally, never on a status the
+/// daemon sent. Its code and text vary with how far the reply had come.
+pub(crate) fn connection_lost(status: &Status) -> bool {
+    let mut causes = std::iter::successors(std::error::Error::source(status), |e| e.source());
+    std::error::Error::source(status).is_some()
+        && !causes.any(|error| error.is::<tonic::ConnectError>())
+        && tls_failure_class(status).is_none()
+}
+
+/// The code and cause to report if `status` leaves open what the daemon did:
+/// the time ran out, or the connection was lost.
+pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, &str)> {
+    if status.code() == tonic::Code::DeadlineExceeded {
+        Some((status.code(), status.message()))
+    } else if connection_lost(status) {
+        Some((tonic::Code::Unavailable, CONNECTION_LOST))
+    } else {
+        None
+    }
 }
 
 /// Bound a unary RPC by a method-specific budget.
@@ -645,14 +676,21 @@ fn load_bearer_token(token_file: Option<&str>) -> Result<Option<AsciiMetadataVal
     Ok(Some(value))
 }
 
+/// The settings plaintext and TLS connections share.
+fn tcp_endpoint(endpoint: Endpoint) -> Endpoint {
+    endpoint
+        .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(TCP_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(TCP_KEEPALIVE_TIMEOUT)
+}
+
 async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<Channel, CliError> {
     fn invalid_address(error: impl std::fmt::Display) -> CliError {
         CliError::Argument(format!("invalid address: {error}"))
     }
     if !uri.starts_with("https://") {
-        return Endpoint::from_shared(uri.to_string())
-            .map_err(invalid_address)?
-            .connect_timeout(CONNECT_TIMEOUT)
+        let endpoint = Endpoint::from_shared(uri.to_string()).map_err(invalid_address)?;
+        return tcp_endpoint(endpoint)
             .connect()
             .await
             .map_err(|e| connect_error(display_addr, &e));
@@ -680,9 +718,8 @@ async fn connect_tcp(uri: &str, display_addr: &str, tls: &TlsOptions) -> Result<
     };
     let endpoint = Endpoint::from_shared(format!("http://{host_for_uri}:{port}"))
         .map_err(invalid_address)?
-        .origin(origin)
-        .connect_timeout(CONNECT_TIMEOUT);
-    endpoint
+        .origin(origin);
+    tcp_endpoint(endpoint)
         .connect_with_connector(service_fn(move |_: Uri| {
             let connector = connector.clone();
             let server_name = server_name.clone();
@@ -751,6 +788,148 @@ mod tests {
     use tonic::metadata::MetadataValue;
 
     use super::*;
+
+    /// How the peer behaves once a request has arrived.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        /// Never answers again, not even a PING.
+        Vanish,
+        /// Answers PINGs, but not the request.
+        AnswerPings,
+        /// Closes the connection.
+        Close,
+        /// Refuses the PING cadence, as a strict gRPC server does.
+        TooManyPings,
+    }
+
+    /// A server that sends the response headers if `headers`, then `then`.
+    async fn failing_server(headers: bool, then: Then) -> Channel {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (client, mut server) = tokio::io::duplex(8192);
+        tokio::spawn(async move {
+            server.read_exact(&mut [0; 24]).await.unwrap();
+            server.write_all(b"\0\0\0\x04\0\0\0\0\0").await.unwrap();
+            let mut header = [0; 9];
+            while server.read_exact(&mut header).await.is_ok() {
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                let mut payload = vec![0; len as usize];
+                server.read_exact(&mut payload).await.unwrap();
+                // RFC 9113 section 6: HEADERS is type 1, PING 6, GOAWAY 7.
+                match (header[3], then) {
+                    (1, _) if headers => {
+                        // END_HEADERS; `:status: 200` and the content type.
+                        let mut frame = vec![0, 0, 20, 1, 4];
+                        frame.extend_from_slice(&header[5..]);
+                        frame.extend_from_slice(b"\x88\x0f\x10\x10application/grpc");
+                        server.write_all(&frame).await.unwrap();
+                    }
+                    (6, Then::AnswerPings) => {
+                        header[4] = 1;
+                        server.write_all(&header).await.unwrap();
+                        server.write_all(&payload).await.unwrap();
+                    }
+                    (6, Then::TooManyPings) => {
+                        // Last stream 1, ENHANCE_YOUR_CALM.
+                        let mut frame = b"\0\0\x16\x07\0\0\0\0\0\0\0\0\x01\0\0\0\x0b".to_vec();
+                        frame.extend_from_slice(b"too_many_pings");
+                        server.write_all(&frame).await.unwrap();
+                        return;
+                    }
+                    _ => {}
+                }
+                // The request's DATA frame ends it.
+                if header[3] == 0 && then == Then::Close {
+                    return;
+                }
+            }
+        });
+        let mut client = Some(client);
+        tcp_endpoint(Endpoint::from_static("http://keepalive.test"))
+            .connect_with_connector(service_fn(move |_: Uri| {
+                let io = client.take();
+                async move {
+                    io.map(TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("disconnected"))
+                }
+            }))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lost_connection_reads_the_same_before_and_after_the_response_headers() {
+        let limit = TCP_KEEPALIVE_INTERVAL + TCP_KEEPALIVE_TIMEOUT;
+        for headers in [false, true] {
+            for (then, ends_after) in [
+                (Then::Vanish, limit),
+                (Then::Close, Duration::ZERO),
+                (Then::TooManyPings, TCP_KEEPALIVE_INTERVAL),
+            ] {
+                let mut client = ControlServiceClient::new(failing_server(headers, then).await);
+                let start = tokio::time::Instant::now();
+                let call = client.get_health(crate::proto::HealthRequest {});
+                let status = tokio::time::timeout(10 * limit, call)
+                    .await
+                    .expect("the RPC must end")
+                    .unwrap_err();
+                let elapsed = start.elapsed();
+                let range = ends_after..ends_after + Duration::from_millis(5);
+                assert!(range.contains(&elapsed), "{headers} {then:?}: {elapsed:?}");
+                assert_eq!(
+                    CliError::from(status.clone()).to_string(),
+                    "connection to the daemon lost before the reply was complete",
+                    "{headers} {then:?}"
+                );
+                // The daemon may have accepted a mutation before that.
+                let failed = std::future::ready(Err::<(), _>(status));
+                let verify = "`rbgp neighbor`";
+                let status = mutation_rpc("peer add", MUTATION_RPC_TIMEOUT, verify, failed)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    CliError::from(status).to_string(),
+                    "connection to the daemon lost before the reply was complete; outcome \
+                     unknown: the daemon may still apply this change; verify with `rbgp neighbor`",
+                    "{headers} {then:?}"
+                );
+
+                let connection = Connection {
+                    channel: failing_server(headers, then).await,
+                    token: None,
+                    local_process: Arc::default(),
+                    tls_client_identity: false,
+                };
+                let error = crate::commands::control::mrt_dump(connection, false)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with("connection to the daemon lost before the reply")
+                        && error.contains("check for a new file"),
+                    "{headers} {then:?}: {error}"
+                );
+            }
+            let mut client =
+                ControlServiceClient::new(failing_server(headers, Then::AnswerPings).await);
+            let call = client.get_health(crate::proto::HealthRequest {});
+            let result = tokio::time::timeout(10 * limit, call).await;
+            assert!(result.is_err(), "a slow reply is not a lost connection");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_reconnect_and_daemon_status_are_not_a_lost_connection() {
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let refused = ControlServiceClient::new(channel)
+            .get_health(crate::proto::HealthRequest {})
+            .await
+            .unwrap_err();
+        for status in [refused, Status::unavailable("busy"), Status::unknown("x")] {
+            assert!(!connection_lost(&status), "{status:?}");
+            assert_eq!(no_outcome(&status), None);
+        }
+    }
 
     #[tokio::test]
     async fn tls_argument_validation_precedes_file_reads_and_dialing() {

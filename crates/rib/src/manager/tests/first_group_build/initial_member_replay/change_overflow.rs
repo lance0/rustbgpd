@@ -1,6 +1,6 @@
 //! Changes that overflow the ordered log coalesce into scan repairs.
 use super::*;
-use crate::update::{RoutePageError, RouteQueryScope};
+use crate::update::{RoutePageError, RouteQueryScope, route_query_key};
 
 /// New prefixes in the oversized UPDATE, within the sparse admission overlay.
 const NEW: u16 = 900;
@@ -790,7 +790,7 @@ async fn outbound_prefix_limit_mid_replay_drains_singly_and_resumes_batching() {
 
     prepare(&mut manager, 2, limit_config(&[], &[])).expect("clear limit");
     apply(&mut manager, 2, true).expect("limit removed mid-drain");
-    assert!(!manager.outbound_prefix_limits.contains_key(&peer));
+    assert!(!manager.outbound_prefix_limits[&peer].configured());
 
     manager.wake_initial_member_replay();
     assert!(manager.service_initial_member_replay());
@@ -903,22 +903,31 @@ fn paged_member_limit_applies_withdrawals_and_replacements() {
         .find(|row| row.family == "ipv4_unicast")
         .expect("the limited member reports its IPv4 row");
     assert_eq!((row.usage, row.limit), (u64::from(cap), Some(cap)));
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_query_routes_page_versioned(
-        RouteQueryScope::Advertised { peer },
-        None,
-        None,
-        None,
-        10_000,
-        reply,
-    );
-    let page = response.try_recv().unwrap().unwrap();
-    assert!(!page.has_more);
-    let listed: BTreeMap<Prefix, (PeerId, u32)> = page
-        .routes
-        .iter()
-        .map(|route| (route.prefix, (route.peer, route.local_pref())))
-        .collect();
+    // One page returns at most 1,000 of the client's rows.
+    let mut listed: Inventory = BTreeMap::new();
+    let (mut after, mut version) = (None, None);
+    loop {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_routes_page_versioned(
+            RouteQueryScope::Advertised { peer },
+            None,
+            after,
+            version,
+            10_000,
+            reply,
+        );
+        let page = response.try_recv().unwrap().unwrap();
+        assert_eq!(page.total, u64::from(cap));
+        for route in &page.routes {
+            let row = (route.peer, route.local_pref());
+            assert!(listed.insert(route.prefix, row).is_none());
+        }
+        if !page.has_more {
+            break;
+        }
+        after = page.routes.last().map(route_query_key);
+        version = Some(page.version);
+    }
     assert_eq!(listed, state);
 }
 

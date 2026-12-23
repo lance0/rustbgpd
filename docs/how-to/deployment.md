@@ -1395,6 +1395,12 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
   These limits keep approximately 30 MB per container; recreate existing
   containers to apply them. The image cannot configure the host logging
   driver. Forward logs to an aggregator when longer retention is needed.
+  Docker's default log mode is blocking: when the log driver stalls, so does
+  the container's stdout. The daemon keeps routing and holds up to 8 MiB of
+  lines, then drops and
+  [counts](../reference/operations.md#grpc-audit-and-resource-guardrails) new
+  ones. `--log-opt mode=non-blocking` makes Docker drop them instead, from a
+  1 MB buffer by default, and the daemon cannot count those.
   Successful `read` authorization audits are DEBUG; counters and existing
   denied, error, sensitive-read, and mutation audit levels are unchanged.
 
