@@ -1148,3 +1148,400 @@ async fn a_client_waiting_for_a_replay_slot_keeps_its_count() {
     busy_turns(&mut manager, 1);
     assert!(manager.grouped_member_of(last).is_some());
 }
+
+/// Other families' Loc-RIB tables, which the joining client did not
+/// negotiate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OtherTable {
+    Vpn,
+    Labeled,
+    BgpLs,
+    Evpn,
+    Rtc,
+    FlowSpec,
+}
+
+fn fill_other_table(manager: &mut RibManager, table: OtherTable, rows: u8) {
+    let peer = peer_v4(SOURCE);
+    let update = match table {
+        OtherTable::Vpn => RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: (1..=rows)
+                .map(|n| make_vpn_rib_route(SOURCE, n, 100, 100))
+                .collect(),
+            withdrawn: vec![],
+        },
+        OtherTable::Labeled => RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: (1..=rows)
+                .map(|n| make_labeled_rib_route(SOURCE, n, 100, 100))
+                .collect(),
+            withdrawn: vec![],
+        },
+        OtherTable::BgpLs => RibUpdate::BgpLsRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: (1..=rows)
+                .map(|n| make_bgpls_route(SOURCE, n, 100))
+                .collect(),
+            withdrawn: vec![],
+        },
+        OtherTable::Rtc => RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: (1..=rows)
+                .map(|n| make_rtc_rib_route(SOURCE, u16::from(n), 100))
+                .collect(),
+            withdrawn: vec![],
+        },
+        OtherTable::FlowSpec => {
+            let mut update = test_routes_received(peer, vec![]);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            *flowspec_announced = (1..=rows)
+                .map(|n| {
+                    let mut rule = make_flowspec_route(SOURCE);
+                    rule.rule.components =
+                        vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                            rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(
+                                Ipv4Addr::new(10, 0, n, 0),
+                                24,
+                            )),
+                        )];
+                    rule
+                })
+                .collect();
+            update
+        }
+        OtherTable::Evpn => {
+            let mut update = test_routes_received(peer, vec![]);
+            let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+                unreachable!()
+            };
+            *evpn_announced = (1..=rows)
+                .map(|n| {
+                    super::super::evpn::make_evpn_macip(SOURCE, [2, 0, 0, 0, 0, n], None, false)
+                })
+                .collect();
+            update
+        }
+    };
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+}
+
+/// The checkpoints of the busy walk that registers one waiting client.
+fn busy_registration_work(
+    mut manager: RibManager,
+    tx: &mpsc::Sender<RibUpdate>,
+    up: RibUpdate,
+) -> BTreeMap<&'static str, usize> {
+    let peer = receiver(1);
+    tx.try_send(feed(0)).unwrap();
+    manager.handle_update(up);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    assert!(manager.joins_in_pages(peer), "the walk takes this client");
+    let before = crate::manager::slice_timing::checkpoints();
+    manager.walk_pending_registrations(true);
+    assert!(manager.outbound_peers.contains_key(&peer), "registered");
+    crate::manager::slice_timing::checkpoints()
+        .into_iter()
+        .map(|(stage, count)| (stage, count - before.get(stage).copied().unwrap_or(0)))
+        .filter(|&(_, count)| count > 0)
+        .collect()
+}
+
+// The busy walk may only take a client whose registration turn does not grow
+// with a table. The turn also visits every family of the Loc-RIB, whether or
+// not the client negotiated it.
+#[tokio::test]
+async fn a_busy_add_path_registration_does_not_walk_tables_the_client_lacks() {
+    use OtherTable::{BgpLs, Evpn, FlowSpec, Labeled, Rtc, Vpn};
+    let mut grown = Vec::new();
+    for table in [Vpn, Labeled, BgpLs, Evpn, Rtc, FlowSpec] {
+        for add_path in [false, true] {
+            let work = [16, 128].map(|rows| {
+                let (mut manager, tx, _incumbent) = published(4, false);
+                fill_other_table(&mut manager, table, rows);
+                let (up, _rx) = if add_path {
+                    add_path_peer_up(receiver(1), 2)
+                } else {
+                    peer_up(receiver(1), 1, false)
+                };
+                busy_registration_work(manager, &tx, up)
+            });
+            let total = |n: usize| work[n].values().sum::<usize>();
+            eprintln!("{table:?} add_path={add_path}: {work:?}");
+            if total(1) > total(0) + 16 {
+                grown.push((table, add_path, total(0), total(1)));
+            }
+        }
+    }
+    assert!(
+        grown.is_empty(),
+        "(table, add_path, checkpoints at 16 rows, at 128 rows): {grown:?}"
+    );
+}
+
+fn other_family(table: OtherTable) -> (Afi, Safi) {
+    match table {
+        OtherTable::Vpn => (Afi::Ipv4, Safi::MplsVpn),
+        OtherTable::Labeled => (Afi::Ipv4, Safi::LabeledUnicast),
+        OtherTable::BgpLs => (Afi::BgpLs, Safi::BgpLs),
+        OtherTable::Evpn => (Afi::L2Vpn, Safi::Evpn),
+        OtherTable::Rtc => (Afi::Ipv4, Safi::RtConstrain),
+        OtherTable::FlowSpec => (Afi::Ipv4, Safi::FlowSpec),
+    }
+}
+
+/// Rows of families other than unicast, and every End-of-RIB, sent so far.
+fn other_rows_and_markers(rx: &mut Received) -> (usize, Vec<(Afi, Safi)>) {
+    let (mut rows, mut markers) = (0, Vec::new());
+    while let Ok(update) = rx.try_recv() {
+        rows += update.vpn_announce.len()
+            + update.labeled_announce.len()
+            + update.bgpls_announce.len()
+            + update.evpn_announce.len()
+            + update.rtc_announce.len()
+            + update.flowspec_announce.len();
+        markers.extend(update.end_of_rib.iter().copied());
+    }
+    markers.sort_unstable_by_key(|&(afi, safi)| (afi as u16, safi as u8));
+    (rows, markers)
+}
+
+fn settle_join(manager: &mut RibManager, peer: PeerId) {
+    for _ in 0..100 {
+        manager.resync_dirty_peers_bounded();
+    }
+    assert!(manager.outbound_peers.contains_key(&peer));
+    assert!(!manager.loc_rib.first_table_open(peer));
+    assert!(manager.owing(peer).is_none());
+}
+
+// A family the client did negotiate still arrives whole, with one End-of-RIB.
+// Its next session, without that family, gets neither its rows nor its marker
+// and holds none of them.
+#[tokio::test]
+async fn a_negotiated_table_arrives_whole_and_leaves_with_the_family() {
+    use OtherTable::{BgpLs, Evpn, FlowSpec, Labeled, Rtc, Vpn};
+    const ROWS: u8 = 16;
+    for table in [Vpn, Labeled, BgpLs, Evpn, Rtc, FlowSpec] {
+        let family = other_family(table);
+        let peer = receiver(1);
+        let (mut manager, _tx, _incumbent) = published(4, false);
+        fill_other_table(&mut manager, table, ROWS);
+        let (mut up, mut rx) = add_path_peer_up(peer, 2);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        sendable_families.push(family);
+        manager.handle_update(up);
+        settle_join(&mut manager, peer);
+        // An RT-Constrain client is sent our own default as well.
+        let rows = usize::from(ROWS) + usize::from(table == Rtc);
+        let mut markers = vec![V4, family];
+        markers.sort_unstable_by_key(|&(afi, safi)| (afi as u16, safi as u8));
+        assert_eq!(
+            other_rows_and_markers(&mut rx),
+            (rows, markers),
+            "{table:?}"
+        );
+        let held = |manager: &RibManager| {
+            let out = &manager.adj_ribs_out[&peer];
+            out.iter_vpn().count()
+                + out.iter_labeled().count()
+                + out.iter_bgpls().count()
+                + out.iter_evpn().count()
+                + out.iter_rtc().count()
+                + out.iter_flowspec().count()
+        };
+        assert_eq!(held(&manager), rows, "{table:?}");
+
+        let (mut up, mut rx) = add_path_peer_up(peer, 2);
+        let RibUpdate::PeerUp { session_id, .. } = &mut up else {
+            unreachable!()
+        };
+        *session_id = 2;
+        manager.handle_update(up);
+        settle_join(&mut manager, peer);
+        assert_eq!(
+            other_rows_and_markers(&mut rx),
+            (0, vec![V4]),
+            "{table:?} after the family left"
+        );
+        assert_eq!(held(&manager), 0, "{table:?} after the family left");
+    }
+}
+
+const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Plain,
+    OnlyV6AddPath,
+    DualStackV4AddPath,
+    NonClient,
+    PerClientBest,
+    Role,
+    RsControl,
+    PeerPolicy,
+    ReconnectSame,
+    ReconnectNew,
+    ReconnectFromGroup,
+    Failback,
+    OrfRefreshed,
+}
+
+/// `peer` waiting to register behind queued input, in one of the shapes that
+/// feed the choice between pages and one turn.
+fn shaped(shape: Shape, pages: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Vec<Received>) {
+    let peer = receiver(1);
+    let (mut manager, tx, incumbent) = published(pages, false);
+    let mut keep = vec![incumbent];
+    let earlier = match shape {
+        Shape::ReconnectSame | Shape::ReconnectNew | Shape::Failback => {
+            Some(add_path_peer_up(peer, 2))
+        }
+        Shape::ReconnectFromGroup => Some(peer_up(peer, 1, false)),
+        _ => None,
+    };
+    if let Some((up, mut rx)) = earlier {
+        manager.handle_update(up);
+        for _ in 0..100 {
+            manager.advance_pending_initial_registration();
+            manager.resync_dirty_peers_bounded();
+            while rx.try_recv().is_ok() {}
+        }
+        settle_join(&mut manager, peer);
+        assert_eq!(
+            manager.grouped_member_of(peer).is_some(),
+            shape == Shape::ReconnectFromGroup
+        );
+        keep.push(rx);
+    }
+    match shape {
+        Shape::RsControl => manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: 1,
+            rs_control_asn: Some(65_000),
+        }),
+        Shape::Role => manager.handle_update(RibUpdate::SetPeerExportContext {
+            peer,
+            session_id: 1,
+            local_role: Some(rustbgpd_wire::BgpRole::Peer),
+        }),
+        Shape::NonClient => manager.cluster_id = Some(Ipv4Addr::new(9, 9, 9, 9)),
+        _ => {}
+    }
+    let (mut up, rx) = add_path_peer_up(peer, 2);
+    let RibUpdate::PeerUp {
+        session_id,
+        is_ebgp,
+        sendable_families,
+        add_path_send_families,
+        per_client_best,
+        export_policy,
+        negotiated_orf_recv,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    match shape {
+        Shape::ReconnectNew | Shape::ReconnectFromGroup | Shape::Failback => *session_id = 2,
+        Shape::OnlyV6AddPath => {
+            *sendable_families = vec![V4, V6];
+            *add_path_send_families = add_path_limits([V6], 2);
+        }
+        Shape::DualStackV4AddPath => *sendable_families = vec![V6, V4],
+        Shape::NonClient => *is_ebgp = false,
+        Shape::PerClientBest => *per_client_best = true,
+        Shape::PeerPolicy => {
+            let mut policy = deny_prefixes_chain(&[prefixes(1)[0]]);
+            policy.policies[0].policy.entries[0].match_neighbor_set =
+                Some(rustbgpd_policy::NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![u32::MAX],
+                    peer_groups: vec![],
+                });
+            *export_policy = Some(PolicyChain::from_named(policy.policies));
+        }
+        Shape::OrfRefreshed => negotiated_orf_recv.push(V4),
+        _ => {}
+    }
+    tx.try_send(feed(0)).unwrap();
+    manager.handle_update(up);
+    keep.push(rx);
+    match shape {
+        Shape::Failback => {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer,
+                session_id: 2,
+            });
+            assert_eq!(manager.live_sessions[&peer].last().unwrap().session_id, 1);
+        }
+        Shape::OrfRefreshed => {
+            assert!(!manager.joins_in_pages(peer), "its ORF gate is closed");
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer,
+                session_id: 1,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        }
+        _ => {}
+    }
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    (manager, tx, keep)
+}
+
+// The walk reads a waiting client's record, registration the installed maps.
+// Both must choose pages, outside every update group, in a turn whose work
+// does not grow with the table.
+#[tokio::test]
+async fn the_walk_and_the_registration_agree_for_every_add_path_shape() {
+    for shape in [
+        Shape::Plain,
+        Shape::OnlyV6AddPath,
+        Shape::DualStackV4AddPath,
+        Shape::NonClient,
+        Shape::PerClientBest,
+        Shape::Role,
+        Shape::RsControl,
+        Shape::PeerPolicy,
+        Shape::ReconnectSame,
+        Shape::ReconnectNew,
+        Shape::ReconnectFromGroup,
+        Shape::Failback,
+        Shape::OrfRefreshed,
+    ] {
+        let peer = receiver(1);
+        let [small, large] = [2, 6].map(|pages| {
+            let (mut manager, _tx, _keep) = shaped(shape, pages);
+            assert!(manager.joins_in_pages(peer), "{shape:?}");
+            let total = || {
+                crate::manager::slice_timing::checkpoints()
+                    .values()
+                    .sum::<usize>()
+            };
+            let before = total();
+            manager.walk_pending_registrations(true);
+            let work = total() - before;
+            assert!(manager.loc_rib.first_table_open(peer), "{shape:?}");
+            assert_eq!(manager.grouped_member_of(peer), None, "{shape:?}");
+            work
+        });
+        assert_eq!(small, large, "{shape:?}");
+    }
+}

@@ -388,12 +388,15 @@ decides between three cases:
   `route_server_client`, `customer` and `peer`, an outbound prefix limit,
   ORF, ORR, and most families other than IPv4 and IPv6 unicast. An Add-Path
   client pages its own IPv4 or IPv6 unicast table when it is otherwise
-  eligible, including with a blocking BGP Role, ORR, or per-client best. It
-  waits for a pause with an outbound prefix limit, ORF, a restart selection
-  hold, or any other negotiated family except an empty FlowSpec table. A
-  client that leaves loses its place
-  and the next one takes the turn. A new session or export policy is used
-  as it stands when the client registers. Tests:
+  eligible, including with a blocking BGP Role, ORR, or per-client best. With
+  ORR, its registration turn also rebuilds the link-state topology and runs
+  one shortest-path calculation for each distinct vantage in use. That grows
+  with the BGP-LS table and the vantages, not with the route table. An
+  Add-Path client waits for a pause with an outbound prefix limit, until its first
+  ROUTE-REFRESH opens its ORF gate, during a restart selection hold, or with
+  any other negotiated family except an empty FlowSpec table. A client that
+  leaves loses its place and the next one takes the turn. A new session or
+  export policy is used as it stands when the client registers. Tests:
   [`join_wait.rs`](../../crates/rib/src/manager/tests/first_group_build/join_wait.rs).
 - *Cold paced build.* A session eligible for the paced build below (with
   at least 10,000 routes in the Loc-RIB) is deferred even when the actor
@@ -583,9 +586,10 @@ its own turn after a paced build, the registration turn otherwise. It is
 a whole-table operation: one per peer at a time, not charged against the
 receiver's row credit ([`outbound_credit.rs`](../../crates/rib/src/outbound_credit.rs)).
 Private families (EVPN, labeled unicast and the rest) are built in the same
-turn. End-of-RIB for each family follows its routes, in the same turn
-unless a hold delays it (ORF below; selection, RT-Constrain and grace
-holds under [Restart](#restart)).
+turn, which reads only the tables of families the session is sent.
+End-of-RIB for each family follows its routes, in the same turn unless a
+hold delays it (ORF below; selection, RT-Constrain and grace holds under
+[Restart](#restart)).
 
 - Queued joiners of one plain group share a replay: up to 64 registrations
   complete in one turn from one payload (`take_join_cohort`). Per-client

@@ -1691,13 +1691,16 @@ impl RibManager {
         pending: Option<&super::LiveSessionRecord>,
     ) -> Option<Vec<OwedFamily>> {
         let families = self.first_table_families_in(peer, pending)?;
+        // A session with Add-Path send never joins an update group, so a
+        // waiting one needs no look at the group it would get.
         if self.loc_rib.len() < self.initial_member_replay_min_routes()
             || !families.iter().any(|family| {
                 self.add_path_send_max_for_family_in(peer, family.afi_safis()[0], pending) > 0
             })
             || self.grouped_member_of(peer).is_some()
-            || pending.is_some_and(|record| self.pending_group_key(peer, record).is_some())
-            || !self.first_table_owing_scope(peer, pending)
+            || !self.owes_no_resync(peer)
+            // Registration installs the credit entry of a waiting session.
+            || (pending.is_none() && !self.outbound_credit.contains_key(&peer))
             || self.outbound_prefix_limits.contains_key(&peer)
             || self.configured_outbound_limit(peer)
             || self
@@ -1731,20 +1734,6 @@ impl RibManager {
                         (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn)
                     ))
         })
-    }
-
-    /// Whether `peer`'s private first table owes rows after registration.
-    /// A waiting registration has no credit entry yet; registration installs
-    /// it before the table starts.
-    fn first_table_owing_scope(
-        &self,
-        peer: PeerId,
-        pending: Option<&super::LiveSessionRecord>,
-    ) -> bool {
-        !self.outbound_closing
-            && !self.dirty_peers.contains(&peer)
-            && !self.force_outbound_peers.contains(&peer)
-            && (pending.is_some() || self.outbound_credit.contains_key(&peer))
     }
 
     /// Start `peer`'s first table in pages, in the send of a fresh
@@ -2038,10 +2027,14 @@ impl RibManager {
     /// Whether owed-key management applies to `peer` now: not dirty or
     /// forced (its resync covers every family), not closing.
     pub(super) fn owing_peer_in_scope(&self, peer: PeerId) -> bool {
+        self.owes_no_resync(peer) && self.outbound_credit.contains_key(&peer)
+    }
+
+    /// Whether no resync covers `peer` and outbound is not closing.
+    fn owes_no_resync(&self, peer: PeerId) -> bool {
         !self.outbound_closing
             && !self.dirty_peers.contains(&peer)
             && !self.force_outbound_peers.contains(&peer)
-            && self.outbound_credit.contains_key(&peer)
     }
 
     /// Drop owed state recorded for an earlier session of `peer`.
