@@ -1313,7 +1313,7 @@ async fn compensated(failure: Failure) {
         rig.policy_commands()
     );
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains(failure.error())),
         "RESULT: {failure:?}: a clean failure must compensate: {outcome:?}"
     );
@@ -1404,7 +1404,7 @@ async fn real_rib_slow_dependent() {
                 }
             } else {
                 assert!(
-                    matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+                    matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
                         if error.contains(failure.error())),
                     "RESULT: {case} must not fence: {outcome:?}"
                 );
@@ -1435,7 +1435,7 @@ async fn real_rib_missed_probe_restores_export_before_the_next_dataset_change() 
         .store(2, Ordering::SeqCst);
     let outcome = rig.reload(20, Failure::Rises).await;
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(error)
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. })
             if error.contains(Failure::Rises.error())),
         "expected the rising dependent to abort and the unwind to finish: {outcome:?}"
     );

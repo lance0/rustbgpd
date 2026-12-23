@@ -12,6 +12,8 @@
   queued. If a stop is still waiting when the reload finishes, `rbgp config
   last-reload` lists the neighbor as unapplied `neighbors.stop`. If the reload
   is undone before the session takes the stop, the neighbor stays connected.
+  A rejected reload that had enabled a neighbor lists it the same way when the
+  stop that disables it again is still waiting.
   See [Enable / disable a
   peer](../docs/reference/operations.md#enable--disable-a-peer).
 - A max-prefix breach by a session that was still closing after an explicit

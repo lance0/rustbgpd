@@ -420,10 +420,12 @@ transactions or commit-confirm rollback.
   the stop stays ahead of any later enable. If the stop is still waiting
   when the reload settles, `rbgp reload` and
   `rbgp config last-reload` list the peer under unapplied operations as
-  `neighbors.stop <peer>`. The log warns when a stop has to wait, and
-  `rbgp doctor` warns while the session is up. The receipt
-  is not updated when the session stops later; `rbgp neighbor <addr>` shows
-  that.
+  `neighbors.stop <peer>`. A rejected reload lists it too, when it had
+  enabled the neighbor before a later step failed: the neighbor is disabled
+  again, and its session may start before it takes the stop. The log warns
+  when a stop has to wait, and `rbgp doctor` warns while the session is up.
+  The receipt is not updated when the session stops later;
+  `rbgp neighbor <addr>` shows that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a
   session-crash latch or a dampening capacity block, whether the reload
   applies in place or rebuilds the session. The cleared key is recorded, but

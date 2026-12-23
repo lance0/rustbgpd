@@ -75,6 +75,15 @@ impl std::fmt::Display for ReloadGenerationReceipt {
     }
 }
 
+/// A generation whose applied effects were all undone.
+#[derive(Debug)]
+pub(crate) struct CompensatedGeneration {
+    pub(crate) error: String,
+    /// Peers the undo disabled again whose sessions have not taken the stop
+    /// yet.
+    pub(crate) stops_pending: Vec<PeerKey>,
+}
+
 /// Actor-owned settlement proof for one reload generation.
 #[derive(Debug)]
 pub(crate) enum ReloadGenerationOutcome {
@@ -85,7 +94,7 @@ pub(crate) enum ReloadGenerationOutcome {
     /// Refresh, or an export policy the RIB had not confirmed.
     RejectedNoEffect(String),
     /// A step failed and every earlier effect was restored from retained priors.
-    FullyCompensated(String),
+    FullyCompensated(CompensatedGeneration),
     /// A forward or restoring effect left the runtime state unknown.
     CompensationAmbiguous(String),
 }
@@ -364,7 +373,7 @@ impl PeerManager {
         Box::pin(self.finish_limit_rollback(
             enabled,
             match &mut outcome {
-                ReloadGenerationOutcome::FullyCompensated(message) => Some(message),
+                ReloadGenerationOutcome::FullyCompensated(undone) => Some(&mut undone.error),
                 _ => None,
             },
         ))
@@ -761,11 +770,17 @@ impl PeerManager {
                         PolicySnapshotFailureKind::RejectedNoEffect => {
                             ReloadGenerationOutcome::RejectedNoEffect(message)
                         }
-                        _ => ReloadGenerationOutcome::FullyCompensated(message),
+                        _ => ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                            error: message,
+                            stops_pending: Vec::new(),
+                        }),
                     };
                 };
                 return match self.restore_conditional_advertisements(prior).await {
-                    Ok(()) => ReloadGenerationOutcome::FullyCompensated(message),
+                    Ok(()) => ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                        error: message,
+                        stops_pending: Vec::new(),
+                    }),
                     Err(error) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
                         "{message}; restoring conditional advertisements failed: {error}"
                     )),
@@ -1360,13 +1375,18 @@ impl PeerManager {
         // Boxed: the unwind awaits every restoring primitive, and this future
         // is otherwise inlined at each failure site of the generation.
         match Box::pin(self.unwind_reload_generation(applied)).await {
-            Ok(reset) if reset.is_empty() => ReloadGenerationOutcome::FullyCompensated(format!(
-                "{error}; prior generation restored"
-            )),
-            Ok(reset) => ReloadGenerationOutcome::FullyCompensated(format!(
-                "{error}; prior generation restored; {}",
-                super::reset_sessions_without_route_refresh(&reset)
-            )),
+            Ok((reset, mut stops_pending)) => {
+                stops_pending.retain(|peer| self.peers.late_stop_pending(peer));
+                let mut error = format!("{error}; prior generation restored");
+                if !reset.is_empty() {
+                    error.push_str("; ");
+                    error.push_str(&super::reset_sessions_without_route_refresh(&reset));
+                }
+                ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                    error,
+                    stops_pending,
+                })
+            }
             Err(unwind) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
                 "{error}; restoring the prior generation failed: {unwind}"
             )),
@@ -1383,7 +1403,8 @@ impl PeerManager {
 
     /// Restore retained priors in reverse order. Keep both gates if any
     /// restoration failed: a session may still run a candidate chain.
-    /// Returns the sessions that restoring an import policy reset.
+    /// Returns the sessions that restoring an import policy reset, and the
+    /// peers disabled again whose stop found no room.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -1391,7 +1412,7 @@ impl PeerManager {
     async fn unwind_reload_generation(
         &mut self,
         mut applied: AppliedEffects,
-    ) -> Result<Vec<PeerKey>, String> {
+    ) -> Result<(Vec<PeerKey>, Vec<PeerKey>), String> {
         self.restore_bfd_reload_lookup();
         // Rebuilt peers resolve global transport settings from this snapshot.
         // Restore it before any re-add, including diagnostic retention knobs.
@@ -1451,6 +1472,7 @@ impl PeerManager {
         if let Some(prior) = applied.dataset_prior {
             prior.restore();
         }
+        let mut stops_pending = Vec::new();
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
             let disabled = prior.restore_admin_enabled == Some(false);
@@ -1468,8 +1490,11 @@ impl PeerManager {
                 )
                 .await
             {
-                Ok(_) => {
+                Ok(stop_waits) => {
                     self.restore_max_prefix_latch(&peer, latch, disabled);
+                    if stop_waits {
+                        stops_pending.push(peer);
+                    }
                     self.drain_operator_queries(step_reads).await;
                 }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
@@ -1517,7 +1542,7 @@ impl PeerManager {
             failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
-            Ok(reset)
+            Ok((reset, stops_pending))
         } else {
             if !reset.is_empty() {
                 failures.push(super::reset_sessions_without_route_refresh(&reset));
