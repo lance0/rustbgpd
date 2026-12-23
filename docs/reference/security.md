@@ -753,6 +753,9 @@ the roadmap:
   role enforcement, management-network controls, client deadlines, and the
   documented `grpc_authz` / stream metrics
   to detect or constrain accepted-client abuse in v1.
+  On TCP listeners the daemon sends an HTTP/2 PING after 30 seconds without
+  request data and ends every RPC on the connection if the client does not
+  answer within 20 seconds, so a client that vanished frees its streams.
 - TCP-AO supports ordered static-neighbor and direct dynamic-prefix keyrings,
   add-only non-preferred successor installation on SIGHUP, and a later
   observation-gated SIGHUP generation that selects the installed successor and
