@@ -82,3 +82,40 @@ async fn expired_dynamic_limit_after_reconnect() {
     assert_eq!(daemon.info().await.max_prefixes, Some(4));
     daemon.stop();
 }
+
+/// The trial changes only the restart timer. The stopped member follows the
+/// timer of the range it returns to.
+#[tokio::test]
+async fn aborted_dynamic_restart_timer() {
+    for (old, new) in [(None, Some(600)), (Some(600), None)] {
+        let [prior, next] = [old, new].map(|seconds| {
+            let mut config = limit_config(1);
+            let group = config.peer_groups.get_mut("edge").unwrap();
+            group.max_prefix_restart_seconds = seconds.and_then(std::num::NonZeroU32::new);
+            group.hold_time = Some(if seconds == old { 90 } else { 45 });
+            config
+        });
+        let (f, socket) = Box::pin(range_client(prior)).await;
+        let mut daemon = run(f);
+        daemon.apply(&next, "undo", async { true }).await.unwrap();
+        let mut client = Box::pin(range_members::reconnect(&daemon, socket)).await;
+        for octet in [1, 2] {
+            assert!(client.send(&peer_update([10, octet, 0, 0], None)).await);
+        }
+        static_limit::latched(&daemon.peers).await;
+        let text = Box::pin(daemon.abort("undo")).await.unwrap().human_text;
+        let info = daemon.info().await;
+        assert!(!info.enabled && text.contains("remains disabled"), "{text}");
+        assert_eq!(
+            text.contains("timed restart still scheduled"),
+            old.is_some(),
+            "{text}"
+        );
+        assert_eq!(info.max_prefix_restart_seconds, old);
+        assert_eq!(
+            info.max_prefix_restart_remaining_millis.is_some(),
+            old.is_some()
+        );
+        daemon.stop();
+    }
+}

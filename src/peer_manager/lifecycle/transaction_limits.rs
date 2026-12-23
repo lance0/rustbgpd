@@ -225,7 +225,7 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer) else {
                 continue;
             };
-            let restored = if managed.is_dynamic {
+            let (restored, restart_seconds) = if managed.is_dynamic {
                 // Disabled members missed the bounce. They still carry the
                 // trial settings, but passive Start retires them without a dial.
                 let Some(next) = self
@@ -237,11 +237,26 @@ impl PeerManager {
                     report.stopped(&peer, latch, format_args!(": no matching enabled range"));
                     continue;
                 };
-                ImportLimits::from(&next.transport_config)
+                (
+                    ImportLimits::from(&next.transport_config),
+                    next.max_prefix_restart_seconds,
+                )
             } else {
-                ImportLimits::from(&managed.transport_config)
+                (
+                    ImportLimits::from(&managed.transport_config),
+                    managed.max_prefix_restart_seconds,
+                )
             };
-            if managed.admin_down.is_none() && breach.covered_by(restored) {
+            let start = managed.admin_down.is_none();
+            let latch = self
+                .max_prefix_latches
+                .get_mut(&peer)
+                .expect("the latch was matched above");
+            // Arm no new countdown for a neighbor restored to disabled.
+            if start || latch.deadline.is_some() {
+                latch.settle_deadline(restart_seconds);
+            }
+            if start && breach.covered_by(restored) {
                 due.push(PrefixRestart {
                     peer,
                     generation: latch.generation,
@@ -251,6 +266,7 @@ impl PeerManager {
                 report.stopped(&peer, latch, format_args!(""));
             }
         }
+        self.recompute_next_max_prefix_restart_deadline();
         if !due.is_empty() {
             self.restart_max_prefix_peers(due, tokio::time::Instant::now(), Some(&mut report))
                 .await;

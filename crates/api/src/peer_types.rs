@@ -2434,6 +2434,16 @@ impl MaxPrefixLatch {
         });
         true
     }
+
+    /// Settle the countdown after a rollback restored a `seconds` interval:
+    /// none without one, else the running countdown or a new one.
+    pub fn settle_deadline(&mut self, seconds: Option<u32>) {
+        self.deadline = seconds.map(|seconds| {
+            self.deadline.unwrap_or_else(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+            })
+        });
+    }
 }
 
 /// A deleted peer's session-task crash history, carried on a rollback prior.

@@ -276,3 +276,94 @@ pub(super) async fn expire(daemon: &mut Daemon) {
     .await
     .unwrap();
 }
+
+/// The limit is unchanged and only the trial had a restart timer: nothing
+/// would restart the restored neighbor, so none is reported or left armed.
+#[tokio::test]
+async fn a_timer_only_the_trial_had_is_not_left_armed() {
+    let before = limited(1, "shutdown");
+    let mut next = before.clone();
+    next.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(600);
+    next.neighbors[0].hold_time = Some(45);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    let result = daemon
+        .apply(&next, "", async {
+            breach(&peers).await;
+            false
+        })
+        .await;
+    let text = result.unwrap_err().to_string();
+    assert!(text.contains("remains disabled"), "{text}");
+    assert!(!text.contains("timed restart still scheduled"), "{text}");
+    let info = daemon.info().await;
+    assert!(!info.enabled);
+    assert_eq!(info.max_prefix_restart_seconds, None);
+    assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    daemon.stop();
+}
+
+/// The trial removed the restart timer. The restored neighbor gets it back.
+#[tokio::test]
+async fn a_timer_the_trial_removed_is_armed_again() {
+    let mut before = limited(1, "shutdown");
+    before.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(2);
+    let mut next = limited(1, "shutdown");
+    next.neighbors[0].hold_time = Some(45);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    Box::pin(breach(&daemon.peers)).await;
+    let response = Box::pin(daemon.abort("limit")).await.unwrap();
+    let text = response.human_text;
+    assert!(
+        text.contains("remains disabled; timed restart still scheduled"),
+        "{text}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !daemon.info().await.enabled {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restored timer restarts the neighbor");
+    daemon.stop();
+}
+
+/// The operator disables the stopped neighbor between the breach and the
+/// abort, and separately while the restore is already being saved.
+#[tokio::test]
+async fn an_operator_disable_during_the_abort_wins() {
+    for during_restore in [false, true] {
+        let mut daemon = Box::pin(trial()).await;
+        Box::pin(breach(&daemon.peers)).await;
+        let peers = daemon.peers.clone();
+        if !during_restore {
+            Daemon::disable(peers.clone()).await;
+        }
+        let abort = daemon
+            .controller
+            .clone()
+            .abort(proto::AbortConfigTransactionRequest {
+                confirm_id: "limit".into(),
+            });
+        let response = with_save(
+            abort,
+            persist(&mut daemon.persist, async {
+                if during_restore {
+                    Daemon::disable(peers).await;
+                }
+                true
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !daemon.info().await.enabled,
+            "{during_restore}: {}",
+            response.human_text
+        );
+        daemon.stop();
+    }
+}

@@ -395,10 +395,12 @@ can restore a different session. After a successful rollback, rustbgpd
 also requests a restart for a neighbor stopped by the trial limit if the
 reported count fits the restored settings. This includes a change from
 `warning` to `shutdown`. A dynamic neighbor must reconnect under the
-restored range. An interface-only neighbor with no address waits for its
-next binding. An operator enable or disable during the trial, or a second
-shutdown, takes precedence. Confirming the change keeps the trial limit
-and does not restart the neighbor.
+restored range. One that exceeds the trial limit while the rollback is
+already resetting its session can stay stopped until you enable it. An
+interface-only neighbor with no address waits for its next binding. An
+operator enable or disable during the trial, or a second shutdown, takes
+precedence. Confirming the change keeps the trial limit and does not
+restart the neighbor.
 
 ### Administrative state
 

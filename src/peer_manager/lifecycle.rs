@@ -1066,16 +1066,13 @@ impl PeerManager {
             // The change can have disabled the peer before its breach was
             // handled, which arms no restart. That disable is undone. Only
             // the undone settings can have armed one without an interval.
-            let restart_seconds = (self.peers.get(&peer))
-                .and_then(|managed| managed.max_prefix_restart_seconds)
-                .map(|seconds| std::time::Duration::from_secs(seconds.into()));
+            let restart_seconds =
+                (self.peers.get(&peer)).and_then(|managed| managed.max_prefix_restart_seconds);
             let latch = self
                 .max_prefix_latches
                 .get_mut(&peer)
                 .expect("only latched peers are kept");
-            latch.deadline = restart_seconds.map(|delay| {
-                (latch.deadline).unwrap_or_else(|| tokio::time::Instant::now() + delay)
-            });
+            latch.settle_deadline(restart_seconds);
             if let Some(watch) = watches.get(&peer).filter(|watch| watch.candidate_only)
                 && latch.source_session_id == watch.session_id
                 && self.peers.get(&peer).map(ManagedPeer::session_id) == Some(watch.session_id)

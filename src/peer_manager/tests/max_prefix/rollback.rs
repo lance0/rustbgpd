@@ -421,3 +421,107 @@ async fn tightening_accepted_ipv4_cannot_lift_an_unchanged_scope_with_the_same_b
         );
     }
 }
+
+fn trial_breach(id: u64, addr: IpAddr) -> SessionNotification {
+    let mut notice = breach(id, false);
+    if let SessionNotification::MaxPrefixExceeded { peer_addr, .. } = &mut notice {
+        *peer_addr = addr;
+    }
+    notice
+}
+
+/// 32 trial peers, `127.0.1.1` to `127.0.1.32`, each limited to 1.
+async fn many_trial_peers(
+    counters: &Arc<FakePeerCounters>,
+) -> (
+    PeerManager,
+    rustbgpd_api::peer_types::ConfiguredOwnerPublicationReceipt,
+    Vec<IpAddr>,
+) {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let mut mgr = test_peer_manager();
+    let receipt = mgr
+        .configured_owner_publication(Publication::Begin)
+        .await
+        .unwrap();
+    mgr.begin_limit_trial();
+    let addrs: Vec<_> = (1..=32)
+        .map(|n| IpAddr::V4(Ipv4Addr::new(127, 0, 1, n)))
+        .collect();
+    for (id, addr) in (1..).zip(&addrs) {
+        let handle = max_prefix_on_command_peer_handle(
+            *addr,
+            id,
+            SessionRole::Primary,
+            MaxPrefixTrigger::Shutdown,
+            mgr.session_notify_tx.clone(),
+            counters.clone(),
+        );
+        insert_test_managed_peer(&mut mgr, *addr, handle, false);
+        let managed = mgr.peers.get_mut(&key(*addr)).unwrap();
+        managed.transport_config.max_prefixes_ipv4 = Some(1);
+    }
+    mgr.configured_owner_publication(Publication::Discard(receipt))
+        .await
+        .unwrap();
+    (mgr, receipt, addrs)
+}
+
+/// All 32 restart once the limits are restored. With one session that takes no
+/// command, the others still get their Start and the settle ends in time.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_restarts_all_32_stopped_neighbors() {
+    for wedged in [false, true] {
+        let counters = Arc::new(FakePeerCounters::default());
+        let (mut mgr, receipt, addrs) = many_trial_peers(&counters).await;
+        for (id, addr) in (1..).zip(&addrs) {
+            mgr.session_notify_tx.send(trial_breach(id, *addr)).unwrap();
+        }
+        let first = mgr.session_notify_rx.try_recv().unwrap();
+        mgr.handle_session_notification(first).await;
+        for addr in &addrs {
+            let managed = mgr.peers.get_mut(&key(*addr)).unwrap();
+            managed.transport_config.max_prefixes_ipv4 = Some(2);
+        }
+        let (commands, _unread) = mpsc::channel(1);
+        if wedged {
+            commands
+                .try_send(rustbgpd_transport::PeerCommand::Start)
+                .unwrap();
+            let stuck = PeerHandle::from_parts(commands, tokio::spawn(std::future::pending()));
+            let _old = mgr.peers.replace_handle(&key(addrs[0]), stuck, 99).unwrap();
+        }
+        let started = tokio::time::Instant::now();
+        let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+        let waited = started.elapsed();
+        let enabled = addrs
+            .iter()
+            .filter(|a| mgr.peers[&key(**a)].enabled)
+            .count();
+        assert_eq!(enabled, if wedged { 31 } else { 32 }, "{message}");
+        assert!(waited <= Duration::from_secs(5), "{waited:?}");
+    }
+}
+
+/// The restored settings have a timer the trial did not. It is armed, but not
+/// for a neighbor whose restored settings disable it.
+#[tokio::test]
+async fn a_transaction_arms_no_timer_for_a_neighbor_restored_to_disabled() {
+    let (mut mgr, receipt, addrs) = many_trial_peers(&Arc::default()).await;
+    for (id, addr) in (1..).zip(&addrs[..2]) {
+        mgr.handle_session_notification(trial_breach(id, *addr))
+            .await;
+    }
+    let [down, up] = [key(addrs[0]), key(addrs[1])];
+    for peer in [&down, &up] {
+        assert_eq!(mgr.max_prefix_latches[peer].deadline, None);
+        mgr.peers.get_mut(peer).unwrap().max_prefix_restart_seconds = Some(60);
+    }
+    mgr.peers.get_mut(&down).unwrap().admin_down = Some(String::new());
+    let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+    assert_eq!(mgr.max_prefix_latches[&down].deadline, None, "{message}");
+    let armed = mgr.max_prefix_latches[&up].deadline;
+    assert!(armed.is_some(), "{message}");
+    assert_eq!(mgr.max_prefix_restart_wake(), armed);
+}
