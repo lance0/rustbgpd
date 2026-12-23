@@ -64,6 +64,11 @@ fn enforced_ports<'a>(
                     })
                 })
         });
+    } else if bridge.vlan_filtering {
+        // No instance has a VLAN here. The row outlived its instance, or the
+        // instance names no VLAN and is not ready. The bridge's VLANs still
+        // need flooding.
+        ports.clear();
     } else if entry.drained {
         for other in intent.iter().filter(|other| {
             other.esi != entry.esi
@@ -186,7 +191,7 @@ pub(crate) fn resolve_bum_enforcement(
                         entry.bridge
                     ),
                 }
-            } else if vlans.is_some() && ports.as_ref().is_ok_and(Vec::is_empty) {
+            } else if link.vlan_filtering && ports.as_ref().is_ok_and(Vec::is_empty) {
                 BumEnforcementReadiness::NotReady {
                     reason: format!(
                         "bridge {} has no matching CE port for VNI {}",
@@ -509,6 +514,58 @@ mod tests {
                     suppressed_ports(&rows, &snapshot),
                     suppressed,
                     "{interface:?}"
+                );
+            }
+        }
+    }
+
+    /// The row of a deleted instance can stay for a moment. Without it no VLAN
+    /// of the bridge is configured, and the ones that are left keep flooding.
+    #[test]
+    fn row_on_a_bridge_without_a_configured_vlan_suppresses_nothing() {
+        use crate::snapshot::{BumVlans, KernelBridgePortVlanInfo, KernelBridgeVlanInfo};
+        for (filtering, configured, suppressed) in [
+            (false, false, vec![10, 11]),
+            (true, true, vec![10]),
+            (true, false, vec![]),
+        ] {
+            let mut snapshot = two_port_bridge();
+            let bridge = snapshot.links.get_mut("br0").unwrap();
+            bridge.vlan_filtering = filtering;
+            // The first port takes untagged frames into VLAN 10.
+            for (ifindex, vid) in [(10, 10), (11, 1)] {
+                let flags = crate::snapshot::KernelBridgeVlanFlags {
+                    pvid: true,
+                    untagged: true,
+                    ..Default::default()
+                };
+                bridge.port_vlan_inventory.push(KernelBridgePortVlanInfo {
+                    ifindex,
+                    name: None,
+                    is_vxlan: false,
+                    vlans: vec![KernelBridgeVlanInfo { vid, flags }],
+                    vlan_tunnels: vec![],
+                });
+            }
+            if configured {
+                let vlans = BumVlans {
+                    ports: vec![10, 11],
+                    configured: [10].into(),
+                    targets: [(100, (10, 200))].into(),
+                    stale: false,
+                };
+                snapshot.bum_vlans.insert("br0".into(), vlans);
+            }
+            for drained in [false, true] {
+                let mut table = BumEnforcementTable::new();
+                table
+                    .insert(esi(1), vni(100), DfRole::NonDf, "br0".to_string())
+                    .drained = drained;
+                let rows = build_bum_enforcement_status(&table, &snapshot);
+                assert_eq!(
+                    suppressed_ports(&rows, &snapshot),
+                    suppressed,
+                    "{filtering} {configured} {drained}"
                 );
             }
         }

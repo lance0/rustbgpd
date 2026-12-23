@@ -6743,7 +6743,8 @@ With `apply_bum_enforcement = true`, rustbgpd resolves each `bridge_vlan`
 to its fixed-VNI VXLAN port or its tunnel mapping on a shared VXLAN device.
 The Ethernet Segment's `interface` limits suppression to that bridge port.
 Without a matching binding, the segment covers every CE port carrying the
-VLAN, including single-homed ports.
+VLAN, including single-homed ports. If no instance on the bridge has a
+`bridge_vlan`, nothing is suppressed.
 
 Linux sets broadcast, unknown-unicast and multicast flood flags for the
 **whole port**. If VLAN 10 needs suppression but VLAN 20 on the same port
