@@ -4033,7 +4033,6 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
-        self.cancel_trial_undo();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
@@ -4041,16 +4040,20 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        let imports = self.rollback_import_retention().await;
-        if rollback.live_restore_failed || imports.is_err() {
-            self.conditional_reconcile_fenced = true;
-        } else if let Some(prior) = prior
+        let mut restored = self.rollback_import_retention().await;
+        if !rollback.live_restore_failed
+            && restored.is_ok()
+            && let Some(prior) = prior
             && let Err(error) = self.restore_conditional_advertisements(*prior).await
         {
-            self.conditional_reconcile_fenced = true;
-            return Err(format!("restoring conditional advertisements: {error}"));
+            restored = Err(format!("restoring conditional advertisements: {error}"));
         }
-        imports
+        let complete = !rollback.live_restore_failed && restored.is_ok();
+        if !complete {
+            self.conditional_reconcile_fenced = true;
+        }
+        self.cancel_trial_undo(complete).await;
+        restored
     }
 
     /// Run the `PeerManager` event loop until shutdown or channel close.
