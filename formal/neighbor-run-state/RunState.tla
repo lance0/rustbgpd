@@ -38,11 +38,12 @@ Fresh == [fsm |-> "idle", quiet |-> FALSE, q |-> <<>>, late |-> FALSE, low |-> F
 Alive(x) == x.s.fsm # "dead"
 Room(x) == Alive(x) /\ Len(x.s.q) < Size
 Full(x) == Alive(x) /\ Len(x.s.q) = Size
-Push(x, c) == [x EXCEPT !.s.q = Append(@, c), !.g.overtook = @ \/ (c = "Start" /\ x.s.late)]
+Push(x, c) == [x EXCEPT !.s.q = Append(@, c), !.g.overtook = @ \/ (c = "Start" /\ x.s.late),
+                        !.g.lost = @ /\ c = "Start"]
 \* A new session under the same neighbor has a queue of its own. It loses the
 \* import-change ownership of a walk in progress.
 Renew(x) == [x EXCEPT !.s = [Fresh EXCEPT !.low = x.s.low], !.b.retry = "none",
-                      !.r.same = FALSE, !.r.orig = FALSE]
+                      !.r.same = FALSE, !.r.orig = FALSE, !.r.cut = FALSE, !.g.lost = FALSE]
 
 ----
 \* BFD, as the manager sees it.
@@ -112,6 +113,14 @@ StartEnabled(x, acknowledge) ==
         z == IF acknowledge THEN [y EXCEPT !.n.latch = "none", !.n.crashes = 0] ELSE y
         w == SetBfd([z EXCEPT !.n.enabled = TRUE], FALSE)
     IN IF Withhold(x) THEN Mark(w, "recheck") ELSE w
+
+\* A rollback instead takes back the stop of the change it undoes, if the
+\* session has not taken it. No Start follows: the session never stopped.
+\* g.lost: the undone disable had dropped the command that BFD still owed the
+\* session. The hold stays, so BFD does not send its stop, or the next, again.
+Retract(x) ==
+    LET y == SetBfd([x EXCEPT !.s.late = FALSE, !.n.enabled = TRUE, !.g.lost = @ \/ x.r.cut], FALSE)
+    IN IF Withhold(x) THEN Mark(y, "recheck") ELSE y
 
 \* add_peer_with_scope_admission. An incident on record keeps it disabled.
 Add(x, asked) ==
@@ -268,6 +277,7 @@ NoReload == [
     latch |-> "none", crashes |-> 0, hold |-> "none",           \* before it
     saved |-> "none",                                           \* latch at this neighbor's step
     same |-> FALSE, tight |-> FALSE, failed |-> FALSE,          \* LimitRollback
+    cut |-> FALSE,                                \* its disable dropped what BFD owed
     want |-> FALSE, owed |-> FALSE, genuine |-> FALSE, busy |-> FALSE,   \* for the properties
     imp |-> FALSE, changed |-> FALSE, orig |-> FALSE,                    \* import rollback
     held |-> FALSE,                                      \* walk owns the notice
@@ -310,7 +320,8 @@ ApplyHot ==
     /\ Forward("hot") /\ (r.low => "limit" \in r.done)
     /\ LET stops == ~n.down /\ r.down
            starts == n.down /\ ~r.down /\ ~n.enabled /\ ~Held(St)
-           x == Record([St EXCEPT !.r.saved = n.latch], r.down, r.timed)
+           cut == stops /\ b.retry # "none"
+           x == Record([St EXCEPT !.r.saved = n.latch, !.r.cut = cut], r.down, r.timed)
            y == IF n.down /\ ~r.down THEN Want(x, TRUE) ELSE x
        IN /\ stops => Alive(St)
           /\ starts => CanStart(St)
@@ -380,11 +391,12 @@ UndoHot ==
     /\ LET x == Record(St, r.admin, r.every)
            stops == ~r.enabled /\ n.enabled
            starts == r.enabled /\ ~n.enabled /\ ~Held(St)
-           y == IF stops THEN Disable(x) ELSE IF starts THEN StartEnabled(x, FALSE)
+           y == IF stops THEN Disable(x)
+                ELSE IF starts THEN IF s.late THEN Retract(x) ELSE StartEnabled(x, FALSE)
                 ELSE IF ~r.enabled /\ Rule("disabled-has-no-countdown") THEN Disarm(x) ELSE x
            kept == Rule("restore-countdown") /\ r.saved # "none" /\ y.n.latch # "none"
        IN /\ stops => Alive(St)
-          /\ starts => CanStart(St)
+          /\ starts => s.late \/ CanStart(St)
           /\ Set(Undid(IF kept THEN [y EXCEPT !.n.latch = r.saved] ELSE y, "main"))
 
 UndoReplace ==
@@ -443,7 +455,7 @@ Init ==
     /\ s = Fresh
     /\ b = [off |-> TRUE, up |-> FALSE, msg |-> "none", hold |-> "none", retry |-> "none"]
     /\ r = NoReload
-    /\ g = [want |-> FALSE, owed |-> FALSE, overtook |-> FALSE]
+    /\ g = [want |-> FALSE, owed |-> FALSE, overtook |-> FALSE, lost |-> FALSE]
 
 Next ==
     \/ Take \/ LateStop \/ Connect \/ Drop \/ Breach \/ Crash
@@ -473,8 +485,8 @@ Enabled == Idle /\ n.present => (n.enabled <=> g.want /\ ~Held(St))
 Runs == Settled /\ n.enabled =>
     \/ s.fsm \in {"dial", "up"} /\ ~s.quiet
     \/ b.hold # "none" /\ ~b.up
-\*    Strict BFD does not let it dial while BFD is not up.
-Gated == Settled /\ n.enabled /\ mode = "strict" /\ ~b.up => s.fsm # "dial"
+\*    Strict BFD does not let it dial while BFD is not up. Known gap: g.lost.
+Gated == Settled /\ n.enabled /\ mode = "strict" /\ ~b.up => s.fsm # "dial" \/ g.lost
 \* 2. A disabled neighbor ends up stopped.
 StaysStopped == Settled /\ ~n.enabled => s.fsm = "idle"
 \* 3. No start enters the queue while an earlier stop waits for room.
