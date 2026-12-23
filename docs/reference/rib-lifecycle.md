@@ -279,14 +279,16 @@ table, and hands updates to each session over a bounded channel.
     deadline. During a first-group build the lane opens only for a single-best
     join still scanning its unpublished table, without a waiting writer or
     retained commands. The scan repairs changes before publication.
-  - **Configurations that keep strict arrival order throughout:** a defined
+  - **Configurations that keep strict arrival order in this lane:** a defined
     conditional advertisement, because one prefix then gates another's
     export; any configured outbound prefix limit, because unrelated prefixes
     then compete for a receiver's capped slots in arrival order; and RFC
     9117 FlowSpec validation, because a rule's feasibility depends on
     covering and more-specific unicast prefixes. The lane also stays closed
     while a planned restart's selection deferral may still hold a family,
-    from before it arms until release finishes. A unicast End-of-RIB can
+    from before it arms until release finishes. This rule covers only the
+    lane for small UPDATEs. What passes a message that waits for a table
+    build has [its own rules](#session-ends). A unicast End-of-RIB can
     remove stale routes without naming them, so the actor checks the sender's
     received routes even when only one family is restarting.
   - **The trade:** the small UPDATEs served between queued departures each
@@ -1424,7 +1426,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   and its `direct` module).
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. Other peers' UPDATEs can install under the old policy
-  between pages. A retained session end still precedes later UPDATEs from
+  between pages, also while a refresh request or another peer's session end
+  waits. A retained session end still precedes later UPDATEs from
   that peer. Retained policy and family changes also keep their place ahead
   of later UPDATEs. Affected neighbor summaries retain their command-entry
   values while unrelated neighbor summaries stay live. A member still in its
@@ -1462,16 +1465,16 @@ changed sessions to the RIB, which moves them by one of three paths.
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  With route-server controls, a changed fallback list sends clients that
-  could be suppressed under either policy to the remaining-members path.
-  A lagging client in that cohort keeps its old policy and pending
-  withdrawals until its own command, even below 10,000 winners.
-  Other clients can still share the winning routes when only the winners
-  carry control tags. An announce-to-none rule can send the whole group
-  back. So can a changed control-tagged or OTC-blocked runner-up. Before
-  building a new table for a controlled group, the RIB takes the individual
-  path if any runner-up carries received standard or large communities,
-  even unrelated ones. This avoids building the table twice on refusal.
+  With route-server controls, a client named by a suppression tag shares
+  the winning routes too, and receives its own correction for each route
+  whose alternative changed. The turn looks up at most as many tagged routes
+  as both tables hold, counted over all clients. Clients past that limit take
+  the remaining-members path; so does a named client that selection deferral
+  holds or that has an exact-export refusal. An announce-to-none tag counts
+  toward every client, so many of them can still send most clients back.
+  Those clients keep their old policy until their own command, even below
+  10,000 winners. An OTC-blocked route, or a policy that replaces a winner
+  with one carrying different control tags, sends the whole group back.
   The shared build is not paged and the clean transition still excludes
   per-client best.
 - **Remaining members, paced by command.** Every other changed member
@@ -1524,6 +1527,11 @@ Route input and timers are admitted between batches, not while a batch
 is being delivered
 (`input_queued_mid_release_precedes_the_last_batch_and_its_marker`, same
 file).
+During delivery the RIB can answer one independent query at each service
+check, such as a peer-group lookup. A queued change or a read waiting
+for a complete view can still hold up later queries. Advertised-route
+pages wait for the batch to finish even when the caller accepts a release
+in progress.
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
@@ -1647,11 +1655,11 @@ remains fails the registration over to the survivor
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
 **Entry into graceful restart.** Entry marks the source's retained unicast
-routes stale in one turn, with a readiness checkpoint per table slot. The
-same turn deletes routes that an earlier restart left stale, unless the ended
-session signaled a graceful end. A stale route only ranks lower than before, so two kinds of prefix keep their
-winner and what every receiver was sent. The RIB neither re-selects them nor
-stages them again:
+routes stale, with a readiness checkpoint per table slot. It also deletes
+routes that an earlier restart left stale, unless the ended session signaled a
+graceful end. A stale route only ranks lower than before, so two kinds of
+prefix keep their winner and what every receiver was sent. The RIB neither
+re-selects them nor stages them again:
 
 - The source has the only path. The stored best route is marked stale where
   it is.
@@ -1662,9 +1670,9 @@ stages them again:
 
 Every other retained prefix is re-selected and distributed: the source's path
 wins but another path exists, or the source has several paths. So are the
-prefixes of routes that entry deleted. All retained unicast prefixes are re-selected while BMP
-Loc-RIB monitoring is on, which reports the winner's staleness, and while a
-selection hold is pending or active for any family. A family that goes
+prefixes of routes that entry deleted. All retained unicast prefixes are
+re-selected while BMP Loc-RIB monitoring is on, which reports the winner's
+staleness, and while a selection hold is pending or active for any family. A family that goes
 straight to long-lived staleness (restart time zero) is selected once, when
 its routes are promoted. Other address families re-select every retained key.
 A prefix that is not re-selected sends no best-changed route event. The FIB
@@ -1674,15 +1682,18 @@ re-selected gets its new verdict when the walk reaches it, as every other
 untouched prefix does.
 
 For a source with at most 1,024 physical unicast slots, all of this happens
-in the turn that marks the routes. A larger table is re-selected by the
-departure job described below, in pages of at most 1,024 paths, and each page
-is delivered before the next is selected. A page takes whole prefixes, so
-one with more paths than that has a page of its own. The prefixes that lost a route come
-first, then the source's table in prefix order. Routes that go straight to
-long-lived staleness take that state, and leave if tagged `NO_LLGR`, in their
-page. The same pages promote a table whose restart timer ends while the
-source is still away. What may run between two pages is listed under *What a
-live departure job holds*. In particular:
+in one turn. For a larger table, that turn only starts the departure job
+described below. The job goes through the source's table in prefix order, in
+pages of at most 1,024 paths. Each page marks its routes stale, deletes the
+ones an earlier restart left, re-selects its prefixes and is delivered before
+the next begins. A page takes whole prefixes, so one with more paths than that
+has a page of its own. No read sees a half-marked table, because reads of the
+family and of the neighbor's state wait for the last page, which also sets
+`bgp_gr_stale_routes`. Routes that go straight to long-lived staleness take
+that state, and leave if tagged `NO_LLGR`, in their page. The same pages
+promote a table whose restart timer ends while the source is still away. What
+may run between two pages is listed under *What a live departure job holds*.
+In particular:
 
 - An UPDATE that shares a prefix with the source's table waits until the job
   ends, also when the page of that prefix is past or keeps its result.
@@ -1705,8 +1716,7 @@ the source has routes of another family or in a unicast family that is not
 retained; conditional advertisement or FlowSpec validation is configured; a
 new session registers before the old one has ended; or the restart timer ends
 after the source has returned. The End-of-RIB sweep of routes that were not
-announced again also runs in one turn, as does the deletion of the earlier
-restart's routes. Tests:
+announced again also runs in one turn. Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
 [pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
 [events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
@@ -1796,6 +1806,23 @@ within 82 ms. These figures cover cleanup only.
 [Teardown implementation](../../crates/rib/src/manager/peer_lifecycle.rs)
 and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-16.md).
 
+A client keeps a record of each route it was refused at export. A departure
+that delivers in pages ends the records of the source's routes. For a client
+with more than 1,024 records, each page looks up its prefixes that have no
+route left, so a route with a backup costs no lookup. The other
+clients' records are read after the last page, up to about 1,024 per turn.
+A page or batch that read records ends its turn, however fast it was.
+The pages look up nothing while a selection hold is active, when the source
+had FlowSpec rules, since a rule without a winner is in no page, or if it
+would cost more than a page allows. The limit is 4,096 lookups per prefix:
+one for each large client and each path ID up to the highest one refused
+since the daemon started. Then each
+turn after the last page reads all records of one large client, and the
+departure counts one `ineligible_shape` unless it already counted a fallback.
+Records of EVPN, BGP-LS, VPN, labeled unicast and RT-Constrain routes end in
+the teardown turn, which reads every client's records if the source had such
+routes.
+
 **Delivery after source loss.** Paged source input also pages delivery. For other sources the actor adds the counts of affected
 unicast prefixes and FlowSpec keys and multiplies by the outbound peer count
 at teardown. When the product exceeds 256 and no other departure is active,
@@ -1832,21 +1859,42 @@ threshold applies to ordinary loss outside graceful restart.
   measurements. A dual-stack route server with export policy remains unmeasured.
   [Checkpoint evidence and convergence receipt](https://github.com/lance0/rustbgpd/pull/3933).
 
-**When the end itself waits.** A paced first-member build can hold a
-session end behind a claimed export-policy change:
+**When the end itself waits.** A paced table build can hold a session end
+or a request to resend a client's table behind an export-policy change:
 
 - A policy change that needs the table under construction is parked until
   the table is ready. A session end for a peer that change names must run
-  after it. The end is kept in an ordered window of at most eight commands
-  and session ends, and runs right after the policy change commits
+  after it, and so must a ROUTE-REFRESH from it or a forced resend to it:
+  the answer has to show the new policy. Each of them is kept in an ordered
+  window of at most eight commands, session ends and resend requests, and
+  runs after the policy change commits
   ([`first_group_order.rs`](../../crates/rib/src/manager/first_group_order.rs)).
-- While it waits, only unicast, labeled-unicast, VPN and EVPN route input
-  from other peers passes it. End-of-RIB, FlowSpec, BGP-LS and
-  RT-Constrain input, operator reads on the primary queue, commands,
-  other session changes and the same peer's later messages all wait for
-  the rest of the build.
-- The queue is held completely, as before, when a ninth command or end
-  arrives or when a stale-route or refresh timer falls due. It is also
+  They also wait there while a reload builds its own table in pages.
+- While a session end waits, unicast, labeled-unicast, VPN and EVPN route
+  input from other peers passes it. So does another peer's IPv4 or IPv6
+  unicast End-of-RIB, unless a planned restart may still defer route
+  selection or a reload is building its own table. FlowSpec, BGP-LS and
+  RT-Constrain input, the End-of-RIB of other families, operator reads on
+  the primary queue, commands, session-up messages and the same peer's
+  later messages all wait for the rest of the build. Another peer's session
+  end or resend request joins the window behind it.
+- While only a resend request waits, the same client's routes and
+  End-of-RIB pass it too, because the answer covers the table at the time
+  it is sent. The client's session end and its other resend requests wait
+  behind it in order. Its refresh boundaries (BoRR and EoRR), a new session
+  and changes to its export settings hold the queue.
+- At an outbound prefix limit, what passes a waiting resend request or
+  session end can also take a free slot first, as if it had arrived first.
+  Which prefix gets the slot can therefore differ. The client never exceeds
+  its limit, and a slot that is still free goes to a blocked prefix.
+- After the commit, resend requests with nothing but session ends behind
+  them go back to the front of the queue. There, refreshes from one update
+  group share one walk of its table, and on a large table a small UPDATE can
+  pass the ones not answered yet. A refresh answered during the build never
+  takes in one that has to wait.
+- The queue is held completely, as before, when a ninth message for the
+  window arrives or when a stale-route or refresh timer falls due. Messages
+  that already wait then run before the expiry. The queue is also
   held from the moment passing input has kept the build's repair log more
   than half full on 64 build turns of one attempt, until the build
   commits (`BEHIND_TURNS_BEFORE_SEAL` in
@@ -1872,6 +1920,7 @@ session end behind a claimed export-policy change:
   (`input_outrunning_the_build_behind_a_retained_session_end_seals_the_lane`
   in
   [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)).
+  The same bound applies when only a resend request waits.
 - While the end waits the peer's routes stay selected and advertised.
   If the caller abandons a queued authoritative replacement for another
   destination before acceptance, the next build turn releases its
@@ -1881,11 +1930,15 @@ session end behind a claimed export-policy change:
 - Tests: `unrelated_update_passes_a_session_end_that_waits_for_the_cold_build`,
   `only_plain_route_input_from_another_peer_passes_a_retained_session_end`
   and `full_window_holds_the_ninth_session_end_at_the_head` in
-  [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs).
-- Not measured: the length of the hold at 400,000 or 1,000,000 routes, or
-  with periodic primary-queue reads (BMP statistics, EVPN dataplane
-  queries) that re-hold the queue. A mass disconnect during a build
-  exceeds the window of eight and holds the queue.
+  [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs),
+  and
+  [`held_input.rs`](../../crates/rib/src/manager/tests/first_group_build/held_input.rs).
+  [A formal model](../../formal/inbound-order/README.md) checks the order.
+- A periodic primary-queue read (BMP statistics, EVPN dataplane queries)
+  still holds the queue behind a waiting session end, and so does a mass
+  disconnect during a build, which exceeds the window of eight. On a loaded
+  lab host with 400,000 routes, a held queue kept an unrelated UPDATE
+  waiting for one to five seconds.
 
 ### What paced source departure and reload builds hold
 
@@ -1899,7 +1952,7 @@ A large source departure or an accepted export-policy reload build splits its wo
 | Accepted reload build | While the job is live |
 | --- | --- |
 | Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
-| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
+| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Up to eight session ends and resend requests wait beside the queue and let UPDATEs pass; the others hold it. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
 
 Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A departure retirement page may also include one private single-best first-group discovery or repair page, which never registers, publishes or starts a replay; per-client-best builds wait for the departure and can be restarted by a large one. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 

@@ -3,6 +3,22 @@
 **Status:** Accepted
 **Date:** 2026-05-26
 
+## Amendment (2026-12-22): verify OTC as a route-server client
+
+Extend the peer comparison (I2 below) to IPv4 and IPv6 unicast received
+with local `role = "route_server_client"`. A transparent route server may
+pass on a member's OTC without checking it. Following
+[draft-ietf-idr-otc-rs-verification-02 §3](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3)
+(work in progress), compare a present OTC with the route server's session
+ASN, not the first AS in `AS_PATH`. A mismatch makes the route ineligible
+and withdraws a previous path for that identity. A matching OTC stays
+intact; I3 still adds a missing OTC. No new setting or capability is needed.
+
+`ingress_rs_mismatch` joins the counter's reason vocabulary and identifies
+the `otc_route_leak` detail in `ListRejectedRoutes`. As for I2, the check
+precedes import policy and a rejected replacement appears as withdrawn in
+the import decision cache. The original decision below describes RFC 9234.
+
 ## Context
 
 Route leaks — Provider/Peer routes mistakenly re-advertised to other

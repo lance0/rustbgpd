@@ -483,8 +483,9 @@ live route out while other routes are deleted. The receipt therefore stays
 until five dumps in a row lack the marker row, each at least 20 seconds after
 the one before. With the 30-second pass this takes about two minutes. The
 daemon then logs a warning and forgets the row without a delete, also if a
-foreign route has taken its place. A withdrawn row that waits for this, or an
-unclaimed one from an earlier run, shows `failed/remove_deferred`. A wanted row
+foreign route has taken its place. A withdrawn row that waits for this shows
+`failed/remove_deferred`, and so does an unclaimed one from an earlier run
+while the dump lacks it. A wanted row
 that is missing is installed again at once, and its receipt stays until the
 kernel accepts it. A missing row leaves the active metric, but keeps its slot
 under the active cap until its receipt is gone. Before each destructive delete batch, it also verifies that the durable receipt still
@@ -1184,7 +1185,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
 | `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
-| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. Import policy changes then run over the kept routes instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
+| `retain_pre_policy` | bool | no | `false` | Keep the IPv4 and IPv6 unicast routes this neighbor sends as import policy receives them, accepted or rejected. While the kept routes are complete, import policy changes run over them instead of asking the neighbor for a route refresh. Costs memory; set a received-prefix limit with it. Applied without a session reset. Outside the v1 inventory. Inherits from the peer-group (see [below](#keep-pre-policy-routes-retain_pre_policy)) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -2132,6 +2133,13 @@ arrive on any interface other than their own. This is not authentication:
 an unauthenticated sender that can observe a session's packets on the same
 segment can still forge that session's state (RFC 5880 §9).
 
+A single-hop session to an IPv4 or global IPv6 address is not tied to an
+interface, although RFC 5881 §3 asks for that. If more than one interface
+reaches the neighbor, BFD can stay `Up` while its packets move to another
+link, so `Up` means that the neighbor answers, not that a particular link
+works. To watch each link on its own, give each one its own subnet and
+neighbor address, or use link-local or interface-only neighbors.
+
 Single-hop sessions use UDP/3784 and require received TTL/Hop-Limit 255.
 Multihop sessions use UDP/4784 and do not enforce a receive minimum TTL. Both
 modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
@@ -2911,14 +2919,77 @@ so an already-withdrawn identity cannot remain stale. All labels are bounded by
 configured family and release reason.
 See [ADR-0024](../adr/0024-graceful-restart.md).
 
+#### Planned-restart wait for returning neighbors
+
+A Graceful Restart helper keeps rustbgpd's routes from before a planned
+restart as stale and removes every one that has not been sent again when
+End-of-RIB arrives (RFC 4724 §4.2). A helper that reconnects before the
+neighbor its routes came from would lose them until that neighbor is back.
+After a planned restart, rustbgpd therefore holds End-of-RIB for a family
+toward helpers until every configured Graceful Restart neighbor of that
+family has returned and sent its own End-of-RIB. This needs no setting.
+
+- **Limits.** A neighbor that has not returned is waited for until 30 seconds
+  after daemon start. One that is back is waited for until its End-of-RIB, at
+  the latest until the restart-marker window ends (the largest
+  `gr_restart_time`, counted from shutdown), so a large table is not cut off.
+  A session that drops before its End-of-RIB counts as missing again; the 30
+  seconds do not start over, and past them the neighbor is no longer waited
+  for.
+- **Per family.** The wait is separate for each family, so with
+  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
+  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
+  from a neighbor that is still missing and is not configured for FlowSpec.
+- **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
+  export policy now denies, stays at the helpers until End-of-RIB. **When one
+  configured Graceful Restart neighbor of the family does not return, that is
+  up to 30 seconds after daemon start, where it used to be about one second,
+  and it happens at every planned restart while that neighbor is down.**
+  Traffic for such a route can be lost for that time. A neighbor that returns
+  but never sends End-of-RIB extends it to the end of the restart-marker
+  window. To avoid the wait for a neighbor that is known to be away, set
+  [`admin_down = true`](#administrative-down-admin_down) or
+  `graceful_restart = false` on it, or delete it, before the restart.
+- **Not waited for.** Dynamic neighbors, neighbors with `admin_down = true` at
+  startup, a neighbor that returns with Restart State set or without Graceful
+  Restart for the family, and one that is deleted during the wait. After a
+  session collision, a neighbor that falls back to its older session is waited
+  for only if it supports enhanced route refresh (RFC 7313), because its
+  End-of-RIB may have been sent already.
+- **Changed during the wait.** The neighbors and families to wait for are
+  fixed at startup. A reload that removes a family from a neighbor ends the
+  wait for that family only once the neighbor returns with the new families;
+  until then it counts as missing, for up to 30 seconds after daemon start. A
+  neighbor or family added by a reload is not waited for.
+- **Disabled during the wait.** Disabling a neighbor does not end the wait for
+  it: it counts as missing until 30 seconds after daemon start.
+- **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
+  that is itself restarting (Restart State) or has no Graceful Restart, and
+  the RT-Constrain family's End-of-RIB, because a neighbor can hold back its
+  VPN routes until it arrives. `/readyz` does not depend on the wait. A cold
+  start has none.
+- **During the wait.** A ROUTE-REFRESH from a helper is kept and answered
+  right after End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4), so the
+  answer can take as long as the wait. Changed routes are still sent
+  meanwhile. Operator outbound replay is refused. A policy reload is applied,
+  but without the pacing that otherwise splits its work for these helpers, so
+  it can take one longer turn. An injected blackhole or FlowSpec rule that is
+  deleted while a helper reconnects is still withdrawn from it, within the
+  limits described [below](#planned-restart-end-of-rib-grace-window). A second
+  planned restart sends no held End-of-RIB.
+- **Log.** Startup logs that End-of-RIB waits. When a limit ends the wait for
+  a neighbor, or its session drops after the 30 seconds and before its
+  End-of-RIB, a WARN line names it in `neighbors`.
+
 #### Planned-restart End-of-RIB grace window
 
 After a planned restart, an injection controller (for example a DDoS detector
 feeding blackholes through `rustbgpd-gobgp-bridge`) re-adds its routes only
 once it notices the restart. Without a window, rustbgpd sends End-of-RIB with
-its initial table, about a second after the session returns. The upstream
-helper then removes every stale route it kept from the previous session, and
-a blackhole stays missing until the controller replays it.
+its initial table, about a second after the session returns, unless it still
+[waits for a neighbor](#planned-restart-wait-for-returning-neighbors). The
+upstream helper then removes every stale route it kept from the previous
+session, and a blackhole stays missing until the controller replays it.
 
 `gr_eor_grace_time` holds End-of-RIB toward one static neighbor (or the static
 members of a peer group) for that many seconds after daemon start:
@@ -2939,8 +3010,7 @@ gr_eor_grace_time = 25   # off by default
   Forwarding State bit clear (configured kernel installers) is flushed by the
   helper as soon as the session returns (RFC 4724 §4.2), so the window cannot
   keep those routes. Neighbors that do not set the key,
-  such as route-reflector clients, get End-of-RIB at once as before (RFC 4724
-  §4.2 has a helper waiting for it).
+  such as route-reflector clients, get no such window.
 - **What is held.** Only the End-of-RIB marker. Route announcements and
   withdrawals keep flowing, so replayed routes reach the helper fresh and
   always arrive before the released marker. Route refresh responses, operator
@@ -3002,23 +3072,23 @@ operator decision.
 
 **A helper that flaps during the hold.** The helper keeps the ended
 session's routes stale until End-of-RIB. While End-of-RIB toward it is held,
-by selection deferral or this grace window, rustbgpd withdraws an RTBH or
-host route deleted since then, but not one whose prefix still has another
-route, local or received from another peer, even if this peer's export
-policy denies it. The helper keeps that RTBH until an ordinary route for the
-prefix is advertised to it at the same key, or until End-of-RIB, whichever
-comes first. An RTBH controller that replaces a blackhole with an ordinary
-route at the same prefix should expect the RTBH to stay while that
-replacement is export-denied, held by selection deferral or an ORF gate, or
-advertised to an Add-Path receiver under a different path ID, and should keep
-`gr_eor_grace_time` short. End-of-RIB is released only when every hold on
-it has ended, and this window and selection deferral are not the only ones:
-for a family the new session negotiated Outbound Route Filtering for, the
-initial End-of-RIB also waits for the table the peer's first ROUTE-REFRESH
-unlocks, for up to 60 seconds after the session comes up, which can
-outlast both. Once released, the marker is still queued behind earlier
-updates to the peer. The end of this window is therefore not a withdrawal
-deadline, and prompt revocation of such an RTBH is not guaranteed. See
+by selection deferral, the wait for returning neighbors or this grace window,
+rustbgpd withdraws an RTBH or host route deleted since then, but not one whose
+prefix still has another route, local or received from another peer, even if
+this peer's export policy denies it. The helper keeps that RTBH until an
+ordinary route for the prefix is advertised to it at the same key, or until
+End-of-RIB, whichever comes first. An RTBH controller that replaces a
+blackhole with an ordinary route at the same prefix should expect the RTBH to
+stay while that replacement is export-denied, held by selection deferral or an
+ORF gate, or advertised to an Add-Path receiver under a different path ID, and
+should keep `gr_eor_grace_time` short. End-of-RIB is released only when every
+hold on it has ended, and those three are not the only ones: for a family the
+new session negotiated Outbound Route Filtering for, the initial End-of-RIB
+also waits for the table the peer's first ROUTE-REFRESH unlocks, for up to 60
+seconds after the session comes up, which can outlast them. Once released, the
+marker is still queued behind earlier updates to the peer. The end of this
+window is therefore not a withdrawal deadline, and prompt revocation of such
+an RTBH is not guaranteed. See
 [Known Issues](known-issues.md#open-issues) for the full scope.
 
 **Restart Time and helper limits.** `--check` rejects a window longer than
@@ -3042,8 +3112,8 @@ local RTBH unicast (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
 FlowSpec rules are exempt. The grace window holds only the End-of-RIB
 marker. `MarkReplayComplete` and
 `gr_eor_replay_owners` release the grace window and never shorten selection
-deferral or other convergence and refresh holds. End-of-RIB leaves only when
-all applicable gates have released.
+deferral, the wait for returning neighbors or other convergence and refresh
+holds. End-of-RIB leaves only when all applicable gates have released.
 
 A reload stores a new `gr_eor_grace_time` for the next planned restart; it
 does not change a window already running. `gr_eor_replay_owners` is read once
@@ -3463,7 +3533,6 @@ without the setting, and a peer that cannot do one refuses the change.
 | The peer's own refresh is running | When it ends |
 | A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
-| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
@@ -3484,12 +3553,14 @@ memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. With
+off frees the kept routes, after any re-evaluation still under way. This is the
+last change the reload makes to the neighbors: if an earlier one fails and the
+reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
 [that setting](#local-re-evaluation-rfc-9324) needs.
 
-That switch checks every kept route once in a single session turn: about 10 ms
-for 400,000 routes and up to about 40 ms for a million.
+In that case, turning `retain_pre_policy` off checks every kept route once in a
+single session turn.
 
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
@@ -3619,8 +3690,16 @@ checked: an incompatible role, an unassigned value (5-255), a wrong length, or
 several Role capabilities with different values are rejected with 2/11
 whether or not `strict_role` is set.
 
+With `role = "route_server_client"` (or `"rs-client"`), rustbgpd rejects
+IPv4 and IPv6 unicast routes whose OTC differs from the route server's
+session ASN. The first AS in the path can be a member's ASN. If OTC is
+missing, rustbgpd adds the server's ASN. This check follows the
+[RS-client draft](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3).
+The separate `route_server_client = true` switch configures the server
+side and does not enable this check.
+
 OTC handling is scoped to unicast. FlowSpec and EVPN route attributes are not
-modified by the v1 implementation. Existing OTC attributes are preserved;
+modified by the v1 implementation. Accepted OTC attributes are preserved;
 rustbgpd only adds OTC when RFC 9234 requires it and the attribute is absent.
 Malformed OTC with reachable unicast announcements is handled as
 treat-as-withdraw: carried routes are removed, withdrawals in the same UPDATE
@@ -4317,6 +4396,8 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | Metric | Description |
 |--------|-------------|
 | `bgp_rpki_vrps{afi="ipv4\|ipv6"}` | Current VRP entries by address family identifier |
+| `bgp_rpki_cache_records{cache,kind}` | Per-cache distinct IPv4 VRPs (`ipv4`), IPv6 VRPs (`ipv6`) and ASPA customers (`aspa`) before merging; removed on flush or expiry |
+| `bgp_rpki_cache_record_drop{cache}` | `1` while the cache remains more than 2% below its [pre-drop record count](operations.md#rpki-cache-loses-records); removed on flush or expiry |
 | `bgp_rpki_cache_effective_expire_seconds{cache}` | Effective expire interval per cache after the two-day maximum and `max_expire_interval` are applied |
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |
@@ -5941,9 +6022,10 @@ reports `owned_route_drifted`, releases ownership, and preserves the live
 kernel row. Linux can leave a live route out of a dump while other routes are
 deleted. If a dump shows another route but not the recorded one, the daemon
 first reads up to two more times, half a second apart. If another writer
-deletes a wanted row, the next reconcile installs it again. While fast route
-changes put that off in a table with `max_routes` or `allowed_peer_groups`,
-status shows `rejected/route_churn_deferred`. The unicast FIB never claims a
+deletes a wanted row, the next reconcile installs it again. Fast route
+changes can put that off in a table with `max_routes`, and so can changing
+peer-group membership in a table with `allowed_peer_groups`. Status then shows
+`rejected/route_churn_deferred`. The unicast FIB never claims a
 route that uses a nexthop object (`nhid`), even when Linux also lists the
 gateway rustbgpd recorded.
 

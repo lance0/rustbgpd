@@ -728,7 +728,7 @@ impl RibManager {
                 break;
             }
             self.parked.peek(&mut self.rx);
-            if !self.first_group_allows_lookahead() {
+            if !self.first_group_allows_lookahead() || !self.parked_head_applies() {
                 break;
             }
             let Some(RibUpdate::RouteRefreshRequest {
@@ -2965,6 +2965,13 @@ impl RibManager {
             })
     }
 
+    /// Whether a resync of `peer` still has to run and will answer its deferred
+    /// refreshes. One that has caught up is dirty only for a family its
+    /// selection gate holds, whose own refreshes wait for that gate apart.
+    fn refresh_rides_resync(&self, peer: PeerId) -> bool {
+        self.dirty_peers.contains(&peer) && !self.selection_partial_caught_up(peer)
+    }
+
     /// Retry the refresh responses of peers no resync owns once their live
     /// whole-table operation has drained and their channel has room. A
     /// response deferred behind a dirty resync rides that resync instead.
@@ -2990,7 +2997,7 @@ impl RibManager {
                 self.pending_refresh.remove(&peer);
                 self.pending_refresh_suppress_eor
                     .retain(|(owed, _)| *owed != peer);
-            } else if !self.dirty_peers.contains(&peer)
+            } else if !self.refresh_rides_resync(peer)
                 && !self.is_initial_member_replay(peer)
                 && !self.outbound_operation_live(peer)
                 && !self.outbound_channel_full(peer)
@@ -3010,7 +3017,7 @@ impl RibManager {
     /// Whether a deferred refresh response waits for the resync timer.
     pub(super) fn deferred_refresh_pending(&self) -> bool {
         self.pending_refresh.keys().any(|peer| {
-            !self.dirty_peers.contains(peer)
+            !self.refresh_rides_resync(*peer)
                 && !self.is_initial_member_replay(*peer)
                 && !self.refresh_waits_for_registration(*peer)
         })

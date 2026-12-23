@@ -322,12 +322,13 @@ resolved.
   route until End-of-RIB.** This applies after a planned restart, when a
   receiver that is a Graceful Restart helper flaps while End-of-RIB toward
   it is held by
-  [selection deferral](configuration.md#graceful-restart-rfc-4724) or the
-  [replay grace window](configuration.md#planned-restart-end-of-rib-grace-window).
+  [selection deferral](configuration.md#graceful-restart-rfc-4724), the
+  [wait for returning neighbors](configuration.md#planned-restart-wait-for-returning-neighbors)
+  or the [replay grace window](configuration.md#planned-restart-end-of-rib-grace-window).
   RFC 4724 §4.2 has the helper keep the ended session's routes stale until
   our End-of-RIB. rustbgpd carries the ended session's RTBH and host
   (deferral-exempt) keys to the next session and, while End-of-RIB toward
-  the helper is held by selection deferral or the replay grace window,
+  the helper is held by one of these three,
   withdraws each one that was deleted and whose prefix has no other route
   if the session can carry the withdrawal.
   It deliberately does not withdraw a deleted RTBH whose prefix still has
@@ -350,8 +351,9 @@ resolved.
   policy, or is still held by selection deferral or by the ORF gate on the
   family's table (below), or, toward an Add-Path receiver, the replacement
   is advertised with a different path ID and the stale RTBH keeps its own.
-  The selection and grace holds on End-of-RIB end at the later of selection
-  release and the end of the grace window. A third hold can outlast both:
+  These holds on End-of-RIB end at the latest of selection release, the end
+  of the wait for returning neighbors and the end of the grace window. A
+  further hold can outlast them:
   when the new session negotiated Outbound Route Filtering (RFC 5291) for
   the family, its initial End-of-RIB also waits for the table that the
   peer's first ROUTE-REFRESH unlocks, for up to 60 seconds after the
@@ -360,7 +362,8 @@ resolved.
   End-of-RIB held until t=70 s. A family whose ROUTE-REFRESH has already
   arrived keeps its End-of-RIB behind that refresh's table, even past the
   60 seconds. No carried key of the family is withdrawn while the ORF gate
-  holds its table, or after selection and grace have both ended, so in
+  holds its table, or after selection, the wait for neighbors and grace
+  have all ended, so in
   that tail a deleted RTBH not yet withdrawn stays until End-of-RIB. The end
   of a hold is not transmission: the released End-of-RIB is queued behind
   earlier updates to the peer, and a full outbound queue, a pending resync
@@ -378,6 +381,12 @@ resolved.
   withdrawn or replaced keys per peer or update group; keys past that limit are
   not recorded, so a deleted RTBH among them stays at the helper until
   its family's End-of-RIB. IPv4 and IPv6 share the per-helper allowance.
+  A large recheck or cleanup takes several turns. All helpers share a
+  budget of 1,024 keys per turn. Other neighbors' updates can run between
+  pages. If the hold ends first, End-of-RIB clears any stale rows still
+  waiting for withdrawal. A shutdown while these turns are still running drops
+  the withdrawals not sent yet: the client keeps those rows stale until the
+  next process sends End-of-RIB.
   Injected FlowSpec rules use the same tracking and allowance. A deleted or
   expired rule is withdrawn even when a received rule has the same match: the
   received rule then follows at selection release, as for a client that

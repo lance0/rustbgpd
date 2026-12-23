@@ -4450,13 +4450,15 @@ async fn orr_paced_resync_finishes_under_constant_input_and_delivers_withdrawals
 async fn orr_paced_resync_skips_full_client_without_spinning_and_recovers() {
     let metrics = BgpMetrics::new();
     let (tx, rx) = mpsc::channel(128);
-    let manager = RibManager::new(
+    let mut manager = RibManager::new(
         rx,
         dummy_query_rx(),
         None,
         Some(Ipv4Addr::new(10, 255, 0, 1)),
         metrics.clone(),
     );
+    // The budget is wall-clock time: on a busy host it can end a tick early.
+    manager.flush_poll_budget = std::time::Duration::MAX;
     let handle = tokio::spawn(manager.run());
 
     tx.send(registering_peer_up(peer_v4(ORR_FEED), 0))

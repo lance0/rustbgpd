@@ -124,6 +124,10 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   update-groups: the filter is route-granular at emit (ADR-0101 Decision 3),
   so only routes carrying a control-form community pay per-target divergence
   while untagged routes share staging and encoding fleet-wide.
+- The [Lean control community model](../../formal/rs-control/README.md) states
+  the matrix and the ladder and proves, for example, that "announce to no one
+  except X" reaches exactly X. A set of its cases runs through the RIB in the
+  ordinary tests.
 
 ---
 
@@ -260,6 +264,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   `remote_role="unrecognized"` and the warning log carries the first raw value
   as `remote_role_raw`, for example `[7]`. `remote_role="none"` means the OPEN
   carried no Role capability, as with an absent Role under `strict_role`.
+- With local `role = "route_server_client"`, rustbgpd also implements
+  [draft-ietf-idr-otc-rs-verification-02 §3](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3)
+  (work in progress). A present OTC must match the route server's ASN
+  from the session, even if the server advertises no Role and the path
+  starts with a member's ASN. A mismatch withdraws any previous route
+  for that prefix and path ID without resetting the session. RFC 9234
+  §5 still supplies the server's ASN when OTC is absent.
 - The configured local Role is session-stamped into the RIB before `PeerUp`,
   so the first Adj-RIB-Out build and every subsequent export use the same
   RFC 9234 relationship semantics. Update-group identity includes that role;
@@ -1386,6 +1397,21 @@ gates. See
 [Injected FlowSpec During Selection Deferral](#injected-flowspec-during-selection-deferral)
 and [Injected Unicast During Selection Deferral](#injected-unicast-during-selection-deferral).
 
+Selection does not wait for a neighbor that has not returned, but End-of-RIB
+does. RFC 4724 §4.1 lets the restarting speaker complete its initial update
+for a family once its peers have sent End-of-RIB; with a source still away,
+that update is not complete, and §4.2 has the helper remove what it is
+missing. After a planned restart, End-of-RIB for a family toward helpers
+[waits](configuration.md#planned-restart-wait-for-returning-neighbors) until
+every configured Graceful Restart neighbor of the family has sent its own: 30
+seconds from process start for one without a session, the marker deadline for
+one with a session. Routes and withdrawals do not wait. End-of-RIB
+toward a receiver with Restart State does not wait for missing sources,
+because that receiver's own selection waits for it (§4.1), and neither does
+the RT-Constrain End-of-RIB, because it can gate a peer's VPN routes (RFC 4684
+§6). Every other hold on End-of-RIB still applies to both. A ROUTE-REFRESH
+from a helper is answered after the held End-of-RIB (RFC 7313 §4).
+
 RFC 4724 has the restarting speaker send End-of-RIB once its initial update is
 complete. With the opt-in
 [`gr_eor_grace_time`](configuration.md#planned-restart-end-of-rib-grace-window),
@@ -1528,8 +1554,9 @@ that negotiated RT-Constrain with an empty membership and is not itself
 restarting, the VPN and EVPN markers wait for the peer's RT-Constrain
 End-of-RIB for up to 60 seconds; see
 [RFC 4684](#rfc-4684--rt-constrain-membership-matching). After a planned
-restart, a neighbor with `gr_eor_grace_time` gets its markers when that window
-ends (see §4.1 above).
+restart, a helper gets a family's marker once the configured Graceful Restart
+neighbors have returned and sent theirs, and one with `gr_eor_grace_time` not
+before that window ends (see §4.1 above).
 
 ### Metrics
 

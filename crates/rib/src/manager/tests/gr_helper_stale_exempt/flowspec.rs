@@ -9,6 +9,7 @@ use crate::route::{FlowSpecKey, FlowSpecRoute};
 
 mod held_export;
 mod held_learned;
+mod pages;
 
 const SESSION: u64 = 82;
 
@@ -665,34 +666,43 @@ async fn denied_flowspec_rule_leaves_the_returning_helper_at_once() {
     }
 }
 
-/// The End-of-RIB grace window needs no selection hold and no other client.
+/// The End-of-RIB grace window, and the wait for a neighbor that has not
+/// returned, need no selection hold and no other client.
 #[tokio::test(start_paused = true)]
 async fn removed_flowspec_rule_leaves_a_returning_helper_inside_grace() {
-    for leased in [false, true] {
+    for (leased, sources) in [(false, false), (true, false), (false, true), (true, true)] {
         let case = Case { leased, ..PLAIN };
         let family = rule(case, 1, crate::PeerId::LOCAL).family();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
-        let mut manager = RibManager::new(
+        let manager = RibManager::new(
             mpsc::channel(8).1,
             dummy_query_rx(),
             None,
             None,
             BgpMetrics::new(),
-        )
-        .with_eor_grace(crate::EorGraceConfig {
-            peers: vec![crate::EorGracePeerConfig {
-                peer: peer_v4(OBSERVER).into(),
-                deadline,
+        );
+        let mut manager = if sources {
+            let source = SelectionDeferralWaiterConfig {
+                peer: peer_v4(WAITER).into(),
                 families: vec![family],
-            }],
-            replay_owners: vec![],
-        });
+            };
+            manager.with_eor_source_wait([source], tokio::time::Instant::now(), deadline)
+        } else {
+            manager.with_eor_grace(crate::EorGraceConfig {
+                peers: vec![crate::EorGracePeerConfig {
+                    peer: peer_v4(OBSERVER).into(),
+                    deadline,
+                    families: vec![family],
+                }],
+                replay_owners: vec![],
+            })
+        };
         let (mut rx, mut rules, live, _tx) = only_client_flap(&mut manager, case, vec![]).await;
         let markers = settle(&mut manager, &mut rx, &mut rules, family, &live);
         assert_eq!(markers, 0, "the End-of-RIB is held");
         let sent = Rules::from([(live[0].clone(), (crate::PeerId::LOCAL, false))]);
         assert_eq!(rules, sent, "leased {leased}");
-        manager.expire_eor_grace(deadline);
+        manager.expire_eor_holds(deadline);
         let markers = settle(&mut manager, &mut rx, &mut rules, family, &live);
         assert_eq!((markers, &rules), (1, &sent), "leased {leased}");
         assert!(manager.helper_stale_exempt.is_empty());
@@ -843,13 +853,28 @@ async fn caught_up_client_without_the_family_gets_no_flowspec_withdrawal() {
 
 /// A scoped IPv4 session without Extended Next Hop cannot encode even
 /// withdrawals. Keep the key for a capable reconnect inside the same hold.
-#[test]
-fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+fn withheld_ipv4_withdrawal(awaited: bool) {
     const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
-    let mut manager = holding_manager(FAMILY);
+    let mut manager = if awaited {
+        let start = tokio::time::Instant::now();
+        let missing = SelectionDeferralWaiterConfig {
+            peer: peer_v4(WAITER).into(),
+            families: vec![FAMILY],
+        };
+        RibManager::new(
+            mpsc::channel(8).1,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(10, 255, 0, 254)),
+            BgpMetrics::new(),
+        )
+        .with_eor_source_wait([missing], start, start + Duration::from_secs(60))
+    } else {
+        holding_manager(FAMILY)
+    };
     let (_old_tx, mut old_rx, _) =
         connect_with(&mut manager, SESSION, &[FAMILY], false, true, None);
-    let _waiter = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
+    let _waiter = (!awaited).then(|| connect_waiter_for(&mut manager, WAITER, &[FAMILY]));
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 12), 32);
     let key = (Prefix::V4(prefix), 0);
     let mut rib = PeerRib::new();
@@ -879,7 +904,13 @@ fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
         connect_with(&mut manager, SESSION + 2, &[FAMILY], false, true, None);
     manager.resync_dirty_peers_bounded();
     assert_eq!(count_withdrawals(&mut new_rx, &mut rib, key), (1, 0));
-    assert!(manager.selection_deferred(FAMILY));
+    assert!(manager.eor_withheld(peer_v4(OBSERVER), FAMILY));
+}
+
+#[test]
+fn withheld_ipv4_withdrawal_waits_for_a_capable_session() {
+    withheld_ipv4_withdrawal(false);
+    withheld_ipv4_withdrawal(true);
 }
 
 /// A family that is negotiated but withheld from export, as IPv6 without a

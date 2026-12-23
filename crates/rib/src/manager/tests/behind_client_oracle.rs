@@ -43,6 +43,8 @@ use crate::update::{
     PeerExportPolicyReplacement,
 };
 
+mod restart_histories;
+
 const RS_ASN: u32 = 65_000;
 /// Peers `0..CLIENTS` are the clients; the last two only supply routes.
 const CLIENTS: usize = 4;
