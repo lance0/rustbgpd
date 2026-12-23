@@ -19,7 +19,7 @@ use rustbgpd_transport::{LinkSnapshot, LinkStateFeed, PeerCommand};
 use tokio::sync::{mpsc, watch};
 use tracing::debug;
 
-use super::{ManagedPeerState, PeerManager};
+use super::{ManagedPeerState, PeerKey, PeerManager};
 
 const LINK_CHECK_RETRY: Duration = Duration::from_millis(100);
 /// How often an unacknowledged link-local BFD scope move is re-attempted.
@@ -177,6 +177,20 @@ impl PeerManager {
                 )
         });
         self.schedule_link_check_retry();
+    }
+
+    /// Ask the session of `peer` to check at the next retry. Checks skip a
+    /// disabled peer, so one enabled again without a restart can have missed
+    /// a link change.
+    pub(super) fn owe_link_check(&mut self, peer: &PeerKey) {
+        if let Some(managed) = self.peers.get(peer) {
+            self.link_check
+                .pending
+                .insert(managed.session_id(), managed.handle().commands_sender());
+        }
+        if self.link_check.retry_at.is_none() {
+            self.schedule_link_check_retry();
+        }
     }
 
     /// Every eligible session, collision candidates included.

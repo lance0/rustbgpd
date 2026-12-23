@@ -1048,3 +1048,66 @@ async fn undone_reload_keeps_a_session_busy_for_700_ms_established() {
         d.rib_task.abort();
     }
 }
+
+/// BFD fails while the session's queue is full, so its stop waits for a
+/// retry. An undone reload that had disabled the neighbor must still end it.
+#[tokio::test]
+async fn undone_reload_keeps_the_stop_that_bfd_still_owes_a_busy_session() {
+    let mut ended = Vec::new();
+    for strict in [false, true] {
+        for reload in [false, true] {
+            let mut d = dialing_with_restart(1).await;
+            let (desired, _view) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+            let (_, states) = crate::bfd_runtime::state_change_channel();
+            let params = crate::peer_manager::tests::bfd::bfd_params(SOURCE, strict);
+            d.mgr = d
+                .mgr
+                .with_bfd_coupling(desired, states, HashMap::from([(SOURCE, params)]));
+            bfd_up(&mut d.mgr).await;
+            let slots = d
+                .commands
+                .reserve_many(d.commands.max_capacity())
+                .await
+                .unwrap();
+            let revision = d.mgr.bfd_coupling.as_ref().unwrap().configured[&SOURCE].revision;
+            let ack = crate::bfd_runtime::BfdStateChange {
+                revision,
+                ..crate::peer_manager::tests::bfd::down_ack(SOURCE)
+            };
+            let failure = crate::bfd_runtime::BfdStateChange {
+                previous: Some(rustbgpd_bfd::SessionState::Up),
+                diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
+                ..ack.clone()
+            };
+            d.mgr.handle_bfd_state_change(failure).await;
+            assert!(d.mgr.bfd_retry_deadline().is_some(), "the stop waits");
+            if reload {
+                d.mgr.inject_hot_update_refusals.insert(key(LAST));
+                undone_reload(&mut d.mgr, |next| {
+                    next.neighbors.all_mut().last().unwrap().description = Some("edited".into());
+                })
+                .await;
+                assert!(d.mgr.peers[&key(SOURCE)].enabled);
+            }
+            // The unchanged BFD session reports its level again.
+            d.mgr.handle_bfd_state_change(ack).await;
+            assert!(d.mgr.bfd_withholding(&SOURCE));
+            drop(slots);
+            d.mgr.retry_bfd_commands(None);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let info = d.mgr.get_peer_info(&key(SOURCE)).await.unwrap();
+            ended.push((strict, reload, info.state != SessionState::Established));
+            d.rib_task.abort();
+        }
+    }
+    assert_eq!(
+        ended,
+        [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true)
+        ],
+        "strict, undone reload, session ended"
+    );
+}

@@ -4593,13 +4593,14 @@ impl PeerManager {
                     && source == EnableSource::Rollback
                     && error.is_cancelled()
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             match commands {
                 Some(commands) => (commands.send(PeerCommand::Start).await)
+                    .map(|()| false)
                     .map_err(|_| PeerCommandError::SessionExited),
-                None => Ok(()),
+                None => Ok(false),
             }
         };
         let started = self
@@ -4612,18 +4613,18 @@ impl PeerManager {
         if let Some(late) = self.peers.late_stop_mut(&peer) {
             *late = late_stop.filter(|stop| !stop.is_finished());
         }
-        match started {
-            Ok(()) => {}
+        let retracted = match started {
+            Ok(retracted) => retracted,
             // An interface-only neighbor's stopped peer has no task to
             // start: the session that replaces it, at a new binding or
             // from an inbound connection, takes the enabled state.
-            Err(PeerCommandError::SessionExited) if stopped => {}
+            Err(PeerCommandError::SessionExited) if stopped => false,
             Err(e) => {
                 return Err(PeerLifecycleError::Internal(format!(
                     "failed to start peer: {e}"
                 )));
             }
-        }
+        };
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
@@ -4642,6 +4643,11 @@ impl PeerManager {
             SessionLifecycleEventType::PeerEnabled,
             format!("peer {address} enabled"),
         );
+        if retracted {
+            // The session never stopped, so a stop from elsewhere is still
+            // owed. BFD keeps its own retry (`set_bfd_peer_disabled`).
+            self.owe_link_check(&peer);
+        }
         // Re-arm this peer's BFD session in the desired set.
         self.set_bfd_peer_disabled(address, false);
         if withhold {
