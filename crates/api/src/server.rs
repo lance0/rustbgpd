@@ -2118,7 +2118,9 @@ async fn run_tcp_listener(
         audit_context.with_dynamic_bearer(credential_store.clone(), credential_index);
     let interceptor = AuthInterceptor::new(credential_store.clone(), credential_index);
     let builder = grpc_server();
-    let mut builder = builder.layer(GrpcAuthzLayer::new(audit_context, metrics.clone()));
+    let mut builder = builder.layer(
+        GrpcAuthzLayer::new(audit_context, metrics.clone()).with_startup_gate(daemon_gate.clone()),
+    );
     let handshake_metrics = metrics.clone();
     let unusable_after = resolve_test_grpc_tcp_listener_unusable_after();
     let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&tcp_listener);
@@ -2627,7 +2629,10 @@ async fn run_uds_listener(
 
     let (accept_ended_tx, accept_ended_rx) = oneshot::channel();
     let serve = grpc_server()
-        .layer(GrpcAuthzLayer::new(audit_context, metrics.clone()))
+        .layer(
+            GrpcAuthzLayer::new(audit_context, metrics.clone())
+                .with_startup_gate(daemon_gate.clone()),
+        )
         .add_routes(routes.routes())
         .serve_with_incoming_shutdown(
             report_accept_end(

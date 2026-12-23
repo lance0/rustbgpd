@@ -951,3 +951,55 @@ fn withheld_family_still_withdraws_a_deleted_rtbh_from_a_returning_helper() {
     assert!(!rib.contains_key(&key), "{rib:?}");
     assert!(manager.helper_stale_exempt.is_empty());
 }
+
+/// A refresh and a new session must both export the winning learned rule,
+/// not the injected rule with the same key.
+#[test]
+fn masked_local_rule_lifecycle_matches_steady_state() {
+    for afi in [Afi::Ipv4, Afi::Ipv6] {
+        for grouped in [false, true] {
+            let case = Case {
+                afi,
+                grouped,
+                ..PLAIN
+            };
+            let family = (afi, Safi::FlowSpec);
+            let mut manager = holding_manager(family);
+            let _source = connect_waiter_for(&mut manager, SOURCE, &[family]);
+            let (_, mut rx, _) = connect(&mut manager, SESSION, family, grouped, false);
+            let mut learned = rule(case, 1, peer_v4(SOURCE));
+            learned.attributes = AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::LocalPref(300),
+            ]);
+            let expected = Rules::from([(learned.selection_key(), (peer_v4(SOURCE), false))]);
+            learn(&mut manager, vec![learned]);
+            let mut rules = Rules::new();
+            read(&mut rx, &mut rules, family, &[]);
+            assert_eq!(rules, expected);
+            inject(&mut manager, rule(case, 1, crate::PeerId::LOCAL));
+            assert!(rx.try_recv().is_err(), "masked injection sends nothing");
+
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                queued: Arc::default(),
+                peer: peer_v4(OBSERVER),
+                session_id: SESSION,
+                afi,
+                safi: Safi::FlowSpec,
+            });
+            rules.clear();
+            assert_eq!(read(&mut rx, &mut rules, family, &[]), 1);
+            assert_eq!(rules, expected, "refresh: {case:?}");
+
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(OBSERVER),
+                session_id: SESSION,
+            });
+            let (_, mut rx, _) = connect(&mut manager, SESSION + 1, family, grouped, false);
+            rules.clear();
+            assert_eq!(read(&mut rx, &mut rules, family, &[]), 1);
+            assert_eq!(rules, expected, "reconnect: {case:?}");
+        }
+    }
+}

@@ -4954,6 +4954,20 @@ mod tests {
             vrp_rx.try_recv().is_err(),
             "the v1 refusal flushed held v2 data"
         );
+        write_pdus_version(
+            &mut v1,
+            &host_prefixes_and_end_of_data(1, &[1]),
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+        assert_eq!(
+            vrp_rx.recv().await.unwrap(),
+            VrpUpdate::FullTable {
+                server: addr,
+                entries: vec![host_entry_32(1)],
+                aspa_records: vec![],
+            }
+        );
 
         client_handle.abort();
         let _ = client_handle.await;
@@ -7667,6 +7681,11 @@ mod tests {
             &[
                 RtrPdu::CacheResponse { session_id: 7 },
                 host_prefix(1, 10),
+                RtrPdu::Aspa {
+                    flags: 1,
+                    customer_asn: 65_010,
+                    provider_asns: vec![65_020],
+                },
                 RtrPdu::CacheReset,
                 host_prefix(1, 11),
             ],
@@ -7674,6 +7693,10 @@ mod tests {
         .await;
 
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
+        assert!(
+            vrp_rx.try_recv().is_err(),
+            "partial response or Cache Reset published a table"
+        );
         write_pdus(
             &mut stream,
             &[

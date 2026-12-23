@@ -581,6 +581,21 @@ impl HeldState {
         }
         self.adopted_admin_down = down;
     }
+
+    fn latched(&self) -> bool {
+        let crashes = self.crashes.as_ref();
+        self.latch.is_some() || crashes.is_some_and(super::notifications::SessionCrashes::latched)
+    }
+}
+
+/// Whether a neighbor configured `admin_down` or not is enabled at its next
+/// endpoint, apart from the latches it carries there. A changed `admin_down`
+/// takes effect; an unchanged one keeps the operator's toggle.
+fn enabled_at_next_bind(held: Option<&HeldState>, admin_down: bool) -> bool {
+    match held {
+        Some(held) if held.config_admin_down == admin_down => held.enabled,
+        _ => !admin_down,
+    }
 }
 
 impl Unnumbered {
@@ -1224,8 +1239,9 @@ impl PeerManager {
                         NeighborDiscoveryState::AwaitingDiscovery
                     }
                 };
-                let enabled = resolved.admin_down.is_none()
-                    && port.held.as_ref().is_none_or(|held| held.enabled);
+                let held = port.held.as_ref();
+                let enabled = enabled_at_next_bind(held, resolved.admin_down.is_some())
+                    && !held.is_some_and(HeldState::latched);
                 let mut info = super::snapshot::unbound_interface_only_info(
                     name,
                     &resolved,
@@ -3378,13 +3394,7 @@ impl PeerManager {
         // keeps the new peer down until its restart deadline or an enable.
         let held = self.port_mut(name).held.take();
         let graceful_shutdown = std::mem::take(&mut self.port_mut(name).graceful_shutdown);
-        // A changed configured admin state takes effect; an unchanged one
-        // keeps the operator's toggle. The max-prefix latch is separate.
-        let next_down = config.admin_down.is_some();
-        let enabled = match &held {
-            Some(held) if held.config_admin_down == next_down => held.enabled,
-            _ => !next_down,
-        };
+        let enabled = enabled_at_next_bind(held.as_ref(), config.admin_down.is_some());
         let mut carried_latch = false;
         if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
             self.max_prefix_latches.insert(key.clone(), latch);
