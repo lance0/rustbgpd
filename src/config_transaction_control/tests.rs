@@ -6756,12 +6756,56 @@ struct ConfirmedImportEdit {
     acks: crate::peer_manager::test_support::EstablishedPolicyPeerAcks,
     previous_toml: String,
     metrics: BgpMetrics,
+    policy_timestamp_before_commit: i64,
 }
 
 async fn confirmed_import_edit(
     confirm_timeout_seconds: u32,
     lose_route_refresh: bool,
     intercept_restore: bool,
+) -> ConfirmedImportEdit {
+    confirmed_import_edit_inner(
+        confirm_timeout_seconds,
+        lose_route_refresh,
+        intercept_restore,
+        false,
+    )
+    .await
+}
+
+async fn confirmed_import_edit_after_clock_tick(
+    confirm_timeout_seconds: u32,
+    lose_route_refresh: bool,
+    intercept_restore: bool,
+) -> ConfirmedImportEdit {
+    confirmed_import_edit_inner(
+        confirm_timeout_seconds,
+        lose_route_refresh,
+        intercept_restore,
+        true,
+    )
+    .await
+}
+
+async fn wait_for_next_unix_second(after: i64) {
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            .cast_signed();
+        if now > after {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn confirmed_import_edit_inner(
+    confirm_timeout_seconds: u32,
+    lose_route_refresh: bool,
+    intercept_restore: bool,
+    wait_for_next_second: bool,
 ) -> ConfirmedImportEdit {
     let previous_toml = live_policy_toml("permit");
     let candidate_toml = live_policy_toml("deny");
@@ -6829,6 +6873,10 @@ async fn confirmed_import_edit(
         metrics.clone(),
     )
     .with_preloaded_planner(internal_tx);
+    let policy_timestamp_before_commit = metrics.policy_generation_loaded_timestamp_seconds();
+    if wait_for_next_second {
+        wait_for_next_unix_second(policy_timestamp_before_commit).await;
+    }
     let applied = controller
         .clone()
         .apply(proto::ApplyConfigTransactionRequest {
@@ -6847,6 +6895,7 @@ async fn confirmed_import_edit(
         acks,
         previous_toml,
         metrics,
+        policy_timestamp_before_commit,
     };
     assert_eq!(edit.installed_actions(), vec![Some(PolicyAction::Deny)]);
     edit
@@ -14956,10 +15005,12 @@ async fn error_means_unchanged_failed_transaction_freezes_policy_generation_time
 
 #[tokio::test]
 async fn error_means_unchanged_successful_transaction_stamps_policy_generation() {
-    let edit = confirmed_import_edit(60, false, false).await;
+    let edit = confirmed_import_edit_after_clock_tick(60, false, false).await;
+    assert!(edit.policy_timestamp_before_commit > 0);
     assert!(
-        edit.metrics.policy_generation_loaded_timestamp_seconds() > 0,
-        "a successful config transaction must stamp the accepted policy generation at commit"
+        edit.metrics.policy_generation_loaded_timestamp_seconds()
+            > edit.policy_timestamp_before_commit,
+        "a successful config transaction must advance the accepted policy generation at commit"
     );
 }
 

@@ -4590,8 +4590,7 @@ impl PeerManager {
             Some(Err(_)) => (
                 false,
                 Some(PeerLifecycleError::Internal(format!(
-                    "failed to stop peer: {}",
-                    PeerCommandError::SessionExited
+                    "peer {peer} is disabled, but its session had already ended"
                 ))),
             ),
             None => {

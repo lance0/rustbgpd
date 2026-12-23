@@ -1773,13 +1773,13 @@ async fn disable_with_exited_session_records_peer_disabled() {
         .disable_peer(key(addr), None)
         .await
         .expect_err("the session stop cannot be delivered after the task exited");
-    assert!(
-        matches!(
-            error,
-            rustbgpd_api::peer_types::PeerLifecycleError::Internal(_)
+    match error {
+        rustbgpd_api::peer_types::PeerLifecycleError::Internal(message) => assert_eq!(
+            message, "peer 10.0.0.2 is disabled, but its session had already ended",
+            "the disable failure names the disabled peer"
         ),
-        "{error:?}"
-    );
+        other => panic!("expected an internal disable failure, got {other:?}"),
+    }
     assert!(!mgr.peers[&key(addr)].enabled);
     let events = super::query_session_event_history(
         &mgr,
