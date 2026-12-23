@@ -323,6 +323,26 @@ fn tls_handshake_failure_reason(error: &std::io::Error) -> GrpcTlsHandshakeFailu
     }
 }
 
+/// Turn one accepted socket into a gRPC transport, after the TLS handshake if
+/// the listener has one.
+async fn admit_tcp(
+    stream: tokio::net::TcpStream,
+    tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    metrics: &BgpMetrics,
+    warning_seconds: u32,
+) -> Option<RustbgpdTcpStream> {
+    // tonic applies its `tcp_nodelay` setting only to sockets it accepts
+    // itself. Otherwise the last small write of a response waits for the
+    // client's delayed ACK, about 40 ms.
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "failed to set TCP_NODELAY on an accepted gRPC connection");
+    }
+    match tls {
+        Some(tls) => accept_tls(stream, tls, metrics, warning_seconds).await,
+        None => Some(RustbgpdTcpStream::new(stream)),
+    }
+}
+
 async fn accept_tls(
     stream: tokio::net::TcpStream,
     tls: Arc<tokio_rustls::rustls::ServerConfig>,
@@ -2147,13 +2167,10 @@ async fn run_tcp_listener(
                 Ok(stream) => stream,
                 Err(error) => return Some(Err(error)),
             };
-            if let Some(tls) = generation.listener(credential_index).tls.clone() {
-                accept_tls(stream, tls, &metrics, tls_expiry_warning_seconds)
-                    .await
-                    .map(Ok)
-            } else {
-                Some(Ok(RustbgpdTcpStream::new(stream)))
-            }
+            let tls = generation.listener(credential_index).tls.clone();
+            admit_tcp(stream, tls, &metrics, tls_expiry_warning_seconds)
+                .await
+                .map(Ok)
         }
     });
     let incoming = bounded_handshakes(incoming);
@@ -4384,6 +4401,36 @@ mod tests {
                 tls_handshake_failure_reason(&std::io::Error::other("arbitrary transport error")),
                 Reason::IoError
             );
+        }
+
+        #[tokio::test]
+        async fn accepted_plain_and_tls_sockets_have_tcp_nodelay() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ca_cert, issuer) = ca("trusted CA");
+            let tls = server_config(&ca_cert, &issuer);
+            let identity = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth, None);
+            let mut roots = RootCertStore::empty();
+            roots.add(ca_cert.der().clone()).unwrap();
+            let config = client_config(roots, Some(&identity), &rustls::version::TLS13);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let metrics = BgpMetrics::new();
+
+            let (plain_client, accepted) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _plain_client = plain_client.unwrap();
+            let stream = accepted.unwrap().0;
+            // The kernel default, so the assertions below see our setting.
+            assert!(!stream.nodelay().unwrap());
+            let plain = admit_tcp(stream, None, &metrics, 0).await.unwrap();
+            assert!(plain.nodelay().unwrap());
+
+            let (tls_client, encrypted) = tokio::join!(connect(addr, config), async {
+                let stream = listener.accept().await.unwrap().0;
+                admit_tcp(stream, Some(tls), &metrics, 0).await
+            });
+            let _tls_client = tls_client.unwrap();
+            assert!(encrypted.unwrap().nodelay().unwrap());
         }
 
         #[tokio::test]
