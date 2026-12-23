@@ -499,12 +499,30 @@ struct HeldState {
     /// keeps the operator's toggle only while this is unchanged, as
     /// `lifecycle::config_admin_enable` does for a static neighbor.
     config_admin_down: bool,
+    /// The `admin_down` last adopted, which can change more than once before
+    /// the next endpoint.
+    adopted_admin_down: bool,
     max_prefix_restart_seconds: Option<u32>,
     latch: Option<super::MaxPrefixLatch>,
     /// The neighbor's session-task crashes, latched or not, carried to its
     /// next endpoint like the max-prefix latch.
     crashes: Option<super::notifications::SessionCrashes>,
     counters: rustbgpd_transport::NeighborCounters,
+}
+
+impl HeldState {
+    /// Note an adopted `admin_down`. Setting it cancels the neighbor's
+    /// automatic restart, for good: clearing it later revives nothing. It also
+    /// ends an operator's enable of an earlier `admin_down`.
+    fn follow_admin_down(&mut self, down: bool) {
+        if down && !self.adopted_admin_down {
+            self.enabled &= !self.config_admin_down;
+            if let Some(latch) = &mut self.latch {
+                latch.deadline = None;
+            }
+        }
+        self.adopted_admin_down = down;
+    }
 }
 
 impl Unnumbered {
@@ -1644,20 +1662,20 @@ impl PeerManager {
             .map(|unnumbered| unnumbered.ports.keys().cloned().collect())
             .unwrap_or_default();
         for name in &existing {
-            if configured.contains_key(name)
-                && self.port_mut(name).bfd_removal_unsettled
-                && !self.settle_port_bfd_removal(name).await
-            {
+            let Some(settings) = configured.get(name) else {
+                self.remove_port(name).await;
                 continue;
+            };
+            // An unconfirmed BFD removal holds back the rebind, but not the
+            // edits that the held state follows. The rebind goes first: the
+            // next binding may come much later than this one's end.
+            if !self.port_mut(name).bfd_removal_unsettled
+                || self.settle_port_bfd_removal(name).await
+            {
+                self.rebind_reconfigured_port(name, settings.as_ref()).await;
             }
-            match configured.get(name) {
-                None => self.remove_port(name).await,
-                Some(settings) => {
-                    if let Some(settings) = settings {
-                        self.sync_interface_restart_policy(name, settings.2);
-                    }
-                    self.rebind_reconfigured_port(name, settings.as_ref()).await;
-                }
+            if let Some(settings) = settings {
+                self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
             }
         }
         self.remove_stale_gtsm_selectors();
@@ -1703,9 +1721,14 @@ impl PeerManager {
         }
     }
 
-    /// Duration edits take effect when configuration is adopted, even when
-    /// the next binding arrives much later.
-    fn sync_interface_restart_policy(&mut self, name: &str, restart_seconds: Option<u32>) {
+    /// Duration and `admin_down` edits take effect when configuration is
+    /// adopted, even when the next binding arrives much later.
+    fn sync_interface_restart_policy(
+        &mut self,
+        name: &str,
+        admin_down: bool,
+        restart_seconds: Option<u32>,
+    ) {
         let bound = self.port_mut(name).bound.clone();
         if let Some(key) = bound {
             if self
@@ -1719,6 +1742,7 @@ impl PeerManager {
                 }
             }
         } else if let Some(mut held) = self.port_mut(name).held.take() {
+            held.follow_admin_down(admin_down);
             if held.max_prefix_restart_seconds != restart_seconds {
                 if let Some(latch) = &mut held.latch {
                     let generation = self.allocate_max_prefix_latch_generation();
@@ -2372,12 +2396,12 @@ impl PeerManager {
             .peers
             .get(key)
             .is_some_and(|managed| managed.advertise_graceful_shutdown);
+        let config_admin_down =
+            (self.peers.get(key)).is_some_and(|managed| managed.admin_down.is_some());
         let held = HeldState {
             enabled: self.peers.get(key).is_none_or(|managed| managed.enabled),
-            config_admin_down: self
-                .peers
-                .get(key)
-                .is_some_and(|managed| managed.admin_down.is_some()),
+            config_admin_down,
+            adopted_admin_down: config_admin_down,
             max_prefix_restart_seconds: self
                 .peers
                 .get(key)

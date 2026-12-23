@@ -1196,6 +1196,11 @@ impl RibManager {
         if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
+        // The clients that move will need the control index. Keep it with the
+        // pages, so the turn that commits them has no table to walk.
+        if group.has_rs_members() {
+            table.rs_index_proof = Some(super::RsIndexProof::Founder);
+        }
         table
     }
 

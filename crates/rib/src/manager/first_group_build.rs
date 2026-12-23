@@ -474,6 +474,16 @@ impl RibManager {
                 .is_some_and(|sender| sender.same_channel(&waiter.sender))
     }
 
+    /// Whether `peer` was still in its initial replay when the reload began.
+    pub(super) fn reload_joining(&self, peer: PeerId) -> bool {
+        self.authoritative_reload.as_ref().is_some_and(|reload| {
+            reload
+                .sessions
+                .binary_search_by_key(&peer, |s| s.peer)
+                .is_ok_and(|i| reload.sessions[i].role == ReloadRole::Joining)
+        })
+    }
+
     fn reload_source_is_current(&mut self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {
         // Pages use the group's inputs, not the original exemplar's session.
         // Re-pair with a surviving member; the FIFO then processes any

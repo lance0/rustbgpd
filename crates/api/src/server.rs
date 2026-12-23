@@ -362,6 +362,8 @@ async fn accept_tls(
 pub enum ConfigTransactionApplyError {
     /// Candidate or request validation failed.
     InvalidArgument(String),
+    /// The targeted resource no longer exists.
+    NotFound(String),
     /// The request targets a stale runtime snapshot or an unavailable runtime
     /// precondition such as missing persisted config.
     FailedPrecondition(String),
@@ -401,6 +403,7 @@ impl ConfigTransactionApplyError {
     pub fn into_status(self) -> Status {
         match self {
             Self::InvalidArgument(message) => Status::invalid_argument(message),
+            Self::NotFound(message) => Status::not_found(message),
             Self::FailedPrecondition(message) => Status::failed_precondition(message),
             Self::Unavailable(message) => Status::unavailable(message),
             Self::DeadlineExceeded(message) => Status::deadline_exceeded(message),
@@ -415,6 +418,7 @@ impl std::fmt::Display for ConfigTransactionApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidArgument(message)
+            | Self::NotFound(message)
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)
             | Self::DeadlineExceeded(message)
@@ -499,6 +503,8 @@ pub(crate) fn catalog_mutation_error_to_status(error: &CatalogMutationError) -> 
 pub enum GnmiSetError {
     /// The Set request is malformed or carries an invalid value.
     InvalidArgument(String),
+    /// The targeted resource no longer exists.
+    NotFound(String),
     /// The path or operation is valid gNMI/OpenConfig but outside rustbgpd's
     /// supported Set surface.
     Unimplemented(String),
@@ -517,6 +523,7 @@ impl GnmiSetError {
     pub(crate) fn into_status(self) -> Status {
         match self {
             Self::InvalidArgument(message) => Status::invalid_argument(message),
+            Self::NotFound(message) => Status::not_found(message),
             Self::Unimplemented(message) => Status::unimplemented(message),
             Self::FailedPrecondition(message) => Status::failed_precondition(message),
             Self::Unavailable(message) => Status::unavailable(message),
@@ -530,6 +537,7 @@ impl std::fmt::Display for GnmiSetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidArgument(message)
+            | Self::NotFound(message)
             | Self::Unimplemented(message)
             | Self::FailedPrecondition(message)
             | Self::Unavailable(message)

@@ -880,6 +880,18 @@ peer_group = "secure"
     assert_eq!(diff.policy.definitions_changed.len(), 0);
     assert!(!diff.has_reload_applied_changes());
     assert!(diff.has_restart_required_changes());
+
+    // The held policy edit does not refuse another neighbor's reload.
+    let other = "[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n\
+                 max_prefixes_ipv4_unicast = ";
+    let old = parse(&format!("{old_toml}{other}10\n")).unwrap();
+    let new = parse(&format!("{new_toml}{other}20\nttl_security = true\n")).unwrap();
+    let diff = super::diff_config(&old, &new);
+    assert!(
+        matches!(diff.sighup_route, SighupReloadRoute::Sequential { .. }),
+        "{:?}",
+        diff.sighup_route
+    );
 }
 
 #[test]
@@ -1864,6 +1876,18 @@ fn slow_peer_edit_on_peer_group_keeps_conservative_reshape() {
         diff.changed,
         vec!["ixp".to_string()],
         "a group slow_peer edit must be reported as changed"
+    );
+    let fields: Vec<_> = super::describe_peer_group_changes(&old_group, &new_group)
+        .into_iter()
+        .map(|change| change.field)
+        .collect();
+    assert_eq!(
+        fields,
+        [
+            "slow_peer_threshold_pct",
+            "slow_peer_duration",
+            "slow_peer_isolation"
+        ]
     );
 
     // Applied: the group path stays on the conservative reshape

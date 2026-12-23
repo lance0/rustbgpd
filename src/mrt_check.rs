@@ -214,7 +214,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
                 });
                 peer.updates += 1;
             }
-            (None, RecordedEvent::RefreshMarker { .. } | RecordedEvent::SessionBoundary) => {}
+            (None, _) => {}
         }
         if routes + unmatched.len() > max_routes {
             return Err(format!(
@@ -323,10 +323,13 @@ impl Neighbor {
             return;
         };
         let outcome = match event {
+            RecordedEvent::Open { message } => {
+                import.open(&message);
+                OfflineUpdate::Processed
+            }
             RecordedEvent::SessionBoundary => {
                 import.end_session();
-                (self.accepted, self.rejected) = (0, 0);
-                return;
+                OfflineUpdate::Processed
             }
             RecordedEvent::Update {
                 message,
@@ -397,6 +400,12 @@ impl Neighbor {
             note(format!(
                 "{} routes are not counted as their UPDATE sent them, for example paths withheld by the Add-Path limit per prefix",
                 import.misplaced_routes()
+            ));
+        }
+        if import.uncertain_removals() > 0 {
+            note(format!(
+                "{} routes were removed by a route refresh before any recorded End-of-RIB: a session keeps them if the member uses graceful restart and had not sent End-of-RIB yet, and the recording has no OPEN that tells",
+                import.uncertain_removals()
             ));
         }
         if import.refresh_open() {

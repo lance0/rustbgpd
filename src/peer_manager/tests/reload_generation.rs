@@ -540,6 +540,52 @@ impl GenerationHarness {
     }
 }
 
+/// No stop admission wait, even when every session queue is full.
+#[tokio::test(start_paused = true)]
+async fn admin_down_reload_does_not_wait_one_window_per_full_queue() {
+    use super::command_fan_out::wedged_session;
+    use std::fmt::Write as _;
+
+    let mut elapsed = Vec::new();
+    for count in [1, 8, 32] {
+        let mut text = String::from(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"\n",
+        );
+        for n in 1..=count {
+            writeln!(
+                text,
+                "[[neighbors]]\naddress = \"192.0.2.{n}\"\nremote_asn = 65002"
+            )
+            .unwrap();
+        }
+        let mut next = load_test_config(&text);
+        let mut harness =
+            GenerationHarness::with_sessions(&next, None, |_| (wedged_session(), Arc::default()));
+        for neighbor in next.neighbors.all_mut() {
+            neighbor.admin_down = Some(true);
+        }
+        let start = tokio::time::Instant::now();
+        let outcome = harness.apply(&next).await;
+        elapsed.push((count, start.elapsed()));
+        let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(receipt.stops_pending.len(), count);
+        for (peer, managed) in &harness.mgr.peers {
+            assert!(!managed.enabled && receipt.stops_pending.contains(peer));
+        }
+        harness.rib.abort();
+    }
+    assert_eq!(
+        elapsed,
+        [
+            (1, Duration::ZERO),
+            (8, Duration::ZERO),
+            (32, Duration::ZERO)
+        ]
+    );
+}
+
 /// Use the same emitted A/B policy files as the mixed dual-stack filtering
 /// measurement, with three changed members and one stable member.
 fn generated_filter_fixture() -> RsFixture {
@@ -2365,33 +2411,38 @@ remote_asn = 65030"#,
 
 #[tokio::test]
 async fn generation_dynamic_hot_group_keeps_mixed_reshape_deferred() {
-    let fixture = RsFixture::new();
-    let prior = fixture.load();
-    let mut harness = GenerationHarness::new(&prior);
-    let peer = harness.add_dynamic("10.9.0.2", "members", true);
-    let session = harness.mgr.peers[&peer].session_id();
-    let cap = harness.mgr.peers[&peer]
-        .transport_config
-        .gr_peer_restart_time_max;
-    let mut candidate = prior.clone();
-    let group = candidate.peer_groups.get_mut("members").unwrap();
-    group.gr_peer_restart_time_max = Some(1800);
-    group.hold_time = Some(45);
-    let outcome = harness.apply(&candidate).await;
-    assert!(
-        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
-        "{outcome:?}"
-    );
-    assert_eq!(harness.runtime_config_updates("10.9.0.2"), 0);
-    assert_eq!(harness.mgr.peers[&peer].session_id(), session);
-    assert_eq!(
-        harness.mgr.peers[&peer]
+    for reshape in [
+        (|group| group.hold_time = Some(45)) as fn(&mut crate::config::PeerGroupConfig),
+        |group| group.slow_peer_duration = Some(10),
+    ] {
+        let fixture = RsFixture::new();
+        let prior = fixture.load();
+        let mut harness = GenerationHarness::new(&prior);
+        let peer = harness.add_dynamic("10.9.0.2", "members", true);
+        let session = harness.mgr.peers[&peer].session_id();
+        let cap = harness.mgr.peers[&peer]
             .transport_config
-            .gr_peer_restart_time_max,
-        cap
-    );
-    assert_eq!(harness.mgr.current_config, candidate);
-    harness.shutdown().await;
+            .gr_peer_restart_time_max;
+        let mut candidate = prior.clone();
+        let group = candidate.peer_groups.get_mut("members").unwrap();
+        group.gr_peer_restart_time_max = Some(1800);
+        reshape(group);
+        let outcome = harness.apply(&candidate).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(harness.runtime_config_updates("10.9.0.2"), 0);
+        assert_eq!(harness.mgr.peers[&peer].session_id(), session);
+        assert_eq!(
+            harness.mgr.peers[&peer]
+                .transport_config
+                .gr_peer_restart_time_max,
+            cap
+        );
+        assert_eq!(harness.mgr.current_config, candidate);
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -11102,4 +11153,61 @@ async fn transaction_gate_membership_change_closes_its_pair_and_skips_ungated_in
         h.shutdown().await;
         relay.abort();
     }
+}
+
+/// A dynamic member can outlive its range. A sequential reload that edits both
+/// its group's policy and its inbound settings would run the new policy with the
+/// old settings on it, so it is refused.
+#[tokio::test]
+async fn a_member_without_a_range_keeps_policy_and_checks_together() {
+    let toml = |action: &str, discard: &str, md5: &str| {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [policy.definitions.members-in]\ndefault_action = \"{action}\"\n\
+             [peer_groups.members]\nroute_server_client = true\nimport_policy_chain = [\"members-in\"]\n{discard}\
+             [[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n{md5}"
+        )
+    };
+    let old: Config = toml::from_str(&toml("permit", "", "")).unwrap();
+    let new: Config = toml::from_str(&toml(
+        "deny",
+        "discard_path_attributes = [8]\n",
+        "md5_password = \"secret\"\n",
+    ))
+    .unwrap();
+    let mut h = GenerationHarness::new(&old);
+    let member = h.add_dynamic("10.9.0.5", "members", true);
+    let before = h.mgr.peers[&member].import_policy.clone();
+    let definition = crate::policy_admin::named_policy_from_config(&new, "members-in").unwrap();
+    let _ = h
+        .mgr
+        .apply_policy_changes_owned(vec![("members-in".into(), definition)])
+        .await;
+    let definition = crate::policy_admin::named_peer_group_from_config(&new, "members").unwrap();
+    let affected = h.mgr.peer_group_member_keys("members");
+    let _ = h
+        .mgr
+        .apply_peer_group_change_owned_with(
+            ConfigEvent::SetPeerGroup {
+                name: "members".into(),
+                definition,
+                ack: None,
+            },
+            affected,
+            true,
+        )
+        .await;
+    let managed = &h.mgr.peers[&member];
+    let new_policy = managed.import_policy != before;
+    let discard = &managed.transport_config.discard_path_attributes;
+    let route = crate::config::diff_config(&old, &new).sighup_route;
+    assert!(
+        new_policy && discard.is_empty(),
+        "the steps run the new policy with the old settings"
+    );
+    assert!(
+        matches!(route, crate::config::SighupReloadRoute::Rejected { .. }),
+        "{route:?}"
+    );
 }

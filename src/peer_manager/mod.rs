@@ -639,6 +639,9 @@ pub(crate) enum TransactionConfigScope {
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Arc<Config>,
     live_restore_failed: bool,
+    /// The stage changed the installed conditional advertisements, so its
+    /// restore is a compensation peers can see.
+    gates_moved: bool,
 }
 
 impl TransactionConfigRollbackToken {
@@ -647,6 +650,7 @@ impl TransactionConfigRollbackToken {
         Self {
             previous: previous.into(),
             live_restore_failed: false,
+            gates_moved: false,
         }
     }
 
@@ -662,6 +666,10 @@ impl TransactionConfigRollbackToken {
 
     pub(crate) fn previous(&self) -> &Config {
         &self.previous
+    }
+
+    pub(crate) fn gates_moved(&self) -> bool {
+        self.gates_moved
     }
 }
 
@@ -3419,6 +3427,9 @@ impl PeerManager {
                 let until_reset = self.retention.claim_on_retirement.clone();
                 let result = boxed(|| self.commit_import_retention()).await;
                 self.retention.claim_on_retirement = until_reset;
+                if result.is_ok() {
+                    self.metrics.record_policy_generation_loaded();
+                }
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
             PeerManagerCommand::RuntimeConfigSnapshot { reply } => {
@@ -3833,33 +3844,12 @@ impl PeerManager {
                 let drained = self.peers.drain();
                 let mut shutdowns = JoinSet::new();
                 for (addr, managed) in drained {
-                    let (primary, _, mut managed) = managed.into_parts();
                     if shutdowns.len() == PEER_SHUTDOWN_CONCURRENCY
                         && let Some(Err(error)) = shutdowns.join_next().await
                     {
                         error!(%error, "peer shutdown worker failed");
                     }
-                    shutdowns.spawn(async move {
-                        debug!(peer = %addr, "shutting down peer");
-                        if let Some(pending) = managed.pending_inbound.take() {
-                            let _ = Self::shutdown_handle_bounded_owned(
-                                addr.address,
-                                "PeerManager shutdown pending inbound",
-                                pending.handle,
-                            )
-                            .await;
-                        }
-                        if Self::shutdown_handle_bounded_owned(
-                            addr.address,
-                            "PeerManager shutdown primary",
-                            primary,
-                        )
-                        .await
-                        .joined()
-                        {
-                            debug!(peer = %addr, "peer shut down");
-                        }
-                    });
+                    shutdowns.spawn(Self::shutdown_managed_peer(addr, managed));
                 }
                 while let Some(result) = shutdowns.join_next().await {
                     if let Err(error) = result {
@@ -3885,6 +3875,33 @@ impl PeerManager {
         }
         self.finish_operator_seam();
         ControlFlow::Continue(())
+    }
+
+    async fn shutdown_managed_peer(addr: PeerKey, mut managed: ManagedPeer) {
+        debug!(peer = %addr, "shutting down peer");
+        let late_stop = managed.take_late_stop();
+        let (primary, _, mut managed) = managed.into_parts();
+        if let Some(pending) = managed.pending_inbound.take() {
+            let _ = Self::shutdown_handle_bounded_owned(
+                addr.address,
+                "PeerManager shutdown pending inbound",
+                pending.handle,
+            )
+            .await;
+        }
+        let (outcome, _) = Self::stop_and_shutdown_handle_until(
+            addr.address,
+            "PeerManager shutdown primary",
+            primary,
+            late_stop,
+            None,
+            false,
+            tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT,
+        )
+        .await;
+        if outcome.joined() {
+            debug!(peer = %addr, "peer shut down");
+        }
     }
 
     /// The owner loop's reconciles, in dependency order. Retiring an
@@ -3959,10 +3976,10 @@ impl PeerManager {
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
         self.staged_operator_admin.clear();
-        self.metrics.record_policy_generation_loaded();
         Ok(TransactionConfigRollbackToken {
             previous,
             live_restore_failed: false,
+            gates_moved: self.staged_conditional_prior.is_some(),
         })
     }
 
@@ -3978,7 +3995,6 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        self.metrics.record_policy_generation_loaded();
         let imports = self.rollback_import_retention().await;
         if rollback.live_restore_failed || imports.is_err() {
             self.conditional_reconcile_fenced = true;
