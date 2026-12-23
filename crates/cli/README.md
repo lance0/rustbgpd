@@ -977,9 +977,9 @@ Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
 `summary` and neighbor actions too. Version 1 is refused on these commands
 because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
 `flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
-`components` field; `--json-version 1` remains available at 1.7 and keeps
+`components` field; `--json-version 1` remains available at 1.8 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
-version 1.7. In either version, `data` contains the plain `-j` result,
+version 1.8. In either version, `data` contains the plain `-j` result,
 including empty arrays and bounded-list metadata, except that FlowSpec version
 2 omits `components`.
 The version describes the CLI JSON representation, not the daemon version.
@@ -1006,6 +1006,11 @@ Version 1.7 adds `best_aspa_invalid_hop` and `candidates[].aspa_invalid_hop` to
 the best-path explanations of `rib --explain` and `rib lookup`. They name the
 customer and the excluded provider when the current ASPA table proves the
 failing hop of an accepted route, and are omitted otherwise.
+Version 1.8 adds `samples_truncated` to `policy test` and `policy compare`,
+reporting whether the samples stopped at the size limit. `policy compare` also
+gains `direction`, `path_id` on each route sample, and
+`families_without_end_of_rib`, which is omitted when empty. The new
+`rib received PEER --pre-policy` document is part of version 1.8 too.
 Version 2.0 omits `components` from `flowspec` rows (selected, received, and
 advertised), leaving `component_details`, and lets `neighbor` and `summary`
 report `rib_status` with a nullable `prefixes_sent`.

@@ -4539,7 +4539,7 @@ fn confirm(
 
 const JSON_VERSION_DEFAULT: &str = "1";
 const JSON_VERSION_2: &str = "2";
-const JSON_FORMAT_VERSION_DEFAULT: &str = "1.7";
+const JSON_FORMAT_VERSION_DEFAULT: &str = "1.8";
 const JSON_FORMAT_VERSION_2: &str = "2.0";
 
 fn is_neighbor_command_path(path: &str) -> bool {
@@ -6558,13 +6558,13 @@ mod tests {
         for (args, format_version) in [
             (
                 &["rbgp", "--json", "--json-version", "1", "global"][..],
-                "1.7",
+                "1.8",
             ),
-            (&["rbgp", "--json", "--json-version", "1", "health"], "1.7"),
-            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.7"),
+            (&["rbgp", "--json", "--json-version", "1", "health"], "1.8"),
+            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.8"),
             (
                 &["rbgp", "--json", "--json-version", "1", "flowspec"],
-                "1.7",
+                "1.8",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "flowspec"],
@@ -6580,7 +6580,7 @@ mod tests {
                     "received",
                     "192.0.2.1",
                 ],
-                "1.7",
+                "1.8",
             ),
             (
                 &[
