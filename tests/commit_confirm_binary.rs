@@ -1,14 +1,18 @@
 //! Real-binary proof of durable commit-confirm (ADR-0076 Decision 6).
 //!
 //! Each scenario drives the actual `rustbgpd` binary through `rbgp` over the
-//! default runtime-dir UDS listener, then SIGKILLs the daemon to prove the
-//! boot-time revert journal closes the "confirmed-by-restart" hole:
+//! default runtime-dir UDS listener, then stops the daemon with SIGKILL or an
+//! orderly SIGTERM to prove the boot-time revert journal closes the
+//! "confirmed-by-restart" hole:
 //!
-//! - unconfirmed window + SIGKILL → restart follows the config-adjacent v3
-//!   locator, boots the PREVIOUS config, saves the unconfirmed candidate aside,
-//!   consumes the fixed pending files, and prints a path-redacted loud banner;
-//! - confirm + SIGKILL → the new config is retained and no v3 pending files
-//!   remain;
+//! - unconfirmed window + SIGKILL or orderly stop → restart follows the
+//!   config-adjacent v3 locator, boots the PREVIOUS config, saves the
+//!   unconfirmed candidate aside, consumes the fixed pending files, and prints
+//!   a path-redacted loud banner;
+//! - confirm + SIGKILL or orderly stop → the new config is retained and no v3
+//!   pending files remain;
+//! - damaged v3 authority → boot refuses untouched, and repairing the damaged
+//!   slot lets the next start revert the transaction;
 //! - in-process timeout auto-revert → all v3 pending files are consumed;
 //! - an upgrade with retired v2 authority pending → startup refuses it
 //!   untouched before loading the unconfirmed candidate;
@@ -19,6 +23,7 @@
 
 #[path = "support/cargo.rs"]
 mod cargo;
+mod support;
 
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt as _;
@@ -40,17 +45,48 @@ struct Daemon {
 
 impl Daemon {
     fn spawn(config_path: &Path, stderr_path: PathBuf) -> Self {
+        Self::spawn_with_env(config_path, stderr_path, &[])
+    }
+
+    fn spawn_with_env(config_path: &Path, stderr_path: PathBuf, env: &[(&str, &str)]) -> Self {
         let stderr = File::create(&stderr_path).expect("failed to create daemon stderr log");
         let stdout = stderr
             .try_clone()
             .expect("failed to clone daemon audit log handle");
         let child = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
             .arg(config_path)
+            .envs(env.iter().copied())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
             .expect("failed to spawn rustbgpd binary");
         Self { child, stderr_path }
+    }
+
+    /// Send `signal` and wait for exit within a bounded interval so an
+    /// orderly stop that hangs fails the scenario instead of the test harness.
+    fn signal_and_wait(&mut self, signal: nix::sys::signal::Signal) -> std::process::ExitStatus {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(self.child.id().cast_signed()),
+            signal,
+        )
+        .expect("failed to signal rustbgpd");
+        self.wait_for_exit()
+    }
+
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) => panic!(
+                    "rustbgpd did not stop within 15s\nstderr:\n{}",
+                    self.stderr()
+                ),
+                Err(e) => panic!("failed to query rustbgpd child status: {e}"),
+            }
+        }
     }
 
     fn assert_still_running(&mut self) {
@@ -756,6 +792,458 @@ fn confirm_then_sigkill_retains_new_config_and_leaves_no_journal() {
         "confirmed daemon must run the new config: {ranges}"
     );
     daemon.assert_still_running();
+}
+
+#[test]
+fn orderly_stop_in_confirm_window_boots_previous_config_and_saves_candidate_aside() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+
+    let mut daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "orderly-stop", "600");
+    // Publication timing: all three pending objects and the committed
+    // candidate are durable before the orderly stop arrives.
+    for path in [&lab.raw_path, &lab.metadata_path, &lab.locator_path] {
+        assert!(
+            path.is_file(),
+            "pending v3 object must be published before stop: {}",
+            path.display()
+        );
+    }
+    let unconfirmed = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(unconfirmed.contains("192.0.2.0/24"), "{unconfirmed}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let last = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
+        if String::from_utf8_lossy(&last.stdout).contains("transaction.preflight") {
+            break;
+        }
+        assert!(Instant::now() < until, "{last:?}\n{}", daemon.stderr());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let live_ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        live_ranges.as_array().map(Vec::len),
+        Some(1),
+        "the committed pending candidate must be live before the stop: {live_ranges}"
+    );
+
+    let exit = daemon.signal_and_wait(nix::sys::signal::Signal::SIGTERM);
+    assert!(
+        exit.success(),
+        "an operator-initiated orderly stop must exit 0: {exit}\nstderr:\n{}",
+        daemon.stderr()
+    );
+    // A graceful stop neither confirms nor rolls back a pending transaction:
+    // the candidate stays on disk under its unchanged v3 revert authority, so
+    // the next boot must revert it.
+    assert_eq!(
+        std::fs::read_to_string(&lab.config_path).unwrap(),
+        unconfirmed,
+        "orderly stop must not rewrite a pending candidate"
+    );
+    for path in [&lab.raw_path, &lab.metadata_path, &lab.locator_path] {
+        assert!(
+            path.is_file(),
+            "orderly stop must retain pending v3 object {}",
+            path.display()
+        );
+    }
+
+    let mut daemon = lab.spawn("second.stderr.log");
+    let banner = daemon.stderr();
+    assert!(
+        banner.contains("commit-confirm boot revert")
+            && banner.contains("orderly-stop")
+            && banner.contains("saved beside its recorded target"),
+        "boot after an orderly stop must print the revert banner:\n{banner}"
+    );
+    let suffix_at = banner
+        .find(".unconfirmed-")
+        .unwrap_or_else(|| panic!("banner must name the backup suffix:\n{banner}"));
+    let suffix = &banner[suffix_at..suffix_at + ".unconfirmed-".len() + 16];
+    let backup_path = lab.dir.join(format!("rustbgpd.toml{suffix}"));
+    let saved_aside = std::fs::read_to_string(&backup_path)
+        .expect("the unconfirmed candidate must be saved aside");
+    assert!(saved_aside.contains("192.0.2.0/24"), "{saved_aside}");
+    let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(
+        !on_disk.contains("192.0.2.0/24"),
+        "boot after an orderly stop must restore the pre-transaction config:\n{on_disk}"
+    );
+    lab.assert_no_v3_authority("orderly-stop boot revert must consume v3 authority");
+    lab.assert_no_v3_residue_eventually("orderly-stop boot revert must clean v3 residue");
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        ranges.as_array().map(Vec::len),
+        Some(0),
+        "reverted daemon must not start the unconfirmed candidate's dynamic neighbors: {ranges}"
+    );
+    daemon.assert_still_running();
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_forwarder_failure_with_confirmation_pending_leaves_the_undo_to_boot() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    for file in [&lab.config_path, &lab.candidate_path] {
+        let config = std::fs::read_to_string(file).unwrap().replace(
+            "listen_port = 0",
+            "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]",
+        );
+        std::fs::write(file, config).unwrap();
+    }
+    let mut daemon = Daemon::spawn_with_env(
+        &lab.config_path,
+        lab.dir.join("first.stderr.log"),
+        &[("RUSTBGPD_TEST_BGP_INGRESS_EXIT", "forwarder_return")],
+    );
+    wait_until_serving(&lab.grpc_addr, &mut daemon);
+    lab.apply_confirmed(&daemon, "forwarder-stop", "600");
+    let candidate = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(candidate.contains("192.0.2.0/24"));
+    let endpoint = support::bound_bgp_addr(&daemon.stderr()).unwrap();
+    drop(std::net::TcpStream::connect(endpoint).unwrap());
+    assert_eq!(
+        daemon.wait_for_exit().code(),
+        Some(1),
+        "{}",
+        daemon.stderr()
+    );
+    assert!(
+        daemon
+            .stderr()
+            .contains("BGP accept-forwarding task exited unexpectedly")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lab.config_path).unwrap(),
+        candidate
+    );
+    assert!(lab.locator_path.is_file());
+    let restarted = lab.spawn("second.stderr.log");
+    assert!(restarted.stderr().contains("forwarder-stop"));
+    lab.assert_no_v3_authority("boot after forwarder failure");
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(ranges.as_array().map(Vec::len), Some(0), "{ranges}");
+}
+
+#[test]
+fn confirmed_change_survives_orderly_stop_and_restart() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+
+    let mut daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "confirmed-orderly-stop", "600");
+    let confirm = rbgp_json(
+        &lab.grpc_addr,
+        &["--json", "config", "confirm", "confirmed-orderly-stop"],
+    );
+    assert_eq!(confirm["confirmation"]["status"], "confirmed", "{confirm}");
+    lab.assert_no_v3_authority("confirm must consume v3 authority");
+    lab.assert_no_v3_residue_eventually("confirm must clean v3 residue");
+
+    let exit = daemon.signal_and_wait(nix::sys::signal::Signal::SIGTERM);
+    assert!(
+        exit.success(),
+        "an operator-initiated orderly stop must exit 0: {exit}\nstderr:\n{}",
+        daemon.stderr()
+    );
+
+    let mut daemon = lab.spawn("second.stderr.log");
+    assert!(
+        !daemon.stderr().contains("commit-confirm boot revert"),
+        "a confirmed transaction must not boot-revert:\n{}",
+        daemon.stderr()
+    );
+    let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(
+        on_disk.contains("192.0.2.0/24"),
+        "the confirmed change must survive the orderly stop:\n{on_disk}"
+    );
+    lab.assert_no_v3_authority("restart after confirm must have no pending authority");
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        ranges.as_array().map(Vec::len),
+        Some(1),
+        "confirmed daemon must run the new config after restart: {ranges}"
+    );
+    daemon.assert_still_running();
+}
+
+#[test]
+fn boot_revert_keeps_a_config_disabled_neighbor_down() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    let runtime_dir = lab.dir.join("runtime");
+    let disabled =
+        "\n[[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65010\nadmin_down = true\n";
+    std::fs::write(&lab.config_path, base_toml(&runtime_dir, disabled)).unwrap();
+    std::fs::write(
+        &lab.candidate_path,
+        base_toml(&runtime_dir, &format!("{disabled}{DYNAMIC_NEIGHBOR_EXTRA}")),
+    )
+    .unwrap();
+
+    let mut daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "disabled-neighbor", "600");
+
+    let exit = daemon.signal_and_wait(nix::sys::signal::Signal::SIGTERM);
+    assert!(
+        exit.success(),
+        "an operator-initiated orderly stop must exit 0: {exit}\nstderr:\n{}",
+        daemon.stderr()
+    );
+
+    let mut daemon = lab.spawn("second.stderr.log");
+    lab.assert_no_v3_authority("boot revert must consume v3 authority");
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        ranges.as_array().map(Vec::len),
+        Some(0),
+        "boot revert must not keep the candidate's dynamic neighbors: {ranges}"
+    );
+    let neighbors_response = rbgp_json(&lab.grpc_addr, &["--json", "neighbor"]);
+    let rows = neighbors_response
+        .as_array()
+        .expect("neighbor list must be a JSON array");
+    assert_eq!(rows.len(), 1, "{neighbors_response}");
+    assert_eq!(rows[0]["address"], "192.0.2.10", "{neighbors_response}");
+    assert_eq!(
+        rows[0]["admin_state"], "config_admin_down",
+        "boot revert must keep the snapshot-disabled neighbor down: {neighbors_response}"
+    );
+    assert_eq!(rows[0]["state"], "Idle", "{neighbors_response}");
+    daemon.assert_still_running();
+}
+
+#[test]
+fn timer_expiry_before_orderly_stop_does_not_reapply_the_candidate() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let mut daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "timer-vs-stop", "1");
+    lab.wait_for_auto_revert();
+    let exit = daemon.signal_and_wait(nix::sys::signal::Signal::SIGTERM);
+    assert_eq!(exit.code(), Some(0), "{}", daemon.stderr());
+    lab.assert_no_v3_authority("automatic revert settled before stop");
+    let mut daemon = lab.spawn("second.stderr.log");
+    let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(
+        !on_disk.contains("192.0.2.0/24"),
+        "timer expiry or the following boot must restore the previous config:\n{on_disk}"
+    );
+    lab.assert_no_v3_authority("timer/stop recovery must consume v3 authority");
+    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        ranges.as_array().map(Vec::len),
+        Some(0),
+        "neither timer expiry nor boot revert may run the candidate's dynamic neighbors: {ranges}"
+    );
+    daemon.assert_still_running();
+}
+
+#[test]
+fn damaged_v3_authority_refuses_boot_untouched_after_orderly_stop() {
+    for (mutation, expected) in [
+        (
+            "raw_digest",
+            "raw normalized-prior identity or digest mismatch",
+        ),
+        ("metadata_corrupt", "metadata is not canonical v3"),
+        ("locator_corrupt", "locator is not canonical v3"),
+    ] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        let mut daemon = lab.spawn("first.stderr.log");
+        lab.apply_confirmed(&daemon, "damage-refusal", "600");
+        let exit = daemon.signal_and_wait(nix::sys::signal::Signal::SIGTERM);
+        assert!(
+            exit.success(),
+            "{mutation}: orderly stop must exit 0: {exit}\nstderr:\n{}",
+            daemon.stderr()
+        );
+        let original_raw = std::fs::read(&lab.raw_path).unwrap();
+        let original_metadata = std::fs::read(&lab.metadata_path).unwrap();
+        let original_locator = std::fs::read(&lab.locator_path).unwrap();
+        match mutation {
+            "raw_digest" => {
+                let mut bytes = original_raw.clone();
+                bytes[0] ^= 1;
+                std::fs::write(&lab.raw_path, bytes).unwrap();
+            }
+            "metadata_corrupt" => {
+                std::fs::write(&lab.metadata_path, b"not v3\n").unwrap();
+            }
+            "locator_corrupt" => {
+                std::fs::write(&lab.locator_path, b"not v3\n").unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let config_before = std::fs::read(&lab.config_path).unwrap();
+        let raw_before = std::fs::read(&lab.raw_path).unwrap();
+        let metadata_before = std::fs::read(&lab.metadata_path).unwrap();
+        let locator_before = std::fs::read(&lab.locator_path).unwrap();
+
+        let log_path = lab.dir.join(format!("refusal-{mutation}.stderr.log"));
+        let mut refused = Daemon::spawn(&lab.config_path, log_path);
+        let status = refused.wait_for_exit();
+        let stderr = refused.stderr();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "{mutation}: damaged pending authority must refuse boot:\n{stderr}"
+        );
+        for needle in [
+            "v3 commit-confirm boot authority is invalid or unavailable",
+            "inspect the config-adjacent locator and fixed owner-only pending files",
+            expected,
+        ] {
+            assert!(
+                stderr.contains(needle),
+                "{mutation}: missing {needle:?}:\n{stderr}"
+            );
+        }
+        assert_eq!(
+            std::fs::read(&lab.config_path).unwrap(),
+            config_before,
+            "{mutation}: refused boot must leave the candidate untouched"
+        );
+        assert_eq!(
+            std::fs::read(&lab.raw_path).unwrap(),
+            raw_before,
+            "{mutation}"
+        );
+        assert_eq!(
+            std::fs::read(&lab.metadata_path).unwrap(),
+            metadata_before,
+            "{mutation}"
+        );
+        assert_eq!(
+            std::fs::read(&lab.locator_path).unwrap(),
+            locator_before,
+            "{mutation}: refused boot must leave the locator untouched"
+        );
+        assert!(
+            std::fs::read_dir(&lab.dir).unwrap().all(|entry| !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with("rustbgpd.toml.unconfirmed")),
+            "{mutation}: refused boot must not save the candidate aside"
+        );
+
+        // Repair the one damaged slot: the refusal consumed nothing, so the
+        // next start reverts from the still-intact authority.
+        match mutation {
+            "raw_digest" => std::fs::write(&lab.raw_path, original_raw).unwrap(),
+            "metadata_corrupt" => {
+                std::fs::write(&lab.metadata_path, original_metadata).unwrap();
+            }
+            "locator_corrupt" => {
+                std::fs::write(&lab.locator_path, original_locator).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let mut daemon = lab.spawn("second.stderr.log");
+        lab.assert_no_v3_authority("repaired authority must still boot-revert");
+        let on_disk = std::fs::read_to_string(&lab.config_path).unwrap();
+        assert!(
+            !on_disk.contains("192.0.2.0/24"),
+            "{mutation}: repaired authority must revert the candidate:\n{on_disk}"
+        );
+        let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+        assert_eq!(
+            ranges.as_array().map(Vec::len),
+            Some(0),
+            "{mutation}: reverted daemon must not run candidate dynamic neighbors: {ranges}"
+        );
+        daemon.assert_still_running();
+    }
+}
+
+#[test]
+fn unavailable_pending_slot_refuses_confirmed_apply_before_candidate_changes() {
+    for slot in ["metadata", "locator"] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        let mut daemon = lab.spawn("daemon.stderr.log");
+        let previous = std::fs::read(&lab.config_path).unwrap();
+        let plan = rbgp_json(
+            &lab.grpc_addr,
+            &[
+                "--json",
+                "config",
+                "plan",
+                lab.candidate_path.to_str().unwrap(),
+            ],
+        );
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        let plan_token = plan["plan_token"].as_str().unwrap();
+        let blocked = match slot {
+            "metadata" => &lab.metadata_path,
+            "locator" => &lab.locator_path,
+            _ => unreachable!(),
+        };
+        std::fs::create_dir(blocked).unwrap();
+        let apply = rbgp(
+            &lab.grpc_addr,
+            &[
+                "--json",
+                "config",
+                "apply",
+                lab.candidate_path.to_str().unwrap(),
+                "--expected-runtime-snapshot-token",
+                token,
+                "--plan-token",
+                plan_token,
+                "--confirm-id",
+                "blocked-slot",
+                "--confirm-timeout",
+                "60",
+            ],
+        );
+        assert!(
+            !apply.status.success(),
+            "{slot}: confirmed apply must refuse an unavailable pending slot: {apply:?}"
+        );
+        assert!(
+            blocked.is_dir(),
+            "{slot}: unsafe pending slot must survive untouched"
+        );
+        assert_eq!(
+            std::fs::read(&lab.config_path).unwrap(),
+            previous,
+            "{slot}: publication failure must not persist the candidate"
+        );
+        if slot == "metadata" {
+            assert!(
+                !lab.locator_path.exists(),
+                "the locator must be published last, after metadata succeeds"
+            );
+            assert!(
+                !lab.raw_path.exists(),
+                "publication failure must clean the prior it published"
+            );
+        }
+        let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+        assert_eq!(
+            ranges.as_array().map(Vec::len),
+            Some(0),
+            "{slot}: publication failure must not apply any runtime change: {ranges}"
+        );
+        let status = rbgp_json(&lab.grpc_addr, &["--json", "config", "status"]);
+        assert_ne!(
+            status["confirmation"]["status"], "pending",
+            "{slot}: refused apply must not arm a confirmation window: {status}"
+        );
+        daemon.assert_still_running();
+    }
 }
 
 impl Lab {

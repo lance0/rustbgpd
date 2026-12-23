@@ -778,6 +778,200 @@ async fn initial_roster_unknown_peer_reads_are_retryable_until_registration() {
     }
 }
 
+/// Hold registration while a loopback connection or a signal queues.
+async fn start_held(
+    dir: &Path,
+    disabled: bool,
+    restart: Option<u16>,
+) -> (Daemon, tokio::net::UnixStream, tonic::transport::Channel) {
+    let path = write_config(dir, DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&path);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = if let Some(window) = restart {
+        // Clamp a valid future marker to this neighbor's restart window.
+        let marker = dir.join("runtime/gr-restart.toml");
+        std::fs::write(&marker, "version = 1\nexpires_at_unix = 4102444800\n").unwrap();
+        std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        text.replace(
+            "graceful_restart = false",
+            &format!("graceful_restart = true\ngr_restart_time = {window}"),
+        )
+    } else {
+        text
+    };
+    std::fs::write(
+        &path,
+        format!("{text}peer_group = \"edge\"\n[peer_groups.edge]\nadmin_down = {disabled}\n"),
+    )
+    .unwrap();
+    let socket = dir.join("before.sock");
+    let hold = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut daemon = spawn_daemon_with_env(
+        dir,
+        &path,
+        Some((
+            "RUSTBGPD_TEST_INITIAL_ROSTER_HOLD",
+            socket.to_str().unwrap(),
+        )),
+    );
+    let mut stream = tokio::time::timeout(Duration::from_secs(20), hold.accept())
+        .await
+        .unwrap_or_else(|_| panic!("{}", daemon.logs()))
+        .unwrap()
+        .0;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    let port = wait_for_bound_grpc_port(&mut daemon);
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .unwrap();
+    (daemon, stream, channel)
+}
+
+async fn release_roster(daemon: &mut Daemon, mut stream: tokio::net::UnixStream) {
+    stream.write_u8(1).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(20), stream.read_u8()).await;
+    assert!(
+        matches!(next, Ok(Ok(2))),
+        "registration: {next:?}\n{}",
+        daemon.logs()
+    );
+    daemon.wait_for_log_line("rustbgpd ready:");
+}
+
+async fn loopback_state(channel: tonic::transport::Channel) -> proto::NeighborState {
+    proto::neighbor_service_client::NeighborServiceClient::new(channel)
+        .get_neighbor_state(observer_request(proto::GetNeighborStateRequest {
+            address: "127.0.0.1".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+#[tokio::test]
+async fn restart_expiry_during_registration_controls_the_first_open() {
+    for window in [120, 1] {
+        let temp = private_tempdir();
+        let (mut daemon, hold, _) = start_held(temp.path(), false, Some(window)).await;
+        assert!(
+            daemon.logs().contains("detected GR restart marker"),
+            "{}",
+            daemon.logs()
+        );
+        let marker = temp.path().join("runtime/gr-restart.toml");
+        if window == 1 {
+            let until = Instant::now() + Duration::from_secs(10);
+            while marker.exists() {
+                assert!(Instant::now() < until, "{}", daemon.logs());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } else {
+            assert!(marker.exists());
+        }
+        let port = wait_for_bound_bgp_port(&mut daemon);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        release_roster(&mut daemon, hold).await;
+        let Message::Open(open) = read_bgp_message(&mut stream) else {
+            panic!("expected OPEN")
+        };
+        let restart = open.capabilities.iter().find_map(|cap| match cap {
+            rustbgpd_wire::Capability::GracefulRestart { restart_state, .. } => {
+                Some(*restart_state)
+            }
+            _ => None,
+        });
+        assert_eq!(restart, Some(window == 120), "{open:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_connection_already_queued_at_bind_cannot_start_a_disabled_member() {
+    let temp = private_tempdir();
+    let (mut daemon, hold, channel) = start_held(temp.path(), true, None).await;
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    let mut incoming = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    incoming
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    release_roster(&mut daemon, hold).await;
+    match incoming.read(&mut [0]) {
+        Ok(0) => (),
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+        other => panic!("disabled peer should close without sending an OPEN: {other:?}"),
+    }
+    daemon.wait_for_log_line("inbound connection for disabled peer, dropping");
+    assert_eq!(
+        loopback_state(channel).await.admin_state(),
+        proto::NeighborAdminState::ConfigAdminDown
+    );
+}
+
+#[tokio::test]
+async fn a_stop_queued_during_registration_beats_a_pending_reload() {
+    let temp = private_tempdir();
+    let (mut daemon, hold, _) = start_held(temp.path(), true, None).await;
+    let pid = nix::unistd::Pid::from_raw(daemon.child.id().cast_signed());
+    for signal in [
+        nix::sys::signal::Signal::SIGHUP,
+        nix::sys::signal::Signal::SIGTERM,
+    ] {
+        nix::sys::signal::kill(pid, signal).unwrap();
+    }
+    release_roster(&mut daemon, hold).await;
+    let status = daemon.wait_within(Duration::from_secs(15));
+    let log = daemon.logs();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("received SIGTERM"), "{log}");
+    assert!(!log.contains("SIGHUP received"), "{log}");
+}
+
+#[test]
+fn a_refused_marker_write_does_not_strand_an_orderly_stop() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), 0, 0);
+    let mut cfg = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(
+        cfg,
+        "\n[[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002\ngraceful_restart = true"
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    std::fs::create_dir(&marker).unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = daemon.wait_within(Duration::from_secs(15));
+    let log = daemon.logs();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("neither publication attempt made a new GR restart marker visible"),
+        "{log}"
+    );
+    assert!(!log.contains("finished GR restart marker publication"));
+    assert!(marker.is_dir());
+}
+
 /// Load-bearing: a group-writable `runtime_state_dir` lets another local
 /// user plant symlinks under daemon-owned state, so boot must refuse it
 /// rather than continue with a warning.

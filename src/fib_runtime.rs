@@ -10537,6 +10537,104 @@ metric = 200
         assert!(load_owned_state(&config).routes.contains_key(&route.key));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_drain_deadline_stops_remaining_owned_rows_after_one_unknown_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+        let first = fib_route(v4(24), ip("192.0.2.1"));
+        let second = fib_route(v4(25), ip("192.0.2.2"));
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(first.key, first.clone());
+        owned.routes.insert(second.key, second.clone());
+        persist_owned_state(&config, &owned, &metrics).unwrap();
+        let mut fib = FakeFib::default();
+        for route in [&first, &second] {
+            fib.kernel.routes.insert(
+                route.key,
+                FibKernelRoute {
+                    target: route.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+        }
+        fib.hang_next_apply = true;
+
+        let started = tokio::time::Instant::now();
+        let drained = tokio::time::timeout(
+            Duration::from_secs(10),
+            drain_owned(&config, &mut fib, &metrics, &status_tx, &mut owned),
+        )
+        .await;
+        assert!(drained.is_ok(), "the drain must not wait forever");
+        assert_eq!(
+            started.elapsed(),
+            FIB_REQUEST_TIMEOUT,
+            "one lost reply spends one request deadline, not one per owned row"
+        );
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(route)] if route.key == first.key),
+            "the second owner must not be sent after the first reply was lost: {:?}",
+            fib.applied
+        );
+        assert!(
+            !fib.kernel.routes.contains_key(&first.key),
+            "the unanswered delete took effect despite the lost reply"
+        );
+        assert!(fib.kernel.routes.contains_key(&second.key));
+        assert_eq!(owned.routes.len(), 2, "{owned:?}");
+        let persisted = load_owned_state(&config);
+        assert!(persisted.routes.contains_key(&first.key), "{persisted:?}");
+        assert!(persisted.routes.contains_key(&second.key), "{persisted:?}");
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_persist_failure_leaves_recoverable_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config();
+        config.owned_state_path = Some(dir.path().join("fib-owned.json"));
+        let metrics = metrics();
+        let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
+        let route = fib_route(v4(24), ip("192.0.2.1"));
+        let mut owned = FibOwnedState::default();
+        owned.routes.insert(route.key, route.clone());
+        persist_owned_state(&config, &owned, &metrics).unwrap();
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route.key,
+            FibKernelRoute {
+                target: route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+
+        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.with(|fail| fail.set(true));
+        drain_owned(&config, &mut fib, &metrics, &status_tx, &mut owned).await;
+        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.with(|fail| fail.set(false));
+
+        assert_eq!(fib.applied, [FibOp::Remove(route.clone())]);
+        assert!(fib.kernel.routes.is_empty());
+        assert!(owned.routes.is_empty(), "{owned:?}");
+        assert!(persist_failures(&metrics) >= 1.0);
+        let stale = load_owned_state(&config);
+        assert_eq!(stale.routes, BTreeMap::from([(route.key, route.clone())]));
+
+        // The next start replays the stale receipt against the now-empty
+        // kernel, sends the idempotent withdrawal and clears the file.
+        let mut restarted = stale;
+        reconcile_config_for_test(
+            config.clone(),
+            rib_with_routes(Vec::new()),
+            &mut fib,
+            &mut restarted,
+        )
+        .await;
+        assert!(restarted.routes.is_empty(), "{restarted:?}");
+        assert!(load_owned_state(&config).routes.is_empty());
+    }
+
     #[tokio::test]
     async fn shutdown_during_an_unanswered_apply_keeps_its_write_ahead_record() {
         // Shutdown wins the race against a kernel Add whose request has
