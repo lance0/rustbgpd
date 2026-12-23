@@ -539,6 +539,28 @@ async fn a_dataset_change_during_a_replay_evaluates_the_capped_paths_again() {
     }
 }
 
+/// `warning` allows more paths than `block` and `shutdown`. The kept ones get
+/// that room without anything new from the peer.
+#[tokio::test]
+async fn a_change_to_warning_admits_the_paths_over_the_limit() {
+    let mut f = limited(MaxPrefixAction::Block, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for path_id in 1..=3 {
+        f.announce_path((v4(ONE), path_id), 1).await;
+    }
+    f.drain().await;
+    assert_eq!(f.retained_path(ONE, 3), Some(false));
+    set_limits(&mut f.session, |config| {
+        config.max_prefix_action = MaxPrefixAction::Warning;
+    })
+    .await;
+    f.drain().await;
+    for path_id in 1..=3 {
+        assert_eq!(f.retained_path(ONE, path_id), Some(true), "{path_id}");
+    }
+}
+
 /// Under `warning`, paths are only withheld from a safety ceiling on. There
 /// they get the room another one leaves, too.
 #[tokio::test]
@@ -1128,6 +1150,34 @@ async fn a_lowered_limit_closes_at_the_deadline_after_the_refresh() {
     assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }
 
+/// A limit changes alone just before the deadline, and the routes are over the
+/// new one too. That does not start another five minutes.
+#[tokio::test]
+async fn a_limit_edit_does_not_renew_the_time_over_it() {
+    let mut f = fixture_with(vrps(covering(&[ONE])), deny_invalid(false), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(5);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    for route in [ONE, TWO, THREE] {
+        f.session
+            .process_update(announce_from(route, vec![65002, u32::from(HOLDER)]))
+            .await;
+    }
+    tokio::time::pause();
+    f.install_limit(deny_invalid(true), 1).await;
+    f.replay(V4).await.unwrap();
+    let ends = deadline(&f.session).unwrap();
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT - Duration::from_secs(1)).await;
+    set_limits(&mut f.session, |config| config.max_prefixes_ipv4 = Some(2)).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert_eq!(deadline(&f.session), Some(ends));
+    assert_eq!(f.session.known_unicast_v4, 3);
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+}
+
 /// A validation change evaluates a route the peer has yet to send again, and
 /// the new policy refuses it whatever its validation state. It no longer counts
 /// once the refresh has ended without it.
@@ -1150,6 +1200,33 @@ async fn a_route_refused_during_a_refresh_leaves_the_received_count() {
     f.announce(TWO).await;
     f.drain().await;
     f.survives(1, "the peer only announces the second route");
+}
+
+/// A validation change during a refresh refuses more routes than may be kept
+/// for the next one.
+#[tokio::test]
+async fn routes_refused_during_a_refresh_count_toward_the_reject_limit() {
+    for (limit, kept) in [(2, 2), (1, 0)] {
+        let mut f = fixture(vrps(vec![]), deny_invalid(true)).await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        let store = f.session.validation_retention.as_mut().unwrap();
+        store.set_reject_limit(limit);
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        f.revalidate(
+            vrps(covering(&[ONE, TWO])),
+            changed_vrps(covering(&[ONE, TWO])),
+        )
+        .await;
+        f.drain().await;
+        let store = f.session.validation_retention.as_ref().unwrap();
+        assert_eq!(store.len(), (kept, kept), "limit {limit}");
+        assert_eq!(f.session.known_unicast_v4, 0);
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
+        assert_eq!(answer == ImportRevalidation::Incomplete, kept == 0);
+    }
 }
 
 /// A second path arrives over the path limit during a replay, and then a policy

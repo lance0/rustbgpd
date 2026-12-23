@@ -4985,8 +4985,10 @@ impl PeerSession {
             );
         }
         for (key, verdict) in awaited {
-            if let Some(store) = self.validation_retention.as_mut() {
-                store.refuse_awaited(&key, verdict);
+            if let Some(store) = self.validation_retention.as_mut()
+                && let Err(overflow) = store.refuse_awaited(&key, verdict)
+            {
+                self.note_retention_overflow(super::prefix_afi(key.0), &overflow);
             }
             self.refresh_accounting_await_rejected(key.0, key.1);
         }
