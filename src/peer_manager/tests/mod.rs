@@ -1877,6 +1877,7 @@ fn test_negotiated_session(route_refresh: bool) -> rustbgpd_transport::Negotiate
         add_path_receive_families: Vec::new(),
         peer_route_refresh: route_refresh,
         import_replay_available: route_refresh,
+        import_data_replay_available: route_refresh,
         peer_enhanced_route_refresh: false,
         peer_extended_message: false,
         outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,

@@ -9,6 +9,7 @@ use crate::config::MaxPrefixAction;
 use crate::session::pre_policy::PrePolicyGap;
 use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
 
+mod data_changes;
 mod limits;
 mod replay;
 mod sweep;
@@ -761,10 +762,15 @@ fn v6_reach(announced: Vec<NlriEntry>) -> PathAttribute {
 }
 
 fn v6_unreach(prefix: Prefix, path_id: u32) -> PathAttribute {
+    v6_unreach_all(vec![NlriEntry { path_id, prefix }])
+}
+
+/// Without a prefix, End-of-RIB.
+fn v6_unreach_all(withdrawn: Vec<NlriEntry>) -> PathAttribute {
     PathAttribute::MpUnreachNlri(Box::new(rustbgpd_wire::MpUnreachNlri {
         afi: Afi::Ipv6,
         safi: Safi::Unicast,
-        withdrawn: vec![NlriEntry { path_id, prefix }],
+        withdrawn,
         flowspec_withdrawn: vec![],
         evpn_withdrawn: vec![],
         bgpls_withdrawn: vec![],
