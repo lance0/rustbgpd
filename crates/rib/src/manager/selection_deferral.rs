@@ -1653,6 +1653,14 @@ impl RibManager {
         if families.is_empty() {
             return;
         }
+        if families
+            .iter()
+            .any(|family| matches!(family.1, Safi::BgpLs | Safi::BgpLsVpn))
+        {
+            // The ORR topology leaves out a held family's rows, also those it
+            // was built from before the hold.
+            self.orr_rebuild_owed_updates = self.orr_rebuild_owed_updates.max(1);
+        }
         self.with_selection_readiness(|manager| {
             for &family in &families {
                 manager.cancel_rearmed_release(family);
