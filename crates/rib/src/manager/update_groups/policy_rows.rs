@@ -37,7 +37,7 @@ impl GroupDenials {
         None
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::manager) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::One(..) => 1,
@@ -52,7 +52,7 @@ impl GroupDenials {
         }
     }
 
-    pub(super) fn get(&self, key: &Identity) -> Option<&Label> {
+    pub(in crate::manager) fn get(&self, key: &Identity) -> Option<&Label> {
         match self {
             Self::Empty => None,
             Self::One(k, label) => (key == k).then_some(label),

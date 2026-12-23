@@ -65,8 +65,15 @@ pub(in crate::manager) struct ReloadComparison {
     /// The control rule of each `announce` row, aligned with it.
     rules: Vec<u32>,
     classes: RuleClasses,
+    /// Rows to expect in the new table. The first control rule reserves
+    /// room for as many: growing would hash every rule again in one page.
+    most_rows: usize,
     supplements: AddrMap<PeerId, BatchedMemberSupplement>,
-    withdraw: FastSet<Prefix>,
+    withdraw: ShardedMap<Prefix, ()>,
+    /// Prefixes that either table denied a path of when they were compared,
+    /// and the same as a set, because input has some compared again.
+    denied: Vec<Prefix>,
+    listed: ShardedMap<Prefix, ()>,
     /// Rows that both tables have.
     matched: usize,
     /// Never reset: a stale `true` only makes clients look for corrections.
@@ -163,9 +170,16 @@ impl ReloadComparison {
         }
         #[cfg(test)]
         crate::manager::slice_timing::record_work("reload_compared_rows", 1);
+        if [old, new]
+            .iter()
+            .any(|table| table.denied_paths(prefix) != 0)
+            && self.listed.insert(*prefix, ()).is_none()
+        {
+            self.denied.push(*prefix);
+        }
         let Some(slot) = new.table.handle(prefix, 0) else {
             if old.table.get(prefix, 0).is_some() {
-                self.withdraw.insert(*prefix);
+                self.withdraw.insert(*prefix, ());
             }
             return;
         };
@@ -195,7 +209,7 @@ impl ReloadComparison {
             let class = if self.rs_asns.is_empty() {
                 0
             } else {
-                rule.class(route, &mut self.classes)
+                rule.class(route, &mut self.classes, self.most_rows)
             };
             self.rules.push(class);
             self.next_hop_override.push(row.next_hop);
@@ -289,8 +303,11 @@ impl RibManager {
             next_hop_override: Vec::new(),
             rules: Vec::new(),
             classes: RuleClasses::default(),
+            most_rows: self.loc_rib.len() + registration_page_rows(),
             supplements: AddrMap::default(),
-            withdraw: FastSet::default(),
+            withdraw: ShardedMap::default(),
+            denied: Vec::new(),
+            listed: ShardedMap::default(),
             matched: 0,
             fallback_changed: false,
             slots: Vec::new(),
@@ -379,7 +396,7 @@ impl RibManager {
                 && self.loc_rib.get(&row.prefix).is_none()
                 && new.table.get(&row.prefix, 0).is_none()
             {
-                comparison.withdraw.insert(row.prefix);
+                comparison.withdraw.insert(row.prefix, ());
             }
         }
         comparison.old_slot = end;
@@ -443,7 +460,7 @@ impl RibManager {
                 *rs_asns = std::mem::take(&mut comparison.rs_asns);
                 let inventory = self.compared_move(*comparison, new);
                 #[cfg(test)]
-                self.assert_compared_move((old, new), rs_asns, &inventory);
+                self.assert_compared_move((old, new), members, rs_asns, &inventory);
                 return Some(Ok(inventory));
             }
             Validity::Unusable(cause) => cause,
@@ -478,13 +495,16 @@ impl RibManager {
         mut done: ReloadComparison,
         new: &GroupRibOut,
     ) -> BatchedTransitionInventory {
+        // Neither is needed any more, and the commit is the peak.
+        done.classes.finish();
+        done.listed = ShardedMap::default();
         if done.classes.is_empty() {
             done.rules = Vec::new();
         }
         let mut withdraw = Vec::with_capacity(done.withdraw.len());
-        for prefix in done.withdraw {
+        for prefix in done.withdraw.keys() {
             self.replacement_checkpoint(false);
-            withdraw.push((prefix, 0));
+            withdraw.push((*prefix, 0));
         }
         done.supplements
             .retain(|_, rows| !rows.announce.is_empty() || !rows.withdraw.is_empty());
@@ -497,6 +517,7 @@ impl RibManager {
             fallback_changed: done.fallback_changed,
             withdraw,
             supplements: done.supplements,
+            denied: done.denied,
             counters: new.batched_transition_counters(),
         }
     }
@@ -507,10 +528,11 @@ impl RibManager {
     fn assert_compared_move(
         &self,
         (old, new): (&GroupRibOut, &GroupRibOut),
+        members: &[PeerId],
         rs_asns: &[u32],
         paged: &BatchedTransitionInventory,
     ) {
-        use std::collections::{BTreeMap, HashMap};
+        use std::collections::{BTreeMap, HashMap, HashSet};
         type Row = (PeerId, std::sync::Arc<crate::attr_set::AttrSet>);
         let visits = crate::manager::WITHDRAW_SCAN_VISITS.get();
         let walked = Self::batched_transition_inventory(
@@ -546,9 +568,12 @@ impl RibManager {
             keys
         };
         assert_eq!(withdrawn(paged), withdrawn(&walked), "withdrawals");
+        let listed: HashSet<_> = paged.denied.iter().collect();
+        assert_eq!(listed.len(), paged.denied.len(), "a prefix is listed twice");
+        assert!(walked.denied.iter().all(|prefix| listed.contains(prefix)));
         let private = |inventory: &BatchedTransitionInventory| -> BTreeMap<PeerId, _> {
             let rows = inventory.supplements.iter();
-            let rows = rows.filter(|(peer, _)| self.outbound_peers.contains_key(peer));
+            let rows = rows.filter(|(peer, _)| members.contains(peer));
             rows.map(|(&peer, own)| {
                 let announce = own.announce.iter();
                 let announce: HashMap<Prefix, _> = announce

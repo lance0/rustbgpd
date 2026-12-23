@@ -40,7 +40,7 @@ impl RibManager {
 
     /// Every member of a detached group reads its captured row during the
     /// commit. Other readers can still borrow the rest of the RIB.
-    pub(super) fn with_staged_group<T>(
+    pub(in crate::manager) fn with_staged_group<T>(
         &mut self,
         gid: usize,
         commit: impl FnOnce(
@@ -869,6 +869,9 @@ impl RibManager {
         }
         if adjust_rejections {
             self.adjust_staged_unicast_rejections(gid, None, prefixes, false);
+        }
+        if !speculative && !paged_pcb_denials {
+            self.forget_renewed_denials(gid, &labeled_filtered.iter().map(|(key, _)| key));
         }
         let dirty = self.with_staged_group(gid, |group, readiness, live| {
             let mut checkpoint = || {

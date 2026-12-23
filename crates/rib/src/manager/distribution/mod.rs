@@ -10816,6 +10816,7 @@ impl RibManager {
         // name only movers; incumbent counters and withdrawal residue stay
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
+        let mut denial_lists = self.unfinished_denial_records(members);
         let mut paged_build = false;
         let mut comparison = None;
         let mut adopted_prepared = false;
@@ -11358,8 +11359,10 @@ impl RibManager {
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
         let phase = std::time::Instant::now();
+        denial_lists.push(std::sync::Arc::new(std::mem::take(&mut inventory.denied)));
         let moved = members.iter().copied();
-        self.queue_denial_records(destination, moved.filter(|peer| !lagging.contains(peer)));
+        let moved = moved.filter(|peer| !lagging.contains(peer));
+        self.queue_denial_records(destination, moved, denial_lists);
         self.finish_clean_policy_transition_commit();
         if let Some(batch_id) = source_batch {
             self.record_policy_source_disposition(batch_id, source, destination, members.len());

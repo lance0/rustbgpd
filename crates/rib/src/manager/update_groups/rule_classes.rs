@@ -104,6 +104,11 @@ impl RuleClasses {
         self.controls.len()
     }
 
+    /// Free the index once the walk has interned its last rule.
+    pub(in crate::manager) fn finish(&mut self) {
+        self.index = hashbrown::HashTable::new();
+    }
+
     pub(in crate::manager) fn is_empty(&self) -> bool {
         self.controls.is_empty()
     }

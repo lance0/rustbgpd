@@ -104,13 +104,14 @@ impl<'a> BatchedRowRule<'a> {
         crate::manager::distribution::otc_egress_blocked(route, self.destination.local_role)
     }
 
-    /// The control rule of a changed row, `0` for an untagged one.
-    pub(super) fn class(&self, route: &Route, classes: &mut RuleClasses) -> u32 {
+    /// The control rule of a changed row, `0` for an untagged one. The walk
+    /// sees at most `rows` rows.
+    pub(super) fn class(&self, route: &Route, classes: &mut RuleClasses, rows: usize) -> u32 {
         let control = self
             .destination
             .source_control((route.prefix, route.path_id));
         let tagged = self.route_tagged(route) || self.attrs_tagged(control);
-        classes.rule_for(tagged, control, self.rs_asns, self.destination.table.len())
+        classes.rule_for(tagged, control, self.rs_asns, rows)
     }
 
     /// Compare the destination's `route` with the source's row at its key,
@@ -2413,7 +2414,7 @@ impl RibManager {
             fallback_changed |= row.fallback_changed;
             if row.changed {
                 if !rs_asns.is_empty() {
-                    let class = rule.class(route, &mut classes);
+                    let class = rule.class(route, &mut classes, destination.table.len());
                     if class != 0 || !rules.is_empty() {
                         if rules.is_empty() {
                             checkpoint(true);
@@ -2538,8 +2539,16 @@ impl RibManager {
             checkpoint(false);
             counters.record_lane(entry.winner_source, entry.policy_label.clone());
         }
-        for (_, denials) in destination.policy_filtered.iter() {
+        let mut denied = Vec::with_capacity(destination.policy_filtered.len());
+        for prefix in source.policy_filtered.keys() {
             checkpoint(false);
+            if !destination.policy_filtered.contains_key(prefix) {
+                denied.push(*prefix);
+            }
+        }
+        for (prefix, denials) in destination.policy_filtered.iter() {
+            checkpoint(false);
+            denied.push(*prefix);
             for (&(source_peer, _), label) in denials.iter() {
                 checkpoint(false);
                 counters.record_deny(source_peer, label.clone());
@@ -2561,6 +2570,7 @@ impl RibManager {
             fallback_changed,
             withdraw,
             supplements,
+            denied,
             counters,
         })
     }

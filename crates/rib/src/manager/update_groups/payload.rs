@@ -1207,6 +1207,9 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// the ADR-0126 lane substitution toward each winner's source
     /// (announce) and the displaced/retired own-sourced slot (withdraw).
     pub(in crate::manager) supplements: AddrMap<PeerId, BatchedMemberSupplement>,
+    /// Every prefix that either table denies a path of, in no order. The
+    /// members' own records can differ from the destination only there.
+    pub(in crate::manager) denied: Vec<Prefix>,
     pub(super) counters: BatchedTransitionCounters,
 }
 
