@@ -639,6 +639,9 @@ pub(crate) enum TransactionConfigScope {
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Arc<Config>,
     live_restore_failed: bool,
+    /// The stage changed the installed conditional advertisements, so its
+    /// restore is a compensation peers can see.
+    gates_moved: bool,
 }
 
 impl TransactionConfigRollbackToken {
@@ -647,6 +650,7 @@ impl TransactionConfigRollbackToken {
         Self {
             previous: previous.into(),
             live_restore_failed: false,
+            gates_moved: false,
         }
     }
 
@@ -662,6 +666,10 @@ impl TransactionConfigRollbackToken {
 
     pub(crate) fn previous(&self) -> &Config {
         &self.previous
+    }
+
+    pub(crate) fn gates_moved(&self) -> bool {
+        self.gates_moved
     }
 }
 
@@ -3965,6 +3973,7 @@ impl PeerManager {
         Ok(TransactionConfigRollbackToken {
             previous,
             live_restore_failed: false,
+            gates_moved: self.staged_conditional_prior.is_some(),
         })
     }
 

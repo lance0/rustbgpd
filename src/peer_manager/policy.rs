@@ -9523,15 +9523,19 @@ impl PeerManager {
             }
             OwnedCatalogMutationOutcome::RejectedNoEffect(_)
             | OwnedCatalogMutationOutcome::FullyCompensated(_) => {
-                if let Some(prior) = prior
-                    && let Err(error) = self.restore_conditional_advertisements(prior).await
-                {
+                let Some(prior) = prior else {
+                    return outcome;
+                };
+                if let Err(error) = self.restore_conditional_advertisements(prior).await {
                     self.conditional_reconcile_fenced = true;
                     return OwnedCatalogMutationOutcome::CompensationAmbiguous(
                         CatalogMutationError::internal(format!(
                             "{outcome:?}; restoring conditional advertisements: {error}"
                         )),
                     );
+                }
+                if let OwnedCatalogMutationOutcome::RejectedNoEffect(error) = outcome {
+                    return OwnedCatalogMutationOutcome::FullyCompensated(error);
                 }
             }
         }

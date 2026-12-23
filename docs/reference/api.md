@@ -320,9 +320,11 @@ runtime changes even though the reported attempt left no final-state change.
 For a config transaction, those changes are a static neighbor added, deleted
 (its peer receives a Cease) or replaced and then restored, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
-and then restored, or `[[fib_tables]]` written to the kernel and then
-replaced back. A transaction that failed before any of these, including one
-whose only runtime step was the staged config snapshot, returns the bare code.
+and then restored, conditional advertisements installed and then restored, or
+`[[fib_tables]]` written to the kernel and then replaced back. A transaction
+that failed before any of these, including one whose only runtime step was
+the staged config snapshot, returns the bare code. The same gate install and
+restore on a refused `SetNeighborPeerGroup` also carries the marker.
 For `ApplyEvpnRuntime`, see its [failure status table](#applyevpnruntime-failure-status).
 
 Policy, peer-group, neighbor and dynamic-neighbor catalog mutations, and

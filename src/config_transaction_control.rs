@@ -3547,7 +3547,9 @@ async fn restore_preloaded_snapshot_after_error(
     if original.fence_reason.is_some() {
         return original;
     }
+    let gates_moved = rollback.gates_moved();
     match restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await {
+        Ok(()) if gates_moved => original.fully_compensated(),
         Ok(()) => original,
         Err(rollback) => ApplyFailure::fenced(
             ConfigTransactionApplyError::Internal(format!(
@@ -4341,6 +4343,7 @@ async fn rollback_peer_reshape_and_snapshot(
     let live_rollback = send_apply_peer_reshape_snapshot(peer_mgr_tx, priors)
         .await
         .map(|_| ());
+    let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         rollback.after_live_restore(live_rollback.is_ok()),
@@ -4348,7 +4351,7 @@ async fn rollback_peer_reshape_and_snapshot(
     .await;
     match (live_rollback, snapshot_rollback) {
         // Each replaced session was reset twice; its peer saw both.
-        (Ok(()), Ok(())) if sessions_replaced => original.fully_compensated(),
+        (Ok(()), Ok(())) if sessions_replaced || gates_moved => original.fully_compensated(),
         (Ok(()), Ok(())) => original,
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,
@@ -4509,7 +4512,9 @@ async fn rollback_snapshot_after_error(
     if original.fence_reason.is_some() {
         return original;
     }
+    let gates_moved = rollback.gates_moved();
     match restore_preloaded_config_snapshot(peer_mgr_internal_tx, rollback).await {
+        Ok(()) if gates_moved => original.fully_compensated(),
         Ok(()) => original,
         Err(rollback_error) => {
             combine_rollback_errors(&original.error, "rollback", None, Some(rollback_error))
@@ -4782,13 +4787,14 @@ async fn rollback_static_and_snapshot(
     // replaced a session, which its peer saw even though it was undone.
     let peers_touched = !applied.is_empty();
     let static_rollback = rollback_static_ops(peer_mgr_tx, applied).await;
+    let gates_moved = rollback.gates_moved();
     let snapshot_rollback = restore_preloaded_config_snapshot(
         peer_mgr_internal_tx,
         rollback.after_live_restore(static_rollback.is_ok()),
     )
     .await;
     match (static_rollback, snapshot_rollback) {
-        (Ok(()), Ok(())) if peers_touched => original.fully_compensated(),
+        (Ok(()), Ok(())) if peers_touched || gates_moved => original.fully_compensated(),
         (Ok(()), Ok(())) => original,
         (static_result, snapshot_result) => combine_rollback_errors(
             &original.error,

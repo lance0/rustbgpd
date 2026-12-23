@@ -14869,3 +14869,273 @@ async fn error_means_unchanged_successful_transaction_stamps_policy_generation()
         "a successful config transaction must stamp the accepted policy generation at commit"
     );
 }
+
+/// One Established neighbor in the ungated group `plain`; `plain_extra` can
+/// attach the withholding gate to that group.
+fn first_gate_toml(action: &str, plain_extra: &str) -> String {
+    tier_transaction_test_config(&format!(
+        r#"
+config_epoch = 1
+
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+ebgp_requires_policy = false
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[policy.definitions.f]
+default_action = "{action}"
+
+[policy.definitions.all]
+default_action = "permit"
+
+[policy.conditional_advertisements.gate]
+advertise_policy = "all"
+advertise_if = "present"
+condition_prefixes = ["198.51.100.0/24"]
+
+[peer_groups.plain]
+hold_time = 90
+{plain_extra}
+
+[peer_groups.gated]
+hold_time = 90
+md5_password = "secret"
+conditional_advertisements = ["gate"]
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "plain"
+import_policy_chain = ["f"]
+"#
+    ))
+}
+
+/// A real RIB advertising one route to 10.0.0.2 and a running peer manager.
+async fn first_gate_harness() -> (
+    mpsc::Sender<rustbgpd_rib::RibUpdate>,
+    mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>,
+    mpsc::Sender<PeerManagerCommand>,
+    mpsc::Sender<InternalCommand>,
+) {
+    use rustbgpd_wire::{AsPath, AspaValidation, Ipv4Prefix, Origin, PathAttribute, Prefix};
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let current =
+        Config::load_toml_with_diagnostics(&first_gate_toml("permit", ""), "gate").unwrap();
+    let conditional_set = current.conditional_advertisement_set().unwrap();
+    let neighbor = current.resolved_neighbors().unwrap().remove(0);
+    let (rib_tx, rib_rx) = mpsc::channel(128);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (reply, installed) = oneshot::channel();
+    rib_tx
+        .send(rustbgpd_rib::RibUpdate::InstallConditionalAdvertisements {
+            set: conditional_set,
+            prior_gates: BTreeMap::new(),
+            swapping_datasets: Vec::new(),
+            reply,
+        })
+        .await
+        .unwrap();
+    installed.await.unwrap();
+    let (outbound_tx, outbound_rx) = mpsc::channel(64);
+    rib_tx
+        .send(rustbgpd_rib::RibUpdate::SetPeerExportEncoder {
+            peer: PeerId::from_addr("10.0.0.2".parse().unwrap()),
+            session_id: 1,
+            encoder: Arc::new(crate::test_support::AnyExport),
+        })
+        .await
+        .unwrap();
+    rib_tx
+        .send(flap_window_peer_up(
+            "10.0.0.2".parse().unwrap(),
+            outbound_tx,
+        ))
+        .await
+        .unwrap();
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+    let (reply, injected) = oneshot::channel();
+    rib_tx
+        .send(rustbgpd_rib::RibUpdate::InjectRoute {
+            route: rustbgpd_rib::Route {
+                prefix,
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                link_local_next_hop: None,
+                next_hop_scope: None,
+                peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                attributes: rustbgpd_rib::AttrSet::new(vec![
+                    PathAttribute::Origin(Origin::Igp),
+                    PathAttribute::AsPath(AsPath { segments: vec![] }),
+                ]),
+                received_at: rustbgpd_rib::route::ReceivedAt::now(),
+                origin_type: rustbgpd_rib::RouteOrigin::Local,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                is_stale: false,
+                is_llgr_stale: false,
+                path_id: 0,
+                validation_state: rustbgpd_wire::RpkiValidation::NotFound,
+                aspa_state: AspaValidation::Unknown,
+                received_as_path: None,
+                aspa_context: rustbgpd_rib::route::AspaContextId::DEFAULT,
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+    injected.await.unwrap().unwrap();
+
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::channel(1);
+    let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let _acks = peer_manager.install_established_policy_test_peer_losing_route_refresh(neighbor, 1);
+    tokio::spawn(peer_manager.run());
+    (rib_tx, outbound_rx, peer_tx, internal_tx)
+}
+
+/// Routes (withdrawn, announced) since the last call.
+async fn wire_counts(
+    rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
+    outbound_rx: &mut mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>,
+) -> (usize, usize) {
+    let _ = query_real_update_group_snapshot(rib_tx).await;
+    let (mut withdrawn, mut announced) = (0, 0);
+    while let Ok(update) = outbound_rx.try_recv() {
+        withdrawn += update.withdraw.len() + update.shared_withdraw.len();
+        announced += update.announce.len();
+    }
+    (withdrawn, announced)
+}
+
+/// Totals until the peer has the route back, at most 10 seconds.
+async fn wire_counts_until_announced(
+    rib_tx: &mpsc::Sender<rustbgpd_rib::RibUpdate>,
+    outbound_rx: &mut mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>,
+) -> (usize, usize) {
+    let started = std::time::Instant::now();
+    let mut total = (0, 0);
+    while total.1 == 0 && started.elapsed() < std::time::Duration::from_secs(10) {
+        let (withdrawn, announced) = wire_counts(rib_tx, outbound_rx).await;
+        total = (total.0 + withdrawn, total.1 + announced);
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    total
+}
+
+/// A refused transaction that attached a peer's first gate made the RIB
+/// withdraw and announce its routes, so the refusal must not read as a clean
+/// `FAILED_PRECONDITION`.
+#[tokio::test]
+async fn refused_transaction_that_moved_a_gate_is_fully_compensated() {
+    let (rib_tx, mut outbound_rx, peer_tx, internal_tx) = first_gate_harness().await;
+    let (config_tx, config_rx) = mpsc::channel(8);
+    tokio::spawn(ack_config_transaction_commits(config_rx));
+    let controller = ConfigTransactionController::new(
+        deps_value(None, peer_tx.clone(), Some(config_tx), Vec::new()),
+        BgpMetrics::new(),
+    )
+    .with_preloaded_planner(internal_tx);
+    let apply = |candidate_toml: String| {
+        let (controller, peer_tx) = (controller.clone(), peer_tx.clone());
+        async move {
+            let planned = plan_candidate(&peer_tx, candidate_toml.clone(), String::new(), true)
+                .await
+                .unwrap();
+            assert_eq!(
+                planned.status,
+                RuntimeConfigTransactionStatus::Committable,
+                "{}",
+                planned.diff.human_text
+            );
+            controller
+                .apply(proto::ApplyConfigTransactionRequest {
+                    expected_runtime_snapshot_token: planned.runtime_snapshot_token,
+                    ..confirmed_dynamic_request(candidate_toml, "", 0)
+                })
+                .await
+        }
+    };
+    assert_eq!(
+        wire_counts(&rib_tx, &mut outbound_rx).await,
+        (0, 1),
+        "the peer starts with the route"
+    );
+    // The peer loses Route Refresh once it answers this edit's refresh.
+    apply(first_gate_toml("deny", ""))
+        .await
+        .expect("first edit applies");
+    let _ = wire_counts(&rib_tx, &mut outbound_rx).await;
+
+    let error = apply(first_gate_toml(
+        "permit",
+        r#"conditional_advertisements = ["gate"]"#,
+    ))
+    .await
+    .expect_err("a peer without Route Refresh refuses the import edit");
+    assert_eq!(
+        wire_counts_until_announced(&rib_tx, &mut outbound_rx).await,
+        (1, 1),
+        "the gate withheld the route and gave it back: {error:?}"
+    );
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::FullyCompensated(inner)
+            if matches!(**inner, ConfigTransactionApplyError::FailedPrecondition(_))),
+        "{error:?}"
+    );
+}
+
+/// `SetNeighborPeerGroup` refused for the group's MD5 key, after the group's
+/// gate was installed and restored.
+#[tokio::test]
+async fn refused_group_move_that_moved_a_gate_is_fully_compensated() {
+    use rustbgpd_api::peer_types::{OwnedCatalogMutation, OwnedCatalogMutationOutcome};
+
+    let (rib_tx, mut outbound_rx, peer_tx, _internal_tx) = first_gate_harness().await;
+    assert_eq!(
+        wire_counts(&rib_tx, &mut outbound_rx).await,
+        (0, 1),
+        "the peer starts with the route"
+    );
+    let (reply, response) = oneshot::channel();
+    peer_tx
+        .send(PeerManagerCommand::OwnedCatalogMutation {
+            mutation: OwnedCatalogMutation::SetNeighborPeerGroup {
+                address: "10.0.0.2".parse().unwrap(),
+                interface: None,
+                peer_group: "gated".to_string(),
+            },
+            reply,
+        })
+        .await
+        .unwrap();
+    let outcome = response.await.unwrap();
+    assert_eq!(
+        wire_counts_until_announced(&rib_tx, &mut outbound_rx).await,
+        (1, 1),
+        "the gate withheld the route and gave it back: {outcome:?}"
+    );
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+}
