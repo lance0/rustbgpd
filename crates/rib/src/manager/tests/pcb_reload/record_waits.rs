@@ -578,50 +578,82 @@ async fn owed_routes_do_not_wait_with_the_reload() {
     }
 }
 
-/// Whole tables that go out again keep a resync due every 10 ms, which is
-/// less than the pages take to catch up. The End-of-RIB still gets its turn.
+/// Uses up what eight peers may be sent, so a resync polls for them every
+/// 10 ms and sends nothing.
+fn spend_credit(manager: &mut RibManager) -> Vec<crate::OutboundCharge> {
+    let limit = manager.outbound_row_credit();
+    let spent = (20..28)
+        .map(|n| crate::OutboundCharge::new(&manager.outbound_credit_handle(source(n)), limit))
+        .collect();
+    assert!(manager.owing_runnable() && !manager.owing_tick_due());
+    spent
+}
+
+/// Whole tables that go out again, or peers without credit, keep a resync due
+/// every 10 ms, which is less than the pages take to catch up, or than one
+/// slow page takes. The End-of-RIB still gets its turn.
 #[tokio::test(start_paused = true)]
 async fn a_busy_resync_leaves_turns_for_a_due_marker() {
-    let (feeds, _feeds) = std::sync::mpsc::channel();
-    let owe = |manager: &mut RibManager, peer: PeerId| {
-        crate::loc_rib::TEST_PAGE_ROWS.set(64);
-        owe_routes(1, feeds)(manager, peer);
-        manager.dirty_peers.extend((20..28).map(source));
-        owe_marker(manager, peer);
-    };
-    let step = std::time::Duration::from_millis(3);
-    let due = RibManager::marker_retry_pending;
-    let (turns, _) = Box::pin(wait_of_due_work(Meanwhile::Departure, step, owe, due)).await;
-    assert!(turns <= 4, "{turns}");
+    for (meanwhile, step, idle) in [
+        (Meanwhile::Departure, 3, false),
+        (Meanwhile::Departure, 11, false),
+        (Meanwhile::Departure, 11, true),
+        (Meanwhile::NewSession, 11, false),
+        (Meanwhile::NewSession, 11, true),
+    ] {
+        let (feeds, _feeds) = std::sync::mpsc::channel();
+        let (keep, _kept) = std::sync::mpsc::channel();
+        let owe = |manager: &mut RibManager, peer: PeerId| {
+            crate::loc_rib::TEST_PAGE_ROWS.set(64);
+            owe_routes(1, feeds)(manager, peer);
+            if idle {
+                keep.send(spend_credit(manager)).unwrap();
+            } else {
+                manager.dirty_peers.extend((20..28).map(source));
+            }
+            owe_marker(manager, peer);
+        };
+        let time = std::time::Duration::from_millis(step);
+        let due = RibManager::marker_retry_pending;
+        let (turns, _) = Box::pin(wait_of_due_work(meanwhile, time, owe, due)).await;
+        assert!(turns <= 5, "{meanwhile:?} {step} {idle}: {turns}");
+    }
 }
 
 /// A long resync leaves turns to input. The pages do not make up for its time
-/// as well, or no input would get one.
+/// as well, or no input would get one. So does a resync that has nothing to
+/// send, but is due again after each slow page.
 #[tokio::test(start_paused = true)]
 async fn a_busy_resync_leaves_turns_for_input() {
     thread_local! {
         static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
-    TAKEN.set(0);
-    let (feeds, _feeds) = std::sync::mpsc::channel();
-    let owe = |manager: &mut RibManager, peer: PeerId| {
-        crate::loc_rib::TEST_PAGE_ROWS.set(64);
-        owe_routes(8192, feeds)(manager, peer);
-        manager.test_primary_update_hook = Some(Arc::new(|update| {
-            let routes = matches!(update, RibUpdate::RoutesReceived { .. });
-            TAKEN.set(TAKEN.get() + usize::from(routes));
-        }));
-    };
-    let due = |manager: &RibManager| {
-        let waits = TAKEN.get() < 6;
-        assert!(
-            !waits || !manager.owing_peers.is_empty(),
-            "after the resync"
-        );
-        waits
-    };
-    let step = std::time::Duration::from_millis(1);
-    Box::pin(wait_of_due_work(Meanwhile::Routes, step, owe, due)).await;
+    for (step, idle) in [(1, false), (11, true)] {
+        TAKEN.set(0);
+        let (feeds, _feeds) = std::sync::mpsc::channel();
+        let (keep, _kept) = std::sync::mpsc::channel();
+        let owe = |manager: &mut RibManager, peer: PeerId| {
+            crate::loc_rib::TEST_PAGE_ROWS.set(64);
+            owe_routes(8192, feeds)(manager, peer);
+            if idle {
+                keep.send(spend_credit(manager)).unwrap();
+            }
+            manager.test_primary_update_hook = Some(Arc::new(|update| {
+                let routes = matches!(update, RibUpdate::RoutesReceived { .. });
+                TAKEN.set(TAKEN.get() + usize::from(routes));
+            }));
+        };
+        let due = |manager: &RibManager| {
+            let waits = TAKEN.get() < 6;
+            assert!(
+                !waits || !manager.owing_peers.is_empty(),
+                "after the resync"
+            );
+            waits
+        };
+        let time = std::time::Duration::from_millis(step);
+        Box::pin(wait_of_due_work(Meanwhile::Routes, time, owe, due)).await;
+    }
 }
 
 /// The end of a session waits behind the reload, and a hold that ends by time

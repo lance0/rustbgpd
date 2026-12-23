@@ -9595,6 +9595,7 @@ impl RibManager {
         let mut handoff_due = true;
         let mut retirement_primary_due = true;
         let mut served_attr_gc = false;
+        let mut served_resync = false;
         let mut registration_search = 0;
         let mut optional_registration_due = false;
 
@@ -10323,7 +10324,11 @@ impl RibManager {
             let retry_due = marker_retry_armed && marker_retry_sleep.deadline() <= now;
             let marker_due =
                 retry_due || (marker_release_armed && marker_release_sleep.deadline() <= now);
-            let resync_due = resync_armed && resync_sleep.deadline() <= now;
+            // A resync can be due again after every turn, for as long as a peer
+            // has no credit. Everything below gets the turn after each tick.
+            let resync_due = !std::mem::take(&mut served_resync)
+                && resync_armed
+                && resync_sleep.deadline() <= now;
             // Even on a delayed wake, go through the existing expiry and
             // owner alternation below. A queued primary gets the first unit;
             // without input, offer one turn, not an entire registration.
@@ -10346,6 +10351,7 @@ impl RibManager {
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
                 );
+                served_resync = true;
                 let started = std::time::Instant::now();
                 let tick = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.resync_dirty_peers(false)
