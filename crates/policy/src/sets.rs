@@ -1910,6 +1910,173 @@ mod tests {
         assert!(!set.contains_ext(&ExtendedCommunity::ORIGIN_VALIDATION_VALID));
     }
 
+    /// `ge` and `le` may equal each other, the prefix length and the address
+    /// width, and go no further.
+    #[test]
+    fn length_bounds_are_inclusive() {
+        for (len, ge, le, valid) in [
+            (24, Some(24), Some(24), true),
+            (0, Some(0), Some(0), true),
+            (32, Some(32), Some(32), true),
+            (24, Some(23), None, false),
+            (24, None, Some(23), false),
+            (24, Some(33), None, false),
+            (24, None, Some(33), false),
+            (24, Some(26), Some(25), false),
+        ] {
+            assert_eq!(
+                check_length_bounds(len, 32, ge, le).is_ok(),
+                valid,
+                "/{len} ge {ge:?} le {le:?}"
+            );
+        }
+    }
+
+    /// One item per member of either set: its prefix when only one set holds
+    /// it, `None` when both do.
+    #[test]
+    fn changed_roots_name_members_only_one_set_holds() {
+        let (ten, private) = (v4([10, 0, 0, 0], 8), v4([192, 168, 0, 0], 16));
+        let both = PrefixSet::new([ten, private].map(PrefixSetEntry::exact));
+        let one = PrefixSet::new([PrefixSetEntry::exact(ten)]);
+        for (old, next) in [(&one, &both), (&both, &one)] {
+            let changed: Vec<_> = old.changed_roots(next).collect();
+            assert_eq!(changed.len(), 2);
+            assert!(changed.contains(&None) && changed.contains(&Some(private)));
+        }
+        // The same prefix with another length range is a changed member.
+        let longer = PrefixSet::new([entry(ten, None, Some(24))]);
+        assert!(one.changed_roots(&longer).any(|root| root == Some(ten)));
+    }
+
+    /// Each member form, exact and pattern, matches its community through the
+    /// any-kind and the per-kind probe, and reports only its own kind.
+    #[test]
+    fn every_member_form_matches_through_its_own_kind_only() {
+        use crate::ir::CommunityAttribute::{Extended, Large, Standard};
+        use rustbgpd_wire::{ExtendedCommunity, LargeCommunity};
+
+        let global = CommunityField::exact(64_496);
+        let any16 = range(0, 0xFFFF);
+        let any32 = range(0, u32::MAX);
+        let value = (64_496 << 16) | 9;
+        let opaque = ExtendedCommunity::new(0xdead_beef_0000_0001);
+        let extended = [
+            // RT 64496:7 and RO 64496:8.
+            ExtendedCommunity::new((0x02 << 48) | (64_496 << 32) | 7),
+            ExtendedCommunity::new((0x03 << 48) | (64_496 << 32) | 8),
+            opaque,
+        ];
+        let route = RouteContext {
+            communities: &[value],
+            extended_communities: &extended,
+            large_communities: &[LargeCommunity::new(64_496, 1, 2)],
+            ..empty_ctx()
+        };
+        let exact = [
+            (Standard, CommunityMatch::Standard { value }),
+            (
+                Extended,
+                CommunityMatch::RouteTarget {
+                    global: 64_496,
+                    local: 7,
+                },
+            ),
+            (
+                Extended,
+                CommunityMatch::RouteOrigin {
+                    global: 64_496,
+                    local: 8,
+                },
+            ),
+            (Extended, CommunityMatch::ExactExt(opaque.as_u64())),
+            (
+                Large,
+                CommunityMatch::LargeCommunity {
+                    global_admin: 64_496,
+                    local_data1: 1,
+                    local_data2: 2,
+                },
+            ),
+        ];
+        let patterns = [
+            (
+                Standard,
+                CommunityPattern::Standard {
+                    asn: global,
+                    value: any16,
+                },
+            ),
+            (
+                Standard,
+                CommunityPattern::Standard {
+                    asn: any16,
+                    value: CommunityField::exact(9),
+                },
+            ),
+            (
+                Extended,
+                CommunityPattern::RouteTarget {
+                    global,
+                    local: any32,
+                },
+            ),
+            (
+                Extended,
+                CommunityPattern::RouteOrigin {
+                    global,
+                    local: any32,
+                },
+            ),
+            (
+                Large,
+                CommunityPattern::Large {
+                    global_admin: global,
+                    local_data1: any32,
+                    local_data2: any32,
+                },
+            ),
+        ];
+        let sets = exact
+            .map(|(kind, member)| (kind, CommunitySet::new([member])))
+            .into_iter()
+            .chain(
+                patterns.map(|(kind, member)| (kind, CommunitySet::with_patterns([], [member]))),
+            );
+        for (kind, set) in sets {
+            assert!(set.matches(&route), "{set:?}");
+            assert!(!set.matches(&empty_ctx()), "{set:?}");
+            for probe in [Standard, Extended, Large] {
+                let own = probe == kind;
+                assert_eq!(set.has_kind(probe), own, "{probe:?} {set:?}");
+                assert_eq!(set.matches_kind(&route, probe), own, "{probe:?} {set:?}");
+            }
+        }
+    }
+
+    /// Set identity is its members, whatever their order. The raw extended
+    /// values differ only in which half holds which number.
+    #[test]
+    fn set_identity_follows_members_not_order() {
+        let first = CommunityMatch::ExactExt(0x0000_0001_0000_0002);
+        let second = CommunityMatch::ExactExt(0x0000_0002_0000_0001);
+        let mut store = SetStore::new();
+        assert!(Arc::ptr_eq(
+            &store.community_set(&[first, second]),
+            &store.community_set(&[second, first])
+        ));
+        assert!(!Arc::ptr_eq(
+            &store.community_set(&[first]),
+            &store.community_set(&[second])
+        ));
+        let mut paths = |patterns: &[&str]| {
+            store
+                .compile_as_path_set(patterns.iter().map(ToString::to_string).collect())
+                .unwrap()
+        };
+        assert_ne!(paths(&["^65000$"]), paths(&["^65001$"]));
+    }
+
     fn empty_ctx() -> RouteContext<'static> {
         RouteContext {
             prefix: None,
