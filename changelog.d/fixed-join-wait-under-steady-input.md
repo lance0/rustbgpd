@@ -7,6 +7,6 @@
   it joins after a bounded number of RIB turns and gets End-of-RIB even when
   routes keep changing between its pages. Before, a client of a single-best
   group could hold its whole table and never get the marker while such changes
-  lasted. Clients with Add-Path send, an outbound prefix limit or one of the
-  BGP Roles `route_server_client`, `customer` and `peer` still wait for a
-  pause.
+  lasted. Clients with an outbound prefix limit still wait for a pause, and so
+  do clients without Add-Path that have one of the BGP Roles
+  `route_server_client`, `customer` and `peer`.
