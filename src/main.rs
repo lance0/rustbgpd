@@ -2412,7 +2412,10 @@ pub(crate) fn unnumbered_discovery_config(config: &Config) -> ra_discovery::Disc
     }
 }
 
+/// Startup messages like this one go to stderr directly. The queued log lines
+/// go out first, so that none lands inside when both streams share a file.
 fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) {
+    flush_logs(LOG_FLUSH_LIMIT);
     let ebgp = config
         .neighbors
         .iter()
@@ -3556,6 +3559,7 @@ fn main() -> ExitCode {
             );
             // The log may go to stdout or a collector; a refusal to start
             // must also say why where a supervisor shows it.
+            flush_logs(LOG_FLUSH_LIMIT);
             eprintln!(
                 "error: refusing to start: runtime_state_dir {}: {error}",
                 runtime_state_path.display()
@@ -5129,6 +5133,7 @@ async fn run<T>(
                 "commit-confirmed transaction was never confirmed before the last shutdown — reverted to the pre-transaction config at boot; the unconfirmed candidate config was saved aside"
             );
         }
+        flush_logs(LOG_FLUSH_LIMIT);
         eprintln!(
             "!! commit-confirm boot revert: transaction {:?} was never confirmed before the last shutdown.",
             notice.confirm_id

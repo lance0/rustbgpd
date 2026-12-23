@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 
 use crate::metrics::LOG_LINES_DROPPED;
 
-/// How long a process exit waits for the queued lines to be written.
+/// How long an exit, or a startup message for stderr, waits for the queued
+/// lines to be written.
 pub const LOG_FLUSH_LIMIT: Duration = Duration::from_secs(1);
 
 /// The queue behind the subscriber that `init_logging` installs. The bound is
@@ -209,7 +210,7 @@ impl Drop for QueuedLine {
 
 /// Wait until every queued line for stdout and stderr is written, at most
 /// `limit`: a stalled reader must not hold up an exit. Call it before the
-/// process ends.
+/// process ends, and before a direct write that belongs after those lines.
 pub fn flush_logs(limit: Duration) {
     let now = Instant::now();
     // A stalled stderr must leave time for the log.

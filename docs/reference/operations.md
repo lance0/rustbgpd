@@ -3930,7 +3930,8 @@ after a failed settlement does not wait.
 Panic messages and the `RUST_LOG` warning of a reload go to stderr through a
 queue of their own, of 256 KiB, with the same counter. A panic is also recorded
 in `<runtime_state_dir>/crash/`. Before any session runs, the startup banner
-and startup errors are written directly and wait for a stalled reader.
+and startup errors are written directly and wait for a stalled reader. They
+come after the lines logged before them, for which they wait up to one second.
 
 For production, collect stdout/stderr with journald, syslog, or your log agent
 of choice and apply retention outside the daemon:
