@@ -101,6 +101,11 @@ Shape == CASE Focus = "local" ->
            [] Focus = "stop-paths" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.pfx = <<1, 1, 2>>, !.acts = Stop,
                    !.paths = 1, !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.old = 1]]
+           \* The peer answers a policy change while a path waits for room.
+           [] Focus = "stop-paths-marked" ->
+                [Default EXCEPT !.pfx = <<1, 1>>, !.refresh = "marked", !.rule = "both",
+                   !.acts = Stop, !.paths = 1,
+                   !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.set = 1, !.old = 1]]
            \* The peer has only plain Route Refresh. The setting is turned on
            \* late, or the policy changes before End-of-RIB.
            [] Focus = "stop-plain" ->
@@ -115,10 +120,11 @@ Shape == CASE Focus = "local" ->
            [] Focus = "stop-restart" ->
                 [Default EXCEPT !.refresh = "plain", !.acts = Stop, !.restart = TRUE,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.down = 1, !.old = 1]]
-           \* The data never stop changing, and only the clock is sure to go on.
+           \* The policy and the data never stop changing, and only the clock is
+           \* sure to go on.
            [] Focus = "stop-steady" ->
-                [Default EXCEPT !.acts = Stop,
-                   !.budget = [@ EXCEPT !.in = 1, !.pol = 1, !.val = -1, !.old = -1]]
+                [Default EXCEPT !.acts = Stop, !.caps = <<1, 1>>,
+                   !.budget = [@ EXCEPT !.in = 1, !.pol = -1, !.val = -1, !.old = -1]]
            \* "block" becomes "shutdown" with the policy.
            [] Focus = "stop-switch" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.acts = <<"block", "stop">>,
@@ -267,8 +273,10 @@ OverflowAll(x) ==
 \* first route of a family sets the data its routes were judged with.
 Keep(x, k, r, v) ==
     LET f == Fams[k]
+        first == \A j \in Of(f) : x.kept[j].m = "gone"
         y == [x EXCEPT !.kept[k] = Empty,
-                !.jud[f] = IF \A j \in Of(f) : x.kept[j].m = "gone" THEN "now" ELSE @]
+                !.jud[f] = IF first THEN "now" ELSE @,
+                !.wait = IF first THEN @ \ {f} ELSE @]
         new == x.kept[k].m \in (IF Fault = "revived" THEN {"gone"} ELSE {"gone", "dead"})
         room == IF Fault = "extra-reject" THEN Shape.rejects + 1 ELSE Shape.rejects
     IN IF ~x.has THEN x
@@ -319,18 +327,21 @@ Hold(x) == IF \/ x.act # "stop" \/ x.al.exp \/ (Holds(x) /\ Fault = "first-hold"
 HoldQueued(x) == IF Pending(x) THEN Hold(x) ELSE x
 \* hold_limits_for_replay and judge_again. `jud` names the data that the routes
 \* of a family were judged with, or will be: those in use ("now") or older ones.
-\* It is empty after a new policy until the family is asked for.
-Unjudged(x) == {f \in Families : /\ x.jud[f] # "now" /\ Fault # "told-first"
+\* A family is in `wait` after a change that is not queued here, until the
+\* request for it.
+Unjudged(x) == {f \in Families : /\ x.jud[f] # "now" \/ f \in x.wait
+                                 /\ Fault # "told-first"
                                  /\ \E k \in Of(f) : x.kept[k].m # "gone"}
 Waits(x) == CoversData(x) /\ (Unjudged(x) # {} \/ (~Holds(x) /\ Pending(x)))
+Told(x, fams, data) == IF ~Limit THEN x
+    ELSE [x EXCEPT !.wait = @ \ fams,
+                   !.jud = [f \in Families |-> IF f \in fams THEN data ELSE @[f]]]
 HoldForReplay(x) ==
     LET fams == Unjudged(x)
         one == IF 1 \in fams THEN Walk(x, 1) ELSE x
         both == IF 2 \in fams THEN Walk(one, 2) ELSE one
     IN IF ~Waits(x) THEN x
-       ELSE Hold([both EXCEPT !.jud = [f \in Families |-> IF f \in fams THEN "now" ELSE @[f]]])
-Told(x, fams, data) == IF ~Limit THEN x
-    ELSE [x EXCEPT !.jud = [f \in Families |-> IF f \in fams THEN data ELSE @[f]]]
+       ELSE Hold(Told(both, fams, "now"))
 \* Why a limit stops a session. "unfair": the count is within the limit that
 \* came with the policy, or every kept path has room. "order": all that the policy and the data accept fits,
 \* and neither a passed deadline nor what waits for the peer excuses the stop.
@@ -390,6 +401,15 @@ Settle(x) ==
     IN [z EXCEPT !.late = @ /\ Work(z), !.stay = @ \cap Stale(z),
                  !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle),
                  !.age = IF z.act = "stop" /\ Used(z) > z.cap THEN @ ELSE 0]
+
+\* await_replay_request: a change that may be left to the peer. A path over the
+\* path limit is still evaluated here if limits are held.
+Unjudge(x) ==
+    LET fams == {f \in Families : /\ Limit /\ Holds(x) /\ Fault # "capped-left"
+                                  /\ \E k \in Out(x, "cap") : Fams[k] = f}
+        one == IF 1 \in fams THEN Walk(x, 1) ELSE x
+        both == IF 2 \in fams THEN Walk(one, 2) ELSE one
+    IN IF Limit THEN [both EXCEPT !.wait = Families] ELSE x
 
 \* offer_siblings: other paths of a prefix get its room (`off`). They wait
 \* until all else is evaluated, as a walk may still come past them.
@@ -486,7 +506,8 @@ Chunk(x) ==
         back == row.m = "wait" /\ row.v = "acc" /\ Fault # "skip-waiting"
         no == Denied(y, row.r)
         refuse == [y EXCEPT !.rib[k] = Gone,
-                     !.kept[k].v = IF All(y) \/ no = "dval" THEN no ELSE @]
+                     !.kept[k] = IF All(y) \/ no = "dval" THEN [@ EXCEPT !.v = no]
+                                 ELSE Empty]
         z == IF row.m = "live" \/ (Fault = "replay-waiting" /\ row.m # "gone")
              THEN Evaluate(y, k, row.r, FALSE)
              ELSE IF back
@@ -548,7 +569,7 @@ Down(x, keep) ==
           !.rib = [k \in Keys |-> IF kept /\ y.rib[k].m # "gone"
                                   THEN [y.rib[k] EXCEPT !.m = "gr"] ELSE Gone],
           !.debt = [f \in Families |-> "no"], !.told = {}, !.stay = {},
-          !.blocked = FALSE, !.al = NoAl, !.jud = [f \in Families |-> "now"], !.rec = {}, !.late = FALSE,
+          !.blocked = FALSE, !.al = NoAl, !.jud = [f \in Families |-> "now"], !.wait = {}, !.rec = {}, !.late = FALSE,
           !.age = 0, !.chg = FALSE, !.lone = FALSE, !.walked = 1]
 
 Use(x, b) == [x EXCEPT !.left[b] = IF @ < 0 THEN @ ELSE @ - 1]
@@ -614,9 +635,9 @@ Manage(op, old) == [op |-> op, old |-> old, todo |-> Order, bad |-> {}]
 \* record_import_refresh_debt, restart_retained_replay and
 \* install_import_limits (which returns early if no limit changes).
 Install(x, p) ==
-    LET y == Told([Restart(x) EXCEPT !.pol = p, !.debt = [f \in Families |-> "await"],
+    LET y == [Unjudge(Restart(x)) EXCEPT !.pol = p, !.debt = [f \in Families |-> "await"],
                 !.cap = IF Fault = "split" THEN @ ELSE Cap(p), !.act = Shape.acts[p],
-                !.chg = Limit], Families, "none")
+                !.chg = Limit]
         same == y.cap = x.cap /\ y.act = x.act
         inh == IF ~Limit \/ same THEN y
                ELSE Inherit(y, IF y.act = "stop" /\ Used(y) > y.cap THEN Used(y) ELSE 0)
@@ -643,12 +664,15 @@ Finish(x) ==
        ELSE Down(y, FALSE)
 \* revalidate_import: queue what may change, or have the peer asked.
 Tell(x, fly) ==
-    LET judged == {f \in Families : fly.full \/ x.jud[f] # "none"}
-        data == IF fly.full \/ fly.new \/ Fault = "newest-table" THEN "now" ELSE "old"
+    LET data == IF fly.full \/ fly.new \/ Fault = "newest-table" THEN "now" ELSE "old"
         here == Shape.reval /\ CoversData(x)
         y == [x EXCEPT !.fly = NoFly, !.chg = Limit]
-        z == IF Fault = "stale-table" \/ (Fault # "early-table" /\ ~here) THEN y
-             ELSE Told(y, judged, data)
+        told == Told(y, Families, data)
+        \* judge_table: a partial change says nothing about an older request.
+        z == IF Fault = "stale-table" THEN IF here THEN y ELSE Unjudge(y)
+             ELSE IF Fault = "early-table" \/ (here /\ fly.full) THEN told
+             ELSE IF here THEN [told EXCEPT !.wait = y.wait]
+             ELSE Unjudge(told)
     IN IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
        ELSE [z EXCEPT !.mgr = Manage("data", 0)]
 Request ==
@@ -656,10 +680,13 @@ Request ==
     /\ LET f == Head(s.mgr.todo)
            x == [s EXCEPT !.mgr.todo = Tail(@)]
            told == Told(x, {f}, "now")
+           \* Data that the session has yet to be told of stay marked: the peer
+           \* was asked for an older change.
+           ask == IF Fault = "ask-table" THEN told ELSE [x EXCEPT !.wait = @ \ {f}]
            walk == [Walk(told, f) EXCEPT !.chg = Limit,
                                          !.debt[f] = IF @ = "no" THEN "no" ELSE "local"]
            y == IF Covers(s, f) THEN HoldQueued(walk)
-                ELSE IF Refresh # None THEN Ask(told, {f})
+                ELSE IF Refresh # None THEN Ask(ask, {f})
                 ELSE [x EXCEPT !.mgr.bad = @ \cup {f},
                         !.mgr.todo = IF Fault = "one-refusal" THEN <<>> ELSE @]
        IN s' = IF ~s.up THEN [s EXCEPT !.mgr = Idle, !.cap = Cap(s.pol)]
@@ -729,7 +756,7 @@ Table(adj) ==
      swin |-> {}, win |-> {}, walk |-> [f \in Families |-> NoWalk],
      scan |-> NoScan, pend |-> <<>>, off |-> {}, lost |-> FALSE,
      sweep |-> FALSE, walked |-> 1, held |-> <<>>, debt |-> [f \in Families |-> "no"],
-     blocked |-> FALSE, al |-> NoAl, jud |-> [f \in Families |-> "now"], rec |-> {}, late |-> FALSE, age |-> 0,
+     blocked |-> FALSE, al |-> NoAl, jud |-> [f \in Families |-> "now"], wait |-> {}, rec |-> {}, late |-> FALSE, age |-> 0,
      chg |-> FALSE, lone |-> FALSE, stop |-> None, told |-> {}, stay |-> {}, fly |-> NoFly,
      mgr |-> Idle, due |-> Quiet, left |-> Shape.budget]
 Init == \E adj \in [Keys -> {None} \cup Shape.routes] :
@@ -853,7 +880,8 @@ Reaches == \A p \in {1, 2} :
 \* Every hold of the limits ends without the deadline, also if the peer is asked
 \* for its routes and never answers.
 Ends == Holds(s) ~> ~(Holds(s) /\ Runs)
-\* The deadline alone ends the excess: no turn, answer or command is needed.
+\* No neighbor stays above its limit for ever, however often the policy and the
+\* data change. The deadline alone sees to that: no turn or answer is needed.
 Ticks == Runs /\ s.left.old # 0 /\ s.al.on /\ (s.al.exp \/ s.al.left > 0)
 Due == Runs /\ s.al.on /\ ~s.al.exp /\ s.al.left = 0
 LiveTime == /\ Init /\ [][Next]_s

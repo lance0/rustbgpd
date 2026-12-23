@@ -1,7 +1,7 @@
 # Replaying the routes a neighbor sent
 
 `just check-kept-routes` runs [KeptRoutes.tla](KeptRoutes.tla) with TLC. It
-needs Java and uses the [shared runner](../tlc.sh). It takes a few minutes with
+needs Java and uses the [shared runner](../tlc.sh). It takes about six minutes with
 the default of 8 workers; `TLC_WORKERS` sets another number.
 
 With `retain_pre_policy` a session keeps the routes its neighbor sent, and
@@ -29,10 +29,11 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `received` | `"block"` with a received-prefix limit as well |
 | `stop`, `stop-time`, `stop-edit` | A limit with `"shutdown"`: an aggregate over two families, the deadline, and edits of the limit or its action alone |
 | `stop-marked`, `stop-plain`, `stop-restart`, `stop-set` | `"shutdown"` when the peer has to send some of the routes again |
-| `stop-paths` | `"shutdown"` with a limit on paths |
+| `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
 | `stop-switch` | `"block"` becomes `"shutdown"` with the policy |
 | `stop-validation` | `"shutdown"` with only `local_revalidation`. The data may change again before the session is told of the first change |
-| `steady`, `steady-families`, `stop-steady` | The data never stop changing. In `steady` updates never stop either |
+| `steady`, `steady-families` | The data never stop changing. In `steady` updates never stop either |
+| `stop-steady` | The policy and the data never stop changing |
 
 ## Checks
 
@@ -82,8 +83,9 @@ A limit with `"shutdown"`:
 - `HoldEnds`, `Ends`: a replay raises the limits only after a change and only
   while kept routes wait to be evaluated. This ends also if the peer is asked
   for its routes and does not answer.
-- `Expires`: the deadline alone brings the count within the limit or stops the
-  session, even if no replay ever runs.
+- `Expires`: no neighbor stays above its limit for ever, even if the policy and
+  the data never stop changing. The deadline alone brings the count within the
+  limit or stops the session, also if no replay ever runs.
 
 The script also requires that each unusual state is reached, such as an
 overflow during a walk, a failed change that is rolled back, or a deadline that
@@ -119,6 +121,8 @@ limits were being built, and expects each to fail:
 | `stale-table` | A finished change of data still counted as open, so a later route leak got an allowance |
 | `newest-table` | A finished change counted for newer data that the session had yet to be told of |
 | `early-table` | A change left to the peer counted as done before the peer was asked |
+| `ask-table` | A request for an older change counted for data that the session had yet to be told of |
+| `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 
 These remove a rule in the same way: `partial` (an incomplete family is not
 replayed), `replay-waiting` (a route that waits to be re-sent is skipped),
@@ -139,7 +143,7 @@ back) and `all-free` (one page at a time).
 | `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
 | `Turn`, `SettleStore` | `advance_retention`, `sweep_page`, `begin_retention_turn` |
-| `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_requested` |
+| `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request` |
 | `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
 | `Begin`, `End`, `Late` | `begin_refresh_accounting`, `end_refresh_accounting` in [refresh_accounting.rs](../../crates/transport/src/session/refresh_accounting.rs), `begin_refresh`, `end_refresh` |
 | `Marker`, `Admit` | `on_rib_admission` in [inbound.rs](../../crates/transport/src/session/inbound.rs), `refresh_boundary_held` |
@@ -171,7 +175,7 @@ It leaves out:
 - a limit per family for both families at once, and one that counts other
   address families
 - a change of dataset contents, and RPKI and ASPA changing on their own: there
-  is one kind of data
+  is one kind of data. An ASPA change on an iBGP session is no change
 - a refresh that an operator asks for
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation

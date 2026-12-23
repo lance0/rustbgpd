@@ -15,7 +15,7 @@ shape() {
 }
 for focus in local marked families validation switch switch-marked \
     block block-plain block-marked block-set block-paths block-queue siblings siblings-marked received \
-    stop stop-time stop-edit stop-marked stop-paths stop-plain stop-set stop-restart \
+    stop stop-time stop-edit stop-marked stop-paths stop-paths-marked stop-plain stop-set stop-restart \
     stop-switch stop-validation; do
     shape "$focus"
 done
@@ -84,6 +84,8 @@ fault joint-aggregate stop-time Within
 fault peer-open stop-plain HoldEnds
 fault stale-table stop-validation HoldEnds
 fault early-table stop-set NoOrderStop
+fault ask-table stop-paths-marked NoOrderStop
+fault capped-left stop-paths-marked NoOrderStop
 fault newest-table stop-validation NoOrderStop
 never starve steady Live Reaches
 never peer-open stop-plain Live Ends
