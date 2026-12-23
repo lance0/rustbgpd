@@ -543,15 +543,8 @@ impl std::io::Write for CapturedLog {
 
 impl CapturedLog {
     pub(super) fn install(&self) -> tracing::subscriber::DefaultGuard {
-        // While only one subscriber is registered, a log line first reached
-        // on another thread is turned off for every thread if that thread has
-        // none. Registering a second one makes tracing ask all of them.
-        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
-            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
-        });
-        std::sync::LazyLock::force(&SECOND);
         let writer = self.clone();
-        tracing::subscriber::set_default(
+        crate::test_support::capture_logs(
             tracing_subscriber::fmt()
                 .with_max_level(tracing::Level::WARN)
                 .with_ansi(false)

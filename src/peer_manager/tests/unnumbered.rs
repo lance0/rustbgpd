@@ -8809,8 +8809,6 @@ async fn drain_expected_inbound(
 /// backpressure (`#4316`) and `PeerManager` dispatches GTSM off-actor.
 #[tokio::test]
 async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwarder_channels() {
-    use tracing::instrument::WithSubscriber as _;
-
     let (accept_tx, mut accept_rx) = mpsc::channel(1);
     let listener = rustbgpd_transport::BgpListener::bind(
         SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
@@ -8821,7 +8819,8 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
     let addr = listener.local_addr().expect("listener local addr");
     let control = listener.tcp_ao_rotation_handle();
     let (tracker, accepted_count, accepted_notify) = ListenerAcceptTracker::new();
-    let listener_task = tokio::spawn(listener.run().with_subscriber(tracker));
+    let _guard = crate::test_support::capture_logs(tracker);
+    let listener_task = tokio::spawn(listener.run());
 
     let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel::<PeerManagerCommand>(1);
     let (fill_reply, _fill_rx) = oneshot::channel();
