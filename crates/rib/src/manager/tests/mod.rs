@@ -299,23 +299,24 @@ impl tracing::field::Visit for CapturedFields {
 }
 
 /// Scoped test subscriber (`tracing::subscriber::with_default`) that records
-/// every event at `level` or more severe into `events`. Sibling tests drive
-/// the same callsites through `manager.run()` on tokio workers with no
-/// subscriber, so warm the callsite under test and call
-/// `tracing::callsite::rebuild_interest_cache()` inside the scope before the
-/// measured call.
+/// every event at `level` or more severe into `events`. Install it with
+/// [`CaptureSubscriber::scoped`], which keeps the lines that a sibling test
+/// reaches first.
 struct CaptureSubscriber {
     level: tracing::Level,
     events: Arc<std::sync::Mutex<Vec<CapturedFields>>>,
 }
 
 impl CaptureSubscriber {
-    /// An unsubscribed sibling may register a new callsite while this test is
-    /// capturing it. Give tracing both dispatchers so that first registration
-    /// consults their interests instead of only that sibling's thread default.
-    fn scoped(self) -> (tracing::Dispatch, tracing::dispatcher::DefaultGuard) {
-        let quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        (quiet, tracing::subscriber::set_default(self))
+    /// While only one subscriber is registered, a log line first reached on
+    /// another thread is turned off for every thread if that thread has none.
+    /// Registering a second one makes tracing ask all of them.
+    fn scoped(self) -> tracing::dispatcher::DefaultGuard {
+        static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+            tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+        });
+        std::sync::LazyLock::force(&SECOND);
+        tracing::subscriber::set_default(self)
     }
 }
 
@@ -335,6 +336,24 @@ impl tracing::Subscriber for CaptureSubscriber {
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The thread of another test, without a subscriber, can be the first to reach
+/// a log line.
+#[test]
+fn captured_events_keep_a_line_first_logged_on_another_thread() {
+    fn log() {
+        tracing::warn!("logged on two threads");
+    }
+    let events = Arc::default();
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&events),
+    }
+    .scoped();
+    std::thread::spawn(log).join().unwrap();
+    log();
+    assert_eq!(events.lock().unwrap().len(), 1);
 }
 
 /// A chain with one exact-match Deny statement per prefix, default Permit.
@@ -2056,6 +2075,7 @@ mod owed_labeled_cursor;
 mod owed_row_cursor;
 mod owed_vpn_cursor;
 pub(in crate::manager) mod paced_selection_release;
+mod paged_jobs_together;
 mod paged_query;
 mod pcb_reload;
 mod peer_identity;

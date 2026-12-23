@@ -835,7 +835,6 @@ async fn departure_under_a_small_stream(
 async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
     use crate::manager::slice_timing::TimedActor;
     use std::time::{SystemTime, UNIX_EPOCH};
-    use tracing::instrument::WithSubscriber;
 
     let (_tx, mut manager, _log) = fleet(3, 0);
     for (peer, base, n) in [
@@ -879,7 +878,6 @@ async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
     let before = epoch_us();
     let recorder = manager.metrics.rib_actor_slice_recorder();
     let actor = async {
-        tracing::callsite::rebuild_interest_cache();
         for i in 1..3 {
             manager.handle_update(down(source(i)));
             assert!(manager.source_departure.is_none());
@@ -910,12 +908,13 @@ async fn source_departure_terminal_event_covers_sync_and_paced_disposal() {
         assert!(saw_partial_index);
         assert_eq!(terminals().len(), 2, "owner's poll is still running");
     };
-    TimedActor::new(actor, recorder, Arc::default())
-        .with_subscriber(super::CaptureSubscriber {
-            level: tracing::Level::INFO,
-            events: Arc::clone(&captured),
-        })
-        .await;
+    let capture = super::CaptureSubscriber {
+        level: tracing::Level::INFO,
+        events: Arc::clone(&captured),
+    }
+    .scoped();
+    TimedActor::new(actor, recorder, Arc::default()).await;
+    drop(capture);
     let finished = terminals();
     assert_eq!(finished.len(), 3);
     assert_eq!(finished[2]["peer"], source(0).to_string());

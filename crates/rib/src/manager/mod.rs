@@ -1572,6 +1572,9 @@ pub struct RibManager {
     /// have become retirable. The wait for route sources starts its own pass.
     helper_stale_hold_ends: u32,
     release_helper_retirement: Option<peer_lifecycle::ReleaseHelperRetirement>,
+    /// Records whose owner left before their page: the retirement lane frees
+    /// what the turn's allowance did not cover.
+    helper_retired: Vec<BTreeSet<ExemptKey>>,
     /// One allowance across nested distribution, resync and release passes.
     /// Outside the actor loop a standalone driver call gets one page.
     helper_rows_left: Option<usize>,
@@ -3820,6 +3823,7 @@ impl RibManager {
             hold_exempt_withdrawn: BTreeMap::new(),
             helper_stale_hold_ends: 0,
             release_helper_retirement: None,
+            helper_retired: Vec::new(),
             helper_rows_left: None,
             helper_retry_after: None,
             helper_stale_exempt: BTreeMap::new(),
@@ -5400,11 +5404,7 @@ impl RibManager {
             self.dirty_unit_due(peer)
         }) || self.next_late_release_join().is_some()
             || !self.pending_inbound_refresh.is_empty()
-            || self.helper_stale_exempt.iter().any(|(&peer, carried)| {
-                self.replacement_checkpoint(false);
-                self.helper_stale_needs_rescan(peer, carried)
-                    && self.helper_stale_exempt_runnable(peer)
-            })
+            || self.helper_recheck_due()
             || self.outbound_limit_recovery_runnable()
             || self.deferred_refresh_pending()
             || self.owed_eviction_pending()
@@ -5508,7 +5508,7 @@ impl RibManager {
         tick.backlog = self.with_resync_readiness(|manager| {
             manager.resync_dirty_peers_with_readiness(include_markers, &mut tick.owed_cut)
         }) || replay_woke
-            || self.helper_retry_after.is_some();
+            || self.helper_page_due();
         tick
     }
 
@@ -9820,7 +9820,7 @@ impl RibManager {
                     let interval = if self.owing_runnable()
                         || self.initial_member_replays.parked()
                         || self.orr_resync_runnable()
-                        || self.helper_retry_after.is_some()
+                        || self.helper_page_due()
                     {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
@@ -9833,7 +9833,7 @@ impl RibManager {
                 } else if resync_armed
                     && (self.owing_runnable()
                         || self.orr_resync_runnable()
-                        || self.helper_retry_after.is_some())
+                        || self.helper_page_due())
                 {
                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
                     if resync_sleep.deadline() > soon {

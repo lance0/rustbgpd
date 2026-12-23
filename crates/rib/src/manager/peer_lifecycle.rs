@@ -240,17 +240,33 @@ pub(super) fn prefix_keys(prefix: Prefix) -> std::ops::RangeInclusive<ExemptKey>
 }
 
 /// Whether any carried key's prefix is in `changed`, walking the smaller
-/// side.
+/// side. Keys that `counts` refuses must follow those it accepts.
 fn touches_changed(
     keys: &std::collections::BTreeSet<ExemptKey>,
     changed: &HashSet<Prefix>,
+    counts: impl Fn(&ExemptKey) -> bool,
 ) -> bool {
     if changed.len() < keys.len() {
         changed
             .iter()
-            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some())
+            .any(|&prefix| keys.range(prefix_keys(prefix)).next().is_some_and(&counts))
     } else {
-        keys.iter().any(|key| names_changed(key, changed))
+        keys.iter()
+            .take_while(|key| counts(key))
+            .any(|key| names_changed(key, changed))
+    }
+}
+
+impl super::HelperStaleExempt {
+    /// Whether the current scan is past `key`, or none is open. An open one
+    /// still reaches the keys after its cursor and sees their latest state.
+    fn scanned(&self, key: &ExemptKey) -> bool {
+        self.after.as_ref().is_none_or(|after| key <= after)
+    }
+
+    /// Whether a change of `changed` needs another scan.
+    pub(super) fn passed_change(&self, changed: &HashSet<Prefix>) -> bool {
+        touches_changed(&self.keys, changed, |key| self.scanned(key))
     }
 }
 
@@ -1384,7 +1400,8 @@ impl RibManager {
     fn carry_helper_stale_exempt(&mut self, peer: PeerId, session_id: u64) {
         let queued = self
             .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+            .unwrap_or_default();
         let helper = self
             .live_sessions
             .get(&peer)
@@ -1399,16 +1416,18 @@ impl RibManager {
             self.peer_may_hold_stale.insert(peer);
         } else {
             self.peer_may_hold_stale.remove(&peer);
+            self.retire_helper_set(queued);
             return;
         }
         // Carry while our next End-of-RIB toward the peer may be held: by a
         // selection hold, armed now or later, by its replay grace window, or
         // by the wait for returning route sources.
         if !self.helper_stale_may_hold(peer) {
+            self.retire_helper_set(queued);
             return;
         }
         self.with_peer_teardown_readiness(|manager| {
-            manager.carry_helper_stale_exempt_owned(peer, queued.unwrap_or_default());
+            manager.carry_helper_stale_exempt_owned(peer, queued);
         });
     }
 
@@ -1472,6 +1491,7 @@ impl RibManager {
             }
         }
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
+            self.retire_helper_set(keys);
             return;
         };
         // An earlier session's carry also moves to this session when it
@@ -1558,9 +1578,19 @@ impl RibManager {
     /// A deleted or rebound neighbor's next session is a different peer's.
     fn forget_helper_stale_exempt(&mut self, peer: PeerId) {
         self.peer_may_hold_stale.remove(&peer);
-        self.helper_stale_exempt.remove(&peer);
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        if let Some(carried) = self.helper_stale_exempt.remove(&peer) {
+            self.retire_helper_set(carried.keys);
+        }
+        self.retire_peer_hold_ledger(peer);
+    }
+
+    fn retire_peer_hold_ledger(&mut self, peer: PeerId) {
+        if let Some(ledger) = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Peer(peer))
+        {
+            self.retire_helper_set(ledger);
+        }
     }
 
     /// Whether the prefix still has a candidate route this peer could be
@@ -1670,14 +1700,15 @@ impl RibManager {
                     .iter()
                     .rev()
                     .inspect(|_| checkpoint())
-                    .map_while(ExemptKey::flowspec)
-                    .any(|key| changed.contains(&key))
+                    .map_while(|row| row.flowspec().map(|key| (row, key)))
+                    .any(|(row, key)| carried.scanned(row) && changed.contains(&key))
             } else {
                 changed.iter().any(|key| {
                     checkpoint();
                     let row = ExemptKey::from(key.clone());
-                    carried.keys.contains(&row)
-                        || carried.keys.contains(&row.with_replacement(true))
+                    [row.clone(), row.with_replacement(true)]
+                        .iter()
+                        .any(|row| carried.scanned(row) && carried.keys.contains(row))
                 })
             };
             if touched {
@@ -1793,7 +1824,8 @@ impl RibManager {
             && let Some(prefix) = changed.iter().next()
         {
             let family = usize::from(matches!(prefix, Prefix::V6(_)));
-            if !carried.release_changed[family] && touches_changed(&carried.keys, changed) {
+            if !carried.release_changed[family] && touches_changed(&carried.keys, changed, |_| true)
+            {
                 carried.release_changed[family] = true;
             }
         }
@@ -1841,7 +1873,7 @@ impl RibManager {
     pub(super) fn flush_departure_helper_stale(&mut self, peer: PeerId, changed: &HashSet<Prefix>) {
         if let Some(carried) = self.helper_stale_exempt.get_mut(&peer)
             && carried.settled
-            && touches_changed(&carried.keys, changed)
+            && carried.passed_change(changed)
         {
             carried.settled = false;
         }
@@ -1929,7 +1961,7 @@ impl RibManager {
                 continue;
             }
             let invalidated =
-                !first && rescan && (!carried.settled || touches_changed(&carried.keys, changed));
+                !first && rescan && (!carried.settled || carried.passed_change(changed));
             left -= candidates.len();
             if left == 0 {
                 self.helper_retry_after = Some(peer);
@@ -2049,7 +2081,7 @@ impl RibManager {
         for (&peer, carried) in &self.helper_stale_exempt {
             if self.helper_stale_flush_candidate(peer) {
                 ready.push(peer);
-            } else if carried.settled && touches_changed(&carried.keys, changed) {
+            } else if carried.settled && carried.passed_change(changed) {
                 skipped_touched.push(peer);
             }
         }
@@ -2127,7 +2159,35 @@ impl RibManager {
     }
 
     pub(super) fn release_helper_retirement_pending(&self) -> bool {
-        self.release_helper_retirement.is_some()
+        self.release_helper_retirement.is_some() || !self.helper_retired.is_empty()
+    }
+
+    /// Free a record its owner left behind: now what this turn's allowance
+    /// still covers, the rest in the retirement lane.
+    pub(super) fn retire_helper_set(&mut self, mut keys: std::collections::BTreeSet<ExemptKey>) {
+        let mut budget = self
+            .helper_rows_left
+            .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
+        if !retire_helper_keys(&mut keys, &mut budget) {
+            self.helper_retired.push(keys);
+        }
+        if self.helper_rows_left.is_some() {
+            self.helper_rows_left = Some(budget);
+        }
+    }
+
+    /// Whether a returned helper's record waits for a recheck it can take.
+    pub(super) fn helper_recheck_due(&self) -> bool {
+        self.helper_stale_exempt.iter().any(|(&peer, carried)| {
+            self.replacement_checkpoint(false);
+            self.helper_stale_needs_rescan(peer, carried) && self.helper_stale_exempt_runnable(peer)
+        })
+    }
+
+    /// The last page ran out before the rechecks did. The rotation cursor
+    /// alone can outlive them: a page can end exactly at the last key.
+    pub(super) fn helper_page_due(&self) -> bool {
+        self.helper_retry_after.is_some() && self.helper_recheck_due()
     }
 
     pub(super) fn advance_release_helper_retirement(&mut self) {
@@ -2136,6 +2196,13 @@ impl RibManager {
             .helper_rows_left
             .unwrap_or(crate::outbound_credit::CHUNK_ROWS);
         while budget > 0 {
+            if let Some(keys) = self.helper_retired.last_mut() {
+                if !retire_helper_keys(keys, &mut budget) {
+                    break;
+                }
+                self.helper_retired.pop();
+                continue;
+            }
             budget -= 1; // the owner lookup, even when a grace window keeps it
             self.replacement_checkpoint_at("helper_stale_retire", false);
             match self.release_helper_retirement {
@@ -2603,8 +2670,7 @@ impl RibManager {
         }
         // After leaving the group, which hands the group's hold ledger to
         // the peer's.
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer));
+        self.retire_peer_hold_ledger(peer);
         // The extra-withdraw drop above mutates residue even for a peer
         // whose membership removal doesn't touch a group.
         self.refresh_group_residue_gauge();

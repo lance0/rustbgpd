@@ -588,7 +588,7 @@ impl std::fmt::Display for SessionDownReason {
     }
 }
 
-/// RFC 9234 Only-to-Customer route-leak block reasons.
+/// Only-to-Customer route-leak block reasons (ADR-0071).
 ///
 /// Surfaces sharing this vocabulary:
 ///
@@ -606,6 +606,9 @@ pub enum OtcBlockReason {
     /// session with an OTC value that is not the peer's ASN
     /// (RFC 9234 §5 I2).
     IngressPeerMismatch,
+    /// Ingress: as an RS client, we received OTC unequal to the
+    /// route server's ASN (draft-ietf-idr-otc-rs-verification-02 §3).
+    IngressRsMismatch,
     /// Ingress: the OTC attribute had a malformed length, so the
     /// announcements were dropped treat-as-withdraw style
     /// (RFC 9234 §5 + RFC 7606).
@@ -619,9 +622,10 @@ pub enum OtcBlockReason {
 impl OtcBlockReason {
     /// Every canonical OTC block reason, for vocabulary walks in
     /// tests and docs.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::IngressFromCustomerRsclient,
         Self::IngressPeerMismatch,
+        Self::IngressRsMismatch,
         Self::MalformedLength,
         Self::EgressToUpstreamViaOtc,
     ];
@@ -632,6 +636,7 @@ impl OtcBlockReason {
         match self {
             Self::IngressFromCustomerRsclient => "ingress_from_customer_rsclient",
             Self::IngressPeerMismatch => "ingress_peer_mismatch",
+            Self::IngressRsMismatch => "ingress_rs_mismatch",
             Self::MalformedLength => "malformed_length",
             Self::EgressToUpstreamViaOtc => "egress_to_upstream_via_otc",
         }
@@ -1317,6 +1322,7 @@ mod tests {
             [
                 "ingress_from_customer_rsclient",
                 "ingress_peer_mismatch",
+                "ingress_rs_mismatch",
                 "malformed_length",
                 "egress_to_upstream_via_otc",
             ]

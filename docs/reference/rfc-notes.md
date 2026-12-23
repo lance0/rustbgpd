@@ -260,6 +260,13 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   `remote_role="unrecognized"` and the warning log carries the first raw value
   as `remote_role_raw`, for example `[7]`. `remote_role="none"` means the OPEN
   carried no Role capability, as with an absent Role under `strict_role`.
+- With local `role = "route_server_client"`, rustbgpd also implements
+  [draft-ietf-idr-otc-rs-verification-02 §3](https://datatracker.ietf.org/doc/html/draft-ietf-idr-otc-rs-verification-02#section-3)
+  (work in progress). A present OTC must match the route server's ASN
+  from the session, even if the server advertises no Role and the path
+  starts with a member's ASN. A mismatch withdraws any previous route
+  for that prefix and path ID without resetting the session. RFC 9234
+  §5 still supplies the server's ASN when OTC is absent.
 - The configured local Role is session-stamped into the RIB before `PeerUp`,
   so the first Adj-RIB-Out build and every subsequent export use the same
   RFC 9234 relationship semantics. Update-group identity includes that role;
