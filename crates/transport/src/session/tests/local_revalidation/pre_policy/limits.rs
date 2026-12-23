@@ -1162,14 +1162,14 @@ async fn a_limit_edit_does_not_renew_the_time_over_it() {
     negotiate(&mut f.session, true, false);
     for route in [ONE, TWO, THREE] {
         f.session
-            .process_update(announce_from(route, vec![65002, u32::from(HOLDER)]))
+            .process_update(announce_from(route, vec![65002, HOLDER]))
             .await;
     }
     tokio::time::pause();
     f.install_limit(deny_invalid(true), 1).await;
     f.replay(V4).await.unwrap();
     let ends = deadline(&f.session).unwrap();
-    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT - Duration::from_secs(1)).await;
+    tokio::time::advance(Duration::from_secs(299)).await;
     set_limits(&mut f.session, |config| config.max_prefixes_ipv4 = Some(2)).await;
     assert_eq!(f.session.fsm.state(), SessionState::Established);
     assert_eq!(deadline(&f.session), Some(ends));
