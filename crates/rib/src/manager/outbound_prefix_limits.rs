@@ -2030,8 +2030,9 @@ impl RibManager {
     /// and the apply-time recheck both read this, so a reload that measures a
     /// preflighted member over its new limit is refused before any mutation.
     ///
-    /// A set still being rebuilt lacks prefixes the member was sent. The
-    /// group's own count then stands in for them, as for an unlimited member.
+    /// A set still being rebuilt lacks prefixes the member was sent. The larger
+    /// of a selection hold's receipt and the group's own count then stands in
+    /// for them.
     fn outbound_limit_install_usage(&self, peer: PeerId, afi: Afi, grouped: bool) -> usize {
         let mut usage = self.outbound_family_usage(peer, afi, grouped);
         if self
@@ -2039,14 +2040,21 @@ impl RibManager {
             .get(&peer)
             .and_then(|limits| limits.family(afi))
             .is_some_and(|family| family.rebuilding)
-            && let Some(group) = self
+        {
+            // A selection receipt still counts what this session was sent,
+            // also after the member left its group.
+            if let Some(counts) = self.initial_group_admitted_counts(peer) {
+                usage = usage.max(counts[4 + usize::from(afi == Afi::Ipv6)]);
+            }
+            if let Some(group) = self
                 .grouped_member_of(peer)
                 .and_then(|gid| self.group_ribs.get(&gid))
-        {
-            let counts = group.family_counts_for(peer);
-            let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
-            usage =
-                usage.max(projected.map_or(0, |row| usize::try_from(row.1).unwrap_or(usize::MAX)));
+            {
+                let counts = group.family_counts_for(peer);
+                let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
+                usage = usage
+                    .max(projected.map_or(0, |row| usize::try_from(row.1).unwrap_or(usize::MAX)));
+            }
         }
         let Some(proof) = (usage != usize::MAX)
             .then(|| self.outbound_limit_seed_proof(peer, afi, grouped))

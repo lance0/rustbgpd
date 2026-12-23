@@ -254,7 +254,9 @@ Three rules keep that record right and short-lived:
   follows it, and the set stays until then.
 - A set that is still being rebuilt, because the member's admission record was
   refused, lacks prefixes the member was sent. A new maximum is then checked
-  against at least the group's own count.
+  against at least the group's own count, and against the count of sent routes
+  that a selection hold keeps. The latter also covers a member that left its
+  group. With neither count, a maximum that is too low can still be accepted.
 
 ### Blocking episodes, lifecycle, and observability
 
