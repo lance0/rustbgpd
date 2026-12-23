@@ -474,13 +474,21 @@ impl PeerManager {
         (committed, materialization)
     }
 
-    fn classify_transaction_with_rr_guard(
+    /// Every guard on a forward edit. The abort of a transaction, whose new
+    /// neighbors replace any member and which enables no RR mode, has neither.
+    fn classify_forward_transaction(
         &self,
         diff: &crate::config::ConfigDiff,
         candidate: &Config,
     ) -> crate::config::ConfigTransactionSectionClassification {
         let mut classification = self.classify_config_transaction(diff, candidate);
         self.apply_rr_enable_preflight(candidate, &mut classification);
+        let added = diff.neighbors.added.iter().filter_map(|neighbor| {
+            let address = neighbor.address.parse().ok()?;
+            Some(PeerKey::new(address, neighbor.interface.clone()))
+        });
+        (classification.unsupported_sections)
+            .extend(added.filter_map(|peer| self.refuse_over_disabled_member(&peer).err()));
         classification
     }
 
@@ -564,7 +572,7 @@ impl PeerManager {
             // A rollback restores a prior snapshot; it never enables a mode.
             self.classify_config_transaction(operational_diff, candidate)
         } else {
-            self.classify_transaction_with_rr_guard(operational_diff, candidate)
+            self.classify_forward_transaction(operational_diff, candidate)
         };
         let status = if classification.is_noop() {
             RuntimeConfigTransactionStatus::Noop

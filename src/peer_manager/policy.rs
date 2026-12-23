@@ -236,7 +236,7 @@ pub(super) fn reads_changing_dataset(
 /// The union is retained even if a candidate chain stops referencing a dataset.
 /// Compensation must refresh everyone who could have evaluated either view.
 pub(super) struct DatasetDependent {
-    peer: PeerKey,
+    pub(super) peer: PeerKey,
     import: bool,
     export: bool,
 }

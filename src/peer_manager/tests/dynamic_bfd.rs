@@ -768,3 +768,79 @@ async fn a_session_ending_before_its_first_bfd_commit_leaves_nothing() {
     );
     lab.assert_unregistered(MEMBER);
 }
+
+/// A reload adds a static neighbor at a live member's address. The address
+/// changes hands with its BFD session: the neighbor's own if it runs BFD, and
+/// none otherwise. A strict neighbor waits for it.
+#[tokio::test]
+async fn a_neighbor_added_over_a_live_member_gets_its_own_bfd_session() {
+    for strict in [None, Some(false), Some(true)] {
+        let mut lab = lab(range_bfd_config());
+        lab.accept(MEMBER).await;
+        let mut candidate = lab.mgr.current_config.clone();
+        let mut neighbor = config_neighbor(MEMBER, 65002);
+        neighbor.bfd = strict.map(|strict| crate::config::BfdConfig {
+            strict,
+            ..range_bfd("fast")
+        });
+        candidate.neighbors.push(neighbor);
+        let actions =
+            crate::config::plan_reload_peer_actions(&lab.mgr.current_config, &candidate).unwrap();
+        let outcome = Box::pin(lab.mgr.apply_reload_generation(
+            candidate,
+            actions,
+            crate::config::PreparedDatasetGeneration::default(),
+        ))
+        .await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{strict:?}: {outcome:?}"
+        );
+        assert!(!lab.mgr.peers[&key(MEMBER)].is_dynamic, "{strict:?}");
+        if let Some(strict) = strict {
+            assert_eq!(lab.member(MEMBER).unwrap().strict, strict);
+            assert_eq!(lab.published(), [(MEMBER, MEMBER.to_string(), true)]);
+            assert!(
+                !lab.mgr
+                    .bfd_coupling
+                    .as_ref()
+                    .unwrap()
+                    .bound
+                    .contains(&MEMBER)
+            );
+        } else {
+            lab.assert_unregistered(MEMBER);
+        }
+        assert_eq!(lab.mgr.bfd_withholding(&MEMBER), strict == Some(true));
+    }
+}
+
+/// The same reload fails to start the neighbor. Neither the member's BFD
+/// session nor the neighbor's stays behind, and the router gets the range's.
+#[tokio::test]
+async fn a_failed_add_over_a_live_member_leaves_no_bfd_session() {
+    let mut lab = lab(range_bfd_config());
+    lab.accept(MEMBER).await;
+    let mut candidate = lab.mgr.current_config.clone();
+    let mut neighbor = config_neighbor(MEMBER, 65002);
+    neighbor.bfd = Some(range_bfd("slow"));
+    candidate.neighbors.push(neighbor);
+    let actions =
+        crate::config::plan_reload_peer_actions(&lab.mgr.current_config, &candidate).unwrap();
+    lab.mgr.fail_next_peer_start = true;
+    let outcome = Box::pin(lab.mgr.apply_reload_generation(
+        candidate,
+        actions,
+        crate::config::PreparedDatasetGeneration::default(),
+    ))
+    .await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    lab.assert_unregistered(MEMBER);
+    lab.accept(MEMBER).await;
+    assert!(lab.mgr.peers[&key(MEMBER)].is_dynamic);
+    assert_eq!(lab.member(MEMBER).unwrap().detect_mult, 3);
+    assert!(!lab.mgr.bfd_withholding(&MEMBER));
+}
