@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Run from the workspace root.
+set -euo pipefail
+model=formal/eor-wait/EorWait
+# shellcheck source=formal/tlc.sh
+source formal/tlc.sh
+
+for run in roster overlap families refresh mutual host rule; do
+    echo "End-of-RIB wait: $run"
+    sed "s/Run = .*/Run = \"$run\"/" "$model.cfg" >"$work/$module.cfg"
+    check_model 120s 2
+done
+
+control() {
+    reject "$1-$2" "$3" "/^CONSTANT /{s/Run = .*/Run = \"$1\"/;s/Omit = .*/Omit = \"$2\"/;}"
+}
+control roster old RoutesFirst
+control roster cutoff RoutesFirst
+control families data RoutesFirst
+control families reload StartupWait
+control refresh dirty RefreshProgress
+control overlap repeat Once
+control roster timeout Eventually
+control mutual cycle NoCycle
+control mutual receiver NoCycle
+control host carry RemovedGone
+control rule carry RemovedGone

@@ -7,6 +7,8 @@
 #     Peer↔Peer;
 #   * incompatible Provider↔Provider and strict-without-remote-role fail closed;
 #   * rustbgpd Provider egress adds OTC for a route sent to an FRR Customer;
+#   * FRR AS 65006 → transparent, roleless AS 65008 → rustbgpd AS 65001:
+#     the RS client rejects the member's OTC even without Role negotiation;
 #   * raw Customer ingress with OTC is rejected as a leak while the session stays
 #     up;
 #   * raw malformed OTC length is treated as withdraw for announcements while
@@ -43,6 +45,8 @@ topology:
         - ip link set eth5 up
         - ip addr add 10.55.6.1/24 dev eth6
         - ip link set eth6 up
+        - ip addr add 10.55.7.1/24 dev eth7
+        - ip link set eth7 up
       env:
         RUST_LOG: info
 
@@ -95,6 +99,22 @@ topology:
       exec:
         - ip addr add 10.55.5.2/24 dev eth1
         - ip link set eth1 up
+        - ip addr add 10.55.8.2/24 dev eth2
+        - ip link set eth2 up
+
+    unchecked-rs:
+      kind: linux
+      image: rustbgpd:dev
+      cmd: sleep infinity
+      binds:
+        - ./configs/rustbgpd-m55-rs.toml:/etc/rustbgpd/config.toml:ro
+        - ../fixtures/grpc-test-only-operator.token:/run/rustbgpd/grpc-test-only-operator.token:ro
+        - ./scripts/start-rustbgpd.sh:/usr/local/bin/start-rustbgpd.sh:ro
+      exec:
+        - ip addr add 10.55.7.2/24 dev eth1
+        - ip link set eth1 up
+        - ip addr add 10.55.8.1/24 dev eth2
+        - ip link set eth2 up
 
     raw-customer:
       kind: linux
@@ -113,3 +133,5 @@ topology:
     - endpoints: ["rustbgpd:eth4", "frr-mismatch:eth1"]
     - endpoints: ["rustbgpd:eth5", "frr-norole:eth1"]
     - endpoints: ["rustbgpd:eth6", "raw-customer:eth1"]
+    - endpoints: ["rustbgpd:eth7", "unchecked-rs:eth1"]
+    - endpoints: ["unchecked-rs:eth2", "frr-norole:eth2"]
