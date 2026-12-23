@@ -320,7 +320,7 @@ impl DeltaScan {
 /// validation tables and a dataset's contents change under an installed chain.
 /// Tables are compared by address, and an absent one is a dangling `Weak`.
 #[derive(Clone, Debug, Default)]
-struct ImportInputs {
+pub(super) struct ImportInputs {
     vrps: Weak<rustbgpd_rpki::VrpTable>,
     aspas: Weak<rustbgpd_rpki::AspaTable>,
     datasets: Vec<u64>,
@@ -956,6 +956,11 @@ impl ValidationRetention {
         lists.any(|listed| !listed.is_empty())
     }
 
+    /// Whether the path limit withholds a route that is kept.
+    pub(super) fn is_capped(&self, key: &RetainedKey) -> bool {
+        self.capped[family_index(prefix_afi(key.0))].contains(key)
+    }
+
     /// Prefixes with a kept path over the path limit, which may have room again.
     pub(super) fn capped_prefixes(&self) -> impl Iterator<Item = Prefix> {
         self.capped.iter().flatten().map(|key| key.0)
@@ -1581,6 +1586,21 @@ impl PeerSession {
         inputs
     }
 
+    /// What import policy reads now, if `parsed` can bring a family its first
+    /// kept route. Taken before that route is evaluated: with data that changes
+    /// meanwhile, the family counts as evaluated with the older, and not with
+    /// what its routes never saw.
+    pub(super) fn inputs_before_first_route(&self, parsed: &ParsedUpdate) -> Option<ImportInputs> {
+        let store = self.validation_retention.as_ref()?;
+        let first = |afi| store.retains(afi) && store.routes[family_index(afi)].is_empty();
+        let mut announced = parsed.attributes.iter().filter_map(|attr| match attr {
+            PathAttribute::MpReachNlri(mp) if mp.safi == Safi::Unicast => Some(mp.afi),
+            _ => None,
+        });
+        (!parsed.announced.is_empty() && first(Afi::Ipv4) || announced.any(first))
+            .then(|| self.import_inputs())
+    }
+
     /// Kept routes are queued to be evaluated again: until that is done,
     /// accepted routes count under old and new results together.
     pub(super) fn hold_limits_for_queued_replay(&mut self) {
@@ -1908,10 +1928,12 @@ impl PeerSession {
 
     /// Apply one UPDATE's effect on the store: forget `forget`, then retain or
     /// forget each evaluated identity (`Some((reach, verdict))` = retain).
+    /// `inputs` is from [`Self::inputs_before_first_route`].
     pub(super) fn update_validation_retention(
         &mut self,
         forget: impl IntoIterator<Item = RetainedKey>,
         evaluated: Vec<EvaluatedRoute>,
+        inputs: Option<&ImportInputs>,
         received_at: impl Fn(RetainedKey) -> ReceivedAt,
         attrs: impl FnOnce() -> Arc<AttrSet>,
     ) {
@@ -1943,14 +1965,13 @@ impl PeerSession {
                 && evaluated.iter().any(|(key, _)| prefix_afi(key.0) == afi)
         });
         let ceilings = (store.rule == RetentionRule::All).then(|| self.insert_ceilings());
-        let inputs = first.contains(&true).then(|| self.import_inputs());
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
         store.ceilings = ceilings.unwrap_or(store.ceilings);
         for (judged, first) in store.judged.iter_mut().zip(first) {
-            if first {
-                judged.clone_from(&inputs);
+            if first && let Some(inputs) = inputs {
+                *judged = Some(inputs.clone());
             }
         }
         // Intern only what will be held: a set no route references is never

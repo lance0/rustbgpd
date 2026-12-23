@@ -2454,11 +2454,6 @@ impl PeerSession {
         let (bound, max_prefix_action) = self.path_receive_limit();
         let mut first = None;
         for path in exceeded {
-            let action = match path.action {
-                MaxPrefixAction::Shutdown => "shutdown",
-                MaxPrefixAction::Block => "block",
-                MaxPrefixAction::Warning => "warning",
-            };
             let Some(index) = PATH_CAP_FAMILIES
                 .iter()
                 .position(|family| *family == path.family)
@@ -2466,10 +2461,8 @@ impl PeerSession {
                 debug_assert!(false, "Add-Path receive cap on an uncapped family");
                 continue;
             };
-            let family =
-                rustbgpd_wire::family_label(path.family.0, path.family.1).unwrap_or("unknown");
-            self.metrics
-                .record_add_path_receive_limit_attempt(&self.peer_label, family, action);
+            self.record_path_receive_attempt(&path);
+            let action = path.action.as_str();
             self.log_path_receive_limit(index, &path.key, path.path_id, path.count, action);
             first.get_or_insert((path.count, path.family));
         }
@@ -2487,6 +2480,15 @@ impl PeerSession {
             path_limit: true,
         })
         .await
+    }
+
+    fn record_path_receive_attempt(&self, path: &ExceededPath) {
+        let (afi, safi) = path.family;
+        self.metrics.record_add_path_receive_limit_attempt(
+            &self.peer_label,
+            rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
+            path.action.as_str(),
+        );
     }
 
     /// Counting a kept path can take its prefix over the path limit.

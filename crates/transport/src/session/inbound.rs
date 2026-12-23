@@ -2628,6 +2628,7 @@ impl PeerSession {
         self.update_validation_retention(
             forget,
             Vec::new(),
+            None,
             |_| ReceivedAt::now(),
             || unreachable!(),
         );
@@ -2690,6 +2691,8 @@ impl PeerSession {
             self.metrics
                 .set_rejected_routes_retained(&self.peer_label, self.rejected_routes.len());
         }
+        // The room a removed path leaves is for a kept path of its prefix.
+        self.offer_siblings(loop_withdrawn.iter().map(|&(prefix, _)| prefix));
         for rule in &loop_fs_withdrawn {
             self.forget_flowspec(rule);
         }
@@ -3662,6 +3665,7 @@ impl PeerSession {
             .validation_retention
             .as_ref()
             .is_some_and(ValidationRetention::retains_input);
+        let inputs_before = self.inputs_before_first_route(&parsed);
         let drop_origin_validation_state = is_ebgp
             && !self.config.route_server_client
             && !self.config.accept_origin_validation_state;
@@ -4992,6 +4996,7 @@ impl PeerSession {
             self.update_validation_retention(
                 retention_forget,
                 retention_evaluated,
+                inputs_before.as_ref(),
                 |key| receive_stamp(key.0, key.1),
                 || {
                     // The decoded vectors carry spare capacity, which would be held
@@ -5129,9 +5134,19 @@ impl PeerSession {
         );
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
         if !exceeded_paths.is_empty() && self.capped_during_replay() {
-            exceeded_paths.retain(|path| match path.key {
-                super::PathCapKey::Prefix(prefix) => !self.keeps_capped((prefix, path.path_id)),
-                super::PathCapKey::Vpn(_) => true,
+            // Only a path that is kept can be judged later.
+            exceeded_paths.retain(|path| {
+                let super::PathCapKey::Prefix(prefix) = path.key else {
+                    return true;
+                };
+                let waits = self
+                    .validation_retention
+                    .as_ref()
+                    .is_some_and(|store| store.is_capped(&(prefix, path.path_id)));
+                if waits && from_wire {
+                    self.record_path_receive_attempt(path);
+                }
+                !waits
             });
         }
         exceeded_paths.append(&mut vpn_labeled_exceeded);
