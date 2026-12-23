@@ -1,0 +1,19 @@
+# Suggested limits: twice the current count, and at least 100 above it.
+# They come from one reading; compare them with each client's peak first.
+# Add these keys to the client's existing max_prefix block and keep its other
+# keys, such as action. count_rejected_routes covers both address families.
+clients:
+  - asn: 4242
+    ip: "192.0.2.11"
+    cfg:
+      filtering:
+        max_prefix:
+          count_rejected_routes: true
+          limit_ipv4: 800
+  - asn: 197000
+    ip: "2001:db8:0:1::22"
+    cfg:
+      filtering:
+        max_prefix:
+          count_rejected_routes: false
+          limit_ipv6: 160

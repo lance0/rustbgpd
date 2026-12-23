@@ -1362,6 +1362,8 @@ struct BgpMetricsInner {
 
     // ── RPKI ───────────────────────────────────────────────────
     rpki_vrp_count: IntGaugeVec,
+    rpki_cache_records: IntGaugeVec,
+    rpki_cache_record_drop: IntGaugeVec,
     rpki_cache_effective_expire_seconds: IntGaugeVec,
     rpki_cache_end_of_data_ready: IntGaugeVec,
     rpki_cache_connected: IntGaugeVec,
@@ -3263,6 +3265,24 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let rpki_cache_records = IntGaugeVec::new(
+            Opts::new(
+                "bgp_rpki_cache_records",
+                "Retained records from this cache before merging: distinct IPv4 or IPv6 VRPs or ASPA customer ASNs",
+            ),
+            &["cache", "kind"],
+        )
+        .expect("valid metric definition");
+
+        let rpki_cache_record_drop = IntGaugeVec::new(
+            Opts::new(
+                "bgp_rpki_cache_record_drop",
+                "Whether the retained record total is still more than 2% below its value before a large drop",
+            ),
+            &["cache"],
+        )
+        .expect("valid metric definition");
+
         let rpki_cache_effective_expire_seconds = IntGaugeVec::new(
             Opts::new(
                 "bgp_rpki_cache_effective_expire_seconds",
@@ -4546,6 +4566,12 @@ impl BgpMetrics {
             .register(Box::new(rpki_vrp_count.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(rpki_cache_records.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(rpki_cache_record_drop.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(rpki_cache_effective_expire_seconds.clone()))
             .expect("metric not already registered");
         registry
@@ -4986,6 +5012,8 @@ impl BgpMetrics {
             selection_deferral_timeouts,
             selection_deferral_ledger_overflows,
             rpki_vrp_count,
+            rpki_cache_records,
+            rpki_cache_record_drop,
             rpki_cache_effective_expire_seconds,
             rpki_cache_end_of_data_ready,
             rpki_cache_connected,
@@ -7708,6 +7736,36 @@ impl BgpMetrics {
     /// Set RPKI VRP count by address family.
     pub fn set_rpki_vrp_count(&self, af: &str, count: i64) {
         self.0.rpki_vrp_count.with_label_values(&[af]).set(count);
+    }
+
+    /// Publish one retained contribution (IPv4 VRPs, IPv6 VRPs, ASPA
+    /// customers) or remove its series on flush or expiry.
+    pub fn set_rpki_cache_records(&self, cache: &str, counts: Option<[usize; 3]>, low: bool) {
+        self.set_rpki_cache_count(cache, "ipv4", counts.map(|c| c[0]));
+        self.set_rpki_cache_count(cache, "ipv6", counts.map(|c| c[1]));
+        self.set_rpki_cache_count(cache, "aspa", counts.map(|c| c[2]));
+        if counts.is_some() {
+            self.0
+                .rpki_cache_record_drop
+                .with_label_values(&[cache])
+                .set(i64::from(low));
+        } else {
+            let _ = self.0.rpki_cache_record_drop.remove_label_values(&[cache]);
+        }
+    }
+
+    fn set_rpki_cache_count(&self, cache: &str, kind: &str, count: Option<usize>) {
+        if let Some(count) = count {
+            self.0
+                .rpki_cache_records
+                .with_label_values(&[cache, kind])
+                .set(i64::try_from(count).unwrap_or(i64::MAX));
+        } else {
+            let _ = self
+                .0
+                .rpki_cache_records
+                .remove_label_values(&[cache, kind]);
+        }
     }
 
     /// Set the effective RTR expire interval (seconds) for one cache,

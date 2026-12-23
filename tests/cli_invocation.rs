@@ -78,7 +78,7 @@ fn unknown_options_use_the_documented_invocation_exit() {
         "{stderr}"
     );
     let usage = concat!(
-        "usage: rustbgpd [--runtime-state-dir DIR] [--check [--strict]] [--diff PATH] [--json] ",
+        "usage: rustbgpd [--runtime-state-dir DIR] [--check [--strict]] [--diff PATH] [--check-mrt FILE] [--json] ",
         "[--init-config PROFILE] [--dump-config-schema] [CONFIG_PATH]\n",
         "       rustbgpd --release-core-isolation --runtime-state-dir DIR\n",
         "       rustbgpd (--help | -h)\n",

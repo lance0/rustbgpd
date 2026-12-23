@@ -56,6 +56,7 @@ mod reconcile;
 mod recovery;
 mod retained_dynamic;
 mod rotation;
+pub(crate) use dynamic::in_dynamic_range;
 pub(crate) use policy::reset_sessions_without_route_refresh;
 pub(crate) use rotation::TCP_AO_AWAITING_PEER_PREFIX;
 mod snapshot;

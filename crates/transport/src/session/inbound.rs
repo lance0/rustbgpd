@@ -114,7 +114,7 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
 
 /// Whether the raw `MP_REACH_NLRI` encodes any NLRI octets after its AFI,
 /// SAFI, next-hop length, next hop and reserved octet.
-fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
+pub(super) fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
     use rustbgpd_wire::constants::{attr_flags, attr_type};
     raw_path_attribute(raw_attrs, attr_type::MP_REACH_NLRI).is_some_and(|attr| {
         let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
@@ -232,7 +232,7 @@ fn otc_state(attrs: &[PathAttribute]) -> OtcState {
 }
 
 /// Announced NLRI of every family one `MP_REACH_NLRI` carries.
-fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
+pub(super) fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
     mp.announced.len()
         + mp.flowspec_announced.len()
         + mp.evpn_announced.len()

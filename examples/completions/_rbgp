@@ -566,6 +566,24 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(prefix-limits)
+_arguments "${_arguments_options[@]}" : \
+'-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
+'--tls-ca=[PEM CA bundle used to verify an HTTPS server (required for HTTPS)]:FILE:_files' \
+'--tls-cert=[PEM client certificate chain for mTLS (requires --tls-key)]:FILE:_files' \
+'--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
+'--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
+'--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--clients-yml[Print the suggestions as arouteserver clients.yml entries]' \
+'-j[Output in JSON format]' \
+'--json[Output in JSON format]' \
+'--no-color[Disable colored output]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_rbgp__subcmd__neighbor__subcmd__help_commands" \
@@ -607,6 +625,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (replay-out)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(prefix-limits)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -812,6 +834,24 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(prefix-limits)
+_arguments "${_arguments_options[@]}" : \
+'-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
+'--tls-ca=[PEM CA bundle used to verify an HTTPS server (required for HTTPS)]:FILE:_files' \
+'--tls-cert=[PEM client certificate chain for mTLS (requires --tls-key)]:FILE:_files' \
+'--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
+'--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
+'--json-version=[Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)]:MAJOR:(2)' \
+'--clients-yml[Print the suggestions as arouteserver clients.yml entries]' \
+'-j[Output in JSON format]' \
+'--json[Output in JSON format]' \
+'--no-color[Disable colored output]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_rbgp__subcmd__neighbor__subcmd__help_commands" \
@@ -853,6 +893,10 @@ _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
 (replay-out)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(prefix-limits)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
@@ -4869,6 +4913,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(prefix-limits)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
         esac
     ;;
 esac
@@ -7170,6 +7218,7 @@ _rbgp__subcmd__help__subcmd__neighbor_commands() {
 'refresh-in:Re-apply import policy by requesting an inbound route refresh' \
 'refresh-out:Re-send this peer'\''s current exportable outbound routes' \
 'replay-out:Replay this peer'\''s negotiated IPv4/IPv6 unicast routes with terminal UPDATE EoRs' \
+'prefix-limits:Compare inbound prefix limits with current counts and suggest values' \
     )
     _describe -t commands 'rbgp help neighbor commands' commands "$@"
 }
@@ -7192,6 +7241,11 @@ _rbgp__subcmd__help__subcmd__neighbor__subcmd__disable_commands() {
 _rbgp__subcmd__help__subcmd__neighbor__subcmd__enable_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp help neighbor enable commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__help__subcmd__neighbor__subcmd__prefix-limits_commands] )) ||
+_rbgp__subcmd__help__subcmd__neighbor__subcmd__prefix-limits_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp help neighbor prefix-limits commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__help__subcmd__neighbor__subcmd__refresh-in_commands] )) ||
 _rbgp__subcmd__help__subcmd__neighbor__subcmd__refresh-in_commands() {
@@ -7604,6 +7658,7 @@ _rbgp__subcmd__neighbor_commands() {
 'refresh-in:Re-apply import policy by requesting an inbound route refresh' \
 'refresh-out:Re-send this peer'\''s current exportable outbound routes' \
 'replay-out:Replay this peer'\''s negotiated IPv4/IPv6 unicast routes with terminal UPDATE EoRs' \
+'prefix-limits:Compare inbound prefix limits with current counts and suggest values' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'rbgp neighbor commands' commands "$@"
@@ -7639,6 +7694,7 @@ _rbgp__subcmd__neighbor__subcmd__help_commands() {
 'refresh-in:Re-apply import policy by requesting an inbound route refresh' \
 'refresh-out:Re-send this peer'\''s current exportable outbound routes' \
 'replay-out:Replay this peer'\''s negotiated IPv4/IPv6 unicast routes with terminal UPDATE EoRs' \
+'prefix-limits:Compare inbound prefix limits with current counts and suggest values' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'rbgp neighbor help commands' commands "$@"
@@ -7668,6 +7724,11 @@ _rbgp__subcmd__neighbor__subcmd__help__subcmd__help_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp neighbor help help commands' commands "$@"
 }
+(( $+functions[_rbgp__subcmd__neighbor__subcmd__help__subcmd__prefix-limits_commands] )) ||
+_rbgp__subcmd__neighbor__subcmd__help__subcmd__prefix-limits_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp neighbor help prefix-limits commands' commands "$@"
+}
 (( $+functions[_rbgp__subcmd__neighbor__subcmd__help__subcmd__refresh-in_commands] )) ||
 _rbgp__subcmd__neighbor__subcmd__help__subcmd__refresh-in_commands() {
     local commands; commands=()
@@ -7687,6 +7748,11 @@ _rbgp__subcmd__neighbor__subcmd__help__subcmd__replay-out_commands() {
 _rbgp__subcmd__neighbor__subcmd__help__subcmd__reset_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp neighbor help reset commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__neighbor__subcmd__prefix-limits_commands] )) ||
+_rbgp__subcmd__neighbor__subcmd__prefix-limits_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp neighbor prefix-limits commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__neighbor__subcmd__refresh-in_commands] )) ||
 _rbgp__subcmd__neighbor__subcmd__refresh-in_commands() {
