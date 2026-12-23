@@ -540,6 +540,52 @@ impl GenerationHarness {
     }
 }
 
+/// No stop admission wait, even when every session queue is full.
+#[tokio::test(start_paused = true)]
+async fn admin_down_reload_does_not_wait_one_window_per_full_queue() {
+    use super::command_fan_out::wedged_session;
+    use std::fmt::Write as _;
+
+    let mut elapsed = Vec::new();
+    for count in [1, 8, 32] {
+        let mut text = String::from(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nlog_format = \"json\"\n",
+        );
+        for n in 1..=count {
+            writeln!(
+                text,
+                "[[neighbors]]\naddress = \"192.0.2.{n}\"\nremote_asn = 65002"
+            )
+            .unwrap();
+        }
+        let mut next = load_test_config(&text);
+        let mut harness =
+            GenerationHarness::with_sessions(&next, None, |_| (wedged_session(), Arc::default()));
+        for neighbor in next.neighbors.all_mut() {
+            neighbor.admin_down = Some(true);
+        }
+        let start = tokio::time::Instant::now();
+        let outcome = harness.apply(&next).await;
+        elapsed.push((count, start.elapsed()));
+        let ReloadGenerationOutcome::Applied(receipt) = outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(receipt.stops_pending.len(), count);
+        for (peer, managed) in &harness.mgr.peers {
+            assert!(!managed.enabled && receipt.stops_pending.contains(peer));
+        }
+        harness.rib.abort();
+    }
+    assert_eq!(
+        elapsed,
+        [
+            (1, Duration::ZERO),
+            (8, Duration::ZERO),
+            (32, Duration::ZERO)
+        ]
+    );
+}
+
 /// Use the same emitted A/B policy files as the mixed dual-stack filtering
 /// measurement, with three changed members and one stable member.
 fn generated_filter_fixture() -> RsFixture {

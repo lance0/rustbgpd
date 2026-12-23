@@ -2864,9 +2864,9 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "enable: Start admission on the existing primary, 500 ms",
     ),
     (
-        "lifecycle.rs::disable_peer",
+        "lifecycle.rs::disable_peer_inner",
         1,
-        "disable: Stop admission after candidate retirement, 500 ms",
+        "operator disable: Stop admission after candidate retirement, 500 ms; reload polls once",
     ),
     (
         "lifecycle.rs::reset_peer",
