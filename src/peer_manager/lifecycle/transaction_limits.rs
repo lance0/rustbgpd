@@ -54,9 +54,9 @@ pub(in crate::peer_manager) struct LimitTrial {
     receipt: Receipt,
     first_session: u64,
     incidents: BTreeMap<Owner, Incident>,
-    /// The priors of the neighbors the trial deleted. A refused save replays
-    /// them; an abort or expiry adds the neighbors from the configuration,
-    /// which has no operator state and no holds.
+    /// The priors of the neighbors the trial deleted, for whichever undo adds
+    /// them back. An abort or expiry adds them from the configuration, which
+    /// has no operator state and no holds.
     deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
 }
 
@@ -112,14 +112,13 @@ impl PeerManager {
     }
 
     /// Give a neighbor the trial deleted and `config` adds back the runtime
-    /// state of its prior. The entry stays: a failed rollback can be retried.
+    /// state of its prior, whether `config` is that prior or configuration: an
+    /// all-peers toggle since the delete reached only the copy here. The entry
+    /// stays: a failed rollback can be retried.
     pub(in crate::peer_manager) fn with_trial_deletion(
         &self,
         mut config: PeerManagerNeighborConfig,
     ) -> PeerManagerNeighborConfig {
-        if config.restore_admin_enabled.is_some() {
-            return config;
-        }
         let peer = PeerKey::new(config.address, config.interface.clone());
         if let Some(prior) = (self.limit_trial.as_ref()).and_then(|trial| trial.deleted.get(&peer))
         {

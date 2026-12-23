@@ -257,3 +257,48 @@ async fn a_delete_with_a_limit_edit_on_another_neighbor() {
     assert!(left.is_some_and(|left| left < 600_000), "{left:?}");
     daemon.stop();
 }
+
+/// An all-peers drain, or its end, while the neighbor is deleted counts for it
+/// whichever way it comes back.
+#[tokio::test]
+async fn an_all_peers_drain_reaches_a_deleted_neighbor() {
+    for undo in [Undo::Abort, Undo::Expiry, Undo::RefusedSave] {
+        for enabled in [true, false] {
+            let (mut f, _socket) = Box::pin(client(&neighbor())).await;
+            let before = f.mgr.set_graceful_shutdown(Some(key(SOURCE)), !enabled);
+            before.await.unwrap();
+            let mut daemon = run(f);
+            let peers = daemon.peers.clone();
+            let toggle = async {
+                let (reply, toggled) = oneshot::channel();
+                let command = PeerManagerCommand::SetGracefulShutdown {
+                    peer: None,
+                    enabled,
+                    reply,
+                };
+                peers.send(command).await.unwrap();
+                toggled.await.unwrap().unwrap();
+            };
+            let deleted = load_test_config(BASE);
+            if matches!(undo, Undo::RefusedSave) {
+                let refused = async {
+                    toggle.await;
+                    false
+                };
+                daemon.apply(&deleted, "", refused).await.unwrap_err();
+            } else {
+                let applied = daemon.apply_for(&deleted, "delete", 3, async { true });
+                applied.await.unwrap();
+                toggle.await;
+                if matches!(undo, Undo::Expiry) {
+                    Box::pin(expire(&mut daemon)).await;
+                } else {
+                    Box::pin(daemon.abort("delete")).await.unwrap();
+                }
+            }
+            let drained = daemon.info().await.graceful_shutdown_advertise_intent;
+            assert_eq!(drained, enabled, "{undo:?}");
+            daemon.stop();
+        }
+    }
+}
