@@ -541,6 +541,32 @@ class ScaleSplitContractTests(unittest.TestCase):
             with self.subTest(workflow=workflow, seam=old):
                 self.mutate(old, new, workflow=workflow)
 
+    def test_staged_test_builds_fail_closed(self) -> None:
+        self.assertEqual(3, len(contract.STAGED_TEST_BUILDS))
+        for (workflow, job), step in contract.STAGED_TEST_BUILDS.items():
+            name, run, bins, rest = step.splitlines(keepends=True)
+            unlimited = re.sub(r" --(?:build-)?jobs 2", "", rest)
+            for change, new in (
+                ("missing --bins", name + run + bins.replace(" --bins", "") + rest),
+                ("missing job limit", name + run + bins + unlimited),
+                ("reversed order", name + run + rest + bins),
+                ("plain builds", name + run + unlimited + unlimited),
+                ("removed step", ""),
+                ("earlier full build", f"      - run: {unlimited.strip()}\n" + step),
+            ):
+                with self.subTest(workflow=workflow, change=change), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    self.copy_workflows(root)
+                    target = root / workflow
+                    text = target.read_text()
+                    self.assertEqual(1, text.count(step))
+                    self.assertNotEqual(step, new)
+                    target.write_text(text.replace(step, new))
+                    self.assertIn(
+                        f"{workflow}:{job}: must first build the binaries' tests, then the rest with two build jobs",
+                        check(root),
+                    )
+
     def test_scale_commands_cannot_mask_removed_core_commands(self) -> None:
         for subcommand, command in (
             ("clippy", "cargo clippy --locked -p rustbgpd-rib --all-targets -- -D warnings"),
@@ -627,15 +653,6 @@ class ScaleSplitContractTests(unittest.TestCase):
             ("  msrv:\n", "  renamed_msrv:\n"),
             ("  evpn_bum_filter_kernel:\n", "  renamed_evpn:\n"),
             ("- run: cargo test --locked --workspace --doc", "- run: true"),
-            ("cargo nextest run --locked --workspace --bins --no-run", "true"),
-            ("cargo nextest run --locked --workspace --no-run --build-jobs 2", "true"),
-            ("--no-run --build-jobs 2", "--no-run"),
-            (
-                "cargo nextest run --locked --workspace --bins --no-run\n"
-                "          cargo nextest run --locked --workspace --no-run --build-jobs 2",
-                "cargo nextest run --locked --workspace --no-run --build-jobs 2\n"
-                "          cargo nextest run --locked --workspace --bins --no-run",
-            ),
             ("cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter", "true"),
             (
                 "cargo build --locked -p rustbgpctl --bin rbgp\n"
