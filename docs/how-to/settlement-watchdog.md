@@ -107,9 +107,10 @@ Two separate bounds apply, and they mean very different things:
 From the moment an Apply begins waiting for the coordinator, consuming
 both bounds in sequence therefore takes 40 minutes 5 seconds to reach
 fail-stop, without anything being wrong with the watchdog itself. For
-a streamed apply, the candidate upload precedes that wait and is
-separately bounded at 30 minutes by the stream's total timeout, so the
-full RPC-start-to-fail-stop worst case is about 70 minutes 5 seconds.
+a streamed apply, the candidate upload and the response wait share the
+stream's 30-minute total timeout. Because the coordinator wait begins
+at handoff, the full RPC-start-to-fail-stop worst case is about
+70 minutes 5 seconds.
 
 ### What coordinated shutdown bounds
 
@@ -247,7 +248,7 @@ The fail-stop diagnostic names one `fence_reason`. In plain language:
 |---|---|---|
 | `budget_expired` | 30 minutes passed without proof of settlement — an actor, persistence, or rollback reply never arrived. | Unknowable from the old process. Durable state decides: whichever config the atomic rename left published is validated and adopted at boot. |
 | `executor_lost` | The daemon-owned task running the mutation died (panic, unwind, abort) after taking ownership. Fail-stop advances to five seconds after the loss rather than waiting out the budget. | Same as `budget_expired`: boot decides from durable state. |
-| `known_divergence` | The daemon *knows* runtime and durable state diverged and cannot repair it in place: a compensating rollback failed, a torn-down session identity cannot be restored, finalization of a durably published candidate failed, or a neighbor, policy, peer-group or FIB-table change could not be published because the config file was edited while it applied. | Not ambiguous — the on-disk authority is known — but the runtime could not be brought back to match it. The restart rebuilds the runtime from disk. |
+| `known_divergence` | The daemon *knows* runtime and durable state diverged and cannot repair it in place: a compensating rollback failed (including a FIB-table restoration after an unpublished candidate), a torn-down session identity cannot be restored, finalization of a durably published candidate failed, or a neighbor, policy, or peer-group change could not be published because the config file was edited while it applied. | Not ambiguous — the on-disk authority is known — but the runtime could not be brought back to match it. The restart rebuilds the runtime from disk. |
 | `publication_ambiguous` | The candidate config was renamed into place, but the directory fsync that proves durability did not complete. The complete candidate is visible at the target; the daemon adopted it and did not roll back. | Expect the **new** candidate to be the boot authority. Startup validates the published object and fails closed if it is invalid. |
 | `acknowledgement_lost` | A mutation, persistence, or finalization command was accepted, and the reply proving completion was lost. Done and not-done are indistinguishable. | Either config may be authoritative. Boot decides; verify before re-issuing (see the runbook). |
 | `operator_forced` | A further SIGINT or SIGTERM arrived during coordinated shutdown while this owner was still settling; the operator chose not to wait out the budget. Nothing is known about how far the mutation got beyond its phase. | Same as `budget_expired`: boot decides from durable state. The pending transaction, if any, is reverted or adopted on the next start exactly as it would be after a watchdog fail-stop. |

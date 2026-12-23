@@ -1111,3 +1111,107 @@ async fn undone_reload_keeps_the_stop_that_bfd_still_owes_a_busy_session() {
         "strict, undone reload, session ended"
     );
 }
+
+/// The link goes down while a reload has the neighbor opted out of fast
+/// external failover, or disabled with its stop still waiting. The reload
+/// fails later, and undoing it must end the session.
+#[tokio::test]
+async fn a_link_down_during_an_undone_reload_ends_the_session() {
+    use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+    use crate::peer_manager::generation::ReloadGenerationOutcome;
+    use crate::peer_manager::tests::link_failover::loopback_links;
+    use rustbgpd_transport::PeerCommand;
+    let mut missed = Vec::new();
+    for mode in ["control", "opt-out", "disable"] {
+        let mut config = static_config(90);
+        for ip in [REMOVED, LAST] {
+            let mut neighbor = static_config(90).neighbors[0].clone();
+            neighbor.address = ip.to_string();
+            config.neighbors.push(neighbor);
+        }
+        let (links, rx) = watch::channel(Arc::new(loopback_links(true, true)));
+        let (mgr, _, task) = manager_with_rib_for(config.clone());
+        let mut mgr = mgr.with_link_failover(rx);
+        let listener = tokio::net::TcpListener::bind((SOURCE, 0)).await.unwrap();
+        let (commands, _) = insert_dialing_source_with_retry(&mut mgr, &listener, 1);
+        commands.send(PeerCommand::Start).await.unwrap();
+        let _socket = dialed_handshake(&listener).await;
+        await_dialed_established(&commands).await;
+        let id = mgr.peers[&key(SOURCE)].session_id();
+        let (held, mut received) = mpsc::channel(16);
+        let handle = PeerHandle::from_parts(held, tokio::spawn(std::future::pending()));
+        insert_test_managed_peer(&mut mgr, REMOVED, handle, false);
+        let _ = install_reset_recording_peer_at(&mut mgr, &key(LAST), true, 0, None);
+        mgr.inject_hot_update_refusals.insert(key(LAST));
+        let mut next = config.clone();
+        let mut neighbors = next.neighbors.all_mut();
+        let first = neighbors.next().unwrap();
+        match mode {
+            "control" => first.description = Some("control".into()),
+            "opt-out" => first.fast_external_failover = Some(false),
+            _ => first.admin_down = Some(true),
+        }
+        neighbors.next().unwrap().max_prefixes = Some(500);
+        neighbors.next().unwrap().description = Some("last".into());
+        drop(neighbors);
+        let actions = plan_reload_peer_actions(&config, &next).unwrap();
+        let room = commands.max_capacity();
+        let slots = if mode == "disable" {
+            Some(commands.reserve_many(room).await.unwrap())
+        } else {
+            None
+        };
+        let mut apply = Box::pin(mgr.apply_reload_generation(
+            next,
+            actions,
+            PreparedDatasetGeneration::default(),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(6), async {
+            let mut sent = false;
+            loop {
+                tokio::select! {
+                    result = &mut apply => break result,
+                    msg = received.recv() => {
+                        if let PeerCommand::UpdateRuntimeConfig { reply, .. } = msg.unwrap() {
+                            if !sent {
+                                sent = true;
+                                links.send(Arc::new(loopback_links(false, true))).unwrap();
+                                assert!(futures::poll!(&mut apply).is_pending());
+                            }
+                            reply.send(Ok(false)).unwrap();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(apply);
+        drop(slots);
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{mode}: {outcome:?}"
+        );
+        assert_eq!(mgr.link_check.handled, 1);
+        assert_eq!(mgr.peers[&key(SOURCE)].session_id(), id);
+        assert!(mgr.peers[&key(SOURCE)].enabled);
+        assert!(
+            mgr.peers[&key(SOURCE)]
+                .transport_config
+                .fast_external_failover
+        );
+        mgr.retry_link_checks();
+        let state = PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .fsm_state;
+        task.abort();
+        if state == SessionState::Established {
+            missed.push(mode);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "still up on a link that is down: {missed:?}"
+    );
+}

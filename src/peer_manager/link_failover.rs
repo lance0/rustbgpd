@@ -180,8 +180,8 @@ impl PeerManager {
     }
 
     /// Ask the session of `peer` to check at the next retry. Checks skip a
-    /// disabled peer, so one enabled again without a restart can have missed
-    /// a link change.
+    /// disabled or opted-out peer, so one whose change was undone without a
+    /// restart can have missed a link change.
     pub(super) fn owe_link_check(&mut self, peer: &PeerKey) {
         if let Some(managed) = self.peers.get(peer) {
             self.link_check

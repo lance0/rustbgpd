@@ -3,9 +3,11 @@
 - Set `retain_pre_policy = true` on a neighbor or peer group to keep the IPv4
   and IPv6 unicast routes it sends as they were before import policy. While
   the kept routes are complete, an import policy or dataset change runs over
-  them without a ROUTE-REFRESH, also for a peer that does not support one.
-  A dataset, RPKI or ASPA change does so even while a peer that came back by
-  graceful restart has yet to send its End-of-RIB.
+  them without a ROUTE-REFRESH. A peer without Route Refresh can therefore
+  change import policy while connected if no other negotiated family needs a
+  refresh. A dataset, RPKI or ASPA change also runs over the routes sent since
+  a graceful restart, before End-of-RIB; routes from before the restart keep
+  their results until End-of-RIB, or until they expire as stale.
   `rbgp rib received PEER --pre-policy` lists the kept routes, and
   `rbgp policy compare --direction import` compares an import policy before
   it is applied. The setting is off by default, outside the v1 inventory and

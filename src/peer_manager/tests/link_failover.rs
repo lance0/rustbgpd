@@ -76,8 +76,8 @@ async fn link_change_also_reaches_a_pending_inbound_collision_candidate() {
     assert!(got_check(&mut candidate_rx));
 }
 
-/// The opt-out is read when the change arrives, so a hot-applied change takes
-/// effect without rebuilding the session.
+/// The setting is read when the change arrives, so a hot-applied opt-out takes
+/// effect without rebuilding the session. Opting in again asks for no check.
 #[tokio::test]
 async fn hot_applied_opt_out_takes_effect_on_the_next_change() {
     let mut mgr = test_peer_manager();
@@ -86,10 +86,17 @@ async fn hot_applied_opt_out_takes_effect_on_the_next_change() {
     insert_test_managed_peer_with_asn(&mut mgr, peer, 65002, handle, false);
     let mut config = make_config(peer, 65002);
     config.fast_external_failover = false;
-    mgr.hot_update_peer(config).await.expect("hot update");
+    mgr.hot_update_peer(config.clone())
+        .await
+        .expect("hot update");
     while rx.try_recv().is_ok() {}
     mgr.handle_links_changed();
     assert!(!got_check(&mut rx));
+    config.fast_external_failover = true;
+    mgr.hot_update_peer(config).await.expect("hot update");
+    assert!(mgr.link_check.pending.is_empty());
+    mgr.handle_links_changed();
+    assert!(got_check(&mut rx));
 }
 
 /// A full mailbox keeps the session's single pending flag; the retry
@@ -281,7 +288,7 @@ async fn retained_routes(
     response.await.unwrap().unwrap().routes
 }
 
-fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_transport::LinkSnapshot {
+pub(super) fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_transport::LinkSnapshot {
     use rustbgpd_transport::{InterfaceAddress, LinkSnapshot, LinkState};
     use std::collections::BTreeMap;
     LinkSnapshot {
