@@ -5641,7 +5641,8 @@ response-level unscoped count and bounded latest permanent error expose them
 even when there are no configured EVIs. `rbgp evpn instances --json` retains
 its array of EVI rows; use `rbgp evpn diagnose --json` for the host-wide
 overview. The
-same current state is exported as `evpn_current_apply_failures` metrics.
+same current state is exported as `evpn_current_apply_failures` metrics, which
+also count refused L3 writes per L3VNI.
 
 ### List EVPN FDB nexthop groups
 

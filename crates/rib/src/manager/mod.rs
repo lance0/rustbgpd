@@ -6003,8 +6003,16 @@ impl RibManager {
         let decision = self.primary_intake_for(&input);
         primary.shape = input.cached();
         match decision {
-            first_group_order::Intake::Apply => {}
+            first_group_order::Intake::Apply =>
+            {
+                #[cfg(test)]
+                if self.input_waits_beside_fifo() {
+                    slice_timing::record_work("passed_waiting_input", 1);
+                }
+            }
             first_group_order::Intake::Retain => {
+                #[cfg(test)]
+                slice_timing::record_work("waits_beside_queue", 1);
                 self.charge_primary_admission();
                 self.retain_first_group_intent(primary.update);
                 return None;

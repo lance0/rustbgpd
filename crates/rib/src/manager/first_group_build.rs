@@ -78,6 +78,8 @@ pub(super) struct FirstGroupBuild {
     policy: Option<Box<FirstGroupPolicy>>,
     pcb: Option<Box<pcb::FirstGroupPcb>>,
     table: GroupRibOut,
+    /// A canceled per-client-best reload table while its pages retire.
+    retiring: Option<Box<OptionalGroupRetirement>>,
     // Shares modified attributes across pages, as one synchronous build does.
     memo: ExportMemo,
 }
@@ -159,7 +161,11 @@ struct FirstGroupPolicy {
 
 impl FirstGroupPolicy {
     fn start(chain: &PolicyChain, loc_rib: &mut crate::loc_rib::LocRib) -> Box<Self> {
-        loc_rib.track_displaced_registration_winners();
+        // Per-client best evaluates more than the winner, so its repairs
+        // count again, as the same UPDATE would after a one-turn reload.
+        if !loc_rib.tracks_registration_candidates() {
+            loc_rib.track_displaced_registration_winners();
+        }
         Box::new(Self {
             datasets: chain
                 .compiled()
@@ -332,6 +338,7 @@ impl RibManager {
             table,
             policy,
             pcb,
+            retiring: None,
             memo: ExportMemo::default(),
         }))
     }
@@ -406,6 +413,9 @@ impl RibManager {
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
             job.reload = Some(source);
+            // The staging kernel ranks whole prefixes under the reload policy;
+            // the founder's candidate pager cannot evaluate one.
+            job.pcb = None;
         } else {
             // Preserve the reason at admission. Only the terminal planner
             // knows whether this batch will actually build a missing table.
@@ -1302,10 +1312,10 @@ impl RibManager {
         let Some(job) = self.first_group_build.as_ref() else {
             return;
         };
-        // A per-client-best rank holds candidate identities from candidate
-        // capture; a departing source's table is already detached, so keep
-        // those builds waiting for the ordinary path.
-        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.pcb.is_some() {
+        // A per-client-best build reads every candidate path; a departing
+        // source's table is already detached, so keep those builds waiting
+        // for the ordinary path.
+        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.table.per_client_best {
             return;
         }
         self.advance_first_group_build_inner(false);
@@ -1800,6 +1810,14 @@ impl RibManager {
         }
         let retired = if let Some(pcb) = &mut job.pcb {
             pcb.retire(&mut job.table, budget)
+        } else if job.retiring.is_some() || job.table.per_client_best {
+            if job.retiring.is_none() {
+                let empty = job.table.empty_first_group_table();
+                let table = std::mem::replace(&mut job.table, empty);
+                job.retiring = Some(Box::new(OptionalGroupRetirement::with_refusal(table, None)));
+            }
+            let owner = job.retiring.as_mut().expect("just installed");
+            owner.retire_page(&mut budget)
         } else {
             job.table.retire_first_group_page(budget)
         };

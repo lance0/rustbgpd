@@ -349,6 +349,62 @@ deployment gates that must not accept a valid-but-risky config.
 workflow table in [deployment.md](../how-to/deployment.md) for the full exit-code
 contract.
 
+## Offline import check
+
+`rustbgpd --check-mrt FILE [--json] [CONFIG_PATH]` runs recorded BGP messages
+through the import path of the configured neighbors and reports, per neighbor,
+the accepted and rejected routes. It starts no session, opens no socket and
+does not touch `runtime_state_dir`. It takes no other option.
+
+- **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
+  Add-Path), plain or gzip. Received UPDATEs are evaluated. The markers of an
+  enhanced route refresh (RFC 7313) are applied: its end removes the routes it
+  did not repeat. A received OPEN or NOTIFICATION, or a state change out of
+  Established, ends that neighbor's session and removes its routes. So does
+  another AS number or AS number width for the same address, and NLRI of one
+  family with path IDs after NLRI without, or the reverse. Other records are
+  skipped and counted.
+- **Matching:** by peer address, against `[[neighbors]]` entries with an
+  address. Peers without an entry are listed, not evaluated.
+- **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
+  IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
+  export. An accepted route is not necessarily announced to anyone.
+- **Time:** not modeled. The times in the records are ignored, and no timeout
+  applies. A running daemon can end a session on its hold timer, or remove the
+  routes a refresh did not repeat after five minutes without its end marker;
+  the check does neither.
+- **Complete or `partial`:** after each UPDATE the check looks up every route it
+  named. An announced route must be accepted or rejected, and a withdrawn one
+  gone. A route that is not, for example a path withheld by the Add-Path limit
+  per prefix, or one of a family the entry does not configure, makes the result
+  `partial`.
+- **Limits:** one record in memory at a time, and at most 2,000,000 routes plus
+  unmatched peers per run.
+
+JSON fields (`schema` is `rustbgpd-check-mrt/1`):
+
+| Field | Meaning |
+|---|---|
+| `input` | `messages`. |
+| `records`, `other_records` | MRT records read, and those that were not relevant. |
+| `assumptions`, `not_checked` | What the result rests on and leaves out, as text. |
+| `neighbors[].status` | `evaluated`, `partial` (see `notes`), `not_evaluated` or `no_updates`. |
+| `neighbors[].updates` | Recorded UPDATEs of this neighbor. |
+| `neighbors[].accepted`, `rejected` | Routes at the end of the file, by prefix and path ID. |
+| `neighbors[].session_ends` | Session ends in the file; the counts start after the last one. |
+| `neighbors[].reasons[]` | `reason` as in `rbgp rib received PEER --rejected`, `detail` when there is one, `count`, and up to five `examples`. |
+| `neighbors[].notes` | What could change the result. |
+| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or a message would reset it: `updates` (the number of such messages), `first_record`, `peer_asn`, `reason`. |
+| `unmatched_peers[]` | One entry per `address` and `asn`, with `updates` and `in_dynamic_range`. |
+
+Exit codes: 0 = the file was read to the end and a configured neighbor has an
+UPDATE, whatever the verdicts; 1 = the config was rejected; 2 = invalid
+arguments, a damaged or unreadable file, too many routes, or no UPDATE from a
+configured neighbor.
+
+See [Check a config against recorded routes](../how-to/offline-import-check.md)
+for making a recording and reading the result.
+
 ## Config diff (dry-run reload)
 
 Preview what a SIGHUP reload would change before sending it:
@@ -2686,7 +2742,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending |
-| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it uses per-client best paths, stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
+| `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch needs a one-turn build, for example because members come from different groups, take different policies or send different family sets. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, a policy change frees the old table in one pass if it stages VPN routes, owns EVPN routes or holds OTC entries. On disconnect, including graceful restart, only a shared table that owns EVPN routes takes this fallback. Reflectors keep EVPN output private |
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
@@ -4325,7 +4381,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
 | `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
-| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux L2 apply failures, including operations suppressed after a permanent error and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`; `class` is `transient` or `permanent`. `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
+| `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux apply failures. L2 kinds include operations suppressed after a permanent error, which run again at each periodic kernel check, and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`, `l3`; `class` is `transient` or `permanent`. `l3` counts the IP-VRF route, neighbor and Router MAC writes that the kernel refuses, also those that repair a lost row, under the L3VNI and always as `permanent`; a route that only waits for one of them is not counted, and neither is a write whose IP-VRF is not `Ready` at the check, because it is not tried (`rbgp evpn vrfs` shows the reason). `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
 | `evpn_foreign_replaces_blocked_total` | Installs or replaces withheld because an exact-key foreign kernel row already exists |
 | `evpn_foreign_deletes_skipped_total` | Deletes skipped after the live kernel row ceased to be rustbgpd-owned |
 | `evpn_foreign_owned_relinquished_total` | Owned keys released after another writer replaced the live kernel row |
