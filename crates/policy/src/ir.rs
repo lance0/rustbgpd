@@ -1811,7 +1811,7 @@ fn guard_truth(
                 0
             }) | (states & TRUTH_FAULT)
         }
-        MatchExpr::ValueCmp(_) => TRUTH_FALSE | TRUTH_TRUE | TRUTH_FAULT,
+        // A missing operand makes a condition false, never a fault.
         _ => TRUTH_FALSE | TRUTH_TRUE,
     }
 }
@@ -2016,10 +2016,12 @@ mod validation_posture_tests {
             disposition(vec![permit.clone()], ValidationDimension::Rpki),
             ValidationDisposition::Unenforced
         );
-        assert_eq!(
-            disposition(vec![permit, deny], ValidationDimension::Rpki),
-            ValidationDisposition::Enforced
-        );
+        for order in [vec![permit.clone(), deny.clone()], vec![deny, permit]] {
+            assert_eq!(
+                disposition(order, ValidationDimension::Rpki),
+                ValidationDisposition::Enforced
+            );
+        }
         assert_eq!(
             disposition(
                 vec![policy(Vec::new(), PolicyAction::Deny)],
@@ -2067,7 +2069,7 @@ mod validation_posture_tests {
             disposition(vec![wrong], ValidationDimension::Rpki),
             ValidationDisposition::Unenforced
         );
-        let fault = MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+        let computed = MatchExpr::ValueCmp(Box::new(ValueCmpNode {
             op: ValueCmpOp::Eq,
             lhs: ValueExpr::Field(ValueField::OriginAs),
             rhs: ValueExpr::Const(1),
@@ -2076,7 +2078,7 @@ mod validation_posture_tests {
             vec![(
                 MatchExpr::Or(vec![
                     MatchExpr::RpkiIs(RpkiValidation::Invalid),
-                    fault.clone(),
+                    computed.clone(),
                 ]),
                 TermAction::Deny,
             )],
@@ -2090,7 +2092,7 @@ mod validation_posture_tests {
             vec![(
                 MatchExpr::Not(Box::new(MatchExpr::And(vec![
                     MatchExpr::RpkiIs(RpkiValidation::Valid),
-                    fault,
+                    computed,
                 ]))),
                 TermAction::Deny,
             )],
@@ -2174,5 +2176,118 @@ mod validation_posture_tests {
             chain.invalid_validation_disposition(ValidationDimension::Rpki, &mut 0, 0),
             ValidationDisposition::Unknown
         );
+    }
+
+    /// What a rejecting guard in front of a default permit does to an invalid
+    /// route: denies it, never touches it, or depends on the route.
+    #[test]
+    fn validation_posture_follows_each_guard_form() {
+        use ValidationDimension::{Aspa, Rpki};
+        use ValidationDisposition::{Enforced, Unenforced, Unknown};
+
+        let not = |inner| MatchExpr::Not(Box::new(inner));
+        let never = || not(MatchExpr::True);
+        let tagged = || MatchExpr::CommunityContains(CommunityMatch::Standard { value: 1 });
+        let aspa = MatchExpr::AspaIs;
+        let rpki = MatchExpr::RpkiIs;
+        let and = |left, right| MatchExpr::And(vec![left, right]);
+        let or = |left, right| MatchExpr::Or(vec![left, right]);
+        for (guard, dimension, expected) in [
+            (aspa(AspaValidation::Invalid), Aspa, Enforced),
+            (aspa(AspaValidation::Valid), Aspa, Unenforced),
+            (aspa(AspaValidation::Invalid), Rpki, Unknown),
+            (not(rpki(RpkiValidation::Valid)), Rpki, Enforced),
+            (not(rpki(RpkiValidation::Invalid)), Rpki, Unenforced),
+            (not(tagged()), Rpki, Unknown),
+            (and(MatchExpr::True, never()), Rpki, Unenforced),
+            (and(never(), tagged()), Rpki, Unenforced),
+            (and(MatchExpr::True, tagged()), Rpki, Unknown),
+            (or(never(), MatchExpr::True), Rpki, Enforced),
+            (or(MatchExpr::True, tagged()), Rpki, Enforced),
+            (or(never(), tagged()), Rpki, Unknown),
+        ] {
+            let label = format!("{guard:?} for {dimension:?}");
+            let candidate = policy(vec![(guard, TermAction::Deny)], PolicyAction::Permit);
+            assert_eq!(disposition(vec![candidate], dimension), expected, "{label}");
+        }
+    }
+
+    /// An action whose computed value can be missing denies some routes and
+    /// permits others, so the posture claims neither; literal values do not
+    /// change the verdict.
+    #[test]
+    fn validation_posture_is_unknown_when_an_action_can_fail() {
+        use crate::engine::{AsPathPrepend, PrependAs, PrependAsn};
+
+        let origin = || Some(Arc::new(ValueExpr::Field(ValueField::OriginAs)));
+        let can_fail = [
+            RouteModifications {
+                set_local_pref_computed: origin(),
+                ..RouteModifications::default()
+            },
+            RouteModifications {
+                set_med_computed: origin(),
+                ..RouteModifications::default()
+            },
+            RouteModifications {
+                as_path_prepend: vec![AsPathPrepend {
+                    asn: PrependAsn::Computed(PrependAs::PathFirst),
+                    count: 1,
+                }],
+                ..RouteModifications::default()
+            },
+        ];
+        let literal = RouteModifications {
+            set_local_pref: Some(200),
+            as_path_prepend: vec![AsPathPrepend::asn(65_000, 1)],
+            ..RouteModifications::default()
+        };
+        for action in [TermAction::Permit, TermAction::Done, TermAction::Continue] {
+            let posture = |mods: &RouteModifications| {
+                let terms = vec![(MatchExpr::True, action(mods.clone()))];
+                disposition(
+                    vec![policy(terms, PolicyAction::Permit)],
+                    ValidationDimension::Rpki,
+                )
+            };
+            for mods in &can_fail {
+                assert_eq!(posture(mods), ValidationDisposition::Unknown, "{mods:?}");
+            }
+            assert_eq!(posture(&literal), ValidationDisposition::Unenforced);
+        }
+    }
+
+    /// A visit budget that runs out part way reports unknown, never a
+    /// verdict from the part it saw.
+    #[test]
+    fn validation_posture_never_answers_from_a_partial_walk() {
+        let accept = TermAction::Permit(RouteModifications::default());
+        let invalid = MatchExpr::And(vec![
+            MatchExpr::True,
+            MatchExpr::Not(Box::new(MatchExpr::RpkiIs(RpkiValidation::Valid))),
+        ]);
+        let mut chain = CompiledChain::empty();
+        chain.policies = vec![
+            policy(vec![(MatchExpr::True, accept)], PolicyAction::Deny),
+            policy(vec![(invalid, TermAction::Deny)], PolicyAction::Permit),
+        ];
+        let posture = |limit| {
+            let mut visits = 0;
+            let answer =
+                chain.invalid_validation_disposition(ValidationDimension::Rpki, &mut visits, limit);
+            (answer, visits)
+        };
+        let (full, needed) = posture(100_000);
+        assert_eq!(full, ValidationDisposition::Enforced);
+        for limit in 0..needed {
+            let (answer, visits) = posture(limit);
+            assert_eq!(
+                answer,
+                ValidationDisposition::Unknown,
+                "{limit} of {needed}"
+            );
+            assert!(visits <= limit);
+        }
+        assert_eq!(posture(needed).0, full);
     }
 }

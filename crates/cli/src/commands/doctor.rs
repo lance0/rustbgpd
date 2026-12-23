@@ -1604,6 +1604,7 @@ fn inbound_prefix_bound_check(
     };
     if ibgp
         || neighbor.stale
+        || !super::prefix_limits::limits_reported(neighbor)
         || neighbor.state != crate::proto::SessionState::Established as i32
         || neighbor.route_reflector_client
         || config.max_prefixes != 0
@@ -1742,6 +1743,7 @@ fn evpn_inbound_prefix_bound_check(
 ) -> Option<Check> {
     let config = neighbor.config.as_ref()?;
     if neighbor.stale
+        || !super::prefix_limits::limits_reported(neighbor)
         || matches!(
             crate::proto::NeighborAdminState::try_from(neighbor.admin_state),
             Ok(crate::proto::NeighborAdminState::OperatorDisabled
@@ -2759,6 +2761,55 @@ fn rpki_cache_session_checks(
             }
         })
         .collect()
+}
+
+/// Compare retained contributions from one scrape, not the merged table.
+fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec<Check> {
+    use crate::commands::control::{rpki_cache_flags, rpki_cache_record_totals};
+    // Match RpkiCacheRecordDisagreement. Different validators can use
+    // different trust anchors; this is not the single-cache drop threshold.
+    const DISAGREEMENT_PERCENT: u128 = 10;
+    let Some(metrics) = metrics else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    let drops = rpki_cache_flags(metrics, "bgp_rpki_cache_record_drop");
+    let totals = rpki_cache_record_totals(metrics);
+    if drops.is_none() || totals.is_none() {
+        checks.push(Check {
+            name: "rpki.cache_records".to_string(),
+            status: CheckStatus::Warn,
+            detail: "malformed RPKI cache record metrics; inspect bgp_rpki_cache_records and bgp_rpki_cache_record_drop".to_string(),
+        });
+    }
+    let drops = drops.unwrap_or_default();
+    let totals = totals.unwrap_or_default();
+    let caches = configured
+        .iter()
+        .filter_map(|cache| Some((cache, cache.parse::<std::net::SocketAddr>().ok()?)));
+    let largest = caches
+        .clone()
+        .filter_map(|(_, addr)| totals.get(&addr))
+        .max();
+    for (cache, addr) in caches {
+        if drops.get(&addr) == Some(&true) {
+            checks.push(Check {
+                name: format!("rpki.cache.{cache}.record_drop"),
+                status: CheckStatus::Warn,
+                detail: "accepted record count fell by more than 2%; check rbgp rpki caches and the validator logs".to_string(),
+            });
+        }
+        if let (Some(&count), Some(&max)) = (totals.get(&addr), largest)
+            && count * 100 < max * (100 - DISAGREEMENT_PERCENT)
+        {
+            checks.push(Check {
+                name: format!("rpki.cache.{cache}.record_disagreement"),
+                status: CheckStatus::Warn,
+                detail: format!("{count} retained records versus {max} in the largest cache; compare trust anchors and validator logs"),
+            });
+        }
+    }
+    checks
 }
 
 /// One `rpki.cache.<addr>.record_limit` warning per configured cache whose
@@ -5124,6 +5175,11 @@ async fn run_with_deadlines(
                                 ) {
                                     reporter.record(check.name, check.status, check.detail)?;
                                 }
+                                for check in
+                                    rpki_cache_record_checks(&rpki_caches, metrics_text.as_deref())
+                                {
+                                    reporter.record(check.name, check.status, check.detail)?;
+                                }
                                 for check in rpki_cache_record_limit_checks(
                                     &rpki_caches,
                                     metrics_text.as_deref(),
@@ -5607,6 +5663,9 @@ async fn run_with_deadlines(
                                 .max_prefix_restart_remaining_millis,
                             rib_partial,
                         });
+                    }
+                    if let Some(detail) = super::prefix_limits::high_limit_detail(&neighbors) {
+                        reporter.record("peers.high_prefix_limits", CheckStatus::Warn, detail)?;
                     }
                     if interface_only && let Some(check) = ra_socket_check(&unnumbered) {
                         reporter.record(check.name, check.status, check.detail)?;
@@ -7687,6 +7746,7 @@ remote_asn = 65003
                 remote_asn: 65002,
                 ..Default::default()
             }),
+            reconnect_in_seconds: Some(0),
             state: crate::proto::SessionState::Established as i32,
             negotiated_session: Some(crate::proto::NegotiatedSessionState {
                 families: families.iter().map(ToString::to_string).collect(),
@@ -7703,6 +7763,20 @@ remote_asn = 65003
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// A daemon too old to report limits by family is not told it has none.
+    #[test]
+    fn prefix_bound_checks_need_a_daemon_that_reports_limits() {
+        let mut ebgp = bound_peer(&["l2vpn_evpn"], &[]);
+        let mut ibgp = ebgp.clone();
+        ibgp.config.as_mut().unwrap().remote_asn = 65001;
+        assert!(inbound_prefix_bound_check("10.0.0.2", &ebgp, Some(65001)).is_some());
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.3", &ibgp, Some(65001), None).is_some());
+        ebgp.reconnect_in_seconds = None;
+        ibgp.reconnect_in_seconds = None;
+        assert!(inbound_prefix_bound_check("10.0.0.2", &ebgp, Some(65001)).is_none());
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.3", &ibgp, Some(65001), None).is_none());
     }
 
     /// The warning detail for an eBGP peer, or `None` when it passes.
@@ -9343,6 +9417,54 @@ paths = ["x"]
                 "{reason}: {detail}"
             );
         }
+    }
+
+    #[test]
+    fn rpki_cache_record_checks_distinguish_a_drop_from_disagreement() {
+        let caches = [
+            "[2001:0db8::1]:3323".to_string(),
+            "192.0.2.2:3323".to_string(),
+        ];
+        let sample = |addr, ipv4, low| {
+            format!(
+                "bgp_rpki_cache_record_drop{{cache=\"{addr}\"}} {low}\n\
+             bgp_rpki_cache_records{{cache=\"{addr}\",kind=\"ipv4\"}} {ipv4}\n\
+             bgp_rpki_cache_records{{kind=\"ipv6\",cache=\"{addr}\"}} 8\n\
+             bgp_rpki_cache_records{{cache=\"{addr}\",kind=\"aspa\"}} 2\n"
+            )
+        };
+        let a = "[2001:db8::1]:3323";
+        let b = "192.0.2.2:3323";
+        let low = sample(a, 10, 1);
+        let other = sample(b, 20, 0);
+        let checks = rpki_cache_record_checks(&caches, Some(&format!("{low}{other}")));
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "rpki.cache.[2001:0db8::1]:3323.record_drop");
+        assert_eq!(
+            checks[1].name,
+            "rpki.cache.[2001:0db8::1]:3323.record_disagreement"
+        );
+        assert!(checks[1].detail.contains("20 retained records versus 30"));
+        assert!(checks.iter().all(|c| c.status == CheckStatus::Warn));
+        assert_eq!(rpki_cache_record_checks(&caches[..1], Some(&low)).len(), 1);
+        for n in [17, 20] {
+            let recovered = format!(
+                "{}{other}{}",
+                sample(a, n, 0),
+                sample("192.0.2.3:3323", 100, 1)
+            );
+            assert!(rpki_cache_record_checks(&caches, Some(&recovered)).is_empty());
+        }
+        let unequal = format!("{}{other}", sample(a, 16, 0));
+        let checks = rpki_cache_record_checks(&caches, Some(&unequal));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].name.ends_with(".record_disagreement"));
+        let partial = "bgp_rpki_cache_records{cache=\"192.0.2.2:3323\",kind=\"ipv4\"} 0";
+        assert_eq!(
+            rpki_cache_record_checks(&caches, Some(partial))[0].name,
+            "rpki.cache_records"
+        );
+        assert!(rpki_cache_record_checks(&caches, Some("")).is_empty());
     }
 
     #[test]
@@ -11205,6 +11327,7 @@ paths = ["x"]
             state,
             uptime_seconds: 3600,
             flap_count: flaps,
+            reconnect_in_seconds: Some(0),
             ..Default::default()
         }
     }
@@ -14359,6 +14482,7 @@ paths = ["x"]
                     ..Default::default()
                 }),
                 route_reflector_client: rr_client,
+                reconnect_in_seconds: Some(0),
                 state: if negotiated.is_some() {
                     crate::proto::SessionState::Established as i32
                 } else {
@@ -14577,6 +14701,7 @@ paths = ["x"]
         )
         .unwrap();
         let unbound = |iface: &str, group: &str| crate::proto::NeighborState {
+            reconnect_in_seconds: Some(0),
             config: Some(crate::proto::NeighborConfig {
                 interface: iface.to_string(),
                 remote_asn: 65001,

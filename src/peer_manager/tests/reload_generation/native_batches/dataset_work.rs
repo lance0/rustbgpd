@@ -94,8 +94,7 @@ async fn reload(clients: usize, added: usize, rest: &str) -> Reload {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.try_clone().unwrap())
         .finish();
-    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_support::capture_logs(subscriber);
 
     let fixture = RsFixture::new();
     write(&fixture, clients, 1, "accept");

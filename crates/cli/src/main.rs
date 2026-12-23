@@ -1565,6 +1565,16 @@ enum NeighborAction {
     ///
     /// Reports scheduling only. Terminal BMP EoRs mark replay completion.
     ReplayOut,
+    /// Compare inbound prefix limits with current counts and suggest values
+    ///
+    /// Lists every neighbor, or only the selected one. Each limit is compared
+    /// with the count it is enforced against, before or after import policy.
+    /// Read-only: nothing changes a limit or the configuration.
+    PrefixLimits {
+        /// Print the suggestions as arouteserver clients.yml entries
+        #[arg(long)]
+        clients_yml: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -4529,7 +4539,7 @@ fn confirm(
 
 const JSON_VERSION_DEFAULT: &str = "1";
 const JSON_VERSION_2: &str = "2";
-const JSON_FORMAT_VERSION_DEFAULT: &str = "1.7";
+const JSON_FORMAT_VERSION_DEFAULT: &str = "1.8";
 const JSON_FORMAT_VERSION_2: &str = "2.0";
 
 fn is_neighbor_command_path(path: &str) -> bool {
@@ -5204,6 +5214,9 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
             }
             (Some(addr), Some(NeighborAction::ReplayOut)) => {
                 commands::neighbor::replay_outbound(connection, &addr, json).await
+            }
+            (addr, Some(NeighborAction::PrefixLimits { clients_yml })) => {
+                commands::prefix_limits::run(connection, addr.as_deref(), clients_yml, json).await
             }
             (None, Some(_)) => Err(CliError::Argument(
                 "neighbor address required for this action".into(),
@@ -6545,13 +6558,13 @@ mod tests {
         for (args, format_version) in [
             (
                 &["rbgp", "--json", "--json-version", "1", "global"][..],
-                "1.7",
+                "1.8",
             ),
-            (&["rbgp", "--json", "--json-version", "1", "health"], "1.7"),
-            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.7"),
+            (&["rbgp", "--json", "--json-version", "1", "health"], "1.8"),
+            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.8"),
             (
                 &["rbgp", "--json", "--json-version", "1", "flowspec"],
-                "1.7",
+                "1.8",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "flowspec"],
@@ -6567,7 +6580,7 @@ mod tests {
                     "received",
                     "192.0.2.1",
                 ],
-                "1.7",
+                "1.8",
             ),
             (
                 &[

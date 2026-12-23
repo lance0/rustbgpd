@@ -144,13 +144,18 @@ impl RibManager {
     ) -> PacedService {
         if self.dampening_history.notice_failed()
             || self.orr_rebuild_owed_updates > 0
-            || self.release_delivery_pending()
             || self.departure_page_open()
             || self
                 .pending_clean_policy_transition
                 .as_ref()
                 .is_some_and(|p| matches!(p.poll_kind(), CleanPolicyTransitionPollKind::Commit))
         {
+            return PacedService::MoreWork;
+        }
+        if self.release_delivery_pending() {
+            // Offer one general read, never a timer or a mutation. Leave
+            // service due: the batch still owes the expiry check at its end.
+            self.offer_service_reads();
             return PacedService::MoreWork;
         }
         if self.source_departure.is_none() && self.stale_expiry.is_none() {

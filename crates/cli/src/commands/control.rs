@@ -103,11 +103,17 @@ pub(crate) fn rpki_vrp_count_sum(prometheus_text: &str) -> Option<u64> {
 pub(crate) fn rpki_cache_end_of_data_readiness(
     prometheus_text: &str,
 ) -> Option<BTreeMap<SocketAddr, bool>> {
-    const NAME: &str = "bgp_rpki_cache_end_of_data_ready";
-    let mut readiness = BTreeMap::new();
+    rpki_cache_flags(prometheus_text, "bgp_rpki_cache_end_of_data_ready")
+}
+
+pub(crate) fn rpki_cache_flags(
+    prometheus_text: &str,
+    name: &str,
+) -> Option<BTreeMap<SocketAddr, bool>> {
+    let mut flags = BTreeMap::new();
 
     for line in prometheus_text.lines().map(str::trim) {
-        let Some(rest) = line.strip_prefix(NAME) else {
+        let Some(rest) = line.strip_prefix(name) else {
             continue;
         };
         if !rest.starts_with('{') {
@@ -133,11 +139,11 @@ pub(crate) fn rpki_cache_end_of_data_readiness(
             "1" => true,
             _ => return None,
         };
-        if fields.next().is_some() || readiness.insert(cache, value).is_some() {
+        if fields.next().is_some() || flags.insert(cache, value).is_some() {
             return None;
         }
     }
-    Some(readiness)
+    Some(flags)
 }
 
 /// Parse the exact per-cache routed RPKI record-limit refusal counter family.
@@ -146,11 +152,36 @@ pub(crate) fn rpki_cache_end_of_data_readiness(
 pub(crate) fn rpki_rtr_record_limit_refusals(
     prometheus_text: &str,
 ) -> Option<BTreeMap<SocketAddr, BTreeMap<&'static str, u64>>> {
-    const NAME: &str = "bgp_rpki_rtr_record_limit_refusals_total";
-    let mut refusals: BTreeMap<SocketAddr, BTreeMap<&'static str, u64>> = BTreeMap::new();
+    rpki_cache_values(
+        prometheus_text,
+        "bgp_rpki_rtr_record_limit_refusals_total",
+        "limit",
+        &["per_cache", "total"],
+    )
+}
+
+/// Sum complete contributions only. A missing family is not a zero count.
+pub(crate) fn rpki_cache_record_totals(text: &str) -> Option<BTreeMap<SocketAddr, u128>> {
+    let kinds = ["ipv4", "ipv6", "aspa"];
+    rpki_cache_values(text, "bgp_rpki_cache_records", "kind", &kinds)?
+        .into_iter()
+        .map(|(addr, counts)| {
+            (counts.len() == kinds.len())
+                .then(|| (addr, counts.into_values().map(u128::from).sum()))
+        })
+        .collect()
+}
+
+fn rpki_cache_values(
+    prometheus_text: &str,
+    name: &str,
+    label: &str,
+    allowed: &[&'static str],
+) -> Option<BTreeMap<SocketAddr, BTreeMap<&'static str, u64>>> {
+    let mut samples: BTreeMap<SocketAddr, BTreeMap<&'static str, u64>> = BTreeMap::new();
 
     for line in prometheus_text.lines().map(str::trim) {
-        let Some(rest) = line.strip_prefix(NAME) else {
+        let Some(rest) = line.strip_prefix(name) else {
             continue;
         };
         if !rest.starts_with('{') {
@@ -168,7 +199,7 @@ pub(crate) fn rpki_rtr_record_limit_refusals(
             return None;
         }
         let mut cache = None;
-        let mut limit = None;
+        let mut category = None;
         for field in labels_text.split(',') {
             let (key, value) = field.split_once('=')?;
             let value = value.strip_prefix('"')?.strip_suffix('"')?;
@@ -178,35 +209,31 @@ pub(crate) fn rpki_rtr_record_limit_refusals(
                         return None;
                     }
                 }
-                "limit" => {
-                    let scope = match value {
-                        "per_cache" => "per_cache",
-                        "total" => "total",
-                        _ => return None,
-                    };
-                    if limit.replace(scope).is_some() {
+                key if key == label => {
+                    let known = allowed.iter().copied().find(|&s| s == value)?;
+                    if category.replace(known).is_some() {
                         return None;
                     }
                 }
                 _ => return None,
             }
         }
-        let (cache, limit) = (cache?, limit?);
+        let (cache, category) = (cache?, category?);
         let mut fields = value_text.split_ascii_whitespace();
         let value = fields.next()?.parse::<u64>().ok()?;
         if fields.next().is_some() {
             return None;
         }
-        if refusals
+        if samples
             .entry(cache)
             .or_default()
-            .insert(limit, value)
+            .insert(category, value)
             .is_some()
         {
             return None;
         }
     }
-    Some(refusals)
+    Some(samples)
 }
 
 fn json_health(resp: &crate::proto::HealthResponse) -> JsonHealth {
