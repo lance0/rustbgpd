@@ -23,8 +23,9 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `limit`, `limit-none` | A limit with `"block"`, with and without Route Refresh |
 | `stop` | A limit with `"shutdown"` |
 | `validation` | Only `local_revalidation`, with a bound on rejected routes |
+| `switch`, `switch-marked` | Both settings, `retain_pre_policy` turned on and off, without Route Refresh and with enhanced route refresh |
 | `steady`, `steady-families` | A policy change while the data never stop changing. In `steady` updates never stop either |
-| `fix-…` | The planned fix for limits, see below |
+| `fix-…` | The planned fixes, see below |
 
 ## Checks
 
@@ -38,6 +39,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 - `RestartCurrent`: while the neighbor is away, no route retained for Graceful
   Restart shows an older policy.
 - `Bounded`, `ShortQueue`: the store and the queue of lookups stay in bounds.
+  With only `local_revalidation` the bound is on rejected routes.
 - `SettingApplied`: a setting turned off leaves no store once work is done.
 - `FairStop`: a limit stops no session whose accepted count is within it.
 - `Reaches`: a policy change reaches every accepted route.
@@ -60,9 +62,10 @@ It also puts back defects the code once had, and expects each to fail:
 | `split` | A policy ran under the previous policy's limit |
 | `starve` | Each change of data sent a running walk back to its start |
 
-`partial`, `replay-waiting` and `no-restart` remove a rule in the same way: an
-incomplete family is not replayed, a route that waits to be re-sent is
-skipped, and a new policy starts a walk over.
+`partial`, `replay-waiting`, `no-restart` and `extra-reject` remove a rule in
+the same way: an incomplete family is not replayed, a route that waits to be
+re-sent is skipped, a new policy starts a walk over, and the bound on rejected
+routes is exact.
 
 ## Known counterexamples
 
@@ -78,8 +81,16 @@ script expects these counterexamples:
 - `NoOrderStop`: `"shutdown"` stops a session although all that the new policy
   accepts fits the limit.
 
-The `fix-…` shapes check a planned fix for all three. When it is in the code,
-give the other shapes the same rules and drop the known counterexamples.
+`DataApplied` also fails in `switch`. With `local_revalidation` a session holds
+all that a change of data needs. Turning `retain_pre_policy` on marks it
+incomplete, because the other refused routes are missing. Without enhanced
+route refresh it stays so until the session resets, also after the setting is
+turned off, and without Route Refresh changes of data are then not applied.
+`fix-switch` and `fix-switch-marked` go on using such a store for changes of
+data.
+
+The other `fix-…` shapes check a planned fix for limits. When a fix is in the
+code, give the other shapes the same rules and drop its known counterexamples.
 
 - A withheld route stays in the store. Free slots feed it to the lookups, a
   page at a time, after every change of the count.
@@ -116,7 +127,7 @@ restart rules of their own.
 | `Change`, `Install` | `UpdateImportPolicy` ([commands.rs:2216](../../crates/transport/src/session/commands.rs#L2216)), `install_import_limits` (`:183`) |
 | `Request`, `Finish` | `answer_route_refresh` (`commands.rs:379`), `SoftResetTarget::send` ([lifecycle.rs:5043](../../src/peer_manager/lifecycle.rs#L5043)), `reset_unrefreshable_restore` ([policy.rs:4915](../../src/peer_manager/policy.rs#L4915)) |
 | `Validate`, `Deliver` | `ValidationRefreshQueue` ([main.rs:2105](../../src/main.rs#L2105)), `revalidate_import_validation_dependents` (`policy.rs:6503`), `revalidate_import` (`validation_retention.rs:1138`) |
-| `Set` | `set_retain_pre_policy` (`validation_retention.rs:1522`) |
+| `Set`, `Widen`, `Leave`, `Narrow` | `set_retain_pre_policy` (`validation_retention.rs:1522`), `apply_retention_rule` (`:1487`), `set_rule` (`:377`) |
 | `Relimit`, `Expire` | `UpdateRuntimeConfig` (`commands.rs:2354`), the timer in `session/mod.rs:4110` |
 | `Lose`, `Down` | [fsm.rs:2095](../../crates/transport/src/session/fsm.rs#L2095), `finish_connection` ([handle.rs:1905](../../crates/transport/src/handle.rs#L1905)) |
 

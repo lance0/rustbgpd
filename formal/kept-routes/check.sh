@@ -12,10 +12,11 @@ shape() {
     sed "s/Focus = .*/Focus = \"$1\"/;$2" "$model.cfg" >"$work/$module.cfg"
     check_model 300s 4
 }
-for focus in local marked families limit limit-none stop validation; do
+for focus in local marked families limit limit-none stop validation switch switch-marked; do
     shape "$focus" "$planned"
 done
-for focus in fix-stop fix-overlap fix-marked fix-block fix-block-marked fix-block-local; do
+for focus in fix-stop fix-overlap fix-marked fix-block fix-block-marked fix-block-local fix-switch \
+    fix-switch-marked; do
     shape "$focus" ''
 done
 # The deadline may stop a session before its replay is done.
@@ -38,6 +39,7 @@ for goal in see_refresh see_parked see_sweep see_partial see_retained; do
     fault "$goal" marked Unreached
 done
 fault see_raised fix-overlap Unreached
+fault see_late fix-switch Unreached
 fault see_withheld fix-block-marked Unreached
 
 # Defects that were in the code once.
@@ -63,15 +65,18 @@ fi
 echo "Counterexample: starve (Reaches)"
 
 # Rules that no defect has broken yet.
+fault extra-reject validation Bounded
 fault partial marked Exact
 fault replay-waiting marked NoneBack
 fault no-restart marked RestartCurrent
 
-# Known counterexamples: the present code with a limit on accepted routes.
+# Known counterexamples: the present code with a limit on accepted routes, or
+# with `retain_pre_policy` turned on beside `local_revalidation`.
 known() { reject "known-$2" "$2" "s/^CONSTANT Focus = .*/CONSTANT Focus = \"$1\"/"; }
 known limit-none FreeSlot
 known limit-none DataApplied
 known stop NoOrderStop
+known switch DataApplied
 
 # The planned fix without one of its parts.
 fault fixed-hold fix-overlap FairStop
