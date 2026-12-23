@@ -12,7 +12,8 @@
   frames too.
 - A segment with an `interface` now suppresses flooding on that port only, and
   the first pass after the upgrade turns flooding on again on the bridge's
-  other ports. A segment without one still covers every CE-facing port that
-  carries the service. If other hosts share the bridge, set `interface`; loss
-  of carrier on that port then drains the segment. Before you change
-  `interface` later, disconnect the CE from the old port.
+  other ports. A segment without one, or with one that is not a CE-facing port
+  of the service's bridge, still covers every CE-facing port that carries the
+  service. If other hosts share the bridge, set `interface` to the port that
+  leads to the segment; loss of carrier on that port then drains the segment.
+  Before you change `interface` later, disconnect the CE from the old port.
