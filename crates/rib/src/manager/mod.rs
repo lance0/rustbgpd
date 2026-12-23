@@ -4952,8 +4952,16 @@ impl RibManager {
             RibUpdate::QueryRoutesPage {
                 accept_releasing,
                 filter,
+                scope,
                 ..
             } => {
+                // A partial walk is opt-in, a partial batch is not. The
+                // group's new rows can precede a member's refusal overlay.
+                if matches!(scope, RouteQueryScope::Advertised { .. })
+                    && self.release_delivery_pending()
+                {
+                    return true;
+                }
                 if *accept_releasing {
                     return false;
                 }
@@ -5145,7 +5153,10 @@ impl RibManager {
             self.parked_general = Some(Box::new(query));
             return;
         }
-        self.retire_abandoned_destination_prestage();
+        // A memberless destination can still own this batch's stage.
+        if !self.release_delivery_pending() {
+            self.retire_abandoned_destination_prestage();
+        }
         match self.first_group_intake(&query) {
             first_group_order::Intake::Apply => {}
             first_group_order::Intake::Retain => {
@@ -6394,7 +6405,12 @@ impl RibManager {
         }
         let turn = actor_turn::ActorTurn::new(&update, &self.ribs);
         let started = std::time::Instant::now();
-        self.handle_update_untimed(update);
+        if self.release_delivery_pending() && Self::service_read(&update) {
+            // Only the delivery owner may settle markers for this pass.
+            self.dispatch_update(update);
+        } else {
+            self.handle_update_untimed(update);
+        }
         self.finish_actor_turn(turn, started.elapsed());
     }
 
