@@ -2121,6 +2121,9 @@ BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
 BGP down only after BFD reached `Up`; a handshake timeout does not. An `Up`
 packet that arrives after the peer's `AdminDown`, because it was delayed or the
 peer has just enabled BFD again, does not count as a failure in either mode.
+If a configuration change or rollback replaces the BGP session without
+changing its BFD settings, a BFD failure still holds BGP down in both modes
+until BFD reports `Up` or remote `AdminDown`.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:

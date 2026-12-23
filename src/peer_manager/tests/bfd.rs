@@ -3888,6 +3888,24 @@ async fn bfd_failed_disable_still_drains_and_requires_a_fresh_strict_up() {
 }
 
 #[tokio::test]
+async fn bfd_failure_holds_only_a_replacement_using_the_same_session() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _view) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters));
+    mgr.current_config = bfd_reload_profile_config("fast", false, false);
+    mgr.handle_bfd_state_change(down(peer)).await;
+    let mut removed = mgr.current_config.clone();
+    removed.neighbors[0].bfd = None;
+    for candidate in [removed, bfd_reload_profile_config("slow", false, false)] {
+        let _prepared = mgr.prepare_bfd_reload(&candidate).unwrap();
+        assert!(!mgr.bfd_failure_holds_replacement(&key(peer)));
+        mgr.restore_bfd_reload_lookup();
+        assert!(mgr.bfd_failure_holds_replacement(&key(peer)));
+        mgr.abort_bfd_reload();
+    }
+}
+
+#[tokio::test]
 async fn bfd_rollback_does_not_start_a_peer_held_by_a_genuine_failure() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     let (tx, mut commands) = mpsc::channel(8);

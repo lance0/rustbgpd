@@ -2209,14 +2209,16 @@ impl PeerManager {
         }
 
         // ADR-0067 step 4b — strict BFD: create/store the peer but withhold BGP
-        // establishment until BFD is Up. Non-strict (the default) starts now
-        // only when the peer is administratively enabled.
+        // establishment until BFD is Up. A failure also holds a non-strict
+        // replacement while the same BFD session is down.
         // The handle is spawned Idle either way; `start()` is what begins the
         // FSM, so withholding is simply not sending it yet. Strict BFD is
         // level-triggered: always pre-hold on add/enable, then release when the
         // BFD actor confirms the current permitted state through a resync ack
         // or a fresh transition.
-        let withhold = enabled && self.bfd_should_withhold(&peer_key);
+        let withhold = enabled
+            && (self.bfd_should_withhold(&peer_key)
+                || self.bfd_failure_holds_replacement(&peer_key));
         let handle = match self
             .provision_new_peer_session(
                 &peer_key,
@@ -2318,16 +2320,12 @@ impl PeerManager {
         self.refresh_rfc8212_policy_metrics(&peer_key);
 
         if enabled {
-            // ADR-0067 step 4: (re-)arm this peer's BFD session. Critically
-            // covers the delete→add reconfigure cycle — a re-added BFD peer
-            // must clear its disabled mark so the actor restarts the session.
+            // Publish the enabled state without restarting an unchanged BFD session.
             // During reload, publication waits for the generation's BFD commit.
             self.set_bfd_peer_disabled(address, false);
-            // For a strict peer, mark it pre-held so the first BFD Up releases
-            // the withhold via the normal up→start path.
             if withhold {
                 self.mark_bfd_withheld(address);
-                info!(peer = %address, "strict BFD — withholding BGP establishment until BFD is Up");
+                info!(peer = %address, "BFD — withholding BGP establishment until BFD permits it");
             }
         } else {
             // A disabled re-add is a live config object only; keep BGP stopped
@@ -3626,8 +3624,14 @@ impl PeerManager {
                 )
                 .await?;
             }
-            self.add_peer_with_admin_state(previous, false, was_enabled)
-                .await?;
+            if let Err(error) = self
+                .add_peer_with_admin_state(previous, false, was_enabled)
+                .await
+            {
+                // Neither the replacement nor the previous peer came back.
+                self.set_bfd_peer_disabled(peer.address, true);
+                return Err(error);
+            }
             self.apply_reconfigured_peer_state(peer, graceful_shutdown)
                 .await
         }
@@ -4180,13 +4184,13 @@ impl PeerManager {
             next_config,
             mut removed_config,
             reap_metric_series,
-            purge_earlier_retention,
+            purge_earlier_retention: replacement,
         }: DeleteSettlement,
         shutdown: PeerShutdownOutcome,
         purged: bool,
     ) -> PeerManagerNeighborConfig {
         let address = peer.address;
-        if purge_earlier_retention && !purged {
+        if replacement && !purged {
             self.end_unreached_replacement_retention(&peer);
         }
         if reap_metric_series {
@@ -4232,8 +4236,12 @@ impl PeerManager {
             self.replace_current_config(next_config);
         }
 
-        // ADR-0067 step 4: drain the deleted peer's BFD session.
-        self.set_bfd_peer_disabled(address, true);
+        // A BGP replacement is not a BFD disable. The add publishes the
+        // resulting admin state; draining here would erase a failure hold
+        // and start a fresh BFD session even for a hold-time edit.
+        if !replacement {
+            self.set_bfd_peer_disabled(address, true);
+        }
 
         // Operator rule: reap per-peer runtime/state metrics for
         // *deleted* peers only — never on a session flap (the session

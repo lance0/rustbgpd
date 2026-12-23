@@ -1318,6 +1318,24 @@ impl PeerManager {
         })
     }
 
+    /// A new BGP actor inherits a failure only from the same BFD session.
+    /// A staged profile change gets a fresh revision; removal has no member.
+    pub(super) fn bfd_failure_holds_replacement(&self, peer: &PeerKey) -> bool {
+        let Some(c) = &self.bfd_coupling else {
+            return false;
+        };
+        c.held_down.get(&peer.address) == Some(&BfdHold::Failure)
+            && c.configured.get(&peer.address).is_some_and(|current| {
+                current.matches_interface(peer)
+                    && (c.rollback_lookup
+                        || c.pending.as_ref().is_none_or(|pending| {
+                            pending
+                                .get(&peer.address)
+                                .is_some_and(|next| next.revision == current.revision)
+                        }))
+            })
+    }
+
     /// Whether this peer's BGP is **currently** withheld/held by BFD (so an
     /// inbound connection must be dropped rather than establishing). Distinct
     /// from [`Self::bfd_should_withhold`] (the add/enable-time decision): an
