@@ -26,7 +26,7 @@ fn ll(last: u16) -> Ipv6Addr {
 }
 
 /// Interfaces by (name, ifindex, carrier up).
-fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnapshot> {
+pub(super) fn snapshot(valid: bool, links: &[(&str, u32, bool)]) -> Arc<LinkSnapshot> {
     Arc::new(LinkSnapshot {
         valid,
         links: links
@@ -232,7 +232,7 @@ impl Harness {
 }
 
 /// The link monitor's and the recorded discovery's ends of one port.
-type PortChannels = (
+pub(super) type PortChannels = (
     watch::Sender<Arc<LinkSnapshot>>,
     mpsc::UnboundedReceiver<Command>,
 );
@@ -274,6 +274,15 @@ pub(super) async fn attach_bound_port(mgr: PeerManager) -> (PeerManager, PortCha
     });
     mgr.reconcile_unnumbered().await;
     (mgr, (links, commands))
+}
+
+/// `fe80::<last>` is learned on `swp1`.
+pub(super) fn learned(last: u16) -> DiscoveryEvent {
+    DiscoveryEvent::BindingChanged {
+        interface: "swp1".into(),
+        previous: None,
+        current: Some(endpoint(last, 7)),
+    }
 }
 
 fn endpoint(last: u16, ifindex: u32) -> Endpoint {
