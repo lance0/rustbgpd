@@ -1770,6 +1770,38 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
     assert_validation_import_refresh_metric(&mgr, "aspa", "refreshed", 1.0);
 }
 
+/// Import policy always sees ASPA `unknown` on iBGP routes, so new ASPA data
+/// cannot change a result there. RPKI data can.
+#[tokio::test]
+async fn aspa_changes_leave_ibgp_peers_alone() {
+    let mut mgr = test_peer_manager();
+    let peer = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 15));
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer_with_asn(
+        &mut mgr,
+        peer,
+        65001,
+        fake_peer_handle(peer, SessionState::Established, None, counters.clone()),
+        false,
+    );
+    assert_eq!(mgr.local_asn, 65001);
+    for (dependency, refreshes) in [
+        (ImportValidationDependency::Aspa, 0),
+        (ImportValidationDependency::Rpki, 1),
+    ] {
+        mgr.peers.get_mut(&key(peer)).unwrap().import_policy =
+            Some(validation_policy_chain(dependency));
+        mgr.soft_reset_import_validation_dependents(dependency)
+            .await
+            .unwrap();
+        assert_eq!(
+            counters.route_refresh.load(Ordering::SeqCst),
+            refreshes,
+            "{dependency:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn validation_cache_refresh_times_out_unresponsive_route_refresh() {
     let mut mgr = test_peer_manager();

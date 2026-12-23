@@ -6483,7 +6483,11 @@ impl PeerManager {
                         .as_ref()
                         .is_some_and(|chain| match dependency {
                             ImportValidationDependency::Rpki => chain.requires_rpki_validation(),
-                            ImportValidationDependency::Aspa => chain.requires_aspa_validation(),
+                            // Policy sees ASPA `unknown` for every iBGP route.
+                            ImportValidationDependency::Aspa => {
+                                managed.remote_asn != self.local_asn
+                                    && chain.requires_aspa_validation()
+                            }
                         });
                 depends_on_cache.then(|| peer_key.clone())
             })
