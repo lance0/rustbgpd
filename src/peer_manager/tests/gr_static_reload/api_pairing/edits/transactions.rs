@@ -20,6 +20,7 @@ mod static_limit;
 /// A daemon with one Established client.
 pub(super) struct Daemon {
     pub(super) peers: mpsc::Sender<PeerManagerCommand>,
+    pub(super) internal: mpsc::Sender<InternalCommand>,
     pub(super) controller: ConfigTransactionController,
     pub(super) persist: mpsc::Receiver<ConfigEvent>,
     pub(super) rib_tx: mpsc::Sender<RibUpdate>,
@@ -55,10 +56,11 @@ pub(super) fn run(f: Retained) -> Daemon {
         config_history_dir: None,
         accepted_rx: None,
     };
-    let controller =
-        ConfigTransactionController::new(deps, BgpMetrics::new()).with_preloaded_planner(internal);
+    let controller = ConfigTransactionController::new(deps, BgpMetrics::new())
+        .with_preloaded_planner(internal.clone());
     Daemon {
         peers,
+        internal,
         controller,
         persist,
         rib_tx,

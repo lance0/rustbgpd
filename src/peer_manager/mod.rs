@@ -4331,7 +4331,10 @@ impl PeerManager {
                                 if let Err(error) = boxed(|| self.restore_transaction_config(rollback)).await {
                                     error!(%error, "failed to unwind an abandoned config stage");
                                 }
-                                self.limit_trial = None;
+                                // Undoing a rollback's stage returns to the trial.
+                                if scope == TransactionConfigScope::Full {
+                                    self.limit_trial = None;
+                                }
                             }
                         }
                         Some(InternalCommand::RestoreTransactionConfig {

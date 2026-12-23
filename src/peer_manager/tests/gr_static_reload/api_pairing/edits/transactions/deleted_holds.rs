@@ -302,3 +302,27 @@ async fn an_all_peers_drain_reaches_a_deleted_neighbor() {
         }
     }
 }
+
+/// The caller of a rollback's stage goes away. Undoing the stage returns to the
+/// trial, so the retried rollback still has the neighbor's hold.
+#[tokio::test]
+async fn an_abandoned_rollback_stage_keeps_the_hold() {
+    let (mut f, mut socket) = Box::pin(client(&neighbor())).await;
+    let reason = Some(AdminDownReason::Operator);
+    Box::pin(hold(&mut f, &mut socket, reason)).await;
+    let mut daemon = run(f);
+    let deleted = load_test_config(BASE);
+    let applied = daemon.apply(&deleted, "delete", async { true }).await;
+    applied.unwrap();
+    let (reply, _) = oneshot::channel();
+    let stage = InternalCommand::StageTransactionConfig {
+        candidate: Box::new(neighbor()),
+        scope: TransactionConfigScope::FullRestore,
+        reply,
+    };
+    daemon.internal.send(stage).await.unwrap();
+    Box::pin(daemon.abort("delete")).await.unwrap();
+    let info = daemon.info().await;
+    assert_eq!((info.enabled, info.admin_down_reason), (false, reason));
+    daemon.stop();
+}
