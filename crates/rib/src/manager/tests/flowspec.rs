@@ -2367,3 +2367,30 @@ fn received_flowspec_attributes_are_interned_across_updates() {
     assert_eq!(stored.len(), 4);
     assert!(stored.iter().all(|set| Arc::ptr_eq(set, stored[0])));
 }
+
+#[tokio::test]
+async fn error_means_unchanged_absent_flowspec_withdraw_leaves_pages_and_local_rib_unchanged() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let before = manager.route_page_versions_snapshot();
+    let key = local_flowspec_route(vec![]).selection_key();
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawFlowSpec {
+        key,
+        allow_missing: true,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    let outcome = response.await.unwrap().unwrap();
+    assert!(!outcome.removed);
+    assert_eq!(
+        manager.route_page_versions_snapshot(),
+        before,
+        "an absent withdrawal must not fence open route pages"
+    );
+    assert!(
+        !manager.ribs.contains_key(&LOCAL_PEER),
+        "an absent withdrawal must not create the local Adj-RIB-In"
+    );
+}

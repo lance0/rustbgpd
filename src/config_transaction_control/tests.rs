@@ -6755,6 +6755,7 @@ struct ConfirmedImportEdit {
     peer_tx: mpsc::Sender<PeerManagerCommand>,
     acks: crate::peer_manager::test_support::EstablishedPolicyPeerAcks,
     previous_toml: String,
+    metrics: BgpMetrics,
 }
 
 async fn confirmed_import_edit(
@@ -6777,6 +6778,7 @@ async fn confirmed_import_edit(
     tokio::spawn(
         rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
     );
+    let metrics = BgpMetrics::new();
     let (peer_tx, peer_rx) = mpsc::channel(64);
     let (internal_tx, internal_rx) = mpsc::channel(1);
     let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
@@ -6786,7 +6788,7 @@ async fn confirmed_import_edit(
         current.global.router_id.parse().unwrap(),
         None,
         None,
-        BgpMetrics::new(),
+        metrics.clone(),
         rib_tx,
         None,
         None,
@@ -6824,7 +6826,7 @@ async fn confirmed_import_edit(
     tokio::spawn(ack_config_transaction_commits(config_rx));
     let controller = ConfigTransactionController::new(
         deps_value(None, controller_tx, Some(config_tx), Vec::new()),
-        BgpMetrics::new(),
+        metrics.clone(),
     )
     .with_preloaded_planner(internal_tx);
     let applied = controller
@@ -6844,6 +6846,7 @@ async fn confirmed_import_edit(
         peer_tx,
         acks,
         previous_toml,
+        metrics,
     };
     assert_eq!(edit.installed_actions(), vec![Some(PolicyAction::Deny)]);
     edit
@@ -14774,4 +14777,81 @@ async fn a_missing_member_report_is_named_and_does_not_hold_the_commit() {
             "{sentences:?}"
         );
     }
+}
+
+/// Move the running import chain back to `permit` through a forward edit for
+/// the peer that lost Route Refresh. The policy preflight refuses before any
+/// peer is touched.
+async fn refused_forward_import_edit(edit: &ConfirmedImportEdit) -> ConfigTransactionApplyError {
+    edit.controller
+        .clone()
+        .confirm(proto::ConfirmConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        })
+        .await
+        .expect("the candidate is confirmed");
+    let runtime = crate::reload::runtime_config_snapshot(&edit.peer_tx)
+        .await
+        .expect("real peer manager must return its runtime config");
+    let running = crate::config::persisted_config_document(&runtime).unwrap();
+    let forward = running.replace(r#"default_action = "deny""#, r#"default_action = "permit""#);
+    assert_ne!(forward, running);
+    let planned = plan_candidate(&edit.peer_tx, forward.clone(), String::new(), true)
+        .await
+        .expect("real plan must succeed");
+    assert_eq!(
+        planned.status,
+        RuntimeConfigTransactionStatus::Committable,
+        "{}",
+        planned.human_text
+    );
+    edit.controller
+        .clone()
+        .apply(proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: planned.runtime_snapshot_token,
+            ..confirmed_dynamic_request(forward, "", 0)
+        })
+        .await
+        .expect_err("a forward import edit for a peer without Route Refresh is refused")
+}
+
+#[tokio::test]
+async fn error_means_unchanged_live_policy_preflight_is_failed_precondition() {
+    let edit = confirmed_import_edit(60, true, false).await;
+    let error = refused_forward_import_edit(&edit).await;
+    assert!(
+        matches!(
+            error,
+            rustbgpd_api::server::ConfigTransactionApplyError::FailedPrecondition(_)
+        ),
+        "a preflight refusal before any peer change must be FAILED_PRECONDITION, got {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("did not negotiate Route Refresh")
+    );
+}
+
+#[tokio::test]
+async fn error_means_unchanged_failed_transaction_freezes_policy_generation_timestamp() {
+    let edit = confirmed_import_edit(60, true, false).await;
+    let before = edit.metrics.policy_generation_loaded_timestamp_seconds();
+    assert!(before > 0);
+    loop {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        if now > before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let _error = refused_forward_import_edit(&edit).await;
+    assert_eq!(
+        edit.metrics.policy_generation_loaded_timestamp_seconds(),
+        before,
+        "a failed config transaction must not advance the accepted-generation timestamp"
+    );
 }
