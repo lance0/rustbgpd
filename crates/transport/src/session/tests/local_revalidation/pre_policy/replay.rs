@@ -94,6 +94,58 @@ async fn a_changed_chain_runs_over_kept_input_without_the_peer() {
     f.assert_wire_silent().await;
 }
 
+#[tokio::test]
+async fn otc_rs_client_replay_and_refresh_do_not_restore_a_leak() {
+    let mut f = retaining(|config| config.peer.local_role = Some(BgpRole::RouteServerClient)).await;
+    let valid = Prefix::V4(prefix(VALID));
+    let member = Prefix::V4(prefix(OTHER));
+    let leak = || {
+        UpdateMessage::build(
+            &[Ipv4NlriEntry {
+                path_id: 0,
+                prefix: prefix(VALID),
+            }],
+            &[],
+            &[
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![64512])],
+                }),
+                PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+                PathAttribute::OnlyToCustomer(64512),
+            ],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    assert_eq!(f.rib_routes().0, [valid, member]);
+    f.session.process_update(leak()).await;
+    assert_eq!(f.rib_routes(), (vec![], vec![valid]));
+    assert_eq!(f.retained(VALID), None);
+
+    // A policy edit replays the other route, but cannot resurrect the replacement.
+    f.install(deny(&[member])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.rib_routes(), (vec![], vec![member]));
+    f.install(deny(&[])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.rib_routes(), (vec![member], vec![]));
+
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.process_update(leak()).await;
+    f.announce(OTHER).await;
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.finish_sweep().await;
+    assert_eq!(f.rib_routes(), (vec![member], vec![]));
+    assert_eq!(f.retained(VALID), None);
+    assert_eq!(f.retained(OTHER), Some(true));
+}
+
 /// Input that is not everything the Adj-RIB-In was made from never stands in
 /// for the peer: a request goes out, no route is re-evaluated and none is
 /// withdrawn. An operator's soft reset asks the peer even when it is complete.

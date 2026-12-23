@@ -2169,6 +2169,110 @@ fn a_denial_heavy_per_client_best_batch_is_staged_in_bounded_parts() {
 
 mod per_client_best_release;
 
+#[tokio::test(start_paused = true)]
+async fn delivery_serves_independent_reads_but_not_a_partial_advertised_batch() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = gated_source(rx);
+    let mut out = private_receiver(&mut manager, TARGET);
+    let expected = start_release(&mut manager);
+    while !manager.release_delivery_pending() {
+        assert!(manager.unicast_release_runnable());
+        manager.advance_unicast_release();
+    }
+    let (queries, rx) = mpsc::channel(4);
+    manager.query_rx = rx;
+    let (reply, mut count) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::QueryLocRibCount { reply })
+        .unwrap();
+    let (reply, mut groups) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::QueryPeerGroups { reply })
+        .unwrap();
+    let (reply, mut advertised) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::QueryRoutesPage {
+            accept_releasing: true,
+            live: false,
+            scope: RouteQueryScope::Advertised {
+                peer: peer_v4(TARGET),
+            },
+            filter: None,
+            after: None,
+            expected_version: None,
+            page_size: 1,
+            reply,
+        })
+        .unwrap();
+    assert!(!manager.offer_paced_service());
+    assert_eq!(count.try_recv().unwrap(), 0, "last complete table");
+    assert!(groups.try_recv().is_err(), "one read per opportunity");
+    assert!(!manager.offer_paced_service());
+    assert_eq!(groups.try_recv().unwrap(), manager.peer_group);
+    assert!(!manager.offer_paced_service());
+    assert!(matches!(
+        advertised.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    assert!(manager.release_delivery_pending());
+    while manager.release_delivery_pending() {
+        manager.advance_unicast_release();
+    }
+    manager.offer_paced_service();
+    assert_eq!(
+        advertised.try_recv().unwrap().unwrap().releasing,
+        [true, false]
+    );
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    let mut table = InitialTable::default();
+    table.receive(&mut out);
+    assert_eq!((table.rows, table.markers), (expected, 1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn delivery_does_not_apply_or_pass_a_general_mutation() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = gated_source(rx);
+    let _out = private_receiver(&mut manager, TARGET);
+    start_release(&mut manager);
+    while !manager.release_delivery_pending() {
+        assert!(manager.unicast_release_runnable());
+        manager.advance_unicast_release();
+    }
+    let (queries, rx) = mpsc::channel(2);
+    manager.query_rx = rx;
+    let (reply, mut mutation) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements: vec![],
+            reply,
+        })
+        .unwrap();
+    let (reply, mut groups) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::QueryPeerGroups { reply })
+        .unwrap();
+    for _ in 0..2 {
+        assert!(!manager.offer_paced_service());
+        assert!(matches!(
+            mutation.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        assert!(matches!(
+            groups.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+    }
+    while manager.release_delivery_pending() {
+        manager.advance_unicast_release();
+    }
+    manager.drain_queries(2);
+    assert!(mutation.try_recv().unwrap().is_ok());
+    assert_eq!(groups.try_recv().unwrap(), manager.peer_group);
+}
+
 /// A staged release delivery owns the actor until its members have consumed
 /// it: the overtake lane is closed and reads nothing ahead of the channel.
 #[tokio::test(start_paused = true)]
