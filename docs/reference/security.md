@@ -111,8 +111,10 @@ Preferred posture:
   suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
   `TLS_CHACHA20_POLY1305_SHA256`).
   - A client that sends an `X25519MLKEM768` key share negotiates it. A client
-    that sends a P-384 share keeps P-384, even when it also lists the hybrid:
-    the listener accepts an offered share it supports.
+    that sends a P-384 share and also lists the hybrid is moved to the hybrid
+    with one HelloRetryRequest: the listener prefers the post-quantum group
+    whenever the client supports it. A P-384-only client negotiates P-384
+    without a retry.
   - A TLS 1.3 client that sends an X25519 or P-256 share and also lists P-384
     is moved to P-384 with one HelloRetryRequest. Clients without ML-KEM
     support take this path: Go programs built with Go 1.23 or earlier,

@@ -4275,8 +4275,12 @@ mod tests {
             identity: Option<&(Certificate, KeyPair)>,
             version: &'static rustls::SupportedProtocolVersion,
         ) -> Arc<ClientConfig> {
-            let builder = ClientConfig::builder_with_protocol_versions(&[version])
-                .with_root_certificates(roots);
+            let builder = ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_protocol_versions(&[version])
+            .unwrap()
+            .with_root_certificates(roots);
             let mut config = if let Some((cert, key)) = identity {
                 builder
                     .with_client_auth_cert(
