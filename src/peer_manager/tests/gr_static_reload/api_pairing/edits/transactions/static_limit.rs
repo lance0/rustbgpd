@@ -717,3 +717,50 @@ async fn an_undone_admin_down_change_keeps_an_operator_disable() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// An operator enabled a neighbor over its `admin_down`, and its own limit
+/// stops it while a trial of another neighbor's settings runs. Undoing that
+/// trial leaves its countdown alone, which then starts it.
+#[tokio::test]
+async fn an_undone_edit_of_another_neighbor_leaves_the_countdown_alone() {
+    let up = with_timer(limited(1, "shutdown"), 40);
+    let mut before = up.clone();
+    before.neighbors[0].admin_down = Some(true);
+    let mut other = before.neighbors[0].clone();
+    other.address = "127.0.0.250".into();
+    let mut next = before.clone();
+    before.neighbors.push(other.clone());
+    other.hold_time = Some(45);
+    next.neighbors.push(other);
+    for end in ["abort", "timeout"] {
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        daemon.commit(&before).await;
+        Daemon::enable(daemon.peers.clone()).await;
+        let seconds = if end == "timeout" { 2 } else { 60 };
+        let applied = daemon.apply_for(&next, "trial", seconds, async { true });
+        applied.await.unwrap();
+        breach(&daemon.peers).await;
+        let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+        if end == "timeout" {
+            Box::pin(expire(&mut daemon)).await;
+        } else {
+            Box::pin(daemon.abort("trial")).await.unwrap();
+        }
+        let info = daemon.info().await;
+        assert!(!info.enabled, "{end}");
+        let left = info.max_prefix_restart_remaining_millis;
+        assert!(left.is_some() && left <= armed, "{end}: {left:?} {armed:?}");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !daemon.info().await.enabled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the countdown starts the neighbor");
+        daemon.stop();
+    }
+}

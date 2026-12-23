@@ -4011,7 +4011,7 @@ impl PeerManager {
         self.retention.admission_dirty = true;
         match scope {
             TransactionConfigScope::Full => self.begin_limit_trial(),
-            TransactionConfigScope::FullRestore => self.note_trial_undo(true),
+            TransactionConfigScope::FullRestore => self.begin_trial_undo(&previous),
             TransactionConfigScope::FibTablesOnly => {}
         }
         self.config_snapshot_staged = true;
@@ -4029,7 +4029,7 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
-        self.note_trial_undo(false);
+        self.cancel_trial_undo();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);

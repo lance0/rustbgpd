@@ -718,3 +718,70 @@ async fn an_undone_admin_down_change_keeps_a_ports_disable() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// An operator enabled the port over its `admin_down`, and its limit stops a
+/// session that began during the trial. The undo ends the countdown only if
+/// the trial edited this port, wherever the binding is.
+#[tokio::test(start_paused = true)]
+async fn an_undone_edit_ends_only_its_own_ports_countdown() {
+    let config = |port_hold: u16, other_hold: u16| {
+        let port = format!(
+            "hold_time = {port_hold}\nadmin_down = true\nmax_prefixes = 1\n\
+             max_prefix_restart_seconds = 60\n"
+        );
+        let other = format!(
+            "[[neighbors]]\naddress = \"192.0.2.9\"\nremote_asn = 65009\n\
+             hold_time = {other_hold}\n"
+        );
+        config_with(&(port_stanza("swp1", &port) + "\n" + &other))
+    };
+    let mut wrong = Vec::new();
+    for edited in [false, true] {
+        for binding in ["kept", "moved", "lost", "late"] {
+            let old = config(90, 90);
+            let mut h = harness(&[], &[("swp1", 7, true)]);
+            h.reload(old.clone()).await;
+            let next = if edited {
+                config(45, 90)
+            } else {
+                config(90, 45)
+            };
+            let trial = begin(&mut h, next).await;
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            let peer = swp1_key(2);
+            h.mgr.enable_peer(peer.clone()).await.unwrap();
+            let session = h.session(&peer);
+            h.mgr.peers.get_mut(&peer).unwrap().enabled = false;
+            let error = "stopped".to_owned();
+            assert!((h.mgr).install_max_prefix_latch(peer.clone(), session, error, Some(60)));
+            if matches!(binding, "moved" | "lost") {
+                h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+                h.reconcile().await;
+            }
+            if binding == "moved" {
+                h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+                h.bind("swp1", Some(endpoint(3, 7))).await;
+            }
+            if binding == "late" {
+                // The restore has not rebound the port when the trial settles.
+                let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
+                staged.unwrap();
+                commit(&mut h).await;
+                h.mgr.unnumbered_runtime.config_due = false;
+                let _ = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+            } else {
+                undo(&mut h, old, trial).await;
+            }
+            let bound = h.mgr.unnumbered_bound_peer("swp1");
+            assert_eq!(bound.is_none(), binding == "lost");
+            let latch = match &bound {
+                Some(peer) => &h.mgr.max_prefix_latches[peer],
+                None => h.mgr.held_latch("swp1").unwrap(),
+            };
+            if latch.deadline.is_some() == edited {
+                wrong.push((edited, binding, latch.deadline));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

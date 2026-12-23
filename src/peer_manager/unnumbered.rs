@@ -1114,19 +1114,19 @@ impl PeerManager {
     }
 
     /// The latches unbound neighbors hold for their next binding, each with
-    /// the adopted `admin_down` and restart interval.
+    /// the interface, the adopted `admin_down` and restart interval.
     pub(super) fn held_latches(
         &mut self,
-    ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
-        let waiting = self.unnumbered_runtime.trial_deleted.values_mut();
+    ) -> impl Iterator<Item = (&String, &mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        let waiting = self.unnumbered_runtime.trial_deleted.iter_mut();
         (self.unnumbered.iter_mut())
-            .flat_map(|unnumbered| unnumbered.ports.values_mut())
-            .filter_map(|port| port.held.as_mut())
-            .chain(waiting.filter_map(|port| port.held.as_mut()))
-            .filter_map(|held| {
+            .flat_map(|unnumbered| unnumbered.ports.iter_mut())
+            .filter_map(|(name, port)| Some((name, port.held.as_mut()?)))
+            .chain(waiting.filter_map(|(name, port)| Some((name, port.held.as_mut()?))))
+            .filter_map(|(name, held)| {
                 let (admin_down, seconds) =
                     (held.adopted_admin_down, held.max_prefix_restart_seconds);
-                Some((held.latch.as_mut()?, admin_down, seconds))
+                Some((name, held.latch.as_mut()?, admin_down, seconds))
             })
     }
 
