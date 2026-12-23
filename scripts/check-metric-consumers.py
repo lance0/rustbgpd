@@ -301,11 +301,11 @@ STATIC_DEFINITION = re.compile(
     r"(?:(?:Opts|HistogramOpts)::new\(\s*)?__RUST_STRING_(\d+)__",
     re.DOTALL,
 )
-# Process-wide gauges can exist before the first registry. Only recognize
-# the literal constructor returned directly by the lazy initializer.
-LAZY_GAUGE_DEFINITION = re.compile(
-    r"\bstatic\s+(\w+)\s*:\s*LazyLock<IntGauge>\s*=\s*LazyLock::new\(\|\|\s*\{\s*"
-    r"(IntGauge)::with_opts\(Opts::new\(\s*__RUST_STRING_(\d+)__\s*,\s*"
+# Process-wide gauges and counters can exist before the first registry. Only
+# recognize the literal constructor returned directly by the lazy initializer.
+LAZY_DEFINITION = re.compile(
+    r"\bstatic\s+(\w+)\s*:\s*LazyLock<(IntGauge|IntCounter)>\s*=\s*"
+    r"LazyLock::new\(\|\|\s*\{\s*\2::with_opts\(Opts::new\(\s*__RUST_STRING_(\d+)__\s*,\s*"
     r"__RUST_STRING_\d+__\s*,?\s*\)\)\s*\.expect\(__RUST_STRING_\d+__\)\s*\}\s*\);"
 )
 RAW_VEC_DEFINITION = re.compile(
@@ -366,7 +366,7 @@ def static_metric_definitions(source: str) -> dict[str, tuple[str, str]]:
     definitions: dict[str, tuple[str, str]] = {}
     names: set[str] = set()
     for variable, constructor, string_index in (
-        STATIC_DEFINITION.findall(syntax) + LAZY_GAUGE_DEFINITION.findall(syntax)
+        STATIC_DEFINITION.findall(syntax) + LAZY_DEFINITION.findall(syntax)
     ):
         name = strings[int(string_index)]
         if variable in definitions:
