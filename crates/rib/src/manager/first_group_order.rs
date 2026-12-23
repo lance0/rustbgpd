@@ -1,9 +1,10 @@
 //! Keep config intents and session ends in admission order without buffering
 //! any primary route updates. The pending writer's old policy remains
 //! authoritative.
-use super::intake::{Input, operation, session_end};
+use super::intake::{Input, operation, resend, session_end, waits_beside_fifo};
 use super::{PeerId, RibManager, RibUpdate};
 use rustbgpd_telemetry::metrics::RibActorTurnKind;
+use rustbgpd_wire::{Afi, Safi};
 
 // Each intent can carry a whole policy batch. Keep this window small even
 // when the route-ingest mailbox has thousands of slots.
@@ -223,11 +224,19 @@ impl RibManager {
         self.first_group_deferred_intents.iter().any(session_end)
     }
 
-    /// Give the pending owner every turn so that a retained session end
-    /// replays next. Without an owner the replay is already due at the next
-    /// turn and nothing would clear the seal.
-    pub(super) fn seal_behind_retained_session_end(&mut self) -> bool {
-        let seal = self.session_end_retained()
+    /// A session end or a resend request waits for the pending writer, so
+    /// sustained input must not postpone the commit.
+    pub(super) fn input_waits_beside_fifo(&self) -> bool {
+        self.first_group_deferred_intents
+            .iter()
+            .any(waits_beside_fifo)
+    }
+
+    /// Give the pending owner every turn so that a waiting session end or
+    /// resend request replays next. Without an owner the replay is already
+    /// due at the next turn and nothing would clear the seal.
+    pub(super) fn seal_behind_waiting_input(&mut self) -> bool {
+        let seal = self.input_waits_beside_fifo()
             && (self.first_group_pending_writer().is_some()
                 || self.optional_retirement_orders_intake());
         if seal {
@@ -236,8 +245,10 @@ impl RibManager {
         seal
     }
 
-    /// Intake for the primary FIFO. Only unicast, labeled, VPN and EVPN route
-    /// input from other peers' sessions passes a retained session end.
+    /// Intake for the primary FIFO. From other peers' sessions, unicast,
+    /// labeled, VPN and EVPN route input passes a retained session end, and
+    /// so does a unicast End-of-RIB while no selection deferral may hold.
+    /// Another session end or a resend request waits behind it in the window.
     /// Everything else holds the head, as it did behind a held end: reads and
     /// commands can be teardown barriers, an End-of-RIB can release a
     /// selection deferral the teardown would re-arm, and a `FlowSpec` rule
@@ -267,23 +278,52 @@ impl RibManager {
             return intake;
         }
         let passes = match intake {
-            Intake::Apply => input.routes().passes_retained_end(),
+            Intake::Apply => {
+                input.routes().passes_retained_end() || self.marker_passes_retained_end(next)
+            }
             // Policy commands and session ends replay in admission order. A
             // family unlock or slow-state clear changes what later route
             // input exports, so it keeps the FIFO behind it.
             Intake::Retain => next.actor_turn_kind() != RibActorTurnKind::PeerState,
             Intake::Hold => true,
         };
-        if passes { intake } else { Intake::Hold }
+        if passes {
+            intake
+        } else if waits_beside_fifo(next) && self.first_group_intent_has_room() {
+            Intake::Retain
+        } else {
+            Intake::Hold
+        }
     }
 
-    /// The pending writer or a retained intent came from `peer`'s session.
+    /// A unicast End-of-RIB sweeps only its own peer's stale routes, as if
+    /// that peer had withdrawn them. A selection deferral is what makes it
+    /// matter to other sessions: the teardown can re-arm one. It cannot
+    /// lengthen the wait for returning route sources (`eor_sources`), and an
+    /// ended source that still owes its End-of-RIB stays in that wait.
+    fn marker_passes_retained_end(&self, next: &RibUpdate) -> bool {
+        matches!(
+            next,
+            RibUpdate::EndOfRib {
+                afi: Afi::Ipv4 | Afi::Ipv6,
+                safi: Safi::Unicast,
+                ..
+            }
+        ) && !self
+            .selection_deferral
+            .as_ref()
+            .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+    }
+
+    /// The pending writer or a retained intent came from `peer`'s session
+    /// and must run before its later input. A resend request does not: its
+    /// answer also covers what arrived after it.
     fn holds_earlier_input_of(&self, peer: PeerId) -> bool {
         self.first_group_pending_writer()
             .map(operation)
             .into_iter()
             .chain(&self.first_group_deferred_intents)
-            .any(|earlier| earlier.session_peer() == Some(peer))
+            .any(|earlier| earlier.session_peer() == Some(peer) && !resend(earlier))
     }
 
     fn first_group_intent_has_room(&self) -> bool {
@@ -357,6 +397,26 @@ impl RibManager {
         if !self.first_group_replay_due() || !self.pending_route_batches.is_empty() {
             return None;
         }
+        // Nothing holds a resend request any more, so give it back its place
+        // at the FIFO head, with any session end behind it. There, queued
+        // refreshes share one table walk and small UPDATEs can pass them.
+        // A due timer has already counted these admissions: replay them here.
+        if matches!(self.first_group_held_head, HeldHead::Open)
+            && !self.expiry_cutoffs.armed()
+            && self
+                .first_group_deferred_intents
+                .front()
+                .is_some_and(resend)
+            && self
+                .first_group_deferred_intents
+                .iter()
+                .all(waits_beside_fifo)
+        {
+            while let Some(message) = self.first_group_deferred_intents.pop_back() {
+                self.parked.put(message);
+            }
+            return None;
+        }
         self.first_group_deferred_intents
             .pop_front()
             .or_else(|| self.first_group_held_head.take_general())
@@ -418,12 +478,13 @@ impl RibManager {
         {
             return if room { Intake::Retain } else { Intake::Hold };
         }
-        // A session end is one small message that only has to follow the
-        // writer and its own peer's earlier input. Holding it at the FIFO head
-        // would make every other peer's routes wait for the rest of the build.
-        // Retained, it replays in admission order after the writer commits,
-        // and the peer check below keeps that peer's later messages behind it.
-        let behind_writer = if room && session_end(next) {
+        // A session end or a resend request is one small message that only has
+        // to follow the writer and its own peer's earlier input. Holding it at
+        // the FIFO head would make every other peer's routes wait for the rest
+        // of the build. Retained, it runs in admission order after the writer
+        // commits, and the peer checks below keep that peer's later messages
+        // behind it. Routes and End-of-RIB may still pass a resend request.
+        let behind_writer = if room && waits_beside_fifo(next) {
             Intake::Retain
         } else {
             Intake::Hold
@@ -486,16 +547,22 @@ impl RibManager {
     fn reload_route_intake(&self, input: &Input<'_>) -> Intake {
         let next = input.op;
         if !input.routes().admits_unicast() {
-            return Intake::Hold;
+            return if waits_beside_fifo(next) && self.first_group_intent_has_room() {
+                Intake::Retain
+            } else {
+                Intake::Hold
+            };
         }
         let peer = next
             .session_peer()
             .expect("unicast receipt has a sending session");
         // A replayed reload can leave previously admitted commands behind it.
-        // Only another session's teardown can be passed by ordinary unicast.
+        // Only another session's teardown and a resend request can be passed
+        // by ordinary unicast.
         // An older policy or family change can affect any source's exports.
         let can_pass = self.first_group_deferred_intents.iter().all(|intent| {
-            session_end(intent) && intent.session_peer().is_some_and(|ended| ended != peer)
+            resend(intent)
+                || (session_end(intent) && intent.session_peer().is_some_and(|ended| ended != peer))
         });
         if can_pass {
             Intake::Apply
@@ -543,7 +610,7 @@ impl RibManager {
             | RibUpdate::PrepareOutboundPrefixLimits { .. }
             | RibUpdate::StageOutboundPrefixLimits { .. }
             | RibUpdate::ApplyOutboundPrefixLimits { .. } => true,
-            _ => writer.session_peer() == Some(peer),
+            _ => ordered_peer(writer) == Some(peer),
         }
     }
 
@@ -561,5 +628,17 @@ impl RibManager {
             return false;
         }
         true
+    }
+
+    /// Whether the parked head runs now instead of waiting beside the FIFO.
+    /// A caller that takes the head itself has to ask: the lookahead check
+    /// lets a message through that intake would retain.
+    pub(super) fn parked_head_applies(&self) -> bool {
+        self.parked.classified_head().is_some_and(|(head, shape)| {
+            matches!(
+                self.primary_intake_for(&Input::parked(head, shape)),
+                Intake::Apply
+            )
+        })
     }
 }

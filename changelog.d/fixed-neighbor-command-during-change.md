@@ -8,8 +8,6 @@
 - `AddNeighbor` now installs the new neighbor's conditional advertisements
   before its session starts. Before, a busy RIB could delay them past session
   start, and the neighbor could receive routes the configuration withholds.
-  **Operator-visible:** when the RIB cannot take them within 5 seconds, the
-  add returns `FAILED_PRECONDITION` with nothing changed; retry it.
 - A `[[dynamic_neighbors]]` member accepted at the address of a neighbor that
   was just deleted, or whose add failed, no longer keeps that neighbor's
   conditional advertisements. Before, the member's routes could stay withheld

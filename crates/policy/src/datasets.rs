@@ -1365,4 +1365,61 @@ mod tests {
         assert_eq!(original.pin().data, asn_data(&[64502]));
         assert_eq!(copy.pin().data, asn_data(&[64503]));
     }
+
+    /// Which routes a content swap re-evaluates: a route whose membership
+    /// flips, and every route when the kinds cannot be compared by key.
+    #[test]
+    fn route_key_verdict_differs_only_where_membership_flips() {
+        use crate::engine::CommunityMatch;
+        use crate::sets::PrefixSetEntry;
+        use rustbgpd_wire::{Ipv4Prefix, Prefix};
+
+        let v4 = |addr: [u8; 4], len| Prefix::V4(Ipv4Prefix::new(addr.into(), len));
+        let (ten, private) = (v4([10, 0, 0, 0], 8), v4([192, 168, 0, 0], 16));
+        let prefixes =
+            |prefix| DatasetData::Prefix(PrefixSet::new([PrefixSetEntry::exact(prefix)]));
+        let (old, new) = (prefixes(ten), prefixes(private));
+        assert!(old.route_key_verdict_differs(&new, ten, None));
+        assert!(old.route_key_verdict_differs(&new, private, None));
+        assert!(!old.route_key_verdict_differs(&new, v4([172, 16, 0, 0], 12), None));
+        assert!(!old.route_key_verdict_differs(&prefixes(ten), ten, None));
+
+        // An origin-less route is in neither ASN set.
+        assert!(!asn_data(&[64500]).route_key_verdict_differs(&asn_data(&[64501]), ten, None));
+
+        let communities =
+            DatasetData::Community(CommunitySet::new([CommunityMatch::Standard { value: 1 }]));
+        assert!(old.route_key_verdict_differs(&communities, ten, None));
+    }
+
+    /// The record count operators see includes ranges and patterns.
+    #[test]
+    fn records_count_exact_members_ranges_and_patterns() {
+        for (text, kind) in [
+            ("64500\n64510..64520\n", DatasetKind::Asn),
+            ("65000:1\n65000:100..200\n", DatasetKind::Community),
+        ] {
+            let data = crate::rpol::parse_dataset_text(text, kind).expect("parses");
+            assert_eq!(data.records(), 2, "{kind}");
+        }
+    }
+
+    #[test]
+    fn record_error_keeps_text_at_the_size_limit_whole() {
+        let handle = DatasetHandle::new("customers", DatasetKind::Asn, asn_data(&[64500]));
+        let at_limit = "x".repeat(512);
+        handle.record_error(at_limit.clone());
+        assert_eq!(handle.status().last_error, Some(at_limit));
+    }
+
+    /// A read that returned another byte count than the file holds is refused
+    /// even when size and modification time did not move.
+    #[test]
+    fn unchanged_metadata_does_not_excuse_a_short_read() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abcd").unwrap();
+        let metadata = std::fs::metadata(file.path()).unwrap();
+        assert!(check_unchanged_after_read(&metadata, &metadata, 4).is_ok());
+        assert!(check_unchanged_after_read(&metadata, &metadata, 3).is_err());
+    }
 }
