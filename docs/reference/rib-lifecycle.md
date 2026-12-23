@@ -1456,16 +1456,16 @@ changed sessions to the RIB, which moves them by one of three paths.
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  With route-server controls, a changed fallback list sends clients that
-  could be suppressed under either policy to the remaining-members path.
-  A lagging client in that cohort keeps its old policy and pending
-  withdrawals until its own command, even below 10,000 winners.
-  Other clients can still share the winning routes when only the winners
-  carry control tags. An announce-to-none rule can send the whole group
-  back. So can a changed control-tagged or OTC-blocked runner-up. Before
-  building a new table for a controlled group, the RIB takes the individual
-  path if any runner-up carries received standard or large communities,
-  even unrelated ones. This avoids building the table twice on refusal.
+  With route-server controls, a client named by a suppression tag shares
+  the winning routes too, and receives its own correction for each route
+  whose alternative changed. The turn looks up at most as many tagged routes
+  as both tables hold, counted over all clients. Clients past that limit take
+  the remaining-members path; so does a named client that selection deferral
+  holds or that has an exact-export refusal. An announce-to-none tag counts
+  toward every client, so many of them can still send most clients back.
+  Those clients keep their old policy until their own command, even below
+  10,000 winners. An OTC-blocked route, or a policy that replaces a winner
+  with one carrying different control tags, sends the whole group back.
   The shared build is not paged and the clean transition still excludes
   per-client best.
 - **Remaining members, paced by command.** Every other changed member

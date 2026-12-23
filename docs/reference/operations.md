@@ -2695,7 +2695,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
 | `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
-| `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
+| `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
@@ -2774,7 +2774,8 @@ control communities are unchanged move with the shared cohort under shared
 rules. `rs_control_member` counts each route-server member that the shared
 move hands to its own whole-table resync instead: one held by selection
 deferral, or one holding an exact-export refusal, while the moved routes
-carry RFC 7947 control communities. A held member whose admission proof was
+carry RFC 7947 control communities, or one left over after earlier members'
+control-tagged routes used up the turn's lookups. A held member whose admission proof was
 refused takes the paced per-member policy change instead. Each such handback
 counts once under `peer_limit`, `daemon_limit` or `allocation_failure`, even
 when other members move together. These decisions are separate from an earlier
