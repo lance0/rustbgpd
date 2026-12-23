@@ -1,6 +1,6 @@
 //! Input between the pages of a per-client-best reload, through the actor's own intake.
 use std::future::{Future, poll_fn};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::outbound_prefix_limits::limit_config;
 use super::*;
@@ -37,8 +37,9 @@ enum Event {
     Retag,
     Withdraw,
     ClientJoins,
-    ClientLeaves,
+    /// Its session end waits beside the queue, its return blocks the queue.
     ClientFlaps,
+    ClientLeaves,
     SourceLeaves,
     SecondReload,
     Refresh,
@@ -56,6 +57,10 @@ const HELD: [Event; 7] = [
     Event::Limit,
 ];
 
+/// Session ends and refresh requests wait beside the queue, so that other
+/// peers' routes still reach the build.
+const WAITING: [Event; 3] = [Event::Refresh, Event::SourceLeaves, Event::ClientLeaves];
+
 /// What the peers and the operator last sent, to build the same state afresh.
 struct Model {
     seed: u32,
@@ -66,6 +71,8 @@ struct Model {
     policy: PolicyChain,
     profile: Profile,
     clients: BTreeMap<u8, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
+    /// Set until the refresh request is handled.
+    refreshes: Vec<Arc<AtomicBool>>,
     replies: Vec<Pending>,
 }
 
@@ -155,15 +162,7 @@ impl Model {
                 self.replies.push(response);
                 vec![command]
             }
-            Event::Refresh => [Afi::Ipv4, Afi::Ipv6]
-                .map(|afi| RibUpdate::RouteRefreshRequest {
-                    peer: client(4),
-                    session_id: 1,
-                    afi,
-                    safi: Safi::Unicast,
-                    queued: Arc::new(AtomicBool::new(true)),
-                })
-                .into(),
+            Event::Refresh => self.refresh(4).into(),
             Event::Limit => {
                 let config = limit_config(&[(client(3), Some(65_535), Some(65_535))], &[]);
                 vec![
@@ -180,6 +179,20 @@ impl Model {
                 ]
             }
         }
+    }
+
+    fn refresh(&mut self, n: u8) -> [RibUpdate; 2] {
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+            let queued = Arc::new(AtomicBool::new(true));
+            self.refreshes.push(Arc::clone(&queued));
+            RibUpdate::RouteRefreshRequest {
+                peer: client(n),
+                session_id: 1,
+                afi,
+                safi: Safi::Unicast,
+                queued,
+            }
+        })
     }
 
     fn join(&mut self, n: u8, session: u64) -> Vec<RibUpdate> {
@@ -228,6 +241,8 @@ impl Model {
     /// Compare every client with one that joins the same state fresh.
     fn check(&mut self, context: &str) {
         self.read();
+        let mut refreshes = self.refreshes.iter();
+        assert!(refreshes.all(|queued| !queued.load(Ordering::Acquire)));
         let clients: Vec<_> = self.clients.keys().copied().collect();
         let mut fresh = Exchange::with_clients(&self.policy, &clients, self.profile);
         for session in self.sources.values_mut() {
@@ -275,6 +290,7 @@ fn installed_with(
         policy: old,
         profile,
         clients: BTreeMap::new(),
+        refreshes: Vec::new(),
         replies: Vec::new(),
     };
     for n in 1..=5 {
@@ -354,9 +370,14 @@ async fn reload_with(
     (manager, model, pending.unwrap(), pages - first)
 }
 
-/// Each case sends route input, one other event and more route input, each
-/// after another page. Whatever the outcome (repaired in the build, or held
-/// until the commit), every client ends with the table of a fresh one.
+fn work(stage: &str) -> usize {
+    group_work().get(stage).copied().unwrap_or(0)
+}
+
+/// Each case sends route input, a session end or refresh that waits beside
+/// the queue, more route input, one other event and route input again, each
+/// after another page. Whatever the outcome (repaired in the build, or
+/// waiting for the commit), every client ends with the table of a fresh one.
 #[tokio::test]
 async fn input_between_pages_matches_fresh_clients() {
     let policies = [
@@ -368,10 +389,16 @@ async fn input_between_pages_matches_fresh_clients() {
     ];
     let mut during: BTreeMap<Event, usize> = BTreeMap::new();
     let mut shared = 0;
+    let counts = || [work("waits_beside_queue"), work("passed_waiting_input")];
+    let before = counts();
     for case in 0..21_u32 {
         let held = HELD[case as usize % HELD.len()];
+        let waiting = WAITING[(case as usize + case as usize / HELD.len()) % 3];
         let mut events: VecDeque<_> = INPUT.into();
-        events.extend([Event::Retag, held, Event::Replace]);
+        events.extend([waiting, Event::Retag, Event::Replace]);
+        if held != waiting {
+            events.extend([held, Event::Withdraw]);
+        }
         let policy = &policies[case as usize / HELD.len() % 3];
         let (mut manager, mut model, pending, pages) =
             reload_with(installed(case, ROWS), policy, |model, _, replied| {
@@ -389,7 +416,14 @@ async fn input_between_pages_matches_fresh_clients() {
         walk_pending(&mut manager, &mut model, pending);
         model.check(&format!("case {case} {held:?}"));
     }
+    let [waited, passed] = counts();
+    let (waited, passed) = (waited - before[0], passed - before[1]);
     eprintln!("events during the build: {during:?}; shared moves: {shared}");
+    eprintln!("{waited} messages waited beside the queue, {passed} passed them");
+    assert!(
+        waited >= 21 && passed >= 21,
+        "{waited} waited, {passed} passed"
+    );
     assert_eq!(during.len(), INPUT.len() + HELD.len());
     assert!(during.values().all(|&n| n >= 3), "{during:?}");
     assert!(shared > 10, "{shared}");
@@ -533,8 +567,9 @@ async fn closed_writers_end_the_build_as_source_changed() {
     );
 }
 
-/// The accepted reload lets route input through and holds everything else
-/// behind its commit; an older command also holds later routes.
+/// The accepted reload lets route input through. Session ends and refresh
+/// requests, also of the clients that move, wait beside the queue for its
+/// commit; everything else blocks the queue.
 #[test]
 fn the_build_applies_routes_and_holds_other_messages() {
     let (mut manager, _primary, mut model) = installed(1, ROWS);
@@ -561,12 +596,84 @@ fn the_build_applies_routes_and_holds_other_messages() {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
     });
-    for (n, message) in held.iter().enumerate() {
-        assert!(
-            matches!(manager.first_group_primary_intake(message), Intake::Hold),
-            "message {n}"
-        );
+    // Clients 1 and 2 and source 3 end their sessions; client 4 asks for a
+    // refresh of both families.
+    let (waiting, blocking): (Vec<_>, Vec<_>) = held.into_iter().partition(|message| {
+        matches!(
+            message,
+            RibUpdate::PeerDown { .. } | RibUpdate::RouteRefreshRequest { .. }
+        )
+    });
+    // Two joins of two messages each, a reload, two limit steps and the
+    // End-of-RIB.
+    assert_eq!((waiting.len(), blocking.len()), (5, 8));
+    let blocked = |manager: &RibManager| {
+        for (n, message) in blocking.iter().enumerate() {
+            assert!(
+                matches!(manager.first_group_primary_intake(message), Intake::Hold),
+                "message {n}"
+            );
+        }
+    };
+    blocked(&manager);
+    let extra = model.refresh(5).into_iter().chain(model.refresh(4));
+    let mut waiting: Vec<_> = waiting.into_iter().chain(extra).collect();
+    let ninth = waiting.pop().unwrap();
+    assert_eq!(waiting.len(), 8);
+    for message in waiting {
+        assert!(matches!(
+            manager.first_group_primary_intake(&message),
+            Intake::Retain
+        ));
+        manager.retain_first_group_intent(message);
+        blocked(&manager);
     }
+    assert!(matches!(
+        manager.first_group_primary_intake(&ninth),
+        Intake::Hold
+    ));
+    // Other peers' routes still pass; a peer that left keeps its order.
+    for source in 1..=5 {
+        let routes = test_routes_received(peer_v4(source_address(source)), vec![]);
+        let passes = matches!(manager.first_group_primary_intake(&routes), Intake::Apply);
+        assert_eq!(passes, source > 3, "source {source}");
+    }
+}
+
+/// Eight messages wait beside the queue while routes pass them into the
+/// build. The ninth waits in the queue and keeps later routes behind it.
+#[tokio::test]
+async fn eight_waiting_messages_let_routes_pass_and_the_ninth_does_not() {
+    let counts = || [work("waits_beside_queue"), work("passed_waiting_input")];
+    let before = counts();
+    let (mut sent, mut at_reply) = (false, None);
+    let (mut manager, mut model, pending, _) = reload_with(
+        installed(1, ROWS),
+        &community_chain(NEW),
+        |model, _, replied| {
+            if replied {
+                at_reply.get_or_insert_with(counts);
+                return None;
+            }
+            let mut messages = Vec::new();
+            if !std::mem::replace(&mut sent, true) {
+                messages.extend(model.send(Event::SourceLeaves, 0));
+                messages.extend(model.send(Event::ClientLeaves, 0));
+                messages.extend([1, 3, 4].into_iter().flat_map(|n| model.refresh(n)));
+                messages.extend([model.touch(4, 7), model.touch(5, 7)]);
+                messages.extend(model.refresh(5));
+                messages.push(model.touch(4, 8));
+            }
+            Some(messages)
+        },
+    )
+    .await;
+    // Both UPDATEs behind the eight passed, and not the one behind the ninth.
+    let at_reply = at_reply.unwrap();
+    assert_eq!([0, 1].map(|i| at_reply[i] - before[i]), [8, 2]);
+    assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
+    walk_pending(&mut manager, &mut model, pending);
+    model.check("nine waiting messages");
 }
 
 /// No page visits more than its share of rows, nothing is built in one turn,
