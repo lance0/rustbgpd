@@ -647,6 +647,15 @@ remote_asn = 65030
             ]
         );
     }
+    // The running listener follows an authentication edit only on SIGHUP.
+    let mut new = config("deny", "");
+    new.peer_groups.get_mut("edge").unwrap().admin_down = Some(true);
+    new.peer_groups.get_mut("range").unwrap().md5_password = Some("secret".into());
+    let plan = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(
+        plan.unsupported_sections,
+        ["listener MD5/GTSM authentication (apply via SIGHUP reload)"]
+    );
     // An in-place setting alone has no executor of its own either.
     let mut new = config("permit", "");
     new.peer_groups.get_mut("edge").unwrap().log_level = Some("debug".into());

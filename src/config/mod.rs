@@ -5364,6 +5364,12 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .unsupported_sections
             .push("neighbor / peer-group BFD (apply via SIGHUP reload)".to_string());
     }
+    // The executors refuse it: only SIGHUP updates the running listener.
+    if diff.listener_inbound_auth_changed {
+        class
+            .unsupported_sections
+            .push("listener MD5/GTSM authentication (apply via SIGHUP reload)".to_string());
+    }
     if diff.dynamic_range_bfd_member_changed {
         class
             .unsupported_sections
