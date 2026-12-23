@@ -4922,15 +4922,14 @@ impl RibManager {
             | RibUpdate::RebindPeer { .. }
             | RibUpdate::ExpireInjectionLeases { .. } => self.advance_all_route_pages(),
             // Cache updates advance at publication, only on changed pages.
-            RibUpdate::InjectRoute { .. }
-            | RibUpdate::InjectLeasedRoute { .. }
-            | RibUpdate::WithdrawInjected { .. } => self.advance_all_route_pages_except_flowspec(),
+            RibUpdate::InjectRoute { .. } | RibUpdate::InjectLeasedRoute { .. } => {
+                self.advance_all_route_pages_except_flowspec();
+            }
+            // Withdrawals advance below only when they remove a local row.
             // Even a no-op re-add advances, as unicast injection does.
             RibUpdate::InjectFlowSpec { .. }
             | RibUpdate::InjectLeasedFlowSpec { .. }
-            | RibUpdate::InjectGuardedFlowSpec { .. }
-            | RibUpdate::WithdrawFlowSpec { .. }
-            | RibUpdate::WithdrawGuardedFlowSpec { .. } => self.advance_all_flowspec_pages(),
+            | RibUpdate::InjectGuardedFlowSpec { .. } => self.advance_all_flowspec_pages(),
             _ => {}
         }
     }
@@ -6961,16 +6960,18 @@ impl RibManager {
                 reply,
             } => {
                 self.with_selection_readiness(|manager| {
-                    manager.handle_withdraw_injected(
+                    if manager.handle_withdraw_injected(
                         prefix,
                         path_id,
                         allow_missing,
                         &owner,
                         override_owner,
                         reply,
-                    );
-                    manager
-                        .retire_exact_export_rejections([ExactExportKey::Unicast(prefix, path_id)]);
+                    ) {
+                        manager.retire_exact_export_rejections([ExactExportKey::Unicast(
+                            prefix, path_id,
+                        )]);
+                    }
                 });
             }
             RibUpdate::ExpireInjectionLeases { leases } => {
@@ -7642,15 +7643,16 @@ impl RibManager {
                 reply,
             } => {
                 let retired = ExactExportKey::FlowSpec(key.clone());
-                self.handle_withdraw_flowspec(
+                if self.handle_withdraw_flowspec(
                     key,
                     allow_missing,
                     &owner,
                     override_owner,
                     None,
                     reply,
-                );
-                self.retire_exact_export_rejections([retired]);
+                ) {
+                    self.retire_exact_export_rejections([retired]);
+                }
             }
             RibUpdate::WithdrawGuardedFlowSpec {
                 key,

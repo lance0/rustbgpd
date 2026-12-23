@@ -2325,7 +2325,7 @@ impl RibManager {
         reply: tokio::sync::oneshot::Sender<
             Result<crate::update::InjectedRemoval, RibCommandError>,
         >,
-    ) {
+    ) -> bool {
         let key = InjectedKey::Unicast(prefix, path_id);
         let present = self
             .ribs
@@ -2336,20 +2336,36 @@ impl RibManager {
             && let Err(rejection) = self.check_injected_owner(&key, owner)
         {
             let _ = reply.send(Err(rejection));
-            return;
+            return false;
+        }
+        if !present {
+            if allow_missing {
+                let _ = reply.send(Ok(crate::update::InjectedRemoval {
+                    removed: false,
+                    tag: None,
+                }));
+            } else {
+                let _ = reply.send(Err(RibCommandError::not_found(format!(
+                    "prefix {prefix} not found"
+                ))));
+            }
+            return false;
         }
         let rib = self
             .ribs
-            .entry(LOCAL_PEER)
-            .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
+            .get_mut(&LOCAL_PEER)
+            .expect("a present local route has a local Adj-RIB-In");
         if rib.withdraw(&prefix, path_id) {
             let unicast_lens = rib.unicast_lens();
+            self.advance_all_route_pages_except_flowspec();
             self.stamp_received_write(LOCAL_PEER);
             let tag = self.forget_injected(&key);
             debug!(%prefix, "withdrawn injected route");
             self.finish_local_unicast_withdrawals(&HashSet::from([prefix]), unicast_lens);
             let _ = reply.send(Ok(crate::update::InjectedRemoval { removed: true, tag }));
-        } else if allow_missing {
+            return true;
+        }
+        if allow_missing {
             let _ = reply.send(Ok(crate::update::InjectedRemoval {
                 removed: false,
                 tag: None,
@@ -2359,6 +2375,7 @@ impl RibManager {
                 "prefix {prefix} not found"
             ))));
         }
+        false
     }
 
     /// Publish the local Adj-RIB-In size and select and distribute after
