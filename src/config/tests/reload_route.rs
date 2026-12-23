@@ -887,6 +887,36 @@ fn a_transaction_counts_each_changed_neighbor_as_a_reset() {
     assert!(!diff.neighbors.changed[0].changes[0].resets_session());
 }
 
+/// The static-neighbor executor refuses to add, delete or edit a neighbor with
+/// inbound authentication, so its plan must not be committable.
+#[test]
+fn a_transaction_plan_rejects_a_neighbor_with_listener_authentication() {
+    let neighbor = |auth: &str| {
+        rs(&format!(
+            "{RS_TOML}\n[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n{auth}\n"
+        ))
+    };
+    let (absent, plain) = (rs(RS_TOML), neighbor(""));
+    let classify =
+        |old: &Config, new: &Config| classify_config_transaction_v1(&diff_config(old, new));
+    assert!(classify(&absent, &plain).is_committable());
+    assert!(classify(&plain, &absent).is_committable());
+    for auth in ["md5_password = \"secret\"", "ttl_security = true"] {
+        let secured = neighbor(auth);
+        for (old, new) in [
+            (&absent, &secured),
+            (&secured, &absent),
+            (&plain, &secured),
+            (&secured, &plain),
+        ] {
+            assert_eq!(
+                classify(old, new).unsupported_sections,
+                ["listener MD5/GTSM authentication (apply via SIGHUP reload)"]
+            );
+        }
+    }
+}
+
 /// The reset count of a group edit follows what the reload does: a member that
 /// overrides the changed field, a purely in-place edit and accepted dynamic
 /// members keep their sessions. A transaction rebuilds or resets them all.

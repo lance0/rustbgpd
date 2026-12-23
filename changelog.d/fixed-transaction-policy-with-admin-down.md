@@ -7,5 +7,5 @@
   again. Such a transaction now rebuilds the group's static members and resets
   its dynamic members, as for any other session setting.
 - A config transaction plan now rejects an MD5 or GTSM change that the running
-  listener would have to follow. Before, the plan was committable and the apply
-  refused it.
+  listener would have to follow, including a static neighbor added or removed
+  with either. Before, the plan was committable and the apply refused it.

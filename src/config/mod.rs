@@ -3556,6 +3556,10 @@ pub struct ConfigDiff {
     /// Count the resets of a config transaction instead of a SIGHUP.
     #[serde(skip)]
     applied_by_transaction: bool,
+    /// Like `listener_inbound_auth_changed`, but set for a static neighbor
+    /// added or removed with its own key or selector as well.
+    #[serde(skip)]
+    listener_auth_roster_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -5390,7 +5394,7 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .push("neighbor / peer-group BFD (apply via SIGHUP reload)".to_string());
     }
     // The executors refuse it: only SIGHUP updates the running listener.
-    if diff.listener_inbound_auth_changed {
+    if diff.listener_auth_roster_changed {
         class
             .unsupported_sections
             .push("listener MD5/GTSM authentication (apply via SIGHUP reload)".to_string());
@@ -6332,14 +6336,16 @@ pub fn diff_config_with(
         EvpnRuntimeChangeClass::RestartRequired
     };
 
-    let listener_inbound_auth_changed = match (
+    let (listener_inbound_auth_changed, listener_auth_roster_changed) = match (
         listener_inbound_auth_inventory(old),
         listener_inbound_auth_inventory(&reload_new),
     ) {
-        (Ok(old_inventory), Ok(new_inventory)) => {
-            listener_inbound_auth_edited(&old_inventory, &new_inventory)
-        }
-        _ => false,
+        (Ok(old_inventory), Ok(new_inventory)) => (
+            listener_inbound_auth_edited(&old_inventory, &new_inventory),
+            listener_inbound_auth_bearing(&old_inventory)
+                != listener_inbound_auth_bearing(&new_inventory),
+        ),
+        _ => (false, false),
     };
     // Interface-only reporting follows SIGHUP's daemon-global pins as well:
     // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
@@ -6423,6 +6429,7 @@ pub fn diff_config_with(
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
         applied_by_transaction: false,
+        listener_auth_roster_changed,
     };
     diff.sighup_route = match &diff.reload_validation_error {
         Some(error) => SighupReloadRoute::Rejected {

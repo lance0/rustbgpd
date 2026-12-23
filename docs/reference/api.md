@@ -954,7 +954,8 @@ state-changing apply future or restores the token.
   executor exists. Mixed policy/session effective impact and dynamic-range
   peer-group reassignments continue to report
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
-  running listener must follow reports `listener MD5/GTSM authentication (apply
+  running listener must follow, including a static neighbor added or removed
+  with either, reports `listener MD5/GTSM authentication (apply
   via SIGHUP reload)`.
 - `restart_required_sections`: sections that still require daemon restart.
   For `[global]`, `[rpki]`, `[bmp]` and `[mrt]`, the section token is
