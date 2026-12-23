@@ -1517,6 +1517,11 @@ impl PeerSession {
         let Some(policy) = &self.import_policy else {
             return inputs;
         };
+        // ASPA is always unknown for iBGP, so the session is not told of it.
+        let ibgp = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|n| n.peer_asn == self.config.peer.local_asn);
         if let Some(tables) = self.validation_rx.as_ref().map(|rx| rx.borrow()) {
             if policy.requires_rpki_validation() {
                 inputs.vrps = tables
@@ -1524,7 +1529,7 @@ impl PeerSession {
                     .as_ref()
                     .map_or_else(Weak::new, Arc::downgrade);
             }
-            if policy.requires_aspa_validation() {
+            if policy.requires_aspa_validation() && !ibgp {
                 inputs.aspas = tables
                     .aspa_table
                     .as_ref()

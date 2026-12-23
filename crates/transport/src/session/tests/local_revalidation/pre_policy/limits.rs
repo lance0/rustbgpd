@@ -1028,6 +1028,27 @@ async fn a_route_refused_during_a_refresh_leaves_the_received_count() {
     f.survives(1, "the peer only announces the second route");
 }
 
+/// An ASPA change is no change for an iBGP peer, which is not told of it.
+#[tokio::test]
+async fn an_aspa_change_does_not_let_a_leak_in_from_an_ibgp_peer() {
+    for (peer, state) in [
+        (65001, SessionState::Idle),
+        (65002, SessionState::Established),
+    ] {
+        let mut f = fixture_with(aspa(vec![]), deny_invalid(false), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes_ipv4 = Some(1);
+        })
+        .await;
+        install_test_negotiated_session(&mut f.session, negotiated_session(peer, false));
+        f.announce(ONE).await;
+        assert_eq!(f.session.known_unicast_v4, 1);
+        f.validation.send_replace(aspa(vec![(HOLDER, 65002)]));
+        f.announce(TWO).await;
+        assert_eq!(f.session.fsm.state(), state, "peer AS {peer}");
+    }
+}
+
 /// How a peer that was asked for its routes can leave a change unanswered.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Unanswered {
@@ -1055,6 +1076,7 @@ async fn what_a_peer_owes_does_not_hold_up_later_replays() {
             let context = format!("{answer:?}, {why}");
             let mut f = fixture_with(vrps(covering(&[ONE])), deny_invalid(true), |config| {
                 config.retain_pre_policy = why != "turned on";
+                config.peer.graceful_restart = why == "graceful restart";
                 config.max_prefix_action = MaxPrefixAction::Shutdown;
                 config.max_prefixes_ipv4 = Some(1);
                 if why == "limit withheld" {
@@ -1099,15 +1121,15 @@ async fn what_a_peer_owes_does_not_hold_up_later_replays() {
             f.install_with(invalid_or(THREE), limits).await.unwrap();
             f.replay(V4).await.unwrap();
             f.replay(V6).await.unwrap();
-            assert!(owed(&f.session), "{context}");
             if why == "open refresh" {
                 f.session.end_refresh_accounting(V6.0, V6.1);
             }
             if answer == Unanswered::NoEnd {
                 f.session.begin_refresh_accounting(V6.0, V6.1);
             }
-            f.session.received_eor_families.extend([V4, V6]);
             f.drain().await;
+            assert!(owed(&f.session), "{context}");
+            f.session.received_eor_families.extend([V4, V6]);
             let store = f.session.validation_retention.as_ref().unwrap();
             if !store.covers_validation() {
                 // Nothing can be replayed here before a whole refresh.
