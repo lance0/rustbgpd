@@ -359,11 +359,12 @@ does not touch `runtime_state_dir`. It takes no other option.
 - **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
   Add-Path), plain or gzip. Received UPDATEs are evaluated. The markers of an
   enhanced route refresh (RFC 7313) are applied: its end removes the routes it
-  did not repeat. A received OPEN or NOTIFICATION, or a state change out of
-  Established, ends that neighbor's session and removes its routes. So does
-  another AS number or AS number width for the same address, and NLRI of one
-  family with path IDs after NLRI without, or the reverse. Other records are
-  skipped and counted.
+  did not repeat. As in a session, a refresh before End-of-RIB is ignored when
+  the recorded OPEN has graceful restart. A received OPEN or NOTIFICATION, or a
+  state change out of Established, ends that neighbor's session and removes its
+  routes. So does another AS number or AS number width for the same address, and
+  NLRI of one family with path IDs after NLRI without, or the reverse. Other
+  records are skipped and counted.
 - **Matching:** by peer address, against `[[neighbors]]` entries with an
   address. Peers without an entry are listed, not evaluated.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
@@ -4233,8 +4234,9 @@ until the RIB's next deadline for that family (GR expiry sweeps the routes or
 promotes them to LLGR; LLGR expiry sweeps them), and the stale-route count.
 If BFD holds the neighbor down while BGP is Idle, Connect or Active — a BFD
 failure on any coupled peer, or the strict-only configuration paths: an
-unacknowledged BFD reload, a link-local BFD scope move, or a peer newly made
-strict while BFD is not Up — rustbgpd withdraws the previous session's
+unacknowledged BFD reload, a link-local BFD scope move, or a reload that makes
+a peer strict or replaces a strict peer's BFD session (another profile or
+`multihop`) while BFD is not Up — rustbgpd withdraws the previous session's
 retained routes without waiting for either stale timer to expire. The
 withdrawal is owner-checked: if a newer session has taken over the retention
 by the time it is applied, the end is discarded and the newer session's rows

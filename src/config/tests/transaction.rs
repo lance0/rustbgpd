@@ -582,6 +582,86 @@ peer_group = "edge"
     );
 }
 
+/// A setting the peer manager owns is outside the transport config, but the
+/// live-policy executor installs chains only, so it cannot apply one either.
+#[test]
+fn transaction_v1_reshapes_a_policy_move_with_a_manager_owned_setting() {
+    let config = |action: &str, setting: &str| {
+        let toml = format!(
+            r#"{}
+[policy.definitions.f]
+default_action = "{action}"
+
+[peer_groups.edge]
+import_policy_chain = ["f"]
+
+[peer_groups.range]
+import_policy_chain = ["f"]
+{setting}
+
+[[neighbors]]
+address = "10.0.0.20"
+remote_asn = 65020
+peer_group = "edge"
+
+[[dynamic_neighbors]]
+prefix = "10.30.0.0/16"
+peer_group = "range"
+remote_asn = 65030
+"#,
+            valid_toml()
+        );
+        parse(&toml).unwrap()
+    };
+    let kinds = |old: &Config, new: &Config| -> Vec<_> {
+        diff_config(old, new)
+            .effective_neighbor_impact
+            .iter()
+            .map(|impact| (impact.address.clone(), impact.kind))
+            .collect()
+    };
+    let (policy, reshape) = (
+        EffectiveNeighborImpactKind::PolicyChain,
+        EffectiveNeighborImpactKind::SessionReshape,
+    );
+    let restart = "max_prefix_restart_seconds = 30";
+    let old = config("permit", "");
+    assert_eq!(
+        kinds(&old, &config("deny", restart)),
+        [
+            ("10.0.0.20".into(), policy),
+            ("10.30.0.0/16".into(), reshape)
+        ]
+    );
+    for edit in [
+        (|group| group.admin_down = Some(true)) as fn(&mut PeerGroupConfig),
+        |group| group.max_prefix_restart_seconds = std::num::NonZero::new(30),
+    ] {
+        let mut new = config("deny", "");
+        edit(new.peer_groups.get_mut("edge").unwrap());
+        assert_eq!(
+            kinds(&old, &new),
+            [
+                ("10.0.0.20".into(), reshape),
+                ("10.30.0.0/16".into(), policy)
+            ]
+        );
+    }
+    // The running listener follows an authentication edit only on SIGHUP.
+    let mut new = config("deny", "");
+    new.peer_groups.get_mut("edge").unwrap().admin_down = Some(true);
+    new.peer_groups.get_mut("range").unwrap().md5_password = Some("secret".into());
+    let plan = classify_config_transaction_v1(&diff_config(&old, &new));
+    assert_eq!(
+        plan.unsupported_sections,
+        ["listener MD5/GTSM authentication (apply via SIGHUP reload)"]
+    );
+    // An in-place setting alone has no executor of its own either.
+    let mut new = config("permit", "");
+    new.peer_groups.get_mut("edge").unwrap().log_level = Some("debug".into());
+    assert_eq!(kinds(&old, &new), [("10.0.0.20".into(), reshape)]);
+}
+
 #[test]
 fn transaction_v1_classifies_static_peer_group_reassignment_as_session_reshape() {
     let config = |group: &str| {

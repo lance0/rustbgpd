@@ -44,8 +44,14 @@ pub enum RecordedEvent {
         /// The complete message as received.
         message: Bytes,
     },
-    /// The session ended or started again: a received OPEN or NOTIFICATION,
-    /// or a state change out of Established.
+    /// A received OPEN, with its BGP header: an earlier session is over and a
+    /// new one starts.
+    Open {
+        /// The complete message as received.
+        message: Bytes,
+    },
+    /// The session ended: a received NOTIFICATION, or a state change out of
+    /// Established.
     SessionBoundary,
 }
 
@@ -270,7 +276,8 @@ fn message_event(message: Bytes, four_octet_as: bool, add_path: bool) -> Option<
         message_type::ROUTE_REFRESH if matches!(message.get(21), Some(1 | 2)) => {
             Some(RecordedEvent::RefreshMarker { message })
         }
-        message_type::OPEN | message_type::NOTIFICATION => Some(RecordedEvent::SessionBoundary),
+        message_type::OPEN => Some(RecordedEvent::Open { message }),
+        message_type::NOTIFICATION => Some(RecordedEvent::SessionBoundary),
         _ => None,
     }
 }
@@ -377,7 +384,12 @@ mod tests {
             (v4, event(true, true)),
             ("::1".parse().unwrap(), event(false, false)),
             (v4, event(true, false)),
-            (v4, RecordedEvent::SessionBoundary),
+            (
+                v4,
+                RecordedEvent::Open {
+                    message: message(message_type::OPEN, &[0; 10]).into(),
+                },
+            ),
             (v4, RecordedEvent::SessionBoundary),
             (v4, RecordedEvent::SessionBoundary),
             (

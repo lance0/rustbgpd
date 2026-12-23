@@ -468,6 +468,9 @@ impl PeerManager {
                 materialization.clear_derived_cluster_id_entry();
             }
         }
+        for diff in std::iter::once(&mut committed).chain(&mut materialization) {
+            diff.expect_transaction_resets();
+        }
         (committed, materialization)
     }
 
