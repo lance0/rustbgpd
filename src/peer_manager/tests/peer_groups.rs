@@ -2435,3 +2435,25 @@ async fn peer_group_hot_rollback_preserves_latched_members_countdown_across_admi
     assert!(mgr.peers[&key(earlier)].enabled);
     assert!(!mgr.max_prefix_latches.contains_key(&key(earlier)));
 }
+
+#[tokio::test(start_paused = true)]
+async fn restore_uncaptured_latch_clears_countdown_for_a_disabled_restore() {
+    let config = load_test_config(EDGE_GROUP_TOML);
+    let mut mgr = peer_group_reshape_manager(config.clone());
+    for resolved in config.resolved_neighbors().unwrap() {
+        mgr.add_peer(
+            PeerManager::peer_manager_config_from_resolved(resolved, false),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let peer = key(addr);
+    let (_, deadline) =
+        mgr.test_install_max_prefix_latch(&peer, "max-prefix limit exceeded".to_string(), Some(30));
+    assert!(deadline.is_some());
+    mgr.restore_max_prefix_latch(&peer, None, true);
+    assert!(mgr.max_prefix_latches[&peer].deadline.is_none());
+    assert!(mgr.next_max_prefix_restart_deadline.is_none());
+}

@@ -8353,4 +8353,66 @@ mod tests {
             .map_or(DfAlgorithm::DefaultModulo, |(_, _, algorithm)| algorithm);
         assert_eq!(algorithm, DfAlgorithm::DefaultModulo);
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn election_originates_unsent_es_routes_before_roles() {
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+        let injected = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let captured = injected.clone();
+        let recorder = tokio::spawn(async move {
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::InjectEvpn { route, reply, .. } => {
+                        captured.lock().await.push(route);
+                        let _ = reply.send(Ok(()));
+                    }
+                    RibUpdate::WithdrawEvpn { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                        let _ = reply.send(vec![]);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let mut instances = EvpnInstanceTable::new();
+        instances.insert(instance(100)).unwrap();
+        let runtime = SegmentRuntime {
+            watches: None,
+            instances: Arc::new(instances),
+            rib_tx,
+            bum_enforcement_tx: None,
+            same_esi_bias_tx: None,
+            metrics: BgpMetrics::new(),
+            shutdown: CancellationToken::new(),
+            drained_esis: Arc::new(BTreeSet::new()),
+            es_link_bindings: EsLinkBindings::default(),
+            boot_until: None,
+        };
+        let mut state = segment_state(esi(1));
+        let mut pending = PendingRibOps::new();
+        prepare_segment_startup(&runtime, &mut state, false);
+        run_election_for_routes(&runtime, &mut state, &[], &mut pending).await;
+        let routes = injected.lock().await;
+        assert!(
+            routes.iter().any(|r| matches!(r.route, EvpnRoute::Es(_))),
+            "Type 4 ES route must precede DF roles: {:?}",
+            routes
+                .iter()
+                .map(|r| r.route.route_type())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|r| matches!(r.route, EvpnRoute::EadPerEs(_))),
+            "EAD-per-ES must precede DF roles: {:?}",
+            routes
+                .iter()
+                .map(|r| r.route.route_type())
+                .collect::<Vec<_>>()
+        );
+        recorder.abort();
+    }
 }
