@@ -525,3 +525,95 @@ async fn a_transaction_arms_no_timer_for_a_neighbor_restored_to_disabled() {
     assert!(armed.is_some(), "{message}");
     assert_eq!(mgr.max_prefix_restart_wake(), armed);
 }
+
+/// A timed restart that failed during the trial was the only one. Restoring
+/// the same limit and timer must not schedule another, and neither does it for
+/// a neighbor whose session crashes canceled the timer. A restored higher
+/// limit still requests its own restart.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_does_not_repeat_a_used_timed_restart() {
+    for (crashes, restored_limit) in [(false, 1), (false, 2), (true, 1)] {
+        let (mut mgr, receipt, addrs) = many_trial_peers(&Arc::default()).await;
+        let peer = key(addrs[0]);
+        if crashes {
+            mgr.test_record_session_crashes(&peer, session_crash::SESSION_CRASH_LATCH - 1);
+        }
+        mgr.peers.get_mut(&peer).unwrap().max_prefix_restart_seconds = Some(60);
+        mgr.handle_session_notification(trial_breach(1, addrs[0]))
+            .await;
+        assert!(mgr.max_prefix_latches[&peer].deadline.is_some());
+        if crashes {
+            let trigger = session_crash::install_crashing_primary(&mut mgr, &peer);
+            session_crash::crash_primary(&mut mgr, trigger).await;
+        } else {
+            let (commands, closed) = mpsc::channel(1);
+            drop(closed);
+            let ended = PeerHandle::from_parts(commands, tokio::spawn(async { Ok(()) }));
+            let _old = mgr.peers.replace_handle(&peer, ended, 99).unwrap();
+            tokio::time::advance(Duration::from_secs(61)).await;
+            mgr.handle_due_max_prefix_restarts().await;
+            assert!(
+                mgr.max_prefix_latches[&peer]
+                    .error
+                    .contains("restart failed")
+            );
+        }
+        assert_eq!(mgr.max_prefix_latches[&peer].deadline, None);
+        mgr.peers
+            .get_mut(&peer)
+            .unwrap()
+            .transport_config
+            .max_prefixes_ipv4 = Some(restored_limit);
+        let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+        assert!(!mgr.peers[&peer].enabled);
+        assert_eq!(mgr.max_prefix_latches[&peer].deadline, None, "{message}");
+        assert!(
+            !message.contains("timed restart still scheduled"),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains("remains disabled: restart failed"),
+            restored_limit == 2,
+            "{message}"
+        );
+    }
+}
+
+/// An operator disable holds, whether the stop came before it or its notice
+/// arrives after it. That holds for a session that is already being retired.
+#[tokio::test]
+async fn a_transaction_arms_no_timer_for_an_operator_disable() {
+    for (breach_first, retired) in [(true, false), (false, false), (false, true)] {
+        let (mut mgr, receipt, addrs) = many_trial_peers(&Arc::default()).await;
+        let peer = key(addrs[0]);
+        if breach_first {
+            mgr.handle_session_notification(trial_breach(1, addrs[0]))
+                .await;
+        }
+        let (reply, _done) = oneshot::channel();
+        let command = PeerManagerCommand::DisablePeer {
+            peer: peer.clone(),
+            reason: None,
+            reply,
+        };
+        let _ = Box::pin(mgr.dispatch_command(command)).await;
+        if !breach_first {
+            let detached = retired.then(|| {
+                mgr.retiring_sessions.insert(1, peer.clone());
+                mgr.peers.remove(&peer).unwrap()
+            });
+            mgr.handle_session_notification(trial_breach(1, addrs[0]))
+                .await;
+            if let Some(managed) = detached {
+                mgr.peers.insert(peer.clone(), managed);
+            }
+        }
+        mgr.peers.get_mut(&peer).unwrap().max_prefix_restart_seconds = Some(60);
+        assert_eq!(mgr.max_prefix_latches[&peer].deadline, None);
+        let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+        assert_eq!(
+            mgr.max_prefix_latches[&peer].deadline, None,
+            "breach first {breach_first}, retired {retired}: {message}"
+        );
+    }
+}

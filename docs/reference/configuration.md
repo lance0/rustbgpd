@@ -1234,7 +1234,8 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. Clearing
+rolled-back change puts the countdown back with its original deadline, and an
+aborted or expired commit-confirm transaction starts a new one. Clearing
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
 Before an
 explicit enable, inspect `rbgp neighbor <addr>`:
