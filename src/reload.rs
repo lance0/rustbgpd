@@ -5316,13 +5316,16 @@ async fn reload_generation_route(
                 .restore_then_reject(progress, "generation.apply", error)
                 .await
         }
-        Ok(ReloadGenerationOutcome::FullyCompensated(error)) => {
+        Ok(ReloadGenerationOutcome::FullyCompensated(undone)) => {
+            for peer in &undone.stops_pending {
+                progress.record_unapplied("neighbors.stop", peer.to_string());
+            }
             error!(
-                %error,
+                error = %undone.error,
                 "reload generation failed; the peer manager restored the prior generation and the candidate file is left for correction"
             );
             effects
-                .restore_then_reject(progress, "generation.apply", error)
+                .restore_then_reject(progress, "generation.apply", undone.error)
                 .await
         }
         Ok(ReloadGenerationOutcome::CompensationAmbiguous(error)) => {
@@ -9819,7 +9822,7 @@ hold_time = 90
         mpsc::Sender<InternalCommand>,
         tokio::task::JoinHandle<Vec<GenerationCall>>,
     ) {
-        use crate::peer_manager::generation::ReloadGenerationReceipt;
+        use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationReceipt};
 
         let (tx, mut rx) = mpsc::channel::<InternalCommand>(8);
         let handle = tokio::spawn(async move {
@@ -9891,9 +9894,12 @@ hold_time = 90
                     GenerationReply::RejectedNoEffect(error) => {
                         Some(ReloadGenerationOutcome::RejectedNoEffect(error.to_string()))
                     }
-                    GenerationReply::FullyCompensated(error) => {
-                        Some(ReloadGenerationOutcome::FullyCompensated(error.to_string()))
-                    }
+                    GenerationReply::FullyCompensated(error) => Some(
+                        ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+                            error: error.to_string(),
+                            stops_pending: Vec::new(),
+                        }),
+                    ),
                     GenerationReply::CompensationAmbiguous(error) => Some(
                         ReloadGenerationOutcome::CompensationAmbiguous(error.to_string()),
                     ),

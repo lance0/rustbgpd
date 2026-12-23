@@ -28,7 +28,7 @@ use rustbgpd_rib::PeerId;
 use std::collections::BTreeMap;
 
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 use rustbgpd_api::peer_types::{PeerInfo, PeerManagerOperatorQuery, ResolvedPeerPolicy};
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_rib::{
@@ -1773,7 +1773,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
                 ReloadGenerationOutcome::Applied(receipt) => Err(format!(
                     "the rejected session replace must unwind the generation: {receipt}"
                 )),
-                ReloadGenerationOutcome::FullyCompensated(message) => Err(message),
+                ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: message, .. }) => Err(message),
                 outcome => panic!("the replay must fully compensate: {outcome:?}"),
             }
         }

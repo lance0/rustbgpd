@@ -544,3 +544,66 @@ remote_asn = 65030"#
     }
     harness.shutdown().await;
 }
+
+/// The session takes its stop while the generation waits for the RIB to
+/// release the holds. The answer does not list that stop, whether the reload
+/// applied or was undone.
+#[tokio::test]
+async fn a_stop_taken_while_the_holds_are_released_is_not_listed() {
+    let config = |down: bool, second: &str| {
+        load_test_config(&format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [policy.definitions.new]\ndefault_action = \"deny\"\n\
+             [[neighbors]]\naddress = \"{FIRST}\"\nremote_asn = 65002\nadmin_down = {down}\n\
+             [[neighbors]]\naddress = \"{SECOND}\"\nremote_asn = 65003\n{second}"
+        ))
+    };
+    let first = key(FIRST.parse().unwrap());
+    let mut listed = Vec::new();
+    for refused in [false, true] {
+        let edit = "remove_private_as = \"all\"\nexport_policy_chain = [\"new\"]\n";
+        let next = config(!refused, edit);
+        let mut h = GenerationHarness::new(&config(refused, ""));
+        let (sender, mut commands) = mpsc::channel(1);
+        let managed = h.mgr.peers.get_mut(&first).unwrap();
+        managed.enabled = !refused;
+        managed.admin_down = refused.then(String::new);
+        if refused {
+            let second = key(SECOND.parse().unwrap());
+            h.mgr.inject_hot_update_refusals.insert(second);
+        } else {
+            // Fill the queue, as the start of the refused reload does.
+            sender.try_send(PeerCommand::Start).unwrap();
+        }
+        let session = PeerHandle::from_parts(sender, tokio::spawn(std::future::pending()));
+        let id = h.mgr.peers[&first].session_id();
+        h.mgr.peers.replace_handle(&first, session, id).unwrap();
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let rib = std::mem::replace(&mut h.mgr.rib_tx, tx);
+        let release = tokio::spawn(async move {
+            let mut taken = false;
+            while let Some(update) = rx.recv().await {
+                if matches!(&update, RibUpdate::SetExportReloadHolds { peers, .. } if peers.is_empty())
+                {
+                    assert!(matches!(commands.recv().await, Some(PeerCommand::Start)));
+                    let stop = commands.recv().await;
+                    taken = matches!(stop, Some(PeerCommand::Stop { .. }));
+                }
+                let _ = rib.send(update).await;
+            }
+            taken
+        });
+        let stops = match h.apply(&next).await {
+            ReloadGenerationOutcome::Applied(receipt) if !refused => receipt.stops_pending,
+            ReloadGenerationOutcome::FullyCompensated(undone) if refused => undone.stops_pending,
+            outcome => panic!("{outcome:?}"),
+        };
+        listed.push((refused, stops));
+        h.rib.abort();
+        drop(h);
+        assert!(release.await.unwrap(), "refused: {refused}");
+    }
+    assert_eq!(listed, [(false, vec![]), (true, vec![])]);
+}

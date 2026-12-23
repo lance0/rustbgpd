@@ -140,6 +140,10 @@ impl ConfiguredOwners {
         Ok(Some(entry))
     }
 
+    pub(super) fn pending_receipt(&self) -> Option<PublicationReceipt> {
+        self.pending.as_ref().map(|pending| pending.receipt)
+    }
+
     fn discard(&mut self, receipt: PublicationReceipt) -> Result<(), PublicationError> {
         if self.pending.as_ref().map(|pending| pending.receipt) != Some(receipt) {
             return Err(PublicationError::StaleAuthority);
