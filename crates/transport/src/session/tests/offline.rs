@@ -200,10 +200,52 @@ fn routes(
     out
 }
 
-/// The daemon's session on a real connection. `last` must end the session.
-async fn live(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (Routes, String) {
-    let remote_asn = config.peer.remote_asn;
-    let families = config.peer.families.clone();
+/// The member's OPEN, with enhanced route refresh.
+fn open(config: &TransportConfig, graceful_restart: bool) -> Vec<u8> {
+    let asn = config.peer.remote_asn;
+    let families = config.peer.families.iter().copied();
+    let mut capabilities: Vec<_> = families
+        .clone()
+        .map(|(afi, safi)| Capability::MultiProtocol { afi, safi })
+        .collect();
+    capabilities.extend([
+        Capability::FourOctetAs { asn },
+        Capability::RouteRefresh,
+        Capability::EnhancedRouteRefresh,
+    ]);
+    if graceful_restart {
+        capabilities.push(Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 120,
+            families: families
+                .map(|(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+                    afi,
+                    safi,
+                    forwarding_preserved: false,
+                })
+                .collect(),
+        });
+    }
+    let open = Message::Open(rustbgpd_wire::OpenMessage {
+        version: 4,
+        my_as: u16::try_from(asn).unwrap(),
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
+        capabilities,
+    });
+    rustbgpd_wire::encode_message(&open).unwrap().to_vec()
+}
+
+/// The daemon's session on a real connection: the routes, how many of them it
+/// counts as accepted, and its end. The final message must be an UPDATE, and
+/// `last` must end the session.
+async fn live(
+    config: TransportConfig,
+    open: &[u8],
+    messages: &[Vec<u8>],
+    last: &[u8],
+) -> (Routes, usize, String) {
     let (commands, commands_rx) = mpsc::channel(8);
     let (rib_tx, mut rib_rx) = mpsc::channel(1024);
     let mut session = PeerSession::new(
@@ -222,31 +264,20 @@ async fn live(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (Rou
     session.test_install_stream(ours);
     session.drive_fsm(Event::ManualStart).await;
     let task = tokio::spawn(async move { session.run().await });
-    let mut capabilities: Vec<_> = families
-        .into_iter()
-        .map(|(afi, safi)| Capability::MultiProtocol { afi, safi })
-        .collect();
-    capabilities.push(Capability::FourOctetAs { asn: remote_asn });
-    let open = Message::Open(rustbgpd_wire::OpenMessage {
-        version: 4,
-        my_as: u16::try_from(remote_asn).unwrap(),
-        hold_time: 90,
-        bgp_identifier: Ipv4Addr::new(10, 0, 0, 2),
-        capabilities,
-    });
-    let open = rustbgpd_wire::encode_message(&open).unwrap();
     let keepalive = rustbgpd_wire::encode_message(&Message::Keepalive).unwrap();
-    peer.write_all(&[&open[..], &keepalive, &updates.concat()].concat())
+    peer.write_all(&[open, &keepalive, &messages.concat()].concat())
         .await
         .unwrap();
-    loop {
+    let updates = messages.iter().filter(|message| message[18] == 2).count();
+    let accepted = loop {
         let (reply, state) = oneshot::channel();
         (commands.send(PeerCommand::QueryState { reply }).await).unwrap();
-        if state.await.unwrap().updates_received == updates.len() as u64 {
-            break;
+        let state = state.await.unwrap();
+        if state.updates_received == updates as u64 {
+            break state.prefix_count;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    };
     let (reply, rejections) = oneshot::channel();
     commands
         .send(PeerCommand::ListRejectedRoutes {
@@ -275,7 +306,7 @@ async fn live(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (Rou
         }
     }
     task.abort();
-    (routes, end)
+    (routes, accepted, end)
 }
 
 fn harness(config: TransportConfig) -> OfflineImport {
@@ -302,21 +333,26 @@ async fn offline(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (
     (routes, end)
 }
 
+/// An UPDATE that resets either session: `MP_REACH_NLRI` with a prefix length
+/// of 200.
+fn resetting_update() -> Vec<u8> {
+    let mut bad = vec![0x80, 14, 24, 0, 2, 1, 16];
+    bad.extend("2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
+    bad.extend([0, 200, 0x20, 0x01]);
+    update(&[&bad, ORIGIN, EBGP_PATH], None)
+}
+
 /// Every import verdict, and the end of the session, must agree. A new reason
 /// needs a row here, so a new check cannot stay uncompared.
 #[tokio::test]
 async fn offline_import_judges_every_update_as_a_live_session_does() {
-    // MP_REACH_NLRI with a prefix length of 200 resets either session.
-    let mut bad = vec![0x80, 14, 24, 0, 2, 1, 16];
-    bad.extend("2001:db8::2".parse::<Ipv6Addr>().unwrap().octets());
-    bad.extend([0, 200, 0x20, 0x01]);
-    let last = update(&[&bad, ORIGIN, EBGP_PATH], None);
+    let last = resetting_update();
     let mut reasons = BTreeSet::new();
     let mut accepted = 0;
     for (config, updates) in [(member(), member_updates()), (client(), client_updates())] {
-        let (live, live_end) = tokio::time::timeout(
+        let (live, _, live_end) = tokio::time::timeout(
             Duration::from_secs(60),
-            live(config.clone(), &updates, &last),
+            live(config.clone(), &open(&config, false), &updates, &last),
         )
         .await
         .expect("live session finished");
@@ -349,6 +385,50 @@ async fn offline_import_judges_every_update_as_a_live_session_does() {
         .map(|reason| reason.as_str().to_owned())
         .collect();
     assert_eq!(reasons, all, "one row per reject reason");
+}
+
+/// A refresh before End-of-RIB: a session ignores it if the peer's OPEN has
+/// graceful restart. With that OPEN the check gives the live result, also for
+/// a later session in the same file; without it, it must not claim to know.
+#[tokio::test]
+async fn offline_import_takes_an_early_refresh_as_a_live_session_does() {
+    let marker = |subtype| [&[0xff; 16][..], &[0, 23, 5, 0, 1, subtype, 1]].concat();
+    let good = |host| update(&[ORIGIN, EBGP_PATH, NEXT_HOP], Some(host));
+    let end_of_rib = update(&[], None);
+    let mut file = harness(member());
+    for (graceful_restart, eor) in [(false, false), (true, false), (true, true), (false, true)] {
+        let mut messages = vec![good(1)];
+        if eor {
+            messages.push(end_of_rib.clone());
+        }
+        messages.extend([marker(1), good(2), marker(2), good(3)]);
+        let open = open(&member(), graceful_restart);
+        let (_, live, _) = tokio::time::timeout(
+            Duration::from_secs(60),
+            live(member(), &open, &messages, &resetting_update()),
+        )
+        .await
+        .expect("live session finished");
+        assert_eq!(live, if graceful_restart && !eor { 3 } else { 2 });
+
+        file.open(&open);
+        let mut middle = harness(member());
+        for harness in [&mut file, &mut middle] {
+            for message in &messages {
+                let outcome = if message[18] == 5 {
+                    harness.refresh_marker(65002, message).await
+                } else {
+                    harness.update(65002, true, false, message).await
+                };
+                assert_eq!(outcome, OfflineUpdate::Processed);
+            }
+        }
+        assert_eq!(file.accepted(), live, "{graceful_restart} {eor}");
+        assert_eq!(file.uncertain_removals(), 0);
+        assert_eq!(middle.accepted(), 2);
+        assert_eq!(middle.uncertain_removals(), usize::from(!eor));
+    }
+    assert_eq!(file.session_ends(), 3);
 }
 
 /// The daemon keeps the last 1,024 rejections; the check must count them all.

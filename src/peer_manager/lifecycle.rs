@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::IpAddr;
 
+use futures::FutureExt as _;
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
     PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
@@ -86,6 +87,13 @@ struct PrefixRestart {
     peer: PeerKey,
     generation: u64,
     restore_bfd_failure: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnableSource {
+    Operator,
+    Config,
+    Rollback,
 }
 
 /// One 2 KB list of stopped and restarted peers for the rejection. Keep each
@@ -441,6 +449,7 @@ pub(super) struct FinalStop(pub(super) Option<bytes::Bytes>);
 pub(super) struct DetachedPeer {
     primary: PeerHandle,
     primary_session_id: u64,
+    late_stop: Option<JoinHandle<()>>,
     pending: Option<super::PendingInbound>,
     stop: Option<FinalStop>,
     settlement: DeleteSettlement,
@@ -462,6 +471,7 @@ impl DetachedPeer {
         let Self {
             primary,
             primary_session_id,
+            late_stop,
             pending,
             stop,
             settlement,
@@ -482,6 +492,7 @@ impl DetachedPeer {
             address,
             "delete primary",
             primary,
+            late_stop,
             stop,
             purge_earlier_retention,
             deadline_at,
@@ -1362,10 +1373,16 @@ impl PeerManager {
         address: std::net::IpAddr,
         context: &'static str,
         handle: PeerHandle,
+        late_stop: Option<JoinHandle<()>>,
         stop: Option<FinalStop>,
         purge_earlier_retention: bool,
         deadline_at: tokio::time::Instant,
     ) -> (PeerShutdownOutcome, bool) {
+        // Several slots can open together. The earlier Stop must enqueue
+        // its shutdown reason before teardown ends the task.
+        if let Some(late) = late_stop {
+            let _ = tokio::time::timeout_at(deadline_at, late).await;
+        }
         if purge_earlier_retention {
             let (reason, hard_reset) = match stop {
                 Some(FinalStop(reason)) => (reason, true),
@@ -2948,7 +2965,7 @@ impl PeerManager {
         // paths: setting it sends Cease/Administrative Shutdown with the
         // configured RFC 9003 reason, clearing it starts the session.
         // A `Stop` still waiting for room in the session's queue counts as
-        // applied, and the caller reports it. Any other failed `disable_peer`
+        // applied, and the caller reports it. Any other failed disable
         // leaves `enabled` false but `admin_down` unrecorded, so the next
         // reload retries it whatever `enabled` says.
         let mut stop_pending = false;
@@ -2964,27 +2981,27 @@ impl PeerManager {
         // cleared key is still recorded below.
         match admin_enable {
             Some(false) if enabled || pending_edge => {
-                match self
-                    .disable_peer(peer.clone(), admin_down_shutdown_communication(&config))
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(PeerLifecycleError::DeadlineExceeded(_)) => stop_pending = true,
-                    Err(error) => return Err(error),
-                }
+                stop_pending = self
+                    .disable_peer_inner(&peer, admin_down_shutdown_communication(&config), false)
+                    .await?;
             }
             // Earlier steps may already have taken effect, so an enable
             // refusal here is not a no-effect `Precondition`: that class is
             // reserved for a refusal of the first step above.
             Some(true) if !enabled && self.hold_against_config_enable(&peer, &config).is_none() => {
-                self.start_enabled_peer(peer.clone(), false).await.map_err(
-                    |error| match error {
+                let source = if config.restore_admin_enabled.is_some() {
+                    EnableSource::Rollback
+                } else {
+                    EnableSource::Config
+                };
+                self.start_enabled_peer(peer.clone(), source)
+                    .await
+                    .map_err(|error| match error {
                         PeerLifecycleError::Precondition(message) => {
                             PeerLifecycleError::Internal(message)
                         }
                         error => error,
-                    },
-                )?;
+                    })?;
             }
             _ => {}
         }
@@ -3884,11 +3901,12 @@ impl PeerManager {
         reap_metric_series: bool,
         stop: Option<FinalStop>,
     ) -> Result<DetachedPeer, PeerLifecycleError> {
-        let (primary, primary_session_id, mut managed) = self
+        let mut managed = self
             .peers
             .remove(&peer)
-            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?
-            .into_parts();
+            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let late_stop = managed.take_late_stop();
+        let (primary, primary_session_id, mut managed) = managed.into_parts();
         if self.bmp_excluded.remove(&peer) {
             self.publish_bmp_excluded_metric();
         }
@@ -3917,6 +3935,7 @@ impl PeerManager {
         Ok(DetachedPeer {
             primary,
             primary_session_id,
+            late_stop,
             pending,
             // A deleted peer is de-configured: its session ends for good.
             stop: stop.or(reap_metric_series.then_some(FinalStop(None))),
@@ -3947,6 +3966,7 @@ impl PeerManager {
         for DetachedPeer {
             primary,
             primary_session_id,
+            late_stop,
             pending,
             stop,
             settlement,
@@ -3968,6 +3988,7 @@ impl PeerManager {
                     address,
                     "delete primary",
                     primary,
+                    late_stop,
                     stop,
                     purge_earlier_retention,
                     tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT,
@@ -4370,15 +4391,14 @@ impl PeerManager {
     /// An explicit operator enable: it also ends a max-prefix latch and
     /// forgets the peer's session-task crashes.
     pub(super) async fn enable_peer(&mut self, peer: PeerKey) -> Result<(), PeerLifecycleError> {
-        self.start_enabled_peer(peer, true).await
+        self.start_enabled_peer(peer, EnableSource::Operator).await
     }
 
-    /// Enable `peer`. Only an explicit enable (`acknowledge`) clears its
-    /// incident records; a config enable keeps its crash history.
+    /// Only an operator enable clears the peer's incident records.
     async fn start_enabled_peer(
         &mut self,
         peer: PeerKey,
-        acknowledge: bool,
+        source: EnableSource,
     ) -> Result<(), PeerLifecycleError> {
         if self.peers.get(&peer).is_some_and(|managed| {
             managed
@@ -4419,7 +4439,18 @@ impl PeerManager {
             // once, the later sender can enqueue first. No start, BFD's
             // included, may overtake the stop.
             if let Some(stop) = &mut late_stop {
-                let _ = stop.await;
+                // Rollback can retract the rejected change's Stop. Tokio's
+                // send is cancel-safe: only a cancelled join proves the
+                // session never took it. A completed send still needs Start.
+                if source == EnableSource::Rollback {
+                    stop.abort();
+                }
+                if let Err(error) = stop.await
+                    && source == EnableSource::Rollback
+                    && error.is_cancelled()
+                {
+                    return Ok(());
+                }
             }
             match commands {
                 Some(commands) => (commands.send(PeerCommand::Start).await)
@@ -4457,7 +4488,7 @@ impl PeerManager {
             .expect("enable owns the peer")
             .enabled = true;
         self.publish_peer_admin_enabled_metric(&peer, true);
-        if acknowledge {
+        if source == EnableSource::Operator {
             self.remove_max_prefix_latch(&peer);
             // Enable is also the recovery from a session-crash latch.
             self.clear_session_crashes(&peer);
@@ -4490,26 +4521,42 @@ impl PeerManager {
         peer: PeerKey,
         reason: Option<bytes::Bytes>,
     ) -> Result<(), PeerLifecycleError> {
+        if self.disable_peer_inner(&peer, reason, true).await? {
+            return Err(PeerLifecycleError::DeadlineExceeded(format!(
+                "peer {peer} is disabled, but its session has not taken the stop yet"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Return whether the primary's Stop is still waiting for queue space.
+    /// Only the operator command waits for admission, never a reload sweep.
+    async fn disable_peer_inner(
+        &mut self,
+        peer: &PeerKey,
+        reason: Option<bytes::Bytes>,
+        wait_for_room: bool,
+    ) -> Result<bool, PeerLifecycleError> {
         let address = peer.address;
         // Invalidate before any await: an already-due automatic restart must
         // never overtake an explicit operator disable.
-        self.invalidate_max_prefix_restart(&peer);
+        self.invalidate_max_prefix_restart(peer);
         let pending = {
             let managed = self
                 .peers
-                .get_mut(&peer)
+                .get_mut(peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
             managed.enabled = false;
             managed.pending_inbound.take()
         };
-        self.publish_peer_admin_enabled_metric(&peer, false);
+        self.publish_peer_admin_enabled_metric(peer, false);
         // Admin state has committed even if either session fails to stop.
         // A staged reload publishes the final overlay at commit or rollback.
         self.set_bfd_peer_disabled(address, true);
         if let Some(pending) = pending {
             let _ = self
                 .quiesce_retiring_session(
-                    &peer,
+                    peer,
                     pending.session_id,
                     pending.handle,
                     "disable pending inbound",
@@ -4517,51 +4564,55 @@ impl PeerManager {
                 )
                 .await;
         }
-        let stopped = self.unnumbered_stopped(&peer);
+        let stopped = self.unnumbered_stopped(peer);
         let managed = self
             .peers
-            .get(&peer)
+            .get(peer)
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let commands = managed.handle().commands_sender();
         let mut stop = Box::pin(async move { commands.send(PeerCommand::Stop { reason }).await });
-        let sent = self
-            .await_session_sweep(tokio::time::timeout(
+        let sent = if wait_for_room {
+            self.await_session_sweep(tokio::time::timeout(
                 PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 &mut stop,
             ))
-            .await;
-        let result = match sent {
-            Ok(Ok(())) => Ok(()),
+            .await
+            .ok()
+        } else {
+            // Poll once to claim a place in line. Exhausting the task's
+            // cooperative budget must not make a free queue look full.
+            tokio::task::unconstrained(stop.as_mut()).now_or_never()
+        };
+        let pending = match sent {
+            Some(Ok(())) => false,
             // An interface-only neighbor's stopped peer is already stopped.
-            Ok(Err(_)) if stopped => Ok(()),
-            Ok(Err(_)) => {
+            Some(Err(_)) if stopped => false,
+            Some(Err(_)) => {
                 return Err(PeerLifecycleError::Internal(format!(
                     "failed to stop peer: {}",
                     PeerCommandError::SessionExited
                 )));
             }
-            Err(_elapsed) => {
-                if !self.peers.late_stop_pending(&peer)
-                    && let Some(late) = self.peers.late_stop_mut(&peer)
+            None => {
+                if !self.peers.late_stop_pending(peer)
+                    && let Some(late) = self.peers.late_stop_mut(peer)
                 {
                     *late = Some(tokio::spawn(async move { drop(stop.await) }));
                 }
                 warn!(%peer, "peer disabled, but its session has not taken the stop yet; it stays up until it does");
-                Err(PeerLifecycleError::DeadlineExceeded(format!(
-                    "peer {peer} is disabled, but its session has not taken the stop yet"
-                )))
+                true
             }
         };
         self.publish_peer_lifecycle_event(
-            &peer,
+            peer,
             SessionLifecycleEventType::PeerDisabled,
             format!("peer {address} disabled"),
         );
-        self.mark_unadmitted_disabled_dynamic(&peer);
-        if result.is_ok() {
+        self.mark_unadmitted_disabled_dynamic(peer);
+        if !pending {
             info!(peer = %address, "peer disabled");
         }
-        result
+        Ok(pending)
     }
 
     /// Operator session reset: Cease/Administrative Reset with the optional
