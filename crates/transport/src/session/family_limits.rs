@@ -9,11 +9,11 @@ use rustbgpd_rib::{
     EvpnRibRoute, FlowSpecKey, FlowSpecRoute, LabeledRibRoute, LabeledRibRouteKey, RtcRibRoute,
     VpnRibRoute, VpnRibRouteKey,
 };
-use rustbgpd_wire::{Afi, Prefix, VpnRouteKey};
+use rustbgpd_wire::{Afi, Prefix, Safi, VpnPrefix, VpnRouteKey};
 
 use super::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, ExceededPath, MaxPrefixScope, PathCapKey,
-    PeerSession,
+    PeerSession, prefix_afi,
 };
 use crate::config::{MaxPrefixAction, PrefixLimitFamily};
 
@@ -269,6 +269,44 @@ impl PeerSession {
                 (PrefixLimitFamily::L2vpnEvpn, key, accepted)
             },
         );
+    }
+
+    /// Paths and family of a key that holds more path IDs than the path limit,
+    /// let in while the action was `"warning"`. Each of those was logged, so a
+    /// session without one is not walked. `awaits_peer` leaves out families
+    /// the peer has yet to send again for a new import policy.
+    pub(super) fn path_limit_excess(&self, awaits_peer: bool) -> Option<(usize, (Afi, Safi))> {
+        if !self.path_receive_limit_logged.contains(&true) {
+            return None;
+        }
+        let bound = usize::from(self.path_receive_limit().0);
+        let unicast = self
+            .known_prefix_refcounts
+            .keys()
+            .chain(self.rejected_prefix_refcounts.keys())
+            .map(|&prefix| {
+                let family = (prefix_afi(prefix), Safi::Unicast);
+                (self.counted_paths(prefix), family)
+            });
+        let vpn = self.vpn_counts.paths.iter().map(|(key, &paths)| {
+            let afi = match key.prefix {
+                VpnPrefix::V4 { .. } => Afi::Ipv4,
+                VpnPrefix::V6 { .. } => Afi::Ipv6,
+            };
+            (paths, (afi, Safi::MplsVpn))
+        });
+        let labeled = self
+            .labeled_counts
+            .paths
+            .iter()
+            .map(|(&prefix, &paths)| (paths, (prefix_afi(prefix), Safi::LabeledUnicast)));
+        unicast.chain(vpn).chain(labeled).find(|&(paths, family)| {
+            paths > bound
+                && !(awaits_peer
+                    && self
+                        .gr_retained_connection
+                        .import_replay_owed(|owed| owed == family))
+        })
     }
 
     /// Withhold net-new VPN Add-Path IDs past the per-key receive cap
