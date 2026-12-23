@@ -1,6 +1,7 @@
 //! A second Established session refuses its first hot edit while holding an
 //! UPDATE. The rejection must distinguish a restart from a latched shutdown.
 use super::*;
+use crate::peer_manager::generation::CompensatedGeneration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Breach {
@@ -129,7 +130,9 @@ async fn refuse_generation(f: &mut Retained, initial: &Config, candidate: Config
         .mgr
         .apply_reload_generation(candidate, actions, PreparedDatasetGeneration::default())
         .await;
-    let ReloadGenerationOutcome::FullyCompensated(reason) = outcome else {
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: reason, .. }) =
+        outcome
+    else {
         panic!("expected clean generation rollback: {outcome:?}");
     };
     reason

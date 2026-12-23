@@ -1373,7 +1373,9 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)). It can also
+([Administrative state](reload-matrix.md#administrative-state)). A
+`rejected_no_effect` reload lists it when the reload had enabled the neighbor
+and undoing that left the stop waiting. A `complete` reload can also
 list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
 range would accept into its peer group again keeps its old policy, session
 settings or both
