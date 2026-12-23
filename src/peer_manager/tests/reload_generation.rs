@@ -2911,46 +2911,83 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
 }
 
 /// A restored import policy resets the session of a peer that can no longer
-/// send its routes again. The reload's error names that peer.
+/// send its routes again. The reload's error names that peer, also when a
+/// later part of the rollback fails.
 #[tokio::test]
 async fn a_rollback_that_resets_a_session_names_it() {
-    let fixture = RsFixture::new();
-    let prior = fixture.load();
-    let mut harness = GenerationHarness::new(&prior);
-    let counters = Arc::clone(&harness.counters[&"10.0.0.9".parse::<IpAddr>().unwrap()]);
-    let restore = Arc::clone(&counters);
-    *counters.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
-        let _ = reply.send(Ok(()));
-        restore
+    use rustbgpd_transport::PeerCommandError::{RouteRefreshUnsupported, SendFailed};
+    const RESET: &str = "reset 1 session(s) that did not negotiate Route Refresh";
+    for restore_fails in [false, true] {
+        let fixture = dataset_generation_fixture();
+        std::fs::write(
+            fixture.dir.path().join("members.rpol"),
+            format!("{DATASET_RPOL}\npolicy plain-in {{ term all {{ accept }} }}"),
+        )
+        .unwrap();
+        // The neighbor that is reset reads no dataset, so the new contents are
+        // published to the others in place.
+        let toml = std::fs::read_to_string(&fixture.config_path)
+            .unwrap()
+            .replace(
+                "hold_time = 180\nexport_policy_chain = [\"members-out\"]",
+                "hold_time = 180\nexport_policy_chain = [\"plain-in\"]",
+            );
+        std::fs::write(&fixture.config_path, &toml).unwrap();
+        let prior = fixture.load();
+        let mut harness = GenerationHarness::new(&prior);
+        let counters = Arc::clone(&harness.counters[&"10.0.0.9".parse::<IpAddr>().unwrap()]);
+        let restore = Arc::clone(&counters);
+        *counters.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
+            let _ = reply.send(Ok(()));
+            let mut failures = restore.refresh_failures.lock().unwrap();
+            failures.push_back(RouteRefreshUnsupported);
+        }));
+        // The refresh for the new dataset contents fails the reload. A second
+        // failure is the refresh for the restored contents.
+        harness.counters[&"10.0.0.2".parse::<IpAddr>().unwrap()]
             .refresh_failures
             .lock()
             .unwrap()
-            .push_back(rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported);
-    }));
-    harness
-        .mgr
-        .inject_reconfigure_failures
-        .insert(key("10.0.0.2".parse().unwrap()), 0);
-    fixture.write_toml(
-        &fixture
-            .base_toml()
-            .replace("hold_time = 90", "hold_time = 60")
-            .replace(
+            .extend(vec![
+                SendFailed("injected".to_string());
+                1 + usize::from(restore_fails)
+            ]);
+        std::fs::write(
+            &fixture.config_path,
+            toml.replace(
                 "hold_time = 180",
-                "hold_time = 180\nimport_policy_chain = [\"members-out\"]",
+                "hold_time = 180\nimport_policy_chain = [\"plain-in\"]",
             ),
-    );
-    let outcome = harness.apply(&fixture.load()).await;
-    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
-        panic!("{outcome:?}");
-    };
-    assert!(
-        error.contains(
-            "prior generation restored; reset 1 session(s) that did not negotiate Route Refresh"
-        ) && error.ends_with("10.0.0.9"),
-        "{error}"
-    );
-    harness.shutdown().await;
+        )
+        .unwrap();
+        let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+        let actions = plan_reload_peer_actions(&prior, &candidate).unwrap();
+        let outcome = Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, actions, prepared),
+        )
+        .await;
+        let error = match outcome {
+            ReloadGenerationOutcome::FullyCompensated(error) if !restore_fails => {
+                assert!(
+                    error.contains("prior generation restored; reset"),
+                    "{error}"
+                );
+                error
+            }
+            ReloadGenerationOutcome::CompensationAmbiguous(error) if restore_fails => {
+                assert!(error.contains("restore dataset dependents"), "{error}");
+                error
+            }
+            outcome => panic!("{outcome:?}"),
+        };
+        assert!(
+            error.contains(RESET) && error.ends_with("10.0.0.9"),
+            "{error}"
+        );
+        harness.shutdown().await;
+    }
 }
 
 #[tokio::test]

@@ -1519,6 +1519,9 @@ impl PeerManager {
         if failures.is_empty() {
             Ok(reset)
         } else {
+            if !reset.is_empty() {
+                failures.push(super::reset_sessions_without_route_refresh(&reset));
+            }
             Err(failures.join("; "))
         }
     }
