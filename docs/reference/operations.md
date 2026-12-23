@@ -807,8 +807,10 @@ whenever they are present, even unchanged. External-input no-ops still return
 remains safe and committable because it stages only the FIB table set.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
-example `hold_time`, `max_prefixes`, policy-chain refs, or ORF receive), run
-`config plan`, then apply with the returned token. The transaction stages the
+example `hold_time`, `max_prefixes`, or ORF receive), run
+`config plan`, then apply with the returned token. A change of a neighbor's own
+import or export chain is refused in a transaction: use SIGHUP, or change the
+policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched; it then reconfigures that peer using the
 same delete/re-add semantics as SIGHUP and rolls back if apply or publication
@@ -832,7 +834,9 @@ Peer-group/session reshape transactions can also rebuild affected sessions
 static neighbors are reconfigured in place with captured prior peer configs and
 rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
-re-accept under the committed config on reconnect (ADR-0086). Mixed-family
+re-accept under the committed config on reconnect (ADR-0086). Until a
+transaction is published, the daemon drops connections that would create a new
+dynamic peer; the peer connects again later. Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
 effective impact, and unsupported sections are rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor

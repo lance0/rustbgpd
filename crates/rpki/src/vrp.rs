@@ -765,10 +765,22 @@ mod tests {
             table.validate(&v6_prefix("2001:db8:1::".parse().unwrap(), 48), 65002),
             RpkiValidation::Valid
         );
-        // Cross-family: no coverage
+        // Same family, wrong origin: covered but unauthorized.
         assert_eq!(
             table.validate(&v6_prefix("2001:db8:1::".parse().unwrap(), 48), 65001),
             RpkiValidation::Invalid
+        );
+
+        // A VRP in one family never covers a route in the other.
+        let v4_only = VrpTable::new(vec![v4_vrp(Ipv4Addr::new(198, 51, 100, 0), 24, 24, 64_496)]);
+        let v6_only = VrpTable::new(vec![v6_vrp("2001:db8::".parse().unwrap(), 32, 32, 64_497)]);
+        assert_eq!(
+            v4_only.validate(&v6_prefix("2001:db8::".parse().unwrap(), 32), 64_496),
+            RpkiValidation::NotFound
+        );
+        assert_eq!(
+            v6_only.validate(&v4_prefix(Ipv4Addr::new(198, 51, 100, 0), 24), 64_497),
+            RpkiValidation::NotFound
         );
     }
 
@@ -1402,17 +1414,85 @@ mod tests {
     }
 
     #[test]
-    fn canonical_v6_clears_host_bits() {
-        let entry = VrpEntry {
+    fn overlapping_vrp_lengths_leave_gap_invalid() {
+        // RFC 9582 §4.3.2.3: 203.0.113.0/24 maxLength 26 plus a /28
+        // maxLength 28. The /27 is covered but unauthorized; the /28 is
+        // authorized by its own VRP.
+        let table = VrpTable::new(vec![
+            v4_vrp(Ipv4Addr::new(203, 0, 113, 0), 24, 26, 64_496),
+            v4_vrp(Ipv4Addr::new(203, 0, 113, 0), 28, 28, 64_496),
+        ]);
+        for (len, expected) in [
+            (24, RpkiValidation::Valid),
+            (25, RpkiValidation::Valid),
+            (26, RpkiValidation::Valid),
+            (27, RpkiValidation::Invalid),
+            (28, RpkiValidation::Valid),
+            (29, RpkiValidation::Invalid),
+        ] {
+            let prefix = v4_prefix(Ipv4Addr::new(203, 0, 113, 0), len);
+            assert_eq!(table.validate(&prefix, 64_496), expected, "len={len}");
+            assert_eq!(
+                table.validate(&prefix, 64_497),
+                RpkiValidation::Invalid,
+                "other origin len={len}"
+            );
+        }
+        assert_eq!(
+            table.validate(&v4_prefix(Ipv4Addr::new(203, 0, 112, 0), 23), 64_496),
+            RpkiValidation::NotFound
+        );
+    }
+
+    #[test]
+    fn canonical_clears_host_bits_and_preserves_invalid_lengths() {
+        let v6 = VrpEntry {
             prefix: IpAddr::V6("2001:db8::1".parse().unwrap()),
             prefix_len: 64,
             max_len: 128,
             origin_asn: 65001,
         };
+        let canonical = v6.clone().canonical();
+        assert_eq!(canonical.prefix, IpAddr::V6("2001:db8::".parse().unwrap()));
         assert_eq!(
-            entry.clone().canonical().prefix,
-            IpAddr::V6("2001:db8::".parse().unwrap())
+            (
+                canonical.prefix_len,
+                canonical.max_len,
+                canonical.origin_asn
+            ),
+            (64, 128, 65001)
         );
-        assert_eq!(entry.canonical().prefix_len, 64);
+        assert_eq!(canonical.clone().canonical(), canonical);
+
+        let v4 = VrpEntry {
+            prefix: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 129)),
+            prefix_len: 25,
+            max_len: 28,
+            origin_asn: 64_496,
+        };
+        let canonical = v4.clone().canonical();
+        assert_eq!(canonical.prefix, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 128)));
+        assert_eq!(
+            (
+                canonical.prefix_len,
+                canonical.max_len,
+                canonical.origin_asn
+            ),
+            (25, 28, 64_496)
+        );
+        assert_eq!(canonical.clone().canonical(), canonical);
+
+        for (prefix, prefix_len) in [
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 33),
+            (IpAddr::V6("2001:db8::1".parse().unwrap()), 129),
+        ] {
+            let malformed = VrpEntry {
+                prefix,
+                prefix_len,
+                max_len: prefix_len,
+                origin_asn: 64_496,
+            };
+            assert_eq!(malformed.clone().canonical(), malformed);
+        }
     }
 }
