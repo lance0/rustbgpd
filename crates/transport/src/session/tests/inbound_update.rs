@@ -160,7 +160,9 @@ async fn wire_history_counts_explicit_withdrawals_before_synthetic_withdrawals()
         }
         let mut update = rfc7606_update(attrs, &[synthetic]);
         let mut withdrawals = Vec::new();
-        rustbgpd_wire::nlri::encode_nlri(&[explicit], &mut withdrawals);
+        // The overlapping withdrawal does not make a denied or malformed
+        // replacement an explicit withdrawal for wire history.
+        rustbgpd_wire::nlri::encode_nlri(&[synthetic, explicit], &mut withdrawals);
         update.withdrawn_routes = Bytes::from(withdrawals);
         session.process_update(update).await;
         let RibUpdate::WireRoutesReceived(batch) = rib_rx.recv().await.unwrap() else {

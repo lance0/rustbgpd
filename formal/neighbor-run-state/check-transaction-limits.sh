@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Run from the workspace root.
+set -euo pipefail
+model=formal/neighbor-run-state/TransactionLimits
+# shellcheck source=formal/tlc.sh
+source formal/tlc.sh
+
+# Request coverage on the clean run. TLC reports each action as new:generated.
+log=$work/model.log
+(cd "$work" && timeout 90s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC \
+    -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 2 -cleanup -coverage 60 \
+    -config "$module.cfg" "$module") >"$log" 2>&1 || { cat "$log"; exit 1; }
+for action in Apply Save Refuse Abort Timeout Confirm Undo Again Resume Breach Enable Disable \
+              Crash Capacity LateNotice RetireDisabled Unbind Bind Tick TimedSuccess TimedFailure TimedBlocked; do
+    grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$log" ||
+        { echo "$action was never taken" >&2; exit 1; }
+done
+grep -E 'Model checking completed|states generated, .* 0 states left|Finished in' "$log"
+
+# A two-tick countdown, a replacing trial, no new stops. With the same
+# progressing clock, save refusals preserve the deadline but aborts can
+# postpone it indefinitely. Require an actual cycle, not a stalled clock.
+repeat() {
+    printf 'SPECIFICATION %s\nCONSTANT Dropped = {}\nPROPERTY ComesDue\nCHECK_DEADLOCK FALSE\n' \
+        "$1" >"$work/$module.cfg"
+}
+repeat Refusals
+echo 'Repeated refusals:'
+check_model
+repeat Aborts
+status=0
+run_tlc aborts || status=$?
+if [[ $status != 13 ]] || ! grep -Fxq 'Error: Temporal properties were violated.' "$work/aborts.log" ||
+   ! grep -q '^Back to state ' "$work/aborts.log"; then
+    cat "$work/aborts.log"
+    echo 'Expected a cycle postponing the countdown across aborts' >&2
+    exit 1
+fi
+echo 'Repeated aborts can postpone the countdown:'
+grep -E '^(State [0-9]+: <|Back to state |[0-9]+ states generated)' "$work/aborts.log"
+
+# The shared reject helper checks only the named invariant, with one TLC
+# worker. Show the shortest action sequence for each counterexample.
+fault() {
+    reject "$@"
+    sed -nE 's/^State [0-9]+: <([A-Za-z]+) line .*/\1/p' "$work/$1.log" | paste -sd ' '
+}
+drop() { fault "$1" "$2" "s/Dropped = {}/Dropped = {\"$1\"}/"; }
+
+drop spent Spent
+drop blocked Spent
+for seed in disable late-disable crash late-crash capacity indefinite held-timer later-stop second-timer; do
+    drop "$seed" OneAttempt
+done
+# Follow the bad deadline all the way through an abort and a new binding.
+fault late-retirement Disabled 's/Dropped = {}/Dropped = {"late-retirement"}/
+    /^Bind ==$/{n;s/~Settled/pc = "after"/;}
+    /^Confirm ==$/{n;s/pc = "pending"/FALSE/;}
+    /^Timeout ==/s/pc = "pending"/FALSE/'
+drop keep-trial Confirmed
+fault no-release Undone 's/~MayRelease ->/TRUE ->/'
+fault ignore-count Undone 's/incident.count <= prior.limit/TRUE/'
+fault lift-second Undone 's/incident.exclude # "repeat"/TRUE/'
+fault lift-crash Undone '/incident.exclude # "earlier"/s/n.hold = "none"/n.hold # "capacity"/'
+fault start-unbound Undone 's/"held" -> "wait"/"held" -> "start"/'
+fault forget-enable OperatorWins 's/incident.exclude # "operator"/TRUE/'
+fault forget-disable OperatorWins '/!.cfg = prior/s|!.enabled = @|!.enabled = (@ \\/ n.hold = "disable")|'
+fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/
+    s/ELSE Delay(new)/ELSE IF new = 0 THEN t ELSE Delay(new)/'
+fault wrong-interval OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN candidate.every/'
+fault arm-disabled OneAttempt '/IF ~x.latch/s/prior.down/FALSE/'
+# A staged enable before the breach must not let a running trial timer
+# survive compensation to admin_down, even after a correct retime.
+fault retain-disabled OneAttempt 's|CASE prior.down -> Off|CASE prior.down -> IF pc = "refused" /\\ incident.exclude = "operator" THEN Retime(@, candidate.every, prior.every) ELSE Off|'
+fault reset-refused OneAttempt 's/THEN carried ELSE/THEN prior.every ELSE/'
+drop refused-retime OneAttempt
+fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
+fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'
