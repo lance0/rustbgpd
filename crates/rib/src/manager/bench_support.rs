@@ -3153,10 +3153,12 @@ impl RibManager {
         self.bench_complete_deferred_registrations();
     }
 
-    /// Deliver one End-of-RIB through the production `EndOfRib` dispatch and
-    /// return `[total_ns, unicast_recompute_ns, unicast_distribute_ns,
-    /// unicast_affected, unicast_changed, retained_stale_routes,
-    /// gr_complete, attr_gc_ns, stale_count_ns, stale_resolution_ns]`.
+    /// Deliver one End-of-RIB through the production `EndOfRib` dispatch, run
+    /// the pages it leaves for a large unicast table (the parts below stay
+    /// zero for those), and return `[total_ns, unicast_recompute_ns,
+    /// unicast_distribute_ns, unicast_affected, unicast_changed,
+    /// retained_stale_routes, gr_complete, attr_gc_ns, stale_count_ns,
+    /// stale_resolution_ns]`.
     ///
     /// # Panics
     ///
@@ -3177,6 +3179,7 @@ impl RibManager {
             afi,
             safi,
         });
+        self.bench_finish_source_departure();
         let total = u64::try_from(started.elapsed().as_nanos()).expect("duration fits u64");
         let stats = self.adj_rib_out_commit_stats;
         let stale = self

@@ -462,15 +462,14 @@ async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
     let (mut m, _primary, _, _) = populate();
     let peer = peer_v4(OTHER);
     restart_without_replay(&mut m, peer);
-    let build = start_bulk_build(&mut m, &DUAL);
+    let mut build = start_bulk_build(&mut m, &DUAL);
     m.handle_update(v4_eor(peer, 1));
-    assert_eq!(
-        m.adj_rib_out_commit_stats.eor_unicast_changed,
-        usize::try_from(FLAP_ROUTES).unwrap()
-    );
+    assert!(m.paging_retention(), "5,000 stale routes end in pages");
+    build.0.drain_departure(&mut m, receiver(1));
     let expected = initial_inventory(BASE_PER_FAMILY);
     assert_eq!(m.loc_rib.len(), expected.len());
-    finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+    // The build repairs each page's rows before the next one adds more.
+    finish_bulk_build(&mut m, build, &expected, &DUAL, 0).await;
 }
 
 #[tokio::test]
@@ -488,20 +487,12 @@ async fn two_restarting_sources_leave_the_founder_on_the_paged_path() {
     restart_without_replay(&mut m, second);
 
     let mut build = start_bulk_build(&mut m, &DUAL);
-    m.handle_update(v4_eor(first, 1));
-    // Let retirement finish and put three fresh pages at risk.
-    let page = crate::loc_rib::REGISTRATION_PAGE_SIZE;
-    for _ in 0..32 {
-        build.0.turn(&mut m, receiver(1));
-        if build.0.attempts == 2 && build.0.attempt_discovery == DISCOVERY_PAGES * page {
-            break;
-        }
+    for source in [first, second] {
+        m.handle_update(v4_eor(source, 1));
+        assert!(m.paging_retention());
+        build.0.drain_departure(&mut m, receiver(1));
     }
-    assert_eq!(build.0.attempts, 2);
-    assert_eq!(build.0.attempt_discovery, DISCOVERY_PAGES * page);
-    m.handle_update(v4_eor(second, 1));
-    // A synchronous handoff would produce the right rows without a third scan.
-    finish_bulk_build(&mut m, build, &initial_inventory(BASE_PER_FAMILY), &DUAL, 2).await;
+    finish_bulk_build(&mut m, build, &initial_inventory(BASE_PER_FAMILY), &DUAL, 0).await;
 }
 
 #[tokio::test]

@@ -2740,7 +2740,10 @@ every route: `slot_busy` and `selection_release` as above, and
 when a new session replaces the old one before it ended, and when the restart
 timer ends after the peer has returned. A smaller table that keeps every route
 adds zero. An outbound prefix limit does not refuse these pages either, with
-the same effect on a client at its limit.
+the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
+after a restart removes the routes that did not come back in the same pages,
+and counts once for the same causes when a table of more than 1,024 slots
+cannot use them.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2756,7 +2759,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, and re-selection of the routes a restart keeps |
+| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
