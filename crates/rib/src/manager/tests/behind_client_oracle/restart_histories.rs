@@ -10,13 +10,17 @@
 //! session as stale until End-of-RIB. After every step its table must agree
 //! with what RFC 4724 and the reference documentation promise:
 //!
-//! - no End-of-RIB arrives while a neighbor is still waited for, and each
-//!   family's arrives in the end;
-//! - no End-of-RIB or withdrawal takes away a route a live source announces;
+//! - no End-of-RIB arrives while a neighbor is still waited for or the
+//!   client's replay grace window is open, and each family's arrives in the
+//!   end;
+//! - no End-of-RIB, withdrawal or route refresh takes away a route a live
+//!   source announces;
+//! - no enhanced refresh begins before the family's first End-of-RIB;
 //! - an injected blackhole or rule reaches the client during a hold, and a
 //!   deleted one leaves it;
 //! - in the end the table equals what the same client gets on a new session,
-//!   either after every stale timer or while routes are still retained.
+//!   either after every stale timer or while routes are still retained, and
+//!   a route refresh sends it again.
 //!
 //! `BEHIND_CLIENT_SEEDS=FIRST..END` selects other seeds, as in the parent
 //! module. A failure is shrunk by deleting events and printed with its setup.
@@ -140,6 +144,8 @@ struct Model {
     opts: Opts,
     /// Each row and whether it is stale since the last session.
     held: BTreeMap<Key, (String, bool)>,
+    /// Keys an open RFC 7313 refresh window has not replaced yet.
+    unreplaced: BTreeMap<Fam, BTreeSet<Key>>,
     markers: BTreeMap<Fam, usize>,
     ever_add_path: bool,
     /// Policy 2 applied since the last quiet point.
@@ -164,7 +170,44 @@ struct World {
     /// Per family: each awaited neighbor, and whether it has a session.
     awaited: BTreeMap<Fam, BTreeMap<usize, bool>>,
     removed: BTreeSet<Loc>,
+    /// Seconds each client's replay grace window lasts, counted from `start`.
+    grace: [u64; CLIENTS],
     times: (u16, u32),
+}
+
+impl Model {
+    /// Drop the rows of `keys`, which `what` ends, and fail if that leaves
+    /// the client without a route that a live source announces.
+    fn drop_rows(
+        &mut self,
+        client: usize,
+        what: &str,
+        keys: impl IntoIterator<Item = Key>,
+        solid: &[BTreeSet<Key>; 2],
+    ) -> Result<(), String> {
+        for key in keys {
+            self.held.remove(&key);
+            let bare = (key.0, key.1.clone(), 0);
+            let mut held = self.held.keys();
+            let other_path = held.any(|k| k.0 == key.0 && k.1 == key.1);
+            let denied = (self.denied || self.opts.policy == 2) && key.0 == Fam::V4;
+            let live = solid.iter().any(|keys| keys.contains(&bare));
+            if live && !other_path && !denied && key.0 != Fam::FlowSpec {
+                return Err(format!("{what}: client {client} loses live {key:?}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// The families whose refresh `update` begins or ends. Transport drops
+    /// the markers toward an RFC 2918 client.
+    fn marked(&self, update: &OutboundRouteUpdate, kind: RouteRefreshSubtype) -> Vec<Fam> {
+        let marked = update.refresh_markers.iter();
+        marked
+            .filter(|marker| self.opts.enhanced && marker.2 == kind)
+            .map(|&(afi, safi, _)| Fam::of((afi, safi)))
+            .collect()
+    }
 }
 
 fn rule(index: u8) -> crate::route::FlowSpecRoute {
@@ -386,6 +429,7 @@ impl World {
                 session: None,
                 opts,
                 held: FAMS.into_iter().map(gone).collect(),
+                unreplaced: BTreeMap::new(),
                 markers: BTreeMap::new(),
                 ever_add_path: false,
                 denied: false,
@@ -418,6 +462,7 @@ impl World {
                 })
                 .collect(),
             removed: BTreeSet::new(),
+            grace: setup.grace,
             times: setup.times,
         }
     }
@@ -426,6 +471,7 @@ impl World {
         let session = if peer < CLIENTS {
             let client = &mut self.clients[peer];
             let session = client.session.take();
+            client.unreplaced.clear();
             if session.is_some() {
                 if client.opts.helper {
                     client.held.values_mut().for_each(|row| row.1 = true);
@@ -563,16 +609,29 @@ impl World {
             awaited,
             locals,
             removed,
+            start,
+            grace,
             ..
         } = self;
+        let in_grace = start.elapsed() < Duration::from_secs(grace[client]);
         let model = &mut clients[client];
-        let Some((_, rx)) = &mut model.session else {
-            return Ok(0);
-        };
         let mut read = 0;
         while limit.is_none_or(|limit| read < usize::from(limit)) {
-            let Ok(update) = rx.try_recv() else { break };
+            let session = model.session.as_mut();
+            let Some(Ok(update)) = session.map(|(_, rx)| rx.try_recv()) else {
+                break;
+            };
             read += 1;
+            for fam in model.marked(&update, RouteRefreshSubtype::BoRR) {
+                if !model.markers.contains_key(&fam) {
+                    return Err(format!(
+                        "begin: client {client} gets a {fam:?} refresh before End-of-RIB"
+                    ));
+                }
+                let keys = model.held.keys().filter(|key| key.0 == fam);
+                let keys = keys.cloned().collect();
+                model.unreplaced.insert(fam, keys);
+            }
             let (withdrawn, announced) = rows(&update);
             for key in withdrawn {
                 let bare = (key.0, key.1.clone(), 0);
@@ -590,30 +649,34 @@ impl World {
                 model.held.remove(&key);
             }
             for (key, value) in announced {
+                if let Some(keys) = model.unreplaced.get_mut(&key.0) {
+                    keys.remove(&key);
+                }
                 model.held.insert(key, (value, false));
+            }
+            let ended = model.marked(&update, RouteRefreshSubtype::EoRR);
+            for fam in &ended {
+                let keys = model.unreplaced.remove(fam).unwrap_or_default();
+                model.drop_rows(client, "refreshed", keys, solid)?;
             }
             for &family in &update.end_of_rib {
                 let fam = Fam::of(family);
+                // The refresh marker replaces it on the wire.
+                if ended.contains(&fam) {
+                    continue;
+                }
                 *model.markers.entry(fam).or_default() += 1;
-                if model.opts.helper && !model.opts.restarting && !awaited[&fam].is_empty() {
+                let may_hold = model.opts.helper && !model.opts.restarting;
+                if may_hold && (in_grace || !awaited[&fam].is_empty()) {
                     let awaited = &awaited[&fam];
                     return Err(format!(
-                        "early: client {client} gets {fam:?} with {awaited:?} awaited"
+                        "early: client {client} gets {fam:?} with {awaited:?} awaited, \
+                         grace window open: {in_grace}"
                     ));
                 }
                 let stale = model.held.iter().filter(|(key, row)| key.0 == fam && row.1);
                 let purged: Vec<Key> = stale.map(|(key, _)| key.clone()).collect();
-                for key in purged {
-                    model.held.remove(&key);
-                    let bare = (key.0, key.1.clone(), 0);
-                    let mut held = model.held.keys();
-                    let other_path = held.any(|k| k.0 == key.0 && k.1 == key.1);
-                    let denied = (model.denied || model.opts.policy == 2) && fam == Fam::V4;
-                    let live = solid.iter().any(|keys| keys.contains(&bare));
-                    if live && !other_path && !denied && fam != Fam::FlowSpec {
-                        return Err(format!("purged: client {client} loses live {key:?}"));
-                    }
-                }
+                model.drop_rows(client, "purged", purged, solid)?;
             }
         }
         Ok(read)
@@ -791,6 +854,19 @@ impl World {
         removed.expect("removed");
     }
 
+    async fn route_refresh(&self, client: usize, fam: Fam) {
+        let (afi, safi) = fam.afi_safi();
+        let session = self.clients[client].session.as_ref();
+        self.send(RibUpdate::RouteRefreshRequest {
+            peer: id(client),
+            session_id: session.expect("live").0,
+            afi,
+            safi,
+            queued: Arc::default(),
+        })
+        .await;
+    }
+
     #[expect(clippy::too_many_lines, reason = "one arm per event")]
     async fn apply(&mut self, event: &Event) -> Result<(), String> {
         if let Event::Refresh(client) | Event::RouteRefresh(client, _) | Event::Policy(client, _) =
@@ -855,6 +931,9 @@ impl World {
                 for waiting in self.awaited.values_mut() {
                     waiting.remove(&peer);
                 }
+                if let Some(grace) = self.grace.get_mut(peer) {
+                    *grace = 0;
+                }
                 self.send(RibUpdate::PeerDeleted {
                     peer: id(peer),
                     label: None,
@@ -905,18 +984,8 @@ impl World {
                     .await;
             }
             Event::RouteRefresh(client, fam) => {
-                let model = &self.clients[client];
-                if fams(model.opts.families).contains(&fam) {
-                    let (afi, safi) = fam.afi_safi();
-                    let session_id = model.session.as_ref().expect("live").0;
-                    self.send(RibUpdate::RouteRefreshRequest {
-                        peer: id(client),
-                        session_id,
-                        afi,
-                        safi,
-                        queued: Arc::default(),
-                    })
-                    .await;
+                if fams(self.clients[client].opts.families).contains(&fam) {
+                    self.route_refresh(client, fam).await;
                 }
             }
             Event::Policy(client, variant) => {
@@ -1000,6 +1069,17 @@ impl World {
                 self.against_model(client)?;
             }
             before.push((client, model.opts, table(model)));
+        }
+        // A refresh now sends the same table again.
+        for &(client, opts, _) in &before {
+            for fam in fams(opts.families) {
+                self.route_refresh(client, fam).await;
+            }
+        }
+        self.quiet().await?;
+        for (client, _, held) in &before {
+            compare(held, &table(&self.clients[*client]), 0)
+                .map_err(|(kind, what)| format!("refresh {kind}: client {client} {what}"))?;
         }
         for client in 0..CLIENTS {
             self.end(client, 0, false, false).await;
@@ -1207,6 +1287,7 @@ fn history(seed: u64) -> (Setup, Vec<Event>) {
                 keep: rng.one_in(2),
                 llgr: focus == 2 || rng.one_in(3),
             },
+            8 if rng.one_in(3) => Event::Delete(client),
             8 => Event::Delete(CLIENTS + source),
             9..=13 => Event::Eor(CLIENTS + source, rng.pick(&used_fams)),
             14 => Event::Eor(client, rng.pick(&used_fams)),
