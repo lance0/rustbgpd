@@ -2132,6 +2132,13 @@ arrive on any interface other than their own. This is not authentication:
 an unauthenticated sender that can observe a session's packets on the same
 segment can still forge that session's state (RFC 5880 §9).
 
+A single-hop session to an IPv4 or global IPv6 address is not tied to an
+interface, although RFC 5881 §3 asks for that. If more than one interface
+reaches the neighbor, BFD can stay `Up` while its packets move to another
+link, so `Up` means that the neighbor answers, not that a particular link
+works. To watch each link on its own, give each one its own subnet and
+neighbor address, or use link-local or interface-only neighbors.
+
 Single-hop sessions use UDP/3784 and require received TTL/Hop-Limit 255.
 Multihop sessions use UDP/4784 and do not enforce a receive minimum TTL. Both
 modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
