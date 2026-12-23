@@ -6385,3 +6385,393 @@ fn an_orr_joiner_ranks_by_the_topology_as_it_is_now() {
         );
     }
 }
+
+const HELD_FEED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 8);
+const BGP_LS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+
+/// The divergence scenario with ORR clients that come and go, driven without
+/// the actor loop. BGP-LS selection waits for `waiters` once one connects.
+struct OrrClients {
+    manager: RibManager,
+    tx: mpsc::Sender<RibUpdate>,
+    outs: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    /// The session and vantage each client last came up with.
+    clients: HashMap<PeerId, (u64, Option<IpAddr>)>,
+}
+
+impl OrrClients {
+    fn new(waiters: &[Ipv4Addr]) -> Self {
+        let (tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(
+            rx,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(10, 255, 0, 1)),
+            BgpMetrics::new(),
+        )
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(1),
+            waiters: waiters
+                .iter()
+                .map(|&waiter| SelectionDeferralWaiterConfig {
+                    peer: peer_v4(waiter).into(),
+                    families: vec![BGP_LS],
+                })
+                .collect(),
+        });
+        for source in [ORR_SRC_X, ORR_SRC_Y] {
+            let mut up = registering_peer_up(peer_v4(source), 0);
+            if let RibUpdate::PeerUp {
+                is_ebgp, peer_asn, ..
+            } = &mut up
+            {
+                *is_ebgp = false;
+                *peer_asn = 65000;
+            }
+            manager.handle_update(up);
+        }
+        let mut fixture = Self {
+            manager,
+            tx,
+            outs: Vec::new(),
+            clients: HashMap::new(),
+        };
+        fixture.feeder_up(ORR_FEED, 0);
+        for (source, next_hop) in [(ORR_SRC_X, orr_nh_x()), (ORR_SRC_Y, orr_nh_y())] {
+            fixture.announce(source, 0, next_hop);
+        }
+        fixture
+    }
+
+    fn feeder_up(&mut self, feed: Ipv4Addr, session_id: u64) {
+        let peer = peer_v4(feed);
+        self.manager
+            .handle_update(registering_peer_up(peer, session_id));
+        self.manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+            session_id,
+            peer,
+            announced: crate::orr::fixtures::square_topology(feed),
+            withdrawn: vec![],
+        });
+    }
+
+    fn announce(&mut self, source: Ipv4Addr, session_id: u64, next_hop: IpAddr) {
+        self.manager.handle_update(RibUpdate::RoutesReceived {
+            session_id,
+            peer: peer_v4(source),
+            announced: vec![ibgp_route(orr_prefix(), source, next_hop)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut self.manager);
+    }
+
+    /// Bring a client up. With `defer` its registration stays queued.
+    fn client_up(&mut self, peer: PeerId, session: u64, vantage: Option<IpAddr>, defer: bool) {
+        let (mut up, out) = orr_joiner(peer, vantage_at_node_a());
+        if let RibUpdate::PeerUp {
+            session_id,
+            orr_vantage,
+            ..
+        } = &mut up
+        {
+            *session_id = session;
+            *orr_vantage = vantage;
+        }
+        let threshold = self.manager.initial_dump_defer_min_routes;
+        if defer {
+            let (reply, _) = oneshot::channel();
+            self.tx
+                .try_send(RibUpdate::QueryLocRibCount { reply })
+                .unwrap();
+            self.manager.initial_dump_defer_min_routes = 0;
+        }
+        self.manager.handle_update(up);
+        self.manager.initial_dump_defer_min_routes = threshold;
+        while self.manager.try_recv_primary().is_some() {}
+        self.outs.push(out);
+        self.clients.insert(peer, (session, vantage));
+    }
+
+    /// End a client's session, or delete the neighbor.
+    fn client_leaves(&mut self, peer: PeerId, deleted: bool) {
+        let Some((session_id, _)) = self.clients.remove(&peer) else {
+            return;
+        };
+        self.manager.handle_update(if deleted {
+            RibUpdate::PeerDeleted {
+                peer,
+                label: None,
+                keep_series: false,
+            }
+        } else {
+            RibUpdate::PeerDown { peer, session_id }
+        });
+    }
+
+    /// Connect the held feeder, which starts a hold.
+    fn hold(&mut self, session_id: u64) {
+        let peer = peer_v4(HELD_FEED);
+        self.manager
+            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer,
+                session_id,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: vec![BGP_LS],
+                peer_enhanced_refresh: true,
+                peer_llgr_families: Vec::new(),
+                local_llgr_stale_time: 0,
+            });
+        self.manager
+            .handle_update(registering_peer_up(peer, session_id));
+    }
+
+    /// Deliver everything owed to the clients.
+    fn settle(&mut self) {
+        drain_source_departure(&mut self.manager);
+        for _ in 0..64 {
+            let more = self.manager.resync_dirty_peers_bounded();
+            for out in &mut self.outs {
+                while let Ok(update) = out.try_recv() {
+                    drop(delivered(update));
+                }
+            }
+            if !more && self.manager.dirty_peers.is_empty() {
+                return;
+            }
+        }
+        panic!("clients stay dirty: {:?}", self.manager.dirty_peers);
+    }
+
+    /// The next hop of the scenario prefix `peer` holds from us.
+    fn sent(&self, peer: PeerId) -> Option<IpAddr> {
+        let (prefix, path_id) = orr_prefix_key();
+        self.manager
+            .adj_ribs_out
+            .get(&peer)?
+            .get(&prefix, path_id)
+            .map(|route| route.next_hop)
+    }
+
+    /// The bindings, the cache and what each client holds equal what the
+    /// current sessions and topology give from an empty cache.
+    fn check(&mut self, step: &str) {
+        assert_eq!(self.manager.orr_rebuild_owed_updates, 0, "{step}");
+        self.manager.assert_orr_cache_matches_rebuild();
+        for (peer, (_, vantage)) in &self.clients {
+            let registered = self.manager.outbound_peers.contains_key(peer);
+            assert_eq!(
+                self.manager.peer_orr_vantage.get(peer),
+                vantage.as_ref().filter(|_| registered),
+                "{step}"
+            );
+        }
+        self.settle();
+        let clients: Vec<_> = self.manager.peer_orr_vantage.keys().copied().collect();
+        let sent =
+            |fixture: &Self| -> Vec<_> { clients.iter().map(|&peer| fixture.sent(peer)).collect() };
+        let before = sent(self);
+        *self.manager.orr = crate::orr::OrrState::default();
+        self.manager.recompute_orr_owned();
+        for &peer in &clients {
+            self.manager.mark_outbound_dirty(peer);
+        }
+        self.settle();
+        assert_eq!(before, sent(self), "{step}: {clients:?}");
+    }
+}
+
+/// Clients join, leave, reconnect with another vantage and are deleted while
+/// queued, in random order with topology changes, a second feeder and a
+/// selection hold. After every step the cache and each client's best path
+/// equal those from an empty cache.
+#[tokio::test(start_paused = true)]
+async fn orr_cache_matches_an_empty_one_in_any_order_of_joins_leaves_and_changes() {
+    let (mut replaced, mut left_queued, mut held) = (0, 0, 0);
+    for seed in 1..=80_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut pick = |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from((state >> 7) % bound).unwrap()
+        };
+        let mut f = OrrClients::new(&[HELD_FEED]);
+        let mut steps = Vec::new();
+        for session in 10..34 {
+            let peer = peer_v4([2, 3, 4, 5].map(|last| Ipv4Addr::new(10, 0, 0, last))[pick(4)]);
+            let vantage = [
+                Some(vantage_at_node_a()),
+                Some(vantage_at_node_b()),
+                Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9))),
+                None,
+            ][pick(4)];
+            let step = pick(11);
+            steps.push((step, peer, vantage));
+            match step {
+                0..=2 => {
+                    replaced += usize::from(f.clients.contains_key(&peer));
+                    f.client_up(peer, session, vantage, step == 2);
+                }
+                3 | 4 => {
+                    let queued = f.manager.pending_initial_registrations.contains(&peer);
+                    left_queued += usize::from(queued);
+                    f.client_leaves(peer, step == 4);
+                }
+                5 => {
+                    let link = a_x_link([1, 100][pick(2)]);
+                    f.manager.handle_update(feed_update(vec![link], vec![]));
+                }
+                6 => {
+                    // Node B's links carry the address of vantage B.
+                    let links = crate::orr::fixtures::square_topology(ORR_FEED).split_off(2);
+                    f.manager.handle_update(if pick(2) == 0 {
+                        let keys = links.iter().map(crate::route::BgpLsRibRoute::key);
+                        feed_update(vec![], keys.collect())
+                    } else {
+                        feed_update(links, vec![])
+                    });
+                }
+                7 if f.manager.current_session_id(peer_v4(HELD_FEED)).is_none() => {
+                    f.hold(session);
+                    held += usize::from(f.manager.selection_deferred(BGP_LS));
+                }
+                8 => f.manager.expire_selection_deferral(),
+                9 => {
+                    let feed = Ipv4Addr::new(10, 9, 9, 7);
+                    let peer = peer_v4(feed);
+                    if let Some(session_id) = f.manager.current_session_id(peer) {
+                        f.manager
+                            .handle_update(RibUpdate::PeerDown { peer, session_id });
+                    } else {
+                        f.feeder_up(feed, session);
+                    }
+                }
+                _ => {
+                    while !f.manager.pending_initial_registrations.is_empty() {
+                        f.manager.advance_pending_initial_registration();
+                    }
+                }
+            }
+            f.check(&format!("seed {seed} {steps:?}"));
+        }
+    }
+    assert!(
+        replaced > 50 && left_queued > 5 && held > 20,
+        "{replaced} {left_queued} {held}"
+    );
+}
+
+/// A feeder's topology rows leave the cache of a bound client when a restart
+/// does not retain them, and when End-of-RIB or the end of a refresh sweeps
+/// them.
+#[tokio::test(start_paused = true)]
+async fn orr_cache_follows_the_restart_end_of_rib_and_refresh_sweeps() {
+    let peer = peer_v4(ORR_FEED);
+    let session_id = 0;
+    let (afi, safi) = BGP_LS;
+    let restart = |gr_families| RibUpdate::PeerGracefulRestart {
+        peer,
+        session_id,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families,
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    };
+    for (sweep, updates) in [
+        ("restart", vec![restart(vec![(Afi::Ipv4, Safi::Unicast)])]),
+        (
+            "End-of-RIB",
+            vec![
+                restart(vec![BGP_LS]),
+                registering_peer_up(peer, session_id),
+                RibUpdate::EndOfRib {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                },
+            ],
+        ),
+        (
+            "refresh",
+            vec![
+                RibUpdate::BeginRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                },
+                RibUpdate::EndRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                },
+            ],
+        ),
+    ] {
+        let mut f = OrrClients::new(&[]);
+        let client = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+        f.client_up(client, 1, Some(vantage_at_node_b()), false);
+        f.settle();
+        assert_eq!(f.sent(client), Some(orr_nh_y()), "{sweep}");
+        for update in updates {
+            f.manager.handle_update(update);
+        }
+        f.settle();
+        assert_eq!(f.manager.orr.topology.node_count(), 0, "{sweep}");
+        assert_eq!(f.sent(client), Some(orr_nh_x()), "{sweep}");
+    }
+}
+
+/// A client that sends the ordinary best path itself holds its vantage's
+/// other path, so a hold withdraws it. While a collision refresh is open,
+/// each reconnect of a held feeder ends the hold and starts it again.
+#[tokio::test(start_paused = true)]
+async fn a_repeated_hold_withdraws_the_vantage_best_from_the_ordinary_best_sender() {
+    let survivor = Ipv4Addr::new(10, 9, 9, 6);
+    let sender = Ipv4Addr::new(10, 0, 0, 1);
+    let client = peer_v4(sender);
+    let mut f = OrrClients::new(&[HELD_FEED, survivor]);
+    f.client_up(client, 1, Some(vantage_at_node_a()), false);
+    f.announce(sender, 1, orr_nh_x());
+    let stage = f
+        .manager
+        .selection_deferral
+        .as_mut()
+        .unwrap()
+        .await_collision_failback_refresh(
+            peer_v4(survivor),
+            5,
+            false,
+            &HashSet::from([BGP_LS]),
+            true,
+            &f.manager.metrics,
+        )
+        .unwrap();
+    f.manager
+        .apply_selection_deferral_transitions(stage, "collision refresh");
+    f.settle();
+    assert_eq!(f.sent(client), Some(orr_nh_x()));
+    for session_id in 20..23 {
+        f.hold(session_id);
+        f.settle();
+        assert_eq!(f.sent(client), None, "held by session {session_id}");
+        f.manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(HELD_FEED),
+            session_id,
+        });
+        f.settle();
+        assert_eq!(f.sent(client), Some(orr_nh_x()), "after {session_id}");
+    }
+}

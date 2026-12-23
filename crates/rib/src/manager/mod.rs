@@ -1479,8 +1479,9 @@ pub struct RibManager {
     parked: parked_primaries::ParkedPrimaries,
     /// BGP-LS UPDATEs dispatched since one changed an ORR topology input
     /// without the cache being rebuilt for it, or one for a selection hold
-    /// that began on BGP-LS; zero when the cache is current. Nonzero only while the next queued primary update is another
-    /// BGP-LS UPDATE ([`Self::settle_orr_rebuild`]).
+    /// that began on BGP-LS; zero when the cache is current. Nonzero only
+    /// while the next queued primary update is another BGP-LS UPDATE
+    /// ([`Self::settle_orr_rebuild`]).
     orr_rebuild_owed_updates: u32,
     /// ADR-0137 admission cutoffs, one per run-loop timer: while a timer is
     /// due, the primary updates still admitted before it fires, which is
@@ -6529,11 +6530,19 @@ impl RibManager {
         }
     }
 
-    /// Test-only oracle: with no rebuild owed, the ORR cache equals one built
-    /// from the current inputs, and holds no vantage that has no client.
+    /// Test-only oracle: with no rebuild owed, the ORR cache holds exactly the
+    /// vantages that have a client, and equals one built from the current
+    /// inputs.
     #[cfg(test)]
     fn assert_orr_cache_matches_rebuild(&self) {
-        if self.orr_rebuild_owed_updates > 0 || self.orr.is_empty() {
+        if self.orr_rebuild_owed_updates > 0 {
+            return;
+        }
+        let bound: HashSet<_> = self.peer_orr_vantage.values().collect();
+        let cached: HashSet<_> = self.orr.resolved.keys().collect();
+        assert_eq!(bound, cached, "bound ORR vantages and cached ones");
+        if bound.is_empty() {
+            assert!(self.orr.is_empty() && self.orr.topology.node_count() == 0);
             return;
         }
         let fresh = self.build_orr_topology();
@@ -6549,7 +6558,6 @@ impl RibManager {
         );
         assert!(cached.same_next_hop_lookup_with_checkpoint(&fresh, &mut || {}));
         for (vantage, resolved) in &self.orr.resolved {
-            assert!(self.peer_orr_vantage.values().any(|used| used == vantage));
             let signature = fresh
                 .resolve_node(*vantage)
                 .map(|node| fresh.spf_signature(&fresh.spf(node)));

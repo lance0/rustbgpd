@@ -257,9 +257,7 @@ fn bgpls_update(session_id: u64, announced: Vec<crate::route::BgpLsRibRoute>) ->
 /// `nodes` so each resolves.
 fn feed_chain(manager: &mut RibManager, nodes: u8, vantages: u8) {
     for node in 1..=vantages {
-        manager
-            .peer_orr_vantage
-            .insert(peer_v4(Ipv4Addr::new(10, 7, 0, node)), chain_vantage(node));
+        manager.bind_orr_vantage(peer_v4(Ipv4Addr::new(10, 7, 0, node)), chain_vantage(node));
     }
     register_test_peer(manager, peer_v4(FEED), 0);
     manager.handle_update(bgpls_update(0, chain_topology(FEED, nodes)));
