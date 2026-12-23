@@ -392,6 +392,111 @@ async fn a_trial_stop_restarts_once_during_abort() {
     Box::pin(restart_during_abort(false)).await;
 }
 
+/// Abort the trial. `before_publish` runs while the restore waits for its save.
+async fn abort_while<F: Future<Output = bool>>(
+    daemon: &mut Daemon,
+    before_publish: F,
+) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    with_save(abort, persist(&mut daemon.persist, before_publish)).await
+}
+
+/// The timer fires while the restore is being saved. An operator disable or a
+/// stop by the restored limit after that wins, whether the save succeeds or not.
+#[tokio::test]
+async fn a_stop_after_the_timer_fires_during_abort_wins() {
+    let mut rows = Vec::new();
+    for publish in [true, false] {
+        for operator in [true, false] {
+            let before = with_timer(limited(2, "shutdown"), 40);
+            let next = with_timer(limited(1, "shutdown"), 40);
+            let (f, _socket) = Box::pin(client(&before)).await;
+            let mut daemon = run(f);
+            daemon.apply(&next, "limit", async { true }).await.unwrap();
+            Box::pin(breach(&daemon.peers)).await;
+            let mut events = subscribe_session_events(&daemon.peers).await;
+            let peers = daemon.peers.clone();
+            let result = Box::pin(abort_while(&mut daemon, async {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(41)).await;
+                wait_for_session_event(&mut events, SessionLifecycleEventType::PeerEnabled).await;
+                tokio::time::resume();
+                if operator {
+                    Daemon::disable(peers.clone()).await;
+                } else {
+                    let mut new = Client::connect(&peers).await.expect("restarted");
+                    for octet in [1, 2, 3] {
+                        assert!(new.send(&peer_update([10, octet, 0, 0], None)).await);
+                    }
+                    assert_eq!(latched(&peers).await.max_prefixes, Some(2));
+                }
+                publish
+            }))
+            .await;
+            assert_eq!(result.is_ok(), publish, "{result:?}");
+            let info = daemon.info().await;
+            assert_eq!(info.max_prefixes, Some(if publish { 2 } else { 1 }));
+            let armed = info.max_prefix_restart_remaining_millis.is_some();
+            rows.push((publish, operator, info.enabled, armed));
+            daemon.stop();
+        }
+    }
+    // Only the second stop has a countdown.
+    assert!(
+        rows.iter()
+            .all(|&(_, operator, enabled, armed)| !enabled && armed != operator),
+        "{rows:?}"
+    );
+}
+
+/// The abort restores `admin_down`. The countdown of a stop during the trial
+/// must not start the neighbor while the restore is being saved.
+#[tokio::test]
+async fn a_restored_admin_down_holds_while_the_abort_is_saved() {
+    for publish in [true, false] {
+        let up = with_timer(limited(1, "shutdown"), 40);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        let mut before = up.clone();
+        before.neighbors[0].admin_down = Some(true);
+        daemon.commit(&before).await;
+        let next = with_hold_time(up, 45);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        Box::pin(breach(&daemon.peers)).await;
+        let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+        assert!(armed.is_some());
+        let peers = daemon.peers.clone();
+        let mut started = false;
+        let result = Box::pin(abort_while(&mut daemon, async {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(41)).await;
+            // Each answer gives the manager a turn to run a due timer.
+            for _ in 0..50 {
+                let (reply, info) = oneshot::channel();
+                let peer = key(SOURCE);
+                let command = PeerManagerCommand::GetPeerState { peer, reply };
+                peers.send(command).await.unwrap();
+                started |= info.await.unwrap().unwrap().enabled;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::resume();
+            publish
+        }))
+        .await;
+        assert_eq!(result.is_ok(), publish, "{result:?}");
+        assert!(!started, "{publish}");
+        if publish {
+            assert!(!daemon.info().await.enabled);
+        }
+        daemon.stop();
+    }
+}
+
 /// The restore requests no restart, but the stop follows the restored timer.
 async fn abort_keeps_the_stop(daemon: &mut Daemon) -> Option<u64> {
     let response = Box::pin(daemon.abort("limit")).await.unwrap();
