@@ -20,6 +20,8 @@
 //! `BEHIND_CLIENT_THREADS` the worker count. A failure is shrunk by deleting
 //! operations and printed with its configuration.
 //!
+//! [`small_pages`] runs the same harness with pages of eight routes.
+//!
 //! Not modeled: graceful restart, ORF, BGP-LS, received Add-Path and
 //! next-hop resolution. The tables are too small for paged replays, paged
 //! resyncs and paged refreshes, so those run in one turn here. A client under an outbound limit may keep any
@@ -38,6 +40,7 @@ use crate::update::{
 };
 
 mod restart_histories;
+mod small_pages;
 
 const RS_ASN: u32 = 65_000;
 /// Peers `0..CLIENTS` are the clients; the last two only supply routes.
@@ -128,7 +131,7 @@ impl Fam {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent input of the registration"
@@ -145,6 +148,7 @@ struct Client {
     policy: u8,
     limit: u8,
     conditional: bool,
+    role: Option<rustbgpd_wire::BgpRole>,
 }
 
 impl Client {
@@ -162,6 +166,7 @@ impl Client {
 struct Config {
     clients: [Client; CLIENTS],
     ibgp: bool,
+    small_pages: bool,
     /// Bytes for records of what a behind client holds; `None` is the
     /// daemon's own limit.
     proof_limit: Option<usize>,
@@ -203,6 +208,7 @@ enum Op {
     Condition(bool),
     Attach(usize, bool),
     Limit(usize, u8),
+    Paged(small_pages::Op),
 }
 
 fn addr(peer: usize) -> Ipv4Addr {
@@ -254,6 +260,9 @@ fn attributes(config: &Config, peer: usize, (pref, hide): Body) -> Vec<PathAttri
         .filter(|bit| hide & (1 << bit) != 0)
         .map(|bit| if bit == CLIENTS { RS_ASN } else { asn(bit) })
         .collect();
+    if hide & small_pages::ONLY_TO_CUSTOMER != 0 {
+        attributes.push(PathAttribute::OnlyToCustomer(asn(peer)));
+    }
     if !hidden.is_empty() {
         attributes.push(PathAttribute::Communities(hidden));
     }
@@ -428,6 +437,7 @@ fn policy(variant: u8) -> Option<PolicyChain> {
             }),
             PolicyAction::Deny,
         ),
+        small_pages::LISTED => Some(small_pages::listed_chain()),
         // Depends on the client, so it cannot share a group.
         _ => {
             let mut statement = deny_statement(v4(0));
@@ -654,6 +664,8 @@ struct Harness {
     attached: [bool; CLIENTS],
     condition: bool,
     txn: u64,
+    /// Sources whose session ended with their routes retained.
+    restarted: BTreeSet<usize>,
     reload: Option<Reload>,
     /// The final sessions have room for everything.
     unbounded: bool,
@@ -677,6 +689,9 @@ impl Harness {
             manager.initial_dump_defer_min_routes = rows;
             manager.initial_member_replays.min_routes = Some(rows);
         }
+        if config.small_pages {
+            small_pages::prepare(&mut manager);
+        }
         let actor = tokio::spawn(manager.run());
         let mut harness = Self {
             config,
@@ -690,6 +705,7 @@ impl Harness {
             attached: config.clients.map(|client| client.conditional),
             condition: false,
             txn: 0,
+            restarted: BTreeSet::new(),
             reload: None,
             unbounded: false,
             behind: 0,
@@ -777,6 +793,7 @@ impl Harness {
 
     async fn up(&mut self, peer: usize) {
         self.down(peer).await;
+        self.restarted.remove(&peer);
         let session_id = self.next_session;
         self.next_session += 1;
         let client = self.config.clients.get(peer).copied();
@@ -819,7 +836,13 @@ impl Harness {
             }
         }
         for mut update in reconnect_registration(id(peer), session_id, up) {
+            if self.config.small_pages && client.is_none() {
+                small_pages::keep_routes_across_a_restart(&mut update);
+            }
             match &mut update {
+                RibUpdate::SetPeerExportContext { local_role, .. } => {
+                    *local_role = client.and_then(|client| client.role);
+                }
                 RibUpdate::SetPeerRsControl { rs_control_asn, .. } => {
                     *rs_control_asn = client.is_some_and(|client| client.rs).then_some(RS_ASN);
                 }
@@ -979,6 +1002,7 @@ impl Harness {
                 self.tick().await?;
             }
             Op::Sync => self.sync().await,
+            Op::Paged(op) => self.apply_paged(op).await,
             Op::Refresh(client) => {
                 let _ = self
                     .ask(|reply| RibUpdate::RefreshPeerOutbound {
@@ -1084,6 +1108,10 @@ impl Harness {
     /// Pass one resync interval. The sources always keep up.
     async fn tick(&mut self) -> Result<(), String> {
         tokio::time::advance(TICK).await;
+        if self.config.small_pages {
+            // One page goes out on each turn of the actor.
+            small_pages::turns(200).await;
+        }
         self.sync().await;
         self.sync().await;
         for source in self.sessions[CLIENTS..].iter_mut().flatten() {
@@ -1106,6 +1134,7 @@ impl Harness {
                 || owed.resync
                 || owed.live_operation
                 || !owed.refresh.is_empty()
+                || !owed.end_of_rib.is_empty()
                 || !owed.owed.is_empty()
             {
                 return false;
@@ -1136,6 +1165,9 @@ impl Harness {
     }
 
     async fn check(&mut self) -> Result<(), String> {
+        for source in std::mem::take(&mut self.restarted) {
+            self.up(source).await;
+        }
         self.settle().await?;
         let limits = std::mem::take(&mut self.limits);
         let mut held = Vec::new();
@@ -1214,6 +1246,7 @@ fn random_client(rng: &mut Rng) -> Client {
         policy: rng.pick(&[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
         limit: rng.pick(&[0, 0, 0, 0, 0, 0, 10, 50]),
         conditional: rng.one_in(8),
+        role: None,
     }
 }
 
@@ -1236,6 +1269,7 @@ fn random_config(rng: &mut Rng) -> Config {
     Config {
         clients,
         ibgp,
+        small_pages: false,
         proof_limit: rng.pick(&[None, None, Some(0), Some(0), Some(0), Some(0), Some(8192)]),
         paced_from: rng.pick(&[None, Some(1), Some(1), Some(32)]),
         credit: rng.pick(&[None, None, Some(16)]),

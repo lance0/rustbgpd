@@ -362,10 +362,12 @@ impl World {
             policy: 0,
             limit: 0,
             conditional: false,
+            role: None,
         };
         let config = Config {
             clients: [blank; CLIENTS],
             ibgp: setup.ibgp,
+            small_pages: false,
             proof_limit: setup.proof_limit,
             paced_from: None,
             credit: None,
