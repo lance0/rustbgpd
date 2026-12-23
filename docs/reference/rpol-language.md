@@ -2072,11 +2072,11 @@ error, and `expect p == error KIND` pins the kind (`error absent-operand`,
 kinds are compile diagnostics with a suggestion). `with` assertions
 cannot follow `== error` — an error discards every staged
 modification. In the daemon the same route is denied; the test form
-  exists so CI can prove *which* rail fires. The snippets here and below use
-illustrative policy names (`origin-pad`, then `rs-hygiene` and
-`client-as64500`); a test file must define or import them, and
-[the IXP pipeline cookbook](../cookbook/ixp-filter-pipeline.md) shows a full
-rendered `rs-hygiene`/`client-<id>` example:
+exists so CI can prove *which* rail fires. The policies named in the
+snippets here and below (`origin-pad`, `rs-hygiene`, `client-as64500`)
+are not shown; a test file must define or import its own.
+[The IXP pipeline cookbook](../cookbook/ixp-filter-pipeline.md) has a
+complete `rs-hygiene` and client example:
 
 ```rpol
 test missing-origin-fails-closed {
@@ -2124,11 +2124,10 @@ test hygiene-then-client {
 }
 ```
 
-The members must be defined or imported in the file under test (the names
-above are illustrative). A plain `expect p` is a one-member chain. A chain
-expectation is held to the same `MAX_CHAIN_NODES` chain size cap as a
-configured chain; exceeding it fails the test and names the member that
-crossed the limit.
+The members must be defined or imported in the file under test. A
+plain `expect p` is a one-member chain. A chain expectation is held to
+the same `MAX_CHAIN_NODES` chain size cap as a configured chain; exceeding
+it fails the test and names the member that crossed the limit.
 
 Tests run at check time (`rbgp policy check`, CI, and
 `rustbgpd --check`) without a running daemon. A daemon with

@@ -114,13 +114,13 @@ Details: [OPERATIONS.md](../reference/operations.md#explain-a-best-path-decision
 <a id="export-explain--the-full-gate-ladder-from-the-real-export-body"></a>
 ## Export explain
 
- Why did (or didn't) this exact prefix reach this exact peer? The
- answer is produced by a read-only dry run of the *same staging body*
- live distribution executes — update groups, split horizon per member,
- and all — so it cannot drift from what the wire does. The peer must be
- registered for outbound updates; a configured peer that is down or whose
- outbound registration is still pending returns `NOT_FOUND`
- (`not found: peer not registered for outbound updates`).
+Why did (or didn't) this exact prefix reach this exact peer? The
+answer is produced by a read-only dry run of the *same staging body*
+live distribution executes — update groups, split horizon per member,
+and all — so it cannot drift from what the wire does. The peer must be
+registered for outbound updates; a configured peer that is down or whose
+outbound registration is still pending returns `NOT_FOUND`
+(`not found: peer not registered for outbound updates`).
 
 ```console
 $ rbgp rib --prefix 203.0.113.0/24 advertised 10.0.0.2 --explain
