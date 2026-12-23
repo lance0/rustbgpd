@@ -198,7 +198,7 @@ struct State {
     l3_route_cover: Option<L3RouteCover>,
     l3_row_lookups: Vec<L3RowKey>,
     l3_fdb_lookup_failing_mac: Option<(MacAddress, Option<i32>)>,
-    l3_fdb_nhg_row_invalid_argument: Option<MacAddress>,
+    l3_fdb_nhg_row_rejections: usize,
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
     #[cfg(all(test, target_os = "linux"))]
@@ -422,7 +422,7 @@ impl InMemoryDataplane {
                 l3_route_cover: None,
                 l3_row_lookups: Vec::new(),
                 l3_fdb_lookup_failing_mac: None,
-                l3_fdb_nhg_row_invalid_argument: None,
+                l3_fdb_nhg_row_rejections: 0,
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
                 #[cfg(all(test, target_os = "linux"))]
@@ -2466,7 +2466,8 @@ impl NexthopOps for InMemoryDataplane {
     ) -> Result<(), DataplaneError> {
         let mut state = self.state.lock().expect("poisoned");
         state.install_l3_fdb_nhg_row_calls += 1;
-        if state.l3_fdb_nhg_row_invalid_argument == Some(router_mac) {
+        if state.l3_fdb_nhg_row_rejections > 0 {
+            state.l3_fdb_nhg_row_rejections -= 1;
             return Err(DataplaneError::InvalidArgument(
                 "injected L3 FDB nexthop-group row rejection".to_owned(),
             ));
@@ -3752,13 +3753,12 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_fdb_lookup_failures += 1;
     }
 
-    /// Reject every `install_l3_fdb_nhg_row` for `mac` with EINVAL until
-    /// cleared, as a group that the kernel keeps deleting would.
-    pub fn set_l3_fdb_nhg_row_invalid_argument(&self, mac: Option<MacAddress>) {
+    /// Reject this many `install_l3_fdb_nhg_row` calls with EINVAL.
+    pub fn reject_l3_fdb_nhg_rows(&self, count: usize) {
         self.state
             .lock()
             .expect("poisoned")
-            .l3_fdb_nhg_row_invalid_argument = mac;
+            .l3_fdb_nhg_row_rejections = count;
     }
 
     /// Force every keyed `lookup_l3_vxlan_fdb` for one MAC to fail until
