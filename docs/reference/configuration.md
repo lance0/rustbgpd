@@ -3572,9 +3572,12 @@ the change came, on top of the limit. Without a received-prefix limit, paths
 beyond `add_path.receive_max` wait until then too. More changes in that time
 can raise the allowance, but it ends five minutes after it began at the latest.
 Then the limits apply as configured, and an evaluation that is not done by then
-gets no more time. Before the session closes over an accepted-prefix limit, it
-also makes sure that every kept route has been evaluated with the current RPKI,
-ASPA and dataset contents. The received-prefix limit gets no allowance.
+gets no more time. Only a path that was already waiting beyond
+`add_path.receive_max` is judged when that evaluation is done: it is not
+accepted, and its prefix may still get room. Before the session closes over an
+accepted-prefix limit, it also makes sure that every kept route has been
+evaluated with the current RPKI, ASPA and dataset contents. The received-prefix
+limit gets no allowance.
 
 The allowance covers only routes that are evaluated from what the session
 keeps. When the daemon asks the peer for its routes instead, for example because

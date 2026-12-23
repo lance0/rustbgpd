@@ -1570,8 +1570,10 @@ impl PeerSession {
     /// The peer was asked for the family, for a policy or a dataset. That does
     /// not stand for a table: the session may have yet to be told of the one in
     /// use. A policy that starts to read a table finds the kept routes not
-    /// evaluated with it, once.
+    /// evaluated with it, once. In an open episode, a path over the path limit
+    /// is still evaluated here, or an outdated result would close the session.
     pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
+        let holding = self.holds_import_limits();
         let mut inputs = self.import_inputs();
         if let Some(store) = self.validation_retention.as_mut()
             && let Some(judged) = &mut store.judged[family_index(afi)]
@@ -1584,6 +1586,9 @@ impl PeerSession {
                 inputs.aspas.clone_from(&judged.aspas);
             }
             *judged = inputs;
+            if holding && !store.capped[family_index(afi)].is_empty() {
+                store.start_walk(afi);
+            }
         }
     }
 
@@ -1824,20 +1829,12 @@ impl PeerSession {
         self.await_replay_request();
     }
 
-    /// A change that may be left to the peer. In an open episode, a path over
-    /// the path limit is still evaluated here, or an outdated result would
-    /// close the session.
+    /// A change that may be left to the peer. Until a request for it, no kept
+    /// route counts as evaluated.
     fn await_replay_request(&mut self) {
-        let holding = self.holds_import_limits();
-        let Some(store) = self.validation_retention.as_mut() else {
-            return;
-        };
-        for judged in store.judged.iter_mut().flatten() {
-            judged.unasked = true;
-        }
-        for afi in [Afi::Ipv4, Afi::Ipv6] {
-            if holding && !store.capped[family_index(afi)].is_empty() {
-                store.start_walk(afi);
+        if let Some(store) = self.validation_retention.as_mut() {
+            for judged in store.judged.iter_mut().flatten() {
+                judged.unasked = true;
             }
         }
     }
