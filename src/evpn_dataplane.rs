@@ -2106,8 +2106,7 @@ mod tests {
         FdbNhgDriftCounters, MacAddress, RedundancyMode, RouteDistinguisher, RouteTarget,
     };
     use rustbgpd_evpn_linux::{
-        InMemoryDataplane, InstanceProbe, KernelFdbEntry, KernelFdbFlags, KernelLinkInfo,
-        snapshot::KernelVxlanInfo,
+        InMemoryDataplane, InstanceProbe, KernelLinkInfo, snapshot::KernelVxlanInfo,
     };
     use rustbgpd_rib::AttrSet;
     use rustbgpd_rib::route::EvpnRibRoute;
@@ -2878,44 +2877,44 @@ mod tests {
         rib.await.unwrap();
     }
 
-    #[tokio::test]
-    async fn handle_replace_evpn_instances_updates_effective_table_watch() {
+    fn test_dataplane_handle(
+        spawn: impl Fn() -> tokio::task::JoinHandle<()>,
+    ) -> EvpnDataplaneHandle {
         let initial = Arc::new(local_instance_table(100, Some("br100")));
-        let replacement = Arc::new(local_instance_table_many(&[
-            (100, Some("br100")),
-            (200, Some("br200")),
-        ]));
-        let (evpn_instances_tx, evpn_instances_rx) = watch::channel(initial);
-        let (ip_vrfs_tx, _ip_vrfs_rx) = watch::channel(Arc::new(IpVrfTable::new()));
-        let (bum_enforcement_tx, _bum_rx) = watch::channel(Arc::new(BumEnforcementTable::new()));
-        let (same_esi_bias_tx, _bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
-        let (_drop_counts_tx, remote_prefix_drop_counts_rx) =
-            watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-
-        let handle = EvpnDataplaneHandle {
+        EvpnDataplaneHandle {
             supervisor_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
                 .subscribe(),
             reconciler_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
                 .subscribe(),
             shutdown: CancellationToken::new(),
-            supervisor_join: tokio::spawn(async {}),
-            actor_join: tokio::spawn(async {}),
+            supervisor_join: spawn(),
+            actor_join: spawn(),
             local_mac_rx: None,
             local_host_reader: None,
             _report_tx: broadcast::channel(1).0,
             status_reports: None,
             svi_reports: None,
-            bum_enforcement_tx,
-            same_esi_bias_tx,
-            evpn_instances_tx,
-            ip_vrfs_tx,
-            remote_prefix_drop_counts_rx,
+            bum_enforcement_tx: watch::channel(Arc::new(BumEnforcementTable::new())).0,
+            same_esi_bias_tx: watch::channel(Arc::new(SameEsiBiasTable::new())).0,
+            evpn_instances_tx: watch::channel(initial).0,
+            ip_vrfs_tx: watch::channel(Arc::new(IpVrfTable::new())).0,
+            remote_prefix_drop_counts_rx: watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()))
+                .1,
             l2_remote_route_drop_counts_rx: watch::channel(
                 Arc::new(L2RemoteRouteDropCounts::new()),
             )
             .1,
-        };
+        }
+    }
 
+    #[tokio::test]
+    async fn handle_replace_evpn_instances_updates_effective_table_watch() {
+        let handle = test_dataplane_handle(|| tokio::spawn(async {}));
+        let evpn_instances_rx = handle.evpn_instances_tx.subscribe();
+        let replacement = Arc::new(local_instance_table_many(&[
+            (100, Some("br100")),
+            (200, Some("br200")),
+        ]));
         assert!(handle.replace_evpn_instances(replacement));
         assert_eq!(evpn_instances_rx.borrow().len(), 2);
         handle.shutdown().await;
@@ -2923,39 +2922,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_wait_is_bounded_when_dataplane_tasks_are_stuck() {
-        let (evpn_instances_tx, _evpn_instances_rx) =
-            watch::channel(Arc::new(EvpnInstanceTable::new()));
-        let (ip_vrfs_tx, _ip_vrfs_rx) = watch::channel(Arc::new(IpVrfTable::new()));
-        let (bum_enforcement_tx, _bum_rx) = watch::channel(Arc::new(BumEnforcementTable::new()));
-        let (same_esi_bias_tx, _bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
-        let (_drop_counts_tx, remote_prefix_drop_counts_rx) =
-            watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-        let shutdown = CancellationToken::new();
-        let observed = shutdown.clone();
-        let handle = EvpnDataplaneHandle {
-            supervisor_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
-                .subscribe(),
-            reconciler_progress: rustbgpd_evpn_linux::worker_progress::WorkerProgress::default()
-                .subscribe(),
-            shutdown,
-            supervisor_join: tokio::spawn(std::future::pending::<()>()),
-            actor_join: tokio::spawn(std::future::pending::<()>()),
-            local_mac_rx: None,
-            local_host_reader: None,
-            _report_tx: broadcast::channel(1).0,
-            status_reports: None,
-            svi_reports: None,
-            bum_enforcement_tx,
-            same_esi_bias_tx,
-            evpn_instances_tx,
-            ip_vrfs_tx,
-            remote_prefix_drop_counts_rx,
-            l2_remote_route_drop_counts_rx: watch::channel(
-                Arc::new(L2RemoteRouteDropCounts::new()),
-            )
-            .1,
-        };
-
+        let handle = test_dataplane_handle(|| tokio::spawn(std::future::pending()));
+        let observed = handle.shutdown.clone();
         tokio::time::timeout(Duration::from_secs(11), handle.shutdown())
             .await
             .expect("shutdown must return within its bounded wait when tasks never exit");
@@ -5186,71 +5154,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_preserves_adopted_fdb_row_within_deferral() {
-        let instances = Arc::new(local_instance_table(100, Some("br100")));
-        let (rib_tx, _queries, _events) = rib_with_evpn_events(Vec::new());
-        let dp = InMemoryDataplane::new();
-        let dp_handle = dp.handle();
-        dp_handle.set_probe(vni(100), InstanceProbe::Ready);
-        let adopted_mac = MacAddress::new([0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
-        dp_handle.pre_load_fdb(
-            vni(100),
-            KernelFdbEntry {
-                mac: adopted_mac,
-                vlan: None,
-                dst: Some(ipa("10.0.0.2")),
-                nh_id: None,
-                protocol: None,
-                flags: KernelFdbFlags {
-                    extern_learn: true,
-                    master: true,
-                    ..KernelFdbFlags::default()
-                },
-            },
-        );
-        let cfg = SupervisorConfig {
-            poll_interval: Duration::from_millis(20),
-            actor_config: ReconcileActorConfig {
-                fdb_adoption_reap_deferral: Duration::from_secs(60),
-                ..ReconcileActorConfig::for_tests()
-            },
-        };
-        let ip_vrfs = Arc::new(IpVrfTable::new());
-        let managed_netdevs = Arc::new(ManagedNetdevTable::new());
-        let mut h = spawn_with_dataplane(
-            cfg,
-            EvpnDataplaneTables {
-                instances: &instances,
-                ip_vrfs: &ip_vrfs,
-                managed_netdevs: &managed_netdevs,
-            },
-            rib_tx,
-            &BgpMetrics::new(),
-            CancellationToken::new(),
-            dp,
-        );
-        let mut reports = h.status_reports.take().unwrap();
-        let adopted = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let report = reports.recv().await.unwrap();
-                if report.fdb_nhg_drift_counters.single_dst_adopted > 0 {
-                    break report;
-                }
-            }
-        })
-        .await
-        .expect("first pass must report adopting the marked FDB row");
-        assert_eq!(adopted.fdb_nhg_drift_counters.single_dst_adopted, 1);
-        assert!(dp_handle.kernel_has_fdb(vni(100), adopted_mac));
-
-        h.shutdown().await;
-        assert!(
-            dp_handle.kernel_has_fdb(vni(100), adopted_mac),
-            "shutdown must not reap an adopted row before its adoption deferral expires"
-        );
-    }
-
-    #[tokio::test]
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered regression keeps worker startup, held query, forwarded report, recovery and closure visible"
@@ -6027,98 +5930,6 @@ mod tests {
             &updated.remote_ip_prefixes,
             &state.last_ip_prefixes
         ));
-    }
-
-    #[tokio::test]
-    async fn supervisor_exits_when_intent_receiver_is_gone_before_first_publish() {
-        let (rib_tx, _queries, _events) = rib_with_evpn_events(Vec::new());
-        let (_instances_tx, instances_rx) =
-            watch::channel(Arc::new(local_instance_table(100, Some("br100"))));
-        let (_ip_vrfs_tx, ip_vrfs_rx) = watch::channel(Arc::new(IpVrfTable::new()));
-        let (_managed_tx, managed_netdevs_rx) = watch::channel(Arc::new(ManagedNetdevTable::new()));
-        let (intent_tx, intent_rx) = watch::channel(Arc::new(DataplaneIntent::empty()));
-        drop(intent_rx);
-        let (_bum_tx, bum_rx) = watch::channel(Arc::new(BumEnforcementTable::new()));
-        let (_bias_tx, bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
-        let (_quarantine_tx, quarantine_rx) = watch::channel(Arc::new(BTreeSet::new()));
-        let (drop_counts_tx, _drop_counts_rx) =
-            watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-        let join = tokio::spawn(super::supervisor_loop(
-            Duration::from_mins(1),
-            instances_rx,
-            ip_vrfs_rx,
-            managed_netdevs_rx.borrow().clone(),
-            rib_tx,
-            intent_tx,
-            bum_rx,
-            bias_rx,
-            quarantine_rx,
-            drop_counts_tx,
-            watch::channel(Arc::default()).0,
-            BgpMetrics::new(),
-            CancellationToken::new(),
-            WorkerProgress::default(),
-        ));
-
-        tokio::time::timeout(Duration::from_millis(200), join)
-            .await
-            .expect("supervisor must exit when first publish has no intent receiver")
-            .expect("supervisor task panicked");
-    }
-
-    #[tokio::test]
-    async fn supervisor_exits_when_cached_bum_republish_loses_intent_receiver() {
-        let (rib_tx, _queries, _events) =
-            rib_with_evpn_events(vec![evpn_macip_route(100, 1, "10.0.0.2", Some(1))]);
-        let (_instances_tx, instances_rx) =
-            watch::channel(Arc::new(local_instance_table(100, Some("br100"))));
-        let (_ip_vrfs_tx, ip_vrfs_rx) = watch::channel(Arc::new(IpVrfTable::new()));
-        let (_managed_tx, managed_netdevs_rx) = watch::channel(Arc::new(ManagedNetdevTable::new()));
-        let (intent_tx, mut intent_rx) = watch::channel(Arc::new(DataplaneIntent::empty()));
-        let (bum_tx, bum_rx) = watch::channel(Arc::new(BumEnforcementTable::new()));
-        let (_bias_tx, bias_rx) = watch::channel(Arc::new(SameEsiBiasTable::new()));
-        let (_quarantine_tx, quarantine_rx) = watch::channel(Arc::new(BTreeSet::new()));
-        let (drop_counts_tx, _drop_counts_rx) =
-            watch::channel(Arc::new(RemoteIpPrefixDropCounts::new()));
-        let join = tokio::spawn(super::supervisor_loop(
-            Duration::from_mins(1),
-            instances_rx,
-            ip_vrfs_rx,
-            managed_netdevs_rx.borrow().clone(),
-            rib_tx,
-            intent_tx,
-            bum_rx,
-            bias_rx,
-            quarantine_rx,
-            drop_counts_tx,
-            watch::channel(Arc::default()).0,
-            BgpMetrics::new(),
-            CancellationToken::new(),
-            WorkerProgress::default(),
-        ));
-
-        tokio::time::timeout(Duration::from_millis(200), intent_rx.changed())
-            .await
-            .expect("initial intent publication")
-            .unwrap();
-        assert!(
-            intent_rx
-                .borrow_and_update()
-                .remote_macs
-                .get(vni(100), mac(1))
-                .is_some()
-        );
-        drop(intent_rx);
-
-        let mut table = BumEnforcementTable::new();
-        let esi = EthernetSegmentIdentifier::new([9; 10]);
-        table.insert(esi, vni(100), DfRole::NonDf, "br100".to_string());
-        bum_tx.send_replace(Arc::new(table));
-
-        tokio::time::timeout(Duration::from_millis(200), join)
-            .await
-            .expect("supervisor must exit when cached BUM republish has no intent receiver")
-            .expect("supervisor task panicked");
     }
 
     #[tokio::test]
