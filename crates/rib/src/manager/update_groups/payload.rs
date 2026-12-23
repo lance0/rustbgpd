@@ -1261,6 +1261,14 @@ pub(super) struct BatchedTransitionCounters {
     pub(super) deny_by_source: AddrMap<PeerId, FastMap<Option<PolicyLabel>, u64>>,
 }
 
+impl BatchedTransitionInventory {
+    /// Every path the destination denies, each a row of a member's record.
+    pub(in crate::manager) fn denied_paths(&self) -> usize {
+        let denied: u64 = self.counters.deny_totals.values().sum();
+        usize::try_from(denied).unwrap_or(usize::MAX)
+    }
+}
+
 impl BatchedTransitionCounters {
     pub(super) fn retire_with(&mut self, checkpoint: &mut impl FnMut(bool)) {
         for totals in [&mut self.permit_totals, &mut self.deny_totals] {
