@@ -1193,10 +1193,13 @@ mod tests {
         let third = dir.path().join("third");
         std::fs::write(&third, "external replacement").unwrap();
         std::fs::rename(third, &config).unwrap();
-        assert!(
+        // Final, unlike the retryable refusal of a directory still changing.
+        assert_eq!(
             SourceFileProtection::new(vec![config.clone()], Some(config))
                 .snapshot(Some(&target))
-                .is_err()
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
         );
         assert_eq!(
             std::fs::read_to_string(alias).unwrap(),
@@ -1337,5 +1340,145 @@ mod tests {
         assert_eq!(work.fixed_stats, 0);
         assert_eq!(work.directory_checks, 1);
         assert_eq!(work.reads, 0);
+    }
+
+    /// Two opens of one config file agree; another leaf, or the same path in
+    /// a replaced directory, is a different target.
+    #[test]
+    fn target_equality_needs_the_same_path_and_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let live = base.join("live");
+        let staged = base.join("staged");
+        for directory in [&live, &staged] {
+            std::fs::create_dir(directory).unwrap();
+            std::fs::write(directory.join("config.toml"), "accepted").unwrap();
+            std::fs::write(directory.join("other.toml"), "accepted").unwrap();
+        }
+        let open = |name: &str| SourceFileTarget::open(&live.join(name)).unwrap().1;
+        let target = open("config.toml");
+        assert_eq!(target, open("config.toml"));
+        assert_ne!(target, open("other.toml"));
+        std::fs::rename(&live, base.join("retired")).unwrap();
+        std::fs::rename(&staged, &live).unwrap();
+        assert_ne!(target, open("config.toml"));
+    }
+
+    /// A reload that opens a replaced config keeps the previous file refused
+    /// under any name; one that opens the same file adds nothing to protect.
+    #[test]
+    fn reload_inherits_protection_of_the_replaced_config() {
+        let (dir, prior, config) = fixture();
+        let (_, unchanged) = SourceFileTarget::open(&config).unwrap();
+        unchanged.inherit_superseded_from(&prior);
+        assert_eq!(unchanged.superseded.lock().unwrap().len(), 0);
+
+        let moved = dir.path().join("moved.rpol");
+        std::fs::rename(&config, &moved).unwrap();
+        std::fs::write(&config, "replacement").unwrap();
+        let (_, current) = SourceFileTarget::open(&config).unwrap();
+        let metadata = std::fs::metadata(&moved).unwrap();
+        let check = || {
+            SourceFileProtection::new(vec![config.clone()], Some(config.clone()))
+                .snapshot(Some(&current))
+                .unwrap()
+                .check_opened(&moved, &metadata)
+        };
+        check().expect("only the inherited history knows the moved file");
+        current.inherit_superseded_from(&prior);
+        assert!(check().is_err());
+    }
+
+    #[test]
+    fn resolve_accepts_a_missing_file_but_not_a_dangling_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let missing = base.join("not-yet-present.toml");
+        assert_eq!(SourceFileTarget::resolve(&missing).unwrap().path(), missing);
+        let link = base.join("dangling");
+        std::os::unix::fs::symlink(base.join("absent-target"), &link).unwrap();
+        assert!(SourceFileTarget::resolve(&link).is_err());
+    }
+
+    /// A target resolved without opening the file has no accepted inode to
+    /// compare, so the leaf's own type and location must be checked.
+    #[test]
+    fn verify_target_refuses_a_symlink_or_directory_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().canonicalize().unwrap().join("config.toml");
+        let target = SourceFileTarget::resolve(&config).unwrap();
+        std::fs::write(&config, "accepted").unwrap();
+        target.verify_target().unwrap();
+        let moved = dir.path().join("moved");
+        std::fs::rename(&config, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &config).unwrap();
+        assert!(target.verify_target().is_err());
+        std::fs::remove_file(&config).unwrap();
+        std::fs::create_dir(&config).unwrap();
+        assert!(target.verify_target().is_err());
+    }
+
+    /// Without a recorded identity, a protected file is still recognized
+    /// through a hard link by comparing the opened file with the path.
+    #[test]
+    fn hard_link_to_a_protected_file_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let protected = dir.path().join("credential.key");
+        let alias = dir.path().join("alias.rpol");
+        std::fs::write(&protected, "secret").unwrap();
+        std::fs::hard_link(&protected, &alias).unwrap();
+        let protection = SourceFileProtection::new(vec![protected], None);
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err()
+        );
+    }
+
+    /// A protected path whose parent became a regular file cannot be
+    /// inspected. With its identity recorded an unrelated read continues;
+    /// without one it fails closed.
+    #[test]
+    fn protected_path_below_a_file_needs_a_recorded_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let secrets = dir.path().join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).unwrap();
+        std::fs::rename(&secrets, dir.path().join("retired")).unwrap();
+        std::fs::write(&secrets, "file").unwrap();
+        let source = dir.path().join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let metadata = std::fs::metadata(&source).unwrap();
+
+        let unrecorded = SourceFileProtection::new(vec![credential.clone()], None);
+        assert!(unrecorded.check_opened(&source, &metadata).is_err());
+        unrecorded
+            .with_protected_identities(vec![(credential, identity)])
+            .check_opened(&source, &metadata)
+            .expect("an unrelated source must stay readable");
+    }
+
+    /// The descriptor walk follows no symlink, for the file or a directory
+    /// above it, and its descriptors do not leak into child processes.
+    #[test]
+    fn descriptor_walk_refuses_symlinks_and_closes_on_exec() {
+        use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let real = base.join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("file"), "x").unwrap();
+        std::os::unix::fs::symlink(&real, base.join("dir-link")).unwrap();
+        std::os::unix::fs::symlink(real.join("file"), base.join("file-link")).unwrap();
+        assert!(open_canonical(&base.join("file-link")).is_err());
+        assert!(open_canonical(&base.join("dir-link/file")).is_err());
+        let (file, directory) = open_canonical(&real.join("file")).unwrap();
+        for descriptor in [&file, &directory] {
+            let flags = fcntl(descriptor, FcntlArg::F_GETFD).unwrap();
+            assert!(FdFlag::from_bits_truncate(flags).contains(FdFlag::FD_CLOEXEC));
+        }
     }
 }

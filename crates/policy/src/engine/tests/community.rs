@@ -48,6 +48,25 @@ fn parse_community_match_invalid_type() {
 }
 
 #[test]
+fn parse_community_match_local_admin_boundaries() {
+    assert!(matches!(
+        parse_community_match("RT:65535:65536").unwrap(),
+        CommunityMatch::RouteTarget {
+            global: 65535,
+            local: 65536
+        }
+    ));
+    assert!(matches!(
+        parse_community_match("RT:65536:65535").unwrap(),
+        CommunityMatch::RouteTarget {
+            global: 65536,
+            local: 65535
+        }
+    ));
+    assert!(parse_community_match("RT:65536:65536").is_err());
+}
+
+#[test]
 fn parse_community_match_rejects_impossible_ipv4_local() {
     assert!(parse_community_match("RT:192.0.2.1:70000").is_err());
 }
