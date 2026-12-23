@@ -403,10 +403,17 @@ rollback requests no restart.
 
 A neighbor that stays stopped follows the restored
 `max_prefix_restart_seconds`. If the change had canceled its countdown, or
-had no interval, a new countdown starts at the rollback. None starts if the
-timed restart already failed, if an operator disabled the neighbor, or if it
-was waiting for an explicit enable before the change. Confirming the change
-keeps the trial limit and does not restart the neighbor.
+the neighbor was stopped under a different interval or none, a new countdown
+starts at the rollback. None starts if:
+
+- the timed restart already failed
+- the neighbor was waiting for an explicit enable before the change
+- an operator disabled it
+- a session-crash latch or a dampening capacity block holds it
+- the restored settings set `admin_down`, even if an operator had enabled
+  the neighbor
+
+Confirming the change keeps the trial limit and does not restart the neighbor.
 
 ### Administrative state
 

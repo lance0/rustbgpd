@@ -216,13 +216,20 @@ impl PeerManager {
             && let Ok(resolved) = self
                 .current_config
                 .resolve_unbound_interface_neighbor(neighbor)
-            && resolved.admin_down.is_none()
-            && breach.covered_by(ImportLimits::from(&resolved.transport_config))
-            && self.release_held_trial_limit(&name, breach.source)
         {
-            report.entry(format_args!(
-                "{name} stopped by rolled-back limit, waiting for a binding"
-            ));
+            if resolved.admin_down.is_none()
+                && breach.covered_by(ImportLimits::from(&resolved.transport_config))
+                && self.release_held_trial_limit(&name, breach.source)
+            {
+                report.entry(format_args!(
+                    "{name} stopped by rolled-back limit, waiting for a binding"
+                ));
+            } else if let Some(latch) = self
+                .held_latch(&name)
+                .filter(|latch| latch.source_session_id == breach.source)
+            {
+                report.stopped(&name, latch, format_args!(": an enable needs a binding"));
+            }
         }
         None
     }

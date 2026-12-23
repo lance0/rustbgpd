@@ -474,3 +474,40 @@ async fn an_operator_disable_during_the_abort_wins() {
         daemon.stop();
     }
 }
+
+/// A refused save restores the interval, so a stop of the trial follows the
+/// restored interval, as it does after an abort. The trial's must not stand.
+#[tokio::test]
+async fn a_refused_change_leaves_no_countdown_of_its_own_interval() {
+    for (restored, trial) in [(60, 86_400), (600, 60)] {
+        for confirm in ["limit", ""] {
+            let before = with_timer(limited(1, "shutdown"), restored);
+            let next = with_hold_time(with_timer(before.clone(), trial), 45);
+            let (f, _socket) = Box::pin(client(&before)).await;
+            let mut daemon = run(f);
+            let peers = daemon.peers.clone();
+            if confirm.is_empty() {
+                let refused = daemon
+                    .apply(&next, "", async {
+                        breach(&peers).await;
+                        false
+                    })
+                    .await;
+                assert!(refused.is_err());
+            } else {
+                daemon.apply(&next, confirm, async { true }).await.unwrap();
+                Box::pin(breach(&peers)).await;
+                Box::pin(daemon.abort(confirm)).await.unwrap();
+            }
+            let info = daemon.info().await;
+            assert_eq!(info.max_prefix_restart_seconds, Some(restored));
+            let left = info.max_prefix_restart_remaining_millis.unwrap();
+            let full = u64::from(restored) * 1000;
+            assert!(
+                left <= full && left + 10_000 > full,
+                "confirm {confirm:?}, trial {trial} s, restored {restored} s: {left} ms left"
+            );
+            daemon.stop();
+        }
+    }
+}
