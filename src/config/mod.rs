@@ -3553,6 +3553,13 @@ pub struct ConfigDiff {
     /// the families visible in a diff. Dataset content and the compiled
     /// TCP-AO rotation shape are known only at reload time.
     pub sighup_route: SighupReloadRoute,
+    /// Count the resets of a config transaction instead of a SIGHUP.
+    #[serde(skip)]
+    applied_by_transaction: bool,
+    /// Like `listener_inbound_auth_changed`, but set for a static neighbor
+    /// added or removed with its own key or selector as well.
+    #[serde(skip)]
+    listener_auth_roster_changed: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -3708,6 +3715,10 @@ pub struct EffectiveNeighborImpact {
     /// neighbor record).
     #[serde(skip)]
     pub is_dynamic_range: bool,
+    /// Whether a SIGHUP of the diff ends the session. It applies some
+    /// `session_reshape` impacts in place; a transaction applies none.
+    #[serde(skip)]
+    pub resets_session: bool,
     /// The interface of an interface-only neighbor (ADR-0142) whose bound
     /// peer this impact targets; `address` is then its label. Only policy
     /// chain moves are reported for it: a session change rebinds the peer
@@ -3723,6 +3734,7 @@ impl EffectiveNeighborImpact {
         prefix: String,
         reasons: Vec<String>,
         kind: EffectiveNeighborImpactKind,
+        resets_session: bool,
     ) -> Self {
         Self {
             address: prefix,
@@ -3730,6 +3742,7 @@ impl EffectiveNeighborImpact {
             reasons,
             kind,
             is_dynamic_range: true,
+            resets_session,
             interface_only: None,
         }
     }
@@ -3788,6 +3801,9 @@ pub struct NeighborChangeSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub interface: Option<String>,
     pub changes: Vec<FieldChange>,
+    /// Whether a SIGHUP of the diff ends the session.
+    #[serde(skip)]
+    pub resets_session: bool,
 }
 
 impl ConfigDiff {
@@ -3904,8 +3920,8 @@ impl ConfigDiff {
 
     /// Distinct config entries (static neighbors or dynamic ranges) whose
     /// live session(s) the classifiers say will reset when this diff is
-    /// applied: changed neighbors with at least one session-reset-class
-    /// field edit, plus inheritance-driven session-reshape impacts, plus
+    /// applied: changed neighbors that the reload replaces, plus
+    /// inheritance-driven impacts that end the session, plus
     /// rebound interface-only neighbors. Counts config entries, not live TCP
     /// sessions (a dynamic range counts once however many sessions it
     /// currently holds; an unbound interface-only neighbor counts too).
@@ -3914,13 +3930,19 @@ impl ConfigDiff {
             .neighbors
             .changed
             .iter()
-            .filter(|change| change.changes.iter().any(FieldChange::resets_session))
+            .filter(|change| self.applied_by_transaction || change.resets_session)
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
         entries.extend(
             self.effective_neighbor_impact
                 .iter()
-                .filter(|impact| !impact.kind.is_policy_chain())
+                .filter(|impact| {
+                    if self.applied_by_transaction {
+                        !impact.kind.is_policy_chain()
+                    } else {
+                        impact.resets_session
+                    }
+                })
                 .map(|impact| (impact.address.as_str(), impact.interface.as_deref())),
         );
         entries.extend(
@@ -3929,6 +3951,13 @@ impl ConfigDiff {
                 .map(|label| (label.as_str(), None)),
         );
         entries.len()
+    }
+
+    /// Count the resets of a config transaction instead of a SIGHUP: it
+    /// rebuilds every changed neighbor, whatever the field, and rebuilds or
+    /// resets every inherited change that is not a pure policy move.
+    pub fn expect_transaction_resets(&mut self) {
+        self.applied_by_transaction = true;
     }
 }
 
@@ -5364,6 +5393,12 @@ pub fn classify_config_transaction_v1(diff: &ConfigDiff) -> ConfigTransactionSec
             .unsupported_sections
             .push("neighbor / peer-group BFD (apply via SIGHUP reload)".to_string());
     }
+    // The executors refuse it: only SIGHUP updates the running listener.
+    if diff.listener_auth_roster_changed {
+        class
+            .unsupported_sections
+            .push("listener MD5/GTSM authentication (apply via SIGHUP reload)".to_string());
+    }
     if diff.dynamic_range_bfd_member_changed {
         class
             .unsupported_sections
@@ -6250,10 +6285,14 @@ pub fn diff_config_with(
             .filter_map(|n| {
                 old_map
                     .get(&(n.address.as_str(), n.interface.as_deref()))
-                    .map(|old_n| NeighborChangeSummary {
-                        address: n.address.clone(),
-                        interface: n.interface.clone(),
-                        changes: describe_neighbor_changes(old_n, n),
+                    .map(|old_n| {
+                        let changes = describe_neighbor_changes(old_n, n);
+                        NeighborChangeSummary {
+                            address: n.address.clone(),
+                            interface: n.interface.clone(),
+                            resets_session: changes.iter().any(FieldChange::resets_session),
+                            changes,
+                        }
                     })
             })
             .collect(),
@@ -6301,14 +6340,16 @@ pub fn diff_config_with(
         EvpnRuntimeChangeClass::RestartRequired
     };
 
-    let listener_inbound_auth_changed = match (
+    let (listener_inbound_auth_changed, listener_auth_roster_changed) = match (
         listener_inbound_auth_inventory(old),
         listener_inbound_auth_inventory(&reload_new),
     ) {
-        (Ok(old_inventory), Ok(new_inventory)) => {
-            listener_inbound_auth_edited(&old_inventory, &new_inventory)
-        }
-        _ => false,
+        (Ok(old_inventory), Ok(new_inventory)) => (
+            listener_inbound_auth_edited(&old_inventory, &new_inventory),
+            listener_inbound_auth_bearing(&old_inventory)
+                != listener_inbound_auth_bearing(&new_inventory),
+        ),
+        _ => (false, false),
     };
     // Interface-only reporting follows SIGHUP's daemon-global pins as well:
     // a restart-only global edit (`asn`, `router_id`, the RFC 8212 tuple)
@@ -6391,6 +6432,8 @@ pub fn diff_config_with(
         managed_svd_binding_changes,
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
+        applied_by_transaction: false,
+        listener_auth_roster_changed,
     };
     diff.sighup_route = match &diff.reload_validation_error {
         Some(error) => SighupReloadRoute::Rejected {
@@ -6399,10 +6442,58 @@ pub fn diff_config_with(
         None => reject_unappliable_sequential_reload(
             classify_sighup_reload(SighupReloadFamilies::from_diff(&diff)),
             old,
-            new,
+            &reload_new,
         ),
     };
+    match &diff.sighup_route {
+        SighupReloadRoute::Generation => {
+            expect_generation_neighbor_resets(&mut diff, old, &reload_new);
+        }
+        SighupReloadRoute::Sequential { .. } => {
+            expect_sequential_group_resets(&mut diff, old, &reload_new);
+        }
+        SighupReloadRoute::Rejected { .. } => {}
+    }
     diff
+}
+
+/// The generation route replaces a changed neighbor only when its resolved
+/// session differs, for example not when it spells out an inherited value.
+fn expect_generation_neighbor_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    fn by_key(config: &Config) -> HashMap<(&str, Option<&str>), &Neighbor> {
+        let neighbors = config.neighbors.iter();
+        neighbors.map(|n| (neighbor_key(n), n)).collect()
+    }
+    let (before, after) = (by_key(old), by_key(new));
+    let (mut old_stores, mut new_stores) = (ChunkedSetStore::default(), ChunkedSetStore::default());
+    for change in &mut diff.neighbors.changed {
+        let key = (change.address.as_str(), change.interface.as_deref());
+        if let (Some(prior), Some(next)) = (before.get(&key), after.get(&key))
+            && let Ok(prior) = old.resolve_neighbor_for_comparison(prior, old_stores.next_store())
+            && let Ok(next) = new.resolve_neighbor_for_comparison(next, new_stores.next_store())
+        {
+            change.resets_session =
+                resolved_session_change(&prior, &next) == Some(ReloadPeerActionKind::Replace);
+        }
+    }
+}
+
+/// The sequential route applies a group edit to its running members as a
+/// whole: in place, or by rebuilding even those that override every field.
+fn expect_sequential_group_resets(diff: &mut ConfigDiff, old: &Config, new: &Config) {
+    let groups: HashMap<_, _> = (old.neighbors.iter())
+        .map(|neighbor| (neighbor_key(neighbor), neighbor.peer_group.as_ref()))
+        .collect();
+    let changed = &diff.peer_groups.changed;
+    for impact in &mut diff.effective_neighbor_impact {
+        let key = (impact.address.as_str(), impact.interface.as_deref());
+        if let Some(Some(name)) = groups.get(&key)
+            && changed.binary_search(name).is_ok()
+        {
+            impact.resets_session =
+                !peer_group_change_hot_applicable(&old.peer_groups[*name], &new.peer_groups[*name]);
+        }
+    }
 }
 
 /// ADR-0140 core isolation is part of the EVPN runtime commit.
@@ -7690,18 +7781,20 @@ fn compute_effective_neighbor_impact(
         }
 
         if !reasons.is_empty() {
-            let kind =
-                if (import_moved || export_moved) && !transport_changed && !peer_group_reassigned {
-                    EffectiveNeighborImpactKind::PolicyChain
-                } else {
-                    EffectiveNeighborImpactKind::SessionReshape
-                };
+            let kind = effective_impact_kind(
+                import_moved || export_moved,
+                transport_changed || peer_group_reassigned,
+                &old_resolved,
+                &new_resolved,
+            );
             out.push(EffectiveNeighborImpact {
                 address: old_neighbor.address.clone(),
                 interface: old_neighbor.interface.clone(),
                 reasons,
                 kind,
                 is_dynamic_range: false,
+                resets_session: resolved_session_change(&old_resolved, &new_resolved)
+                    == Some(ReloadPeerActionKind::Replace),
                 interface_only: None,
             });
         }
@@ -7712,6 +7805,26 @@ fn compute_effective_neighbor_impact(
 
     out.sort_by(|a, b| a.address.cmp(&b.address));
     out
+}
+
+/// The live-policy executor installs chains only, so any other change needs a
+/// reshape, including the settings the peer manager keeps outside the
+/// transport config.
+fn effective_impact_kind(
+    chains_moved: bool,
+    session_changed: bool,
+    old: &ResolvedNeighbor,
+    new: &ResolvedNeighbor,
+) -> EffectiveNeighborImpactKind {
+    if chains_moved
+        && !session_changed
+        && old.admin_down == new.admin_down
+        && old.max_prefix_restart_seconds == new.max_prefix_restart_seconds
+    {
+        EffectiveNeighborImpactKind::PolicyChain
+    } else {
+        EffectiveNeighborImpactKind::SessionReshape
+    }
 }
 
 /// ADR-0142: interface-only neighbors kept by the candidate whose resolved
@@ -7748,6 +7861,7 @@ fn interface_only_policy_impact(old: &Config, new: &Config) -> Vec<EffectiveNeig
                 reasons,
                 kind: EffectiveNeighborImpactKind::PolicyChain,
                 is_dynamic_range: false,
+                resets_session: false,
                 interface_only: Some(interface.to_owned()),
             })
         })
@@ -7936,16 +8050,24 @@ fn dynamic_range_effective_impact(
         }
 
         if !reasons.is_empty() {
-            let kind =
-                if (import_moved || export_moved) && !transport_changed && !peer_group_reassigned {
-                    EffectiveNeighborImpactKind::PolicyChain
-                } else {
-                    EffectiveNeighborImpactKind::SessionReshape
-                };
+            let kind = effective_impact_kind(
+                import_moved || export_moved,
+                transport_changed || peer_group_reassigned,
+                &old_resolved,
+                &new_resolved,
+            );
+            // Accepted members keep their session until they reconnect, except
+            // for the purge of a changed ingress discard list.
+            let purged = !peer_group_reassigned
+                && normalized_discard_path_attributes(old_group.discard_path_attributes.as_ref())
+                    != normalized_discard_path_attributes(
+                        new_group.discard_path_attributes.as_ref(),
+                    );
             out.push(EffectiveNeighborImpact::dynamic_range(
                 old_range.prefix.clone(),
                 reasons,
                 kind,
+                purged,
             ));
         }
     }
@@ -8010,6 +8132,9 @@ pub fn describe_peer_group_changes(
     cmp_field!(hold_time);
     cmp_field!(min_hold_time);
     cmp_field!(send_hold_time);
+    cmp_field!(slow_peer_threshold_pct);
+    cmp_field!(slow_peer_duration);
+    cmp_field!(slow_peer_isolation);
     cmp_field!(fast_external_failover);
     cmp_field!(max_prefixes);
     cmp_field!(max_prefixes_ipv4_unicast);
@@ -8210,7 +8335,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
 /// Names of the config-file-only fields (see
 /// [`copy_peer_group_file_only_fields`]) that differ between `old` and
 /// `new`. The copy is the only classification, so every field it covers is
-/// compared, including those `describe_peer_group_changes` leaves out.
+/// compared, including any `describe_peer_group_changes` leaves out.
 fn peer_group_file_only_differences(old: &PeerGroupConfig, new: &PeerGroupConfig) -> Vec<String> {
     let mut kept = new.clone();
     copy_peer_group_file_only_fields(&mut kept, old);
@@ -8329,6 +8454,74 @@ fn group_or_empty<'a>(
         .unwrap_or(empty)
 }
 
+/// Policy edits that may move the import chain of any peer.
+fn shared_import_inputs_changed(diff: &PolicyDiff) -> bool {
+    diff.import_chain_changed
+        || diff.rpol_changed
+        || diff.datasets_changed
+        || !diff.neighbor_sets_changed.is_empty()
+}
+
+/// Whether the sequential route would run a new import policy on a session that
+/// still normalizes and checks its routes by its old settings. The catalog,
+/// group and neighbor steps run in that order, and a record that changes both
+/// rebuilds its session once. A `shared` policy edit counts for every session;
+/// a group's own policy and settings only where the neighbor sets none.
+fn inbound_checks_follow_policy(
+    old: &Config,
+    new: &Config,
+    shared: bool,
+    changed: impl Fn(&String) -> bool,
+) -> bool {
+    let empty = PeerGroupConfig::default();
+    // The values a session runs, as `resolve_neighbor` picks them. An accepted
+    // dynamic member has no record of its own.
+    let checks = |neighbor: Option<&Neighbor>, group: &PeerGroupConfig| {
+        let discard = (neighbor.and_then(|n| n.discard_path_attributes.as_ref()))
+            .or(group.discard_path_attributes.as_ref());
+        let accept_origin = (neighbor.and_then(|n| n.accept_origin_validation_state))
+            .or(group.accept_origin_validation_state);
+        let ownership = (neighbor.and_then(|n| n.next_hop_ownership)).or(group.next_hop_ownership);
+        (
+            normalized_discard_path_attributes(discard).cloned(),
+            accept_origin.unwrap_or(false),
+            ownership,
+        )
+    };
+    // An accepted dynamic member can outlive its range, so a group that no
+    // static neighbor uses may still have some.
+    let dynamic_early = old.peer_groups.iter().any(|(name, prior)| {
+        (shared || prior.import_policy_chain.iter().any(&changed))
+            && (new.peer_groups.get(name))
+                .is_some_and(|next| checks(None, prior) != checks(None, next))
+            && ((old.dynamic_neighbors.iter()).any(|range| range.peer_group == *name)
+                || !(old.neighbors.iter()).any(|n| n.peer_group.as_ref() == Some(name)))
+    });
+    let next_by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
+    dynamic_early
+        || old.neighbors.iter().any(|prior| {
+            let before = group_or_empty(old, prior, &empty);
+            // Removed groups go last, after the neighbor step.
+            let staged = (prior.peer_group.as_ref())
+                .and_then(|name| new.peer_groups.get(name))
+                .unwrap_or(before);
+            let inherits = prior.import_policy_chain.is_empty() && prior.import_policy.is_empty();
+            let catalog = shared
+                || prior.import_policy_chain.iter().any(&changed)
+                || (inherits && before.import_policy_chain.iter().any(&changed));
+            let group = inherits
+                && (before.import_policy != staged.import_policy
+                    || before.import_policy_chain != staged.import_policy_chain);
+            // A leaving neighbor still runs through the group step.
+            let at_group = checks(Some(prior), staged);
+            (catalog && checks(Some(prior), before) != at_group)
+                || ((catalog || group)
+                    && next_by_key.get(&neighbor_key(prior)).is_some_and(|next| {
+                        at_group != checks(Some(next), group_or_empty(new, next, &empty))
+                    }))
+        })
+}
+
 /// Sequential reload publishes the catalog, groups and neighbors in separate
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
@@ -8340,11 +8533,15 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
     // A catalog edit can move an import chain before the group or neighbor
     // step. An export-only named definition does not affect admission.
     let changed = |name: &String| diff.definitions_changed.binary_search(name).is_ok();
-    let mut imports = diff.import_chain_changed
-        || diff.rpol_changed
-        || diff.datasets_changed
-        || !diff.neighbor_sets_changed.is_empty()
-        || old.policy.import_chain.iter().any(changed);
+    let shared = shared_import_inputs_changed(&diff) || old.policy.import_chain.iter().any(changed);
+    // A leaving neighbor runs through the catalog and group steps as well.
+    let mut imports = shared
+        || (old.neighbors.iter())
+            .flat_map(|neighbor| &neighbor.import_policy_chain)
+            .any(changed);
+    if inbound_checks_follow_policy(old, new, shared, changed) {
+        return Some("inbound route checks");
+    }
     let mut limits = false;
     // Neighbor and PeerGroupConfig share these fields in the schema. An
     // absent record has no explicit overrides or policy attachments.
@@ -8491,10 +8688,9 @@ pub fn reject_unappliable_sequential_reload(
 ///
 /// The peer-group sibling of [`neighbor_change_hot_applicable`], and
 /// conservative on exactly the same edges: an empty change list (a
-/// runtime-relevant field `describe_peer_group_changes` doesn't cover,
-/// e.g. the `slow_peer_*` trio) and any field whose impact class is
-/// unknown or non-`HotApplied` both return `false`, keeping the reshape
-/// path as the fallback.
+/// runtime-relevant field `describe_peer_group_changes` doesn't cover)
+/// and any field whose impact class is unknown or non-`HotApplied` both
+/// return `false`, keeping the reshape path as the fallback.
 pub fn peer_group_change_hot_applicable(old: &PeerGroupConfig, new: &PeerGroupConfig) -> bool {
     let changes = describe_peer_group_changes(old, new);
     !changes.is_empty()

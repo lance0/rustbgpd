@@ -127,10 +127,15 @@ peer_group = "edge"
     let initial = toml::to_string_pretty(&mgr.current_config).unwrap();
     let candidate = initial.replace("hold_time = 90", "hold_time = 180");
     assert_ne!(candidate, initial);
+    let in_place = initial.replace(
+        "interface = \"lo\"",
+        "interface = \"lo\"\nmax_prefixes = 1000",
+    );
+    assert_ne!(in_place, initial);
     let (rib_tx, mut rib_rx) = mpsc::channel(4);
     mgr.rib_tx = rib_tx;
     let responder = tokio::spawn(async move {
-        for _ in 0..2 {
+        for _ in 0..3 {
             let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await else {
                 panic!("transaction plan snapshot query missing");
             };
@@ -154,6 +159,13 @@ peer_group = "edge"
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable,
         "{changed:?}"
     );
+    // A reload applies this limit in place; the transaction rebuilds.
+    let rebuilt = mgr
+        .plan_config_transaction(&in_place, None, true)
+        .await
+        .unwrap();
+    let diff: serde_json::Value = serde_json::from_str(&rebuilt.diff.diff_json).unwrap();
+    assert_eq!(diff["summary"]["sessions_will_reset"], 1, "{rebuilt:?}");
     responder.await.unwrap();
 }
 

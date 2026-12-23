@@ -684,11 +684,343 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
             .iter()
             .any(|reason| reason.contains("inbound prefix limits"))
     );
+    let import = policy.replace(
+        "[policy.definitions.members-in]\ndefault_action = \"permit\"",
+        "[policy.definitions.members-in]\ndefault_action = \"deny\"",
+    );
+    for edit in [
+        (|peer| peer.discard_path_attributes = Some([8].into())) as fn(&mut Neighbor),
+        |peer| peer.accept_origin_validation_state = Some(true),
+        |peer| peer.next_hop_ownership = Some(crate::config::NextHopOwnershipConfig::StrictPeer),
+    ] {
+        let conflict = |toml: &str| {
+            let mut next = rs(toml);
+            edit(&mut next.neighbors[0]);
+            sequential_policy_conflict(&prior, &next)
+        };
+        assert_eq!(conflict(&policy), None, "an export policy edit");
+        assert_eq!(conflict(&import), Some("inbound route checks"));
+    }
     let timer = policy.replace("hold_time = 90", "hold_time = 60");
     assert!(matches!(
         route(&timer),
         SighupReloadRoute::Sequential { .. }
     ));
+}
+
+/// Only a session that a catalog or group step gives a new import policy ahead
+/// of its new inbound settings blocks the reload. A record that changes both
+/// rebuilds its session once.
+#[test]
+fn sequential_inbound_checks_follow_only_an_earlier_policy_step() {
+    let prior = rs(&format!("{RS_TOML}\n[peer_groups.other]\nhold_time = 90\n"));
+    let blocks = |edit: &dyn Fn(&mut Config)| {
+        let mut next = prior.clone();
+        edit(&mut next);
+        sequential_policy_conflict(&prior, &next) == Some("inbound route checks")
+    };
+    let chain = || vec!["members-in".to_owned()];
+    let discard = |config: &mut Config, member: usize| {
+        config.neighbors[member].discard_path_attributes = Some([8].into());
+    };
+    let deny = |config: &mut Config| {
+        let policy = config.policy.definitions.get_mut("members-in").unwrap();
+        policy.default_action = "deny".into();
+    };
+    let group = |config: &mut Config, name: &str, edit: fn(&mut PeerGroupConfig)| {
+        edit(config.peer_groups.get_mut(name).unwrap());
+    };
+    // One rebuild: the neighbor's own record, or one group definition.
+    assert!(!blocks(&|next| {
+        discard(next, 2);
+        next.neighbors[2].import_policy_chain = chain();
+    }));
+    assert!(!blocks(&|next| {
+        group(next, "members", |group| {
+            group.import_policy_chain.clear();
+            group.discard_path_attributes = Some([8].into());
+        });
+    }));
+    // The policy that moves is not the one this neighbor runs.
+    assert!(!blocks(&|next| {
+        discard(next, 2);
+        deny(next);
+        group(next, "members", |group| group.import_policy_chain.clear());
+        next.neighbors[0].import_policy_chain = chain();
+    }));
+    // The catalog or group step moves the policy of the old session.
+    assert!(blocks(&|next| {
+        discard(next, 0);
+        deny(next);
+    }));
+    assert!(blocks(&|next| {
+        discard(next, 0);
+        group(next, "members", |group| group.import_policy_chain.clear());
+    }));
+    assert!(blocks(&|next| {
+        deny(next);
+        group(next, "members", |group| {
+            group.discard_path_attributes = Some([8].into());
+        });
+    }));
+    // A reassignment brings the new group's settings with the neighbor step.
+    assert!(blocks(&|next| {
+        deny(next);
+        group(next, "other", |group| {
+            group.discard_path_attributes = Some([8].into());
+        });
+        next.neighbors[0].peer_group = Some("other".into());
+    }));
+    // So does a neighbor that leaves: it runs until the neighbor step.
+    let departing = |next: &mut Config| {
+        next.neighbors.remove(2);
+        next.policy
+            .definitions
+            .get_mut("unused")
+            .unwrap()
+            .default_action = "deny".into();
+    };
+    let mut leaver = prior.clone();
+    let unused = leaver.policy.definitions["members-in"].clone();
+    leaver.policy.definitions.insert("unused".into(), unused);
+    leaver.neighbors[2].import_policy_chain = vec!["unused".into()];
+    leaver.neighbors[2].peer_group = Some("other".into());
+    for (edit, conflict) in [
+        ((|_| {}) as fn(&mut PeerGroupConfig), None),
+        (
+            |group| group.discard_path_attributes = Some([8].into()),
+            Some("inbound route checks"),
+        ),
+        (
+            |group| group.max_prefixes = Some(9),
+            Some("inbound prefix limits"),
+        ),
+    ] {
+        let mut next = leaver.clone();
+        departing(&mut next);
+        group(&mut next, "other", edit);
+        assert_eq!(sequential_policy_conflict(&leaver, &next), conflict);
+    }
+    // A shared edit may reach every neighbor.
+    assert!(blocks(&|next| {
+        discard(next, 2);
+        next.policy.import_chain = chain();
+    }));
+}
+
+/// A group policy that the neighbor's own chain or inline policy overrides is
+/// not the one its session runs, whether the catalog or the group step moves it.
+#[test]
+fn sequential_inbound_checks_skip_an_overridden_group() {
+    let prior = rs(RS_TOML);
+    let discard = |config: &mut Config, member: usize| {
+        config.neighbors[member].discard_path_attributes = Some([8].into());
+    };
+    let deny = |config: &mut Config| {
+        let policy = config.policy.definitions.get_mut("members-in").unwrap();
+        policy.default_action = "deny".into();
+    };
+    let inline = parse(
+        &RS_TOML.replace(
+            "remote_asn = 65002",
+            "remote_asn = 65002\nimport_policy = [{ action = \"deny\", prefix = \"0.0.0.0/0\", le = 32 }]",
+        ),
+    )
+    .unwrap()
+    .neighbors[0]
+        .import_policy
+        .clone();
+    let own_policy = |chain: bool| {
+        let mut prior = prior.clone();
+        if chain {
+            let kept = prior.policy.definitions["members-in"].clone();
+            prior.policy.definitions.insert("own".into(), kept);
+            prior.neighbors[0].import_policy_chain = vec!["own".into()];
+        } else {
+            prior.neighbors[0].import_policy.clone_from(&inline);
+        }
+        prior
+    };
+    for prior in [own_policy(true), own_policy(false)] {
+        for edit in [deny as fn(&mut Config), |next| {
+            let members = next.peer_groups.get_mut("members").unwrap();
+            members.import_policy_chain.clear();
+        }] {
+            let mut next = prior.clone();
+            edit(&mut next);
+            discard(&mut next, 0);
+            assert_eq!(sequential_policy_conflict(&prior, &next), None);
+            // The other member runs the group's policy.
+            discard(&mut next, 1);
+            assert_eq!(
+                sequential_policy_conflict(&prior, &next),
+                Some("inbound route checks")
+            );
+        }
+    }
+    // The neighbor's own setting likewise overrides that of a new group.
+    let mut own_setting = prior.clone();
+    let mut other = own_setting.peer_groups["members"].clone();
+    other.import_policy_chain.clear();
+    own_setting.peer_groups.insert("other".into(), other);
+    discard(&mut own_setting, 0);
+    let mut next = own_setting.clone();
+    deny(&mut next);
+    let other = next.peer_groups.get_mut("other").unwrap();
+    other.discard_path_attributes = Some([9].into());
+    next.neighbors[0].peer_group = Some("other".into());
+    assert_eq!(sequential_policy_conflict(&own_setting, &next), None);
+    // Spelling out a default changes nothing.
+    let mut next = prior.clone();
+    deny(&mut next);
+    next.neighbors[0].accept_origin_validation_state = Some(false);
+    next.neighbors[0].discard_path_attributes = Some([].into());
+    assert_eq!(sequential_policy_conflict(&prior, &next), None);
+    // Neither does an edit of a group whose only member overrides it. Accepted
+    // dynamic members run the group's values, and may outlive their range.
+    let mut members = prior.clone();
+    members.neighbors[0].import_policy.clone_from(&inline);
+    members.neighbors[0].discard_path_attributes = Some([9].into());
+    members.neighbors[1].peer_group = None;
+    let mut ranged = members.clone();
+    let range = "[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n";
+    ranged.dynamic_neighbors = rs(&format!("{RS_TOML}\n{range}")).dynamic_neighbors;
+    let mut memberless = members.clone();
+    memberless.neighbors[0].peer_group = None;
+    let conflict = Some("inbound route checks");
+    for (prior, expected) in [(members, None), (ranged, conflict), (memberless, conflict)] {
+        let mut next = prior.clone();
+        deny(&mut next);
+        let group = next.peer_groups.get_mut("members").unwrap();
+        group.discard_path_attributes = Some([8].into());
+        assert_eq!(sequential_policy_conflict(&prior, &next), expected);
+    }
+}
+
+/// A reload applies a neighbor's own limit in place. A transaction rebuilds
+/// every changed neighbor, whatever the field.
+#[test]
+fn a_transaction_counts_each_changed_neighbor_as_a_reset() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.clone();
+    next.neighbors[2].max_prefixes = Some(77);
+    let mut diff = diff_config(&prior, &next);
+    assert!(!diff.neighbors.changed[0].changes[0].resets_session());
+    assert_eq!(diff.session_reset_entries(), 0);
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
+    assert!(!diff.neighbors.changed[0].changes[0].resets_session());
+}
+
+/// A reload keeps the session of a neighbor whose edit resolves to the values
+/// it runs, so the reset count leaves it out.
+#[test]
+fn an_edit_that_resolves_to_the_same_session_is_not_a_reset() {
+    let prior = rs(RS_TOML);
+    let own = |line: &str| format!("remote_asn = 65002\n{line}");
+    for (edit, resets) in [
+        (own("hold_time = 90"), 0),
+        (own("discard_path_attributes = []"), 0),
+        (own("hold_time = 30"), 1),
+    ] {
+        let next = rs(&RS_TOML.replace("remote_asn = 65002", &edit));
+        let diff = diff_config(&prior, &next);
+        assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+        assert_eq!(diff.neighbors.changed.len(), 1);
+        let replaced = plan_reload_peer_actions(&prior, &next)
+            .unwrap()
+            .iter()
+            .filter(|action| action.kind == ReloadPeerActionKind::Replace)
+            .count();
+        assert_eq!((diff.session_reset_entries(), replaced), (resets, resets));
+    }
+}
+
+/// The static-neighbor executor refuses to add, delete or edit a neighbor with
+/// inbound authentication, so its plan must not be committable.
+#[test]
+fn a_transaction_plan_rejects_a_neighbor_with_listener_authentication() {
+    let neighbor = |auth: &str| {
+        rs(&format!(
+            "{RS_TOML}\n[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\n{auth}\n"
+        ))
+    };
+    let (absent, plain) = (rs(RS_TOML), neighbor(""));
+    let classify =
+        |old: &Config, new: &Config| classify_config_transaction_v1(&diff_config(old, new));
+    assert!(classify(&absent, &plain).is_committable());
+    assert!(classify(&plain, &absent).is_committable());
+    for auth in ["md5_password = \"secret\"", "ttl_security = true"] {
+        let secured = neighbor(auth);
+        for (old, new) in [
+            (&absent, &secured),
+            (&secured, &absent),
+            (&plain, &secured),
+            (&secured, &plain),
+        ] {
+            assert_eq!(
+                classify(old, new).unsupported_sections,
+                ["listener MD5/GTSM authentication (apply via SIGHUP reload)"]
+            );
+        }
+    }
+}
+
+/// The reset count of a group edit follows what the reload does: a member that
+/// overrides the changed field, a purely in-place edit and accepted dynamic
+/// members keep their sessions. A transaction rebuilds or resets them all.
+#[test]
+fn group_edit_counts_the_sessions_that_reset() {
+    let base = format!(
+        "{}\n[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n",
+        RS_TOML
+            .replace("max_prefixes", "route_server_client = true\nmax_prefixes")
+            .replace(
+                "remote_asn = 65002",
+                "remote_asn = 65002\nslow_peer_duration = 23\nmin_hold_time = 10",
+            )
+    );
+    let prior = rs(&base);
+    let count = |fields: &str, auth: &str| {
+        let limit = format!("max_prefixes = 900\n{fields}");
+        let next = rs(&base
+            .replace("max_prefixes = 1000", &limit)
+            .replace("remote_asn = 65004", &format!("remote_asn = 65004\n{auth}")));
+        let mut diff = diff_config(&prior, &next);
+        let resets = |diff: &ConfigDiff| {
+            config_diff_json_value(diff)["summary"]["sessions_will_reset"].clone()
+        };
+        let reload = resets(&diff);
+        if auth.is_empty() {
+            assert_eq!(diff.sighup_route, SighupReloadRoute::Generation);
+            let actions = plan_reload_peer_actions(&prior, &next).unwrap();
+            let replaced = (actions.iter())
+                .filter(|action| action.kind == ReloadPeerActionKind::Replace)
+                .count();
+            let purged = usize::from(fields.contains("discard"));
+            assert_eq!(reload, replaced + purged, "{}", format_config_diff(&diff));
+        } else {
+            assert!(matches!(
+                diff.sighup_route,
+                SighupReloadRoute::Sequential { .. }
+            ));
+        }
+        diff.expect_transaction_resets();
+        (reload, resets(&diff))
+    };
+    assert_eq!(count("", ""), (0.into(), 3.into()));
+    assert_eq!(count("slow_peer_duration = 73", ""), (1.into(), 3.into()));
+    assert_eq!(count("min_hold_time = 30", ""), (1.into(), 3.into()));
+    assert_eq!(
+        count("discard_path_attributes = [8]", ""),
+        (3.into(), 3.into())
+    );
+    // The authentication edit resets its own neighbor. On that route a group
+    // edit rebuilds every static member, or none, also one that overrides the
+    // changed field.
+    let auth = "ttl_security = true";
+    assert_eq!(count("", auth), (1.into(), 4.into()));
+    assert_eq!(count("min_hold_time = 30", auth), (3.into(), 4.into()));
 }
 
 #[test]
@@ -930,9 +1262,8 @@ fn diff_rejects_sequential_candidate_adding_group_with_file_only_fields() {
     ));
 }
 
-/// `describe_peer_group_changes` leaves the slow-peer knobs out, so the
-/// sequential check must not depend on it: a candidate that changes only a
-/// slow-peer field is still rejected and the field is named. So is a group
+/// A sequential candidate that changes only one config-file-only field, such
+/// as a slow-peer knob, is rejected and the field is named. So is a group
 /// `admin_down`: no sequential group step disables a member.
 #[test]
 fn diff_rejects_sequential_candidate_changing_only_one_file_only_field() {
