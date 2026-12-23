@@ -1725,7 +1725,7 @@ pub(super) fn counter_value(
         .map(|(_, value)| value)
 }
 
-fn add_path_receive_attempts(session: &PeerSession, family: &str, action: &str) -> f64 {
+pub(super) fn add_path_receive_attempts(session: &PeerSession, family: &str, action: &str) -> f64 {
     counter_samples(
         &session.metrics,
         "bgp_add_path_receive_limit_attempts_total",

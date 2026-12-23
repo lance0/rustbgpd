@@ -2623,9 +2623,8 @@ impl PeerSession {
         let mut path_admission =
             self.path_receive_admission(rejected_unicast.iter().map(|&(prefix, _)| prefix));
         if let Some(admission) = path_admission.as_mut() {
-            rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
         }
         let withheld =
             self.withdraw_rejected_unicast(&mut loop_withdrawn, rejected_unicast.iter().copied());
@@ -4801,15 +4800,12 @@ impl PeerSession {
                 .chain(announced.iter().map(|route| route.prefix)),
         );
         if let Some(admission) = path_admission.as_mut() {
-            otc_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            ownership_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            denied_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            otc_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            ownership_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            denied_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
             rejected_retained
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
@@ -4951,19 +4947,12 @@ impl PeerSession {
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
-                    *retain = retain.and_then(|(reach, verdict)| {
-                        let verdict = if limit_withheld.contains(key) {
-                            RetainedVerdict::Withheld
-                        } else if !capped.contains(key) {
-                            return None;
-                        } else if verdict == RetainedVerdict::Accepted {
-                            RetainedVerdict::Capped
-                        } else {
-                            // Refused as well, which no room changes.
-                            verdict
-                        };
-                        Some((reach, verdict))
-                    });
+                    let verdict = if limit_withheld.contains(key) {
+                        Some(RetainedVerdict::Withheld)
+                    } else {
+                        capped.contains(key).then_some(RetainedVerdict::Capped)
+                    };
+                    *retain = retain.and_then(|(reach, _)| Some((reach, verdict?)));
                 }
             }
             // Local replay only replaces live rows. Charging each synthetic

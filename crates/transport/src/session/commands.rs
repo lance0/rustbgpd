@@ -180,16 +180,15 @@ fn sorted_family_limits<T>(
 }
 
 impl PeerSession {
-    /// Returns whether this alone changed the action to `"shutdown"`: the path
-    /// limit then has to be enforced too.
+    /// Returns whether this alone put routes under `"shutdown"`, by changing the
+    /// action or by counting kept ones: the path limit then has to be enforced
+    /// too.
     fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) -> bool {
         let prior = ImportLimits::from(&self.config);
         if prior == limits {
             return false;
         }
-        let stops = !with_policy
-            && prior.max_prefix_action != limits.max_prefix_action
-            && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown;
+        let mut counts_more = prior.max_prefix_action != limits.max_prefix_action;
         let received_was_tracked = [
             (Afi::Ipv4, self.config.max_prefixes_received_ipv4.is_some()),
             (Afi::Ipv6, self.config.max_prefixes_received_ipv6.is_some()),
@@ -213,10 +212,7 @@ impl PeerSession {
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
         let path_cap = self.path_cap();
         limits.apply(&mut self.config);
-        // Without a received-prefix limit, rejected paths take up no room.
-        let untracked = received_was_tracked[0].1 && limits.max_prefixes_received_ipv4.is_none()
-            || received_was_tracked[1].1 && limits.max_prefixes_received_ipv6.is_none();
-        if (self.path_cap() > path_cap || untracked)
+        if self.path_cap() > path_cap
             && let Some(store) = self.validation_retention.as_mut()
         {
             store.walk_capped();
@@ -238,13 +234,16 @@ impl PeerSession {
                 self.drop_received_tracking(afi);
             } else if !was_tracked && tracked {
                 self.count_kept_rejects(afi);
+                counts_more = true;
                 self.request_family_reannouncement(
                     (afi, Safi::Unicast),
                     "received-prefix bound enabled",
                 );
             }
         }
-        stops
+        !with_policy
+            && counts_more
+            && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown
     }
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.

@@ -1768,11 +1768,13 @@ impl PeerSession {
         }
     }
 
-    /// Whether `prefix` is accepted, and how many more paths it can have.
+    /// Whether `prefix` is accepted, and how many of its kept paths can be, too.
+    /// Rejected ones take up no room of theirs: either they do not count, or
+    /// the kept paths count with them.
     fn path_room(&self, prefix: Prefix) -> (bool, usize) {
         #[cfg(test)]
         ROOM_PROBES.set(ROOM_PROBES.get() + 1);
-        let free = usize::from(self.path_cap()).saturating_sub(self.counted_paths(prefix));
+        let free = usize::from(self.path_cap()).saturating_sub(self.accepted_paths(prefix));
         (self.has_accepted_identity(prefix), free)
     }
 
@@ -1827,23 +1829,20 @@ impl PeerSession {
     /// Whether a path over the path limit is kept, as import policy may still
     /// refuse another path of its prefix. With a received-prefix limit refused
     /// paths count too, and both limits together bound the store.
-    /// Then only one kept from before that limit stays.
+    /// Then only one that is counted stays: it was kept before that limit.
     pub(super) fn keeps_capped(&self, key: RetainedKey) -> bool {
-        let held = || {
-            let store = self.validation_retention.as_ref();
-            store.is_some_and(|store| store.family(&key).contains_key(&key) && !store.is_dead(&key))
-        };
-        (!self.tracks_received(key.0) || held())
+        (!self.tracks_received(key.0) || self.rejected_paths.contains(&key))
             && (self.keeps_withheld()
                 || self.config.max_prefix_action == MaxPrefixAction::Shutdown
                     && self.validation_retention.is_some())
     }
 
-    /// A received-prefix limit was added. The peer announced the kept routes
-    /// that are not accepted before it, so they count as received: a new
-    /// evaluation must not find them to be new, and drop them for lack of a
-    /// slot. A prefix gets no more paths than the path limit allows; further
-    /// ones stay kept, and are over that limit when they are evaluated.
+    /// A received-prefix limit was added. While there is one, each kept route
+    /// that is not accepted counts as a rejected path, and leaves that count
+    /// when the peer withdraws it or a refresh ends without it. The peer
+    /// announced these before the limit, so all count, also those over the path
+    /// limit: a prefix must not leave the count, or be new to an evaluation,
+    /// while one of its routes is kept.
     ///
     /// One turn walks the kept routes, as the start of a refresh does.
     pub(super) fn count_kept_rejects(&mut self, afi: Afi) {
@@ -1856,13 +1855,11 @@ impl PeerSession {
             .map(|(key, _)| (*key, store.awaits_refresh(key)))
             .collect();
         for ((prefix, path_id), awaits_refresh) in kept {
-            if self.receives_add_path_for_prefix(prefix) && self.path_room(prefix).1 == 0 {
-                continue;
-            }
             self.count_rejected_path(prefix, path_id);
             if awaits_refresh {
                 self.refresh_accounting_await_rejected(prefix, path_id);
             }
+            self.log_counted_excess(prefix, path_id);
         }
     }
 
