@@ -548,10 +548,10 @@ struct ReplacedMember {
 impl ReplacedMember {
     /// Apply it to the neighbor about to start as `config`. As on a neighbor
     /// that is up, a disable also ends the countdown that would enable it.
-    fn carry_to(&self, config: &mut PeerManagerNeighborConfig, enabled: &mut bool) {
+    fn carry_to(&self, config: &mut PeerManagerNeighborConfig) {
         config.restore_graceful_shutdown |= self.drained;
         if self.disabled {
-            *enabled = false;
+            config.restore_admin_enabled = Some(false);
             if let Some(incidents) = &mut config.restore_deleted_incidents
                 && let Some(latch) = &mut incidents.max_prefix_latch
             {
@@ -1930,7 +1930,17 @@ impl PeerManager {
         // First of all: neither the member's latches nor its presence may
         // stand in for the static neighbor's own below.
         if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
-            member.carry_to(&mut config, &mut enabled);
+            // The member is gone even if this add fails. A retried abort
+            // starts from the saved deletion, not this attempt's config.
+            if let Some(prior) = self
+                .limit_trial
+                .as_mut()
+                .and_then(|trial| trial.deleted.get_mut(&peer_key))
+            {
+                member.carry_to(prior);
+            }
+            member.carry_to(&mut config);
+            enabled &= !member.disabled;
         }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());

@@ -63,7 +63,7 @@ pub(in crate::peer_manager) struct LimitTrial {
     /// The priors of the neighbors the trial deleted, for whichever undo adds
     /// them back. An abort or expiry adds them from the configuration, which
     /// has no operator state and no holds.
-    deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
+    pub(super) deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
 }
 
 impl LimitTrial {

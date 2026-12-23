@@ -514,6 +514,85 @@ async fn a_disable_of_the_member_holds_for_the_restored_neighbor() {
     }
 }
 
+/// The first restore ends the member, but the static neighbor cannot
+/// start. An all-peers clear can still reach the saved neighbor.
+#[tokio::test]
+async fn retried_abort_keeps_the_displaced_members_drain_until_cleared() {
+    for clear in [false, true] {
+        let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+        f.mgr.test_command_hook = Some(Arc::new(|mgr, command| {
+            if matches!(command, PeerManagerCommand::AddPeer { .. })
+                && mgr.peers.get(&key(SOURCE)).is_some_and(|m| m.is_dynamic)
+            {
+                mgr.fail_next_peer_start = true;
+            }
+        }));
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let mut member = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::drain(daemon.peers.clone()).await;
+        let info = daemon.info().await;
+        assert!(info.is_dynamic && info.graceful_shutdown_advertise_intent);
+        let error = Box::pin(daemon.abort("undo")).await.unwrap_err();
+        assert!(error.to_string().contains("failed to start"), "{error}");
+        assert!(member.table().await.is_none());
+        if clear {
+            let (reply, done) = oneshot::channel();
+            daemon
+                .peers
+                .send(PeerManagerCommand::SetGracefulShutdown {
+                    peer: None,
+                    enabled: false,
+                    reply,
+                })
+                .await
+                .unwrap();
+            done.await.unwrap().unwrap();
+        }
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled);
+        assert_eq!(info.graceful_shutdown_advertise_intent, !clear);
+        daemon.stop();
+    }
+}
+
+/// A disabled member needs no Start. Refuse the save after its replacement
+/// instead, then check the retried abort still honors both operator commands.
+#[tokio::test]
+async fn retried_abort_keeps_the_displaced_members_disable() {
+    let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+    let mut daemon = run(f);
+    daemon
+        .apply(&range(), "undo", async { true })
+        .await
+        .unwrap();
+    drop(socket);
+    let _member = router(&daemon.peers, &daemon.rib_tx).await;
+    Daemon::drain(daemon.peers.clone()).await;
+    Daemon::disable(daemon.peers.clone()).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "undo".into(),
+        });
+    let error = with_save(abort, persist(&mut daemon.persist, async { false }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let info = daemon.info().await;
+    assert!(!info.is_dynamic && !info.enabled);
+    assert!(info.graceful_shutdown_advertise_intent);
+    assert!(Client::connect(&daemon.peers).await.is_none());
+    daemon.stop();
+}
+
 /// The first change of a transaction is a neighbor that does not start. If it
 /// had replaced a connected member, that session is gone, and the failure says
 /// that something visible happened.
