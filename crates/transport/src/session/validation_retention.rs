@@ -62,7 +62,7 @@
 //! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change sets its table. A request to the peer sets the datasets, but no table: the session is told of each new one | Marked `unasked` by a change that is not queued here, until the request for it |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
 //! | `inherited` | What was accepted when a policy change came with a lower limit; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
-//! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance |
+//! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance, which stays while the count is over an accepted limit |
 //! | `expired` | The deadline passed with work queued here | At the deadline | When that work is done: the next change has its own allowance |
 //! | `LimitWithheld` | The family lacks input a received-prefix limit withheld. It neither opens nor extends an episode | When a route is withheld | By a complete refresh, or with the session |
 
@@ -573,7 +573,8 @@ impl ValidationRetention {
         }
     }
 
-    /// The queue holds two pages at most: one is added to no more than one.
+    /// The queue holds two pages at most: a page is added to one or less, and one
+    /// per family only to an empty queue.
     fn drop_queued(&mut self, afi: Afi) {
         self.pending.retain(|key| prefix_afi(key.0) != afi);
         self.queued.retain(|key| prefix_afi(key.0) != afi);
@@ -971,18 +972,32 @@ impl ValidationRetention {
     }
 
     /// Import policy now refuses an accepted route the peer has yet to
-    /// re-send. It stays, still waiting, unless the rule does not keep it.
-    pub(super) fn refuse_awaited(&mut self, key: &RetainedKey, verdict: Option<RetainedVerdict>) {
+    /// re-send. It stays, still waiting, unless the rule does not keep it. A
+    /// reject beyond [`VALIDATION_REJECT_LIMIT`] is as in [`Self::insert`].
+    pub(super) fn refuse_awaited(
+        &mut self,
+        key: &RetainedKey,
+        verdict: Option<RetainedVerdict>,
+    ) -> Result<(), RetentionOverflow> {
         let Some(verdict) = verdict else {
             self.remove(key);
-            return;
+            return Ok(());
         };
         let family = family_index(prefix_afi(key.0));
+        if self.rule == RetentionRule::ValidationDependent
+            && self.routes[family]
+                .get(key)
+                .is_some_and(RetainedRoute::accepted)
+            && self.len().1 >= self.reject_limit
+        {
+            return Err(self.overflow_all());
+        }
         if let Some(route) = self.routes[family].get_mut(key) {
             self.sweeps[family].rejected += usize::from(route.accepted());
             route.verdict = verdict;
             self.generation += 1;
         }
+        Ok(())
     }
 
     /// Queue the families whose routes did not all go through import policy
@@ -1165,6 +1180,15 @@ impl ValidationRetention {
         self.drop_queued(afi);
         let walk = self.walks[family_index(afi)].get_or_insert(Walk::START);
         walk.again |= walk.next != Bound::Unbounded;
+    }
+
+    /// The path limit went up: a walk gives the room to the paths over it.
+    pub(super) fn walk_capped(&mut self) {
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            if !self.capped[family_index(afi)].is_empty() {
+                self.start_walk(afi);
+            }
+        }
     }
 
     /// The import chain changed: what a walk passed went through the older one.
@@ -1726,15 +1750,19 @@ impl PeerSession {
         }
     }
 
+    /// The paths a prefix can have before a further one is withheld.
+    pub(super) fn path_cap(&self) -> u16 {
+        match self.path_receive_limit() {
+            (cap, MaxPrefixAction::Warning) => cap.max(DEFAULT_ADD_PATH_RECEIVE_MAX),
+            (cap, _) => cap,
+        }
+    }
+
     /// Whether `prefix` is accepted, and how many more paths it can have.
     fn path_room(&self, prefix: Prefix) -> (bool, usize) {
         #[cfg(test)]
         ROOM_PROBES.set(ROOM_PROBES.get() + 1);
-        let cap = match self.path_receive_limit() {
-            (cap, MaxPrefixAction::Warning) => cap.max(DEFAULT_ADD_PATH_RECEIVE_MAX),
-            (cap, _) => cap,
-        };
-        let free = usize::from(cap).saturating_sub(self.counted_paths(prefix));
+        let free = usize::from(self.path_cap()).saturating_sub(self.counted_paths(prefix));
         (self.has_accepted_identity(prefix), free)
     }
 
@@ -1907,7 +1935,7 @@ impl PeerSession {
     /// Report an overflow, and owe the peer's replay for queued re-evaluation
     /// that went with the input. Nothing else asks for a refresh here: a table
     /// above its ceiling would refill and overflow without end.
-    fn note_retention_overflow(&mut self, afi: Afi, overflow: &RetentionOverflow) {
+    pub(super) fn note_retention_overflow(&mut self, afi: Afi, overflow: &RetentionOverflow) {
         let all = self
             .validation_retention
             .as_ref()

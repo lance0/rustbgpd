@@ -206,7 +206,13 @@ impl PeerSession {
         // Snapshot the old bounds only while an allowance is outstanding.
         let previous = (!with_policy && self.import_allowance.is_some())
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
+        let path_cap = self.path_cap();
         limits.apply(&mut self.config);
+        if self.path_cap() > path_cap
+            && let Some(store) = self.validation_retention.as_mut()
+        {
+            store.walk_capped();
+        }
         if with_policy {
             self.allow_import_replay_excess();
         } else if prior.max_prefix_action != limits.max_prefix_action {

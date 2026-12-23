@@ -2016,7 +2016,13 @@ impl PeerSession {
             .get_or_insert_with(|| Box::new(ImportAllowance::new()));
         if !allowance.expired {
             allowance.inherited = inherited;
-            if none && allowance.held.is_none() {
+            // A new one would start the time again for routes that are over a
+            // limit already.
+            if none
+                && allowance.held.is_none()
+                && !(self.config.max_prefix_action == MaxPrefixAction::Shutdown
+                    && self.over_accepted_limit())
+            {
                 self.import_allowance = None;
             }
         }
