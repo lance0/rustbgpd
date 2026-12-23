@@ -86,6 +86,18 @@ Publishing the file does not promote anything into v1. Alpha messages, fields
 and RPCs in it stay alpha; the
 [v1 contract](v1-stable-contract.md) still defines the stable subset.
 
+## Client connection guidance
+
+Open one gRPC channel per daemon endpoint and reuse it for unary and streaming
+calls; open a second channel only when the per-connection stream cap or the
+stream slots under [Watch unified events](#watch-unified-events) leave no room
+for ordinary calls. Set a deadline on every unary call; general RIB reads have
+no server-side timeout and can wait behind a policy-transition fence without
+one (see [Operator-read deadlines](#operator-read-deadlines)).
+
+For long-lived streams over TCP, enable HTTP/2 keepalive with a 30-second
+interval and a 20-second timeout, matching the daemon's TCP listener.
+
 ## Service overview
 
 | Service | RPCs | Purpose |
@@ -299,6 +311,8 @@ The API uses gRPC status codes consistently across services:
 | `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
+| `ABORTED` | A paged listing or dry-run walk was invalidated between pages because the route table or route content, export policy or export state, dataset, peer session, or lease generation changed (or the daemon restarted); or a config transaction could not prove its outcome (ambiguous publication, a lost persistence acknowledgement, or a rollback or settlement failure). Discard partial rows and restart the walk from the beginning (with an empty `page_token` where the RPC uses one). For a config transaction, do not retry blindly: follow the [settlement watchdog](../how-to/settlement-watchdog.md) recovery steps and re-plan after restart. |
+| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), all 256 live plan-token bindings are held by operator plans, a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). Reduce the request or close unused streams, specify `path_id` for the explain, or wait for leases or windows to expire; retry with backoff. The refused request changed nothing. |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
@@ -3921,7 +3935,8 @@ A PING checks only the nearest HTTP/2 hop. Behind a proxy that answers PINGs
 itself, a watch keeps its slot until the proxy ends the stream. If a client of
 your own sends PINGs, check what the servers on its path accept: a gRPC server
 with default settings closes a connection that sends them more often than every
-5 minutes, with `too_many_pings`. The daemon has no such limit.
+5 minutes, with `too_many_pings`. The daemon has no such limit, and the pinned
+h2, hyper, and tonic server stack implements no client-PING rate limit.
 
 Over TCP, `rbgp` also sends a PING when it has received nothing for 30 seconds
 while an RPC is open, and gives up if no answer arrives within 20 seconds. It
