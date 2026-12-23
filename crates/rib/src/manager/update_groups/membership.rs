@@ -974,13 +974,13 @@ impl RibManager {
             .unwrap_or(super::super::INITIAL_DUMP_DEFER_MIN_ROUTES);
         #[cfg(not(test))]
         let threshold = super::super::INITIAL_DUMP_DEFER_MIN_ROUTES;
-        threshold.max(crate::loc_rib::REGISTRATION_PAGE_SIZE + 1)
+        threshold.max(crate::loc_rib::registration_page_rows() + 1)
     }
 
     pub(in crate::manager) fn sparse_replay_group(&self, gid: usize) -> bool {
         let table = &self.group_ribs[&gid].table;
         let slots = table.unicast_slot_count();
-        slots > crate::loc_rib::REGISTRATION_PAGE_SIZE && slots > table.len()
+        slots > crate::loc_rib::registration_page_rows() && slots > table.len()
     }
 
     pub(in crate::manager) fn eligible_initial_member_replay(&self, peer: PeerId) -> bool {
