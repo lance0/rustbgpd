@@ -5,7 +5,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustbgpd_fsm::SessionState;
@@ -502,7 +502,11 @@ impl ShutdownSubscribeStream {
         Self {
             inner,
             shutdown: match shutdown {
-                Some(rx) => Box::pin(crate::server::await_shutdown(rx)),
+                // Unconstrained: a spent task budget must not make a set
+                // signal look unset when `inner` has just ended.
+                Some(rx) => Box::pin(tokio::task::unconstrained(crate::server::await_shutdown(
+                    rx,
+                ))),
                 None => Box::pin(std::future::pending()),
             },
             terminated: false,
@@ -521,7 +525,14 @@ impl Stream for ShutdownSubscribeStream {
             self.terminated = true;
             return Poll::Ready(Some(Err(shutdown_status())));
         }
-        Pin::new(&mut self.inner).poll_next(cx)
+        let item = ready!(Pin::new(&mut self.inner).poll_next(cx));
+        // The producer drops its sender on the same signal, which can happen
+        // after the poll above. Check again before reporting a clean end.
+        if item.is_none() && self.shutdown.as_mut().poll(cx).is_ready() {
+            self.terminated = true;
+            return Poll::Ready(Some(Err(shutdown_status())));
+        }
+        Poll::Ready(item)
     }
 }
 
@@ -3289,6 +3300,54 @@ mod tests {
     use std::net::IpAddr;
     use std::sync::atomic::Ordering;
     use std::sync::{Arc, Mutex};
+
+    /// The producer drops its sender on the shutdown signal, so a response
+    /// stream can see that signal only after its own shutdown check. Repeated
+    /// for every remaining task budget: closing the channel spends budget too.
+    #[tokio::test]
+    async fn shutdown_between_polls_still_ends_the_stream_with_its_status() {
+        use tokio_stream::StreamExt as _;
+
+        for spent in 0..128 {
+            let (stop, stopped) = tokio::sync::watch::channel(false);
+            let (tx, rx) = subscribe_channel(1);
+            let mut stream = ShutdownSubscribeStream::new(rx, Some(stopped));
+            let mut signal =
+                std::mem::replace(&mut stream.shutdown, Box::pin(std::future::ready(())));
+            let mut tx = Some(tx);
+            stream.shutdown = Box::pin(std::future::poll_fn(move |cx| {
+                let polled = signal.as_mut().poll(cx);
+                if tx.take().is_some() {
+                    assert!(polled.is_pending());
+                    stop.send(true).unwrap();
+                }
+                polled
+            }));
+
+            tokio::task::yield_now().await; // Start with a fresh budget.
+            for _ in 0..spent {
+                tokio::task::consume_budget().await;
+            }
+            let status = stream
+                .next()
+                .await
+                .expect("stream ended without the shutdown status")
+                .unwrap_err();
+            assert_eq!(status.code(), tonic::Code::Unavailable, "spent {spent}");
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_end_without_shutdown_stays_clean() {
+        use tokio_stream::StreamExt as _;
+
+        let (_stop, stopped) = tokio::sync::watch::channel(false);
+        let (tx, rx) = subscribe_channel(1);
+        let mut stream = ShutdownSubscribeStream::new(rx, Some(stopped));
+        drop(tx);
+        assert!(stream.next().await.is_none());
+    }
 
     fn test_service(peers: Vec<PeerInfo>) -> GnmiService {
         GnmiService::with_peer_snapshot(65001, "192.0.2.1", move || {
