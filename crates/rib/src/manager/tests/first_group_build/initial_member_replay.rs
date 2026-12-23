@@ -12,7 +12,12 @@ mod source_departure;
 use super::*;
 use crate::SelectionDeferralConfig;
 use crate::SelectionDeferralWaiterConfig;
+use crate::attr_set::AttrSet;
 use crate::manager::tests::update_groups::community_chain;
+use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
+use rustbgpd_policy::PolicyChain;
+use rustbgpd_policy::sets::PrefixSetEntry;
+use rustbgpd_wire::{AsPath, Origin, PathAttribute};
 
 const TAG: u32 = 0xfde8_0019;
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -839,4 +844,295 @@ async fn runtime_cancellation_of_a_replay_leaves_no_marker() {
         markers == 0 || actual == expected,
         "cancellation reported completion early"
     );
+}
+
+fn local_route(prefix: Prefix, local_pref: u32) -> Route {
+    let mut route = match prefix {
+        Prefix::V4(v4) => make_route(v4, Ipv4Addr::UNSPECIFIED),
+        Prefix::V6(v6) => make_v6_route(v6, Ipv6Addr::UNSPECIFIED),
+    };
+    set_peer(&mut route, PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(local_pref),
+    ]);
+    route
+}
+
+fn inject_local(manager: &mut RibManager, route: Route) {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute { route, reply });
+    response.try_recv().unwrap().unwrap();
+}
+
+fn withdraw_local(manager: &mut RibManager, prefix: Prefix, path_id: u32) {
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix,
+        path_id,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    assert!(response.try_recv().unwrap().unwrap().removed);
+}
+
+fn apply_unicast_page(table: &mut Inventory, page: &OutboundRouteUpdate) {
+    for &(prefix, _) in page.unicast_withdrawals() {
+        table.remove(&prefix);
+    }
+    for row in page
+        .announce
+        .iter()
+        .filter(|row| page.announce_source_exclusion != Some(row.peer))
+    {
+        table.insert(row.prefix, (row.peer, row.local_pref()));
+    }
+}
+
+async fn collect_initial_tail(
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    mut table: Inventory,
+    families: &[(Afi, Safi)],
+) -> Inventory {
+    let mut ends = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while ends.len() < families.len() {
+            let page = rx
+                .recv()
+                .await
+                .expect("live peer must get its initial table");
+            apply_unicast_page(&mut table, &page);
+            for family in page.end_of_rib {
+                assert!(
+                    families.contains(&family) && ends.insert(family),
+                    "unexpected or repeated End-of-RIB {family:?}"
+                );
+            }
+        }
+    })
+    .await
+    .expect("initial table and End-of-RIB");
+    table
+}
+
+fn conditional_set(peer: PeerId, condition: Prefix, attached: bool) -> ConditionalAdvertisementSet {
+    let definition = ConditionalAdvertisement {
+        name: Arc::from("local-condition"),
+        advertise_policy: PolicyChain::default(),
+        advertise_if: ConditionalAdvertiseIf::Present,
+        condition_prefixes: vec![PrefixSetEntry::exact(condition)],
+        condition_policy: None,
+        settle_time: Duration::ZERO,
+        retiring: false,
+    };
+    let attachments = if attached {
+        [(peer.addr().into(), vec![Arc::from("local-condition")])]
+            .into_iter()
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    ConditionalAdvertisementSet {
+        definitions: vec![definition],
+        attachments,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_route_changes_during_paged_replay_match_steady_state() {
+    use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+
+    let (mut manager, tx, mut expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let admitted = first.announce[0].prefix;
+    let added = prefixes(V4_ROWS + 10)[0];
+    let temporary = prefixes(V4_ROWS + 11)[0];
+
+    inject_local(&mut manager, local_route(admitted, 200));
+    inject_local(&mut manager, local_route(added, 150));
+    inject_local(&mut manager, local_route(temporary, 100));
+    withdraw_local(&mut manager, temporary, 0);
+    inject_local(&mut manager, local_route(added, 250));
+    expected.insert(admitted, (PeerId::LOCAL, 200));
+    expected.insert(added, (PeerId::LOCAL, 250));
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer,
+        session_id: 7,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+        queued: Arc::default(),
+    });
+
+    let mut table = Inventory::new();
+    apply_unicast_page(&mut table, &first);
+    drop(first);
+    let actor = tokio::spawn(manager.run_actor());
+    let mut table = collect_initial_tail(&mut rx, table, &[FAMILY]).await;
+    assert_eq!(table, expected, "initial replay table");
+    let refresh = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+        .await
+        .expect("refresh response")
+        .expect("live peer must get its refresh");
+    assert_eq!(
+        refresh.refresh_markers,
+        [(FAMILY.0, FAMILY.1, BoRR), (FAMILY.0, FAMILY.1, EoRR)]
+    );
+    let keys: BTreeSet<_> = expected.keys().copied().collect();
+    assert_eq!(
+        refresh
+            .announce
+            .iter()
+            .map(|row| row.prefix)
+            .collect::<BTreeSet<_>>(),
+        keys
+    );
+    apply_unicast_page(&mut table, &refresh);
+    assert_eq!(table, expected);
+    drop(tx);
+    let _ = actor.await.unwrap();
+    assert!(rx.is_empty());
+}
+
+#[tokio::test]
+async fn local_route_changes_during_first_group_build_match_steady_state() {
+    let (mut manager, _tx, mut expected) = fixture(V4_ROWS);
+    let peer = receiver(1);
+    let mut rx = join(&mut manager, peer, 7, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    let staged = staged_keys(&mut manager, &expected);
+    let replaced = staged[0][0];
+    let added = prefixes(V4_ROWS + 20)[0];
+    let temporary = prefixes(V4_ROWS + 21)[0];
+
+    inject_local(&mut manager, local_route(replaced, 200));
+    inject_local(&mut manager, local_route(added, 150));
+    inject_local(&mut manager, local_route(temporary, 100));
+    withdraw_local(&mut manager, temporary, 0);
+    inject_local(&mut manager, local_route(added, 250));
+    expected.insert(replaced, (PeerId::LOCAL, 200));
+    expected.insert(added, (PeerId::LOCAL, 250));
+
+    finish(&mut manager);
+    assert_initial(&mut rx, &expected, &DUAL).await;
+    assert!(rx.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn conditional_attachment_during_initial_replay_matches_steady_state() {
+    for (condition_present, remove) in [(true, false), (false, false), (false, true)] {
+        let (mut manager, tx, mut expected) = replay_fixture();
+        let peer = receiver(1);
+        let mut rx = member(&mut manager, peer, 64, false, false);
+        let first = first_page(&mut manager, &mut rx);
+        let local_key = prefixes(V4_ROWS + 30)[0];
+        let condition = if condition_present {
+            prefixes(0)[0]
+        } else {
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32))
+        };
+
+        inject_local(&mut manager, local_route(local_key, 150));
+        let _ = manager
+            .handle_install_conditional_advertisements(conditional_set(peer, condition, true), &[]);
+        if remove {
+            let _ = manager.handle_install_conditional_advertisements(
+                ConditionalAdvertisementSet::default(),
+                &[],
+            );
+        }
+        if condition_present || remove {
+            expected.insert(local_key, (PeerId::LOCAL, 150));
+        } else {
+            expected.clear();
+        }
+
+        let mut table = Inventory::new();
+        apply_unicast_page(&mut table, &first);
+        drop(first);
+        let actor = tokio::spawn(manager.run_actor());
+        let table = collect_initial_tail(&mut rx, table, &[FAMILY]).await;
+        assert_eq!(
+            table, expected,
+            "condition_present={condition_present}, remove={remove}"
+        );
+        drop(tx);
+        let _ = actor.await.unwrap();
+        assert!(rx.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn last_condition_match_changes_behind_the_first_page() {
+    for (keep_local, reconnect) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (mut manager, tx, mut expected) = replay_fixture();
+        let watched = prefixes(V4_ROWS + 50)[0];
+        let exported = prefixes(V4_ROWS + 51)[0];
+        manager.handle_update(test_routes_received(
+            peer_v4(OTHER),
+            vec![route(watched, OTHER, 200)],
+        ));
+        drain_route_chunks(&mut manager);
+
+        let peer = receiver(1);
+        let mut rx = member(&mut manager, peer, 1, false, false);
+        let first = first_page(&mut manager, &mut rx);
+        let mut table = Inventory::new();
+        apply_unicast_page(&mut table, &first);
+
+        // Keep the first page in flight. Otherwise regroup can send the
+        // entire table and its marker before the last match changes.
+        let _ = manager
+            .handle_install_conditional_advertisements(conditional_set(peer, watched, true), &[]);
+        inject_local(&mut manager, local_route(exported, 150));
+        inject_local(&mut manager, local_route(watched, 90));
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(OTHER),
+            session_id: 0,
+        });
+        drain_source_departure(&mut manager);
+        if !keep_local {
+            withdraw_local(&mut manager, watched, 0);
+        }
+        if reconnect {
+            register_test_peer(&mut manager, peer_v4(OTHER), 1);
+            let mut returned =
+                test_routes_received(peer_v4(OTHER), vec![route(watched, OTHER, 180)]);
+            let RibUpdate::RoutesReceived { session_id, .. } = &mut returned else {
+                unreachable!()
+            };
+            *session_id = 1;
+            manager.handle_update(returned);
+            drain_route_chunks(&mut manager);
+        }
+        if keep_local || reconnect {
+            expected.insert(exported, (PeerId::LOCAL, 150));
+            expected.insert(
+                watched,
+                if reconnect {
+                    (peer_v4(OTHER), 180)
+                } else {
+                    (PeerId::LOCAL, 90)
+                },
+            );
+        } else {
+            expected.clear();
+        }
+
+        drop(first);
+        let actor = tokio::spawn(manager.run_actor());
+        let table = collect_initial_tail(&mut rx, table, &[FAMILY]).await;
+        assert_eq!(
+            table, expected,
+            "keep_local={keep_local}, reconnect={reconnect}"
+        );
+        drop(tx);
+        let _ = actor.await.unwrap();
+        assert!(rx.is_empty());
+    }
 }
