@@ -278,8 +278,8 @@ async fn a_peer_without_route_refresh_can_change_policy_when_all_input_is_kept()
     refused(&mut f, "the setting off").await;
 }
 
-/// With Graceful Restart off here, no route outlives its connection and a
-/// restarted peer need not send End-of-RIB: there is nothing to wait for.
+/// With Graceful Restart off here, no route outlives its connection, so a
+/// policy change need not wait for a restarted peer's End-of-RIB.
 #[tokio::test]
 async fn a_restarted_peer_replays_locally_when_graceful_restart_is_off_here() {
     let mut f = retaining(|config| config.peer.graceful_restart = false).await;
