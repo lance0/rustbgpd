@@ -8,13 +8,14 @@ VARIABLE s
 \* the received-prefix limit (9 is none), and `swaps` the actions that an edit
 \* of the limits alone may set. `on`: `retain_pre_policy` is on from the start,
 \* although `local_revalidation` is too. `slow`: the data may change once more
-\* before a session is told of a change.
+\* before a session is told of a change. `reads` lists the policies that read
+\* the validation data.
 Default == [fams |-> <<1, 1>>, pfx |-> <<1, 2, 3, 4>>, rule |-> "all", on |-> FALSE, refresh |-> "none",
             routes |-> {"a", "b"}, reval |-> TRUE,
             restart |-> FALSE, parks |-> {FALSE}, ceiling |-> 9, rejects |-> 9,
             acts |-> <<"none", "none">>, caps |-> <<2, 1>>, agg |-> FALSE,
-            paths |-> 9, rcap |-> 9, swaps |-> {}, slow |-> FALSE,
-            budget |-> [in |-> 0, pol |-> 0, val |-> 0, win |-> 0, late |-> 0,
+            paths |-> 9, rcap |-> 9, swaps |-> {}, slow |-> FALSE, reads |-> {1, 2},
+            budget |-> [in |-> 0, pol |-> 0, val |-> 0, ds |-> 0, win |-> 0, late |-> 0,
                         down |-> 0, set |-> 0, cap |-> 0, old |-> 0]]
 Block == <<"block", "block">>
 Stop == <<"stop", "stop">>
@@ -135,6 +136,21 @@ Shape == CASE Focus = "local" ->
                 [Default EXCEPT !.fams = <<1, 1, 2>>, !.rule = "validation", !.acts = Stop,
                    !.agg = TRUE, !.slow = TRUE, !.routes = {"a", "c"}, !.caps = <<1, 1>>,
                    !.budget = [@ EXCEPT !.in = 2, !.val = 2, !.old = 1]]
+           \* The contents of a dataset change too, and the peer answers.
+           [] Focus = "stop-dataset" ->
+                [Default EXCEPT !.refresh = "marked", !.rule = "validation", !.acts = Stop,
+                   !.routes = {"a", "d", "e"}, !.caps = <<1, 1>>,
+                   !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.ds = 1, !.old = 1]]
+           \* They change while a path waits for room.
+           [] Focus = "stop-dataset-paths" ->
+                [Default EXCEPT !.pfx = <<1, 1>>, !.refresh = "marked", !.rule = "validation",
+                   !.acts = Stop, !.paths = 1, !.routes = {"a", "d", "e"},
+                   !.budget = [@ EXCEPT !.in = 2, !.val = 1, !.ds = 1, !.old = 1]]
+           \* Only the second policy reads the validation data.
+           [] Focus = "stop-reads" ->
+                [Default EXCEPT !.refresh = "marked", !.rule = "validation", !.acts = Stop,
+                   !.routes = {"a", "c"}, !.caps = <<1, 1>>, !.reads = {2},
+                   !.budget = [@ EXCEPT !.in = 2, !.pol = 2, !.val = 1, !.old = 1]]
            [] OTHER -> Default
 Fams == Shape.fams
 \* The settings: "all" is `retain_pre_policy`, "validation" is
@@ -168,11 +184,17 @@ NoScan == [fams |-> {}, at |-> 1]
 
 \* The policy and the validation data. Route "a" is refused while the data
 \* calls its family invalid, "c" while they do not. "b" does not depend on
-\* them. With a limit the two policies accept different routes.
-Allowed(p, r) == IF r = "a" THEN ~Limit \/ p = 2 \/ "c" \in Shape.routes ELSE p = 1
-Good(x, k, r) == /\ Allowed(x.pol, r)
-                 /\ r = "a" => Fams[k] \notin x.val
-                 /\ r = "c" => Fams[k] \in x.val
+\* them. With a limit the two policies accept different routes. The policies
+\* refuse "d" with some contents of a dataset (`ds`), and "e" with others.
+Uses(x) == x.pol \in Shape.reads
+Invalid(x, k) == Uses(x) /\ Fams[k] \in x.val
+Allowed(x, r) == CASE r = "a" -> ~Limit \/ x.pol = 2 \/ Shape.routes # {"a", "b"}
+                   [] r = "d" -> ~x.ds
+                   [] r = "e" -> x.ds
+                   [] OTHER -> x.pol = 1 \/ (r = "c" /\ Shape.reads = {2})
+Good(x, k, r) == /\ Allowed(x, r)
+                 /\ r = "a" => ~Invalid(x, k)
+                 /\ r = "c" => Invalid(x, k)
 Cap(p) == Shape.caps[p]
 Wanted(x) == {k \in Keys : x.adj[k] # None /\ Good(x, k, x.adj[k])}
 Expect(x, k) == IF k \in Wanted(x) THEN [r |-> x.adj[k], p |-> x.pol, m |-> "new"] ELSE Gone
@@ -224,9 +246,12 @@ OffOf(f) == {Pfx(k) : k \in Of(f)}
 Without(x, f) == SelectSeq(x.pend, LAMBDA k : Fams[k] # f)
 \* `stay` lists what only the peer can put right: it is accepted, but no longer
 \* under this policy and data. It counts until the peer has sent it again or not.
+\* What only the validation data refuse, the session can still withdraw when it is
+\* told of them.
 \* A peer with plain Route Refresh does not mark the end ("basic").
 Stale(x) == {k \in Known(x) : ~Good(x, k, x.rib[k].r)}
-Leave(x, fams) == IF Limit THEN [x EXCEPT !.stay = @ \cup {k \in Stale(x) : Fams[k] \in fams}] ELSE x
+Leave(x, fams) == IF Limit THEN [x EXCEPT !.stay = @ \cup {k \in Stale(x) : Fams[k] \in fams
+                 /\ (x.jud[Fams[k]] = "now" \/ ~Allowed(x, x.rib[k].r))}] ELSE x
 Ask(x, fams) == [Leave(x, fams) EXCEPT !.asked = @ \cup fams,
                    !.debt = [f \in Families |->
                       IF f \in fams /\ Refresh = "plain" /\ @[f] = "await" THEN "basic" ELSE @[f]]]
@@ -288,7 +313,7 @@ Keep(x, k, r, v) ==
        ELSE IF All(x) /\ new /\ Cardinality(Held(y, f)) >= Ceiling THEN OverflowOne(y, f)
        ELSE [y EXCEPT !.kept[k] = [r |-> r, v |-> v, m |-> "live"]]
 \* denied_verdict
-Denied(x, r) == IF (~All(x) \/ Local) /\ r # "b" /\ Allowed(x.pol, r) THEN "dval" ELSE "den"
+Denied(x, r) == IF (~All(x) \/ Local) /\ r \in {"a", "c"} /\ Uses(x) /\ Allowed(x, r) THEN "dval" ELSE "den"
 
 \* start_walk, restart_walks, walk_all
 Walk(x, f) == [x EXCEPT !.pend = Without(x, f), !.off = @ \ OffOf(f),
@@ -374,10 +399,13 @@ Enforce(x, all, may) ==
         z == IF may /\ Over(y) THEN HoldForReplay(y) ELSE y
     IN IF x.act # "stop" THEN y
        ELSE IF Over(z) /\ (all \/ ~Shape.agg) THEN Close(z, FALSE) ELSE z
-\* enforce_limits_after_replay: the path limit too.
+\* enforce_limits_after_replay: the path limit too, but only once all is
+\* evaluated. Then a deadline that has passed is no excuse.
 Final(x) ==
     LET y == Enforce(x, TRUE, FALSE)
-    IN IF y.stop = None /\ x.act = "stop" /\ Capped(x) THEN Close(y, TRUE) ELSE y
+    IN IF \/ y.stop # None \/ x.act # "stop" \/ ~Capped(x)
+          \/ (Work(x) /\ Fault \notin {"early-paths", "room-stop"}) THEN y
+       ELSE Close([y EXCEPT !.late = FALSE], TRUE)
 \* What a hold waits for: only the work on kept routes. The old rule also
 \* waited for a peer, which may not answer, or not say that it did.
 Unfinished(x) == Work(x) \/ (/\ Fault = "peer-open" /\ All(x) /\ x.has
@@ -392,6 +420,9 @@ SettleReplay(x) ==
                                              !.inh = IF Owed(x) THEN @ ELSE 0]]
          IN IF (Over(y) \/ Capped(y)) /\ Waits(y) THEN HoldForReplay(y)
             ELSE Final(Reduce(y))
+\* A policy that starts to read the data is not done until the kept routes were
+\* evaluated with them here. A request to the peer does not do that.
+Started(x) == Shape.reads # {1, 2} /\ Unjudged(x) # {}
 \* `late`, `age` and `chg` only serve the checks: the deadline of the replay
 \* has passed, the ticks for which more was accepted than the limit, and
 \* whether anything changed since all was done.
@@ -399,17 +430,15 @@ Settle(x) ==
     LET y == IF x.up /\ x.stop = None THEN SettleReplay(x) ELSE x
         z == IF y.stop = None THEN SettleStore(y) ELSE y
     IN [z EXCEPT !.late = @ /\ Work(z), !.stay = @ \cap Stale(z),
-                 !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle),
+                 !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle \/ Started(z)),
                  !.age = IF z.act = "stop" /\ Used(z) > z.cap THEN @ ELSE 0]
 
-\* await_replay_request: a change that may be left to the peer. A path over the
-\* path limit is still evaluated here if limits are held.
-Unjudge(x) ==
-    LET fams == {f \in Families : /\ Limit /\ Holds(x) /\ Fault # "capped-left"
-                                  /\ \E k \in Out(x, "cap") : Fams[k] = f}
-        one == IF 1 \in fams THEN Walk(x, 1) ELSE x
-        both == IF 2 \in fams THEN Walk(one, 2) ELSE one
-    IN IF Limit THEN [both EXCEPT !.wait = Families] ELSE x
+\* await_replay_request: a change that may be left to the peer.
+Unjudge(x) == IF Limit THEN [x EXCEPT !.wait = Families] ELSE x
+\* A path over the path limit is evaluated here also if the peer is asked.
+Recap(x, f) == IF /\ Limit /\ Holds(x) /\ Fault # "capped-left"
+                  /\ (Fault = "capped-data" => x.mgr.op # "data")
+                  /\ \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x
 
 \* offer_siblings: other paths of a prefix get its room (`off`). They wait
 \* until all else is evaluated, as a walk may still come past them.
@@ -637,6 +666,9 @@ Manage(op, old) == [op |-> op, old |-> old, todo |-> Order, bad |-> {}]
 Install(x, p) ==
     LET y == [Unjudge(Restart(x)) EXCEPT !.pol = p, !.debt = [f \in Families |-> "await"],
                 !.cap = IF Fault = "split" THEN @ ELSE Cap(p), !.act = Shape.acts[p],
+                !.jud = [f \in Families |-> IF x.pol = p THEN @[f]
+                           ELSE IF p \notin Shape.reads THEN "now"
+                           ELSE IF ~Limit \/ Uses(x) THEN @[f] ELSE "old"],
                 !.chg = Limit]
         same == y.cap = x.cap /\ y.act = x.act
         inh == IF ~Limit \/ same THEN y
@@ -680,13 +712,15 @@ Request ==
     /\ LET f == Head(s.mgr.todo)
            x == [s EXCEPT !.mgr.todo = Tail(@)]
            told == Told(x, {f}, "now")
-           \* Data that the session has yet to be told of stay marked: the peer
-           \* was asked for an older change.
-           ask == IF Fault = "ask-table" THEN told ELSE [x EXCEPT !.wait = @ \ {f}]
+           \* A request stands for the policy and the datasets, not for the
+           \* validation data: the session may have yet to be told of those.
+           asked == Ask(Recap(x, f), {f})
+           ask == IF Fault = "ask-table" \/ (Fault = "forget-table" /\ f \in x.wait)
+                  THEN Told(asked, {f}, "now") ELSE [asked EXCEPT !.wait = @ \ {f}]
            walk == [Walk(told, f) EXCEPT !.chg = Limit,
                                          !.debt[f] = IF @ = "no" THEN "no" ELSE "local"]
            y == IF Covers(s, f) THEN HoldQueued(walk)
-                ELSE IF Refresh # None THEN Ask(ask, {f})
+                ELSE IF Refresh # None THEN ask
                 ELSE [x EXCEPT !.mgr.bad = @ \cup {f},
                         !.mgr.todo = IF Fault = "one-refusal" THEN <<>> ELSE @]
        IN s' = IF ~s.up THEN [s EXCEPT !.mgr = Idle, !.cap = Cap(s.pol)]
@@ -699,16 +733,29 @@ Request ==
 \* data it leads to, and those may not be the newest (`new`).
 Validate == Can("val") /\ s.stop = None /\ \E f \in Families, full \in BOOLEAN :
     s' = [Use(s, "val") EXCEPT !.val = IF f \in @ THEN @ \ {f} ELSE @ \cup {f},
-            !.jud = [g \in Families |-> IF Limit /\ @[g] = "now" THEN "old" ELSE @[g]],
+            !.jud = [g \in Families |-> IF Limit /\ Uses(s) THEN "old" ELSE @[g]],
             !.chg = Limit, !.fly = [@ EXCEPT !.new = FALSE],
             !.due = [fams |-> @.fams \cup {f}, full |-> @.full \/ full]]
 Deliver ==
     /\ s.mgr = Idle /\ s.due # Quiet /\ s.stop = None
     /\ LET x == [s EXCEPT !.due = Quiet]
            fly == [fams |-> s.due.fams, full |-> s.due.full, new |-> TRUE]
-       IN s' = IF ~s.up THEN x
+       IN s' = IF ~s.up \/ ~Uses(s) THEN x
                ELSE IF Shape.slow THEN [x EXCEPT !.mgr = [Idle EXCEPT !.op = "tell"], !.fly = fly]
                ELSE Settle(Tell(x, fly))
+
+\* A dataset gets other contents, which the session reads at once. It hears of
+\* them only as a refresh of every family (settle_dataset_dependents), and is
+\* asked first whether it can do that.
+Contents ==
+    /\ s.mgr = Idle /\ s.stop = None /\ Can("ds")
+    /\ IF s.up THEN Refresh # None \/ \A f \in Families : Covers(s, f)
+               ELSE \A k \in Keys : s.rib[k] = Gone
+    /\ LET x == [Use(s, "ds") EXCEPT !.ds = ~@]
+           y == [x EXCEPT !.mgr = Manage("data", 0), !.chg = Limit]
+       IN s' = IF ~s.up THEN x
+               ELSE IF Fault = "keep-dataset" THEN Told(y, Families, "old")
+               ELSE [y EXCEPT !.wait = IF Limit THEN Families ELSE @]
 
 \* set_retain_pre_policy and set_rule. Turned on for a live session, only a
 \* marked refresh makes the input whole.
@@ -744,12 +791,12 @@ Expire == Runs /\ s.al.on /\ ~s.al.exp /\ s.al.left = 0 /\
 
 Next == \/ Relimit \/ Tick \/ Expire \/ Announce \/ Resend \/ Withdraw \/ Unsafe
         \/ Borr \/ Eorr \/ Late \/ Answer \/ EndOfRib \/ Admit \/ Lose \/ Return \/ Turn
-        \/ Change \/ Request \/ Validate \/ Deliver \/ Set
+        \/ Change \/ Request \/ Validate \/ Deliver \/ Contents \/ Set
 
 \* A session that has received some table under policy 1, all of it kept.
 Table(adj) ==
     [adj |-> adj, owe |-> {}, asked |-> {}, up |-> TRUE, eor |-> TRUE,
-     pol |-> 1, cap |-> Cap(1), act |-> Shape.acts[1], val |-> {},
+     pol |-> 1, cap |-> Cap(1), act |-> Shape.acts[1], val |-> {}, ds |-> FALSE,
      rib |-> [k \in Keys |-> Gone], retain |-> ~Local \/ Shape.on, has |-> TRUE,
      rule |-> IF Local /\ ~Shape.on THEN "validation" ELSE "all", cov |-> [f \in Families |-> "complete"],
      kept |-> [k \in Keys |-> Empty],
@@ -833,7 +880,8 @@ DataApplied == Settled /\ HasData(s) => \A k \in Keys :
 \* wait for a peer that marks no end have until the deadline to go.
 Within == s.act = "stop" /\ Runs => s.lone \/ ~Over(s)
 LimitMet == s.act = "stop" /\ Settled =>
-    Used(s) <= s.cap \/ s.lone \/ (s.al.inh > 0 /\ ~s.al.exp)
+    /\ Used(s) <= s.cap \/ s.lone \/ (s.al.inh > 0 /\ ~s.al.exp)
+    /\ ~Full(s)
 \* An allowance has one deadline. After it the replay gets no more.
 OneDeadline == s.age <= 1 /\ (s.late /\ s.act = "stop" /\ Runs => Used(s) <= s.cap \/ s.lone)
 \* A replay holds the limits only after a change, and only while kept routes
@@ -862,6 +910,8 @@ Goals == [
     see_inherited |-> s.al.inh > 0 /\ s.debt[1] = "basic",
     see_newer |-> s.fly.fams # {} /\ ~s.fly.new,
     see_untold |-> s.due # Quiet /\ Holds(s),
+    see_dataset |-> Holds(s) /\ s.ds /\ s.pol = 1 /\ s.val = {},
+    see_reads |-> Holds(s) /\ s.val = {} /\ s.left.pol = 1 /\ s.mgr = Idle /\ s.win = {} /\ s.asked = {} ,
     see_capped |-> Holds(s) /\ Out(s, "cap") # {},
     see_short |-> s.cov[1] = "short" /\ Work(s),
     see_late |-> s.cov[1] = "late" /\ ~All(s) /\ Pending(s),

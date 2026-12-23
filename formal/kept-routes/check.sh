@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run from the workspace root.
+# shellcheck disable=SC2030,SC2031,SC2329 # `job` runs functions with their own `work`.
 set -euo pipefail
 model=formal/kept-routes/KeptRoutes
 # TLC writes its states to the temporary directory: use memory if there is any.
@@ -8,23 +9,37 @@ if [[ -z ${TMPDIR:-} && -d /dev/shm && -w /dev/shm ]]; then export TMPDIR=/dev/s
 source formal/tlc.sh
 workers=${TLC_WORKERS:-8}
 
+# job COMMAND...: run it in the background with its own directory, at most
+# $workers at a time. One TLC with one worker each wastes the least.
+pids=()
+job() {
+    while (($(jobs -rp | wc -l) >= workers)); do wait -n || true; done
+    (
+        work=$(mktemp -d "$work/job.XXXXXX")
+        exec 3>&1 >"$work/out" 2>&1
+        trap 'cat "$work/out" >&3; rm -rf "$work"' EXIT
+        "$@"
+    ) &
+    pids+=($!)
+}
 shape() {
     echo "Kept routes: $1"
     sed "s/Focus = .*/Focus = \"$1\"/;${2:-}" "$model.cfg" >"$work/$module.cfg"
-    check_model 300s "$workers"
+    cp "$model.tla" "$work/"
+    check_model 600s
 }
-for focus in local marked families validation switch switch-marked \
-    block block-plain block-marked block-set block-paths block-queue siblings siblings-marked received \
-    stop stop-time stop-edit stop-marked stop-paths stop-paths-marked stop-plain stop-set stop-restart \
-    stop-switch stop-validation; do
-    shape "$focus"
-done
-
 # lasts SPECIFICATION PROPERTY: check that something happens in the end.
 lasts() { echo "s/^INIT .*/SPECIFICATION $1/;/^NEXT /d;/^INVARIANT /d;\$a PROPERTY $2"; }
-for focus in steady steady-families; do shape "$focus" "$(lasts Live Reaches)"; done
-shape stop-plain "$(lasts Live Ends)"
-shape stop-steady "$(lasts LiveTime Expires)"
+for focus in steady steady-families; do job shape "$focus" "$(lasts Live Reaches)"; done
+job shape stop-plain "$(lasts Live Ends)"
+job shape stop-steady "$(lasts LiveTime Expires)"
+# The other long ones go first.
+for focus in local families stop-dataset stop-validation stop-paths-marked marked switch-marked \
+    stop-edit stop-marked stop-switch stop block-marked stop-reads stop-dataset-paths \
+    validation switch block block-plain block-set block-paths block-queue siblings siblings-marked received \
+    stop-time stop-paths stop-plain stop-set stop-restart; do
+    job shape "$focus"
+done
 
 # fault NAME SHAPE INVARIANT. `reject` edits the module too, so name the line.
 fault() {
@@ -36,7 +51,7 @@ never() {
     sed "s/Focus = .*/Focus = \"$2\"/;s/Fault = .*/Fault = \"$1\"/;$(lasts "$3" "$4")" \
         "$model.cfg" >"$work/$module.cfg"
     cp "$model.tla" "$work/"
-    run_tlc "$1" 120s "$workers" || status=$?
+    run_tlc "$1" 120s || status=$?
     if [[ $status != 13 ]] || ! grep -Eq '^Back to state [0-9]+:|^State [0-9]+: Stuttering' "$work/$1.log"; then
         cat "$work/$1.log"
         echo "$1: expected a behavior without $4 (exit 13), got exit $status" >&2
@@ -47,57 +62,68 @@ never() {
 
 # The states that matter are reached.
 for goal in see_overflow see_again see_restore see_setting_off; do
-    fault "$goal" local Unreached
+    job fault "$goal" local Unreached
 done
 for goal in see_refresh see_parked see_sweep see_partial see_retained; do
-    fault "$goal" marked Unreached
+    job fault "$goal" marked Unreached
 done
-fault see_late switch Unreached
-fault see_withheld block-marked Unreached
-fault see_short received Unreached
-fault see_raised stop Unreached
-fault see_untold stop Unreached
-fault see_expired stop-time Unreached
-fault see_inherited stop-restart Unreached
-fault see_newer stop-validation Unreached
-fault see_capped stop-paths Unreached
+job fault see_late switch Unreached
+job fault see_withheld block-marked Unreached
+job fault see_short received Unreached
+job fault see_raised stop Unreached
+job fault see_untold stop Unreached
+job fault see_expired stop-time Unreached
+job fault see_inherited stop-restart Unreached
+job fault see_newer stop-validation Unreached
+job fault see_capped stop-paths Unreached
+job fault see_dataset stop-dataset Unreached
+job fault see_reads stop-reads Unreached
 
 # Defects that were in the code, or were found while the limits were built.
-fault lost-replay local Exact
-fault one-refusal families Exact
-fault late-off marked SettingApplied
-fault revived marked Bounded
-fault capped local NoneBack
-fault whole-early marked WholeIsWhole
-fault long-queue local ShortQueue
-fault split stop-time FairStop
-fault late-gap switch DataApplied
-fault keeps-claim received ShortIsShort
-fault early-end block-marked EpisodeRight
-fault sibling-early siblings NoDouble
-fault window-room siblings-marked FreeSlot
-fault room-stop stop-paths FairStop
-fault switch-hold stop-switch NoOrderStop
-fault renew stop-time OneDeadline
-fault second-allowance stop-time OneDeadline
-fault joint-aggregate stop-time Within
-fault peer-open stop-plain HoldEnds
-fault stale-table stop-validation HoldEnds
-fault early-table stop-set NoOrderStop
-fault ask-table stop-paths-marked NoOrderStop
-fault capped-left stop-paths-marked NoOrderStop
-fault newest-table stop-validation NoOrderStop
-never starve steady Live Reaches
-never peer-open stop-plain Live Ends
-never renew stop-steady LiveTime Expires
+job fault lost-replay local Exact
+job fault one-refusal families Exact
+job fault late-off marked SettingApplied
+job fault revived marked Bounded
+job fault capped local NoneBack
+job fault whole-early marked WholeIsWhole
+job fault long-queue local ShortQueue
+job fault split stop-time FairStop
+job fault late-gap switch DataApplied
+job fault keeps-claim received ShortIsShort
+job fault early-end block-marked EpisodeRight
+job fault sibling-early siblings NoDouble
+job fault window-room siblings-marked FreeSlot
+job fault room-stop stop-paths FairStop
+job fault early-paths stop-paths NoOrderStop
+job fault switch-hold stop-switch NoOrderStop
+job fault renew stop-time OneDeadline
+job fault second-allowance stop-time OneDeadline
+job fault joint-aggregate stop-time Within
+job fault peer-open stop-plain HoldEnds
+job fault stale-table stop-validation HoldEnds
+job fault early-table stop-set NoOrderStop
+job fault ask-table stop-dataset NoOrderStop
+job fault forget-table stop-reads NoOrderStop
+job fault keep-dataset stop-dataset HoldEnds
+job fault capped-left stop-paths-marked NoOrderStop
+job fault capped-data stop-dataset-paths NoOrderStop
+job fault newest-table stop-validation NoOrderStop
+job never starve steady Live Reaches
+job never peer-open stop-plain Live Ends
+job never renew stop-steady LiveTime Expires
 
 # Rules that no defect has broken yet.
-fault extra-reject validation Bounded
-fault partial marked Exact
-fault replay-waiting marked NoneBack
-fault no-restart marked RestartCurrent
-fault told-first stop NoOrderStop
-fault first-hold stop NoOrderStop
-fault skip-waiting stop-marked NoOrderStop
-fault one-turn block FreeSlot
-fault all-free block-queue ShortQueue
+job fault extra-reject validation Bounded
+job fault partial marked Exact
+job fault replay-waiting marked NoneBack
+job fault no-restart marked RestartCurrent
+job fault told-first stop NoOrderStop
+job fault first-hold stop NoOrderStop
+job fault skip-waiting stop-marked NoOrderStop
+job fault one-turn block FreeSlot
+job fault all-free block-queue ShortQueue
+
+status=0
+for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+if ((status)); then echo "A check failed: see above." >&2; fi
+exit $status
