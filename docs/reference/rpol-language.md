@@ -1754,6 +1754,8 @@ non-LLGR iBGP peer wire export also attaches `NO_EXPORT` and rewrites
 therefore cannot make an LLGR-stale route appear fresh to a peer. Adding
 `65535:6` to a fresh route makes a non-LLGR iBGP peer receive the same
 `NO_EXPORT` and `LOCAL_PREF 0` form, whatever `LOCAL_PREF` the policy sets.
+A non-LLGR eBGP peer still receives such a route, with the community: only a
+route that was stale before export policy is withheld from it.
 
 ### Removing by set membership
 
