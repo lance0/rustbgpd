@@ -42,6 +42,7 @@ fn member(
         }),
         state: state as i32,
         uptime_seconds: 86_400,
+        reconnect_in_seconds: Some(0),
         rfc8212_import_policy: proto::Rfc8212PolicyStatus::Present as i32,
         rfc8212_export_policy: proto::Rfc8212PolicyStatus::Present as i32,
         inbound_prefix_limits: bounds
@@ -110,14 +111,17 @@ It comes from one reading: compare it with the neighbor's peak before lowering a
     let rows = serde_json::json!([
         {"address": "192.0.2.11", "remote_asn": 4242, "family": "ipv4_unicast",
          "stage": "received", "count": 400, "limit": 50_000, "ratio": 125.0,
-         "suggested_limit": 800, "status": "high"},
+         "suggested_limit": 800, "status": "high",
+         "note": "limit is more than 10 times the count"},
         {"address": "2001:db8:0:1::22", "remote_asn": 197_000, "family": "ipv6_unicast",
          "stage": "accepted", "count": 60, "limit": 12_000, "ratio": 200.0,
-         "suggested_limit": 160, "status": "high"},
+         "suggested_limit": 160, "status": "high",
+         "note": "limit is more than 10 times the count"},
         {"address": "192.0.2.13", "remote_asn": 51_325, "family": "ipv4_unicast",
          "stage": "accepted", "count": 3, "limit": 100, "ratio": 33.3, "status": "ok"},
         {"address": "192.0.2.14", "remote_asn": 64_496, "family": "ipv4_unicast",
-         "stage": "accepted", "limit": 50_000, "status": "session_down"},
+         "stage": "accepted", "limit": 50_000, "status": "session_down",
+         "note": "no suggestion: session is down"},
     ]);
     let json = stdout(&server.addr, &["--json", "neighbor", "prefix-limits"]);
     assert_eq!(

@@ -2332,7 +2332,7 @@ in `bgp_max_prefix_usage` before you lower a limit: under the default
 
 A limit is high when it is more than ten times the count, with counts below
 100 treated as 100, so a limit of 1,000 or less is never high. In JSON the
-result is `status`:
+result is `status`, and `note` gives the reason in words:
 
 | `status` | Meaning | `suggested_limit` | In `rbgp doctor` |
 |---|---|---|---|
@@ -2342,7 +2342,7 @@ result is `status`:
 | `no_routes` | The session is up and no routes are counted | no | no |
 | `just_established` | The session has been up for less than 5 minutes | no | no |
 | `session_down` | The session is not Established; `count` is absent | no | no |
-| `unavailable` | The session did not answer; `count` is absent | no | no |
+| `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
 | `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
 
 The daemon reports the limit in force, not where it was set. A limit inherited
@@ -4640,7 +4640,9 @@ the peer and each unbounded family with the keys that would bound it. A bound
 on one family does not satisfy the check for another. Static,
 API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients, down sessions, and stale snapshots
 are excluded; the check also requires the daemon's global ASN and peer
-configuration to be available. This advisory warning retains exit status 0.
+configuration to be available. It and the EVPN check below skip a daemon older
+than 0.79.0 that does not report limits by family. This advisory warning
+retains exit status 0.
 
 `peers.high_prefix_limits` is yellow when an inbound prefix limit is more than
 ten times the count it is enforced against, so a large route leak could stay

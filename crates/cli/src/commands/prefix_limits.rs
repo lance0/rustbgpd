@@ -53,6 +53,8 @@ enum Status {
     JustEstablished,
     SessionDown,
     Unavailable,
+    #[serde(rename = "unavailable")]
+    OlderDaemon,
     NoLimit,
 }
 
@@ -66,6 +68,9 @@ impl Status {
             Self::JustEstablished => "no suggestion: session up for less than 5 minutes",
             Self::SessionDown => "no suggestion: session is down",
             Self::Unavailable => "no suggestion: session did not answer",
+            Self::OlderDaemon => {
+                "no suggestion: limits not reported; the daemon is probably older than this rbgp"
+            }
             Self::NoLimit => "no inbound prefix limit",
         }
     }
@@ -95,6 +100,9 @@ struct Row {
     #[serde(skip_serializing_if = "Option::is_none")]
     suggested_limit: Option<u32>,
     status: Status,
+    /// `status` in words, as the table shows it.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    note: &'static str,
     #[serde(skip)]
     neighbor: String,
     #[serde(skip)]
@@ -123,6 +131,17 @@ fn rows(neighbors: &[proto::NeighborState]) -> Vec<Row> {
     neighbors.iter().flat_map(neighbor_rows).collect()
 }
 
+/// Whether the daemon reports its inbound limits by family, so that a missing
+/// row means no limit. Rows first shipped in 0.69.0 together with
+/// `reconnect_in_seconds`, which a daemon always sets; before 0.79.0 they
+/// named a scope this CLI no longer reads.
+pub(super) fn limits_reported(n: &proto::NeighborState) -> bool {
+    n.reconnect_in_seconds.is_some()
+        && n.inbound_prefix_limits
+            .iter()
+            .all(|bound| !bound.family.is_empty())
+}
+
 fn neighbor_rows(n: &proto::NeighborState) -> Vec<Row> {
     let blank = |status| {
         let config = n.config.as_ref();
@@ -137,6 +156,7 @@ fn neighbor_rows(n: &proto::NeighborState) -> Vec<Row> {
             ratio: None,
             suggested_limit: None,
             status,
+            note: status.note(),
             neighbor: output::neighbor_identity(n),
             route_server_client: config.is_some_and(|c| c.route_server_client),
         }
@@ -151,6 +171,9 @@ fn neighbor_rows(n: &proto::NeighborState) -> Vec<Row> {
     } else {
         None
     };
+    if !limits_reported(n) {
+        return vec![blank(unsettled.unwrap_or(Status::OlderDaemon))];
+    }
     if n.inbound_prefix_limits.is_empty() {
         return vec![blank(unsettled.unwrap_or(Status::NoLimit))];
     }
@@ -242,7 +265,7 @@ fn render_table(rows: &[Row]) -> String {
             number(row.limit),
             number(row.ratio.map(|ratio| format!("{ratio:.1}x"))),
             number(row.suggested_limit),
-            row.status.note().to_string(),
+            row.note.to_string(),
         ]
     }));
     let width = |column: usize| cells.iter().map(|row| row[column].len()).max().unwrap_or(0);
@@ -390,6 +413,7 @@ mod tests {
             }),
             state: proto::SessionState::Established as i32,
             uptime_seconds: SETTLE_SECS,
+            reconnect_in_seconds: Some(0),
             inbound_prefix_limits: bounds
                 .iter()
                 .map(
@@ -457,7 +481,7 @@ mod tests {
             assert_eq!(row.count, count);
             assert_eq!(row.limit, Some(50_000));
             assert_eq!(row.suggested_limit, None);
-            assert!(row.status.note().starts_with("no suggestion: "));
+            assert!(row.note.starts_with("no suggestion: "));
             assert_eq!(high_limit_detail(std::slice::from_ref(state)), None);
         }
 
@@ -605,6 +629,30 @@ clients:
                     "{text}"
                 );
             }
+        }
+    }
+
+    /// A daemon that predates the rows, or their family labels, is not taken
+    /// for one without limits.
+    #[test]
+    fn an_older_daemon_does_not_read_as_no_limit() {
+        let mut no_rows = neighbor("192.0.2.1", &[]);
+        assert_eq!(neighbor_rows(&no_rows)[0].status, Status::NoLimit);
+        no_rows.config.as_mut().unwrap().max_prefixes = 50_000;
+        no_rows.reconnect_in_seconds = None;
+        let unlabeled = neighbor("192.0.2.1", &[("", "", 400, 50_000)]);
+        for state in [no_rows, unlabeled] {
+            assert_eq!(
+                serde_json::to_value(neighbor_rows(&state)).unwrap(),
+                serde_json::json!([{
+                    "address": "192.0.2.1",
+                    "remote_asn": 64500,
+                    "status": "unavailable",
+                    "note": "no suggestion: limits not reported; \
+                             the daemon is probably older than this rbgp",
+                }])
+            );
+            assert_eq!(high_limit_detail(std::slice::from_ref(&state)), None);
         }
     }
 }
