@@ -568,10 +568,14 @@ impl Link {
 
 type ManagerCall = Box<dyn FnOnce(&mut PeerManager) + Send>;
 
+/// The messages still to pass, where to tell that one is held, and what lets
+/// it go.
+type Armed = (usize, oneshot::Sender<()>, oneshot::Receiver<()>);
+
 /// Stops the messages from the manager and its sessions to the RIB at a
 /// chosen one, until the walk lets them pass.
 #[derive(Clone, Default)]
-struct Tap(Arc<Mutex<Option<(usize, oneshot::Sender<()>, oneshot::Receiver<()>)>>>);
+struct Tap(Arc<Mutex<Option<Armed>>>);
 
 impl Tap {
     fn between(&self, rib: mpsc::Sender<RibUpdate>) -> mpsc::Sender<RibUpdate> {
@@ -683,7 +687,7 @@ impl Walk {
                 }
             }
         }));
-        for neighbor in initial.neighbors.iter() {
+        for neighbor in &initial.neighbors {
             let resolved = initial.resolve_neighbor(neighbor).unwrap();
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             mgr.add_peer(config, false).await.unwrap();
@@ -768,7 +772,6 @@ impl Walk {
             Event::Connect(routes) if link.is_none() => {
                 self.links.insert(name, Link::connect(&peers, from, routes));
             }
-            Event::Connect(_) => {}
             Event::Announce(routes) => {
                 if let Some(link) = link {
                     link.routes.store(routes, Ordering::SeqCst);
@@ -801,7 +804,7 @@ impl Walk {
                     std::panic::resume_unwind(Box::new("injected session panic"));
                 });
             }),
-            Event::Crash => {}
+            Event::Connect(_) | Event::Crash => {}
         }
     }
 
@@ -847,9 +850,9 @@ impl Walk {
             if up != link.is_some() {
                 return None;
             }
-            let hold = info.hold_time.unwrap();
+            let hold_time = info.hold_time.unwrap();
             if let Some(link) = link
-                && link.hold.load(Ordering::SeqCst) != u32::from(hold)
+                && link.hold.load(Ordering::SeqCst) != u32::from(hold_time)
             {
                 return None;
             }
@@ -877,7 +880,7 @@ impl Walk {
                 held,
                 limit,
                 restart: info.max_prefix_restart_seconds,
-                hold,
+                hold: hold_time,
                 action: info.max_prefix_action.clone(),
                 restart_in: (info.max_prefix_restart_remaining_millis).map(|ms| ms.div_ceil(1_000)),
                 accepted: up.then(|| u32::try_from(info.prefix_count_ipv4).unwrap()),
@@ -1070,8 +1073,8 @@ impl Walk {
         self.fail_last(change.fails, true);
         let config = self.config(&next);
         let done = match change.kind {
-            Kind::Reload => self.reload(change, &next, config).await,
-            Kind::Transaction => self.transaction(change, &next, config).await,
+            Kind::Reload => Box::pin(self.reload(change, &next, config)).await,
+            Kind::Transaction => Box::pin(self.transaction(change, &next, config)).await,
         }?;
         if done {
             self.configured = next;
@@ -1357,7 +1360,7 @@ impl Walk {
                     None => self.pass(*seconds).await,
                 }
             }
-            Step::Change(change) => self.change(change).await,
+            Step::Change(change) => Box::pin(self.change(change)).await,
             Step::End(end, during) => self.end(*end, *during).await,
         }?;
         self.check_config().await
@@ -1392,7 +1395,7 @@ fn walk(steps: &[Step], aggregate: bool, settles: Duration) -> Result<(), (usize
         }
     });
     let result = runtime.block_on(async {
-        let mut walk = Walk::new(aggregate, progress, settles).await;
+        let mut walk = Box::pin(Walk::new(aggregate, progress, settles)).await;
         for (index, step) in steps.iter().enumerate() {
             let result = tokio::select! {
                 result = Box::pin(walk.step(step)) => result,
@@ -1436,7 +1439,7 @@ fn number(name: &str, default: u64) -> u64 {
 /// The report of a history that fails, with only the steps it needs.
 fn failure(seed: u64, steps: usize) -> Option<String> {
     let mut history = history(seed, steps);
-    let aggregate = seed % 3 == 0;
+    let aggregate = seed.is_multiple_of(3);
     let (at, mut error) = walk(&history, aggregate, SETTLE).err()?;
     history.truncate(at + 1);
     let mut shorter = shorten(history, aggregate);
@@ -1456,7 +1459,7 @@ fn failure(seed: u64, steps: usize) -> Option<String> {
 #[test]
 fn random_histories_leave_every_neighbor_as_documented() {
     let first = number("RUSTBGPD_RUN_WALK_SEED", 1);
-    let seeds = first..first + number("RUSTBGPD_RUN_WALK_SEEDS", 40);
+    let seeds = first..first + number("RUSTBGPD_RUN_WALK_SEEDS", 80);
     let steps = usize::try_from(number("RUSTBGPD_RUN_WALK_STEPS", 60)).unwrap();
     let failed: Vec<_> = std::thread::scope(|scope| {
         let threads = (0..4).map(|offset| {

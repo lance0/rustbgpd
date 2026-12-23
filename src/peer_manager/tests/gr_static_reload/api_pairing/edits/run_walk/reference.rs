@@ -132,6 +132,10 @@ pub(super) enum Held {
 pub(super) struct View {
     pub(super) held: Option<Held>,
     /// `None` if it does not report its limit.
+    #[expect(
+        clippy::option_option,
+        reason = "no limit and no report of the limit differ"
+    )]
     pub(super) limit: Option<Option<u32>>,
     pub(super) restart: Option<u32>,
     pub(super) hold: u16,
@@ -1018,6 +1022,10 @@ impl World {
 
     /// What becomes of the stop of `current` when the settings from `before`
     /// return in place of `from`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each one is a fact that the documents name"
+    )]
     fn undone_stop(
         &self,
         before: &Neighbor,
