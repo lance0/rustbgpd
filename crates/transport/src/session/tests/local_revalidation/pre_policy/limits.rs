@@ -493,6 +493,52 @@ async fn many_withheld_paths_of_one_prefix_are_offered_in_pages() {
     assert_eq!(store.withholds(Afi::Ipv4), Some(false));
 }
 
+/// A replay runs while a dataset changes, and the peer is asked for its routes.
+/// The path over the limit was evaluated already, and the new contents refuse it.
+#[tokio::test]
+async fn a_dataset_change_during_a_replay_evaluates_the_capped_paths_again() {
+    for asks in [false, true] {
+        let refused = |asn| parse_dataset_text(asn, DatasetKind::Asn).unwrap();
+        let dataset = DatasetHandle::new("refused", DatasetKind::Asn, refused("65098\n"));
+        let dataset = Arc::new(dataset);
+        let mut f = fixture_with(vrps(vec![]), deny_origins_in(&dataset), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.peer.paths_limit_receive_max = 1;
+        })
+        .await;
+        negotiate(&mut f.session, true, true);
+        f.announce_path((v4(ONE), 1), 1).await;
+        // A table that the session has yet to be told of: a replay starts.
+        f.validation.send_replace(vrps(covering(&[THREE])));
+        let sent = Sent {
+            med: 1,
+            origin: 65011,
+        };
+        f.session
+            .process_update(sent_message((v4(ONE), 2), sent, true))
+            .await;
+        for n in 0..REPLAY_CHUNK {
+            let [high, low] = u16::try_from(n).unwrap().to_be_bytes();
+            f.announce_path((v4([223, high, low, 0]), 1), 1).await;
+            f.rib_routes();
+        }
+        f.session.settle_import_replay().await;
+        f.session.advance_retention(true).await;
+        assert!(f.session.revalidation_pending());
+        dataset.refresh(refused("65011\n")).unwrap();
+        if asks {
+            f.replay(V4).await.unwrap();
+        }
+        f.drain().await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Established,
+            "asks {asks}"
+        );
+        assert_eq!(f.retained_path(ONE, 1), Some(true));
+    }
+}
+
 /// Under `warning`, paths are only withheld from a safety ceiling on. There
 /// they get the room another one leaves, too.
 #[tokio::test]
