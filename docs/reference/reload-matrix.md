@@ -203,12 +203,15 @@ live-policy or reshape changes; see
 [Interface-only neighbors](#interface-only-neighbors)), catalog-only
 policy / neighbor-set / peer-group / global-chain changes, pure live
 policy-chain impact for static neighbors or accepted dynamic peers, and
-peer-group/session reshape impact. Reshapes include peer-group field edits or
-static-neighbor peer-group reassignments that require affected sessions to be
-rebuilt; the transaction executor captures prior static peer configs and
-restores them if apply or persistence fails, and after a successful persist it
-gracefully resets the live dynamic sessions an affected range covers so
-they re-accept under the committed config (ADR-0086); see
+peer-group/session reshape impact. Reshapes include static-neighbor peer-group
+reassignments and peer-group field edits, also of fields that SIGHUP applies in
+place, such as `max_prefixes` or `conditional_advertisements`. Only an edit that
+moves the members' policy chains and no session setting keeps their sessions;
+the plan marks the others `session_reshape`. The transaction executor captures
+prior static peer configs and restores them if apply or persistence fails, and
+after a successful persist it gracefully resets the live dynamic sessions an
+affected range covers so they re-accept under the committed config (ADR-0086);
+see
 [Which dynamic members are reset](#which-dynamic-members-are-reset). Targeted peer-group RPCs
 and SIGHUP partition a group edit's changed fields by impact class: an all-`live`
 change set applies inherited runtime knobs in place to static and accepted
@@ -497,7 +500,7 @@ transactions or commit-confirm rollback.
 | `retain_pre_policy` | live | Hot-applied; no session reset. Turned on for a connected peer, the kept routes are complete once a route refresh with an end marker (RFC 7313) has re-sent them, which the daemon requests, or after the session resets. Until then import policy changes use Route Refresh. Turned off, the kept routes are freed after any re-evaluation still under way. See [the setting](configuration.md#keep-pre-policy-routes-retain_pre_policy). |
 | `discard_path_attributes` | live (purge session reset) | Effective-list changes purge-reset the primary and any inbound collision candidate before rebuilding the static peer. Ordinary GR retention is bypassed: Cease/4 is sent normally, or RFC 8538 Cease/9 wraps Administrative Reset when Notification GR is negotiated. Previously accepted routes disappear before the replacement session can relearn them. None and an explicit empty list are effective-equivalent. |
 | `add_path` | live (effective next session) | RFC 7911 Add-Path send/receive modes and experimental Paths-Limit `receive_max` are negotiated in OPEN. On SIGHUP the reconciler rebuilds the session immediately; a lowered receive cap starts with fresh path accounting on the replacement session. |
-| `log_level` | live | Per-peer tracing level, replaced on SIGHUP without a restart. Each event in a session's span is checked against the current levels, so an edit reaches sessions already running as well as new ones, and an unchanged reload keeps them. The global `RUST_LOG` filter, including any span directives written there, stays restart-required (read once at startup). |
+| `log_level` | live | Per-peer tracing level, replaced on SIGHUP without a restart. Each event in a session's span is checked against the current levels, so an edit reaches sessions already running as well as new ones, and an unchanged reload keeps them. A config transaction saves an edit, but it takes effect at the next SIGHUP or restart. The global `RUST_LOG` filter, including any span directives written there, stays restart-required (read once at startup). |
 | `import_policy` | live | Inline import statements. An Established peer must have negotiated Route Refresh, or keep all its routes under `retain_pre_policy`, to accept a changed chain; otherwise disable the neighbor (withdrawing its routes), apply the edit, then enable it. See [Import replay and graceful restart](#import-replay-and-graceful-restart) for disconnect behavior. When `[global] ebgp_requires_policy` is on, a transition between explicit policy and the ADR-0112 reserved deny requires Route Refresh qualification before any peer is modified. An Established peer without the capability, or a down peer with GR/LLGR-retained routes, rejects the whole transition. |
 | `export_policy` | live | Inline export statements; re-evaluated against the Adj-RIB-Out on next distribution. |
 | `import_policy_chain` | live | Named-chain reference; same re-evaluation behavior, including the Route Refresh and policy-presence qualifications above. |

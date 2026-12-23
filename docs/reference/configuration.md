@@ -2426,7 +2426,10 @@ Communities from accepted routes. The filter runs after decode and RFC 7606
 fault handling, and after first-AS, OTC, next-hop ownership, AS-loop, and
 route-reflector-loop safety checks. It runs before import policy, import explain
 caching, and every RIB route view. The RFC 7854 pre-policy BMP tap is earlier
-and retains the byte-exact UPDATE.
+and retains the byte-exact UPDATE. Discarding Communities (8) or Large
+Communities (32) also removes the member's
+[route-server control communities](#route-server-control-communities-rfc-7947-232--rfc-8195-rs_control_communities),
+so they have no effect even with `rs_control_communities = true`.
 
 Type code 0 and route-safety/framing attributes 1, 2, 3, 6, 7, 14, 15, 17,
 18, 33, and 35 are protected and rejected at config validation. The feature
