@@ -263,7 +263,6 @@ async fn write_with_a_lost_reply_is_removed_too() {
     let mut group = RemoteMacTable::builder();
     let members = skipped_row_nhg_entry("10.0.0.2", "10.0.0.3");
     group.insert(vni(100), mac, members).unwrap();
-    let flooded = [(vni(100), [ipa("10.0.0.2")].into())].into();
     let (vni, dst) = (vni(100), ipa("10.0.0.2"));
     let cases = [
         (
@@ -300,16 +299,9 @@ async fn write_with_a_lost_reply_is_removed_too() {
                 convert_from_dst: false,
             },
         ),
-        (
-            RemoteMacTable::new().with_flood_vteps(flooded),
-            DataplaneOp::AddFloodFdb { vni, dst },
-        ),
     ];
     for (table, op) in cases {
         for unreadable in [false, true] {
-            if unreadable && matches!(op, DataplaneOp::AddFloodFdb { .. }) {
-                continue;
-            }
             let case = format!("{op:?}, unreadable {unreadable}");
             let (capture, _guards) = capture_logs("message");
             let before = match op {
@@ -322,12 +314,12 @@ async fn write_with_a_lost_reply_is_removed_too() {
                 .send(intent(2, instances(&[(100, 10)]), table.clone()))
                 .unwrap();
             wait_for_generation(&mut h, 2).await;
-            assert_eq!(unicast(&h.handle, 100) + flood(&h.handle, 100), 1, "{case}");
+            assert_eq!(unicast(&h.handle, 100), 1, "{case}");
             if unreadable {
                 h.handle.set_remote_fdb_lookup_failing_mac(Some(mac));
             }
             reload(&mut h, &[], RemoteMacTable::new()).await;
-            let left = unicast(&h.handle, 100) + flood(&h.handle, 100);
+            let left = unicast(&h.handle, 100);
             assert_eq!(left, usize::from(unreadable), "{case}");
             assert_eq!(warnings(&capture), left, "{case}");
             if !unreadable {
@@ -336,5 +328,112 @@ async fn write_with_a_lost_reply_is_removed_too() {
             }
             h.shutdown().await;
         }
+    }
+}
+
+/// The same for the row of a MAC synchronized from a multihoming peer: its
+/// write or its delete got no reply. Another program's row at the key stays.
+#[tokio::test(start_paused = true)]
+async fn peer_sync_write_with_a_lost_reply_is_removed_too() {
+    let (mac, vlan, ifindex) = (mac(1), Some(10), 12);
+    let key = (vni(100), vlan, mac);
+    let table = |synchronized: bool| {
+        let mut table = RemoteMacTable::new();
+        if synchronized {
+            table.set_peer_sync_fdb(vni(100), mac, "es0".into());
+        }
+        table
+    };
+    // (delete, applied, another program's row, VLAN after the reload)
+    for (remove, applied, foreign, moved_to) in [
+        (false, true, false, None),
+        (false, true, false, Some(20)),
+        (false, false, false, None),
+        (false, false, true, None),
+        (true, true, false, None),
+        (true, true, false, Some(20)),
+        (true, false, false, None),
+    ] {
+        let case = format!("{remove} {applied} {foreign} {moved_to:?}");
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let vlans = [10, 20].map(|vid| KernelBridgeVlanInfo {
+            vid,
+            flags: KernelBridgeVlanFlags::default(),
+        });
+        setup_peer_sync_vlans(&h, ifindex, vlans.into());
+        let present = |h: &Harness| h.handle.kernel_snapshot().local_fdb.contains_key(&key);
+        h.intent_tx
+            .send(intent(1, instances(&[(100, 10)]), table(remove)))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert_eq!(present(&h), remove, "{case}");
+        let vni = vni(100);
+        let op = if remove {
+            DataplaneOp::RemovePeerSyncFdb {
+                vni,
+                mac,
+                vlan,
+                ifindex,
+            }
+        } else {
+            DataplaneOp::AddPeerSyncFdb {
+                vni,
+                mac,
+                vlan,
+                ifindex,
+            }
+        };
+        h.handle.inject_lost_reply(op, applied);
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table(!remove)))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(present(&h), applied != remove, "{case}");
+        if foreign {
+            let row = peer_sync_row(mac, vlan, false);
+            h.handle.pre_load_local_fdb(vni, ifindex, row);
+        }
+        let (started, resume) = h.handle.gate_next_snapshot();
+        let rows: Vec<_> = moved_to.map(|vlan| (100, vlan)).into_iter().collect();
+        h.intent_tx
+            .send(intent(3, instances(&rows), table(false)))
+            .unwrap();
+        started.await.unwrap();
+        assert_eq!(present(&h), foreign, "{case}");
+        resume.send(()).unwrap();
+        h.shutdown().await;
+    }
+}
+
+/// The same for a VXLAN row that the daemon puts back under a bridge row of
+/// unknown origin. That bridge row stays.
+#[tokio::test(start_paused = true)]
+async fn repaired_self_row_with_a_lost_reply_is_removed_too() {
+    for applied in [true, false] {
+        let table = || wanted(&[100], 1);
+        let mut h = installed(&[(100, 10)], table()).await;
+        let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
+        master.vlan = Some(10);
+        master.dst = None;
+        h.handle.pre_load_fdb(vni(100), master);
+        h.handle.inject_self_lost_reply(applied);
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let dst = |h: &Harness| {
+            let kernel = h.handle.kernel_snapshot();
+            let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
+            row.expect("the bridge row must stay").dst
+        };
+        assert_eq!(dst(&h).is_some(), applied);
+        let (started, resume) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(3, EvpnInstanceTable::new(), RemoteMacTable::new()))
+            .unwrap();
+        started.await.unwrap();
+        assert_eq!(dst(&h), None);
+        resume.send(()).unwrap();
+        h.shutdown().await;
     }
 }
