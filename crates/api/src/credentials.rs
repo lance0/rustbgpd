@@ -644,13 +644,17 @@ mod tests {
         let (client, client_key) = signed_leaf(&issuer, name, ExtendedKeyUsagePurpose::ClientAuth);
         let mut roots = RootCertStore::empty();
         roots.add(ca.der().clone()).unwrap();
-        let client_config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_client_auth_cert(
-                vec![client.der().clone()],
-                PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
-            )
-            .unwrap();
+        let client_config = ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(
+            vec![client.der().clone()],
+            PrivateKeyDer::Pkcs8(client_key.serialize_der().into()),
+        )
+        .unwrap();
         TlsBundle {
             ca_pem: ca.pem(),
             server_pem: server.pem(),
@@ -1187,13 +1191,17 @@ mod tests {
                 let mut roots = RootCertStore::empty();
                 roots.add(ca.der().clone()).unwrap();
                 Arc::new(
-                    ClientConfig::builder()
-                        .with_root_certificates(roots)
-                        .with_client_auth_cert(
-                            vec![cert.der().clone()],
-                            PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-                        )
-                        .unwrap(),
+                    ClientConfig::builder_with_provider(Arc::new(
+                        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
+                    .with_root_certificates(roots)
+                    .with_client_auth_cert(
+                        vec![cert.der().clone()],
+                        PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+                    )
+                    .unwrap(),
                 )
             };
             Self {
@@ -1453,13 +1461,17 @@ mod tests {
             roots
                 .add(CertificateDer::from_pem_slice(root.ca_pem.as_bytes()).unwrap())
                 .unwrap();
-            let client = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_client_auth_cert(
-                    vec![leaf.der().clone(), intermediate_cert.der().clone()],
-                    PrivateKeyDer::Pkcs8(key.serialize_der().into()),
-                )
-                .unwrap();
+            let client = ClientConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(
+                vec![leaf.der().clone(), intermediate_cert.der().clone()],
+                PrivateKeyDer::Pkcs8(key.serialize_der().into()),
+            )
+            .unwrap();
             Self {
                 root,
                 intermediate,
@@ -1828,6 +1840,22 @@ mod tests {
             client: Result<(HandshakeKind, ProtocolVersion), rustls::Error>,
         }
 
+        /// A client that sends only its first configured group's share even
+        /// when later groups are listed, like a P-384-first client that lists
+        /// the hybrid without offering a hybrid share.
+        #[derive(Debug)]
+        struct FirstGroupShareOnly;
+
+        impl rustls::client::KeyShareSelector for FirstGroupShareOnly {
+            fn select_key_shares(
+                &self,
+                hint: Option<usize>,
+                _supported: &[&'static dyn rustls::crypto::SupportedKxGroup],
+            ) -> rustls::client::KeyShareSelection {
+                rustls::client::KeyShareSelection::new().with(hint.unwrap_or(0))
+            }
+        }
+
         fn tls_error(error: &std::io::Error) -> rustls::Error {
             error
                 .get_ref()
@@ -1844,8 +1872,17 @@ mod tests {
             provider: CryptoProvider,
             versions: &[&'static SupportedProtocolVersion],
         ) -> Outcome {
+            handshake_with_selector(fixture, provider, versions, None).await
+        }
+
+        async fn handshake_with_selector(
+            fixture: &Fixture,
+            provider: CryptoProvider,
+            versions: &[&'static SupportedProtocolVersion],
+            selector: Option<&'static dyn rustls::client::KeyShareSelector>,
+        ) -> Outcome {
             let (cert, key) = &fixture.client;
-            let client = ClientConfig::builder_with_provider(Arc::new(provider))
+            let mut client = ClientConfig::builder_with_provider(Arc::new(provider))
                 .with_protocol_versions(versions)
                 .unwrap()
                 .with_root_certificates(fixture.roots.clone())
@@ -1854,6 +1891,9 @@ mod tests {
                     PrivateKeyDer::Pkcs8(key.serialize_der().into()),
                 )
                 .unwrap();
+            if let Some(selector) = selector {
+                client.kx_selector = selector;
+            }
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let config = fixture.store.load().listener(0).tls.clone().unwrap();
@@ -1887,6 +1927,7 @@ mod tests {
         }
 
         const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+        const ONLY_FIRST_GROUP_SHARE: FirstGroupShareOnly = FirstGroupShareOnly;
         /// A client that prefers the hybrid and keeps every classical group.
         const POST_QUANTUM_FIRST: &[NamedGroup] = &[
             NamedGroup::X25519MLKEM768,
@@ -1915,15 +1956,39 @@ mod tests {
                 outcome.client,
                 Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
             );
-            // A client that sends a P-384 share and merely lists the hybrid
-            // keeps P-384: the listener accepts an offered share it supports
-            // and does not spend a HelloRetryRequest to move the client up.
-            let p384_first = client(&[NamedGroup::secp384r1, NamedGroup::X25519MLKEM768]);
-            let outcome = handshake(&fixture, p384_first, TLS13).await;
-            assert_eq!(outcome.server, Ok(NamedGroup::secp384r1));
+        }
+
+        #[tokio::test]
+        async fn a_p384_first_client_negotiates_hybrid_with_and_without_a_retry() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            let p384_first = || client(&[NamedGroup::secp384r1, NamedGroup::X25519MLKEM768]);
+
+            // rustls 0.23.49's default selector sends shares for the most
+            // preferred post-quantum and classical groups, so this P-384-first
+            // client sends both shares and gets the hybrid without a retry.
+            let outcome = handshake(&fixture, p384_first(), TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
             assert_eq!(
                 outcome.client,
                 Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
+            );
+
+            // A client that lists the hybrid but sends only its first group's
+            // P-384 share in ClientHello is moved to the hybrid with one retry.
+            let outcome = handshake_with_selector(
+                &fixture,
+                p384_first(),
+                TLS13,
+                Some(&ONLY_FIRST_GROUP_SHARE),
+            )
+            .await;
+            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                outcome.client,
+                Ok((
+                    HandshakeKind::FullWithHelloRetryRequest,
+                    ProtocolVersion::TLSv1_3
+                ))
             );
         }
 

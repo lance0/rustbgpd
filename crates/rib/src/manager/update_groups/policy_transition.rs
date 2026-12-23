@@ -4,10 +4,11 @@ use super::{
     BatchedMemberSupplement, BatchedTransitionCounters, BatchedTransitionInventory,
     CleanPolicyTransitionInventory, CleanPolicyTransitionInventoryBuilder, FastMap, GroupKey,
     GroupMembership, GroupRibOut, LargeCommunity, NextHopAction, PolicyAction, PolicyChain,
-    PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, SlotChange,
+    PolicyTransitionGroupStart, Prefix, RibManager, Route, RuleClasses, RunnerUp, SlotChange,
     UpdateGroupClassification, classify_update_group, routes_equal, source_control_input,
 };
 use crate::PeerId;
+use crate::manager::distribution::rs_control::{rs_control_projection, rs_control_route_tagged};
 use crate::manager::{POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE, PolicyFilteredRouteKey};
 use std::collections::HashSet;
 use tracing::info;
@@ -41,6 +42,216 @@ enum InventoryEntry {
         next_hop: Option<NextHopAction>,
         rule: u32,
     },
+}
+
+/// The change at one member's own slot, where the shared delta excludes it.
+enum OwnSlot<'a> {
+    Same,
+    /// The lane entry goes out unmodified.
+    Announce(&'a RunnerUp),
+    Withdraw,
+    /// The member's control communities were resolved on both sides.
+    Controlled(SlotChange),
+}
+
+/// What one destination row contributes to a shared policy move.
+struct BatchedRow<'a> {
+    /// The source group stages the key too.
+    matched: bool,
+    /// The row rides the shared delta, with `next_hop`.
+    changed: bool,
+    next_hop: Option<NextHopAction>,
+    /// The ranked fallback list, or the entry it starts from, changed.
+    fallback_changed: bool,
+    /// The slot of the row's own source.
+    own: OwnSlot<'a>,
+}
+
+/// The one rule for a row of a shared policy move, read from the two tables
+/// alone, so that a walk may take rows in any order and take a row again.
+struct BatchedRowRule<'a> {
+    source: &'a GroupRibOut,
+    destination: &'a GroupRibOut,
+    rs_asns: &'a [u32],
+    rs_control: &'a dyn Fn(PeerId) -> Option<(u32, u32)>,
+}
+
+impl<'a> BatchedRowRule<'a> {
+    fn attrs_tagged(&self, (communities, large): (&[u32], &[LargeCommunity])) -> bool {
+        self.rs_asns
+            .iter()
+            .any(|&rs_asn| rs_control_route_tagged(communities, large, rs_asn))
+    }
+
+    fn route_tagged(&self, route: &Route) -> bool {
+        self.attrs_tagged((route.communities(), route.large_communities()))
+    }
+
+    fn same_projection(
+        &self,
+        old: (&[u32], &[LargeCommunity]),
+        new: (&[u32], &[LargeCommunity]),
+    ) -> bool {
+        rs_control_projection(old.0, old.1, self.rs_asns)
+            == rs_control_projection(new.0, new.1, self.rs_asns)
+    }
+
+    /// The pre-commit backstop strips an OTC-blocked route from every
+    /// emission; an emitted delta containing one cannot ride the
+    /// shared payload, so its cohort degrades to the per-member path
+    /// (which runs the backstop at its own seams).
+    fn blocked(&self, route: &Route) -> bool {
+        crate::manager::distribution::otc_egress_blocked(route, self.destination.local_role)
+    }
+
+    /// The control rule of a changed row, `0` for an untagged one.
+    fn class(&self, route: &Route, classes: &mut RuleClasses) -> u32 {
+        let control = self
+            .destination
+            .source_control((route.prefix, route.path_id));
+        let tagged = self.route_tagged(route) || self.attrs_tagged(control);
+        classes.rule_for(tagged, control, self.rs_asns, self.destination.table.len())
+    }
+
+    /// Compare the destination's `route` with the source's row at its key,
+    /// or refuse the shared move. A caller that already found a changed
+    /// fallback list passes `fallback_known` to skip that comparison.
+    fn row(
+        &self,
+        route: &Route,
+        fallback_known: bool,
+    ) -> Result<BatchedRow<'a>, PacedFallbackCause> {
+        let (source, destination, rs_asns) = (self.source, self.destination, self.rs_asns);
+        let key = (route.prefix, route.path_id);
+        let next_hop = destination.nh_override(key);
+        let prior = source.table.get(&route.prefix, route.path_id);
+        let changed = prior
+            .is_none_or(|old| !routes_equal(old, route) || source.nh_override(key) != next_hop);
+        let action_only = |old: Option<super::AdvEntry<'_>>, new: Option<super::AdvEntry<'_>>| {
+            old.zip(new)
+                .is_some_and(|(old, new)| old.nh != new.nh && routes_equal(old.route, new.route))
+        };
+        // Resolve both source exceptions too: a policy winner change can
+        // replace an old lane with an equal Route but a different action.
+        if prior.is_some_and(|old| changed && routes_equal(old, route))
+            || [route.peer, prior.map_or(route.peer, |old| old.peer)]
+                .into_iter()
+                .any(|member| {
+                    action_only(
+                        source.adv_entry(member, &route.prefix, route.path_id),
+                        destination.adv_entry(member, &route.prefix, route.path_id),
+                    )
+                })
+        {
+            return Err(PacedFallbackCause::InventoryRejected);
+        }
+        // Member verdicts come from the SOURCE control, so they hold
+        // across the move only when both groups project it the same.
+        if !rs_asns.is_empty()
+            && prior.is_some()
+            && !self.same_projection(source.source_control(key), destination.source_control(key))
+        {
+            return Err(PacedFallbackCause::RsControlChanged);
+        }
+        // An rs-control member whose winner is suppressed toward it holds
+        // a fallback candidate; a policy that changes that list changes
+        // the member's slot without touching the shared entries.
+        // Only a member named by a suppression index can need this
+        // correction. Check both indexes before reserving its delivery.
+        let fallback_changed =
+            !fallback_known && !rs_asns.is_empty() && source.per_client_best && {
+                let old = source.rs_fallback.get(&route.prefix);
+                let new = destination.rs_fallback.get(&route.prefix);
+                !super::payload::rs_fallback_equal(old, new)
+                    || (new.is_some() && prior.is_none_or(|old| old.peer != route.peer))
+            };
+        if changed && self.blocked(route) {
+            return Err(PacedFallbackCause::InventoryRejected);
+        }
+        Ok(BatchedRow {
+            matched: prior.is_some(),
+            changed,
+            next_hop,
+            fallback_changed,
+            own: self.own_slot(route, prior)?,
+        })
+    }
+
+    /// Member-scoped correction for the slot's own source — the
+    /// one member the shared exclusion silences at this key. Its
+    /// wire held `adv_source(m)` (the source group's lane
+    /// substitution when it also sourced the old winner, the old
+    /// entry otherwise); its target is the destination lane's
+    /// substitution or nothing (ADR-0126 Decision 4).
+    fn own_slot(
+        &self,
+        route: &Route,
+        prior: Option<&Route>,
+    ) -> Result<OwnSlot<'a>, PacedFallbackCause> {
+        let (source, destination, rs_asns) = (self.source, self.destination, self.rs_asns);
+        let lane_new = destination.runner_up.get(&route.prefix);
+        let prior_source = prior.map(|prior_route| prior_route.peer);
+        let lane_old = source.runner_up.get(&route.prefix);
+        // One member receives this row, so its own slots decide it when
+        // control communities can suppress or rewrite the lane.
+        let controlled = (source.per_client_best && !rs_asns.is_empty())
+            .then(|| (self.rs_control)(route.peer))
+            .flatten()
+            .filter(|_| {
+                source.rs_fallback.contains_key(&route.prefix)
+                    || destination.rs_fallback.contains_key(&route.prefix)
+                    || [lane_old, lane_new].into_iter().flatten().any(|entry| {
+                        self.route_tagged(&entry.route)
+                            || self.attrs_tagged(source_control_input(entry.source_attrs.as_ref()))
+                    })
+            });
+        if let Some(rs) = controlled {
+            if lane_new.is_some_and(|entry| self.blocked(&entry.route)) {
+                return Err(PacedFallbackCause::InventoryRejected);
+            }
+            let key = (route.prefix, route.path_id);
+            return Ok(OwnSlot::Controlled(
+                destination.rs_slot_change(source, route.peer, key, rs),
+            ));
+        }
+        let Some(entry) = lane_new else {
+            // Over-withdraw-safe: emit whenever the source group
+            // staged the key and the member's wire could hold
+            // anything there (a displaced other-sourced entry — the
+            // source-flip arm — or a retired substitution). A no-op
+            // when the wire was already empty.
+            let had_wire =
+                prior.is_some() && (prior_source != Some(route.peer) || lane_old.is_some());
+            return Ok(if had_wire {
+                OwnSlot::Withdraw
+            } else {
+                OwnSlot::Same
+            });
+        };
+        // Equal post-policy lanes can still prepend differently.
+        // A prepend-only control has no ranked fallback list.
+        let suppressed = prior_source == Some(route.peer)
+            && lane_old.is_some_and(|prev| {
+                routes_equal(&prev.route, &entry.route)
+                    && prev.nh == entry.nh
+                    && (rs_asns.is_empty()
+                        || self.same_projection(
+                            source
+                                .source_control_for_route(&prev.route, prev.source_attrs.as_ref()),
+                            destination.source_control_for_route(
+                                &entry.route,
+                                entry.source_attrs.as_ref(),
+                            ),
+                        ))
+            });
+        if suppressed {
+            return Ok(OwnSlot::Same);
+        }
+        if self.blocked(&entry.route) {
+            return Err(PacedFallbackCause::InventoryRejected);
+        }
+        Ok(OwnSlot::Announce(entry))
+    }
 }
 
 /// The inventory term of a key whose source control communities differ
@@ -92,9 +303,6 @@ fn inventory_entry(
     loc: &crate::loc_rib::LocRib,
     newly_permitted: &mut HashSet<Prefix>,
 ) -> Result<InventoryEntry, &'static str> {
-    use crate::manager::distribution::rs_control::{
-        rs_control_projection, rs_control_route_tagged,
-    };
     let key = (route.prefix, route.path_id);
     let source = (!rs_asns.is_empty()).then(|| new.source_control(key));
     let next_hop = new.nh_override(key);
@@ -2126,9 +2334,10 @@ impl RibManager {
     /// row's rule is interned from its SOURCE control, which must project
     /// the same in both groups (refused as `rs_control_changed` otherwise),
     /// so every member keeps its verdict and needs only a per-member filter.
-    /// A tagged exception-lane entry still refuses. The refusal names its
-    /// cause; a speculative refusal hands any partial inventory
-    /// to the newly created table's retirement owner.
+    /// [`BatchedRowRule`] decides each row; a client whose own slot control
+    /// communities can suppress or rewrite gets its correction there. The
+    /// refusal names its cause; a speculative refusal hands any partial
+    /// inventory to the newly created table's retirement owner.
     ///
     /// The shared announce carries each destination entry whose wire
     /// form differs from the source entry at the same key
@@ -2144,8 +2353,8 @@ impl RibManager {
     /// [`RibManager::apply_group_join_counters`] would derive per member.
     #[expect(
         clippy::too_many_lines,
-        reason = "one walk keeps the shared delta, the lane supplements, the \
-                  OTC/rs-control degrade gates, and the counter fold aligned"
+        reason = "one walk keeps the shared delta, the lane supplements, \
+                  refusal retirement, and the counter fold aligned"
     )]
     pub(in crate::manager) fn batched_transition_inventory(
         source: &GroupRibOut,
@@ -2162,9 +2371,6 @@ impl RibManager {
             Option<Box<super::RejectedBatchedInventory>>,
         ),
     > {
-        use crate::manager::distribution::rs_control::{
-            rs_control_projection, rs_control_route_tagged,
-        };
         debug_assert!(!speculative || destination.members.is_empty());
         // Every prefix with a reportable OTC rejection has a diagnostic map entry,
         // even when per-client best also stages an alternate. Membership changes
@@ -2172,25 +2378,11 @@ impl RibManager {
         if !source.otc_blocked.is_empty() || !destination.otc_blocked.is_empty() {
             return Err((PacedFallbackCause::InventoryRejected, None));
         }
-        let attrs_tagged = |attrs: (&[u32], &[LargeCommunity])| {
-            rs_asns
-                .iter()
-                .any(|&rs_asn| rs_control_route_tagged(attrs.0, attrs.1, rs_asn))
-        };
-        let projection = |(communities, large): (&[u32], &[LargeCommunity])| {
-            rs_control_projection(communities, large, rs_asns)
-        };
-        let route_tagged = |route: &Route| {
-            rs_asns.iter().any(|&rs_asn| {
-                rs_control_route_tagged(route.communities(), route.large_communities(), rs_asn)
-            })
-        };
-        // The pre-commit backstop strips an OTC-blocked route from every
-        // emission; an emitted delta containing one cannot ride the
-        // shared payload, so its cohort degrades to the per-member path
-        // (which runs the backstop at its own seams).
-        let blocked = |route: &Route| {
-            crate::manager::distribution::otc_egress_blocked(route, destination.local_role)
+        let rule = BatchedRowRule {
+            source,
+            destination,
+            rs_asns,
+            rs_control,
         };
         checkpoint(true);
         let mut announce: Vec<Route> = Vec::with_capacity(destination.table.len());
@@ -2206,82 +2398,32 @@ impl RibManager {
         let mut matched = 0;
         let mut rejected = None;
         let mut fallback_changed = false;
-        'destination: for route in destination.table.iter() {
+        for route in destination.table.iter() {
             checkpoint(false);
-            let key = (route.prefix, route.path_id);
-            let next_hop = destination.nh_override(key);
-            let prior = source.table.get(&route.prefix, route.path_id);
-            matched += usize::from(prior.is_some());
             visit_destination(route.prefix);
-            let action_only = |old: Option<super::AdvEntry<'_>>,
-                               new: Option<super::AdvEntry<'_>>| {
-                old.zip(new).is_some_and(|(old, new)| {
-                    old.nh != new.nh && routes_equal(old.route, new.route)
-                })
-            };
-            // Resolve both source exceptions too: a policy winner change can
-            // replace an old lane with an equal Route but a different action.
-            if prior
-                .is_some_and(|old| routes_equal(old, route) && source.nh_override(key) != next_hop)
-                || [route.peer, prior.map_or(route.peer, |old| old.peer)]
-                    .into_iter()
-                    .any(|member| {
-                        action_only(
-                            source.adv_entry(member, &route.prefix, route.path_id),
-                            destination.adv_entry(member, &route.prefix, route.path_id),
-                        )
-                    })
-            {
-                rejected = Some(PacedFallbackCause::InventoryRejected);
-                break 'destination;
-            }
-            // Member verdicts come from the SOURCE control, so they hold
-            // across the move only when both groups project it the same.
-            if !rs_asns.is_empty()
-                && prior.is_some()
-                && projection(source.source_control(key))
-                    != projection(destination.source_control(key))
-            {
-                rejected = Some(PacedFallbackCause::RsControlChanged);
-                break 'destination;
-            }
-            // An rs-control member whose winner is suppressed toward it holds
-            // a fallback candidate; a policy that changes that list changes
-            // the member's slot without touching the shared entries.
-            // Only a member named by a suppression index can need this
-            // correction. Check both indexes before reserving its delivery.
-            if !fallback_changed && !rs_asns.is_empty() && source.per_client_best {
-                let old = source.rs_fallback.get(&route.prefix);
-                let new = destination.rs_fallback.get(&route.prefix);
-                fallback_changed = !super::payload::rs_fallback_equal(old, new)
-                    || (new.is_some() && prior.is_none_or(|old| old.peer != route.peer));
-            }
-            let changed = match prior {
-                None => true,
-                Some(prior_route) => {
-                    !routes_equal(prior_route, route) || source.nh_override(key) != next_hop
+            let row = match rule.row(route, fallback_changed) {
+                Ok(row) => row,
+                Err(cause) => {
+                    rejected = Some(cause);
+                    break;
                 }
             };
-            if changed {
-                if blocked(route) {
-                    rejected = Some(PacedFallbackCause::InventoryRejected);
-                    break 'destination;
-                }
+            matched += usize::from(row.matched);
+            fallback_changed |= row.fallback_changed;
+            if row.changed {
                 if !rs_asns.is_empty() {
-                    let control = destination.source_control(key);
-                    let tagged = route_tagged(route) || attrs_tagged(control);
-                    let rule = classes.rule_for(tagged, control, rs_asns, destination.table.len());
-                    if rule != 0 || !rules.is_empty() {
+                    let class = rule.class(route, &mut classes);
+                    if class != 0 || !rules.is_empty() {
                         if rules.is_empty() {
                             checkpoint(true);
                             rules.reserve_exact(destination.table.len());
                             rules.resize(announce.len(), 0);
                             checkpoint(true);
                         }
-                        rules.push(rule);
+                        rules.push(class);
                     }
                 }
-                next_hop_override.push(next_hop);
+                next_hop_override.push(row.next_hop);
                 announce.push(route.clone());
             }
             // Counter fold: one permit per staged entry, labelled by its
@@ -2289,100 +2431,41 @@ impl RibManager {
             // Decision 4 `totals − own + lane` synthesis below.
             let label = destination.permit_policy_label.clone();
             counters.record_permit(route.peer, label);
-            // Member-scoped correction for the slot's own source — the
-            // one member the shared exclusion silences at this key. Its
-            // wire held `adv_source(m)` (the source group's lane
-            // substitution when it also sourced the old winner, the old
-            // entry otherwise); its target is the destination lane's
-            // substitution or nothing (ADR-0126 Decision 4).
-            let lane_new = destination.runner_up.get(&route.prefix);
-            let prior_source = prior.map(|prior_route| prior_route.peer);
-            let lane_old = source.runner_up.get(&route.prefix);
-            // One member receives this row, so its own slots decide it when
-            // control communities can suppress or rewrite the lane.
-            let controlled = (source.per_client_best && !rs_asns.is_empty())
-                .then(|| rs_control(route.peer))
-                .flatten()
-                .filter(|_| {
-                    source.rs_fallback.contains_key(&route.prefix)
-                        || destination.rs_fallback.contains_key(&route.prefix)
-                        || [lane_old, lane_new].into_iter().flatten().any(|entry| {
-                            route_tagged(&entry.route)
-                                || attrs_tagged(source_control_input(entry.source_attrs.as_ref()))
-                        })
-                });
-            if let Some(rs) = controlled {
-                if lane_new.is_some_and(|entry| blocked(&entry.route)) {
-                    rejected = Some(PacedFallbackCause::InventoryRejected);
-                    break 'destination;
-                }
-                match destination.rs_slot_change(source, route.peer, key, rs) {
-                    SlotChange::Same => {}
-                    SlotChange::Announce(row) => supplements
-                        .entry(route.peer)
-                        .or_default()
-                        .announce
-                        .push(*row),
-                    SlotChange::Withdraw => {
-                        supplements
-                            .entry(route.peer)
-                            .or_default()
-                            .withdraw
-                            .push(key);
-                    }
-                }
-            } else if let Some(entry) = lane_new {
-                // Equal post-policy lanes can still prepend differently.
-                // A prepend-only control has no ranked fallback list.
-                let suppressed = prior_source == Some(route.peer)
-                    && lane_old.is_some_and(|prev| {
-                        routes_equal(&prev.route, &entry.route)
-                            && prev.nh == entry.nh
-                            && (rs_asns.is_empty()
-                                || projection(source.source_control_for_route(
-                                    &prev.route,
-                                    prev.source_attrs.as_ref(),
-                                )) == projection(destination.source_control_for_route(
-                                    &entry.route,
-                                    entry.source_attrs.as_ref(),
-                                )))
-                    });
-                if !suppressed {
-                    if blocked(&entry.route) {
-                        rejected = Some(PacedFallbackCause::InventoryRejected);
-                        break 'destination;
-                    }
+            let key = (route.prefix, route.path_id);
+            let source_count = || {
+                destination
+                    .source_counts
+                    .get(&route.peer)
+                    .map_or(0, |counts| counts[0] + counts[1])
+            };
+            match row.own {
+                OwnSlot::Controlled(SlotChange::Same) | OwnSlot::Same => {}
+                OwnSlot::Controlled(SlotChange::Announce(row)) => supplements
+                    .entry(route.peer)
+                    .or_default()
+                    .announce
+                    .push(*row),
+                OwnSlot::Controlled(SlotChange::Withdraw) => supplements
+                    .entry(route.peer)
+                    .or_default()
+                    .withdraw
+                    .push(key),
+                OwnSlot::Announce(entry) => {
                     let supplement = supplements.entry(route.peer).or_default();
                     if supplement.announce.capacity() == 0 {
-                        let source_count = destination
-                            .source_counts
-                            .get(&route.peer)
-                            .map_or(0, |counts| counts[0] + counts[1]);
                         checkpoint(true);
-                        supplement.announce.reserve_exact(source_count);
+                        supplement.announce.reserve_exact(source_count());
                         checkpoint(true);
                     }
                     supplement
                         .announce
                         .push((entry.route.clone(), entry.nh.clone()));
                 }
-            } else {
-                // Over-withdraw-safe: emit whenever the source group
-                // staged the key and the member's wire could hold
-                // anything there (a displaced other-sourced entry — the
-                // source-flip arm — or a retired substitution). A no-op
-                // when the wire was already empty.
-                let had_wire =
-                    prior.is_some() && (prior_source != Some(route.peer) || lane_old.is_some());
-                if had_wire {
+                OwnSlot::Withdraw => {
                     let supplement = supplements.entry(route.peer).or_default();
                     if supplement.withdraw.capacity() == 0 {
-                        let source_count = destination
-                            .source_counts
-                            .get(&route.peer)
-                            .map_or(0, |counts| counts[0] + counts[1]);
                         checkpoint(true);
-                        supplement.withdraw.reserve_exact(source_count);
+                        supplement.withdraw.reserve_exact(source_count());
                         checkpoint(true);
                     }
                     supplement.withdraw.push(key);

@@ -918,6 +918,7 @@ impl RibManager {
             // but must still leave a fully populated lane behind.
             for (prefix, entry, rs_fallback) in lane_updates {
                 checkpoint();
+                group.log_inventory_write((prefix, 0));
                 group.apply_lane(prefix, entry);
                 group.apply_rs_fallback(prefix, rs_fallback);
             }
