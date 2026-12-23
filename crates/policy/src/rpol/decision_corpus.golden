@@ -1,10 +1,10 @@
-# rpol decision corpus: 310 programs, 2243 cases. Regenerate with
+# rpol decision corpus: 311 programs, 2283 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 47
 ast.policy.parameters 37
-ast.stmt.if 652
+ast.stmt.if 686
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
@@ -12,9 +12,9 @@ ast.stmt.for 123
 ast.stmt.call 96
 ast.for.field 102
 ast.for.set 21
-ast.action.accept 1472
+ast.action.accept 1484
 ast.action.done 23
-ast.action.reject 533
+ast.action.reject 561
 ast.action.set-local-pref 208
 ast.action.set-med 342
 ast.action.set-next-hop-self 3
@@ -59,26 +59,26 @@ ast.expr.matches 26
 ast.expr.contains 6
 ast.contains.literal 5
 ast.contains.parameter 1
-ast.expr.value-cmp 121
+ast.expr.value-cmp 155
 ast.expr.apply 1
 ast.call-arg.integer 43
 ast.call-arg.name 17
 ast.call-arg.community 13
 ast.call-arg.ip 13
-ast.value.literal 486
+ast.value.literal 520
 ast.value.community 16
-ast.value.identifier 128
-ast.value.field 212
-ast.value.arithmetic 189
-ast.value.call 72
+ast.value.identifier 148
+ast.value.field 246
+ast.value.arithmetic 223
+ast.value.call 106
 ast.arith.add 127
 ast.arith.sub 35
-ast.arith.mul 102
+ast.arith.mul 136
 ast.arith.div 11
 ast.arith.rem 11
 ast.cmp.eq 230
 ast.cmp.ne 40
-ast.cmp.ge 221
+ast.cmp.ge 255
 ast.cmp.le 4
 ast.rhs.integer 165
 ast.rhs.identifier 92
@@ -92,7 +92,7 @@ ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
 ast.field.route.as-path 97
-ast.field.route.as-path.len 70
+ast.field.route.as-path.len 104
 ast.field.route.as-path.first 5
 ast.field.route.as-path.unique-len 3
 ast.field.route.communities.len 4
@@ -100,7 +100,7 @@ ast.field.route.large-communities.len 3
 ast.field.route.ext-communities.len 2
 ast.field.route.origin-as 73
 ast.field.route.local-pref 96
-ast.field.route.med 290
+ast.field.route.med 324
 ast.field.route.next-hop 22
 ast.field.route.rpki 39
 ast.field.route.aspa 12
@@ -147,8 +147,8 @@ ast.decl.as-path-set 23
 ast.decl.dataset.prefix-set 2
 ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 6
-ast.decl.fn 31
-ast.decl.fn.let 21
+ast.decl.fn 51
+ast.decl.fn.let 41
 ast.decl.test 293
 ast.set.community.standard 37
 ast.set.community.large 3
@@ -204,7 +204,7 @@ ast.test.with.without.local-pref 5
 ast.test.with.without.med 4
 ast.test.with.without.next-hop 1
 ast.test.with.without.prepend 1
-ir.guard.true 1657
+ir.guard.true 1683
 ir.guard.prefix-in-set 222
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 306
@@ -236,7 +236,7 @@ ir.guard.family-is 101
 ir.guard.family-ne 12
 ir.guard.rpki-is 52
 ir.guard.aspa-is 76
-ir.guard.value-cmp 288
+ir.guard.value-cmp 328
 ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
@@ -244,19 +244,19 @@ ir.guard.in-dataset 10
 ir.guard.and 322
 ir.guard.or 15
 ir.guard.not 91
-ir.value.const 329
+ir.value.const 369
 ir.value.community 16
-ir.value.field 239
-ir.value.local 213
-ir.value.binary 181
-ir.value.min 51
+ir.value.field 279
+ir.value.local 233
+ir.value.binary 221
+ir.value.min 91
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1434
+ir.action.permit 1446
 ir.action.done 38
-ir.action.deny 487
+ir.action.deny 515
 ir.action.continue 343
-ir.action.bind 180
+ir.action.bind 200
 ir.action.for-each 135
 ir.action.break 13
 ir.action.continue-loop 3
@@ -306,14 +306,13 @@ docs/reference/rpol-language.md#5385c4f5957c146c: policy origin-guard probes a d
 docs/reference/rpol-language.md#26d7d85f21d694a7: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#4bda8464c1fc633c: policy customer-in takes parameters (in-language tests only)
 docs/reference/rpol-language.md#cb11ac47ba6f8d9c: does not compile (a deliberate error, or datasets bound by config)
-docs/reference/rpol-language.md#8e408bb0eee6c054: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#bf2317ce88f600e9: policy customer-common takes parameters (in-language tests only)
 docs/reference/rpol-language.md#6f490d60b6a2b6b8: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#e8ac9ed481581a62: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#6812650d98349dee: does not compile (a deliberate error, or datasets bound by config)
 docs/reference/rpol-language.md#89a8ba51caa72830: does not compile (a deliberate error, or datasets bound by config)
-docs/reference/rpol-language.md#6985edb8497275c0: does not compile (a deliberate error, or datasets bound by config)
-docs/reference/rpol-language.md#7dd6ce1f2e928823: does not compile (a deliberate error, or datasets bound by config)
+docs/reference/rpol-language.md#4a6e0082b2480a03: does not compile (a deliberate error, or datasets bound by config)
+docs/reference/rpol-language.md#2ac261e5a1518fdd: does not compile (a deliberate error, or datasets bound by config)
 tests/interop/configs/rustbgpd-m80-policy-lp150.rpol: policy customer-in takes parameters (in-language tests only)
 tests/interop/configs/rustbgpd-m80-policy.rpol: policy customer-in takes parameters (in-language tests only)
 tools/rs-config-render/tests/golden/client-as197000-1.rpol: policy client-as197000-1 probes a dataset (in-language tests only)
@@ -930,6 +929,10 @@ docs/reference/rpol-language.md#5b4fb9e56401d801 | customer-out | row customer-o
 docs/reference/rpol-language.md#6fb3d78db189b2d7 | authorized-customers | row authorized-customers authorized => #1 accept
 docs/reference/rpol-language.md#71e3fa7285e69678 | pad-med | row pad-med dampen => #1 reject
 docs/reference/rpol-language.md#71e3fa7285e69678 | pad-med | row pad-med pad => #2 accept with set local-pref min(route.local-pref * 2, 400); set med route.med + 50
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | row peer-in dampen => #1 reject
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | row peer-in rest => #2 accept
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | row transit-in dampen => #1 reject
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | row transit-in rest => #2 accept
 docs/reference/rpol-language.md#886e2221d941a139 | partner-in | row partner-in partner-v4 => #1 accept with set local-pref 210; add community 65001:604
 docs/reference/rpol-language.md#886e2221d941a139 | partner-in | row partner-in partner-v6 => #2 accept with set local-pref 220; add community 65001:606
 docs/reference/rpol-language.md#886e2221d941a139 | partner-in | row partner-in rest => #3 accept
@@ -948,6 +951,18 @@ docs/reference/rpol-language.md#9ea347e0d0bb861e | bogon-filter | row bogon-filt
 docs/reference/rpol-language.md#9ea347e0d0bb861e | customer-in(200) | row customer-in(200) bogon-guard => #3 reject
 docs/reference/rpol-language.md#9ea347e0d0bb861e | customer-in(200) | row customer-in(200) customer-routes => #2 accept with set local-pref 200; add community 65001:999
 docs/reference/rpol-language.md#9ea347e0d0bb861e | customer-in(200) | row customer-in(200) rpki-guard => #1 reject
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in dampen => #5 reject
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in dampen.1 => #1 let penalty.len = route.as-path.len
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in dampen.2 => #2 let penalty.weight = 12
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in dampen.3 => #3 let penalty.base = penalty.len * penalty.weight
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in dampen.4 => #4 let penalty(route.as-path.len, 12) = min(penalty.base, 1000)
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | row peer-in rest => #6 accept
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in dampen => #5 reject
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in dampen.1 => #1 let penalty.len = route.as-path.len
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in dampen.2 => #2 let penalty.weight = 10
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in dampen.3 => #3 let penalty.base = penalty.len * penalty.weight
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in dampen.4 => #4 let penalty(route.as-path.len, 10) = min(penalty.base, 1000)
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | row transit-in rest => #6 accept
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | row customer-origins match => #1 accept
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins | row customer-origins rest => #2 reject
 docs/reference/rpol-language.md#a08ba49d62ea7f6f | customer-origins-old | row customer-origins-old match => #1 accept
@@ -2671,6 +2686,46 @@ docs/reference/rpol-language.md#58f815b259096878 | p | m07-default => deny
 docs/reference/rpol-language.md#58f815b259096878 | p | m08-host-routes => permit
 docs/reference/rpol-language.md#58f815b259096878 | p | m09-evpn => deny
 docs/reference/rpol-language.md#58f815b259096878 | p | m10-v6-bogon => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m01-v4-transit => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m03-v6-tagged => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m04-bare => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m05-internal => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m06-local-as-set => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m07-default => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m08-host-routes => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m09-evpn => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | transit-in | m10-v6-bogon => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m01-v4-transit => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m03-v6-tagged => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m04-bare => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m05-internal => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m06-local-as-set => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m07-default => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m08-host-routes => permit
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m09-evpn => deny
+docs/reference/rpol-language.md#7981ea4e3b1b55e8 | peer-in | m10-v6-bogon => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m01-v4-transit => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m03-v6-tagged => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m04-bare => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m05-internal => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m06-local-as-set => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m07-default => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m08-host-routes => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m09-evpn => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | transit-in | m10-v6-bogon => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m01-v4-transit => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m03-v6-tagged => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m04-bare => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m05-internal => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m06-local-as-set => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m07-default => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m08-host-routes => permit
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m09-evpn => deny
+docs/reference/rpol-language.md#9f7f29570349fed1 | peer-in | m10-v6-bogon => deny
 docs/reference/rpol-language.md#c33ecfd1812a442e | edge-v4 | m01-v4-transit => permit
 docs/reference/rpol-language.md#c33ecfd1812a442e | edge-v4 | m02-v4-invalid-long => deny
 docs/reference/rpol-language.md#c33ecfd1812a442e | edge-v4 | m03-v6-tagged => permit

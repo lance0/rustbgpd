@@ -1,0 +1,104 @@
+# One client's outbound prefix limit
+
+An update group shares one table. A member with an outbound prefix limit, or
+one that stopped reading, holds something else. Does the daemon still know
+what, while the limit is set, lowered, removed and set again? Run
+`just check-outbound-limits` from the repository root. This optional check uses
+Bash, Java and the [shared TLC runner](../tlc.sh). Allow about half a minute.
+
+## What TLC checks
+
+One client, one unicast family, four prefixes and limits of one to three. In
+any order, prefixes come and go, an operator edits the limit, the client stops
+and starts reading, and a client that is behind leaves its group.
+
+`wire` is what the client was sent. The sender never reads it: it has the
+group's table, the client's own admitted set (only while a limit or its removal
+is open), a record of what a client that fell behind was sent, and candidate
+withdrawals. That record can be refused for lack of room.
+
+- `Served`: while work is pending and the client reads, the daemon can always
+  take a step of its own. No work waits for a table change or an operator.
+- `Settled`: with nothing pending, the client holds only current prefixes, and
+  as many as the limit admits. Which ones is left open.
+- `NothingLost`: the sender can always name every prefix that the client holds
+  and should lose.
+- `Within`: the client holds more than its limit only if the edit was made
+  without a record, and then a resync is pending that corrects it.
+- `Exact`: usage and the advertised list show what the client was sent. Two
+  exceptions: during a rebuild usage is reported as unknown, and a client that
+  fell behind without a limit shows its group's table.
+- `Checked`: a new limit below what the client holds is refused, and one that
+  fits is not. Without a record the promise is weaker: a grouped client is
+  checked against its group's count, a split one against nothing.
+
+TLC explores every reachable state, twice: once with resyncs in one turn, once
+with resyncs in pages where the code allows them. This is a safety check: it
+does not show that the pending work ends, or when.
+
+| Resync | Distinct states |
+|---|---|
+| In one turn | 95,239 |
+| In pages | 142,517 |
+
+## The strict rule fails
+
+Two states get past `Checked` with a limit that is too low. In both, the client
+stopped reading and there was no room to record what it was sent:
+
+- `StrictInGroup`: a prefix was withdrawn, so the group's count is lower than
+  what the client still holds.
+- `StrictAfterSplit`: the client left its group, and its private table is empty
+  until the next resync.
+
+`check.sh` requires both rules to fail, so a fix has to update this model. The
+other rules hold in these states: the next resync brings the client down to the
+limit. [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md) documents the
+gap.
+
+## Wrong versions
+
+Each breaks one rule. TLC must exit with 12 and name the invariant.
+
+| Wrong version | Caught by |
+|---|---|
+| `drop-count`: removing a limit forgets the client's own count at once, as shipped before the fix | `Exact`, `Checked` |
+| `early-resend`: the resend after a removal does not wait for owed withdrawals | `Exact` |
+| `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
+| `group-count`: a check during a rebuild ignores the group's count | `Checked` |
+| `no-check`: every limit is accepted | `Within` |
+| `tombstone`: a withdrawal that the client missed is not recorded | `NothingLost` |
+| `keep-blocked`: during a rebuild a blocked prefix is not withdrawn | `Settled` |
+| `headroom`: room that opens under a limit is not used | `Settled` |
+| `serve`: the daemon never catches up by itself | `Served` |
+| `page-settles`: the end of a paged resync also cancels the resend of a removed limit | `Settled` |
+
+## Action map
+
+Paths start at `crates/rib/src/manager/`. The mapping is manual.
+
+| Action or state | Rust implementation |
+|---|---|
+| `cap`, `set`, `blocking`, `rebuilding`, `Max` | `outbound_prefix_limits.rs` `FamilyAdmission` and its `removed` flag; `:1551` `release_family_admission` |
+| `Commits` | `outbound_prefix_limits.rs:858` `enforce_outbound_prefix_limits`, `:525` `admit_batch_into`; called at `distribution/mod.rs:8073` |
+| `Shown`, `Usage` | `outbound_prefix_limits.rs:1158` `outbound_prefix_limit_rows`, `:1038` `outbound_family_usage`, `:2036` `outbound_limit_install_usage` |
+| `Change` | `distribution/mod.rs:14493` `distribute_changes`; `update_groups.rs:4594` `defer_unsent_outbound_pass`, `:3133` `capture_group_admitted_keys`, `:3098` `record_group_recovery_refusal` |
+| `Resync`, `Synced`, `Settle` | `mod.rs:5478` `resync_dirty_peers_bounded`; `update_groups/views.rs:241` `assemble_group_resync`; `update_groups.rs:5422` `clear_grouped_member_synced`; `outbound_prefix_limits.rs:1262` `settle_limit_inventory` |
+| `Headroom` | `outbound_prefix_limits.rs:1451` `recover_outbound_limit_headroom` |
+| `Eligible`, `StartPages` | `initial_member_replay.rs:1081` `resync_reconcile_refusal`, `:1355` `enroll_grouped_reconcile` |
+| `Page`, `EndPages` | `initial_member_replay.rs:1713` `send_initial_member_page`, `:1950` `sweep_initial_member_page`, `:2055` `commit_initial_member_batch`, `:1604` `complete_initial_member_replay`; `initial_member_replay/changes.rs:223` `record_initial_replay_changes` |
+| `Recover`, `Waits` | `outbound_prefix_limits.rs:1610` `drain_outbound_limit_recovery`, `:1405` `outbound_limit_recovery_ready`, `:1517` `lift_for_limit_recovery`, `:1579` `complete_outbound_limit_recovery`; `route_refresh.rs:1220` `send_route_refresh_response_with_readiness` |
+| `Split` | `update_groups.rs:5834` `handle_peer_slow_state`; `update_groups/membership.rs:113` `recompute_update_group_inner` |
+| `Edit` | `outbound_prefix_limits.rs:1691` `prepare_outbound_prefix_limits`, `:1748` `tightened_outbound_limit`, `:1876` `install_prepared_limits` |
+| `Install`, `Unneeded` | `outbound_prefix_limits.rs:2145` `install_outbound_limit`, `:2009` `grouped_admitted_from_proof`, `:2090` `outbound_limit_recovery_unneeded` |
+
+## Limits
+
+A row is a prefix: the model has no attributes, paths or second family. The
+client reads an admitted message at once. A page holds one prefix. A client that
+left its group and caught up stays readable and stays out; the
+[owed withdrawal model](../owed-withdrawals/README.md) covers private tables and
+moves between groups. Left out are selection deferral, a pending ORF, sessions
+that come up between the check and the commit of an edit, and the undo of an
+edit, which is an edit in the other direction. The model checks the client's
+prefixes, not duplicate messages.
