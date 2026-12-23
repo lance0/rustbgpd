@@ -6,7 +6,7 @@
   BIRD records them, and runs them through the daemon's own import checks and
   policy without starting a session. `--json` gives the same report as JSON. It
   covers IPv4 and IPv6 unicast import only: no RPKI or ASPA state, no prefix
-  limits, no neighbors in dynamic ranges, no export. When the recording has the
-  member's OPEN and End-of-RIB, it follows graceful-restart refresh rules; if a
-  refresh removes routes without that evidence, it reports `partial`. See
+  limits, no neighbors in dynamic ranges, no export. If a route refresh removes
+  routes and the recording has neither the member's OPEN nor an earlier
+  End-of-RIB, the result is `partial`. See
   [the how-to](../docs/how-to/offline-import-check.md).
