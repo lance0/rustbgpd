@@ -92,9 +92,11 @@ Open one gRPC channel per daemon endpoint and reuse it for unary and streaming
 calls. A TCP or Unix connection carries at most 128 RPCs at once, long-lived
 streams included; open a second channel only if they leave no room for ordinary
 calls. More channels do not add stream slots, which are counted for the whole
-daemon (see [Watch unified events](#watch-unified-events)). Set a deadline on every unary call; general RIB reads have
-no server-side timeout and can wait behind a policy-transition fence without
-one (see [Operator-read deadlines](#operator-read-deadlines)).
+daemon (see [Watch unified events](#watch-unified-events)).
+
+Set a deadline on every unary call. General RIB reads have no server-side
+timeout and can wait behind a policy-transition fence without one (see
+[Operator-read deadlines](#operator-read-deadlines)).
 
 For long-lived streams over TCP, enable HTTP/2 keepalive with a 30-second
 interval and a 20-second timeout, matching the daemon's TCP listener.
