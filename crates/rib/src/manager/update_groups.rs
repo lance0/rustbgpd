@@ -2019,13 +2019,9 @@ impl GroupRibOut {
 
     /// Whether the slot's paged retirement
     /// ([`OptionalGroupRetirement::retire_page`]) can take this memberless
-    /// table: single-best plain unicast with no OTC residue.
+    /// table: plain unicast with no OTC residue.
     pub(in crate::manager) fn retires_in_pages(&self) -> bool {
-        self.single_best_unicast() && self.otc_blocked.is_empty()
-    }
-
-    fn single_best_unicast(&self) -> bool {
-        !self.per_client_best && !self.stages_vpn() && !self.owns_evpn_routes()
+        !self.stages_vpn() && !self.owns_evpn_routes() && self.otc_blocked.is_empty()
     }
 
     /// Withdraw a prestaged control index's claim to be exact.

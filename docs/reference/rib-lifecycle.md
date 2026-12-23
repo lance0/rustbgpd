@@ -49,7 +49,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | Shared cohort **one turn**; other members **paced** by command; not measured | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
+| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
@@ -1392,7 +1392,8 @@ changed sessions to the RIB, which moves them by one of three paths.
 - **Shared cohort in an authoritative batch.** When a reload or rollback
   moves one group to a new destination and the Loc-RIB holds at least
   10,000 winners, the RIB can build the destination across several turns.
-  The movers must export a single best path and send the same families:
+  The movers must use one ranking, single best or per-client best, and send
+  the same families:
   IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
   one page budget. A selection deferral that can hold either sendable
   family rules out this build. Each export chain can contain
@@ -1416,11 +1417,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   [`reload_joiner.rs`](../../crates/rib/src/manager/tests/update_groups/reload_joiner.rs)
   and its `direct` module).
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
-  keys combined. Other peers' UPDATEs can install under the old policy
-  between pages, also while a refresh request or another peer's session end
-  waits. A retained session end still precedes later UPDATEs from
-  that peer. Retained policy and family changes also keep their place ahead
-  of later UPDATEs. Affected neighbor summaries retain their command-entry
+  keys combined. A per-client-best page also ranks every candidate path of
+  each prefix it visits, which the page does not limit; a changed losing
+  path is repaired like a changed winner. Other peers' UPDATEs can install
+  under the old policy between pages, also while a refresh request or another
+  peer's session end waits. A retained session end still precedes later
+  UPDATEs from that peer. Retained policy and family changes also keep their
+  place ahead of later UPDATEs. Affected neighbor summaries retain their command-entry
   values while unrelated neighbor summaries stay live. A member still in its
   initial replay or a paced reconcile therefore reports the route count it had when the build
   started, which can be lower than the routes it has since been sent, and
@@ -1466,8 +1469,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   Those clients keep their old policy until their own command, even below
   10,000 winners. An OTC-blocked route, or a policy that replaces a winner
   with one carrying different control tags, sends the whole group back.
-  The shared build is not paged and the clean transition still excludes
-  per-client best.
+  If alternative paths carry communities, that last case is found only when
+  the finished table is compared. The table then retires in pages and the
+  first of the remaining members builds it again.
+  The clean transition still excludes per-client best.
+  [`tests/pcb_reload/pages.rs`](../../crates/rib/src/manager/tests/pcb_reload/pages.rs)
+  changes routes, clients, policy and limits between the pages and compares
+  every client with a fresh one.
 - **Remaining members, paced by command.** Every other changed member
   (ungrouped, still in its initial replay or a paced reconcile, per-client
   best outside a shared cohort, with an outbound prefix limit, held by a
