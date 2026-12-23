@@ -15,12 +15,16 @@ FRR_PEER="clab-${TOPO}-frr-peer"
 FRR_MISMATCH="clab-${TOPO}-frr-mismatch"
 FRR_NOROLE="clab-${TOPO}-frr-norole"
 RAW_CUSTOMER="clab-${TOPO}-raw-customer"
+UNCHECKED_RS="clab-${TOPO}-unchecked-rs"
 
 INJECTED_PREFIX="192.0.2.55/32"
 LEAK_PREFIX="198.51.100.55/32"
 MALFORMED_PREFIX="198.51.100.56/32"
 WITHDRAWN_PREFIX="198.51.100.57/32"
+RS_LEAK_PREFIX="198.51.100.58/32"
 
+RS_GRPC_ADDR="$(resolve_ip "$UNCHECKED_RS"):50051"
+RUSTBGPD="$UNCHECKED_RS" GRPC_ADDR="$RS_GRPC_ADDR" start_rustbgpd
 resolve_grpc_addr
 RUST_IP=$(resolve_ip "$RUSTBGPD")
 start_rustbgpd
@@ -36,11 +40,11 @@ grpc_list_received() {
 }
 
 grpc_inject_route() {
-    local prefix=$1
+    local prefix=$1 next_hop=${2:-10.55.1.1}
     local addr=${prefix%/*}
     local plen=${prefix#*/}
     grpcurl_call \
-        -d "{\"prefix\": \"$addr\", \"prefix_length\": $plen, \"next_hop\": \"10.55.1.1\", \"origin\": 0}" \
+        -d "{\"prefix\": \"$addr\", \"prefix_length\": $plen, \"next_hop\": \"$next_hop\", \"origin\": 0}" \
         "$GRPC_ADDR" rustbgpd.v1.InjectionService/AddPath >/dev/null
 }
 
@@ -175,6 +179,15 @@ wait_otc_counter_at_least() {
     return 1
 }
 
+rs_leak_rejected() {
+    grpcurl_call -d '{"peer_address":"10.55.7.2"}' \
+        "$GRPC_ADDR" rustbgpd.v1.PolicyService/ListRejectedRoutes |
+        jq -e --arg addr "${RS_LEAK_PREFIX%/*}" '
+            any(.routes[]?; .prefix == $addr and .prefixLength == 32
+                and .asPath == "65006" and .reason == "otc_route_leak"
+                and .reasonDetail == "ingress_rs_mismatch")' >/dev/null
+}
+
 start_raw_fixture() {
     log "Starting raw Customer-role BGP fixture..."
     docker exec -d "$RAW_CUSTOMER" python3 /usr/local/bin/m55_raw_bgp.py
@@ -207,5 +220,21 @@ wait_received_presence "$MALFORMED_PREFIX" false "malformed OTC announcement tre
 wait_received_presence "$WITHDRAWN_PREFIX" false "withdrawal in malformed OTC UPDATE still applied"
 wait_otc_counter_at_least "ingress_from_customer_rsclient" 1
 wait_otc_counter_at_least "malformed_length" 1
+
+# The server has no Role on either session. FRR sends its own ASN in OTC;
+# the server forwards it with the original AS_PATH. An absent route alone
+# would also pass if the server never relayed it, so require the rejection.
+wait_frr_established "$FRR_NOROLE" "10.55.8.1" "FRR to unchecked route server"
+GRPC_ADDR="$RS_GRPC_ADDR" wait_received_presence "$RS_LEAK_PREFIX" true "server accepted the member route"
+if ! wait_until 30 1 rs_leak_rejected; then
+    fail "RS client did not retain the member path with the OTC mismatch reason"
+    dump_state_on_failure
+    exit 1
+fi
+ok "RS client rejected the member's OTC on the transparent path"
+wait_otc_counter_at_least "ingress_rs_mismatch" 1
+wait_received_presence "$RS_LEAK_PREFIX" false "member leak absent at the RS client"
+GRPC_ADDR="$RS_GRPC_ADDR" grpc_inject_route "198.51.100.59/32" "10.55.7.2"
+wait_received_presence "198.51.100.59/32" true "RS client still accepts untagged routes"
 
 print_summary
