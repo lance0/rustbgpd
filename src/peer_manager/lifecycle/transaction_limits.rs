@@ -11,6 +11,7 @@ use super::{
     Afi, ImportLimitPair, ImportLimits, LimitReport, MaxPrefixAction, PeerKey, PeerManager,
     PrefixRestart, Safi,
 };
+use crate::peer_manager::MaxPrefixLatch;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum Owner {
@@ -236,8 +237,15 @@ impl PeerManager {
 
     /// Settle every countdown from the restored settings. A stop is owed one
     /// automatic restart whatever came before it, and even if the rollback
-    /// itself must not restart it.
-    fn settle_restored_timers(&mut self) {
+    /// itself must not restart it. A neighbor restored to `admin_down` is owed
+    /// none: it only keeps the countdown of a session from before the trial.
+    fn settle_restored_timers(&mut self, first_session: u64) {
+        let settle = |latch: &mut MaxPrefixLatch, admin_down: bool, seconds| {
+            if admin_down && latch.source_session_id >= first_session {
+                latch.deadline = None;
+            }
+            latch.settle_deadline(admin_down, seconds);
+        };
         let latched: Vec<PeerKey> = self.max_prefix_latches.keys().cloned().collect();
         for peer in latched {
             let Some(managed) = self.peers.get(&peer) else {
@@ -268,11 +276,11 @@ impl PeerManager {
                 (managed.admin_down.is_some(), seconds)
             };
             if let Some(latch) = self.max_prefix_latches.get_mut(&peer) {
-                latch.settle_deadline(admin_down, seconds);
+                settle(latch, admin_down, seconds);
             }
         }
         for (latch, admin_down, seconds) in self.held_latches() {
-            latch.settle_deadline(admin_down, seconds);
+            settle(latch, admin_down, seconds);
         }
         self.recompute_next_max_prefix_restart_deadline();
     }
@@ -303,7 +311,7 @@ impl PeerManager {
             Box::pin(self.handle_session_notification(notice)).await;
         }
         let trial = self.limit_trial.take().expect("matching trial");
-        self.settle_restored_timers();
+        self.settle_restored_timers(trial.first_session);
         let mut message = String::new();
         let mut report = LimitReport {
             message: &mut message,
