@@ -1055,6 +1055,38 @@ impl PeerManager {
         })
     }
 
+    /// With no endpoint, the next bind is the restart. Do not manufacture
+    /// an endpoint or lose a crash hold when clearing the trial shutdown.
+    pub(super) fn release_held_trial_limit(&mut self, name: &str, source: u64) -> bool {
+        let Some(held) = self
+            .unnumbered
+            .as_mut()
+            .and_then(|u| u.ports.get_mut(name))
+            .and_then(|port| port.held.as_mut())
+        else {
+            return false;
+        };
+        if held
+            .latch
+            .as_ref()
+            .is_none_or(|latch| latch.source_session_id != source)
+            || held
+                .crashes
+                .as_ref()
+                .is_some_and(super::notifications::SessionCrashes::latched)
+        {
+            return false;
+        }
+        held.latch = None;
+        held.enabled = true;
+        self.metrics.set_max_prefix_latched(
+            &rustbgpd_telemetry::interface_peer_label(name),
+            name,
+            false,
+        );
+        true
+    }
+
     /// The peer bound for the interface-only neighbor on `interface`.
     pub(super) fn unnumbered_bound_peer(&self, interface: &str) -> Option<PeerKey> {
         self.unnumbered

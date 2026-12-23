@@ -388,8 +388,17 @@ An earlier shutdown, an Add-Path violation or a count above the restored
 limit still requires normal recovery. A wider import policy can raise the
 accepted count even when the limit stays the same. Rollback does not
 recount routes under the old policy or restart a neighbor solely because
-the policy changed. This recovery does not apply to configuration
-transactions or commit-confirm rollback.
+the policy changed.
+
+A refused configuration transaction, a commit-confirm abort or a timeout
+can restore a different session. After a successful rollback, rustbgpd
+also requests a restart for a neighbor stopped by the trial limit if the
+reported count fits the restored settings. This includes a change from
+`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+restored range. An interface-only neighbor with no address waits for its
+next binding. An operator enable or disable during the trial, or a second
+shutdown, takes precedence. Confirming the change keeps the trial limit
+and does not restart the neighbor.
 
 ### Administrative state
 

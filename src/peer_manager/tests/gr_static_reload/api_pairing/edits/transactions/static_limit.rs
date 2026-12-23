@@ -1,0 +1,278 @@
+use super::super::walk::Client;
+use super::*;
+use rustbgpd_api::peer_types::AdminDownReason;
+
+pub(super) async fn latched(peers: &mpsc::Sender<PeerManagerCommand>) -> PeerInfo {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let (reply, done) = oneshot::channel();
+            peers
+                .send(PeerManagerCommand::GetPeerState {
+                    peer: key(SOURCE),
+                    reply,
+                })
+                .await
+                .unwrap();
+            let info = done.await.unwrap().unwrap();
+            if info.admin_down_reason == Some(AdminDownReason::MaxPrefixLatched) {
+                assert!(!info.enabled);
+                return info;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the replacement's limit stopped the peer")
+}
+
+async fn breach(peers: &mpsc::Sender<PeerManagerCommand>) {
+    let mut new = Client::connect(peers)
+        .await
+        .expect("the candidate accepts a new connection");
+    for octet in [1, 2] {
+        assert!(new.send(&peer_update([10, octet, 0, 0], None)).await);
+    }
+    assert_eq!(latched(peers).await.max_prefixes, Some(1));
+}
+
+fn limited(limit: u32, action: &str) -> Config {
+    let mut config = static_config(90);
+    config.neighbors[0].max_prefixes = Some(limit);
+    config.neighbors[0].max_prefix_action = Some(action.into());
+    config
+}
+
+async fn refused(before: Config, reconnect: bool, disable: bool) -> PeerInfo {
+    let (f, mut socket) = Box::pin(client(&before)).await;
+    send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+    await_loc_rib_count(&f.rib_tx, 2).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    let result = daemon
+        .apply(&limited(1, "shutdown"), "", async {
+            if reconnect {
+                breach(&peers).await;
+            }
+            if disable {
+                Daemon::disable(peers).await;
+            }
+            false
+        })
+        .await;
+    assert!(
+        format!("{result:?}").contains("refused by the test"),
+        "{result:?}"
+    );
+    assert_eq!(
+        daemon.plan(&before).await.status,
+        RuntimeConfigTransactionStatus::Noop
+    );
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, before.neighbors[0].max_prefixes);
+    if info.enabled {
+        if reconnect {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("restart requested")
+            );
+        }
+        assert!(Client::connect(&daemon.peers).await.is_some());
+    }
+    daemon.stop();
+    info
+}
+
+#[tokio::test]
+async fn old_session_above_new_limit_is_replaced() {
+    assert!(
+        Box::pin(refused(limited(2, "shutdown"), false, false))
+            .await
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn candidate_only_breach_before_refused_persist() {
+    assert!(
+        Box::pin(refused(limited(2, "shutdown"), true, false))
+            .await
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn warning_to_shutdown_before_refused_persist() {
+    let info = Box::pin(refused(limited(1, "warning"), true, false)).await;
+    assert_eq!(info.max_prefix_action, "warning");
+    assert!(info.enabled);
+}
+
+#[tokio::test]
+async fn operator_disable_wins_after_candidate_breach() {
+    assert!(
+        !Box::pin(refused(limited(2, "shutdown"), true, true))
+            .await
+            .enabled
+    );
+}
+
+#[tokio::test]
+async fn earlier_countdown_survives_refused_persist() {
+    let mut before = limited(1, "shutdown");
+    before.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(60);
+    let (f, mut socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+    let armed = latched(&daemon.peers)
+        .await
+        .max_prefix_restart_remaining_millis
+        .unwrap();
+    let result = daemon
+        .apply(&limited(2, "shutdown"), "", async { false })
+        .await;
+    assert!(
+        format!("{result:?}").contains("refused by the test"),
+        "{result:?}"
+    );
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(1));
+    assert!(!info.enabled);
+    assert!(
+        info.max_prefix_restart_remaining_millis
+            .is_some_and(|ms| ms > 0 && ms <= armed)
+    );
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn expired_lower_limit_after_reconnect() {
+    let before = limited(2, "shutdown");
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    let result = daemon
+        .apply_for(&limited(1, "shutdown"), "limit", 3, async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    Box::pin(breach(&daemon.peers)).await;
+    expire(&mut daemon).await;
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(2));
+    assert!(info.enabled, "{:?}", info.admin_down_reason);
+    daemon.stop();
+}
+
+async fn trial() -> Daemon {
+    let (f, _socket) = Box::pin(client(&limited(2, "shutdown"))).await;
+    let mut daemon = run(f);
+    let applied = daemon
+        .apply(&limited(1, "shutdown"), "limit", async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.confirmation.unwrap().status(),
+        proto::ConfigTransactionConfirmationStatus::Pending
+    );
+    daemon
+}
+
+#[tokio::test]
+async fn a_failed_abort_keeps_the_stop_until_the_restore_succeeds() {
+    let mut daemon = Box::pin(trial()).await;
+    Box::pin(breach(&daemon.peers)).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let error = with_save(abort, persist(&mut daemon.persist, async { false }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(1));
+    assert!(!info.enabled);
+    let response = Box::pin(daemon.abort("limit")).await.unwrap();
+    assert!(
+        response.human_text.contains("restart requested"),
+        "{}",
+        response.human_text
+    );
+    assert!(Client::connect(&daemon.peers).await.is_some());
+    assert_eq!(daemon.info().await.max_prefixes, Some(2));
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn confirming_the_tighter_limit_keeps_the_stop() {
+    let daemon = Box::pin(trial()).await;
+    Box::pin(breach(&daemon.peers)).await;
+    daemon
+        .controller
+        .clone()
+        .confirm(proto::ConfirmConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        })
+        .await
+        .unwrap();
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(1));
+    assert_eq!(
+        info.admin_down_reason,
+        Some(AdminDownReason::MaxPrefixLatched)
+    );
+    assert!(!info.enabled);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn an_operator_enable_before_a_breach_owns_the_result() {
+    let mut daemon = Box::pin(trial()).await;
+    Daemon::disable(daemon.peers.clone()).await;
+    Daemon::enable(daemon.peers.clone()).await;
+    Box::pin(breach(&daemon.peers)).await;
+    let response = Box::pin(daemon.abort("limit")).await.unwrap();
+    assert!(!response.human_text.contains("restart requested"));
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(2));
+    assert_eq!(
+        info.admin_down_reason,
+        Some(AdminDownReason::MaxPrefixLatched)
+    );
+    assert!(!info.enabled);
+    daemon.stop();
+}
+
+pub(super) async fn expire(daemon: &mut Daemon) {
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        persist(&mut daemon.persist, async { true }),
+    )
+    .await
+    .unwrap();
+    let status = daemon.controller.status_fn();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let record = status(proto::GetConfigTransactionStatusRequest::default())
+                .await
+                .unwrap();
+            let state = record.confirmation.unwrap().status();
+            if state != proto::ConfigTransactionConfirmationStatus::Pending {
+                assert_eq!(
+                    state,
+                    proto::ConfigTransactionConfirmationStatus::AutoReverted
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}

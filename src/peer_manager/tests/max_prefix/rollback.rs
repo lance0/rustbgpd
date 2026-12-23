@@ -52,6 +52,79 @@ async fn settle(mgr: &mut PeerManager) -> String {
 }
 
 #[tokio::test]
+async fn a_transaction_releases_only_its_first_matching_incident() {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    for case in ["fits", "above", "path", "second", "failed start"] {
+        let mut mgr = test_peer_manager();
+        let receipt = mgr
+            .configured_owner_publication(Publication::Begin)
+            .await
+            .unwrap();
+        mgr.begin_limit_trial();
+        let counters = Arc::new(FakePeerCounters::default());
+        let handle = session(&mgr, 1, counters.clone());
+        insert_test_managed_peer(&mut mgr, ADDR, handle, false);
+        let peer = key(ADDR);
+        mgr.peers
+            .get_mut(&peer)
+            .unwrap()
+            .transport_config
+            .max_prefixes_ipv4 = Some(1);
+        let mut notice = breach(1, case == "path");
+        if case == "above"
+            && let SessionNotification::MaxPrefixExceeded { count, .. } = &mut notice
+        {
+            *count = 3;
+        }
+        mgr.handle_session_notification(notice).await;
+        if case == "second" {
+            mgr.remove_max_prefix_latch(&peer);
+            mgr.peers.get_mut(&peer).unwrap().enabled = true;
+            mgr.handle_session_notification(breach(1, false)).await;
+        }
+        mgr.peers
+            .get_mut(&peer)
+            .unwrap()
+            .transport_config
+            .max_prefixes_ipv4 = Some(2);
+        if case == "failed start" {
+            let (commands, receiver) = mpsc::channel(1);
+            drop(receiver);
+            let closed = PeerHandle::from_parts(commands, tokio::spawn(async { Ok(()) }));
+            let _old = mgr.peers.replace_handle(&peer, closed, 2).unwrap();
+        }
+        mgr.configured_owner_publication(Publication::Discard(receipt))
+            .await
+            .unwrap();
+        let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+        if case == "failed start" {
+            assert!(
+                message.contains("restart failed") && !message.contains("restart requested"),
+                "{message}"
+            );
+        } else {
+            mgr.peers[&peer].handle().query_state().await.unwrap();
+            assert_eq!(
+                counters.start.load(Ordering::SeqCst),
+                u32::from(case == "fits"),
+                "{case}: {message}"
+            );
+        }
+        assert_eq!(
+            mgr.peers[&peer].enabled,
+            case == "fits",
+            "{case}: {message}"
+        );
+        assert_eq!(
+            mgr.max_prefix_latches.contains_key(&peer),
+            case != "fits",
+            "{case}: {message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn rollback_services_the_whole_round_and_waits_for_dynamic_reconnect() {
     let mut mgr = dynamic_test_manager();
     let handle = session(&mgr, 1, Arc::default());

@@ -21,6 +21,9 @@ use tracing::{error, info, warn};
 
 use crate::policy_admin::apply_config_event;
 
+mod transaction_limits;
+pub(super) use transaction_limits::LimitTrial;
+
 use super::ManagedPeerState;
 use super::bfd::BfdHold;
 use super::conditional::{
@@ -143,10 +146,10 @@ struct TightenedLimit {
     prior: Option<u32>,
 }
 
-impl LimitRollback {
+impl ImportLimitPair {
     fn tightened(&self) -> impl Iterator<Item = TightenedLimit> {
-        let new = &self.limits.change;
-        let old = &self.limits.restore;
+        let new = &self.change;
+        let old = &self.restore;
         let v4 = Some((Afi::Ipv4, Safi::Unicast));
         let v6 = Some((Afi::Ipv6, Safi::Unicast));
         [
@@ -189,7 +192,7 @@ impl LimitRollback {
         })
     }
 
-    pub(super) fn covers(
+    fn covers(
         &self,
         family: Option<(Afi, Safi)>,
         received: bool,
@@ -202,6 +205,18 @@ impl LimitRollback {
             (limit.family, limit.received, limit.bound) == (family, received, bound)
                 && limit.prior.is_none_or(|max| count <= max as usize)
         })
+    }
+}
+
+impl LimitRollback {
+    pub(super) fn covers(
+        &self,
+        family: Option<(Afi, Safi)>,
+        received: bool,
+        bound: u32,
+        count: usize,
+    ) -> bool {
+        self.limits.covers(family, received, bound, count)
     }
 }
 
@@ -554,6 +569,8 @@ pub(super) struct PurgedCandidate {
 pub(super) struct DetachedRegistration {
     pub(super) registration: rustbgpd_transport::handle::RibRegistrationState,
     pub(super) session_id: u64,
+    /// A terminal notice may arrive during the join, after removal from `peers`.
+    limits: ImportLimits,
     /// The RIB peer the detached actor emitted for. Captured here: the re-add
     /// may have removed the manager's peer entry by the time a fallback ends
     /// the joined final cell.
@@ -1015,7 +1032,7 @@ impl PeerManager {
             candidate_only: false,
             bfd_failure: false,
         };
-        if watch.tightened().next().is_some() {
+        if watch.limits.tightened().next().is_some() {
             self.limit_rollback.insert(peer.clone(), watch);
         }
         peer
@@ -3920,6 +3937,7 @@ impl PeerManager {
                 DetachedRegistration {
                     registration: primary.rib_registration_state(),
                     session_id: primary_session_id,
+                    limits: ImportLimits::from(&managed.transport_config),
                     rib_peer: managed.transport_config.rib_peer.current(peer.address),
                     retained: carry_retained.then(|| primary.retained_connection_state()),
                 },

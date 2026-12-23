@@ -1635,6 +1635,14 @@ impl PeerManager {
                     error.clone(),
                     restart_seconds,
                 );
+                let bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
+                    coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
+                });
+                if !installed || path_limit {
+                    self.exclude_trial_restart(&peer_key);
+                } else {
+                    self.note_trial_breach(&peer_key, &notification, bfd_failure);
+                }
                 if let Some(watch) = self.limit_rollback.get_mut(&peer_key) {
                     // Another terminal incident must never be lifted with this one.
                     // Settlement checks the latch's source and the current
@@ -1644,9 +1652,7 @@ impl PeerManager {
                     // Disabling drains BFD here or on generation abort. Save
                     // a failure already handled before this breach so a static
                     // neighbor still waits for a fresh permit on rollback.
-                    watch.bfd_failure = self.bfd_coupling.as_ref().is_some_and(|coupling| {
-                        coupling.held_down.get(&peer_addr) == Some(&super::bfd::BfdHold::Failure)
-                    });
+                    watch.bfd_failure = bfd_failure;
                 }
                 self.set_bfd_peer_disabled(peer_addr, true);
 
