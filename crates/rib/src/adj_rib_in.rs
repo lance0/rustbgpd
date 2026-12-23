@@ -2104,11 +2104,11 @@ impl AdjRibIn {
         changed
     }
 
-    /// Whether End-of-RIB still has unicast routes of `family` to remove or
-    /// clean: LLGR-stale ones, with `gr` GR-stale ones, or a local tag.
+    /// Whether End-of-RIB still has unicast routes of `family` to remove:
+    /// LLGR-stale ones, or with `gr` GR-stale ones. A locally tagged route is
+    /// LLGR-stale: whatever ends that state also removes the tag.
     pub(crate) fn owes_end_of_rib(&self, family: (Afi, Safi), gr: bool) -> bool {
-        !self.llgr_stale_local_tags.is_empty()
-            || self.retained_family_len(family, true) != 0
+        self.retained_family_len(family, true) != 0
             || (gr && self.retained_family_len(family, false) != 0)
     }
 

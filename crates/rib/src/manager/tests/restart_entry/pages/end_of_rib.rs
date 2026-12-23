@@ -357,6 +357,61 @@ async fn each_family_ends_on_its_own_like_the_full_sweep() {
     }
 }
 
+/// Long-lived routes of one family, which its own End-of-RIB resolves, cost
+/// the End-of-RIB of a family that came back whole nothing.
+#[tokio::test(start_paused = true)]
+async fn a_family_that_came_back_costs_no_page_beside_a_long_lived_one() {
+    const ROWS: u32 = 4096;
+    let source = peer_v4(SOURCE);
+    for (back, missing) in [(FAMILY, V6), (V6, FAMILY)] {
+        let table = |family| -> Vec<Route> {
+            if family == FAMILY {
+                rows(SOURCE, ROWS, 200)
+            } else {
+                (0..ROWS).map(|row| v6_row(row, SOURCE, 200)).collect()
+            }
+        };
+        let mut manager = new_manager();
+        let mut both = table(back);
+        both.extend(table(missing));
+        announce(&mut manager, SOURCE, both);
+        let mut end = llgr_end(SOURCE);
+        let RibUpdate::PeerGracefulRestart {
+            peer_llgr_families, ..
+        } = &mut end
+        else {
+            unreachable!()
+        };
+        *peer_llgr_families = long_lived_families();
+        manager.handle_update(end);
+        finish_pages(&mut manager);
+        let stale = u64::from(ROWS);
+        assert_eq!(manager.retained_stale_count(source), 2 * stale);
+        let (tx, _rx) = mpsc::channel(4096);
+        manager.handle_update(dual_stack(peer_up(SOURCE, 2, Receives::Winner, tx)));
+        manager.handle_update(received(SOURCE, 2, table(back)));
+        finish_pages(&mut manager);
+        assert_eq!(manager.retained_stale_count(source), stale);
+        let read = Arc::new(AtomicUsize::new(0));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let read = Arc::clone(&read);
+            move |stage| {
+                read.fetch_add(usize::from(stage == "gr_page"), Ordering::Relaxed);
+            }
+        }));
+        manager.handle_update(end_of_rib(2, back));
+        finish_pages(&mut manager);
+        assert_eq!(read.load(Ordering::Relaxed), 0, "rows read for {back:?}");
+        assert_eq!(manager.retained_stale_count(source), stale);
+        manager.handle_update(end_of_rib(2, missing));
+        finish_pages(&mut manager);
+        assert!(read.load(Ordering::Relaxed) >= ROWS as usize, "{missing:?}");
+        assert_eq!(manager.retained_stale_count(source), 0);
+        assert_eq!(manager.ribs[&source].len(), ROWS as usize);
+        assert!(!manager.in_graceful_restart(source));
+    }
+}
+
 type Output = mpsc::Receiver<OutboundRouteUpdate>;
 
 /// A large table with every other row missing, and what one client and the

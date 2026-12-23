@@ -472,17 +472,23 @@ async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
     finish_bulk_build(&mut m, build, &expected, &DUAL, 0).await;
 }
 
-#[tokio::test]
-async fn two_restarting_sources_leave_the_founder_on_the_paged_path() {
-    let (mut m, _primary, _, _) = populate();
+/// A second source with as many routes as `OTHER`, and both of them.
+fn two_large_sources(m: &mut RibManager) -> [PeerId; 2] {
     let third = Ipv4Addr::new(192, 0, 2, 3);
-    let (first, second) = (peer_v4(OTHER), peer_v4(third));
-    register_test_peer(&mut m, second, 0);
+    let second = peer_v4(third);
+    register_test_peer(m, second, 0);
     let rows = (FLAP_ROUTES..2 * FLAP_ROUTES)
         .map(|i| route(flap_prefix(i), third, 100))
         .collect();
     m.handle_update(test_routes_received(second, rows));
-    drain_route_chunks(&mut m);
+    drain_route_chunks(m);
+    [peer_v4(OTHER), second]
+}
+
+#[tokio::test]
+async fn two_restarting_sources_leave_the_founder_on_the_paged_path() {
+    let (mut m, _primary, _, _) = populate();
+    let [first, second] = two_large_sources(&mut m);
     restart_without_replay(&mut m, first);
     restart_without_replay(&mut m, second);
 
@@ -515,6 +521,43 @@ async fn enhanced_refresh_sweeps_over_4096_unreplayed_routes_during_first_build(
     let expected = initial_inventory(BASE_PER_FAMILY);
     assert_eq!(m.loc_rib.len(), expected.len());
     finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+/// Each sweep takes one turn and overflows the build's repair log.
+#[tokio::test]
+async fn two_enhanced_refreshes_restart_the_build_twice_and_keep_it_paged() {
+    let (mut m, _primary, _, _) = populate();
+    let [first, second] = two_large_sources(&mut m);
+    let (afi, safi) = (Afi::Ipv4, Safi::Unicast);
+    for peer in [first, second] {
+        m.handle_update(RibUpdate::BeginRouteRefresh {
+            peer,
+            session_id: 0,
+            afi,
+            safi,
+        });
+    }
+    let end = |peer| RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 0,
+        afi,
+        safi,
+    };
+    let mut build = start_bulk_build(&mut m, &DUAL);
+    m.handle_update(end(first));
+    // Let retirement finish and put three fresh pages at risk.
+    let page = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+    for _ in 0..32 {
+        build.0.turn(&mut m, receiver(1));
+        if build.0.attempts == 2 && build.0.attempt_discovery == DISCOVERY_PAGES * page {
+            break;
+        }
+    }
+    assert_eq!(build.0.attempts, 2);
+    assert_eq!(build.0.attempt_discovery, DISCOVERY_PAGES * page);
+    m.handle_update(end(second));
+    // A synchronous handoff would produce the right rows without a third scan.
+    finish_bulk_build(&mut m, build, &initial_inventory(BASE_PER_FAMILY), &DUAL, 2).await;
 }
 
 // Each full chunk closes the distribution window. With two waiters, moving
