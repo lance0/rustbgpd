@@ -3258,7 +3258,8 @@ its routes again, the new policy may refuse some of them. A path that `"block"`
 withheld and `retain_pre_policy` keeps is evaluated with the new policy first,
 and closes the session if its prefix still has no room. For paths that
 `"warning"` let in, the session closes only when the peer announces a further
-path ID over the cap.
+path ID over the cap. With a received-prefix limit, refused paths count too, so
+a new policy does not delay the close.
 
 Selection cost per UPDATE. Each UPDATE that touches an Add-Path key
 re-selects that key, and the RIB actor handles one message at a time. Figures
@@ -3587,8 +3588,8 @@ path until enough have left. A reload that adds such a limit and is rolled back
 therefore loses none of them, only routes the peer sent for the first time in
 between. With `"shutdown"`, adding a received-prefix limit below the count
 closes the session at the change, with or without Route Refresh. So does a
-prefix with more kept paths than `receive_max`, once the kept routes have been
-evaluated again if the same edit changes the import policy.
+prefix with more kept paths than `receive_max`. An import policy changed by the
+same edit does not help, as refused paths count too.
 
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated

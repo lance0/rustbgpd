@@ -1915,6 +1915,13 @@ impl PeerSession {
         received_at: impl Fn(RetainedKey) -> ReceivedAt,
         attrs: impl FnOnce() -> Arc<AttrSet>,
     ) {
+        // Kept again, whatever the reason that it is not accepted: it counts
+        // as received beyond the refresh that is open.
+        for (key, retain) in &evaluated {
+            if retain.is_some_and(|(_, verdict)| verdict != RetainedVerdict::Accepted) {
+                self.refresh_accounting_replay_rejected(key.0, key.1);
+            }
+        }
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };

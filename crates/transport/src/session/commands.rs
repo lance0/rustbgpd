@@ -180,9 +180,8 @@ fn sorted_family_limits<T>(
 }
 
 impl PeerSession {
-    /// Returns whether this alone put routes under `"shutdown"`, by changing the
-    /// action or by counting kept ones: the path limit then has to be enforced
-    /// too.
+    /// Returns whether this put routes under `"shutdown"`, by changing the action
+    /// or by counting kept ones: the path limit then has to be enforced too.
     fn install_import_limits(&mut self, limits: ImportLimits, with_policy: bool) -> bool {
         let prior = ImportLimits::from(&self.config);
         if prior == limits {
@@ -241,9 +240,7 @@ impl PeerSession {
                 );
             }
         }
-        !with_policy
-            && counts_more
-            && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown
+        counts_more && limits.max_prefix_action == crate::config::MaxPrefixAction::Shutdown
     }
     /// The existing reconnect timer owns accepted starts until the previous
     /// epoch's held RIB messages are admitted; a later stop cancels it.
@@ -2288,7 +2285,7 @@ impl PeerSession {
                     // No timer checks the aggregate once the allowance expired.
                     let expired = self.import_allowance.as_ref().is_some_and(|a| a.expired);
                     if !self.enforce_max_prefix_limits(expired).await && stops {
-                        self.enforce_path_limit_now().await;
+                        self.enforce_path_limit_now(changes_chain).await;
                     }
                 } else {
                     let _ = reply.send(Ok(()));
@@ -2503,7 +2500,7 @@ impl PeerSession {
                 // its historical next-UPDATE semantics (excluded here via
                 // `include_aggregate = false`).
                 if !self.enforce_max_prefix_limits(false).await && stops {
-                    self.enforce_path_limit_now().await;
+                    self.enforce_path_limit_now(false).await;
                 }
                 ControlFlow::Continue(())
             }

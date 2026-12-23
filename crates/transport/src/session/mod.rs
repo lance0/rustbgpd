@@ -2115,10 +2115,21 @@ impl PeerSession {
         }
     }
 
-    /// The action changed to `"shutdown"`, without another import policy. That
-    /// also covers the paths over the path limit that the one before let in or
-    /// kept waiting, once a replay in progress is done.
-    async fn enforce_path_limit_now(&mut self) {
+    /// The action changed to `"shutdown"`, or kept routes count as received now.
+    /// That also covers the paths over the path limit that were let in or kept
+    /// waiting before, once a replay in progress is done. An import policy that
+    /// came along can still refuse some, which helps only where refused paths
+    /// do not count.
+    async fn enforce_path_limit_now(&mut self, with_policy: bool) {
+        if with_policy {
+            let excess = self.path_limit_excess(|family| match family {
+                (Afi::Ipv4, Safi::Unicast) => self.config.max_prefixes_received_ipv4.is_none(),
+                (Afi::Ipv6, Safi::Unicast) => self.config.max_prefixes_received_ipv6.is_none(),
+                _ => true,
+            });
+            self.shutdown_over_path_limit(excess).await;
+            return;
+        }
         if self.over_path_limit(false).is_none() {
             return;
         }
@@ -2130,8 +2141,13 @@ impl PeerSession {
     }
 
     async fn enforce_path_limit(&mut self, awaits_peer: bool) {
+        let excess = self.over_path_limit(awaits_peer);
+        self.shutdown_over_path_limit(excess).await;
+    }
+
+    async fn shutdown_over_path_limit(&mut self, excess: Option<(usize, (Afi, Safi))>) {
         if let (bound, MaxPrefixAction::Shutdown) = self.path_receive_limit()
-            && let Some((count, family)) = self.over_path_limit(awaits_peer)
+            && let Some((count, family)) = excess
         {
             self.shutdown_for_prefix_violation(MaxPrefixViolation {
                 count,
@@ -2145,9 +2161,16 @@ impl PeerSession {
     }
 
     /// Paths and family of a prefix over the path limit: it has too many, or
-    /// is full while a further one is kept.
+    /// is full while a further one is kept. `awaits_peer` leaves out families
+    /// the peer has yet to send again for a new import policy.
     fn over_path_limit(&self, awaits_peer: bool) -> Option<(usize, (Afi, Safi))> {
-        self.path_limit_excess(awaits_peer).or_else(|| {
+        self.path_limit_excess(|family| {
+            awaits_peer
+                && self
+                    .gr_retained_connection
+                    .import_replay_owed(|owed| owed == family)
+        })
+        .or_else(|| {
             let afi = self.capped_family()?;
             let count = usize::from(self.path_receive_limit().0) + 1;
             Some((count, (afi, Safi::Unicast)))
