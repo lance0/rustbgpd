@@ -1380,7 +1380,8 @@ pub(crate) type SpfSignature = Vec<(Vec<u8>, u64)>;
 /// topology graph plus one SPF (and its canonical distance signature,
 /// for change detection) per distinct configured vantage. Rebuilt whole by
 /// `RibManager::recompute_orr` at every BGP-LS mutation seam; a client's
-/// join adds one vantage's results over the topology held here. Stays empty (zero steady-state cost) while no vantage is
+/// join or leave adds or drops one vantage's results over the topology held
+/// here. Stays empty (zero steady-state cost) while no vantage is
 /// configured.
 #[derive(Debug, Default)]
 pub struct OrrState {

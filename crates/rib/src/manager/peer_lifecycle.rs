@@ -2565,18 +2565,7 @@ impl RibManager {
                 }
             });
         }
-        // The ORR vantage binding is per-registration: dropping the last
-        // peer bound to a vantage must also drop the vantage's cached
-        // SPF (and re-arm the empty-state early-out). Consuming the
-        // changed set is a defensive no-op here — removing a binding
-        // never alters a surviving vantage's SPF surface (the topology
-        // input is untouched; any topology change already ran through
-        // the `recompute_bgpls_keys` seam) — but if it ever fires, the
-        // affected peers still get their resync.
-        if self.peer_orr_vantage.remove(&peer).is_some() {
-            let changed = self.recompute_orr_owned();
-            self.resync_orr_bound_peers(&changed);
-        }
+        self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);
         self.peer_add_path_send_families.remove(&peer);
         self.peer_per_client_best.remove(&peer);

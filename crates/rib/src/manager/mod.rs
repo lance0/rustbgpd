@@ -9122,8 +9122,8 @@ impl RibManager {
         // Adj-RIB-In topology union is byte-identical and the SPF surface
         // cannot have moved — skip the topology rebuild + per-vantage SPF
         // (LAN-189). Vantage-config changes go through `bind_orr_vantage`
-        // and a direct `recompute_orr_owned()` at teardown, not this seam,
-        // so they are unaffected by this guard.
+        // and `unbind_orr_vantage`, not this seam, so they are unaffected
+        // by this guard.
         if affected.is_empty() {
             return;
         }
@@ -9470,6 +9470,32 @@ impl RibManager {
         if let Some((spf, signature)) = results {
             self.orr.spf.insert(vantage, spf);
             self.orr.signatures.insert(vantage, signature);
+        }
+        self.publish_orr_unresolved_vantages();
+    }
+
+    /// End `peer`'s ORR binding. The last peer of a vantage drops that
+    /// vantage's results, and the last binding the whole cache. No other
+    /// vantage's costs move, so nothing is recomputed.
+    pub(super) fn unbind_orr_vantage(&mut self, peer: PeerId) {
+        let Some(vantage) = self.peer_orr_vantage.remove(&peer) else {
+            return;
+        };
+        if self.peer_orr_vantage.is_empty() {
+            self.recompute_orr_owned();
+        } else if !self.peer_orr_vantage.values().any(|used| *used == vantage) {
+            self.with_ingest_readiness(|manager| manager.drop_orr_vantage(vantage));
+        }
+    }
+
+    fn drop_orr_vantage(&mut self, vantage: IpAddr) {
+        self.orr.resolved.remove(&vantage);
+        self.orr.spf.remove(&vantage);
+        if let Some(mut signature) = self.orr.signatures.remove(&vantage) {
+            let readiness = self.replacement_readiness.clone();
+            retire_vec(&mut signature, &mut || {
+                replacement_readiness_checkpoint_at(&readiness, "orr_retire", false);
+            });
         }
         self.publish_orr_unresolved_vantages();
     }

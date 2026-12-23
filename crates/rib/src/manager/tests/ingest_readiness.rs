@@ -396,11 +396,12 @@ fn orr_client_up(peer: PeerId, vantage: IpAddr) -> RibUpdate {
     up
 }
 
-/// With the topology unchanged, a client's join costs the same however many
-/// vantages are cached. A cached vantage costs no ORR work, and a new one a
-/// single SPF over the topology the cache holds.
+/// With the topology unchanged, a client's join and leave cost the same
+/// however many vantages are cached. A cached vantage costs no ORR work, a
+/// new one a single SPF over the topology the cache holds, and the last
+/// client of a vantage drops that vantage's results without an SPF.
 #[test]
-fn orr_client_join_work_is_flat_in_the_cached_vantages() {
+fn orr_client_join_and_leave_work_is_flat_in_the_cached_vantages() {
     const NODES: u8 = 64;
     let work = [1, 8, 32].map(|cached| {
         let (tx, rx) = mpsc::channel(16);
@@ -410,21 +411,31 @@ fn orr_client_join_work_is_flat_in_the_cached_vantages() {
         let known = peer_v4(CLIENT);
         let new = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
         let new_vantage = chain_vantage(40);
+        let down = |peer| RibUpdate::PeerDown {
+            peer,
+            session_id: 0,
+        };
         let work = [
             orr_client_up(known, chain_vantage(1)),
             orr_client_up(new, new_vantage),
+            down(known),
+            down(new),
         ]
         .map(|update| orr_work(&mut manager, |manager| manager.handle_update(update)));
+        assert_eq!(manager.orr.resolved.len(), usize::from(cached));
+        assert!(!manager.orr.spf.contains_key(&new_vantage));
+        assert!(!manager.orr.signatures.contains_key(&new_vantage));
         assert_eq!(manager.orr.topology.node_count(), usize::from(NODES));
         work
     });
-    let [known_up, new_up] = &work[0];
+    let [known_up, new_up, known_down, new_down] = &work[0];
     assert_eq!(*known_up, (0, BTreeMap::new()));
-    assert_eq!(new_up.0, 1);
-    for stage in new_up.1.keys() {
+    assert_eq!(*known_down, (0, BTreeMap::new()));
+    assert_eq!((new_up.0, new_down.0), (1, 0));
+    for (stage, _) in new_up.1.iter().chain(&new_down.1) {
         assert!(
             !["orr_scan", "orr_build", "orr_compare"].contains(stage),
-            "{new_up:?}"
+            "{new_up:?} {new_down:?}"
         );
     }
     assert_eq!(work[0], work[1]);
