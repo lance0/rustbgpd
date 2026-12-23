@@ -1400,15 +1400,22 @@ impl RibManager {
 
     /// Whether a queued recovery can run now.
     ///
-    /// The recovery of a removed maximum waits for a resync the peer owes or
-    /// is in the middle of. That resync sends the whole family and ends the
-    /// recovery itself ([`Self::settle_limit_inventory`]), so a recovery ahead
-    /// of it would send the table twice. It would also end the record of what
-    /// the peer was sent, which can be the only trace of a prefix the group no
-    /// longer has and the resync still has to withdraw.
+    /// The recovery of a removed maximum waits for a resync that a tick will
+    /// run or that is in the middle of its pages. That resync sends the whole
+    /// family and ends the recovery itself ([`Self::settle_limit_inventory`]),
+    /// so a recovery ahead of it would send the table twice. A dirty peer that
+    /// only waits for the selection hold of another family has no such resync:
+    /// [`Self::dirty_unit_due`] is what the tick selects by.
+    ///
+    /// A recovery would also end the record of what the peer was sent. While
+    /// a resync still owes the withdrawal of a prefix the group no longer has,
+    /// that record is the only trace of the prefix, so the recovery waits
+    /// whether the resync is due or not.
     fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
         let waits = self.outbound_limit_removed(peer, afi)
-            && (self.dirty_peers.contains(&peer) || self.is_initial_member_replay(peer));
+            && ((self.dirty_peers.contains(&peer) && self.dirty_unit_due(peer))
+                || self.is_initial_member_replay(peer)
+                || self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast));
         !waits && !self.outbound_limit_recovery_gated(peer, afi)
     }
 
