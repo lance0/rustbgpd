@@ -1953,7 +1953,8 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 A route is shown as import policy is given it: the received attributes after
 the daemon's own normalization, with the RPKI and ASPA states of now.
-`accepted` is import policy's latest verdict. Announcements stopped before
+`accepted` is import policy's latest verdict; an accepted-prefix limit can
+still withhold such a route. Announcements stopped before
 import policy (loops, OTC, next-hop ownership, treat-as-withdraw) are not
 listed; `ListRejectedRoutes` shows those.
 
@@ -1966,7 +1967,7 @@ Each entry of `families` has `complete`. An incomplete family also has a
 | `refreshing` | The peer is re-sending the family; wait |
 | `sweeping` | A refresh ended and the routes the peer did not re-send are being removed; wait |
 | `refresh_timed_out` | The last route refresh did not finish before its deadline |
-| `limit_withheld` | A prefix or path limit withheld a route; raise that limit first |
+| `limit_withheld` | A received-prefix or path limit withheld a route; raise that limit first |
 | `ceiling_exceeded` | The peer sent more routes than are kept, so the family's routes were dropped |
 | `graceful_restart` | The RIB still holds routes from before the peer's graceful restart; wait |
 

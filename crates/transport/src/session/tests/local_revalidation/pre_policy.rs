@@ -9,6 +9,7 @@ use crate::config::MaxPrefixAction;
 use crate::session::pre_policy::PrePolicyGap;
 use crate::session::validation_retention::{Coverage, VALIDATION_REJECT_LIMIT};
 
+mod limits;
 mod replay;
 mod sweep;
 mod view;
@@ -88,7 +89,11 @@ impl Fixture {
 
     /// Run all queued re-evaluation, as the run loop would.
     async fn drain(&mut self) {
-        while self.session.begin_retention_turn().0 {
+        loop {
+            self.session.settle_import_hold().await;
+            if !self.session.begin_retention_turn().0 {
+                return;
+            }
             self.session.advance_retention(true).await;
         }
     }
@@ -155,10 +160,12 @@ async fn a_discarded_attribute_is_not_retained() {
     assert!(attrs.iter().all(|attr| attr.type_code() != 7), "{attrs:?}");
 }
 
-/// A route policy evaluated and a limit then withheld would be re-sent by a
-/// Route Refresh, but cannot be replayed from the store.
+/// A route an accepted limit withholds is kept like a rejected one. The
+/// received limit also bounds the store, so a route it withholds is a gap: only
+/// the peer can send it again. Neither keeps a validation change from running
+/// over the accepted routes, which are all kept.
 #[tokio::test]
-async fn a_withheld_route_leaves_the_family_partial_until_a_clean_refresh() {
+async fn only_the_received_limit_leaves_the_family_partial_until_a_clean_refresh() {
     type Configure = fn(&mut TransportConfig);
     let limits: [(&str, Configure); 2] = [
         ("accepted", |config| config.max_prefixes_ipv4 = Some(1)),
@@ -173,28 +180,27 @@ async fn a_withheld_route_leaves_the_family_partial_until_a_clean_refresh() {
         })
         .await;
         let state = |f: &Fixture| coverage(&f.session, Afi::Ipv4);
+        let (kept, expected) = if limit == "accepted" {
+            (Some(false), Coverage::Complete)
+        } else {
+            (None, Coverage::Partial(PrePolicyGap::LimitWithheld))
+        };
         f.announce(VALID).await;
         f.announce(OTHER).await;
-        assert_eq!(f.retained(OTHER), None, "{limit}");
-        assert_eq!(
-            state(&f),
-            Coverage::Partial(PrePolicyGap::LimitWithheld),
-            "{limit}"
-        );
+        assert_eq!(f.retained(OTHER), kept, "{limit}");
+        assert_eq!(state(&f), expected, "{limit}");
         assert_eq!(coverage(&f.session, Afi::Ipv6), Coverage::Complete);
         assert_eq!(f.retained(VALID), Some(true), "{limit}: kept input stays");
-        assert_eq!(
-            f.session.revalidate_import(&ValidationDelta::Rpki(None)),
-            ImportRevalidation::Incomplete,
-            "{limit}: a partial set must not be replayed"
+        let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
+        assert!(
+            matches!(answer, ImportRevalidation::Local { .. }),
+            "{limit}: every accepted route is kept"
         );
+        f.drain().await;
 
         f.refresh_v4(&[VALID, OTHER]).await;
-        assert_eq!(
-            state(&f),
-            Coverage::Partial(PrePolicyGap::LimitWithheld),
-            "{limit}: withheld again"
-        );
+        assert_eq!(f.retained(OTHER), kept, "{limit}: withheld again");
+        assert_eq!(state(&f), expected, "{limit}: withheld again");
         f.refresh_v4(&[VALID]).await;
         assert_eq!(state(&f), Coverage::Complete, "{limit}");
     }
@@ -740,23 +746,22 @@ fn ceiling(session: &PeerSession, family: usize) -> usize {
 }
 
 /// Every retained identity of a family the peer still announces: its MED and
-/// whether policy accepted it.
+/// whether policy accepted it, even if a limit withholds it.
 fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
     let store = session.validation_retention.as_ref().unwrap();
     let mut found = BTreeMap::new();
-    for index in 0..PREFIXES {
-        for path_id in 0..4 {
-            let key = (model_prefix(family, index), path_id);
-            let Some(accepted) = store.retained(&key).filter(|_| !store.is_dead(&key)) else {
-                continue;
-            };
-            let attrs = store.retained_attrs(&key).unwrap();
-            let med = attrs.iter().find_map(|attr| match attr {
-                PathAttribute::Med(med) => Some(*med),
-                _ => None,
-            });
-            found.insert(key, (med.expect("every model route has a MED"), accepted));
+    for (key, route) in store.rows(Some([Afi::Ipv4, Afi::Ipv6][family]), None) {
+        if store.is_dead(key) {
+            continue;
         }
+        let med = route.input().0.iter().find_map(|attr| match attr {
+            PathAttribute::Med(med) => Some(*med),
+            _ => None,
+        });
+        found.insert(
+            *key,
+            (med.expect("every model route has a MED"), route.permitted()),
+        );
     }
     found
 }
@@ -866,8 +871,9 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     if let Some(before) = before
                         && !stored(&f.session, family).contains_key(&key)
                     {
-                        // Only a limit withholds a route, and only growth
-                        // past the ceiling drops one.
+                        // Only a received or path limit withholds a route the
+                        // store then has no room for, and only growth past the
+                        // ceiling drops one.
                         assert!(
                             f.session.config.max_prefix_action == MaxPrefixAction::Block
                                 || !before.contains_key(&key)
@@ -972,6 +978,10 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     }
                     enabled = !enabled;
                     f.session.set_retain_pre_policy(enabled);
+                    // Turned off, it first gives withheld routes the room there is.
+                    while f.session.begin_retention_turn().0 {
+                        f.session.advance_revalidation().await;
+                    }
                     for family in &mut model {
                         family.lose();
                     }
@@ -984,10 +994,16 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     let before = [0, 1].map(|family| stored(&f.session, family));
                     let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
                     let whole = model.iter().all(|family| family.whole);
+                    let covers = [0, 1].into_iter().all(|family| {
+                        let limited = Coverage::Partial(PrePolicyGap::LimitWithheld);
+                        model[family].whole
+                            || model[family].window.is_none()
+                                && coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]) == limited
+                    });
                     assert_eq!(
                         matches!(answer, ImportRevalidation::Local { .. }),
-                        whole,
-                        "{context}: exactly a whole store may be replayed"
+                        covers,
+                        "{context}: exactly what covers all accepted routes may be replayed"
                     );
                     while f.session.revalidation_pending() {
                         f.session.advance_revalidation().await;
@@ -995,13 +1011,16 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     let (_, withdrawn) = f.rib_routes();
                     assert_eq!(withdrawn, vec![], "{context}: unchanged policy withdraws");
                     let after = [0, 1].map(|family| stored(&f.session, family));
-                    assert_eq!(after, before, "{context}: unchanged policy moves input");
+                    if whole {
+                        assert_eq!(after, before, "{context}: unchanged policy moves input");
+                    }
                     replays += u32::from(whole);
 
                     // A chain that permits all, then the first one again. Only
                     // a family without a gap runs through either. A blocking
                     // limit could withhold what the first permits.
                     let blocks = f.session.config.max_prefix_action == MaxPrefixAction::Block;
+                    let before = after;
                     let settled = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
                         let store = f.session.validation_retention.as_ref().unwrap();
                         store.gap(afi).is_none()
@@ -1040,8 +1059,9 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
             for (family, reference) in model.iter().enumerate() {
                 let state = coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]);
                 let kept = stored(&f.session, family);
+                let store = f.session.validation_retention.as_ref().unwrap();
                 for (key, &(med, accepted)) in &kept {
-                    rejects += usize::from(!accepted);
+                    rejects += usize::from(store.retained(key) != Some(true));
                     let standing = reference.standing.get(key).copied();
                     assert_eq!(
                         standing.map(|(med, verdict)| (med, verdict == Verdict::Accepted)),
@@ -1053,7 +1073,6 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                         "{context}: {key:?} uses the validation rule's budget"
                     );
                 }
-                let store = f.session.validation_retention.as_ref().unwrap();
                 let afi = [Afi::Ipv4, Afi::Ipv6][family];
                 assert_eq!(store.held(afi), kept.len(), "{context}: dead routes count");
                 // One rule for readers: only a family holding exactly what the
@@ -1091,9 +1110,9 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     );
                 }
                 let accepted: BTreeSet<Prefix> = kept
-                    .iter()
-                    .filter(|(_, (_, accepted))| *accepted)
-                    .map(|(key, _)| key.0)
+                    .keys()
+                    .filter(|key| store.retained(key) == Some(true))
+                    .map(|key| key.0)
                     .collect();
                 let known = [f.session.known_unicast_v4, f.session.known_unicast_v6][family];
                 assert_eq!(accepted.len(), known, "{context}: accepted in Adj-RIB-In");

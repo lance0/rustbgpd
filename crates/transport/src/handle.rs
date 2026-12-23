@@ -2122,6 +2122,18 @@ impl RetainedConnectionState {
         });
     }
 
+    /// Whether a changed chain is still owed the replay of a family `concerns`
+    /// picks.
+    pub(crate) fn import_replay_owed(&self, concerns: impl Fn((Afi, Safi)) -> bool) -> bool {
+        match &mut self.0.lock().unwrap_or_else(PoisonError::into_inner).claim {
+            ImportClaim::Replay(claim) => claim
+                .live_roster()
+                .iter()
+                .any(|replay| concerns(replay.family)),
+            ImportClaim::None | ImportClaim::RestoredPreChange | ImportClaim::Bound { .. } => false,
+        }
+    }
+
     /// The kept input went before all of it was replayed: the peer owes it.
     pub(crate) fn abandon_local_import_replay(&self, afi: Afi, safi: Safi) {
         self.set_replay_progress(afi, safi, |progress| {

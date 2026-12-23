@@ -2395,6 +2395,31 @@ impl PeerSession {
         }
     }
 
+    /// Take the routes of a local replay that the peer has yet to re-send in an
+    /// open refresh out of the batch. Returns those import policy refused.
+    fn take_awaited(
+        &self,
+        announced: &mut Vec<Route>,
+        evaluated: &mut Vec<EvaluatedRoute>,
+    ) -> Vec<(RetainedKey, RetainedVerdict)> {
+        let mut refused = Vec::new();
+        let Some(store) = &self.validation_retention else {
+            return refused;
+        };
+        announced.retain(|route| !store.awaits_refresh(&(route.prefix, route.path_id)));
+        evaluated.retain(|(key, retain)| {
+            let awaited = store.awaits_refresh(key);
+            if awaited
+                && let Some((_, verdict)) = *retain
+                && verdict != RetainedVerdict::Accepted
+            {
+                refused.push((*key, verdict));
+            }
+            !awaited
+        });
+        refused
+    }
+
     /// Withdraw even a withheld key: the RIB can still have its stale route
     /// during replay. Only retention needs to know whether any were withheld.
     fn withdraw_rejected_unicast(
@@ -4699,6 +4724,12 @@ impl PeerSession {
                 _ => {}
             }
         }
+        // The peer sends these again itself. Until then only a refusal counts.
+        let awaited = if replay_received_at.is_some() {
+            self.take_awaited(&mut announced, &mut retention_evaluated)
+        } else {
+            Vec::new()
+        };
         let original_unicast_withdrawals = withdrawn.len();
         // Both body and MP decisions are now cached. Resolve overlap before
         // admission can trim the evaluated paths: explain describes policy.
@@ -4897,10 +4928,11 @@ impl PeerSession {
         if let Some(admission) = &path_admission {
             self.withdraw_capped_unicast(&mut withdrawn, admission);
         }
-        self.block_over_limit_announcements(&mut announced, &mut withdrawn);
+        let limit_withheld = self.block_over_limit_announcements(&mut announced, &mut withdrawn);
         // RFC 9324: evaluated identities are retained or forgotten by their
         // import outcome, but only past Add-Path admission and `Block`: a
-        // withheld identity is not in the Adj-RIB-In, so it is forgotten.
+        // withheld identity is not in the Adj-RIB-In, so it is forgotten,
+        // unless `retain_pre_policy` keeps it for when the limit has room.
         // Same-UPDATE re-announcement wins over the forgets.
         if retention_active {
             let admitted: std::collections::HashSet<RetainedKey> = announced
@@ -4910,7 +4942,9 @@ impl PeerSession {
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
-                    *retain = None;
+                    *retain = retain
+                        .filter(|_| limit_withheld.contains(key))
+                        .map(|(reach, _)| (reach, RetainedVerdict::Withheld));
                 }
             }
             // Local replay only replaces live rows. Charging each synthetic
@@ -4937,6 +4971,12 @@ impl PeerSession {
                     AttrSet::new(kept.clone())
                 },
             );
+        }
+        for (key, verdict) in awaited {
+            if let Some(store) = self.validation_retention.as_mut() {
+                store.refuse_awaited(&key, verdict);
+            }
+            self.refresh_accounting_await_rejected(key.0, key.1);
         }
         // An accepted identity retires its rejected sibling so the
         // pre-policy received count stays one slot per prefix.

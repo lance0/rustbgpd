@@ -214,6 +214,9 @@ impl PeerSession {
         } else if let Some(bounds) = previous {
             self.reduce_import_replay_excess(Some(&bounds));
         }
+        if self.import_hold.is_some() {
+            self.hold_import_limits();
+        }
         for (afi, was_tracked) in received_was_tracked {
             let tracked = match afi {
                 Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
@@ -2253,9 +2256,15 @@ impl PeerSession {
                     }
                 }
                 self.install_import_policy(policy);
+                let limited = limits.is_some();
                 if let Some(limits) = limits {
                     // No await (or UPDATE) between these two publications.
                     self.install_import_limits(*limits, changes_chain);
+                }
+                if changes_chain && self.fsm.state() == SessionState::Established {
+                    self.hold_limits_for_new_chain();
+                }
+                if limited {
                     let _ = reply.send(Ok(()));
                     self.enforce_max_prefix_limits(false).await;
                 } else {

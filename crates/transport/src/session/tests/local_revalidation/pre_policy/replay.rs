@@ -8,7 +8,7 @@ use crate::handle::ImportPolicyInstall;
 use crate::session::validation_retention::REPLAY_CHUNK;
 
 /// Deny these prefixes and permit the rest.
-fn deny(denied: &[Prefix]) -> PolicyChain {
+pub(super) fn deny(denied: &[Prefix]) -> PolicyChain {
     import_chain(
         denied
             .iter()
@@ -21,13 +21,13 @@ fn deny(denied: &[Prefix]) -> PolicyChain {
     )
 }
 
-fn owed(session: &PeerSession) -> bool {
+pub(super) fn owed(session: &PeerSession) -> bool {
     session.gr_retained_connection.import_retention_claim()
 }
 
 impl Fixture {
     /// Install a changed import chain, as the peer manager does first.
-    async fn install(&mut self, chain: PolicyChain) -> Result<(), PeerCommandError> {
+    pub(super) async fn install(&mut self, chain: PolicyChain) -> Result<(), PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
             .session
@@ -42,7 +42,10 @@ impl Fixture {
     }
 
     /// Ask for one family's replay, as it does second.
-    async fn replay(&mut self, (afi, safi): (Afi, Safi)) -> Result<(), PeerCommandError> {
+    pub(super) async fn replay(
+        &mut self,
+        (afi, safi): (Afi, Safi),
+    ) -> Result<(), PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
             .session

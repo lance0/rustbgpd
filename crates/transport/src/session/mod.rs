@@ -716,6 +716,10 @@ pub(crate) struct PeerSession {
     max_prefix_warned: [bool; MaxPrefixScope::ALL.len()],
     /// Only allocated while replay drains a pre-existing accepted excess.
     import_excess: Option<Box<ImportExcess>>,
+    /// Accepted-prefix limits while kept routes are evaluated again under
+    /// `max_prefix_action = "shutdown"`: old and new results count together
+    /// until that is done.
+    import_hold: Option<Box<ImportExcess>>,
     /// Per-scope warning crossings queued for the peer manager and not yet
     /// received: a crossing while one is queued adds to it, so at most one
     /// warning per scope is queued.
@@ -925,6 +929,20 @@ impl ImportExcess {
     // Let withdrawals in the read buffer or socket run when input resumes.
     // Even a session with no Hold Timer must eventually enforce the limit.
     const PARK_GRACE: Duration = Duration::from_secs(5);
+
+    fn new(ceiling: [usize; MaxPrefixScope::ALL.len()]) -> Self {
+        let expires = Box::pin(tokio::time::sleep(rustbgpd_rib::ERR_REFRESH_TIMEOUT));
+        Self {
+            ceiling,
+            deadline: expires.deadline(),
+            expires,
+        }
+    }
+
+    fn expire_with(&mut self, earlier: Self) {
+        self.deadline = earlier.deadline;
+        self.expires = earlier.expires;
+    }
 
     async fn wait(&mut self, parked: bool) {
         let extended = self.expires.deadline() != self.deadline;
@@ -1730,9 +1748,12 @@ impl PeerSession {
             if percent.is_none() {
                 self.max_prefix_warned[index] = false;
             }
+            let (kept, withholds) = self.kept_withheld(scope);
             if self.max_prefix_blocking[index]
                 && (self.config.max_prefix_action != MaxPrefixAction::Block
-                    || bound.is_none_or(|bound| usage < bound as usize))
+                    || bound.is_none_or(|bound| {
+                        withholds.map_or(usage < bound as usize, |withholds| !withholds)
+                    }))
             {
                 self.max_prefix_blocking[index] = false;
                 info!(
@@ -1741,9 +1762,11 @@ impl PeerSession {
                     stage = scope.stage(),
                     usage,
                     bound,
-                    "max prefix blocking ended; requesting route replay"
+                    "max prefix blocking ended{}",
+                    if kept { "" } else { "; requesting route replay" }
                 );
-                if let Some(family) = scope.family()
+                if !kept
+                    && let Some(family) = scope.family()
                     && !recovered_families.contains(&family)
                 {
                     recovered_families.push(family);
@@ -1850,18 +1873,47 @@ impl PeerSession {
         bound.is_none_or(|bound| usage.saturating_add(reserved) < bound as usize)
     }
 
+    /// Whether everything an accepted-prefix limit withholds is kept, and if
+    /// that can say so, whether it withholds any.
+    fn kept_withheld(&self, scope: MaxPrefixScope) -> (bool, Option<bool>) {
+        let afi = match scope {
+            MaxPrefixScope::Ipv4 => Afi::Ipv4,
+            MaxPrefixScope::Ipv6 => Afi::Ipv6,
+            _ => return (false, None),
+        };
+        self.validation_retention
+            .as_ref()
+            .map_or((false, None), |store| {
+                (store.holds_family(afi), store.withholds(afi))
+            })
+    }
+
+    /// How many more prefixes of each family the accepted-prefix limits admit
+    /// under `Block`. No other action withholds any.
+    fn free_accepted_slots(&self) -> [usize; 2] {
+        [MaxPrefixScope::Ipv4, MaxPrefixScope::Ipv6].map(|scope| {
+            let (usage, bound) = self.max_prefix_scope_usage(scope);
+            bound
+                .filter(|_| self.blocks_over_limit())
+                .map_or(usize::MAX, |bound| (bound as usize).saturating_sub(usage))
+        })
+    }
+
     /// Under `Block`, drop every announced unicast route whose prefix would
     /// take a net-new slot beyond a full bound. A prefix already accepted
     /// (attribute change, new Add-Path identity) always passes; a prefix
     /// blocked by its accepted-route bound is still a received rejection.
+    /// Returns the latter if `retain_pre_policy` keeps them.
     fn block_over_limit_announcements(
         &mut self,
         announced: &mut Vec<Route>,
         withdrawn: &mut Vec<(Prefix, u32)>,
-    ) {
+    ) -> HashSet<(Prefix, u32)> {
+        let mut keep = HashSet::new();
         if !self.blocks_over_limit() || announced.is_empty() {
-            return;
+            return keep;
         }
+        let keeps_withheld = self.keeps_withheld();
         let mut append = Self::withdrawal_batch(withdrawn);
         let mut withhold = |session: &mut Self, route: &Route| {
             session.unicast_announcement_withheld = true;
@@ -1898,6 +1950,9 @@ impl PeerSession {
                 self.note_max_prefix_block(accepted_scope);
                 self.remember_rejected_path(prefix, route.path_id);
                 withhold(self, &route);
+                if keeps_withheld {
+                    keep.insert((prefix, route.path_id));
+                }
                 continue;
             }
             reserved.insert(prefix);
@@ -1908,6 +1963,7 @@ impl PeerSession {
             kept.push(route);
         }
         *announced = kept;
+        keep
     }
 
     fn reap_max_prefix_capacity_metrics(&self) {
@@ -1947,13 +2003,68 @@ impl PeerSession {
             // Another edit must not indefinitely postpone enforcement.
             existing.ceiling = ceiling;
         } else {
-            let expires = Box::pin(tokio::time::sleep(rustbgpd_rib::ERR_REFRESH_TIMEOUT));
-            self.import_excess = Some(Box::new(ImportExcess {
-                ceiling,
-                deadline: expires.deadline(),
-                expires,
-            }));
+            self.import_excess = Some(Box::new(ImportExcess::new(ceiling)));
         }
+    }
+
+    /// Kept routes are evaluated again after a change, in an order of our
+    /// own. A route the change will refuse can still be accepted when one it
+    /// allows arrives, so until all are done the accepted-prefix limits allow
+    /// for what is accepted now on top. Later changes can raise that, but
+    /// never move the deadline.
+    fn hold_import_limits(&mut self) {
+        if self.config.max_prefix_action != MaxPrefixAction::Shutdown {
+            self.import_hold = None;
+            return;
+        }
+        let mut ceiling = self
+            .import_hold
+            .as_ref()
+            .map_or([0; MaxPrefixScope::ALL.len()], |hold| hold.ceiling);
+        for scope in [
+            MaxPrefixScope::Aggregate,
+            MaxPrefixScope::Ipv4,
+            MaxPrefixScope::Ipv6,
+        ] {
+            if let (usage, Some(limit)) = self.max_prefix_scope_usage(scope) {
+                let ceiling = &mut ceiling[scope.index()];
+                *ceiling = (*ceiling).max(limit as usize + usage);
+            }
+        }
+        if let Some(hold) = &mut self.import_hold {
+            hold.ceiling = ceiling;
+        } else if ceiling.iter().any(|&bound| bound != 0) {
+            self.import_hold = Some(Box::new(ImportExcess::new(ceiling)));
+        }
+    }
+
+    /// Every kept route has its result (`settled`), or the deadline passed:
+    /// the limits apply as configured. Only routes the peer was asked to send
+    /// again may still drain.
+    async fn end_import_hold(&mut self, settled: bool) {
+        let hold = self.import_hold.take();
+        if !self.gr_retained_connection.import_replay_owed(|_| true) {
+            self.import_excess = None;
+        }
+        if settled && self.over_accepted_limit() && self.hold_limits_for_replay() {
+            // For a change since then. Its hold still ends when this one does.
+            if let (Some(earlier), Some(hold)) = (hold, self.import_hold.as_mut()) {
+                hold.expire_with(*earlier);
+            }
+            return;
+        }
+        self.enforce_prefix_limits(true, false).await;
+    }
+
+    /// Whether an accepted-route bound a local replay can bring down again is
+    /// exceeded.
+    fn over_accepted_limit(&self) -> bool {
+        self.max_prefix_violation(true).is_some_and(|violation| {
+            !violation.received
+                && violation
+                    .family
+                    .is_none_or(|(_, safi)| safi == Safi::Unicast)
+        })
     }
 
     fn reduce_import_replay_excess(
@@ -1982,9 +2093,10 @@ impl PeerSession {
     }
 
     fn replay_covers(&self, scope: MaxPrefixScope, usage: usize) -> bool {
-        self.import_excess
-            .as_ref()
-            .is_some_and(|excess| usage <= excess.ceiling[scope.index()])
+        [&self.import_excess, &self.import_hold]
+            .into_iter()
+            .flatten()
+            .any(|excess| usage <= excess.ceiling[scope.index()])
     }
 
     /// First exceeded max-prefix bound, checked in a fixed order: the
@@ -2074,12 +2186,20 @@ impl PeerSession {
     /// (4 octets); the aggregate keeps its historical empty data. Returns
     /// `true` when a teardown was driven.
     async fn enforce_max_prefix_limits(&mut self, include_aggregate: bool) -> bool {
+        self.enforce_prefix_limits(include_aggregate, true).await
+    }
+
+    /// `may_hold` is false for the check that ends a hold: it is final.
+    async fn enforce_prefix_limits(&mut self, include_aggregate: bool, may_hold: bool) -> bool {
         self.reconcile_max_prefix_modes();
         self.sync_max_prefix_capacity_metrics();
         if self.config.max_prefix_action != MaxPrefixAction::Shutdown {
             // `Block` withholds at admission and `Warning` only reports;
             // neither tears the session down or latches the peer.
             return false;
+        }
+        if may_hold && self.over_accepted_limit() {
+            self.hold_limits_for_replay();
         }
         let Some(violation) = self.max_prefix_violation(include_aggregate) else {
             return false;
@@ -2561,6 +2681,7 @@ impl PeerSession {
         self.rejected_only_v4 = 0;
         self.rejected_only_v6 = 0;
         self.import_excess = None;
+        self.import_hold = None;
         self.max_prefix_warned = [false; MaxPrefixScope::ALL.len()];
         self.max_prefix_blocking = [false; MaxPrefixScope::ALL.len()];
         self.unicast_announcement_withheld = false;
@@ -3007,6 +3128,7 @@ impl PeerSession {
             rejected_only_v6: 0,
             max_prefix_warned: [false; MaxPrefixScope::ALL.len()],
             import_excess: None,
+            import_hold: None,
             max_prefix_warning_crossings: Default::default(),
             max_prefix_blocking: [false; MaxPrefixScope::ALL.len()],
             unicast_announcement_withheld: false,
@@ -3883,6 +4005,7 @@ impl PeerSession {
         let mut retention_ran = false;
         loop {
             self.run_due_link_check().await;
+            self.settle_import_hold().await;
             // Owned output/replay work finished before returning here. The
             // oldest command now runs or refuses without hiding its successors.
             if let Some(command) = self.deferred_commands.pop_front() {
@@ -3961,6 +4084,7 @@ impl PeerSession {
                 bmp_repair_timer,
                 refresh_accounting_timer,
                 import_excess,
+                import_hold,
                 slow_peer_timer,
                 pending_replay,
                 writer_completed,
@@ -4113,6 +4237,14 @@ impl PeerSession {
                 }, if import_excess.is_some() => {
                     self.import_excess = None;
                     self.enforce_max_prefix_limits(true).await;
+                }
+
+                () = async {
+                    if let Some(hold) = import_hold {
+                        hold.wait(input_parked).await;
+                    }
+                }, if import_hold.is_some() => {
+                    self.end_import_hold(false).await;
                 }
 
                 // RFC 7313 refresh-accounting timeout. The RIB owns its own

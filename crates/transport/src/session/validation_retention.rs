@@ -26,9 +26,12 @@
 //! The same store backs `retain_pre_policy` ([`RetentionRule::All`]), which
 //! keeps every IPv4/IPv6-unicast route given to import policy, accepted or
 //! rejected. Coverage is tracked per family ([`Coverage`]). Under that rule a
-//! route import policy evaluated but a limit then withheld is a gap, a refresh
-//! window ended by its timeout proves nothing, and the bound is a per-family
-//! ceiling on all identities instead of one on rejects. Routes stopped before
+//! route import policy evaluated but a received-prefix or path limit then
+//! withheld is a gap, a refresh window ended by its timeout proves nothing, and
+//! the bound is a per-family ceiling on all identities instead of one on
+//! rejects. A route only an accepted-prefix limit withholds is kept like a
+//! rejected one ([`RetainedVerdict::Withheld`]), and evaluated again when the
+//! limit has room. Routes stopped before
 //! import policy (loops, OTC, next-hop ownership, treat-as-withdraw) are in
 //! neither rule's scope. The store belongs to one connection: routes the RIB
 //! keeps across a graceful restart are never in it.
@@ -36,11 +39,11 @@
 //! Both rules open and close refresh windows without walking the retained
 //! routes. [`RefreshSweep`] reclaims the expired input in pages.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Bound;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use rustbgpd_fsm::{Event, SessionState};
 use rustbgpd_policy::{PolicyAction, PolicyChain, RouteContext};
@@ -108,6 +111,9 @@ pub(super) enum RetainedVerdict {
     /// Denied under every validation outcome. Only [`RetentionRule::All`]
     /// keeps these.
     Denied,
+    /// Accepted, but an accepted-prefix limit has no room under
+    /// `max_prefix_action = "block"`. Only [`RetentionRule::All`] keeps these.
+    Withheld,
 }
 
 pub(super) struct RetainedRoute {
@@ -122,8 +128,17 @@ pub(super) struct RetainedRoute {
 }
 
 impl RetainedRoute {
-    pub(super) fn accepted(&self) -> bool {
+    /// The route is in the Adj-RIB-In.
+    fn accepted(&self) -> bool {
         self.verdict == RetainedVerdict::Accepted
+    }
+
+    /// Import policy accepted the route, whether or not a limit withholds it.
+    pub(super) fn permitted(&self) -> bool {
+        matches!(
+            self.verdict,
+            RetainedVerdict::Accepted | RetainedVerdict::Withheld
+        )
     }
 
     pub(super) fn input(&self) -> (&Arc<AttrSet>, RetainedReach) {
@@ -272,6 +287,24 @@ impl DeltaScan {
     }
 }
 
+/// What import policy reads besides the route and the chain itself. Both the
+/// validation tables and a dataset's contents change under an installed chain.
+/// Tables are compared by address, and an absent one is a dangling `Weak`.
+#[derive(Debug, Default)]
+struct ImportInputs {
+    vrps: Weak<rustbgpd_rpki::VrpTable>,
+    aspas: Weak<rustbgpd_rpki::AspaTable>,
+    datasets: Vec<u64>,
+}
+
+impl PartialEq for ImportInputs {
+    fn eq(&self, other: &Self) -> bool {
+        self.vrps.ptr_eq(&other.vrps)
+            && self.aspas.ptr_eq(&other.aspas)
+            && self.datasets == other.datasets
+    }
+}
+
 /// The overflow that just emptied the store, or one family of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionOverflow {
@@ -318,6 +351,13 @@ pub(super) struct ValidationRetention {
     /// Identities a delta covered and the run loop has not replayed yet.
     pending: VecDeque<RetainedKey>,
     queued: HashSet<RetainedKey>,
+    /// Routes an accepted-prefix limit withholds, indexed by
+    /// [`family_index`]. One that waits to be re-sent in an open refresh is
+    /// not listed.
+    withheld: [BTreeSet<RetainedKey>; 2],
+    /// Every kept route was evaluated with these, or its re-evaluation is
+    /// queued. Compared only when a limit is crossed.
+    judged: ImportInputs,
     /// Input went before its re-evaluation and nobody can send it again: only
     /// a new session puts its routes under the current policy.
     replay_lost: bool,
@@ -349,6 +389,8 @@ impl ValidationRetention {
             scan: None,
             pending: VecDeque::new(),
             queued: HashSet::new(),
+            withheld: Default::default(),
+            judged: ImportInputs::default(),
             replay_lost: false,
         }
     }
@@ -356,6 +398,22 @@ impl ValidationRetention {
     /// Whether every route the rule covers is represented.
     pub(super) fn is_complete(&self) -> bool {
         self.coverage == [Coverage::Complete; 2]
+    }
+
+    /// Whether a family lacks only routes a received-prefix or path limit
+    /// withheld. All others are kept, accepted or not, so import policy can
+    /// run over them again.
+    fn lacks_only_withheld(&self, afi: Afi) -> bool {
+        let family = family_index(afi);
+        self.coverage[family] == Coverage::Partial(PrePolicyGap::LimitWithheld)
+            && !self.sweeps[family].is_open()
+    }
+
+    /// Whether a validation change can run over the kept input.
+    fn covers_validation(&self) -> bool {
+        [Afi::Ipv4, Afi::Ipv6].into_iter().all(|afi| {
+            self.coverage[family_index(afi)] == Coverage::Complete || self.lacks_only_withheld(afi)
+        })
     }
 
     /// Whether UPDATEs feed the store: a family is held or being rebuilt.
@@ -373,7 +431,8 @@ impl ValidationRetention {
     /// Switch rules on a live store, keeping the input the new rule covers and
     /// its queued work. Input kept for validation alone lacks the rejects that
     /// hold under every outcome, so on an Established session it is only
-    /// partial for `All`; in the other direction those rejects are dropped.
+    /// partial for `All`; in the other direction those rejects are dropped,
+    /// and withheld routes too.
     fn set_rule(
         &mut self,
         rule: RetentionRule,
@@ -398,13 +457,17 @@ impl ValidationRetention {
         if rule == RetentionRule::ValidationDependent {
             for (routes, sweep) in self.routes.iter_mut().zip(&mut self.sweeps) {
                 routes.retain(|_, route| {
-                    if route.verdict == RetainedVerdict::Denied {
+                    if matches!(
+                        route.verdict,
+                        RetainedVerdict::Denied | RetainedVerdict::Withheld
+                    ) {
                         sweep.forget(route);
                         return false;
                     }
                     true
                 });
             }
+            self.withheld = Default::default();
             self.attrs.gc();
             if self.len().1 > self.reject_limit {
                 return Err(self.overflow_all());
@@ -431,9 +494,13 @@ impl ValidationRetention {
         self.sweeps[family] = RefreshSweep::default();
         self.generation += 1;
         let routes = std::mem::take(&mut self.routes[family]);
+        let withheld = std::mem::take(&mut self.withheld[family]);
         // The intern table goes too, or the family's attribute sets would
         // outlive it. The other family's routes keep the sets they hold.
-        free_off_task(routes.len(), (routes, std::mem::take(&mut self.attrs)));
+        free_off_task(
+            routes.len(),
+            (routes, withheld, std::mem::take(&mut self.attrs)),
+        );
         let walk = self.walks[family].take();
         let looked_up = self.scan.as_ref().is_some_and(|scan| scan.reaches(afi));
         let queued = self.pending.len();
@@ -655,14 +722,16 @@ impl ValidationRetention {
             return false;
         };
         self.generation += 1;
+        self.withheld[family].remove(key);
         self.sweeps[family].forget(&route);
         self.attrs.release(&route.attrs);
         true
     }
 
     /// Forget an evaluated route that is not kept. Under
-    /// [`RetentionRule::All`] only a route a limit withheld from the
-    /// Adj-RIB-In gets here, and it is a gap in the family's input.
+    /// [`RetentionRule::All`] only a route a received-prefix or path limit
+    /// withheld gets here, and it is a gap in the family's input. Those limits
+    /// also bound the store, so it has no room for the route.
     fn omit(&mut self, key: &RetainedKey) {
         self.remove(key);
         let coverage = &mut self.coverage[family_index(prefix_afi(key.0))];
@@ -732,7 +801,101 @@ impl ValidationRetention {
                 window,
             },
         );
+        if verdict == RetainedVerdict::Withheld {
+            self.withheld[family].insert(key);
+        }
         Ok(())
+    }
+
+    /// Whether a limit withholds a kept route. `None` when the store cannot
+    /// say: input is missing, or being re-sent.
+    pub(super) fn withholds(&self, afi: Afi) -> Option<bool> {
+        let family = family_index(afi);
+        (self.holds_family(afi) && !self.sweeps[family].is_open())
+            .then(|| !self.withheld[family].is_empty())
+    }
+
+    /// Whether everything a limit withholds from the family is kept, or being
+    /// re-sent.
+    pub(super) fn holds_family(&self, afi: Afi) -> bool {
+        self.rule == RetentionRule::All && self.coverage[family_index(afi)] == Coverage::Complete
+    }
+
+    /// Whether [`Self::queue_withheld`] has something to queue.
+    fn withheld_fits(&self, free: [usize; 2]) -> bool {
+        self.withheld
+            .iter()
+            .zip(free)
+            .any(|(withheld, free)| free > 0 && !withheld.is_empty())
+    }
+
+    /// Look at withheld routes again, one path of as many prefixes as the
+    /// accepted limits have room for. Evaluation takes a route off the list or
+    /// uses up the room, so this ends.
+    fn queue_withheld(&mut self, free: [usize; 2]) {
+        if self.has_pending() {
+            return;
+        }
+        for (withheld, free) in self.withheld.iter().zip(free) {
+            let mut left = free;
+            let mut last = None;
+            for key in withheld.iter().take(REPLAY_CHUNK) {
+                if last == Some(key.0) {
+                    continue;
+                }
+                if left == 0 {
+                    break;
+                }
+                left -= 1;
+                last = Some(key.0);
+                if self.queued.insert(*key) {
+                    self.pending.push_back(*key);
+                }
+            }
+        }
+    }
+
+    /// Another path of `prefix` was evaluated. Once one is accepted the
+    /// others need no room of their own, so queue the next withheld one.
+    fn queue_withheld_sibling(&mut self, prefix: Prefix) {
+        let withheld = &self.withheld[family_index(prefix_afi(prefix))];
+        if let Some(key) = withheld.range((prefix, 0)..=(prefix, u32::MAX)).next()
+            && self.queued.insert(*key)
+        {
+            self.pending.push_back(*key);
+        }
+    }
+
+    /// Whether a refresh is open and the peer has yet to re-send the route.
+    pub(super) fn awaits_refresh(&self, key: &RetainedKey) -> bool {
+        let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
+        sweep.is_open()
+            && self
+                .family(key)
+                .get(key)
+                .is_some_and(|route| sweep.is_stale(route) && !sweep.is_dead(route))
+    }
+
+    /// Import policy now refuses an accepted route the peer has yet to
+    /// re-send. It stays, still waiting.
+    pub(super) fn refuse_awaited(&mut self, key: &RetainedKey, verdict: RetainedVerdict) {
+        let family = family_index(prefix_afi(key.0));
+        if let Some(route) = self.routes[family].get_mut(key) {
+            self.sweeps[family].rejected += usize::from(route.accepted());
+            route.verdict = verdict;
+            self.generation += 1;
+        }
+    }
+
+    /// Queue every route unless all went through import policy with `inputs`
+    /// already, or will. Returns whether it did.
+    fn judge_again(&mut self, inputs: ImportInputs) -> bool {
+        if self.judged == inputs {
+            return false;
+        }
+        self.judged = inputs;
+        self.walk_all();
+        true
     }
 
     /// Every retained identity whose prefix equals or is more specific than
@@ -932,8 +1095,10 @@ impl ValidationRetention {
     /// after; those still retained are grouped
     /// into one synthetic UPDATE per (attribute set, reach). An identity
     /// withdrawn or replaced since it was queued replays its current input or
-    /// nothing; one still awaiting the peer's refresh replay is skipped. Also
-    /// returns the families whose walk ends with this chunk.
+    /// nothing. One still awaiting the peer's refresh replay is skipped, unless
+    /// it is accepted: import policy may refuse it now, and until the refresh
+    /// ends it would count against the limits. Also returns the families whose
+    /// walk ends with this chunk.
     fn take_chunk(&mut self, limit: usize) -> (Vec<ReplayGroup>, Vec<Afi>) {
         self.scan_page(limit);
         let mut groups: Vec<ReplayGroup> = Vec::new();
@@ -948,11 +1113,9 @@ impl ValidationRetention {
         }
         for key in keys {
             let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
-            let Some(route) = self
-                .family(&key)
-                .get(&key)
-                .filter(|route| !sweep.is_stale(route))
-            else {
+            let Some(route) = self.family(&key).get(&key).filter(|route| {
+                !sweep.is_stale(route) || route.accepted() && !sweep.is_dead(route)
+            }) else {
                 continue;
             };
             match index.entry((Arc::as_ptr(&route.attrs), route.reach)) {
@@ -987,6 +1150,9 @@ impl ValidationRetention {
             self.overflow_family(afi);
         }
         self.sweeps[family].open();
+        // The peer's replay evaluates them again.
+        let withheld = std::mem::take(&mut self.withheld[family]);
+        free_off_task(withheld.len(), withheld);
         if self.coverage[family] != Coverage::Complete {
             self.coverage[family] = Coverage::Refilling;
         }
@@ -1010,11 +1176,14 @@ impl ValidationRetention {
         sweep.ended = sweep.window;
         sweep.dead = self.routes[family].len() - sweep.current;
         sweep.rejected = sweep.current_rejected;
-        if self.coverage[family] != Coverage::Refilling {
+        if timed_out
+            && self.rule == RetentionRule::All
+            && self.coverage[family] != Coverage::Complete
+        {
+            self.coverage[family] = Coverage::Partial(PrePolicyGap::RefreshTimedOut);
             return;
         }
-        if timed_out && self.rule == RetentionRule::All {
-            self.coverage[family] = Coverage::Partial(PrePolicyGap::RefreshTimedOut);
+        if self.coverage[family] != Coverage::Refilling {
             return;
         }
         self.coverage[family] = Coverage::Complete;
@@ -1032,14 +1201,6 @@ impl ValidationRetention {
     #[cfg(test)]
     pub(super) fn family_rows(&self, afi: Afi) -> usize {
         self.routes[family_index(afi)].len()
-    }
-
-    #[cfg(test)]
-    pub(super) fn awaiting_refresh(&self, key: &RetainedKey) -> bool {
-        let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
-        self.family(key)
-            .get(key)
-            .is_some_and(|route| sweep.is_stale(route) && !sweep.is_dead(route))
     }
 
     /// Whether an ended refresh left this retained identity to be removed.
@@ -1063,6 +1224,7 @@ impl Drop for ValidationRetention {
                 std::mem::take(&mut self.attrs),
                 std::mem::take(&mut self.pending),
                 std::mem::take(&mut self.queued),
+                std::mem::take(&mut self.withheld),
             ),
         );
     }
@@ -1142,11 +1304,17 @@ impl PeerSession {
         let Some(store) = self
             .validation_retention
             .as_mut()
-            .filter(|store| store.is_complete())
+            .filter(|store| store.covers_validation())
         else {
             return ImportRevalidation::Incomplete;
         };
         store.enqueue(delta);
+        if self.import_hold.is_some() {
+            self.hold_import_limits();
+        }
+        let Some(store) = self.validation_retention.as_ref() else {
+            return ImportRevalidation::Incomplete;
+        };
         let (retained, retained_rejects) = store.len();
         info!(
             peer = %self.peer_label,
@@ -1217,13 +1385,89 @@ impl PeerSession {
             .is_some_and(ValidationRetention::sweeping)
     }
 
-    /// Whether the run loop has queued re-evaluation work to advance.
+    /// Whether the run loop has re-evaluation work to advance: queued, or
+    /// withheld routes the accepted limits now have room for.
     pub(super) fn revalidation_pending(&self) -> bool {
         self.fsm.state() == SessionState::Established
-            && self
-                .validation_retention
-                .as_ref()
-                .is_some_and(ValidationRetention::has_pending)
+            && self.validation_retention.as_ref().is_some_and(|store| {
+                store.has_pending() || store.withheld_fits(self.free_accepted_slots())
+            })
+    }
+
+    /// What import policy reads now besides the chain.
+    fn import_inputs(&self) -> ImportInputs {
+        let mut inputs = ImportInputs::default();
+        let Some(policy) = &self.import_policy else {
+            return inputs;
+        };
+        if let Some(tables) = self.validation_rx.as_ref().map(|rx| rx.borrow()) {
+            if policy.requires_rpki_validation() {
+                inputs.vrps = tables
+                    .vrp_table
+                    .as_ref()
+                    .map_or_else(Weak::new, Arc::downgrade);
+            }
+            if policy.requires_aspa_validation() {
+                inputs.aspas = tables
+                    .aspa_table
+                    .as_ref()
+                    .map_or_else(Weak::new, Arc::downgrade);
+            }
+        }
+        let datasets = policy.compiled().referenced_datasets();
+        inputs
+            .datasets
+            .extend(datasets.map(|slot| slot.handle.pin().generation));
+        inputs
+    }
+
+    /// A changed import chain is in force and its replay is owed. Accepted
+    /// routes count under both chains until that is done.
+    pub(super) fn hold_limits_for_new_chain(&mut self) {
+        let inputs = self.import_inputs();
+        let Some(store) = self
+            .validation_retention
+            .as_mut()
+            .filter(|store| store.rule == RetentionRule::All && store.is_complete())
+        else {
+            return;
+        };
+        store.judged = inputs;
+        self.hold_import_limits();
+    }
+
+    /// More routes are accepted than a limit allows. Under `retain_pre_policy`
+    /// some of them may only wait to be evaluated again, for a change whose
+    /// re-evaluation is queued or that this session has yet to be told of.
+    /// Returns whether that is so and the limits now allow for it.
+    pub(super) fn hold_limits_for_replay(&mut self) -> bool {
+        let inputs = self.import_inputs();
+        let holding = self.import_hold.is_some();
+        let Some(store) = self
+            .validation_retention
+            .as_mut()
+            .filter(|store| store.rule == RetentionRule::All && store.covers_validation())
+        else {
+            return false;
+        };
+        let waits = store.judge_again(inputs) || !holding && store.has_pending();
+        if waits {
+            self.hold_import_limits();
+        }
+        waits
+    }
+
+    /// End the hold once nothing is left to evaluate again.
+    pub(super) async fn settle_import_hold(&mut self) {
+        if self.import_hold.is_none()
+            || self.revalidation_pending()
+            || self
+                .gr_retained_connection
+                .import_replay_owed(|(_, safi)| safi == Safi::Unicast)
+        {
+            return;
+        }
+        self.end_import_hold(true).await;
     }
 
     /// Spend one run-loop turn on the store: a page of a refresh sweep, or a
@@ -1249,6 +1493,11 @@ impl PeerSession {
             self.reset_for_lost_replay().await;
             return;
         }
+        let free = self.free_accepted_slots();
+        let Some(store) = self.validation_retention.as_mut() else {
+            return;
+        };
+        store.queue_withheld(free);
         let (groups, walked) = store.take_chunk(REPLAY_CHUNK);
         for (reach, attrs, keys) in groups {
             let times: RetainedTimes = keys.iter().copied().collect();
@@ -1368,11 +1617,17 @@ impl PeerSession {
         if evaluated.is_empty() {
             return;
         }
-        let ceilings = (store.rule == RetentionRule::All).then(|| self.pre_policy_ceilings());
+        let all = store.rule == RetentionRule::All;
+        let first = all && store.len().0 == 0;
+        let ceilings = all.then(|| self.pre_policy_ceilings());
+        let inputs = first.then(|| self.import_inputs());
         let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
         store.ceilings = ceilings.unwrap_or(store.ceilings);
+        if let Some(inputs) = inputs {
+            store.judged = inputs;
+        }
         // Intern only what will be held: a set no route references is never
         // counted as removed, so nothing would sweep it.
         let attrs = evaluated
@@ -1381,6 +1636,7 @@ impl PeerSession {
             .then(|| store.intern(attrs()));
         let mut overflows = Vec::new();
         for (key, retain) in evaluated {
+            let withheld = matches!(retain, Some((_, RetainedVerdict::Withheld)));
             match (retain, attrs.as_ref()) {
                 (Some((reach, verdict)), Some(shared)) => {
                     if let Err(overflow) =
@@ -1391,6 +1647,9 @@ impl PeerSession {
                 }
                 (Some(_), None) => {}
                 (None, _) => store.omit(&key),
+            }
+            if !withheld {
+                store.queue_withheld_sibling(key.0);
             }
         }
         for (afi, overflow) in overflows {
@@ -1553,14 +1812,18 @@ impl PeerSession {
         }
     }
 
+    /// Whether a route an accepted-prefix limit withholds is kept.
+    pub(super) fn keeps_withheld(&self) -> bool {
+        self.validation_retention
+            .as_ref()
+            .is_some_and(|store| store.rule == RetentionRule::All)
+    }
+
     /// How the store keeps a route import policy denied, or `None` if it does
     /// not. The verdict matters under [`RetentionRule::All`] only for a later
     /// return to the validation rule.
     pub(super) fn denied_verdict(&self, ctx: &RouteContext<'_>) -> Option<RetainedVerdict> {
-        let all = self
-            .validation_retention
-            .as_ref()
-            .is_some_and(|store| store.rule == RetentionRule::All);
+        let all = self.keeps_withheld();
         if (!all || self.local_revalidation)
             && reject_depends_on_validation(self.import_policy.as_ref(), ctx)
         {
@@ -1571,16 +1834,20 @@ impl PeerSession {
 
     /// Whether the kept input of one family is everything its Adj-RIB-In was
     /// made from, so import policy can run over it again without the peer.
-    /// Anything less would leave routes on an older chain's result.
+    /// Anything less would leave routes on an older chain's result, or, for
+    /// those a limit withheld, needs a peer that can send them again.
     pub(super) fn retained_input_covers(&self, family: (Afi, Safi)) -> bool {
+        let refreshes = self
+            .negotiated
+            .as_ref()
+            .is_some_and(|negotiated| negotiated.peer_route_refresh);
         self.config.retain_pre_policy
             && self.fsm.state() == SessionState::Established
             && self.negotiated_unicast().contains(&family)
             && !self.rib_may_retain(family)
-            && self
-                .validation_retention
-                .as_ref()
-                .is_some_and(|store| store.gap(family.0).is_none())
+            && self.validation_retention.as_ref().is_some_and(|store| {
+                store.gap(family.0).is_none() || !refreshes && store.lacks_only_withheld(family.0)
+            })
     }
 
     /// Whether every accepted route can be evaluated again under a new import
@@ -1809,8 +2076,8 @@ mod tests {
         let c = v6("2001:db8::", 32);
         let mut store = store(&[a, b, c]);
         store.begin_refresh(Afi::Ipv4);
-        assert!(store.awaiting_refresh(&(a, 0)));
-        assert!(!store.awaiting_refresh(&(c, 0)));
+        assert!(store.awaits_refresh(&(a, 0)));
+        assert!(!store.awaits_refresh(&(c, 0)));
         // The peer re-sends `a`; `b` never comes back.
         let attrs = AttrSet::new(Vec::new());
         store
@@ -1822,7 +2089,7 @@ mod tests {
                 ReceivedAt::now(),
             )
             .unwrap();
-        assert!(!store.awaiting_refresh(&(a, 0)));
+        assert!(!store.awaits_refresh(&(a, 0)));
         store.end_refresh(Afi::Ipv4, &[Afi::Ipv4, Afi::Ipv6], false);
         assert!(store.is_dead(&(b, 0)));
         store.sweep_page(REPLAY_CHUNK);
@@ -2288,7 +2555,18 @@ mod tests {
             })
             .collect();
         let mut store = store(&prefixes);
-        // Every identity awaits the peer's refresh replay, so each is skipped.
+        for &prefix in &prefixes {
+            store
+                .insert(
+                    (prefix, 0),
+                    AttrSet::new(Vec::new()),
+                    RetainedReach::Body,
+                    RetainedVerdict::DeniedByValidation,
+                    ReceivedAt::now(),
+                )
+                .unwrap();
+        }
+        // Every reject awaits the peer's refresh replay, so each is skipped.
         store.begin_refresh(Afi::Ipv4);
         store.enqueue(&ValidationDelta::Rpki(None));
         assert_eq!(

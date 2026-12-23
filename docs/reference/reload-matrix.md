@@ -359,6 +359,13 @@ even if the peer sent nothing. Received-prefix limits count before policy and ge
 allowance. With `block`, existing routes stay but new prefixes cannot take
 a slot beyond the new limit.
 
+A session that keeps
+[pre-policy routes](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+replays them itself, and its order is not the peer's. Until that is done,
+`shutdown` allows for the routes accepted at the change on top of the limit,
+also when only the policy changed. `block` keeps what an accepted-prefix limit
+withholds and evaluates it again when there is room.
+
 If a reload or `SetPeerGroup` rolls back after a tighter inbound limit
 stopped a neighbor, restoring the settings cannot undo the disconnect.
 After a clean rollback, rustbgpd requests one restart if the reported count

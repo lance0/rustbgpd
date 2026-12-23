@@ -229,6 +229,22 @@ impl PeerSession {
         }
     }
 
+    /// A local replay rejected an accepted route the peer has yet to re-send
+    /// in the open window: the rejection leaves with the window unless the
+    /// peer still announces the route.
+    pub(super) fn refresh_accounting_await_rejected(&mut self, prefix: Prefix, path_id: u32) {
+        let (afi, safi) = unicast_family(prefix);
+        if let Some(window) = self.refresh_accounting.windows.get_mut(&(afi, safi)) {
+            window.stale_rejected.insert((prefix, path_id));
+            window.stale_retained.insert(ImportDecisionKey {
+                afi,
+                safi,
+                prefix,
+                path_id,
+            });
+        }
+    }
+
     /// A rejection retained inside an open window replays that store
     /// identity, so the boundary sweep keeps it.
     pub(super) fn refresh_accounting_replay_retained(&mut self, key: &ImportDecisionKey) {
