@@ -139,26 +139,40 @@ async fn unknown_outcome_rpc<T>(
     rpc_with_timeout(name, mutation_budget(budget), future)
         .await
         .map_err(|status| {
-            let cause = if status.code() == tonic::Code::DeadlineExceeded {
-                status.message()
-            } else if keepalive_timed_out(&status) {
-                KEEPALIVE_TIMED_OUT
-            } else {
+            let Some((code, cause)) = no_outcome(&status) else {
                 return status;
             };
-            Status::deadline_exceeded(format!(
-                "{cause}; outcome unknown: {outcome}; verify with {verify}"
-            ))
+            Status::new(
+                code,
+                format!("{cause}; outcome unknown: {outcome}; verify with {verify}"),
+            )
         })
 }
 
-pub(crate) const KEEPALIVE_TIMED_OUT: &str = "the daemon stopped answering HTTP/2 PINGs";
+pub(crate) const CONNECTION_LOST: &str =
+    "connection to the daemon lost before the reply was complete";
 
-/// Whether an RPC failed because the daemon left a keepalive PING unanswered.
-/// hyper's error type for it is private, so this matches its text.
-pub(crate) fn keepalive_timed_out(status: &Status) -> bool {
-    std::iter::successors(std::error::Error::source(status), |error| error.source())
-        .any(|error| error.to_string() == "keep-alive timed out")
+/// Whether the transport failed after the RPC may have reached the daemon: a
+/// closed or reset connection, or a keepalive PING without an answer. tonic
+/// sets a source only on errors it builds locally, never on a status the
+/// daemon sent. Its code and text vary with how far the reply had come.
+pub(crate) fn connection_lost(status: &Status) -> bool {
+    let mut causes = std::iter::successors(std::error::Error::source(status), |e| e.source());
+    std::error::Error::source(status).is_some()
+        && !causes.any(|error| error.is::<tonic::ConnectError>())
+        && tls_failure_class(status).is_none()
+}
+
+/// The code and cause to report if `status` leaves open what the daemon did:
+/// the time ran out, or the connection was lost.
+pub(crate) fn no_outcome(status: &Status) -> Option<(tonic::Code, &str)> {
+    if status.code() == tonic::Code::DeadlineExceeded {
+        Some((status.code(), status.message()))
+    } else if connection_lost(status) {
+        Some((tonic::Code::Unavailable, CONNECTION_LOST))
+    } else {
+        None
+    }
 }
 
 /// Bound a unary RPC by a method-specific budget.
@@ -775,9 +789,21 @@ mod tests {
 
     use super::*;
 
-    /// A server that accepts every request and never replies; it answers PINGs
-    /// only if `answer`.
-    async fn silent_server(answer: bool) -> Channel {
+    /// How the peer behaves once a request has arrived.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        /// Never answers again, not even a PING.
+        Vanish,
+        /// Answers PINGs, but not the request.
+        AnswerPings,
+        /// Closes the connection.
+        Close,
+        /// Refuses the PING cadence, as a strict gRPC server does.
+        TooManyPings,
+    }
+
+    /// A server that sends the response headers if `headers`, then `then`.
+    async fn failing_server(headers: bool, then: Then) -> Channel {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let (client, mut server) = tokio::io::duplex(8192);
@@ -789,11 +815,32 @@ mod tests {
                 let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
                 let mut payload = vec![0; len as usize];
                 server.read_exact(&mut payload).await.unwrap();
-                // RFC 9113 section 6.7: type 6 is PING, flag 1 is ACK.
-                if answer && header[3] == 6 {
-                    header[4] = 1;
-                    server.write_all(&header).await.unwrap();
-                    server.write_all(&payload).await.unwrap();
+                // RFC 9113 section 6: HEADERS is type 1, PING 6, GOAWAY 7.
+                match (header[3], then) {
+                    (1, _) if headers => {
+                        // END_HEADERS; `:status: 200` and the content type.
+                        let mut frame = vec![0, 0, 20, 1, 4];
+                        frame.extend_from_slice(&header[5..]);
+                        frame.extend_from_slice(b"\x88\x0f\x10\x10application/grpc");
+                        server.write_all(&frame).await.unwrap();
+                    }
+                    (6, Then::AnswerPings) => {
+                        header[4] = 1;
+                        server.write_all(&header).await.unwrap();
+                        server.write_all(&payload).await.unwrap();
+                    }
+                    (6, Then::TooManyPings) => {
+                        // Last stream 1, ENHANCE_YOUR_CALM.
+                        let mut frame = b"\0\0\x16\x07\0\0\0\0\0\0\0\0\x01\0\0\0\x0b".to_vec();
+                        frame.extend_from_slice(b"too_many_pings");
+                        server.write_all(&frame).await.unwrap();
+                        return;
+                    }
+                    _ => {}
+                }
+                // The request's DATA frame ends it.
+                if header[3] == 0 && then == Then::Close {
+                    return;
                 }
             }
         });
@@ -811,33 +858,76 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn tcp_rpc_ends_when_the_server_stops_answering_pings() {
-        for answer in [false, true] {
-            let mut client = ControlServiceClient::new(silent_server(answer).await);
-            let start = tokio::time::Instant::now();
-            let call = client.get_health(crate::proto::HealthRequest {});
-            let result = tokio::time::timeout(10 * TCP_KEEPALIVE_INTERVAL, call).await;
-            if answer {
-                assert!(result.is_err(), "a slow reply is not a dead server");
-                continue;
+    async fn lost_connection_reads_the_same_before_and_after_the_response_headers() {
+        let limit = TCP_KEEPALIVE_INTERVAL + TCP_KEEPALIVE_TIMEOUT;
+        for headers in [false, true] {
+            for (then, ends_after) in [
+                (Then::Vanish, limit),
+                (Then::Close, Duration::ZERO),
+                (Then::TooManyPings, TCP_KEEPALIVE_INTERVAL),
+            ] {
+                let mut client = ControlServiceClient::new(failing_server(headers, then).await);
+                let start = tokio::time::Instant::now();
+                let call = client.get_health(crate::proto::HealthRequest {});
+                let status = tokio::time::timeout(10 * limit, call)
+                    .await
+                    .expect("the RPC must end")
+                    .unwrap_err();
+                let elapsed = start.elapsed();
+                let range = ends_after..ends_after + Duration::from_millis(5);
+                assert!(range.contains(&elapsed), "{headers} {then:?}: {elapsed:?}");
+                assert_eq!(
+                    CliError::from(status.clone()).to_string(),
+                    "connection to the daemon lost before the reply was complete",
+                    "{headers} {then:?}"
+                );
+                // The daemon may have accepted a mutation before that.
+                let failed = std::future::ready(Err::<(), _>(status));
+                let verify = "`rbgp neighbor`";
+                let status = mutation_rpc("peer add", MUTATION_RPC_TIMEOUT, verify, failed)
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    CliError::from(status).to_string(),
+                    "connection to the daemon lost before the reply was complete; outcome \
+                     unknown: the daemon may still apply this change; verify with `rbgp neighbor`",
+                    "{headers} {then:?}"
+                );
+
+                let connection = Connection {
+                    channel: failing_server(headers, then).await,
+                    token: None,
+                    local_process: Arc::default(),
+                    tls_client_identity: false,
+                };
+                let error = crate::commands::control::mrt_dump(connection, false)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.starts_with("connection to the daemon lost before the reply")
+                        && error.contains("check for a new file"),
+                    "{headers} {then:?}: {error}"
+                );
             }
-            let status = result.expect("the RPC must end").unwrap_err();
-            let limit = TCP_KEEPALIVE_INTERVAL + TCP_KEEPALIVE_TIMEOUT;
-            assert!(start.elapsed() < limit + Duration::from_millis(5));
-            assert_eq!(
-                CliError::from(status.clone()).to_string(),
-                "connection lost: the daemon stopped answering HTTP/2 PINGs"
-            );
-            // The daemon may have accepted a mutation before it vanished.
-            let failed = std::future::ready(Err::<(), _>(status));
-            let status = mutation_rpc("peer add", MUTATION_RPC_TIMEOUT, "`rbgp neighbor`", failed)
-                .await
-                .unwrap_err();
-            assert_eq!(
-                CliError::from(status).to_string(),
-                "deadline exceeded: the daemon stopped answering HTTP/2 PINGs; outcome unknown: \
-                 the daemon may still apply this change; verify with `rbgp neighbor`"
-            );
+            let mut client =
+                ControlServiceClient::new(failing_server(headers, Then::AnswerPings).await);
+            let call = client.get_health(crate::proto::HealthRequest {});
+            let result = tokio::time::timeout(10 * limit, call).await;
+            assert!(result.is_err(), "a slow reply is not a lost connection");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_reconnect_and_daemon_status_are_not_a_lost_connection() {
+        let channel = Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let refused = ControlServiceClient::new(channel)
+            .get_health(crate::proto::HealthRequest {})
+            .await
+            .unwrap_err();
+        for status in [refused, Status::unavailable("busy"), Status::unknown("x")] {
+            assert!(!connection_lost(&status), "{status:?}");
+            assert_eq!(no_outcome(&status), None);
         }
     }
 

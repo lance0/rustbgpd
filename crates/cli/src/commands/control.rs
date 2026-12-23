@@ -1,6 +1,6 @@
 use crate::connection::{
     Connection, MRT_DUMP_RPC_TIMEOUT, MUTATION_RPC_TIMEOUT, mutation_budget, mutation_rpc,
-    read_rpc, rpc_with_timeout,
+    no_outcome, read_rpc, rpc_with_timeout,
 };
 use crate::error::CliError;
 use crate::output::{self, JsonHealth, outln};
@@ -322,16 +322,18 @@ pub async fn shutdown(
 
 /// Caller disconnection cancels a dump before publication; a file that has
 /// already been published remains available for the operator to verify.
-fn mrt_dump_deadline(status: tonic::Status) -> tonic::Status {
-    if status.code() != tonic::Code::DeadlineExceeded {
+fn mrt_dump_no_outcome(status: tonic::Status) -> tonic::Status {
+    let Some((code, cause)) = no_outcome(&status) else {
         return status;
-    }
-    tonic::Status::deadline_exceeded(format!(
-        "{}; disconnecting requests cancellation of an unfinished dump; a file \
-         already published is preserved; check for a new file in the \
-         `[mrt] output_dir` directory",
-        status.message()
-    ))
+    };
+    tonic::Status::new(
+        code,
+        format!(
+            "{cause}; disconnecting requests cancellation of an unfinished dump; a file \
+             already published is preserved; check for a new file in the \
+             `[mrt] output_dir` directory"
+        ),
+    )
 }
 
 pub async fn mrt_dump(connection: Connection, json: bool) -> Result<(), CliError> {
@@ -343,7 +345,7 @@ pub async fn mrt_dump(connection: Connection, json: bool) -> Result<(), CliError
         client.trigger_mrt_dump(TriggerMrtDumpRequest {}),
     )
     .await
-    .map_err(mrt_dump_deadline)?
+    .map_err(mrt_dump_no_outcome)?
     .into_inner();
 
     if json {
