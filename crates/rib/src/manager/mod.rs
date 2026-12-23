@@ -9577,10 +9577,10 @@ impl RibManager {
         let latch_released = Arc::clone(&self.outbound_latch_released);
         let mut query_rx_open = true;
         let mut primary_run = PrimaryRunBudget::default();
-        // When the last denied-path pages that a reload waits for ended, and
-        // the time that they are owed.
-        let mut awaited_pages_ended: Option<std::time::Instant> = None;
-        let mut awaited_pages_owed = std::time::Duration::ZERO;
+        // When a reload began to wait for pages of denied paths, moved on by
+        // the time of resyncs, and the time that its pages took since.
+        let mut awaited_since: Option<std::time::Instant> = None;
+        let mut awaited_pages = std::time::Duration::ZERO;
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
@@ -9977,7 +9977,10 @@ impl RibManager {
             let sealed_owner = self.first_group_commit_remaining == Some(0)
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
-            let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
+            // A wait for denied paths is no job of the writer. It keeps the
+            // turn that it has while the queue is open, only without input.
+            let mut first_group_turn = deferred_intent.is_some()
+                || (sealed_owner && self.held_for_denial_records().is_none());
             if !first_group_turn
                 && (self.validation_walk_runnable()
                     || self.flowspec_validation_runnable()
@@ -10001,6 +10004,7 @@ impl RibManager {
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
                 let pages_started = std::time::Instant::now();
                 let recorded_denials = self.advance_denial_records();
+                let page_time = pages_started.elapsed();
                 let progressed = validated_unicast
                     || validated_flowspec
                     || retired_dampening
@@ -10011,26 +10015,12 @@ impl RibManager {
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
                     tokio::task::yield_now().await;
                 }
-                // One UPDATE can take a hundred times longer than a page, and
-                // the caller of a waiting reload has a deadline. Give the
-                // pages the time that went to other work since the last ones,
-                // one budget a turn. Until then only due timers and reads run
-                // in between.
-                if let Some(ended) = awaited_pages_ended.take() {
-                    awaited_pages_owed += pages_started.duration_since(ended);
-                }
-                let budget = awaited_pages_owed.min(self.flush_poll_budget);
-                while self.held_for_denial_records().is_some() && pages_started.elapsed() < budget {
-                    self.advance_denial_records();
-                    self.drain_readiness_queries(None);
-                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
-                    tokio::task::yield_now().await;
-                }
                 if self.held_for_denial_records().is_some() {
-                    awaited_pages_owed = awaited_pages_owed.saturating_sub(pages_started.elapsed());
-                    awaited_pages_ended = Some(std::time::Instant::now());
+                    awaited_since.get_or_insert(pages_started);
+                    awaited_pages += page_time;
                 } else {
-                    awaited_pages_owed = std::time::Duration::ZERO;
+                    awaited_since = None;
+                    awaited_pages = std::time::Duration::ZERO;
                 }
 
                 let release_pending = self.marker_release_pending();
@@ -10233,8 +10223,6 @@ impl RibManager {
                     }
                     if self.optional_destination_retirement_active() {
                         self.advance_optional_destination_retirement();
-                    } else if self.held_for_denial_records().is_some() {
-                        self.advance_denial_records();
                     } else {
                         self.advance_first_group_build();
                     }
@@ -10245,14 +10233,23 @@ impl RibManager {
                 tokio::task::yield_now().await;
                 continue;
             }
+            // One UPDATE can take a hundred times longer than a page, and the
+            // caller of a waiting reload has a deadline. The pages get as much
+            // time as everything else. Resyncs do not count: they have their
+            // own pace, and input would wait for both of them.
+            let pages_owed = awaited_since.map_or(std::time::Duration::ZERO, |since| {
+                since.elapsed().saturating_sub(awaited_pages * 2)
+            });
             let accept_primary = self.can_receive_release_primary();
             let cutoffs = &self.expiry_cutoffs;
             // A re-armed startup Stage can be parked until its deadline. Keep
             // other due timers' cutoffs when their pre-deadline FIFO is held by
             // read backpressure. Sleep until the startup timer or another
             // source can make progress instead of polling an already due timer.
+            // Behind a sealed queue, a timer also waits for what is retained.
             let schedule = |timer, due: bool| {
-                let waiting = due && !accept_primary && cutoffs.remaining(timer) > 0;
+                let waiting =
+                    due && !accept_primary && (sealed_owner || cutoffs.remaining(timer) > 0);
                 (due && !waiting && !cutoffs.yields(timer), !waiting)
             };
             let (rtc_eor_due, wake_rtc_eor) = schedule(ExpiryTimer::RtcEor, rtc_eor_due);
@@ -10261,7 +10258,8 @@ impl RibManager {
             let (gr_due, wake_gr) = schedule(ExpiryTimer::GrStale, gr_due);
             let (llgr_due, wake_llgr) = schedule(ExpiryTimer::LlgrStale, llgr_due);
             let (refresh_due, wake_refresh) = schedule(ExpiryTimer::RefreshWindow, refresh_due);
-            let selection_due = selection_due && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
+            let selection_due =
+                selection_due && !sealed_owner && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
             // Capture the cutoff before yielding: arrivals during the
             // handoff must not join the pre-deadline backlog.
             if (rtc_eor_due
@@ -10334,7 +10332,7 @@ impl RibManager {
             if resync_due && matches!(self.owed_resume, OwedResume::Ready) && !self.rx.is_closed() {
                 let no_input =
                     self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0);
-                if no_input || !awaited_pages_owed.is_zero() {
+                if no_input || !pages_owed.is_zero() {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
@@ -10348,9 +10346,13 @@ impl RibManager {
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
                 );
+                let started = std::time::Instant::now();
                 let tick = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.resync_dirty_peers(false)
                 });
+                if let Some(since) = &mut awaited_since {
+                    *since += started.elapsed();
+                }
                 self.owed_resume = OwedResume::Wait;
                 if self.resync_timer_pending() {
                     self.metrics
@@ -10452,9 +10454,19 @@ impl RibManager {
                 continue;
             }
 
-            // A waiting reload still owes pages: they come before the jobs
-            // below, each of which admits ordinary input in between.
-            if !awaited_pages_owed.is_zero() {
+            // The pages that a reload waits for catch up before the jobs below,
+            // each of which admits ordinary input. The timers above had their
+            // turn, and get another after this budget.
+            if !pages_owed.is_zero() {
+                let started = std::time::Instant::now();
+                let budget = pages_owed.min(self.flush_poll_budget);
+                while self.held_for_denial_records().is_some() && started.elapsed() < budget {
+                    self.advance_denial_records();
+                    self.drain_readiness_queries(None);
+                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                    tokio::task::yield_now().await;
+                }
+                awaited_pages += started.elapsed();
                 continue;
             }
 

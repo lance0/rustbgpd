@@ -328,12 +328,19 @@ async fn pages_after_a_departure_still_serve_timers() {
 }
 
 /// Nothing else wakes the actor when the caller gives up. Its next turn
-/// takes the command out of the queue, while the records are still written.
+/// takes the command out of the queue, while the records are still written,
+/// also if a new session behind the reload stopped the queue.
 #[tokio::test]
 async fn a_quiet_actor_notices_an_abandoned_reload() {
+    for sealed in [false, true] {
+        Box::pin(notices_an_abandoned_reload(sealed)).await;
+    }
+}
+
+async fn notices_an_abandoned_reload(sealed: bool) {
     thread_local! {
-        /// Whether a command waits, and whether records are missing.
-        static SEEN: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+        /// Whether a command waits, records are missing and input is stopped.
+        static SEEN: std::cell::Cell<[bool; 3]> = const { std::cell::Cell::new([false; 3]) };
     }
     crate::loc_rib::TEST_PAGE_ROWS.set(64);
     let (exchange, _) = moved(8, ROWS);
@@ -346,13 +353,20 @@ async fn a_quiet_actor_notices_an_abandoned_reload() {
     } = exchange;
     manager.flush_poll_budget = std::time::Duration::ZERO;
     manager.actor_turn_check = Some(|manager| {
-        SEEN.set((
+        SEEN.set([
             !manager.first_group_deferred_intents.is_empty(),
             manager.denial_records_runnable(),
-        ));
+            manager.first_group_commit_remaining == Some(0),
+        ]);
     });
     let (second, response) = reload_command(&members, &community_chain(OLD + 7));
     primary.try_send(second).unwrap();
+    let (messages, _again) = client_up(4, 1, &community_chain(OLD + 7), PER_CLIENT_BEST);
+    if sealed {
+        for message in messages {
+            primary.try_send(message).unwrap();
+        }
+    }
     let mut actor = Box::pin(manager.run_actor());
     let mut polls = async |count: usize| {
         for _ in 0..count {
@@ -364,32 +378,50 @@ async fn a_quiet_actor_notices_an_abandoned_reload() {
         }
     };
     polls(20).await;
-    assert_eq!(SEEN.get(), (true, true));
+    assert_eq!(SEEN.get(), [true, true, sealed]);
     drop(response);
     polls(10).await;
-    assert_eq!(SEEN.get(), (false, true));
+    assert_eq!(SEEN.get(), [false, true, false]);
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }
 
 type StillOwed = fn(&RibManager) -> bool;
 
-/// Turns after a departure before the work of a timer runs that came due in
-/// it, while the pages have much time to catch up on. `due` tells whether
-/// that work is still owed.
-async fn turns_before_a_due_timer(
+/// What happens to the queue while the reload waits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Meanwhile {
+    /// A source with a large table leaves, so the pages have much time to
+    /// catch up on.
+    Departure,
+    /// The new session of a client in the reload stops the queue.
+    NewSession,
+    /// Only the end of such a session waits behind the reload.
+    SessionEnd,
+    /// Ordinary input.
+    Routes,
+}
+
+/// Turns and record entries before some work is done that comes due while a
+/// reload waits. `due` tells whether it is still owed. It must not take until
+/// the end of the wait. The clock goes on by `step` with every poll.
+async fn wait_of_due_work(
+    meanwhile: Meanwhile,
+    step: std::time::Duration,
     prepare: impl FnOnce(&mut RibManager, PeerId),
     due: StillOwed,
-) -> usize {
+) -> (usize, usize) {
     use std::cell::Cell;
     thread_local! {
         static DUE: Cell<Option<StillOwed>> = const { Cell::new(None) };
-        static DEPARTING: Cell<bool> = const { Cell::new(false) };
-        static AFTER: Cell<usize> = const { Cell::new(0) };
+        static BEGUN: Cell<bool> = const { Cell::new(false) };
+        static TURNS: Cell<usize> = const { Cell::new(0) };
         static DONE: Cell<bool> = const { Cell::new(false) };
+        static ROUTES: Cell<bool> = const { Cell::new(false) };
     }
     DUE.set(Some(due));
-    DEPARTING.set(false);
-    AFTER.set(0);
+    ROUTES.set(meanwhile == Meanwhile::Routes);
+    BEGUN.set(false);
+    TURNS.set(0);
     DONE.set(false);
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
     let (mut exchange, _) = moved(8, 4096);
@@ -409,28 +441,43 @@ async fn turns_before_a_due_timer(
     assert!(due(&manager));
     manager.actor_turn_check = Some(|manager| {
         let due = DUE.get().unwrap()(manager);
-        if manager.source_departure.is_some() && manager.held_for_denial_records().is_some() {
+        let waits = manager.held_for_denial_records().is_some();
+        let event = ROUTES.get()
+            || manager.source_departure.is_some()
+            || manager.first_group_commit_remaining == Some(0)
+            || manager.session_end_retained();
+        if !BEGUN.get() {
             assert!(due);
-            DEPARTING.set(true);
-        } else if DEPARTING.get() && due {
-            assert!(manager.held_for_denial_records().is_some());
-            AFTER.set(AFTER.get() + 1);
-        } else if DEPARTING.get() {
+            BEGUN.set(waits && event);
+        } else if manager.source_departure.is_none() && due {
+            assert!(waits, "done only after the wait");
+            TURNS.set(TURNS.get() + 1);
+        } else if !due {
             DONE.set(true);
         }
     });
-    let (second, _response) = reload_command(&members, &community_chain(OLD + 7));
+    let third = community_chain(OLD + 7);
+    let (second, _response) = reload_command(&members, &third);
     primary.try_send(second).unwrap();
-    let end = RibUpdate::PeerDown {
-        peer: source(9),
+    let down = |peer| RibUpdate::PeerDown {
+        peer,
         session_id: 0,
     };
-    primary.try_send(end).unwrap();
+    let (session, _again) = client_up(4, 1, &third, PER_CLIENT_BEST);
+    match meanwhile {
+        Meanwhile::Departure => primary.try_send(down(source(9))).unwrap(),
+        Meanwhile::NewSession => session
+            .into_iter()
+            .for_each(|message| primary.try_send(message).unwrap()),
+        Meanwhile::SessionEnd => primary.try_send(down(members[3])).unwrap(),
+        Meanwhile::Routes => {}
+    }
     let mut actor = Box::pin(manager.run_actor());
-    let (mut advanced, mut med) = (false, 0);
+    let (mut from, mut med) = (None, 0);
     for _ in 0..20_000 {
         // There is always input for the next turn.
-        while primary.max_capacity() - primary.capacity() < 2 {
+        while meanwhile != Meanwhile::SessionEnd && primary.max_capacity() - primary.capacity() < 2
+        {
             med += 1;
             primary.try_send(announced(4, 0..1, med)).unwrap();
         }
@@ -439,82 +486,180 @@ async fn turns_before_a_due_timer(
             std::task::Poll::Ready(())
         })
         .await;
-        if DEPARTING.get() && !advanced {
-            tokio::time::advance(std::time::Duration::from_secs(2)).await;
-            advanced = true;
-        } else if advanced {
-            tokio::time::advance(std::time::Duration::from_millis(20)).await;
-        }
         if DONE.get() {
-            assert!(advanced);
-            return AFTER.get();
+            crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+            return (TURNS.get(), entries() - from.expect("the wait began"));
+        }
+        if from.is_some() {
+            tokio::time::advance(step).await;
+        } else if BEGUN.get() {
+            from = Some(entries());
+            tokio::time::advance(std::time::Duration::from_secs(2)).await;
         }
     }
-    panic!("the timer never fired");
+    panic!("the work was never done");
 }
 
-/// An End-of-RIB whose retry is due goes out between two turns of the pages.
-#[tokio::test(start_paused = true)]
-async fn a_due_marker_runs_between_catch_up_turns() {
-    let owe = |manager: &mut RibManager, peer: PeerId| {
-        let family = (Afi::Ipv4, Safi::Unicast);
-        let writer = manager.outbound_peers[&peer].clone();
-        let permits: Vec<_> =
-            std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
-        manager.owe_eor(peer, family);
-        manager.settle_unicast_release_eor(peer, family, false);
-        drop(permits);
-    };
-    let turns = Box::pin(turns_before_a_due_timer(
-        owe,
-        RibManager::marker_retry_pending,
-    ))
-    .await;
-    assert!(turns <= 2, "{turns}");
+const STEP: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// `peer` could not take an End-of-RIB, and now can. Its retry comes later.
+fn owe_marker(manager: &mut RibManager, peer: PeerId) {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    let writer = manager.outbound_peers[&peer].clone();
+    let permits: Vec<_> = std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()).collect();
+    manager.owe_eor(peer, family);
+    manager.settle_unicast_release_eor(peer, family, false);
+    drop(permits);
 }
 
-/// So does a resync that is due.
-#[tokio::test(start_paused = true)]
-async fn a_due_resync_runs_between_catch_up_turns() {
-    let dirty = |manager: &mut RibManager, peer: PeerId| {
-        manager.dirty_peers.insert(peer);
-    };
-    let turns = Box::pin(turns_before_a_due_timer(dirty, |m| {
-        !m.dirty_peers.is_empty()
-    }))
-    .await;
-    assert!(turns <= 2, "{turns}");
-}
-
-/// A turn sends part of what one client is owed, and leaves the next one to
-/// queued input. That input waits, so the other clients get their part.
-#[tokio::test(start_paused = true)]
-async fn owed_routes_go_out_between_catch_up_turns() {
-    let (feeds_tx, _feeds) = std::sync::mpsc::channel();
-    let owe = |manager: &mut RibManager, _: PeerId| {
-        manager.flush_poll_budget = std::time::Duration::ZERO;
+/// Eight more peers without a shared table are owed `routes` routes.
+fn owe_routes(
+    routes: u16,
+    feeds: std::sync::mpsc::Sender<mpsc::Receiver<OutboundRouteUpdate>>,
+) -> impl FnOnce(&mut RibManager, PeerId) {
+    move |manager, _| {
         manager.test_force_ungrouped = true;
         let limit = manager.outbound_row_credit();
         let spent: Vec<_> = (20..28)
             .map(|n| {
                 let (out, feed) = mpsc::channel(64);
                 manager.handle_update(test_peer_up(source(n), 0, out));
-                feeds_tx.send(feed).unwrap();
+                feeds.send(feed).unwrap();
                 crate::OutboundCharge::new(&manager.outbound_credit_handle(source(n)), limit)
             })
             .collect();
-        let route = make_route_with_lp(prefix(5000), Ipv4Addr::new(192, 0, 2, 3), 200);
-        manager.handle_update(test_routes_received(source(3), vec![route]));
+        let routes = (5000..5000 + routes)
+            .map(|i| make_route_with_lp(prefix(i), Ipv4Addr::new(192, 0, 2, 3), 200))
+            .collect();
+        manager.handle_update(test_routes_received(source(3), routes));
         drain_route_chunks(manager);
         assert_eq!(manager.owing_peers.len(), 8);
         drop(spent);
+    }
+}
+
+/// An End-of-RIB whose retry is due goes out between two pages.
+#[tokio::test(start_paused = true)]
+async fn a_due_marker_does_not_wait_with_the_reload() {
+    for meanwhile in [Meanwhile::Departure, Meanwhile::NewSession] {
+        let due = RibManager::marker_retry_pending;
+        let (turns, _) = Box::pin(wait_of_due_work(meanwhile, STEP, owe_marker, due)).await;
+        assert!(turns <= 3, "{meanwhile:?}: {turns}");
+    }
+}
+
+/// So does a resync that is due.
+#[tokio::test(start_paused = true)]
+async fn a_due_resync_does_not_wait_with_the_reload() {
+    for meanwhile in [Meanwhile::Departure, Meanwhile::NewSession] {
+        let dirty = |manager: &mut RibManager, peer: PeerId| {
+            manager.dirty_peers.insert(peer);
+        };
+        let due = |manager: &RibManager| !manager.dirty_peers.is_empty();
+        let (turns, _) = Box::pin(wait_of_due_work(meanwhile, STEP, dirty, due)).await;
+        assert!(turns <= 3, "{meanwhile:?}: {turns}");
+    }
+}
+
+/// A turn sends part of what one client is owed, and leaves the next one to
+/// queued input. That input waits, so the other clients get their part.
+#[tokio::test(start_paused = true)]
+async fn owed_routes_do_not_wait_with_the_reload() {
+    for meanwhile in [Meanwhile::Departure, Meanwhile::NewSession] {
+        let (feeds, _feeds) = std::sync::mpsc::channel();
+        let owe = |manager: &mut RibManager, peer: PeerId| {
+            manager.flush_poll_budget = std::time::Duration::ZERO;
+            owe_routes(1, feeds)(manager, peer);
+        };
+        // The clients have their turns in order.
+        let due = |manager: &RibManager| manager.owing_cursor != Some(source(24));
+        let (turns, _) = Box::pin(wait_of_due_work(meanwhile, STEP, owe, due)).await;
+        assert!(turns <= 24, "{meanwhile:?}: {turns}");
+    }
+}
+
+/// Whole tables that go out again keep a resync due every 10 ms, which is
+/// less than the pages take to catch up. The End-of-RIB still gets its turn.
+#[tokio::test(start_paused = true)]
+async fn a_busy_resync_leaves_turns_for_a_due_marker() {
+    let (feeds, _feeds) = std::sync::mpsc::channel();
+    let owe = |manager: &mut RibManager, peer: PeerId| {
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        owe_routes(1, feeds)(manager, peer);
+        manager.dirty_peers.extend((20..28).map(source));
+        owe_marker(manager, peer);
     };
-    // One turn for each client in order, and one between two of them.
-    let turns = Box::pin(turns_before_a_due_timer(owe, |m| {
-        m.owing_cursor != Some(source(24))
-    }))
-    .await;
-    assert!(turns <= 12, "{turns}");
+    let step = std::time::Duration::from_millis(3);
+    let due = RibManager::marker_retry_pending;
+    let (turns, _) = Box::pin(wait_of_due_work(Meanwhile::Departure, step, owe, due)).await;
+    assert!(turns <= 4, "{turns}");
+}
+
+/// A long resync leaves turns to input. The pages do not make up for its time
+/// as well, or no input would get one.
+#[tokio::test(start_paused = true)]
+async fn a_busy_resync_leaves_turns_for_input() {
+    thread_local! {
+        static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    TAKEN.set(0);
+    let (feeds, _feeds) = std::sync::mpsc::channel();
+    let owe = |manager: &mut RibManager, peer: PeerId| {
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        owe_routes(8192, feeds)(manager, peer);
+        manager.test_primary_update_hook = Some(Arc::new(|update| {
+            let routes = matches!(update, RibUpdate::RoutesReceived { .. });
+            TAKEN.set(TAKEN.get() + usize::from(routes));
+        }));
+    };
+    let due = |manager: &RibManager| {
+        let waits = TAKEN.get() < 6;
+        assert!(
+            !waits || !manager.owing_peers.is_empty(),
+            "after the resync"
+        );
+        waits
+    };
+    let step = std::time::Duration::from_millis(1);
+    Box::pin(wait_of_due_work(Meanwhile::Routes, step, owe, due)).await;
+}
+
+/// The end of a session waits behind the reload, and a hold that ends by time
+/// waits for both. Neither keeps an End-of-RIB back that is due meanwhile.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_behind_the_reload_waits_alone() {
+    let owe = |manager: &mut RibManager, peer: PeerId| {
+        let soon = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
+        manager.orf_eor_hold.insert(source(9), soon);
+        owe_marker(manager, peer);
+    };
+    let due = |manager: &RibManager| {
+        assert!(!manager.orf_eor_hold.is_empty(), "expired too early");
+        manager.marker_retry_pending()
+    };
+    let (turns, _) = Box::pin(wait_of_due_work(Meanwhile::SessionEnd, STEP, owe, due)).await;
+    assert!(turns <= 4, "{turns}");
+}
+
+/// A client that was joining before the queue stopped goes on.
+#[tokio::test(start_paused = true)]
+async fn a_joining_client_does_not_wait_with_the_reload() {
+    let (feeds, _feeds) = std::sync::mpsc::channel();
+    let join = |manager: &mut RibManager, _: PeerId| {
+        let (messages, feed) = client_up(9, 0, &community_chain(OLD + 9), PER_CLIENT_BEST);
+        feeds.send(feed).unwrap();
+        // With input in the queue, its table waits for a turn of the actor.
+        manager.initial_dump_defer_min_routes = 0;
+        manager.parked.put(announced(4, 0..1, 0));
+        for message in messages {
+            manager.handle_update(message);
+        }
+    };
+    let due = |manager: &RibManager| {
+        manager.registration_runnable() || manager.first_group_build.is_some()
+    };
+    let (turns, _) = Box::pin(wait_of_due_work(Meanwhile::NewSession, STEP, join, due)).await;
+    assert!(turns <= 30, "{turns}");
 }
 
 /// Several paths of one source for a route, by path id. Records and events

@@ -1475,7 +1475,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   wait. Meanwhile route input and reads go on, the pages get as much time as
   the input, and later policy commands stay in order behind the reload. Input
   that must not pass the reload, such as the new session of a client in it,
-  stops the queue until the pages are written, which then take every turn. A
+  stops the queue until the pages are written. Due resyncs and End-of-RIB
+  retries, and clients that are joining already, do not wait for that. A
   clean transition of such a client is refused (`clean_transition/inventory_rejected`), so the
   authoritative reload takes over. A client that leaves the group alone first
   gets the rest of its record. If its session ends, the unfinished record goes
