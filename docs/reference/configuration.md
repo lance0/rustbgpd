@@ -1271,7 +1271,9 @@ action — withhold excess prefixes — and no warning-only, restart, or
 disable mode. Normally the peer keeps routes already advertised. During
 recovery, if rustbgpd cannot identify the routes the peer holds, it sends
 a withdrawal for each replacement the limit blocks. Otherwise the peer
-could keep the old route even after the source withdraws it.
+could keep the old route even after the source withdraws it. In that state a
+new maximum below what the peer holds can also be accepted instead of
+refused; the peer then ends at the new maximum.
 
 When a source disconnects or restarts, the daemon can process a new route
 before it finishes sending the withdrawals and backup routes. A client at
