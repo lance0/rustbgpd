@@ -8427,24 +8427,31 @@ fn shared_import_inputs_changed(diff: &PolicyDiff) -> bool {
 /// Whether the sequential route would run a new import policy on a session that
 /// still normalizes and checks its routes by its old settings. The catalog,
 /// group and neighbor steps run in that order, and a record that changes both
-/// rebuilds its session once. A `shared` policy edit counts for every session.
+/// rebuilds its session once. A `shared` policy edit counts for every session;
+/// a group's own policy and settings only where the neighbor sets none.
 fn inbound_checks_follow_policy(
     old: &Config,
     new: &Config,
     shared: bool,
     changed: impl Fn(&String) -> bool,
 ) -> bool {
-    // Neighbor and PeerGroupConfig share these fields in the schema.
-    macro_rules! checks_changed {
-        ($a:expr, $b:expr) => {
-            $a.discard_path_attributes != $b.discard_path_attributes
-                || $a.accept_origin_validation_state != $b.accept_origin_validation_state
-                || $a.next_hop_ownership != $b.next_hop_ownership
-        };
-    }
+    let checks = |neighbor: &Neighbor, group: &PeerGroupConfig| {
+        (
+            (neighbor.discard_path_attributes.as_ref())
+                .or(group.discard_path_attributes.as_ref())
+                .cloned(),
+            (neighbor.accept_origin_validation_state).or(group.accept_origin_validation_state),
+            neighbor.next_hop_ownership.or(group.next_hop_ownership),
+        )
+    };
+    // Accepted dynamic members run the group's own values.
     let group_early = old.peer_groups.iter().any(|(name, prior)| {
         (shared || prior.import_policy_chain.iter().any(&changed))
-            && (new.peer_groups.get(name)).is_some_and(|next| checks_changed!(prior, next))
+            && (new.peer_groups.get(name)).is_some_and(|next| {
+                prior.discard_path_attributes != next.discard_path_attributes
+                    || prior.accept_origin_validation_state != next.accept_origin_validation_state
+                    || prior.next_hop_ownership != next.next_hop_ownership
+            })
     });
     let empty = PeerGroupConfig::default();
     let next_by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
@@ -8455,18 +8462,19 @@ fn inbound_checks_follow_policy(
             let staged = (prior.peer_group.as_ref())
                 .and_then(|name| new.peer_groups.get(name))
                 .unwrap_or(before);
+            let inherits = prior.import_policy_chain.is_empty() && prior.import_policy.is_empty();
             let catalog = shared
-                || (prior.import_policy_chain.iter())
-                    .chain(&before.import_policy_chain)
-                    .any(&changed);
-            let group = before.import_policy != staged.import_policy
-                || before.import_policy_chain != staged.import_policy_chain;
+                || prior.import_policy_chain.iter().any(&changed)
+                || (inherits && before.import_policy_chain.iter().any(&changed));
+            let group = inherits
+                && (before.import_policy != staged.import_policy
+                    || before.import_policy_chain != staged.import_policy_chain);
             // A leaving neighbor still runs through the group step.
-            (catalog && checks_changed!(before, staged))
+            let at_group = checks(prior, staged);
+            (catalog && checks(prior, before) != at_group)
                 || ((catalog || group)
                     && next_by_key.get(&neighbor_key(prior)).is_some_and(|next| {
-                        checks_changed!(prior, next)
-                            || checks_changed!(staged, group_or_empty(new, next, &empty))
+                        at_group != checks(next, group_or_empty(new, next, &empty))
                     }))
         })
 }

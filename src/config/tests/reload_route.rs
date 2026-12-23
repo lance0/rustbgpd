@@ -808,6 +808,70 @@ fn sequential_inbound_checks_follow_only_an_earlier_policy_step() {
     }));
 }
 
+/// A group policy that the neighbor's own chain or inline policy overrides is
+/// not the one its session runs, whether the catalog or the group step moves it.
+#[test]
+fn sequential_inbound_checks_skip_an_overridden_group() {
+    let prior = rs(RS_TOML);
+    let discard = |config: &mut Config, member: usize| {
+        config.neighbors[member].discard_path_attributes = Some([8].into());
+    };
+    let deny = |config: &mut Config| {
+        let policy = config.policy.definitions.get_mut("members-in").unwrap();
+        policy.default_action = "deny".into();
+    };
+    let inline = parse(
+        &RS_TOML.replace(
+            "remote_asn = 65002",
+            "remote_asn = 65002\nimport_policy = [{ action = \"deny\", prefix = \"0.0.0.0/0\", le = 32 }]",
+        ),
+    )
+    .unwrap()
+    .neighbors[0]
+        .import_policy
+        .clone();
+    let own_policy = |chain: bool| {
+        let mut prior = prior.clone();
+        if chain {
+            let kept = prior.policy.definitions["members-in"].clone();
+            prior.policy.definitions.insert("own".into(), kept);
+            prior.neighbors[0].import_policy_chain = vec!["own".into()];
+        } else {
+            prior.neighbors[0].import_policy.clone_from(&inline);
+        }
+        prior
+    };
+    for prior in [own_policy(true), own_policy(false)] {
+        for edit in [deny as fn(&mut Config), |next| {
+            let members = next.peer_groups.get_mut("members").unwrap();
+            members.import_policy_chain.clear();
+        }] {
+            let mut next = prior.clone();
+            edit(&mut next);
+            discard(&mut next, 0);
+            assert_eq!(sequential_policy_conflict(&prior, &next), None);
+            // The other member runs the group's policy.
+            discard(&mut next, 1);
+            assert_eq!(
+                sequential_policy_conflict(&prior, &next),
+                Some("inbound route checks")
+            );
+        }
+    }
+    // The neighbor's own setting likewise overrides that of a new group.
+    let mut own_setting = prior.clone();
+    let mut other = own_setting.peer_groups["members"].clone();
+    other.import_policy_chain.clear();
+    own_setting.peer_groups.insert("other".into(), other);
+    discard(&mut own_setting, 0);
+    let mut next = own_setting.clone();
+    deny(&mut next);
+    let other = next.peer_groups.get_mut("other").unwrap();
+    other.discard_path_attributes = Some([9].into());
+    next.neighbors[0].peer_group = Some("other".into());
+    assert_eq!(sequential_policy_conflict(&own_setting, &next), None);
+}
+
 /// A reload applies a neighbor's own limit in place. A transaction rebuilds
 /// every changed neighbor, whatever the field.
 #[test]
