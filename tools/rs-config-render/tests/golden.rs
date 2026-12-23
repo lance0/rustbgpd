@@ -4125,3 +4125,43 @@ fn unknown_general_options_fail_the_parse() {
         strict(&value, &format!("client.{}", path.join(".")));
     }
 }
+
+/// Load-bearing: the entries `rbgp neighbor prefix-limits --clients-yml`
+/// prints (pinned to this file by its own test), merged into the site's
+/// clients, render to exactly the suggested limits and counting stages.
+#[test]
+fn prefix_limit_suggestions_render_to_exactly_those_limits() {
+    const SUGGESTED: &str =
+        include_str!("../../../crates/cli/tests/fixtures/prefix-limits-clients.yml");
+    let suggested: serde_yaml::Value = serde_yaml::from_str(SUGGESTED).expect("suggestions parse");
+    let mut value = healthy_value();
+    for entry in suggested["clients"].as_sequence().expect("clients list") {
+        let client = value["clients"]
+            .as_sequence_mut()
+            .expect("clients list")
+            .iter_mut()
+            .find(|client| client["ip"] == entry["ip"] && client["asn"] == entry["asn"])
+            .expect("suggested client is in the site");
+        let max_prefix = client["cfg"]["filtering"]["max_prefix"]
+            .as_mapping_mut()
+            .expect("max_prefix mapping");
+        for (key, new) in entry["cfg"]["filtering"]["max_prefix"]
+            .as_mapping()
+            .expect("suggested max_prefix mapping")
+        {
+            max_prefix.insert(key.clone(), new.clone());
+        }
+    }
+    let rendered = render(&to_yaml(&value), &rtr_options()).expect("suggestions render");
+    let limits: Vec<&str> = rendered.files["config.toml"]
+        .lines()
+        .filter(|line| line.starts_with("max_prefixes"))
+        .collect();
+    assert_eq!(
+        limits,
+        [
+            "max_prefixes_received_ipv4_unicast = 800",
+            "max_prefixes_ipv6_unicast = 160",
+        ]
+    );
+}

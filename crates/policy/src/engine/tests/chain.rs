@@ -401,3 +401,76 @@ fn honor_tail_reads_staged_adds_only_when_they_carry_its_marker() {
         "a tail of unknown shape reads the union"
     );
 }
+
+/// A policy that denies routes carrying `marker`, so its match is visible
+/// against the permit every other path here ends in.
+fn deny_marker(marker: u32) -> Policy {
+    Policy {
+        entries: vec![stmt(
+            None,
+            PolicyAction::Deny,
+            vec![CommunityMatch::Standard { value: marker }],
+        )],
+        default_action: PolicyAction::Permit,
+    }
+}
+
+/// A marker an operator policy adds reaches the built-in tail in the live
+/// walk, the dry run and explain, while the same rule written by an operator
+/// reads the route as received.
+#[test]
+fn honor_tail_matches_a_marker_an_earlier_member_added() {
+    let marker = rustbgpd_wire::COMMUNITY_BLACKHOLE;
+    let mut add_marker = stmt(None, PolicyAction::Permit, vec![]);
+    add_marker.modifications.communities_add = vec![marker];
+    let tagger = Policy {
+        entries: vec![add_marker],
+        default_action: PolicyAction::Permit,
+    };
+    let route = ctx(
+        v4_prefix([192, 0, 2, 1], 32),
+        &[],
+        &[],
+        &[],
+        "",
+        0,
+        RpkiValidation::NotFound,
+    );
+    for (tail, expected) in [
+        (
+            NamedPolicy::honor_tail(deny_marker(marker)),
+            PolicyAction::Deny,
+        ),
+        (deny_marker(marker).into(), PolicyAction::Permit),
+    ] {
+        let chain = PolicyChain::from_named(vec![tagger.clone().into(), tail]);
+        let compiled = chain.compiled();
+        let dry_run = compiled.evaluate_recording_hits(&route, &mut compiled.zero_term_hits());
+        let explained = explain::explain_chain_statements(Some(&chain), &route);
+        assert_eq!(chain.evaluate(&route).action, expected);
+        assert_eq!(dry_run.action, expected);
+        assert_eq!(explained.action, expected);
+    }
+}
+
+/// Only a tail the resolver installed counts, and only for its own marker.
+#[test]
+fn honors_community_ignores_operator_rules_and_other_markers() {
+    let built_in = PolicyChain::from_named(vec![NamedPolicy::honor_tail(deny_marker(7))]);
+    assert!(built_in.honors_community(7));
+    assert!(!built_in.honors_community(8));
+    let operator = PolicyChain::from_named(vec![deny_marker(7).into()]);
+    assert!(!operator.honors_community(7));
+}
+
+#[test]
+fn provenance_names_rpol_when_any_member_is_rpol() {
+    let toml = NamedPolicy::from(make_deny_all_policy());
+    let rpol = NamedPolicy::from_rpol(
+        "p".to_string(),
+        std::sync::Arc::new(crate::ir::CompiledChain::empty()),
+    );
+    let chain = |members| PolicyChain::from_named(members).groupability_provenance();
+    assert_eq!(chain(vec![toml.clone()]), "toml_compiled_ir");
+    assert_eq!(chain(vec![toml, rpol]), "rpol_compiled_ir");
+}
