@@ -888,6 +888,8 @@ pub struct RibManager {
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
     /// Global and VPN `FlowSpec`, one shared log per negotiated family.
     owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
+    /// One shared opaque-key log per BGP-LS SAFI.
+    owed_bgpls_rows: Box<[outbound_owing::OwedRows<outbound_owing::BgpLsRow>; 2]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -3701,6 +3703,7 @@ impl RibManager {
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
             owed_flowspec_rows: Box::default(),
+            owed_bgpls_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
