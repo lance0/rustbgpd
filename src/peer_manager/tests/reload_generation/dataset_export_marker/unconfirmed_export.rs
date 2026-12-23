@@ -460,7 +460,7 @@ async fn recovery_before_a_siblings_restore_receipt_preserves_refresh_debt() {
     reply.send(Ok(receipts)).unwrap();
     let outcome = apply.await;
     assert!(
-        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(reason) if reason.contains("policy_state_retry_exhausted")),
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: reason, .. }) if reason.contains("policy_state_retry_exhausted")),
         "{outcome:?}"
     );
     assert_eq!(session.route_refreshes.load(Ordering::SeqCst), refreshes);

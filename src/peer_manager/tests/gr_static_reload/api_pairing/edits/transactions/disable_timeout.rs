@@ -2,7 +2,7 @@
 //! neighbor is disabled, and the stop waits in line for the running session.
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 
 type Disabled = Result<(), PeerLifecycleError>;
 
@@ -686,7 +686,9 @@ async fn undone_reload(mgr: &mut PeerManager, edit: impl FnOnce(&mut Config)) ->
     let actions = plan_reload_peer_actions(&mgr.current_config, &next).unwrap();
     let reload = mgr.apply_reload_generation(next, actions, PreparedDatasetGeneration::default());
     match Box::pin(reload).await {
-        ReloadGenerationOutcome::FullyCompensated(reason) => reason,
+        ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+            error: reason, ..
+        }) => reason,
         outcome => panic!("{outcome:?}"),
     }
 }

@@ -1901,6 +1901,7 @@ async fn fake_typed_transaction_manager_actor(
             InternalCommand::PlanAcceptedTransactionConfig { .. } => "accepted plan",
             InternalCommand::StageTransactionConfig { .. } => "stage snapshot",
             InternalCommand::RestoreTransactionConfig { .. } => "restore snapshot",
+            InternalCommand::FinishTransactionLimits { .. } => "settle prefix limits",
             _ => panic!("unexpected command in typed transaction fake"),
         };
         let fault = control.faults.accepted(TransactionTestActor::Typed, name);
@@ -1999,6 +2000,9 @@ async fn fake_typed_transaction_manager_actor(
                 let rollback = TransactionConfigRollbackToken::capture(Box::new(previous));
                 control.faults.effect(TransactionTestActor::Typed);
                 transaction_test_reply(reply, Ok(rollback), fault).await;
+            }
+            InternalCommand::FinishTransactionLimits { reply, .. } => {
+                transaction_test_reply(reply, String::new(), fault).await;
             }
             InternalCommand::RestoreTransactionConfig { rollback, reply } => {
                 *current.lock().await = rollback.previous().clone();
@@ -4491,6 +4495,7 @@ families = ["ipv4_unicast"]
         while let Some(command) = internal_rx.recv().await {
             match command {
                 InternalCommand::PendingStops { .. }
+                | InternalCommand::FinishTransactionLimits { .. }
                 | InternalCommand::SequentialCatalogDelete { .. } => {
                     panic!("unexpected sequential reload deletion")
                 }
