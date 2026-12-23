@@ -89,9 +89,8 @@ verdict: `pass`.
 ## Analysis notes
 
 - RSS: first sample 476.6 MiB, post-warmup minimum 502.3 MiB, last 542.7 MiB.
-  Peak 684.9 MiB occurred at elapsed 71,204 s (2026-12-23T03:17:46Z), outside
-  every reload window, and fell to 536.9 MiB on the next sample; the cause is
-  not established. The late-window slope is −0.50 MiB/h and the intern-table
+  Peak 684.9 MiB occurred at elapsed 71,204 s (2026-12-23T03:17:46Z), during
+  reload 40 (03:17:41Z to 03:17:49Z), and fell to 536.9 MiB on the next sample. The late-window slope is −0.50 MiB/h and the intern-table
   slope is −0.0034 entries/h (intern table 999–1001 entries, final 1000). The
   684.9 MiB peak is well below the 3072 MiB ceiling.
 - Readiness: `/readyz` was HTTP 200 on every one of the 2,928 samples; the
