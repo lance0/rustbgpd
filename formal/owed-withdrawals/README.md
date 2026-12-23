@@ -68,17 +68,17 @@ Paths below start at `crates/rib/src/manager/`. The mapping is manual.
 
 | Action or state | Rust implementation |
 |---|---|
-| `Init`, `Join`, `Leave` | `peer_lifecycle.rs:2574` `handle_peer_up`, `:718` `peer_down_teardown_inner`; `update_groups.rs:5622` `leave_group_keeping_table` |
-| `Change`, `Stage`, `Pass` | `distribution/mod.rs:14381` `distribute_changes`, `:16193` grouped output; `update_groups.rs:4497` `defer_unsent_outbound_pass` |
-| `SourceDown`, `ReplayDown` | `source_departure.rs:386` `start_source_departure`; `first_group_order.rs:486` `reload_route_intake` holds session ends |
-| Writer full, credit returns, `Send` | `outbound_owing.rs:1833` `owing_gate`; `distribution/mod.rs:5485` `try_send_and_commit_outbound_update` |
-| `Capture`, `Tidy` | `update_groups.rs:3120` `group_capture_fresh`, `:3474` fallible capture, `:5325` `clear_grouped_member_synced` |
-| `Mark`, `Drain` | `outbound_owing.rs:1909` `mark_owed_inner`, `:2508` `owing_drain_step`, `:2876` `owing_keyed_step` |
-| `Move`, `Carry`, `Moved` | `update_groups/membership.rs:62,399,588` actual baseline, tombstones and earlier moves; `update_groups.rs:1797` `visit_suppressed_rows` |
-| `Begin`, `Repair`, `Commit` | `first_group_build.rs:307,1450,1594` open, stage and commit; `../loc_rib.rs:156,176` register and drain repairs |
-| Force, `Retry`, `Candidates`, `Reconcile` | `distribution/mod.rs:12434` `handle_refresh_peer_outbound`; `initial_member_replay.rs:1163` clean-only shortcut; `mod.rs:5431` dirty tick; `update_groups/views.rs:239,277,350` hidden slots and admitted proof |
-| Peer request, `Answer` | `route_refresh.rs:653,1188,1269,2085` request, proofless barrier and admitted withdrawals; `outbound_owing.rs:3617` absorption |
-| `Arm`, `Partial`, `Release` | `selection_deferral.rs:797,2227` classify and release; `distribution/mod.rs:13657,13684` `replaced_exempt_rows` and `filter_deferred_unicast_recovery` |
+| `Init`, `Join`, `Leave` | `peer_lifecycle.rs:2688` `handle_peer_up`, `:749` `peer_down_teardown_inner`; `update_groups.rs:5719` `leave_group_keeping_table` |
+| `Change`, `Stage`, `Pass` | `distribution/mod.rs:14493` `distribute_changes`, `:16306` grouped output; `update_groups.rs:4594` `defer_unsent_outbound_pass` |
+| `SourceDown`, `ReplayDown` | `source_departure.rs:476` `start_source_departure`; `first_group_order.rs:547` `reload_route_intake` holds session ends |
+| Writer full, credit returns, `Send` | `outbound_owing.rs:2054` `owing_gate`; `distribution/mod.rs:5502` `try_send_and_commit_outbound_update` |
+| `Capture`, `Tidy` | `update_groups.rs:3206` `group_capture_fresh`, `:3560` fallible capture, `:5422` `clear_grouped_member_synced` |
+| `Mark`, `Drain` | `outbound_owing.rs:2131` `mark_owed_inner`, `:2829` `owing_drain_step`, `:3198` `owing_keyed_step` |
+| `Move`, `Carry`, `Moved` | `update_groups/membership.rs:62,399,588` actual baseline, tombstones and earlier moves; `update_groups.rs:1888` `visit_suppressed_rows` |
+| `Begin`, `Repair`, `Commit` | `first_group_build.rs:313,1470,1614` open, stage and commit; `../loc_rib.rs:212,230` register and drain repairs |
+| Force, `Retry`, `Candidates`, `Reconcile` | `distribution/mod.rs:12528` `handle_refresh_peer_outbound`; `initial_member_replay.rs:1186` clean-only shortcut; `mod.rs:5478` dirty tick; `update_groups/views.rs:241,280,353` hidden slots and admitted proof |
+| Peer request, `Answer` | `route_refresh.rs:653,1188,1269,2085` request, proofless barrier and admitted withdrawals; `outbound_owing.rs:3971` absorption |
+| `Arm`, `Partial`, `Release` | `selection_deferral.rs:797,2235` classify and release; `distribution/mod.rs:13769,13796` `replaced_exempt_rows` and `filter_deferred_unicast_recovery` |
 
 ## Limits
 

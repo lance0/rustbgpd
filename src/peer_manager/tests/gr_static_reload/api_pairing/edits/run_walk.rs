@@ -1546,6 +1546,47 @@ fn random_histories_leave_every_neighbor_as_documented() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
+/// Three routes exceed both limits. Ten seconds into the stop the same
+/// interval leaves 30 seconds, even when the undo replaces the session.
+#[test]
+fn a_trial_stop_keeps_its_deadline() {
+    for name in ["a", PORT] {
+        let edit = |field, confirm| {
+            Step::Change(Change {
+                kind: Kind::Transaction,
+                edits: vec![(name, field)],
+                fails: None,
+                confirm,
+                busy: None,
+                during: None,
+                unsaved: Vec::new(),
+            })
+        };
+        for (end, operator) in [
+            (End::Confirm, None),
+            (End::Expire, None),
+            (End::Abort, None),
+            (End::Abort, Some(Event::Disable)),
+            (End::Abort, Some(Event::Enable)),
+        ] {
+            let mut steps = vec![
+                edit(Field::Restart(Some(40)), false),
+                edit(Field::Limit(Some(1)), true),
+            ];
+            if end == End::Expire {
+                steps.push(Step::Pass(CONFIRM - 10));
+            }
+            steps.push(Step::Event((name, Event::Connect(3))));
+            if end != End::Expire {
+                steps.push(Step::Pass(10));
+            }
+            steps.extend(operator.map(|event| Step::Event((name, event))));
+            steps.extend([Step::End(end, None), Step::Pass(29), Step::Pass(1)]);
+            assert_eq!(walk(&steps, true, SETTLE), Ok(()), "{steps:?}");
+        }
+    }
+}
+
 /// `admin_down` set and cleared again after an operator's disable enables the
 /// neighbor, but not one without an address.
 #[test]
@@ -1567,5 +1608,56 @@ fn an_operator_disable_outlasts_admin_down_only_without_an_address() {
         steps.extend([edit(name, true), edit(name, false)]);
         steps.extend(lost.then_some(Step::Event((name, Event::Find))));
         assert_eq!(walk(&steps, false, SETTLE), Ok(()), "{name}, lost {lost}");
+    }
+}
+
+/// A transaction clears `admin_down`, and its limit then stops the neighbor.
+/// Once confirmed, that stop keeps its countdown when a later transaction is
+/// aborted. Aborting the first one sets `admin_down` again.
+#[test]
+fn a_stop_after_cleared_admin_down_is_owed_its_restart() {
+    let change = |kind, edits, confirm| {
+        Step::Change(Change {
+            kind,
+            edits,
+            fails: None,
+            confirm,
+            busy: None,
+            during: None,
+            unsaved: Vec::new(),
+        })
+    };
+    for (name, lost) in [("a", false), (PORT, false), (PORT, true)] {
+        for operator in [None, Some(Event::Disable)] {
+            let down = [
+                Field::Limit(Some(1)),
+                Field::Restart(Some(40)),
+                Field::Down(true),
+            ];
+            let down = down.map(|field| (name, field)).to_vec();
+            let mut first = vec![change(Kind::Reload, down, false)];
+            first.extend(operator.map(|event| Step::Event((name, event))));
+            first.extend(lost.then_some(Step::Event((name, Event::Lose))));
+            let up = vec![(name, Field::Down(false))];
+            first.push(change(Kind::Transaction, up, true));
+            first.extend(lost.then_some(Step::Event((name, Event::Find))));
+            first.push(Step::Event((name, Event::Connect(3))));
+
+            let mut aborted = first.clone();
+            aborted.extend([Step::End(End::Abort, None), Step::Pass(41)]);
+            assert_eq!(walk(&aborted, true, SETTLE), Ok(()), "{aborted:?}");
+
+            // The first replaces the session, the second cancels the countdown.
+            for field in [Field::Hold(60_000), Field::Restart(None)] {
+                let mut later = first.clone();
+                later.extend([
+                    Step::End(End::Confirm, None),
+                    change(Kind::Transaction, vec![(name, field)], true),
+                    Step::End(End::Abort, None),
+                    Step::Pass(41),
+                ]);
+                assert_eq!(walk(&later, true, SETTLE), Ok(()), "{later:?}");
+            }
+        }
     }
 }

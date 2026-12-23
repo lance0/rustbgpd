@@ -280,21 +280,9 @@ fn frame_path(digest: &mut Sha256, path: &Path) {
     frame(digest, &bytes);
 }
 
-#[cfg(unix)]
 pub(crate) fn lossless_path_bytes(path: &Path) -> (&'static [u8], Vec<u8>) {
     use std::os::unix::ffi::OsStrExt;
     (b"unix-os-bytes", path.as_os_str().as_bytes().to_vec())
-}
-
-#[cfg(windows)]
-pub(crate) fn lossless_path_bytes(path: &Path) -> (&'static [u8], Vec<u8>) {
-    use std::os::windows::ffi::OsStrExt;
-    let bytes = path
-        .as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_be_bytes)
-        .collect();
-    (b"windows-wide-be", bytes)
 }
 
 pub(crate) struct AcceptedConfigSnapshot {
