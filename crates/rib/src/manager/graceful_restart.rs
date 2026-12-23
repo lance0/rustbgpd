@@ -71,15 +71,14 @@ impl RetentionSkip {
     }
 }
 
-/// The re-selection a source's retained unicast routes still owe. The
-/// departure job owns it, and no message or timer of the source runs
-/// meanwhile, so only the job's own promotion changes the source's table.
+/// The mark, promotion and re-selection a source's retained unicast routes
+/// still owe. The departure job owns them, and no message or timer of the
+/// source runs meanwhile, so only the job's pages change the source's table.
 pub(super) struct RetentionPages {
-    /// How many of the prefixes the mark removed rows from have had their
-    /// page.
-    removed_done: usize,
-    /// Prefixes the source left in a page: every path was tagged `NO_LLGR`.
-    /// Sorted, because the cursor moves in prefix order.
+    /// How a page marks its routes stale. None if they are already.
+    mark: Option<RetentionMark>,
+    /// Prefixes the source left in a page: the mark deleted every path, or
+    /// `NO_LLGR` did. Sorted, because the cursor moves in prefix order.
     left: Vec<Prefix>,
     /// The last prefix of the source's table that has had its page.
     after: Option<Prefix>,
@@ -89,10 +88,19 @@ pub(super) struct RetentionPages {
     pub(super) done: bool,
 }
 
+/// The mark of a restart: what happens to a route that is GR-stale already.
+#[derive(Clone, Copy)]
+pub(super) struct RetentionMark {
+    /// Keep it (RFC 8538 N bit). RFC 4724 §4.2 deletes it otherwise.
+    retain_gr_stale: bool,
+    /// File it under this supplier generation.
+    inherit: Option<u32>,
+}
+
 impl RetentionPages {
-    pub(super) fn new(promote: Vec<(Afi, Safi)>) -> Self {
+    pub(super) fn new(mark: Option<RetentionMark>, promote: Vec<(Afi, Safi)>) -> Self {
         Self {
-            removed_done: 0,
+            mark,
             left: Vec::new(),
             after: None,
             promote,
@@ -526,12 +534,13 @@ impl RibManager {
             u64::from(restart_time),
         );
 
-        self.prune_stale_suppliers(peer);
-        if !paged {
+        self.metrics.set_gr_active(&peer.label(), true);
+        // The last page does these. An emptied table starts none.
+        if !paged || !self.paging_retention() {
+            self.prune_stale_suppliers(peer);
+            self.publish_gr_stale_routes(peer);
             self.finish_unpaged_retention(peer, refused, original_rows);
         }
-        self.metrics.set_gr_active(&peer.label(), true);
-        self.publish_gr_stale_routes(peer);
         self.settle_selection_sessions();
         true
     }
@@ -614,8 +623,9 @@ impl RibManager {
     /// already wins. The caller promotes `llgr_only` families right after
     /// this mark, which re-selects their routes once with the final flags.
     ///
-    /// With `paged` this marks the whole table and leaves the re-selection,
-    /// and the promotion, to the pages of a departure job.
+    /// With `paged` all of this, and the promotion, is left to the pages of a
+    /// departure job. Nothing reads the table's staleness meanwhile: the job
+    /// holds its reads, its timers and every UPDATE that shares a prefix.
     #[expect(
         clippy::too_many_lines,
         reason = "one GR-entry owner covers all seven family tables, selection and cleanup"
@@ -644,6 +654,15 @@ impl RibManager {
                 None
             };
         }
+        if paged {
+            self.stamp_received_write(peer);
+            let mark = RetentionMark {
+                retain_gr_stale,
+                inherit,
+            };
+            self.start_paged_retention(peer, Some(mark), llgr_only.to_vec());
+            return 0;
+        }
         let readiness = self.replacement_readiness.clone();
         let mut mark = || super::replacement_readiness_checkpoint_at(&readiness, "gr_mark", false);
         let mut inventory =
@@ -656,12 +675,7 @@ impl RibManager {
             .ribs
             .get(&peer)
             .map_or([0; 7], crate::adj_rib_in::AdjRibIn::family_table_lengths);
-        let mut affected = HashSet::with_capacity(if paged {
-            // Only rows already stale can leave.
-            usize::try_from(self.retained_stale_count(peer)).unwrap_or(bounds[0])
-        } else {
-            bounds[0]
-        });
+        let mut affected = HashSet::with_capacity(bounds[0]);
         inventory();
         let mut fs_affected = HashSet::with_capacity(bounds[1]);
         inventory();
@@ -859,13 +873,6 @@ impl RibManager {
                     mark();
                 }
             }
-        }
-
-        if paged {
-            self.publish_unicast_rib_prefixes(peer);
-            self.stamp_received_write(peer);
-            self.start_paged_retention(peer, affected, llgr_only.to_vec());
-            return bounds.into_iter().sum();
         }
 
         let skip = self.retention_skip();
@@ -1093,14 +1100,12 @@ impl RibManager {
         })
     }
 
-    /// Take one page of whole prefixes, promote those that enter the LLGR
-    /// phase, and return the ones to re-select. `removed` lists, in order,
-    /// the prefixes the mark removed rows from.
+    /// Take one page of whole prefixes, mark them stale, promote those that
+    /// enter the LLGR phase, and return the ones to re-select.
     pub(super) fn retention_page(
         &mut self,
         peer: PeerId,
         work: &mut RetentionPages,
-        removed: &[Prefix],
         visit: &mut impl FnMut(),
     ) -> HashSet<Prefix> {
         let rows = self.retention_page_rows();
@@ -1118,18 +1123,6 @@ impl RibManager {
             work.done = true;
             return affected;
         };
-        // Another path of the source may remain where the mark removed one.
-        while let Some(&prefix) = removed.get(work.removed_done) {
-            visit();
-            if !fits(rib.prefix_path_count(&prefix).max(1)) {
-                return affected;
-            }
-            work.removed_done += 1;
-            if work.promote.contains(&prefix_family(&prefix)) {
-                rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
-            }
-            affected.insert(prefix);
-        }
         let mut page = Vec::new();
         work.done = true;
         for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
@@ -1144,12 +1137,12 @@ impl RibManager {
         let mut skipped = false;
         for prefix in page {
             visit();
-            if removed.binary_search(&prefix).is_ok() {
-                continue;
-            }
-            if work.promote.contains(&prefix_family(&prefix))
-                && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit)
-            {
+            let deleted = work.mark.is_some_and(|mark| {
+                rib.mark_prefix_stale(&prefix, mark.retain_gr_stale, mark.inherit, visit)
+            });
+            let promoted = work.promote.contains(&prefix_family(&prefix))
+                && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
+            if deleted || promoted {
                 if !rib.has_departing_prefix(&prefix) {
                     if work.left.is_empty() {
                         // Reserve once so no later page moves these entries.
@@ -1187,7 +1180,7 @@ impl RibManager {
 
     /// The last page of a paged retention change has reached every receiver.
     pub(super) fn finish_paged_retention(&mut self, peer: PeerId) {
-        // Promotion removes the routes tagged NO_LLGR.
+        // The mark and the promotion delete routes.
         self.prune_stale_suppliers(peer);
         self.publish_unicast_rib_prefixes(peer);
         self.publish_gr_stale_routes(peer);
@@ -1271,7 +1264,7 @@ impl RibManager {
                 self.with_selection_readiness(|manager| {
                     manager.retire_page_topology(page_topology);
                     manager.stamp_received_write(peer);
-                    manager.start_paged_retention(peer, HashSet::new(), promoted.clone());
+                    manager.start_paged_retention(peer, None, promoted.clone());
                 });
                 self.arm_llgr_deadlines(peer, promoted, &[], &llgr_config);
             } else {

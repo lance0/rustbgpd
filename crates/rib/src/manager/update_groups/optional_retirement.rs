@@ -605,6 +605,7 @@ mod tests {
             &old,
             &new,
             &[64512],
+            &|_| None,
             true,
             |_| {},
             &mut |_| {},
@@ -646,11 +647,18 @@ mod tests {
         let rows = REGISTRATION_PAGE_SIZE * 2;
         let (old, new) = groups_with_late_action_change(winners, rows);
         let label = Arc::downgrade(new.permit_policy_label.as_ref().unwrap());
-        let mut scratch =
-            RibManager::batched_transition_inventory(&old, &new, &[], true, |_| {}, &mut |_| {})
-                .err()
-                .and_then(|(_, scratch)| scratch)
-                .expect("the last action-only row refuses");
+        let mut scratch = RibManager::batched_transition_inventory(
+            &old,
+            &new,
+            &[],
+            &|_| None,
+            true,
+            |_| {},
+            &mut |_| {},
+        )
+        .err()
+        .and_then(|(_, scratch)| scratch)
+        .expect("the last action-only row refuses");
         drop(old);
         assert_eq!(scratch.announce.len(), rows);
         assert_eq!(

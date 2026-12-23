@@ -14,7 +14,7 @@ const SOURCE_JOB: &str = "source_departure";
 
 /// What the checks read after each actor turn.
 #[derive(Clone, Copy)]
-struct Turn {
+pub(super) struct Turn {
     paging: bool,
     /// The source's rows, those GR-stale, and those retained in all.
     rows: [usize; 3],
@@ -73,9 +73,9 @@ fn observe(manager: &RibManager) {
 }
 
 /// The actor run by hand, one poll at a time.
-struct Driven {
+pub(super) struct Driven {
     actor: std::pin::Pin<Box<dyn Future<Output = Box<RibManager>>>>,
-    end: Option<Box<RibManager>>,
+    pub(super) end: Option<Box<RibManager>>,
     /// Prefixes selected, rows staged and rows promoted: most in one poll,
     /// and in all.
     peak: [usize; 3],
@@ -84,7 +84,7 @@ struct Driven {
 }
 
 impl Driven {
-    fn new(mut manager: RibManager) -> (mpsc::Sender<RibUpdate>, Self) {
+    pub(super) fn new(mut manager: RibManager) -> (mpsc::Sender<RibUpdate>, Self) {
         let (tx, rx) = mpsc::channel(64);
         manager.rx = rx;
         manager.actor_turn_check = Some(observe);
@@ -99,7 +99,7 @@ impl Driven {
         (tx, driven)
     }
 
-    async fn poll(&mut self) -> Turn {
+    pub(super) async fn poll(&mut self) -> Turn {
         let staged = || group_work().get("group_staged_key").copied().unwrap_or(0);
         let before = [selection_work(), staged(), TURN.get().promoted()];
         let result = std::future::poll_fn(|cx| Poll::Ready(self.actor.as_mut().poll(cx))).await;
@@ -125,7 +125,7 @@ impl Driven {
         }
     }
 
-    async fn finish(mut self) -> (Box<RibManager>, [usize; 3], [usize; 3]) {
+    pub(super) async fn finish(mut self) -> (Box<RibManager>, [usize; 3], [usize; 3]) {
         while self.end.is_none() {
             self.poll().await;
         }
@@ -276,6 +276,9 @@ async fn a_second_restart_re_selects_deleted_rows_in_pages() {
         let (end, peak, _) = driven.finish().await;
         let left = if keep { count } else { count / 2 };
         assert_eq!(end.ribs[&peer_v4(SOURCE)].len(), left as usize);
+        // The rows the ended session had not sent again keep their supplier.
+        let inherited = end.ribs[&peer_v4(SOURCE)].inherited_len();
+        assert_eq!(inherited, (left - count / 2) as usize, "full={full}");
         if !full {
             assert!(peak[0] <= PAGE && peak[1] <= PAGE, "{peak:?}");
             assert_paced_fallbacks(&end.metrics, &[]);
@@ -304,6 +307,49 @@ async fn a_second_restart_re_selects_deleted_rows_in_pages() {
             [withdrawn(&paged.1), withdrawn(&reference.1)],
             [expected; 2]
         );
+    }
+}
+
+/// A neighbor that returns between two pages and sends every prefix under
+/// another path ID, then restarts again, keeps only the new paths.
+#[tokio::test(start_paused = true)]
+async fn a_return_between_pages_with_new_path_ids_keeps_only_those() {
+    for end_of_rib in [false, true] {
+        let mut manager = new_manager();
+        manager.retention_page_rows = 16;
+        let _out = join(&mut manager, 0, Receives::Winner);
+        announce(&mut manager, SOURCE, rows(SOURCE, 256, 200));
+        let (tx, mut driven) = Driven::new(manager);
+        tx.try_send(restart(SOURCE, 1, 120, 360)).unwrap();
+        driven.reach_pages(2).await;
+        tx.try_send(registering_peer_up(peer_v4(SOURCE), 2))
+            .unwrap();
+        let renumbered = |route| Route {
+            path_id: 37,
+            ..route
+        };
+        let new = rows(SOURCE, 256, 100).into_iter().map(renumbered);
+        tx.try_send(received(SOURCE, 2, new.collect())).unwrap();
+        tx.try_send(restart(SOURCE, 2, 120, 360)).unwrap();
+        if end_of_rib {
+            tx.try_send(registering_peer_up(peer_v4(SOURCE), 3))
+                .unwrap();
+            let one = renumbered(make_route(prefix(0), SOURCE));
+            tx.try_send(received(SOURCE, 3, vec![one])).unwrap();
+            tx.try_send(RibUpdate::EndOfRib {
+                peer: peer_v4(SOURCE),
+                session_id: 3,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        let (manager, ..) = driven.finish().await;
+        let rib = &manager.ribs[&peer_v4(SOURCE)];
+        assert_eq!(rib.len(), if end_of_rib { 1 } else { 256 });
+        let kept = |route: &Route| route.path_id == 37 && route.is_stale != end_of_rib;
+        assert!(rib.iter().all(kept));
     }
 }
 
@@ -669,9 +715,9 @@ fn check_counted(name: &str, mut manager: RibManager, end: RibUpdate, cause: Opt
     manager.handle_update(end);
     let paged = manager.paging_retention();
     assert_eq!(paged, cause.is_none() && count > PAGE, "{name}");
+    drain_source_departure(&mut manager);
     let stale = manager.ribs[&peer_v4(SOURCE)].gr_stale_family_len(FAMILY);
     assert_eq!(stale, count, "{name}");
-    drain_source_departure(&mut manager);
     let counted: Vec<_> = cause
         .map(|cause| (SOURCE_JOB, cause, 1.0))
         .into_iter()
@@ -826,7 +872,7 @@ async fn rejections_read(clients: u32, full: bool, end: RibUpdate) -> usize {
         .map(|index| join(&mut manager, index, Receives::Winner))
         .collect();
     announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
-    let rejected: Vec<_> = (10_000..10_100)
+    let rejected: Vec<_> = (10_000..11_500)
         .map(|row| make_route(prefix(row), OTHER))
         .collect();
     let keys: Vec<_> = rejected
@@ -951,4 +997,87 @@ async fn the_list_of_left_prefixes_never_grows() {
         };
         assert_eq!(Vec::from_iter(room), expected);
     }
+}
+
+/// The turn that takes a restart neither marks nor deletes the table. Both
+/// happen in the pages, also when a second restart deletes everything the
+/// first one kept, whatever the table, the clients and the backup paths.
+#[tokio::test(start_paused = true)]
+async fn a_restart_marks_and_deletes_rows_in_pages() {
+    let mut measured = Vec::new();
+    for second in [false, true] {
+        for backup in [false, true] {
+            for (count, clients) in [(4096, 8), (4096, 32), (16_384, 8)] {
+                let mut manager = new_manager();
+                let _out: Vec<_> = (0..clients)
+                    .map(|index| join(&mut manager, index, Receives::Winner))
+                    .collect();
+                announce(&mut manager, SOURCE, rows(SOURCE, count, 200));
+                if backup {
+                    announce(&mut manager, OTHER, rows(OTHER, count, 100));
+                }
+                if second {
+                    manager.handle_update(restart(SOURCE, 1, 120, 360));
+                    drain_source_departure(&mut manager);
+                    manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+                }
+                let visits = Arc::new(AtomicUsize::new(0));
+                manager.replacement_readiness_test_hook = Some(Arc::new({
+                    let visits = Arc::clone(&visits);
+                    move |stage| {
+                        let step = usize::from(stage.starts_with("gr_"));
+                        visits.fetch_add(step, Ordering::Relaxed);
+                    }
+                }));
+                let (tx, mut driven) = Driven::new(manager);
+                let end = restart(SOURCE, 1 + u64::from(second), 120, 360);
+                tx.try_send(end).unwrap();
+                drop(tx);
+                let (mut visited, mut marked, mut deleted) = (0, 0, 0);
+                while driven.end.is_none() {
+                    let before = TURN.get().rows;
+                    let rows = driven.poll().await.rows;
+                    visited = visited.max(visits.swap(0, Ordering::Relaxed));
+                    marked = marked.max(rows[1].saturating_sub(before[1]));
+                    deleted = deleted.max(before[0] - rows[0]);
+                }
+                let end = driven.end.unwrap();
+                let left = if second { 0 } else { count as usize };
+                assert_eq!(end.ribs[&peer_v4(SOURCE)].gr_stale_family_len(FAMILY), left);
+                assert_eq!(end.retained_stale_count(peer_v4(SOURCE)), left as u64);
+                let supplied = end.stale_suppliers.contains_key(&peer_v4(SOURCE));
+                assert_eq!(supplied, left != 0, "second={second}");
+                measured.push((second, backup, count, clients, visited, marked, deleted));
+            }
+        }
+    }
+    assert!(
+        measured.iter().all(|&(.., visited, marked, deleted)| {
+            visited <= 8 * PAGE && marked <= PAGE && deleted <= PAGE
+        }),
+        "most in one poll (second restart, backup, rows, clients, visits, marked, deleted): \
+         {measured:?}"
+    );
+}
+
+/// A table that held many routes and has none left starts no pages. The turn
+/// that takes the restart then does what their end would.
+#[tokio::test(start_paused = true)]
+async fn an_emptied_table_starts_no_pages() {
+    let mut manager = new_manager();
+    announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+    manager.handle_update(restart(SOURCE, 1, 120, 360));
+    drain_source_departure(&mut manager);
+    manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+    let mut gone = received(SOURCE, 2, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.extend((0..4096).map(|row| (Prefix::V4(prefix(row)), 0)));
+    manager.handle_update(gone);
+    drain_route_chunks(&mut manager);
+    assert!(manager.needs_paged_retention(peer_v4(SOURCE)));
+    manager.handle_update(restart(SOURCE, 2, 120, 360));
+    assert!(!manager.paging_retention());
+    assert!(!manager.stale_suppliers.contains_key(&peer_v4(SOURCE)));
 }
