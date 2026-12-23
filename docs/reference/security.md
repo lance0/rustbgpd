@@ -110,11 +110,13 @@ Preferred posture:
   configuration setting for the protocol version, the groups, or the cipher
   suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
   `TLS_CHACHA20_POLY1305_SHA256`).
-  - A client that sends an `X25519MLKEM768` key share negotiates it. A client
-    that sends a P-384 share and also lists the hybrid is moved to the hybrid
-    with one HelloRetryRequest: the listener prefers the post-quantum group
-    whenever the client supports it. A P-384-only client negotiates P-384
-    without a retry.
+  - The listener prefers the post-quantum hybrid whenever the client supports
+    it. A client that sends an `X25519MLKEM768` key share — including one that
+    also sends a P-384 share, as the default rustls 0.23.49 client does —
+    negotiates it without a retry. The retry happens only when the first
+    ClientHello has no hybrid key share: a client that lists the hybrid but
+    sends only a P-384 share is moved to it with one HelloRetryRequest. A
+    P-384-only client negotiates P-384 without a retry.
   - A TLS 1.3 client that sends an X25519 or P-256 share and also lists P-384
     is moved to P-384 with one HelloRetryRequest. Clients without ML-KEM
     support take this path: Go programs built with Go 1.23 or earlier,

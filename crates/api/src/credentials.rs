@@ -1844,9 +1844,9 @@ mod tests {
         /// when later groups are listed, like a P-384-first client that lists
         /// the hybrid without offering a hybrid share.
         #[derive(Debug)]
-        struct FirstGroupShare;
+        struct FirstGroupShareOnly;
 
-        impl rustls::client::KeyShareSelector for FirstGroupShare {
+        impl rustls::client::KeyShareSelector for FirstGroupShareOnly {
             fn select_key_shares(
                 &self,
                 hint: Option<usize>,
@@ -1927,7 +1927,7 @@ mod tests {
         }
 
         const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
-        const P384_ONLY: FirstGroupShare = FirstGroupShare;
+        const ONLY_FIRST_GROUP_SHARE: FirstGroupShareOnly = FirstGroupShareOnly;
         /// A client that prefers the hybrid and keeps every classical group.
         const POST_QUANTUM_FIRST: &[NamedGroup] = &[
             NamedGroup::X25519MLKEM768,
@@ -1956,13 +1956,32 @@ mod tests {
                 outcome.client,
                 Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
             );
-            // A client that lists the hybrid after P-384 but sends only a
-            // P-384 share is moved to the hybrid by one HelloRetryRequest:
-            // the listener prefers the post-quantum group whenever the client
-            // supports it.
-            let p384_first = client(&[NamedGroup::secp384r1, NamedGroup::X25519MLKEM768]);
-            let outcome =
-                handshake_with_selector(&fixture, p384_first, TLS13, Some(&P384_ONLY)).await;
+        }
+
+        #[tokio::test]
+        async fn a_p384_first_client_negotiates_hybrid_with_and_without_a_retry() {
+            let fixture = fixture(&rcgen::PKCS_ECDSA_P256_SHA256);
+            let p384_first = || client(&[NamedGroup::secp384r1, NamedGroup::X25519MLKEM768]);
+
+            // rustls 0.23.49's default selector sends shares for the most
+            // preferred post-quantum and classical groups, so this P-384-first
+            // client sends both shares and gets the hybrid without a retry.
+            let outcome = handshake(&fixture, p384_first(), TLS13).await;
+            assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                outcome.client,
+                Ok((HandshakeKind::Full, ProtocolVersion::TLSv1_3))
+            );
+
+            // A client that lists the hybrid but sends only its first group's
+            // P-384 share in ClientHello is moved to the hybrid with one retry.
+            let outcome = handshake_with_selector(
+                &fixture,
+                p384_first(),
+                TLS13,
+                Some(&ONLY_FIRST_GROUP_SHARE),
+            )
+            .await;
             assert_eq!(outcome.server, Ok(NamedGroup::X25519MLKEM768));
             assert_eq!(
                 outcome.client,
