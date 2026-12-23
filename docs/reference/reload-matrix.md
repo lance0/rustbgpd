@@ -472,7 +472,10 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   ([Operations](operations.md#config-diff-dry-run-reload)).
 - A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
   that lands while a transaction is applying is kept if that transaction fails
-  and rolls its neighbor changes back.
+  and rolls its neighbor changes back. A neighbor that only the failed
+  transaction added goes away with what was set on it, also where it had
+  replaced a connected dynamic peer: that router reconnects through its range,
+  enabled and not draining.
 
 | Field | Class | Notes |
 |---|---|---|

@@ -318,7 +318,8 @@ candidate is discarded, so the runtime and TOML remain at their prior state.
 The marker is a retry warning: repeating the request can repeat those transient
 runtime changes even though the reported attempt left no final-state change.
 For a config transaction, those changes are a static neighbor added, deleted
-(its peer receives a Cease) or replaced and then restored, a peer-group
+(its peer receives a Cease) or replaced and then restored, a dynamic peer
+disconnected for a static neighbor that then failed to start, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
 and then restored, conditional advertisements installed and then restored, or
 `[[fib_tables]]` written to the kernel and then replaced back. A transaction
@@ -965,7 +966,8 @@ state-changing apply future or restores the token.
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
-  via SIGHUP reload)`.
+  via SIGHUP reload)`. A static neighbor added at the address of a dynamic peer
+  that an operator disabled reports that peer; enable it first.
 - `restart_required_sections`: sections that still require daemon restart.
   For `[global]`, `[rpki]`, `[bmp]` and `[mrt]`, the section token is
   followed by the qualified names of changed fields. Values and redaction

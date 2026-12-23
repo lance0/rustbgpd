@@ -282,7 +282,8 @@ impl PeerManager {
     }
 
     /// Every live dynamic session's BFD session as `candidate`'s range for it
-    /// configures it; a session whose range is gone or runs no BFD has none.
+    /// configures it; a session whose range is gone or runs no BFD has none,
+    /// nor has one whose address `candidate` gives to a static neighbor.
     fn rebuild_dynamic_bfd_sessions(
         &self,
         candidate: &crate::config::Config,
@@ -296,6 +297,9 @@ impl PeerManager {
             else {
                 continue;
             };
+            if candidate.neighbor_record(key).is_some() {
+                continue;
+            }
             let Some(range) = accepted_range(candidate, accepted) else {
                 // A removed range's sessions run on until they end, with
                 // the BFD session they registered.
@@ -576,8 +580,12 @@ impl PeerManager {
         coupling.held_down.remove(&peer);
         // An aborted generation must not restore the ended session's holds.
         coupling.prior_held.remove(&peer);
-        // A change staged now settles without it too.
-        if let Some(pending) = coupling.pending.as_mut() {
+        // A change staged now settles without it too. A generation that no
+        // longer counts it as bound can hold the session of the static
+        // neighbor that replaces it: that one stays.
+        if (staged || coupling.pending_bound.is_none())
+            && let Some(pending) = coupling.pending.as_mut()
+        {
             pending.remove(&peer);
         }
         self.republish_bfd_desired();

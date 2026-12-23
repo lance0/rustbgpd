@@ -537,6 +537,13 @@ daemon to boot-revert. Session churn is not one of the causes: abort and timer
 rollback restore the recorded pre-commit snapshot without checking a runtime
 snapshot token, so peers flapping, dynamic peers arriving or expiring, or an
 operator disabling a neighbor inside the window cannot make the rollback fail.
+A dynamic peer connected at the address of a static neighbor that the rollback
+puts back is disconnected, its routes go, and the static neighbor takes over,
+disabled or drained if the operator had set that on the dynamic peer. Such a
+disable also ends a restart countdown saved when the neighbor was deleted.
+If the rollback replaces a disabled dynamic peer and then fails on another
+neighbor, its router can reconnect enabled until you retry the abort; the retry
+puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and resets each Established session whose

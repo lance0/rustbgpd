@@ -10,8 +10,9 @@ use rustbgpd_api::peer_types::{
     OwnedCatalogMutation, OwnedCatalogMutationOutcome, OwnedHotUpdatePeerOutcome,
     OwnedNeighborMutation, OwnedNeighborMutationError, OwnedNeighborMutationOutcome, PeerKey,
     PeerManagerCommand, PeerManagerNeighborConfig, PeerManagerOperatorQuery,
-    PeerManagerReadinessQuery, PeerReconcileAuthority, PolicyEvent, RuntimeConfigDiff,
-    RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent, SessionLifecycleEvent,
+    PeerManagerReadinessQuery, PeerReconcileAuthority, PeerReconfigureError, PolicyEvent,
+    RuntimeConfigDiff, RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent,
+    SessionLifecycleEvent,
 };
 use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
@@ -850,6 +851,8 @@ struct ManagedPeerState {
     description: String,
     peer_group: Option<String>,
     enabled: bool,
+    /// An explicit disable is in force, whatever latch the peer has as well.
+    operator_disabled: bool,
     /// Config-owned administrative-down state the peer was added or last
     /// reloaded with. Reload compares it with the candidate: only a change
     /// overrides the runtime `enabled` toggle.
@@ -3073,11 +3076,20 @@ impl PeerManager {
                 sync_config_snapshot,
                 reply,
             } => {
+                let peer = PeerKey::new(config.address, config.interface.clone());
+                let over_member = self.peers.get(&peer).is_some_and(|peer| peer.is_dynamic);
                 let result = boxed(|| {
                     let config = self.with_trial_deletion(config);
                     self.add_peer(config, sync_config_snapshot)
                 })
-                .await;
+                .await
+                .map_err(|error| {
+                    if over_member && !self.peers.contains_key(&peer) {
+                        PeerReconfigureError::FullyCompensated(error)
+                    } else {
+                        PeerReconfigureError::NoEffect(error)
+                    }
+                });
                 let _ = reply.send(result);
             }
             PeerManagerCommand::AddConfiguredPeers { configs, reply } => {
