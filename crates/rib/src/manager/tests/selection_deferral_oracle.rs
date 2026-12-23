@@ -5885,3 +5885,350 @@ fn rtbh_replaced_behind_a_full_writer_leaves_the_wire_inside_the_hold() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+fn observer_limit_row(harness: &Harness) -> crate::update::OutboundPrefixLimitFamilyState {
+    harness
+        .manager
+        .outbound_prefix_limit_rows(peer_v4(OBSERVER))
+        .into_iter()
+        .find(|row| row.family == "ipv4_unicast")
+        .expect("observer reports its IPv4 limit row")
+}
+
+fn install_observer_limit(harness: &mut Harness, txn: u64, cap: Option<u32>) {
+    let config =
+        super::outbound_prefix_limits::limit_config(&[(peer_v4(OBSERVER), cap, None)], &[]);
+    super::outbound_prefix_limits::prepare(&mut harness.manager, txn, config)
+        .expect("the test limit prepares");
+    super::outbound_prefix_limits::apply(&mut harness.manager, txn, true)
+        .expect("the test limit activates");
+}
+
+fn stage_observer_limit(harness: &mut Harness, txn: u64, cap: Option<u32>) {
+    let config =
+        super::outbound_prefix_limits::limit_config(&[(peer_v4(OBSERVER), cap, None)], &[]);
+    super::outbound_prefix_limits::prepare(&mut harness.manager, txn, config)
+        .expect("the staged limit prepares");
+    let (reply, mut response) = oneshot::channel();
+    harness
+        .manager
+        .handle_update(RibUpdate::StageOutboundPrefixLimits { txn, reply });
+    response
+        .try_recv()
+        .expect("stage replies synchronously")
+        .expect("the staged limit applies");
+}
+
+fn receive_op(prefix: usize, preference: u32) -> Op {
+    Op::Receive {
+        prefix,
+        path: 0,
+        preference,
+        blackhole: false,
+    }
+}
+
+fn step_limit(harness: &mut Harness, op: &Op) {
+    let drained = matches!(op, Op::Drain);
+    harness.apply(op);
+    harness.observe().unwrap();
+    if drained {
+        harness.drain().unwrap();
+    }
+    harness.check_hold(drained).unwrap();
+}
+
+fn held_prefixes(harness: &Harness) -> BTreeSet<Prefix> {
+    harness
+        .wire
+        .keys()
+        .filter(|key| !harness.stale.contains(*key))
+        .map(|(prefix, _)| *prefix)
+        .collect()
+}
+
+fn check_limit_wire(
+    harness: &mut Harness,
+    cap: Option<u32>,
+    expected_prefixes: Option<&BTreeSet<Prefix>>,
+) -> Checked {
+    let current: BTreeMap<(Prefix, u32), usize> = harness
+        .wire
+        .iter()
+        .filter(|(key, _)| !harness.stale.contains(*key))
+        .map(|(&key, &injection)| (key, injection))
+        .collect();
+    let prefixes: BTreeSet<Prefix> = current.keys().map(|(prefix, _)| *prefix).collect();
+    if let Some(expected_prefixes) = expected_prefixes {
+        prop_assert_eq!(
+            &prefixes,
+            expected_prefixes,
+            "held prefixes; wire {}",
+            show(&current)
+        );
+    } else {
+        let expected = harness.renumbered(harness.expected());
+        let eligible: BTreeSet<Prefix> = expected.keys().map(|(prefix, _)| *prefix).collect();
+        prop_assert!(
+            prefixes.is_subset(&eligible),
+            "ineligible prefixes: {:?}",
+            show(&current)
+        );
+        let want = cap.map_or(eligible.len(), |limit| {
+            eligible.len().min(usize::try_from(limit).unwrap())
+        });
+        prop_assert_eq!(
+            prefixes.len(),
+            want,
+            "admitted prefix count under {:?}; wire {}",
+            cap,
+            show(&current)
+        );
+        let wire = harness.renumbered(current.iter().map(|(&key, &injection)| (key, injection)));
+        let selected: BTreeMap<_, _> = expected
+            .into_iter()
+            .filter(|((prefix, _), _)| prefixes.contains(prefix))
+            .collect();
+        prop_assert_eq!(wire, selected, "selected paths; wire {}", show(&current));
+        for (key, &injection) in &current {
+            let row = &harness.injections[injection];
+            let intended = row.community || harness.tags.contains(&(row.prefix, row.preference));
+            let sent = harness.wire_tag.get(key).copied().unwrap_or(false);
+            prop_assert_eq!(sent, intended, "blackhole tag on {:?}", key);
+        }
+    }
+    let (reply, mut response) = oneshot::channel();
+    harness.manager.handle_query_routes_page_versioned(
+        crate::update::RouteQueryScope::Advertised {
+            peer: peer_v4(OBSERVER),
+        },
+        None,
+        None,
+        None,
+        64,
+        reply,
+    );
+    let row = observer_limit_row(harness);
+    prop_assert_eq!(row.limit, cap, "reported limit");
+    let page = match response.try_recv().expect("the advertised listing replies") {
+        // A dirty member without a baseline refuses the listing until
+        // resync. A limited member still counts its own admitted rows.
+        Err(crate::update::RoutePageError::ResyncInProgress)
+            if harness.held && harness.manager.dirty_peers.contains(&peer_v4(OBSERVER)) =>
+        {
+            if cap.is_some() {
+                prop_assert_eq!(row.usage, u64::try_from(prefixes.len()).unwrap());
+            }
+            return Ok(());
+        }
+        result => result.expect("the advertised listing answers"),
+    };
+    prop_assert!(!page.has_more, "the probe table fits one listing page");
+    let listed: BTreeMap<(Prefix, u32), usize> = page
+        .routes
+        .iter()
+        .map(|route| ((route.prefix, route.path_id), Harness::identity(route)))
+        .collect();
+    let wire_keys = current.len();
+    prop_assert_eq!(listed, current, "advertised listing disagrees with wire");
+    prop_assert_eq!(
+        row.usage,
+        u64::try_from(prefixes.len()).unwrap(),
+        "reported usage"
+    );
+    let headroom = cap.map(|limit| limit.saturating_sub(u32::try_from(prefixes.len()).unwrap()));
+    prop_assert_eq!(row.headroom, headroom, "reported headroom");
+    prop_assert_eq!(
+        harness
+            .manager
+            .actual_unicast_advertised_count(peer_v4(OBSERVER)),
+        wire_keys,
+        "actual advertised count"
+    );
+    Ok(())
+}
+
+const PRIVATE_RECEIVER: Config = Config {
+    grouped: false,
+    add_path: false,
+    per_client_best: false,
+    orf: false,
+    limit: false,
+    late: false,
+};
+
+fn limit_receivers() -> [(Config, &'static str); 4] {
+    let grouped = Config {
+        grouped: true,
+        ..PRIVATE_RECEIVER
+    };
+    [
+        (grouped, "grouped"),
+        (
+            Config {
+                per_client_best: true,
+                ..grouped
+            },
+            "per-client-best",
+        ),
+        (PRIVATE_RECEIVER, "private"),
+        (add_path_config(), "add-path"),
+    ]
+}
+
+#[test]
+fn hold_limit_withdraws_advertised_and_replaces_at_release() {
+    for (config, name) in limit_receivers() {
+        for replacement in [0, 3] {
+            let mut harness = Harness::new(config);
+            let rt = Rc::clone(&harness.rt);
+            let _clock = rt.enter();
+            install_observer_limit(&mut harness, 2, Some(2));
+            let setup = [2, 3, 4].map(|index| receive_op(index, 2));
+            start_hold(&mut harness, &setup).unwrap();
+            let initial = held_prefixes(&harness);
+            assert_eq!(initial.len(), 2, "{name}");
+            let mut admitted: Vec<usize> = initial
+                .iter()
+                .map(|&value| {
+                    (0..PREFIXES)
+                        .find(|&index| prefix(index) == value)
+                        .expect("modelled prefix")
+                })
+                .collect();
+            admitted.sort_unstable();
+            let withheld = (2..PREFIXES)
+                .find(|index| !admitted.contains(index))
+                .expect("one prefix is withheld");
+            let (withdrawn, kept) = (admitted[0], admitted[1]);
+            step_limit(&mut harness, &Op::Backpressure(true));
+            step_limit(
+                &mut harness,
+                &Op::ReceiveWithdraw {
+                    prefix: withdrawn,
+                    path: 0,
+                },
+            );
+            step_limit(&mut harness, &receive_op(kept, replacement));
+            step_limit(&mut harness, &Op::Backpressure(false));
+            step_limit(&mut harness, &Op::Drain);
+            assert_eq!(held_prefixes(&harness), initial, "{name}, {replacement}");
+            check_limit_wire(&mut harness, Some(2), Some(&initial)).unwrap();
+            harness.release().unwrap();
+            check_limit_wire(&mut harness, Some(2), None).unwrap();
+            assert_eq!(
+                held_prefixes(&harness),
+                BTreeSet::from([prefix(kept), prefix(withheld)]),
+                "{name}, {replacement}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hold_limit_staged_lower_abort_restores_capacity() {
+    for (config, name) in limit_receivers() {
+        let mut harness = Harness::new(config);
+        let rt = Rc::clone(&harness.rt);
+        let _clock = rt.enter();
+        install_observer_limit(&mut harness, 2, Some(3));
+        let setup = [receive_op(2, 0), receive_op(3, 0)];
+        start_hold(&mut harness, &setup).unwrap();
+        let initial = held_prefixes(&harness);
+        assert_eq!(initial.len(), 2, "{name}");
+        step_limit(&mut harness, &Op::Backpressure(true));
+        stage_observer_limit(&mut harness, 3, Some(2));
+        assert_eq!(observer_limit_row(&harness).limit, Some(2), "{name}");
+        step_limit(&mut harness, &receive_op(4, 0));
+        step_limit(&mut harness, &Op::Backpressure(false));
+        step_limit(&mut harness, &Op::Drain);
+        assert_eq!(held_prefixes(&harness), initial, "{name}");
+        check_limit_wire(&mut harness, Some(2), Some(&initial)).unwrap();
+        super::outbound_prefix_limits::apply(&mut harness.manager, 3, false)
+            .expect("the staged limit aborts");
+        harness.observe().unwrap();
+        assert_eq!(observer_limit_row(&harness).limit, Some(3), "{name}");
+        check_limit_wire(&mut harness, Some(3), Some(&initial)).unwrap();
+        harness.release().unwrap();
+        check_limit_wire(&mut harness, Some(3), None).unwrap();
+        assert_eq!(held_prefixes(&harness).len(), 3, "{name}");
+    }
+}
+
+#[test]
+fn hold_limit_raise_remove_and_refresh_release() {
+    for (config, name) in limit_receivers() {
+        for change in ["raise", "remove", "refresh"] {
+            let mut harness = Harness::new(config);
+            let rt = Rc::clone(&harness.rt);
+            let _clock = rt.enter();
+            install_observer_limit(&mut harness, 2, Some(2));
+            let setup = [2, 3, 4].map(|index| receive_op(index, 0));
+            start_hold(&mut harness, &setup).unwrap();
+            let initial = held_prefixes(&harness);
+            assert_eq!(initial.len(), 2, "{name}, {change}");
+            step_limit(&mut harness, &Op::Backpressure(true));
+            let cap = match change {
+                "raise" => {
+                    install_observer_limit(&mut harness, 3, Some(3));
+                    Some(3)
+                }
+                "remove" => {
+                    install_observer_limit(&mut harness, 3, None);
+                    None
+                }
+                "refresh" => {
+                    step_limit(&mut harness, &Op::RefreshOutbound);
+                    Some(2)
+                }
+                _ => unreachable!(),
+            };
+            step_limit(&mut harness, &Op::Backpressure(false));
+            step_limit(&mut harness, &Op::Drain);
+            assert_eq!(held_prefixes(&harness), initial, "{name}, {change}");
+            check_limit_wire(&mut harness, cap, Some(&initial)).unwrap();
+            harness.release().unwrap();
+            check_limit_wire(&mut harness, cap, None).unwrap();
+            let want = if change == "refresh" { 2 } else { 3 };
+            assert_eq!(held_prefixes(&harness).len(), want, "{name}, {change}");
+        }
+    }
+}
+
+#[test]
+fn hold_limit_private_policy_tag_at_cap() {
+    let mut harness = Harness::new(PRIVATE_RECEIVER);
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    install_observer_limit(&mut harness, 2, Some(2));
+    let setup = [2, 3, 4].map(|index| receive_op(index, 0));
+    start_hold(&mut harness, &setup).unwrap();
+    let initial = held_prefixes(&harness);
+    assert_eq!(initial.len(), 2);
+    let tagged = initial
+        .iter()
+        .map(|&value| {
+            (0..PREFIXES)
+                .find(|&index| prefix(index) == value)
+                .expect("modelled prefix")
+        })
+        .min()
+        .expect("an admitted prefix");
+    step_limit(&mut harness, &Op::Backpressure(true));
+    step_limit(
+        &mut harness,
+        &Op::Tag {
+            prefix: tagged,
+            path: 0,
+            received: true,
+            exclusive: true,
+        },
+    );
+    step_limit(&mut harness, &Op::Backpressure(false));
+    step_limit(&mut harness, &Op::Drain);
+    assert_eq!(held_prefixes(&harness), initial);
+    check_limit_wire(&mut harness, Some(2), Some(&initial)).unwrap();
+    harness.release().unwrap();
+    check_limit_wire(&mut harness, Some(2), None).unwrap();
+    assert_eq!(held_prefixes(&harness).len(), 2);
+}

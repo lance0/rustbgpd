@@ -1239,7 +1239,9 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. If a
+rolled-back change puts the countdown back with its original deadline. An
+[interface-only neighbor](#interface-only-neighbors) keeps its countdown when
+such a change binds it again. If a
 commit-confirm transaction had canceled it, the abort or expiry starts a new one
 ([exceptions](reload-matrix.md#inbound-limits-and-import-policy)). Clearing
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
@@ -1302,6 +1304,9 @@ Edits are live and never reset the session. Raising or removing a maximum
 sends nothing if the peer is up to date and the limit withheld no routes.
 Otherwise rustbgpd can resend the affected family to catch the peer up,
 including routes the peer already has. An edit does not cancel pending recovery.
+Until the peer's send queue accepts that resend, its usage and advertised
+routes show what it was actually sent. You can set a maximum again meanwhile:
+it is checked against that usage, and the rest of the resend obeys it.
 
 When you add or lower a maximum, rustbgpd checks every affected live peer
 (static or accepted dynamic) against its new maximum after peer-group inheritance.
@@ -1748,7 +1753,12 @@ families = ["ipv4_unicast", "ipv6_unicast"]
   configuration loads. An operator disable and a max-prefix shutdown belong
   to the neighbor, not to one learned address: they stay in force across
   carrier loss, interface recreation and a change of address, until the
-  restart hold-down expires or the neighbor is enabled.
+  restart hold-down expires or the neighbor is enabled. A hold-down that
+  expires while no address is bound starts the neighbor at its next address;
+  until then a change of `max_prefix_restart_seconds` or `admin_down` still
+  moves or cancels it. While no address is bound, setting `admin_down` and
+  clearing it again keeps an operator disable, which it would end on a bound
+  neighbor.
 - **One per interface.** Each interface has at most one interface-only
   neighbor, and none if it already has a static link-local neighbor.
 - **BFD.** Single-hop BFD (`bfd = { profile = "..." }`, own or inherited) runs

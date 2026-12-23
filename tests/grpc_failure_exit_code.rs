@@ -778,6 +778,424 @@ async fn initial_roster_unknown_peer_reads_are_retryable_until_registration() {
     }
 }
 
+/// Hold the daemon after gRPC binds and before it registers its one
+/// configured neighbor, a member of peer group `edge` with a limit of 100.
+async fn hold_before_registration(
+    dir: &Path,
+) -> (
+    Daemon,
+    tokio::net::UnixStream,
+    tonic::transport::Channel,
+    PathBuf,
+) {
+    let config_path = write_config(dir, DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&config_path);
+    let text = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .replace("observer/exit-code-test", "operator/exit-code-test")
+        .replace("= \"observer\"", "= \"operator\"");
+    std::fs::write(
+        &config_path,
+        format!(
+            "{text}peer_group = \"edge\"\n\
+             import_policy = [{{ action = \"permit\", prefix = \"0.0.0.0/0\", le = 32 }}]\n\
+             [peer_groups.edge]\nmax_prefixes = 100\nadmin_down = false\n"
+        ),
+    )
+    .unwrap();
+    let hold_path = dir.join("roster-hold.sock");
+    let hold = tokio::net::UnixListener::bind(&hold_path).unwrap();
+    let mut daemon = spawn_daemon_with_env(
+        dir,
+        &config_path,
+        Some((
+            "RUSTBGPD_TEST_INITIAL_ROSTER_HOLD",
+            hold_path.to_str().unwrap(),
+        )),
+    );
+    let (mut handshake, _) = tokio::time::timeout(Duration::from_secs(30), hold.accept())
+        .await
+        .unwrap_or_else(|_| panic!("no post-bind hold\n{}", daemon.logs()))
+        .unwrap();
+    assert_eq!(handshake.read_u8().await.unwrap(), 1);
+    let port = wait_for_bound_grpc_port(&mut daemon);
+    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .unwrap()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(10))
+        .connect()
+        .await
+        .unwrap();
+    (daemon, handshake, channel, config_path)
+}
+
+async fn register_neighbors(daemon: &mut Daemon, mut handshake: tokio::net::UnixStream) {
+    handshake.write_u8(1).await.unwrap();
+    let marker = tokio::time::timeout(Duration::from_secs(20), handshake.read_u8()).await;
+    assert!(
+        matches!(marker, Ok(Ok(2))),
+        "registration: {marker:?}\n{}",
+        daemon.logs()
+    );
+    daemon.wait_for_log_line("rustbgpd ready:");
+}
+
+async fn loopback_neighbor(channel: tonic::transport::Channel) -> proto::NeighborState {
+    proto::neighbor_service_client::NeighborServiceClient::new(channel)
+        .get_neighbor_state(observer_request(proto::GetNeighborStateRequest {
+            address: "127.0.0.1".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn loopback_neighbor_limit(channel: tonic::transport::Channel) -> u32 {
+    let state = loopback_neighbor(channel).await;
+    state.config.unwrap().max_prefixes
+}
+
+fn edge_limit_request() -> Request<proto::SetPeerGroupRequest> {
+    observer_request(proto::SetPeerGroupRequest {
+        name: "edge".into(),
+        definition: Some(proto::PeerGroupDefinition {
+            max_prefixes: Some(1),
+            ..Default::default()
+        }),
+    })
+}
+
+/// Registration installs settings resolved at start, so a limit accepted
+/// before it would be saved without stopping the neighbor that exceeds it.
+#[tokio::test]
+async fn a_group_limit_before_registration_never_leaves_the_neighbor_behind() {
+    use rustbgpd_wire::update::{Ipv4UnicastMode, UpdateMessage};
+    use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Origin, PathAttribute};
+
+    let temp = private_tempdir();
+    let (mut daemon, handshake, channel, config_path) = hold_before_registration(temp.path()).await;
+    let mut groups = proto::peer_group_service_client::PeerGroupServiceClient::new(channel.clone());
+
+    let early = groups.set_peer_group(edge_limit_request()).await;
+    register_neighbors(&mut daemon, handshake).await;
+    if let Err(status) = early {
+        assert_eq!(status.code(), Code::Unavailable, "{status}");
+        assert_eq!(loopback_neighbor_limit(channel.clone()).await, 100);
+        groups.set_peer_group(edge_limit_request()).await.unwrap();
+    }
+
+    let saved: toml::Value =
+        toml::from_str(&std::fs::read_to_string(config_path).unwrap()).unwrap();
+    assert_eq!(
+        saved["peer_groups"]["edge"]["max_prefixes"].as_integer(),
+        Some(1)
+    );
+    let limit = loopback_neighbor_limit(channel.clone()).await;
+
+    let mut peer = establish_bgp(wait_for_bound_bgp_port(&mut daemon));
+    let two_routes = Message::Update(UpdateMessage::build(
+        &[1, 2].map(|third| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new([198, 51, third, 0].into(), 24),
+        }),
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![65020])],
+            }),
+            PathAttribute::NextHop([10, 0, 0, 2].into()),
+        ],
+        false,
+        false,
+        Ipv4UnicastMode::Body,
+    ));
+    peer.write_all(&encode_message(&two_routes).unwrap())
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let state = loop {
+        let state = loopback_neighbor(channel.clone()).await;
+        if state.prefixes_received == 2
+            || state.admin_state() == proto::NeighborAdminState::MaxPrefixLatched
+        {
+            break state;
+        }
+        assert!(Instant::now() < deadline, "{state:?}\n{}", daemon.logs());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        (limit, state.admin_state()),
+        (1, proto::NeighborAdminState::MaxPrefixLatched),
+        "a limit of 1 was accepted and saved; {:?} with {} routes",
+        state.state(),
+        state.prefixes_received
+    );
+}
+
+/// One change through each path: a transaction that disables the group, a
+/// direct edit, two neighbor actions and a FIB table. None may reach the file
+/// or the neighbor. Planning and route injection do not need the neighbors and
+/// stay open.
+#[tokio::test]
+async fn changes_before_registration_are_refused_and_save_nothing() {
+    let temp = private_tempdir();
+    let (mut daemon, handshake, channel, config_path) = hold_before_registration(temp.path()).await;
+    let before = std::fs::read_to_string(&config_path).unwrap();
+    let candidate_toml = before.replace("admin_down = false", "admin_down = true");
+    let mut config = proto::config_service_client::ConfigServiceClient::new(channel.clone());
+    let mut neighbors = proto::neighbor_service_client::NeighborServiceClient::new(channel.clone());
+
+    let plan = config
+        .plan_config_transaction(observer_request(proto::PlanConfigTransactionRequest {
+            candidate_toml: candidate_toml.clone(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap()
+        .into_inner();
+    let apply = || {
+        observer_request(proto::ApplyConfigTransactionRequest {
+            candidate_toml: candidate_toml.clone(),
+            expected_runtime_snapshot_token: plan.runtime_snapshot_token.clone(),
+            confirm_id: "early".into(),
+            confirm_timeout_seconds: 60,
+            ..Default::default()
+        })
+    };
+    let answers = [
+        config.apply_config_transaction(apply()).await.map(drop),
+        proto::peer_group_service_client::PeerGroupServiceClient::new(channel.clone())
+            .set_peer_group(edge_limit_request())
+            .await
+            .map(drop),
+        neighbors
+            .disable_neighbor(observer_request(proto::DisableNeighborRequest {
+                address: "127.0.0.1".into(),
+                ..Default::default()
+            }))
+            .await
+            .map(drop),
+        neighbors
+            .set_graceful_shutdown(observer_request(proto::SetGracefulShutdownRequest {
+                enabled: true,
+                ..Default::default()
+            }))
+            .await
+            .map(drop),
+        proto::rib_service_client::RibServiceClient::new(channel.clone())
+            .delete_fib_table(observer_request(proto::DeleteFibTableRequest {
+                name: "absent".into(),
+            }))
+            .await
+            .map(drop),
+    ];
+    let refused = (
+        Code::Unavailable,
+        "the configured neighbors are not registered yet; nothing was changed, retry",
+    );
+    assert_eq!(
+        answers
+            .each_ref()
+            .map(|answer| answer.as_ref().map_err(|s| (s.code(), s.message()))),
+        [Err(refused); 5]
+    );
+    proto::injection_service_client::InjectionServiceClient::new(channel.clone())
+        .add_path(observer_request(proto::AddPathRequest {
+            prefix: "192.0.2.0".into(),
+            prefix_length: 24,
+            next_hop: "192.0.2.254".into(),
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+
+    register_neighbors(&mut daemon, handshake).await;
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), before);
+    let state = loopback_neighbor(channel.clone()).await;
+    assert_eq!(state.admin_state(), proto::NeighborAdminState::Enabled);
+    assert_eq!(state.config.unwrap().max_prefixes, 100);
+    // The refused transaction left no pending confirmation behind, and the
+    // plan is still valid.
+    let applied = config
+        .apply_config_transaction(apply())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        applied.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32,
+        "{applied:?}"
+    );
+    assert_eq!(
+        loopback_neighbor(channel).await.admin_state(),
+        proto::NeighborAdminState::ConfigAdminDown
+    );
+}
+
+/// A SIGHUP in the same window stays queued: the reload runs after
+/// registration and so reaches the neighbor.
+#[tokio::test]
+async fn a_reload_before_registration_waits_and_reaches_the_neighbor() {
+    let temp = private_tempdir();
+    let (mut daemon, handshake, channel, config_path) = hold_before_registration(temp.path()).await;
+    let text = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(
+        &config_path,
+        text.replace("max_prefixes = 100", "max_prefixes = 1"),
+    )
+    .unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+
+    register_neighbors(&mut daemon, handshake).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while loopback_neighbor_limit(channel.clone()).await != 1 {
+        assert!(Instant::now() < deadline, "{}", daemon.logs());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let logs = daemon.logs();
+    let position = |needle: &str| {
+        logs.find(needle)
+            .unwrap_or_else(|| panic!("{needle}\n{logs}"))
+    };
+    assert!(position("rustbgpd ready:") < position("SIGHUP received"));
+}
+
+/// Hold registration while a loopback connection or a signal queues.
+async fn start_held(dir: &Path, restart: Option<u16>) -> (Daemon, tokio::net::UnixStream) {
+    let path = write_config(dir, DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&path);
+    if let Some(window) = restart {
+        // Clamp a valid future marker to this neighbor's restart window.
+        let marker = dir.join("runtime/gr-restart.toml");
+        std::fs::write(&marker, "version = 1\nexpires_at_unix = 4102444800\n").unwrap();
+        std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let config = std::fs::read_to_string(&path).unwrap().replace(
+            "graceful_restart = false",
+            &format!("graceful_restart = true\ngr_restart_time = {window}"),
+        );
+        std::fs::write(&path, config).unwrap();
+    }
+    let socket = dir.join("before.sock");
+    let hold = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon = spawn_daemon_with_env(
+        dir,
+        &path,
+        Some((
+            "RUSTBGPD_TEST_INITIAL_ROSTER_HOLD",
+            socket.to_str().unwrap(),
+        )),
+    );
+    let mut stream = tokio::time::timeout(Duration::from_secs(20), hold.accept())
+        .await
+        .unwrap_or_else(|_| panic!("{}", daemon.logs()))
+        .unwrap()
+        .0;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), stream.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    (daemon, stream)
+}
+
+#[tokio::test]
+async fn restart_expiry_during_registration_controls_the_first_open() {
+    for window in [120, 1] {
+        let temp = private_tempdir();
+        let (mut daemon, hold) = start_held(temp.path(), Some(window)).await;
+        assert!(
+            daemon.logs().contains("detected GR restart marker"),
+            "{}",
+            daemon.logs()
+        );
+        let marker = temp.path().join("runtime/gr-restart.toml");
+        if window == 1 {
+            let until = Instant::now() + Duration::from_secs(10);
+            while marker.exists() {
+                assert!(Instant::now() < until, "{}", daemon.logs());
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        } else {
+            assert!(marker.exists());
+        }
+        let port = wait_for_bound_bgp_port(&mut daemon);
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        register_neighbors(&mut daemon, hold).await;
+        let Message::Open(open) = read_bgp_message(&mut stream) else {
+            panic!("expected OPEN")
+        };
+        let restart = open.capabilities.iter().find_map(|cap| match cap {
+            rustbgpd_wire::Capability::GracefulRestart { restart_state, .. } => {
+                Some(*restart_state)
+            }
+            _ => None,
+        });
+        assert_eq!(restart, Some(window == 120), "{open:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_stop_queued_during_registration_beats_a_pending_reload() {
+    let temp = private_tempdir();
+    let (mut daemon, hold) = start_held(temp.path(), None).await;
+    let pid = nix::unistd::Pid::from_raw(daemon.child.id().cast_signed());
+    for signal in [
+        nix::sys::signal::Signal::SIGHUP,
+        nix::sys::signal::Signal::SIGTERM,
+    ] {
+        nix::sys::signal::kill(pid, signal).unwrap();
+    }
+    register_neighbors(&mut daemon, hold).await;
+    let status = daemon.wait_within(Duration::from_secs(15));
+    let log = daemon.logs();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("received SIGTERM"), "{log}");
+    assert!(!log.contains("SIGHUP received"), "{log}");
+}
+
+#[test]
+fn a_refused_marker_write_does_not_strand_an_orderly_stop() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), 0, 0);
+    let mut cfg = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(
+        cfg,
+        "\n[[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002\ngraceful_restart = true"
+    )
+    .unwrap();
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    std::fs::create_dir(&marker).unwrap();
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = daemon.wait_within(Duration::from_secs(15));
+    let log = daemon.logs();
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(
+        log.contains("neither publication attempt made a new GR restart marker visible"),
+        "{log}"
+    );
+    assert!(!log.contains("finished GR restart marker publication"));
+    assert!(marker.is_dir());
+}
+
 /// Load-bearing: a group-writable `runtime_state_dir` lets another local
 /// user plant symlinks under daemon-owned state, so boot must refuse it
 /// rather than continue with a warning.

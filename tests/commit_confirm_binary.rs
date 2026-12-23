@@ -1,14 +1,17 @@
 //! Real-binary proof of durable commit-confirm (ADR-0076 Decision 6).
 //!
 //! Each scenario drives the actual `rustbgpd` binary through `rbgp` over the
-//! default runtime-dir UDS listener, then SIGKILLs the daemon to prove the
-//! boot-time revert journal closes the "confirmed-by-restart" hole:
+//! default runtime-dir UDS listener, then stops the daemon with SIGKILL or an
+//! orderly SIGTERM to prove the boot-time revert journal closes the
+//! "confirmed-by-restart" hole:
 //!
-//! - unconfirmed window + SIGKILL → restart follows the config-adjacent v3
-//!   locator, boots the PREVIOUS config, saves the unconfirmed candidate aside,
-//!   consumes the fixed pending files, and prints a path-redacted loud banner;
-//! - confirm + SIGKILL → the new config is retained and no v3 pending files
-//!   remain;
+//! - unconfirmed window + SIGKILL or orderly stop → restart follows the
+//!   config-adjacent v3 locator, boots the PREVIOUS config, saves the
+//!   unconfirmed candidate aside, consumes the fixed pending files, and prints
+//!   a path-redacted loud banner;
+//! - confirm + SIGKILL → the new config is retained and no v3 pending files remain;
+//! - damaged v3 locator → boot leaves the files untouched and refuses to start.
+//!   Repairing the locator lets the next start revert the transaction;
 //! - in-process timeout auto-revert → all v3 pending files are consumed;
 //! - an upgrade with retired v2 authority pending → startup refuses it
 //!   untouched before loading the unconfirmed candidate;
@@ -17,8 +20,7 @@
 //! - any locator-free retired journal → boot refuses with N-1 recovery
 //!   guidance and leaves the evidence untouched.
 
-#[path = "support/cargo.rs"]
-mod cargo;
+mod support;
 
 use std::fs::File;
 use std::os::unix::ffi::OsStrExt as _;
@@ -51,6 +53,31 @@ impl Daemon {
             .spawn()
             .expect("failed to spawn rustbgpd binary");
         Self { child, stderr_path }
+    }
+
+    fn sigterm(mut self) {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(self.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .expect("failed to signal rustbgpd");
+        let exit = self.wait_for_exit();
+        assert!(exit.success(), "orderly stop: {exit}\n{}", self.stderr());
+    }
+
+    fn wait_for_exit(&mut self) -> std::process::ExitStatus {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+                Ok(None) => panic!(
+                    "rustbgpd did not stop within 15s\nstderr:\n{}",
+                    self.stderr()
+                ),
+                Err(e) => panic!("failed to query rustbgpd child status: {e}"),
+            }
+        }
     }
 
     fn assert_still_running(&mut self) {
@@ -99,18 +126,12 @@ impl Drop for Daemon {
 }
 
 fn rbgp(grpc_addr: &str, args: &[&str]) -> Output {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_rbgp") {
-        let mut cmd = Command::new(path);
-        cmd.arg("--addr").arg(grpc_addr).args(args).output()
-    } else {
-        let mut cmd = cargo::command();
-        cmd.args(["run", "--quiet", "-p", "rustbgpctl", "--bin", "rbgp", "--"])
-            .arg("--addr")
-            .arg(grpc_addr)
-            .args(args)
-            .output()
-    }
-    .expect("failed to spawn rbgp subprocess")
+    Command::new(support::rbgp_binary())
+        .arg("--addr")
+        .arg(grpc_addr)
+        .args(args)
+        .output()
+        .expect("failed to spawn rbgp subprocess")
 }
 
 fn rbgp_json(grpc_addr: &str, args: &[&str]) -> serde_json::Value {
@@ -154,12 +175,14 @@ fn actual_binary_rejects_retired_config_from_file_aliases() {
     }
 }
 
+/// gRPC serves before the daemon accepts changes, so wait for its ready line.
 fn wait_until_serving(grpc_addr: &str, daemon: &mut Daemon) {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         if rbgp(grpc_addr, &["--json", "config", "status"])
             .status
             .success()
+            && daemon.stderr().contains("rustbgpd ready:")
         {
             return;
         }
@@ -617,44 +640,46 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
 }
 
 #[test]
-fn unsafe_fixed_raw_slot_refuses_before_real_binary_apply() {
+fn unsafe_pending_slot_refuses_before_real_binary_apply() {
     let temp = tempfile::tempdir().expect("failed to create temp dir");
     let lab = lab(temp.path());
     let previous = std::fs::read(&lab.config_path).unwrap();
     let mut daemon = lab.spawn("daemon.stderr.log");
-    let plan = rbgp_json(
-        &lab.grpc_addr,
-        &[
-            "--json",
-            "config",
-            "plan",
-            lab.candidate_path.to_str().unwrap(),
-        ],
-    );
-    let token = plan["runtime_snapshot_token"].as_str().unwrap();
-    std::fs::create_dir(&lab.raw_path).unwrap();
-    let apply = rbgp(
-        &lab.grpc_addr,
-        &[
-            "--json",
-            "config",
-            "apply",
-            lab.candidate_path.to_str().unwrap(),
-            "--expected-runtime-snapshot-token",
-            token,
-            "--confirm-id",
-            "unsafe-raw",
-            "--confirm-timeout",
-            "60",
-        ],
-    );
-    assert!(!apply.status.success());
-    assert_eq!(std::fs::read(&lab.config_path).unwrap(), previous);
-    assert!(lab.raw_path.is_dir(), "unsafe replacement must survive");
-    assert!(!lab.locator_path.exists() && !lab.metadata_path.exists());
-    let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
-    assert_eq!(ranges.as_array().map(Vec::len), Some(0));
-    daemon.assert_still_running();
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let slots = [&lab.raw_path, &lab.metadata_path, &lab.locator_path];
+    for (blocked, id) in slots.into_iter().zip(["raw", "metadata", "locator"]) {
+        let plan = rbgp_json(&lab.grpc_addr, &["--json", "config", "plan", candidate]);
+        std::fs::create_dir(blocked).unwrap();
+        let apply = rbgp(
+            &lab.grpc_addr,
+            &[
+                "--json",
+                "config",
+                "apply",
+                candidate,
+                "--expected-runtime-snapshot-token",
+                plan["runtime_snapshot_token"].as_str().unwrap(),
+                "--plan-token",
+                plan["plan_token"].as_str().unwrap(),
+                "--confirm-id",
+                id,
+                "--confirm-timeout",
+                "60",
+            ],
+        );
+        assert!(!apply.status.success(), "{blocked:?}: {apply:?}");
+        assert_eq!(std::fs::read(&lab.config_path).unwrap(), previous);
+        assert!(blocked.is_dir(), "unsafe replacement must survive");
+        std::fs::remove_dir(blocked).unwrap();
+        for path in slots {
+            assert!(!path.exists(), "refused apply left {path:?}");
+        }
+        let ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+        assert_eq!(ranges.as_array().map(Vec::len), Some(0), "{blocked:?}");
+        let status = rbgp_json(&lab.grpc_addr, &["--json", "config", "status"]);
+        assert_ne!(status["confirmation"]["status"], "pending", "{status}");
+        daemon.assert_still_running();
+    }
 }
 
 #[test]
@@ -758,7 +783,119 @@ fn confirm_then_sigkill_retains_new_config_and_leaves_no_journal() {
     daemon.assert_still_running();
 }
 
+#[test]
+fn orderly_stop_in_confirm_window_leaves_the_revert_to_boot() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+
+    let daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "orderly-stop", "600");
+    // Publication timing: all three pending objects and the committed
+    // candidate are durable before the orderly stop arrives.
+    for path in [&lab.raw_path, &lab.metadata_path, &lab.locator_path] {
+        assert!(
+            path.is_file(),
+            "pending v3 object must be published before stop: {}",
+            path.display()
+        );
+    }
+    let unconfirmed = std::fs::read_to_string(&lab.config_path).unwrap();
+    assert!(unconfirmed.contains("192.0.2.0/24"), "{unconfirmed}");
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGHUP,
+    )
+    .unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let last = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
+        if String::from_utf8_lossy(&last.stdout).contains("transaction.preflight") {
+            break;
+        }
+        assert!(Instant::now() < until, "{last:?}\n{}", daemon.stderr());
+        thread::sleep(Duration::from_millis(20));
+    }
+    let live_ranges = rbgp_json(&lab.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+    assert_eq!(
+        live_ranges.as_array().map(Vec::len),
+        Some(1),
+        "the committed pending candidate must be live before the stop: {live_ranges}"
+    );
+
+    daemon.sigterm();
+    // A graceful stop neither confirms nor rolls back a pending transaction:
+    // the candidate stays on disk under its unchanged v3 revert authority, so
+    // the next boot must revert it.
+    assert_eq!(
+        std::fs::read_to_string(&lab.config_path).unwrap(),
+        unconfirmed,
+        "orderly stop must not rewrite a pending candidate"
+    );
+    for path in [&lab.raw_path, &lab.metadata_path, &lab.locator_path] {
+        assert!(
+            path.is_file(),
+            "orderly stop must retain pending v3 object {}",
+            path.display()
+        );
+    }
+
+    lab.assert_reverted_on_restart();
+}
+
+#[test]
+fn damaged_v3_locator_refuses_boot_untouched_after_orderly_stop() {
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let daemon = lab.spawn("first.stderr.log");
+    lab.apply_confirmed(&daemon, "damage-refusal", "600");
+    daemon.sigterm();
+
+    let locator = std::fs::read(&lab.locator_path).unwrap();
+    std::fs::write(&lab.locator_path, b"not v3\n").unwrap();
+    let files = [
+        &lab.config_path,
+        &lab.raw_path,
+        &lab.metadata_path,
+        &lab.locator_path,
+    ];
+    let before = files.map(|path| std::fs::read(path).unwrap());
+    let mut refused = Daemon::spawn(&lab.config_path, lab.dir.join("refusal.stderr.log"));
+    let exit = refused.wait_for_exit();
+    let stderr = refused.stderr();
+    assert_eq!(exit.code(), Some(1), "{stderr}");
+    for needle in [
+        "v3 commit-confirm boot authority is invalid or unavailable",
+        "inspect the config-adjacent locator and fixed owner-only pending files",
+        "locator is not canonical v3",
+    ] {
+        assert!(stderr.contains(needle), "missing {needle:?}:\n{stderr}");
+    }
+    for (path, bytes) in files.into_iter().zip(before) {
+        assert_eq!(std::fs::read(path).unwrap(), bytes, "{path:?}");
+    }
+    assert!(std::fs::read_dir(&lab.dir).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("rustbgpd.toml.unconfirmed")
+    }));
+
+    // Repairing just the locator must suffice to revert on the next start.
+    std::fs::write(&lab.locator_path, locator).unwrap();
+    lab.assert_reverted_on_restart();
+    lab.assert_no_v3_authority("repaired authority must still boot-revert");
+}
+
 impl Lab {
+    fn assert_reverted_on_restart(&self) {
+        let _restarted = self.spawn("second.stderr.log");
+        let on_disk = std::fs::read_to_string(&self.config_path).unwrap();
+        assert!(!on_disk.contains("192.0.2.0/24"), "{on_disk}");
+        let ranges = rbgp_json(&self.grpc_addr, &["--json", "dynamic-neighbor", "list"]);
+        assert_eq!(ranges.as_array().map(Vec::len), Some(0), "{ranges}");
+    }
+
     /// Edit a restart-required field in the config file and reload: the
     /// daemon accepts the file and keeps running the old value.
     fn accept_edit_that_waits_for_a_restart(&self, daemon: &Daemon) {

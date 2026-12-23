@@ -807,8 +807,10 @@ whenever they are present, even unchanged. External-input no-ops still return
 remains safe and committable because it stages only the FIB table set.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
-example `hold_time`, `max_prefixes`, policy-chain refs, or ORF receive), run
-`config plan`, then apply with the returned token. The transaction stages the
+example `hold_time`, `max_prefixes`, or ORF receive), run
+`config plan`, then apply with the returned token. A change of a neighbor's own
+import or export chain is refused in a transaction: use SIGHUP, or change the
+policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched; it then reconfigures that peer using the
 same delete/re-add semantics as SIGHUP and rolls back if apply or publication
@@ -832,7 +834,9 @@ Peer-group/session reshape transactions can also rebuild affected sessions
 static neighbors are reconfigured in place with captured prior peer configs and
 rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
-re-accept under the committed config on reconnect (ADR-0086). Mixed-family
+re-accept under the committed config on reconnect (ADR-0086). Until a
+transaction is published, the daemon drops connections that would create a new
+dynamic peer; the peer connects again later. Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
 effective impact, and unsupported sections are rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor
@@ -4545,6 +4549,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `reload generation left runtime state uncertain; fencing` | ERROR | Generation-route compensation could not be proved; the daemon recovery-fences |
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
 | `GR restart marker` | INFO | Restart marker written or read |
+| `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
 | `max prefix exceeded` | WARN | Peer exceeded its aggregate max-prefix bound and the session closes with Cease. Per-family variants: `per-family max prefix exceeded`, `pre-policy received max prefix exceeded` and `per-prefix Add-Path receive limit exceeded`, each with `afi`/`safi` |
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down; the `error` field carries `max-prefix limit exceeded: …`. The `explicit enable required` variant means no automatic restart is configured |

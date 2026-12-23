@@ -115,6 +115,7 @@ mod tests {
         ]);
         assert_eq!(table.providers(1), Some([0, 2, 3, 4].as_slice()));
         assert_eq!(table.providers(5), Some([].as_slice()));
+        assert_eq!(table.authorized(5, 3), ProviderAuth::NotProviderPlus);
         assert_eq!(table.providers(6), None);
     }
 

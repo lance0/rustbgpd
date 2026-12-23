@@ -401,6 +401,32 @@ mod tests {
             ),
             None
         );
+        // Trailing empty segments do not hide a non-empty origin segment.
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSequence(vec![65002]),
+                        AsPathSegment::AsSet(vec![65004]),
+                        AsPathSegment::AsSequence(vec![]),
+                    ],
+                }),
+                Some(OWN_AS)
+            ),
+            None
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSequence(vec![]),
+                        AsPathSegment::AsSequence(vec![65002, 65003]),
+                    ],
+                }),
+                Some(OWN_AS)
+            ),
+            Some(65003)
+        );
     }
 
     #[test]

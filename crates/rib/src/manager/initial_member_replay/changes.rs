@@ -12,6 +12,7 @@ use super::{PacedFallbackCause, Phase, RibManager, registration_page_rows};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::manager::distribution::OutboundCommitBatch;
+use crate::manager::outbound_prefix_limits::OutboundPrefixLimits;
 use crate::manager::selection_deferral::retained_route_bytes;
 use crate::manager::update_groups::{GroupDelta, GroupStageOutput};
 use crate::outbound_credit::OutboundOperation;
@@ -317,8 +318,12 @@ impl RibManager {
     ) {
         // A peer with an outbound prefix limit installed mid-replay drains one
         // entry per turn so withdrawals do not free quota ahead of earlier
-        // announcements in the same batch.
-        let limit = if self.outbound_prefix_limits.contains_key(&peer) {
+        // announcements in the same batch. A removed one withholds nothing.
+        let limit = if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .is_some_and(OutboundPrefixLimits::configured)
+        {
             1
         } else {
             registration_page_rows()

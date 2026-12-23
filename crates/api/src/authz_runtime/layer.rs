@@ -10,26 +10,43 @@ use tonic::codegen::http;
 use tower::{Layer, Service};
 
 use crate::audit::GrpcAuditHandle;
+use crate::health_probe::DaemonGate;
 
 use super::context::GrpcAuthAuditContext;
 use super::decision::{
-    GrpcAuthAuditLookup, audit_lookup_for_path, audit_result_for_response, record_audit_decision,
-    records_config_principal,
+    GrpcAuthAuditLookup, audit_lookup_for_path, audit_result_for_response,
+    needs_configured_neighbors, record_audit_decision, records_config_principal,
 };
 
 /// Tower layer that records ADR-0064 runtime decisions and enforces
-/// the listener's method-tier ceiling.
+/// the listener's method-tier ceiling. With a startup gate it also refuses
+/// changes that need the configured neighbors until those are registered.
 #[derive(Clone)]
 pub struct GrpcAuthzLayer {
     context: GrpcAuthAuditContext,
     metrics: BgpMetrics,
+    startup_gate: Option<DaemonGate>,
 }
 
 impl GrpcAuthzLayer {
     /// Create a new authorization/audit layer for one listener.
     #[must_use]
     pub fn new(context: GrpcAuthAuditContext, metrics: BgpMetrics) -> Self {
-        Self { context, metrics }
+        Self {
+            context,
+            metrics,
+            startup_gate: None,
+        }
+    }
+
+    /// Refuse, with `UNAVAILABLE`, every change that needs the configured
+    /// neighbors while `gate` says they are not registered yet. Such a change
+    /// would be saved without reaching them: registration installs settings
+    /// resolved when the daemon started.
+    #[must_use]
+    pub(crate) fn with_startup_gate(mut self, gate: DaemonGate) -> Self {
+        self.startup_gate = Some(gate);
+        self
     }
 }
 
@@ -41,6 +58,7 @@ impl<S> Layer<S> for GrpcAuthzLayer {
             inner,
             context: self.context.clone(),
             metrics: self.metrics.clone(),
+            startup_gate: self.startup_gate.clone(),
         }
     }
 }
@@ -51,6 +69,40 @@ pub struct GrpcAuthzService<S> {
     inner: S,
     context: GrpcAuthAuditContext,
     metrics: BgpMetrics,
+    startup_gate: Option<DaemonGate>,
+}
+
+impl<S> GrpcAuthzService<S> {
+    /// The audited answer to a change that arrived before the configured
+    /// neighbors were registered, or `None` when the call may proceed.
+    fn startup_refusal(
+        &self,
+        path: &str,
+        lookup: &GrpcAuthAuditLookup,
+        principal: &str,
+    ) -> Option<http::Response<Body>> {
+        let pending = self
+            .startup_gate
+            .as_ref()
+            .is_some_and(DaemonGate::initial_roster_pending);
+        if !pending || !lookup.method.is_some_and(needs_configured_neighbors) {
+            return None;
+        }
+        let response = Status::unavailable(
+            "the configured neighbors are not registered yet; nothing was changed, retry",
+        )
+        .into_http::<Body>();
+        record_audit_decision(
+            path,
+            lookup,
+            &self.context,
+            principal,
+            &self.metrics,
+            audit_result_for_response(&response),
+            None,
+        );
+        Some(response)
+    }
 }
 
 /// One decision per admitted call, even if the transport drops the response
@@ -152,6 +204,9 @@ where
             let response = denial
                 .status(principal.as_ref(), decision.tier, &path)
                 .into_http::<Body>();
+            return Box::pin(async move { Ok(response) });
+        }
+        if let Some(response) = self.startup_refusal(&path, &lookup, principal.as_ref()) {
             return Box::pin(async move { Ok(response) });
         }
         let role = self

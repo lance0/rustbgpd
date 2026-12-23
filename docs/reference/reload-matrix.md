@@ -401,7 +401,8 @@ A refused configuration transaction, a commit-confirm abort or a timeout
 can restore a different session. After a successful rollback, rustbgpd
 also requests a restart for a neighbor stopped by the trial limit if the
 reported count fits the restored settings. This includes a change from
-`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+`warning` to `shutdown`. Every count fits a restored `warning` or `block`
+action, which stops no session. A dynamic neighbor must reconnect under the
 restored range. One that exceeds the trial limit while the rollback is
 already resetting its session can stay stopped until you enable it. An
 interface-only neighbor with no address waits for its next binding. After
@@ -737,7 +738,11 @@ inbound prefix limits, local GR helper timers, and export next-hop/private-AS
 knobs. SIGHUP captures each member's live prior for generation compensation;
 a lost acknowledgement or uncertain restoration fences the reload. Inheritance
 uses the group that accepted the dynamic member, and preserves its session
-identity, interface, learned ASN and administrative state.
+identity, interface, learned ASN and administrative state. A member that is
+held down takes such a SIGHUP edit too: it reports the new settings, but the
+hold time of its last session until it reconnects. While that hold time
+differs from the group's, the import policy and any prefix limits changed with
+it wait for the reconnect.
 
 If the group changes settings that require a new session, an accepted dynamic
 member keeps its running import and export policies and their dataset contents

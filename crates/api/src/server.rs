@@ -78,6 +78,13 @@ use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
 const MAX_CONCURRENT_GRPC_TLS_HANDSHAKES: usize = 64;
 const GRPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const GRPC_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// HTTP/2 PING cadence on a TCP connection that sends no request data.
+/// Without it, a client that vanishes without closing its connection keeps
+/// its `WatchEvents` and gNMI `Subscribe` slots until the kernel gives up on
+/// the socket, which never happens on an idle one.
+const GRPC_TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for the PONG before ending every RPC on the connection.
+const GRPC_TCP_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Test-only fault injection for daemon supervision tests; never set this in
 /// production. A positive integer `N` shuts down each gRPC TCP listening
@@ -320,6 +327,26 @@ fn tls_handshake_failure_reason(error: &std::io::Error) -> GrpcTlsHandshakeFailu
         },
         Some(_) => Reason::TlsError,
         None => Reason::IoError,
+    }
+}
+
+/// Turn one accepted socket into a gRPC transport, after the TLS handshake if
+/// the listener has one.
+async fn admit_tcp(
+    stream: tokio::net::TcpStream,
+    tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
+    metrics: &BgpMetrics,
+    warning_seconds: u32,
+) -> Option<RustbgpdTcpStream> {
+    // tonic applies its `tcp_nodelay` setting only to sockets it accepts
+    // itself. Otherwise the last small write of a response waits for the
+    // client's delayed ACK, about 40 ms.
+    if let Err(error) = stream.set_nodelay(true) {
+        warn!(%error, "failed to set TCP_NODELAY on an accepted gRPC connection");
+    }
+    match tls {
+        Some(tls) => accept_tls(stream, tls, metrics, warning_seconds).await,
+        None => Some(RustbgpdTcpStream::new(stream)),
     }
 }
 
@@ -2117,8 +2144,10 @@ async fn run_tcp_listener(
     let audit_context =
         audit_context.with_dynamic_bearer(credential_store.clone(), credential_index);
     let interceptor = AuthInterceptor::new(credential_store.clone(), credential_index);
-    let builder = grpc_server();
-    let mut builder = builder.layer(GrpcAuthzLayer::new(audit_context, metrics.clone()));
+    let builder = grpc_tcp_server();
+    let mut builder = builder.layer(
+        GrpcAuthzLayer::new(audit_context, metrics.clone()).with_startup_gate(daemon_gate.clone()),
+    );
     let handshake_metrics = metrics.clone();
     let unusable_after = resolve_test_grpc_tcp_listener_unusable_after();
     let listener_fd = std::os::fd::AsRawFd::as_raw_fd(&tcp_listener);
@@ -2147,13 +2176,10 @@ async fn run_tcp_listener(
                 Ok(stream) => stream,
                 Err(error) => return Some(Err(error)),
             };
-            if let Some(tls) = generation.listener(credential_index).tls.clone() {
-                accept_tls(stream, tls, &metrics, tls_expiry_warning_seconds)
-                    .await
-                    .map(Ok)
-            } else {
-                Some(Ok(RustbgpdTcpStream::new(stream)))
-            }
+            let tls = generation.listener(credential_index).tls.clone();
+            admit_tcp(stream, tls, &metrics, tls_expiry_warning_seconds)
+                .await
+                .map(Ok)
         }
     });
     let incoming = bounded_handshakes(incoming);
@@ -2627,7 +2653,10 @@ async fn run_uds_listener(
 
     let (accept_ended_tx, accept_ended_rx) = oneshot::channel();
     let serve = grpc_server()
-        .layer(GrpcAuthzLayer::new(audit_context, metrics.clone()))
+        .layer(
+            GrpcAuthzLayer::new(audit_context, metrics.clone())
+                .with_startup_gate(daemon_gate.clone()),
+        )
         .add_routes(routes.routes())
         .serve_with_incoming_shutdown(
             report_accept_end(
@@ -3141,6 +3170,15 @@ fn accept_end_drain_expired(listener: &str) -> String {
 /// Shared by all RPCs on the connection; no reserved unary capacity.
 pub(crate) fn grpc_server() -> Server {
     Server::builder().max_concurrent_streams(128)
+}
+
+/// [`grpc_server`] plus HTTP/2 keepalive, for TCP listeners only. The kernel
+/// closes a Unix socket when its client dies, and a PING there would cut off
+/// a client that is only suspended.
+pub(crate) fn grpc_tcp_server() -> Server {
+    grpc_server()
+        .http2_keepalive_interval(Some(GRPC_TCP_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_TCP_KEEPALIVE_TIMEOUT))
 }
 
 pub(crate) async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
@@ -4384,6 +4422,36 @@ mod tests {
                 tls_handshake_failure_reason(&std::io::Error::other("arbitrary transport error")),
                 Reason::IoError
             );
+        }
+
+        #[tokio::test]
+        async fn accepted_plain_and_tls_sockets_have_tcp_nodelay() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ca_cert, issuer) = ca("trusted CA");
+            let tls = server_config(&ca_cert, &issuer);
+            let identity = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth, None);
+            let mut roots = RootCertStore::empty();
+            roots.add(ca_cert.der().clone()).unwrap();
+            let config = client_config(roots, Some(&identity), &rustls::version::TLS13);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let metrics = BgpMetrics::new();
+
+            let (plain_client, accepted) =
+                tokio::join!(TcpStream::connect(addr), listener.accept());
+            let _plain_client = plain_client.unwrap();
+            let stream = accepted.unwrap().0;
+            // The kernel default, so the assertions below see our setting.
+            assert!(!stream.nodelay().unwrap());
+            let plain = admit_tcp(stream, None, &metrics, 0).await.unwrap();
+            assert!(plain.nodelay().unwrap());
+
+            let (tls_client, encrypted) = tokio::join!(connect(addr, config), async {
+                let stream = listener.accept().await.unwrap().0;
+                admit_tcp(stream, Some(tls), &metrics, 0).await
+            });
+            let _tls_client = tls_client.unwrap();
+            assert!(encrypted.unwrap().nodelay().unwrap());
         }
 
         #[tokio::test]
