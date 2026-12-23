@@ -753,6 +753,11 @@ the roadmap:
   role enforcement, management-network controls, client deadlines, and the
   documented `grpc_authz` / stream metrics
   to detect or constrain accepted-client abuse in v1.
+  TCP clients have 10 seconds to send the full 24-byte HTTP/2 preface,
+  starting at accept for plain TCP or after the TLS handshake. Sending
+  part of the preface does not extend the deadline. On timeout the daemon
+  closes the connection without a gRPC status and logs at debug level.
+  Unix sockets have no preface deadline.
   On TCP listeners the daemon sends an HTTP/2 PING after 30 seconds without
   request data and ends every RPC on the connection if the client does not
   answer within 20 seconds, so a client that vanished frees its streams.
