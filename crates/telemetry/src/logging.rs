@@ -13,6 +13,8 @@ use tracing_subscriber::layer::{Context, Filter, Layer, SubscriberExt as _};
 use tracing_subscriber::registry::{LookupSpan, Registry};
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+use crate::log_writer::{LOG_QUEUE, QueuedLine, STDERR_QUEUE, write_stderr};
+
 /// Configured per-peer levels, keyed by a session span's peer key: its
 /// `peer` field when recorded (an interface-only neighbor's
 /// `interface:<name>`), else its `peer_addr`.
@@ -415,13 +417,18 @@ impl<W: std::io::Write> std::io::Write for Prefixed<W> {
 /// [`reload_per_peer_levels`] replaces them at runtime (SIGHUP), and spans
 /// that already exist follow. The `RUST_LOG` filter is fixed at startup.
 ///
+/// Lines go to stdout through a bounded queue and one writer thread, so a
+/// thread that logs never waits for the reader. Call
+/// [`flush_logs`](crate::flush_logs) before the process exits.
+///
 /// # Errors
 ///
-/// Returns a [`LoggingError`] if a per-peer level does not parse or the
+/// Returns a [`LoggingError`] if a per-peer level does not parse, the
 /// global subscriber has already been set (e.g., called twice or a test
-/// already installed one). An unparseable `RUST_LOG` directive is not an
-/// error: it is dropped, the valid directives are kept, and one warning
-/// line naming it and its parse error is printed to stderr.
+/// already installed one), or a writer thread cannot start. An unparseable
+/// `RUST_LOG` directive is not an error: it is dropped, the valid directives
+/// are kept, and one warning line naming it and its parse error is printed to
+/// stderr.
 pub fn init_logging(peer_levels: &[(String, String)], json: bool) -> Result<(), LoggingError> {
     let peers = Arc::new(RwLock::new(PeerLevels::parse(peer_levels)?));
     let (env, report) = build_filter(rust_log_env().as_deref());
@@ -431,13 +438,18 @@ pub fn init_logging(peer_levels: &[(String, String)], json: bool) -> Result<(), 
     if let Some(report) = report {
         eprintln!("warning: {report}");
     }
+    // The report of dropped lines must show under any `RUST_LOG`.
+    let env = env.add_directive(
+        "rustbgpd_telemetry::log_writer=warn"
+            .parse::<Directive>()
+            .map_err(|e| LoggingError::InvalidDirective(e.to_string()))?,
+    );
     let ansi = std::io::stdout().is_terminal();
+    let writer = || QueuedLine::new(&LOG_QUEUE);
     let output = if stdout_is_journal() {
-        // The lock keeps the prefix and its record together.
-        let stdout = || std::io::stdout().lock();
-        output_layer(json, ansi, JournalPrefix(stdout), env, Arc::clone(&peers))
+        output_layer(json, ansi, JournalPrefix(writer), env, Arc::clone(&peers))
     } else {
-        output_layer(json, ansi, std::io::stdout, env, Arc::clone(&peers))
+        output_layer(json, ansi, writer, env, Arc::clone(&peers))
     };
     tracing_subscriber::registry()
         .with(output)
@@ -447,6 +459,14 @@ pub fn init_logging(peer_levels: &[(String, String)], json: bool) -> Result<(), 
     // double-init never replaces the live map. `set` failing means
     // init_logging ran twice: the first map stays authoritative.
     let _ = PEER_LEVELS.set(peers);
+    std::thread::Builder::new()
+        .name("log-writer".to_owned())
+        .spawn(|| LOG_QUEUE.write_to(std::io::stdout()))
+        .map_err(LoggingError::WriterThread)?;
+    std::thread::Builder::new()
+        .name("stderr-writer".to_owned())
+        .spawn(|| STDERR_QUEUE.write_to(std::io::stderr()))
+        .map_err(LoggingError::WriterThread)?;
     Ok(())
 }
 
@@ -467,7 +487,8 @@ pub fn reload_per_peer_levels(peer_levels: &[(String, String)]) -> Result<(), Lo
     // Also on stderr: the `warn` passes through the filter being reported
     // on, so a `RUST_LOG=error` base would hide it.
     if let (_, Some(report)) = build_filter(rust_log_env().as_deref()) {
-        eprintln!("warning: {report}");
+        // The daemon is routing by now: never wait for stderr's reader.
+        write_stderr(format!("warning: {report}\n"));
         tracing::warn!("{report}");
     }
     let Some(live) = PEER_LEVELS.get() else {
@@ -496,6 +517,9 @@ pub enum LoggingError {
     /// A per-peer log level was malformed.
     #[error("invalid per-peer log level: {0}")]
     InvalidDirective(String),
+    /// The thread that writes the log lines did not start.
+    #[error("log writer thread did not start: {0}")]
+    WriterThread(std::io::Error),
 }
 
 /// Minimum spacing between the lines of one [`LogThrottle`], so the log
