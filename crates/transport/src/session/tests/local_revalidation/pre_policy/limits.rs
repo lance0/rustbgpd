@@ -955,6 +955,10 @@ fn most_paths<'a>(keys: impl IntoIterator<Item = &'a Key>) -> usize {
 }
 
 /// The peer, the RIB and the peer manager around one session.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent settings of one random history"
+)]
 struct World {
     f: Fixture,
     rng: Rng,
@@ -995,7 +999,7 @@ impl World {
         let mut rng = Rng(seed + 1);
         // The rest of the seed picks the limits.
         let (add_path, refresh) = (seed % 2 == 1, seed / 24 % 3 == 1);
-        let families = 1 + u32::from(seed / 216 % 2 == 0);
+        let families = 1 + u32::from((seed / 216).is_multiple_of(2));
         let rules = Rules::draw(&mut rng, 1);
         let table = random_vrps(&mut rng);
         let mut f = fixture_with(vrps(table.clone()), rules.chain(), |config| {

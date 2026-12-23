@@ -408,13 +408,14 @@ impl ValidationRetention {
     }
 
     /// Whether every route the rule covers is represented.
+    #[cfg(test)]
     pub(super) fn is_complete(&self) -> bool {
         self.coverage == [Coverage::Complete; 2]
     }
 
-    /// Whether a family lacks only routes a received-prefix or path limit
-    /// withheld. All others are kept, accepted or not, so import policy can
-    /// run over them again.
+    /// Whether a family lacks only routes a received-prefix limit, or the path
+    /// limit together with one, withheld. All others are kept, accepted or not,
+    /// so import policy can run over them again.
     fn lacks_only_withheld(&self, afi: Afi) -> bool {
         let family = family_index(afi);
         self.coverage[family] == Coverage::Partial(PrePolicyGap::LimitWithheld)
