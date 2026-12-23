@@ -2910,6 +2910,49 @@ async fn refused_limit_after_policy_effects_unwinds_or_fences() {
     }
 }
 
+/// A restored import policy resets the session of a peer that can no longer
+/// send its routes again. The reload's error names that peer.
+#[tokio::test]
+async fn a_rollback_that_resets_a_session_names_it() {
+    let fixture = RsFixture::new();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let counters = Arc::clone(&harness.counters[&"10.0.0.9".parse::<IpAddr>().unwrap()]);
+    let restore = Arc::clone(&counters);
+    *counters.on_refresh.lock().unwrap() = Some(Box::new(move |reply| {
+        let _ = reply.send(Ok(()));
+        restore
+            .refresh_failures
+            .lock()
+            .unwrap()
+            .push_back(rustbgpd_transport::PeerCommandError::RouteRefreshUnsupported);
+    }));
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(key("10.0.0.2".parse().unwrap()), 0);
+    fixture.write_toml(
+        &fixture
+            .base_toml()
+            .replace("hold_time = 90", "hold_time = 60")
+            .replace(
+                "hold_time = 180",
+                "hold_time = 180\nimport_policy_chain = [\"members-out\"]",
+            ),
+    );
+    let outcome = harness.apply(&fixture.load()).await;
+    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(
+        error.contains(
+            "prior generation restored; reset 1 session(s) that did not negotiate Route Refresh"
+        ) && error.ends_with("10.0.0.9"),
+        "{error}"
+    );
+    harness.shutdown().await;
+}
+
 #[tokio::test]
 async fn hot_update_refresh_ack_loss_after_knob_ack_still_applies() {
     let fixture = RsFixture::new();

@@ -3525,7 +3525,6 @@ without the setting, and a peer that cannot do one refuses the change.
 | The peer's own refresh is running | When it ends |
 | A prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
-| A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
 `rbgp rib received PEER --pre-policy` shows the state of each family with the
 reason and the command that completes it; see the
@@ -3546,7 +3545,9 @@ memory until the session frees them in batches. Including those routes, a
 family can hold up to twice its peak live route count.
 
 Turning the setting on or off by reload does not reset the session. Turning it
-off frees the kept routes, after any re-evaluation still under way. With
+off frees the kept routes, after any re-evaluation still under way. This is the
+last change the reload makes to the neighbors: if an earlier one fails and the
+reload is rolled back, the kept routes stay as they were. With
 `[rpki] local_revalidation` the session goes on keeping what
 [that setting](#local-re-evaluation-rfc-9324) needs.
 
