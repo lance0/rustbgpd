@@ -648,3 +648,73 @@ async fn a_waiting_hold_follows_a_later_edit() {
     }
     assert!(wrong.is_empty(), "{wrong:?}");
 }
+
+/// A trial that set `admin_down` is undone. An operator's disable stays,
+/// whether it came before the trial or during it, and wherever the binding is.
+#[tokio::test]
+async fn an_undone_admin_down_change_keeps_a_ports_disable() {
+    let up = limit(100, "shutdown");
+    let down = config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 100\nadmin_down = true\n",
+    ));
+    let lose = snapshot(true, &[("swp1", 7, false)]);
+    let mut wrong = Vec::new();
+    for (before, during) in [
+        (None, None),
+        (None, Some(false)),
+        (Some(false), None),
+        (Some(false), Some(true)),
+    ] {
+        for unbound in ["never", "at the start", "at the undo", "throughout"] {
+            // An operator command needs a binding.
+            if unbound == "throughout" && during.is_some() {
+                continue;
+            }
+            let mut h = harness(&[], &[("swp1", 7, true)]);
+            h.reload(up.clone()).await;
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            let peer = swp1_key(2);
+            if before.is_some() {
+                disable(&mut h, &peer).await;
+            }
+            if matches!(unbound, "at the start" | "throughout") {
+                h.links_changed(lose.clone());
+                h.reconcile().await;
+            }
+            let trial = begin(&mut h, down.clone()).await;
+            if unbound == "at the start" {
+                h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+                h.bind("swp1", Some(endpoint(2, 7))).await;
+            }
+            if unbound != "throughout" {
+                assert!(!h.mgr.peers[&peer].enabled);
+            }
+            match during {
+                Some(false) => disable(&mut h, &peer).await,
+                Some(true) => {
+                    let (reply, result) = oneshot::channel();
+                    let peer = peer.clone();
+                    let command = PeerManagerCommand::EnablePeer { peer, reply };
+                    let _ = Box::pin(h.mgr.dispatch_command(command)).await;
+                    result.await.unwrap().unwrap();
+                }
+                None => {}
+            }
+            if unbound == "at the undo" {
+                h.links_changed(lose.clone());
+                h.reconcile().await;
+            }
+            undo(&mut h, up.clone(), trial).await;
+            if h.mgr.unnumbered_bound_peer("swp1").is_none() {
+                h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+                h.bind("swp1", Some(endpoint(2, 7))).await;
+            }
+            let expected = during.or(before).unwrap_or(true);
+            if h.mgr.peers[&peer].enabled != expected {
+                wrong.push((before, during, unbound));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

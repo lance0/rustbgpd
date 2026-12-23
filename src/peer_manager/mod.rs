@@ -4009,8 +4009,10 @@ impl PeerManager {
         self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
         self.retention.admission_dirty = true;
-        if scope == TransactionConfigScope::Full {
-            self.begin_limit_trial();
+        match scope {
+            TransactionConfigScope::Full => self.begin_limit_trial(),
+            TransactionConfigScope::FullRestore => self.note_trial_undo(true),
+            TransactionConfigScope::FibTablesOnly => {}
         }
         self.config_snapshot_staged = true;
         // A stage whose caller went away is superseded, not finished.
@@ -4027,6 +4029,7 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
+        self.note_trial_undo(false);
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);

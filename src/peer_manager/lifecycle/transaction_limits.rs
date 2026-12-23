@@ -47,7 +47,7 @@ enum Incident {
     /// or a second shutdown on the same session.
     Excluded,
     /// Excluded, and an operator disabled it. A stop reported later is not
-    /// owed a timed restart either.
+    /// owed a timed restart either, and the rollback keeps the disable.
     Disabled,
 }
 
@@ -55,10 +55,18 @@ pub(in crate::peer_manager) struct LimitTrial {
     receipt: Receipt,
     first_session: u64,
     incidents: BTreeMap<Owner, Incident>,
+    /// The rollback of the trial is staged or committed.
+    undoing: bool,
     /// The priors of the neighbors the trial deleted, for whichever undo adds
     /// them back. An abort or expiry adds them from the configuration, which
     /// has no operator state and no holds.
     deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
+}
+
+impl LimitTrial {
+    fn disabled(&self, owner: &Owner) -> bool {
+        matches!(self.incidents.get(owner), Some(Incident::Disabled))
+    }
 }
 
 impl PeerManager {
@@ -80,22 +88,23 @@ impl PeerManager {
             latch.restart_owed &= latch.deadline.is_some();
         }
         self.limit_trial = self.configured_owners.pending_receipt().map(|receipt| {
+            let disabled = self.peers.iter().filter(|(_, peer)| !peer.enabled);
+            let disabled = disabled.map(|(peer, _)| {
+                let incident = if self.max_prefix_latches.contains_key(peer) {
+                    Incident::Excluded
+                } else {
+                    Incident::Disabled
+                };
+                (self.trial_owner(peer), incident)
+            });
+            let unbound = self
+                .operator_disabled_unbound_ports()
+                .map(|name| (Owner::Port(name.to_owned()), Incident::Disabled));
             Box::new(LimitTrial {
                 receipt,
                 first_session: self.next_session_id,
-                incidents: self
-                    .peers
-                    .iter()
-                    .filter(|(_, peer)| !peer.enabled)
-                    .map(|(peer, _)| {
-                        let incident = if self.max_prefix_latches.contains_key(peer) {
-                            Incident::Excluded
-                        } else {
-                            Incident::Disabled
-                        };
-                        (self.trial_owner(peer), incident)
-                    })
-                    .collect(),
+                incidents: disabled.chain(unbound).collect(),
+                undoing: false,
                 deleted: BTreeMap::new(),
             })
         });
@@ -165,12 +174,35 @@ impl PeerManager {
 
     /// Whether an operator disabled `peer` before the stop now reported.
     pub(in crate::peer_manager) fn trial_disabled(&self, peer: &PeerKey) -> bool {
-        self.limit_trial.as_ref().is_some_and(|trial| {
-            matches!(
-                trial.incidents.get(&self.trial_owner(peer)),
-                Some(Incident::Disabled)
-            )
-        })
+        self.limit_trial
+            .as_ref()
+            .is_some_and(|trial| trial.disabled(&self.trial_owner(peer)))
+    }
+
+    /// Note whether the rollback of the trial is staged.
+    pub(in crate::peer_manager) fn note_trial_undo(&mut self, undoing: bool) {
+        if let Some(trial) = &mut self.limit_trial {
+            trial.undoing = undoing;
+        }
+    }
+
+    /// Whether a rollback that clears the `admin_down` of `peer` leaves it
+    /// disabled: an operator had disabled it before the trial or since. A
+    /// neighbor `admin_down` before the trial counts as disabled too, but
+    /// then the rollback does not clear the key.
+    pub(in crate::peer_manager) fn undo_keeps_disabled(&self, peer: &PeerKey) -> bool {
+        self.undoing_trial()
+            .is_some_and(|trial| trial.disabled(&self.trial_owner(peer)))
+    }
+
+    /// [`Self::undo_keeps_disabled`] for the interface-only neighbor on `name`.
+    pub(in crate::peer_manager) fn undo_keeps_port_disabled(&self, name: &str) -> bool {
+        self.undoing_trial()
+            .is_some_and(|trial| trial.disabled(&Owner::Port(name.to_owned())))
+    }
+
+    fn undoing_trial(&self) -> Option<&LimitTrial> {
+        self.limit_trial.as_deref().filter(|trial| trial.undoing)
     }
 
     pub(in crate::peer_manager) fn note_trial_breach(
