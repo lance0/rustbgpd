@@ -341,6 +341,57 @@ fn with_hold_time(mut config: Config, seconds: u16) -> Config {
     config
 }
 
+/// The count fits the restored limit, so a successful abort would request
+/// its own restart if the stop were still there. A failed one must not put
+/// back the disabled state it captured before the timer fired.
+async fn restart_during_abort(publish: bool) {
+    let before = with_timer(limited(2, "shutdown"), 40);
+    let next = with_timer(limited(1, "shutdown"), 40);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    Box::pin(breach(&daemon.peers)).await;
+    let mut events = subscribe_session_events(&daemon.peers).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        let event =
+            wait_for_session_event(&mut events, SessionLifecycleEventType::PeerEnabled).await;
+        assert_eq!(event.peer, SOURCE);
+        tokio::time::resume();
+        publish
+    });
+    let result = with_save(abort, save).await;
+    if publish {
+        assert!(!result.unwrap().human_text.contains("restart requested"));
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Lifecycle(event) = event.as_ref() {
+                assert_ne!(event.event_type, SessionLifecycleEventType::PeerEnabled);
+            }
+        }
+    } else {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("refused by the test"), "{error}");
+    }
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(if publish { 2 } else { 1 }));
+    assert!(info.enabled, "{:?}", info.admin_down_reason);
+    assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn a_trial_stop_restarts_once_during_abort() {
+    Box::pin(restart_during_abort(true)).await;
+    Box::pin(restart_during_abort(false)).await;
+}
+
 /// The restore requests no restart, but the stop follows the restored timer.
 async fn abort_keeps_the_stop(daemon: &mut Daemon) -> Option<u64> {
     let response = Box::pin(daemon.abort("limit")).await.unwrap();

@@ -1546,6 +1546,47 @@ fn random_histories_leave_every_neighbor_as_documented() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
+/// Three routes exceed both limits. Ten seconds into the stop the same
+/// interval leaves 30 seconds, even when the undo replaces the session.
+#[test]
+fn a_trial_stop_keeps_its_deadline() {
+    for name in ["a", PORT] {
+        let edit = |field, confirm| {
+            Step::Change(Change {
+                kind: Kind::Transaction,
+                edits: vec![(name, field)],
+                fails: None,
+                confirm,
+                busy: None,
+                during: None,
+                unsaved: Vec::new(),
+            })
+        };
+        for (end, operator) in [
+            (End::Confirm, None),
+            (End::Expire, None),
+            (End::Abort, None),
+            (End::Abort, Some(Event::Disable)),
+            (End::Abort, Some(Event::Enable)),
+        ] {
+            let mut steps = vec![
+                edit(Field::Restart(Some(40)), false),
+                edit(Field::Limit(Some(1)), true),
+            ];
+            if end == End::Expire {
+                steps.push(Step::Pass(CONFIRM - 10));
+            }
+            steps.push(Step::Event((name, Event::Connect(3))));
+            if end != End::Expire {
+                steps.push(Step::Pass(10));
+            }
+            steps.extend(operator.map(|event| Step::Event((name, event))));
+            steps.extend([Step::End(end, None), Step::Pass(29), Step::Pass(1)]);
+            assert_eq!(walk(&steps, true, SETTLE), Ok(()), "{steps:?}");
+        }
+    }
+}
+
 /// `admin_down` set and cleared again after an operator's disable enables the
 /// neighbor, but not one without an address.
 #[test]
