@@ -539,7 +539,8 @@ snapshot token, so peers flapping, dynamic peers arriving or expiring, or an
 operator disabling a neighbor inside the window cannot make the rollback fail.
 A dynamic peer connected at the address of a static neighbor that the rollback
 puts back is disconnected, its routes go, and the static neighbor takes over,
-disabled or drained if the operator had set that on the dynamic peer.
+disabled or drained if the operator had set that on the dynamic peer. Such a
+disable also ends a restart countdown saved when the neighbor was deleted.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and resets each Established session whose

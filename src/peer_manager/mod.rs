@@ -850,6 +850,8 @@ struct ManagedPeerState {
     description: String,
     peer_group: Option<String>,
     enabled: bool,
+    /// An explicit disable is in force, whatever latch the peer has as well.
+    operator_disabled: bool,
     /// Config-owned administrative-down state the peer was added or last
     /// reloaded with. Reload compares it with the candidate: only a change
     /// overrides the runtime `enabled` toggle.

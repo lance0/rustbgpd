@@ -1177,6 +1177,7 @@ impl PeerManager {
                     if managed.is_some_and(|managed| !managed.is_dynamic) {
                         return Err(format!("peer {peer} to add is already managed"));
                     }
+                    self.refuse_over_disabled_member(peer)?;
                     resolved.add.push(resolve(peer)?);
                 }
                 ReloadPeerActionKind::Remove

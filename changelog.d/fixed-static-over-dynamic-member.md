@@ -5,4 +5,4 @@
   `[[dynamic_neighbors]]` range. The rollback ends the dynamic session and puts
   the static neighbor back. A reload or transaction that adds a static neighbor
   at the address of a connected dynamic peer now replaces that peer instead of
-  being refused.
+  being refused, unless an operator disabled it.

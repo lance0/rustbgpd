@@ -545,6 +545,23 @@ struct ReplacedMember {
     drained: bool,
 }
 
+impl ReplacedMember {
+    /// Apply it to the neighbor about to start as `config`. As on a neighbor
+    /// that is up, a disable also ends the countdown that would enable it.
+    fn carry_to(&self, config: &mut PeerManagerNeighborConfig, enabled: &mut bool) {
+        config.restore_graceful_shutdown |= self.drained;
+        if self.disabled {
+            *enabled = false;
+            if let Some(incidents) = &mut config.restore_deleted_incidents
+                && let Some(latch) = &mut incidents.max_prefix_latch
+            {
+                latch.deadline = None;
+                latch.restart_owed = false;
+            }
+        }
+    }
+}
+
 impl PreparedDelete {
     pub(super) fn peer(&self) -> &PeerKey {
         &self.peer
@@ -1904,11 +1921,16 @@ impl PeerManager {
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
         let peer_key = PeerKey::new(config.address, config.interface.clone());
+        // Undoing this add could not bring a disabled member back, and its
+        // router would connect again. Only an undo itself replaces one.
+        if config.restore_admin_enabled.is_none() {
+            self.refuse_over_disabled_member(&peer_key)
+                .map_err(PeerLifecycleError::Precondition)?;
+        }
         // First of all: neither the member's latches nor its presence may
         // stand in for the static neighbor's own below.
         if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
-            enabled &= !member.disabled;
-            config.restore_graceful_shutdown |= member.drained;
+            member.carry_to(&mut config, &mut enabled);
         }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
@@ -2253,6 +2275,7 @@ impl PeerManager {
                     description,
                     peer_group,
                     enabled,
+                    operator_disabled: false,
                     admin_down,
                     hold_time,
                     max_prefixes,
@@ -4067,6 +4090,18 @@ impl PeerManager {
         removed
     }
 
+    /// Refuse a new static neighbor at the address of a dynamic member that an
+    /// operator disabled.
+    pub(super) fn refuse_over_disabled_member(&self, peer: &PeerKey) -> Result<(), String> {
+        if (self.peers.get(peer)).is_some_and(|peer| peer.is_dynamic && peer.operator_disabled) {
+            return Err(format!(
+                "peer {peer} is a dynamic peer that an operator disabled; enable it first, then \
+                 add the static neighbor"
+            ));
+        }
+        Ok(())
+    }
+
     /// End the live dynamic member at `peer`, where a static neighbor is
     /// about to start: a static neighbor owns its address, so a connected
     /// member cannot refuse it, and a rollback in particular. The member goes
@@ -4080,10 +4115,9 @@ impl PeerManager {
         // The session may have reported its end already, and the member then
         // leaves by itself.
         self.drain_ready_session_notifications(Some(peer)).await;
-        let held = self.explicit_enable_hold(peer).is_some();
         let managed = self.peers.get(peer)?;
         let member = ReplacedMember {
-            disabled: !managed.enabled && !held,
+            disabled: managed.operator_disabled,
             drained: managed.advertise_graceful_shutdown,
         };
         let slot = managed.transport_config.rib_peer.clone();
@@ -4569,10 +4603,9 @@ impl PeerManager {
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
-        self.peers
-            .get_mut(&peer)
-            .expect("enable owns the peer")
-            .enabled = true;
+        let managed = self.peers.get_mut(&peer).expect("enable owns the peer");
+        managed.enabled = true;
+        managed.operator_disabled = false;
         self.publish_peer_admin_enabled_metric(&peer, true);
         if source == EnableSource::Operator {
             self.remove_max_prefix_latch(&peer);
@@ -4633,6 +4666,7 @@ impl PeerManager {
                 .get_mut(peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
             managed.enabled = false;
+            managed.operator_disabled = true;
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(peer, false);

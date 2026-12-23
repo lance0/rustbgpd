@@ -301,6 +301,7 @@ impl PeerManager {
                     description: resolved.label,
                     peer_group: resolved.peer_group,
                     enabled: true,
+                    operator_disabled: false,
                     hold_time: Some(hold_time),
                     max_prefixes,
                     max_prefix_restart_seconds: resolved.max_prefix_restart_seconds,

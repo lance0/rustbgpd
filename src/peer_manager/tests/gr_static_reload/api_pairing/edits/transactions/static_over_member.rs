@@ -347,3 +347,153 @@ async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
         daemon.stop();
     }
 }
+
+/// `SOURCE` as a member of a range whose group allows one route and restarts
+/// ten minutes after more.
+fn limited(mut config: Config) -> Config {
+    let group = config.peer_groups.get_mut("edge").unwrap();
+    group.max_prefixes = Some(1);
+    group.max_prefix_restart_seconds = std::num::NonZeroU32::new(600);
+    config
+}
+
+/// The member goes over its prefix limit.
+async fn exceed(peers: &mpsc::Sender<PeerManagerCommand>, router: &mut Client) {
+    for octet in [1, 2] {
+        router.send(&peer_update([10, octet, 0, 0], None)).await;
+    }
+    super::static_limit::latched(peers).await;
+}
+
+/// Undoing a new neighbor could not bring back the member it replaced. A
+/// member that an operator disabled, stopped by a limit as well or not, stays,
+/// and the change is refused.
+#[tokio::test]
+async fn a_new_neighbor_does_not_replace_a_disabled_member() {
+    for latched in [false, true] {
+        let refused = |error: &str| {
+            assert!(
+                error.contains("127.0.0.7") && error.contains("enable it first"),
+                "latched={latched}: {error}"
+            );
+        };
+        let (mut f, mut socket) = Box::pin(range_client(limited(range()))).await;
+        let peer = key(SOURCE);
+        if latched {
+            for octet in [1, 2] {
+                send_bgp_message(&mut socket, &peer_update([10, octet, 0, 0], None)).await;
+            }
+            while !f.mgr.max_prefix_latches.contains_key(&peer) {
+                let notice = f.mgr.session_notify_rx.recv().await.unwrap();
+                f.mgr.handle_session_notification(notice).await;
+            }
+        }
+        f.mgr.disable_peer(peer.clone(), None).await.unwrap();
+
+        let next = limited(range_and_static(""));
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        let datasets = PreparedDatasetGeneration::default();
+        let reload = f
+            .mgr
+            .apply_reload_generation(next.clone(), actions, datasets);
+        let ReloadGenerationOutcome::RejectedNoEffect(error) = Box::pin(reload).await else {
+            panic!("the reload replaces the member");
+        };
+        refused(&error);
+        let resolved = next.resolve_neighbor(&next.neighbors[0]).unwrap();
+        let added = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        let outcome = Box::pin(f.mgr.reconcile_peers(vec![added], vec![], vec![])).await;
+        refused(&outcome.failures[0].error);
+
+        let mut daemon = run(f);
+        let applied = daemon.apply(&next, "add", async { true }).await;
+        refused(&applied.unwrap_err().to_string());
+        let info = daemon.info().await;
+        assert!(info.is_dynamic && !info.enabled, "latched={latched}");
+        assert!(Client::connect(&daemon.peers).await.is_none());
+
+        Daemon::enable(daemon.peers.clone()).await;
+        daemon.commit(&next).await;
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled, "latched={latched}");
+        daemon.stop();
+    }
+}
+
+/// A limit that stopped only the member does not hold a new neighbor.
+#[tokio::test]
+async fn a_new_neighbor_replaces_a_member_stopped_by_its_limit() {
+    let (f, socket) = Box::pin(range_client(limited(range()))).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    drop(socket);
+    let mut router = Client::connect(&peers).await.unwrap();
+    exceed(&peers, &mut router).await;
+    daemon.commit(&limited(range_and_static(""))).await;
+    let info = daemon.info().await;
+    assert!(!info.is_dynamic && info.enabled);
+    assert!(Client::connect(&peers).await.is_some());
+    daemon.stop();
+}
+
+/// The operator disables the member that runs at the deleted neighbor's
+/// address, which a limit may have stopped first. The disable holds for the
+/// restored neighbor. A countdown saved with it does not end it.
+#[tokio::test]
+async fn a_disable_of_the_member_holds_for_the_restored_neighbor() {
+    for undo in [Undo::Abort, Undo::Expiry] {
+        // Which of the two its limit stopped, if any.
+        for (stopped, disabled) in [
+            ("none", true),
+            ("neighbor", false),
+            ("neighbor", true),
+            ("member", false),
+            ("member", true),
+        ] {
+            let context = format!("{undo:?}, stopped {stopped}, disabled {disabled}");
+            let before = limited(range_and_static("peer_group = \"edge\"\n"));
+            let (f, mut socket) = Box::pin(client(&before)).await;
+            let mut daemon = run(f);
+            let peers = daemon.peers.clone();
+            if stopped == "neighbor" {
+                for octet in [1, 2] {
+                    send_bgp_message(&mut socket, &peer_update([10, octet, 0, 0], None)).await;
+                }
+                super::static_limit::latched(&peers).await;
+            }
+            let member = async {
+                drop(socket);
+                let mut member = Client::connect(&peers).await.expect("the router connects");
+                if stopped == "member" {
+                    exceed(&peers, &mut member).await;
+                }
+                if disabled {
+                    Daemon::disable(peers.clone()).await;
+                }
+                member
+            };
+            let next = limited(range());
+            let _member = Box::pin(undone(&mut daemon, &next, undo, member)).await;
+            let info = daemon.info().await;
+            assert!(!info.is_dynamic, "{context}");
+            let held = disabled || stopped == "neighbor";
+            assert_eq!(info.enabled, !held, "{context}");
+            assert_eq!(
+                info.max_prefix_restart_remaining_millis.is_some(),
+                stopped == "neighbor" && !disabled,
+                "{context}"
+            );
+            if held {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(601)).await;
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                let info = daemon.info().await;
+                assert_eq!(info.enabled, !disabled, "{context}");
+                tokio::time::resume();
+            }
+            daemon.stop();
+        }
+    }
+}

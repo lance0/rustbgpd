@@ -681,6 +681,7 @@ fn insert_dialing_source_with_retry(
                 description: "dialing source".to_string(),
                 peer_group: None,
                 enabled: true,
+                operator_disabled: false,
                 hold_time,
                 max_prefixes: None,
                 max_prefix_restart_seconds: None,
