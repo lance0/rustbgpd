@@ -8,10 +8,11 @@
   `rbgp policy compare --direction import` compares an import policy before
   it is applied. The setting is off by default, outside the v1 inventory and
   applied without a session reset. Under `max_prefix_action = "block"`, a route
-  an accepted-prefix limit withholds is kept too, and accepted once there is
-  room. Under `"shutdown"`, the accepted-prefix limits allow for the previously
+  an accepted-prefix or path limit withholds is kept too, and accepted once
+  there is room. Under `"shutdown"`, these limits allow for the previously
   accepted routes until the kept routes have been evaluated again, for at most
-  five minutes. A route a received-prefix or path limit withholds is not kept.
+  five minutes. With a received-prefix limit, the routes that it or the path
+  limit withholds are not kept.
   The import policy of a peer without Route Refresh can change all the same;
   such routes stay missing until the limit is raised and the peer announces
   them again or its session resets. A kept route costs about 210 bytes besides

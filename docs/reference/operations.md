@@ -2197,7 +2197,9 @@ that bound, a denied path does not occupy a receive-cap slot; rejected-route
 diagnostics remain separately capacity-bounded. An existing ID can be
 replaced at the cap, and a withdrawal releases its slot. Under `"block"`, a
 net-new over-limit ID is withheld; recovery requires peer reannouncement or
-a session reset. Under `"shutdown"`, the peer receives Cease/1 and is latched
+a session reset. With `retain_pre_policy` and no received-prefix bound, the
+session keeps the withheld unicast ID and evaluates it again when its prefix
+has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
 off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
 Under `"warning"`, the excess is admitted and counted as a warning only
 below a hard ceiling of `max(receive_max, 1024)` path IDs per prefix; at the

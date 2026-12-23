@@ -90,7 +90,7 @@ impl Fixture {
     /// Run all queued re-evaluation, as the run loop would.
     async fn drain(&mut self) {
         loop {
-            self.session.settle_import_hold().await;
+            self.session.settle_import_replay().await;
             if !self.session.begin_retention_turn().0 {
                 return;
             }
@@ -206,25 +206,32 @@ async fn only_the_received_limit_leaves_the_family_partial_until_a_clean_refresh
     }
 }
 
+/// A path over the Add-Path receive limit is kept too, unless a received limit
+/// bounds the store.
 #[tokio::test]
-async fn an_add_path_beyond_the_receive_limit_leaves_the_family_partial() {
-    let mut f = retaining(|config| {
-        config.max_prefix_action = MaxPrefixAction::Block;
-        config.peer.paths_limit_receive_max = 1;
-    })
-    .await;
-    negotiate(&mut f.session, true, true);
-    for (path_id, expected) in [
-        (1, Coverage::Complete),
-        (2, Coverage::Partial(PrePolicyGap::LimitWithheld)),
-    ] {
-        f.session
-            .process_update(ipv4_announce(prefix(VALID), path_id, true))
-            .await;
-        assert_eq!(coverage(&f.session, Afi::Ipv4), expected, "path {path_id}");
+async fn an_add_path_beyond_the_receive_limit_is_a_gap_under_a_received_limit() {
+    for received in [None, Some(5)] {
+        let mut f = retaining(|config| {
+            config.max_prefix_action = MaxPrefixAction::Block;
+            config.max_prefixes_received_ipv4 = received;
+            config.peer.paths_limit_receive_max = 1;
+        })
+        .await;
+        negotiate(&mut f.session, true, true);
+        for path_id in [1, 2] {
+            f.session
+                .process_update(ipv4_announce(prefix(VALID), path_id, true))
+                .await;
+        }
+        assert_eq!(f.retained_path(VALID, 1), Some(true));
+        let (kept, expected) = if received.is_none() {
+            (Some(false), Coverage::Complete)
+        } else {
+            (None, Coverage::Partial(PrePolicyGap::LimitWithheld))
+        };
+        assert_eq!(f.retained_path(VALID, 2), kept);
+        assert_eq!(coverage(&f.session, Afi::Ipv4), expected);
     }
-    assert_eq!(f.retained_path(VALID, 1), Some(true));
-    assert_eq!(f.retained_path(VALID, 2), None);
 }
 
 /// Retention enabled on a live session asks for the enhanced refresh that
@@ -444,7 +451,7 @@ async fn switching_rules_keeps_input_but_not_unproved_completeness() {
     );
     assert_eq!(f.retained(VALID), Some(true));
     assert!(f.session.revalidation_pending(), "queued work survives");
-    assert_eq!(answer(&mut f), ImportRevalidation::Incomplete);
+    assert!(matches!(answer(&mut f), ImportRevalidation::Local { .. }));
     f.refresh_v4(&[VALID, INVALID]).await;
     f.session.begin_refresh_accounting(V6.0, V6.1);
     f.session.end_refresh_accounting(V6.0, V6.1);
@@ -785,6 +792,7 @@ fn stored(session: &PeerSession, family: usize) -> BTreeMap<Key, (u32, bool)> {
 async fn random_input_matches_a_reference_and_complete_means_exact() {
     let mut seen = HashMap::new();
     let mut replays = 0;
+    let mut late_replays = 0;
     let mut changed = 0;
     let mut dropped_denials = 0;
     let mut sweeping = 0;
@@ -995,16 +1003,36 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
                     let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
                     let whole = model.iter().all(|family| family.whole);
                     let covers = [0, 1].into_iter().all(|family| {
-                        let limited = Coverage::Partial(PrePolicyGap::LimitWithheld);
                         model[family].whole
                             || model[family].window.is_none()
-                                && coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]) == limited
+                                && matches!(
+                                    coverage(&f.session, [Afi::Ipv4, Afi::Ipv6][family]),
+                                    Coverage::Partial(
+                                        PrePolicyGap::LimitWithheld | PrePolicyGap::StartedLate
+                                    )
+                                )
                     });
                     assert_eq!(
                         matches!(answer, ImportRevalidation::Local { .. }),
                         covers,
                         "{context}: exactly what covers all accepted routes may be replayed"
                     );
+                    if covers && !whole {
+                        for (key, (_, verdict)) in model.iter().flat_map(|family| &family.standing)
+                        {
+                            let needed = match verdict {
+                                Verdict::Accepted => {
+                                    f.session.known_paths.contains(key)
+                                        || f.session.known_plain_prefixes.contains(&key.0)
+                                }
+                                Verdict::DeniedByValidation => limits == Limits::None,
+                                Verdict::Denied => false,
+                            };
+                            let kept = before.iter().any(|family| family.contains_key(key));
+                            assert!(kept || !needed, "{context}: {key:?} is not kept");
+                        }
+                        late_replays += 1;
+                    }
                     while f.session.revalidation_pending() {
                         f.session.advance_revalidation().await;
                     }
@@ -1136,6 +1164,10 @@ async fn random_input_matches_a_reference_and_complete_means_exact() {
     assert!(rollovers > 20, "only {rollovers} window rollovers");
     assert!(sweeping > 1000, "only {sweeping} steps inside a sweep");
     assert!(replays > 50, "only {replays} replays ran");
+    assert!(
+        late_replays > 20,
+        "only {late_replays} replays of partial input"
+    );
     assert!(
         changed > 50,
         "only {changed} policy changes moved a verdict"

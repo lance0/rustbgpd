@@ -3522,14 +3522,19 @@ Refresh.
 
 **When the kept routes are complete.** A family that is not complete is never
 used in place of the peer: a policy change asks for a route refresh as it does
-without the setting, and a peer that cannot do one refuses the change. The one
-exception is a family that lacks only routes a received-prefix or path limit
-withheld. All its accepted routes are kept, so changes of RPKI or ASPA data
-still run over them, and so do policy and dataset changes for a peer without
-Route Refresh. The withheld routes stay missing, whatever the new policy says
-about them, and the family stays incomplete. Raise the limit; each route comes
-back when the peer announces it again, all of them at the latest after a
-session reset.
+without the setting, and a peer that cannot do one refuses the change. There
+are two exceptions:
+
+- A family that lacks only routes a received-prefix limit withheld. All its
+  accepted routes are kept, so changes of RPKI or ASPA data still run over
+  them, and so do policy and dataset changes for a peer without Route Refresh.
+  The withheld routes stay missing, whatever the new policy says about them,
+  and the family stays incomplete. Raise the limit; each route comes back when
+  the peer announces it again, all of them at the latest after a session reset.
+- The setting turned on for a connected peer that
+  [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
+  Changes of RPKI or ASPA data still run over what that setting kept. Policy
+  and dataset changes wait until the family is complete.
 
 | Situation | Complete again |
 |---|---|
@@ -3537,7 +3542,7 @@ session reset.
 | Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
 | Turned on for a connected peer without it | After the session resets |
 | The peer's own refresh is running | When it ends |
-| A received-prefix or path limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
+| A received-prefix limit withheld a route | After a later refresh in which nothing is withheld, or a session reset |
 | The peer sent more routes than are kept | The same |
 | A reload that turned the setting off failed and was rolled back | As when it is turned on for a connected peer |
 
@@ -3550,18 +3555,21 @@ policy accepts but an accepted-prefix limit (`max_prefixes_ipv4_unicast`,
 `max_prefixes_ipv6_unicast`) withholds is kept like a rejected one, and its
 family stays complete. When a prefix leaves or the limit goes up, the session
 evaluates as many withheld prefixes again as there is room for, without asking
-the peer. The received-prefix limit bounds the kept routes too, so a route it
-withholds is not kept, and neither is a path beyond `add_path.receive_max`.
+the peer. A path beyond `add_path.receive_max` is kept in the same way, and
+evaluated again when its prefix has room. The received-prefix limit bounds the
+kept routes too, so a route it withholds is not kept. With that limit, rejected
+paths also count toward `receive_max`, and a path beyond it is not kept either.
 
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
 again, the accepted-prefix limits therefore allow for the routes accepted when
-the change came, on top of the limit. More changes in that time can raise the
-allowance, but it ends five minutes after it began at the latest. Then the
-limits apply as configured. Before the session closes over an accepted-prefix
-limit, it also makes sure that every kept route has been evaluated with the
-current RPKI, ASPA and dataset contents. The received-prefix and path limits
-get no allowance.
+the change came, on top of the limit. Without a received-prefix limit, paths
+beyond `add_path.receive_max` wait until then too. More changes in that time
+can raise the allowance, but it ends five minutes after it began at the latest.
+Then the limits apply as configured, and an evaluation that is not done by then
+gets no more time. Before the session closes over an accepted-prefix limit, it
+also makes sure that every kept route has been evaluated with the current RPKI,
+ASPA and dataset contents. The received-prefix limit gets no allowance.
 
 **Memory.** A kept route costs about 210 bytes besides its attributes, which
 the session keeps once per distinct set; 1.2 million routes from one peer added
@@ -4361,6 +4369,14 @@ policy for the retained routes covered by the changed VRPs; a changed ASPA
 snapshot does the same for routes whose `AS_PATH` contains a changed customer
 ASN. Newly admitted routes enter the RIB and newly rejected ones are withdrawn
 through the ordinary inbound path, and no ROUTE-REFRESH is sent.
+
+Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
+as they do under
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy): a change that
+swaps which routes are accepted does not close the session, but a result above
+a limit does. Under `"block"`, a route that a limit withholds is not kept. It
+comes back with the route refresh that is requested when the limit has room, or
+when the peer announces it again.
 
 After a Cache Reset, rustbgpd requests a full table. If the merged data
 stays the same, rustbgpd skips re-evaluation. With a previous table for

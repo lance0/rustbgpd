@@ -204,17 +204,17 @@ impl PeerSession {
         }
         // An independent limit edit ends only the allowances it changes.
         // Snapshot the old bounds only while an allowance is outstanding.
-        let previous = (!with_policy && self.import_excess.is_some())
+        let previous = (!with_policy && self.import_allowance.is_some())
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
         limits.apply(&mut self.config);
         if with_policy {
             self.allow_import_replay_excess();
         } else if prior.max_prefix_action != limits.max_prefix_action {
-            self.import_excess = None;
+            self.set_inherited_excess(super::PrefixBounds::default());
         } else if let Some(bounds) = previous {
             self.reduce_import_replay_excess(Some(&bounds));
         }
-        if self.import_hold.is_some() {
+        if self.holds_import_limits() {
             self.hold_import_limits();
         }
         for (afi, was_tracked) in received_was_tracked {
@@ -2266,7 +2266,9 @@ impl PeerSession {
                 }
                 if limited {
                     let _ = reply.send(Ok(()));
-                    self.enforce_max_prefix_limits(false).await;
+                    // No timer checks the aggregate once the allowance expired.
+                    let expired = self.import_allowance.as_ref().is_some_and(|a| a.expired);
+                    self.enforce_max_prefix_limits(expired).await;
                 } else {
                     let _ = reply.send(Ok(()));
                 }

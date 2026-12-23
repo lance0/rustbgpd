@@ -4,10 +4,12 @@
 use rustbgpd_fsm::SessionState;
 
 use super::replay::{deny, owed};
+use super::sweep::nth;
 use super::*;
 use crate::PeerCommandError;
 use crate::handle::{ImportLimits, ImportPolicyInstall};
 use crate::session::MaxPrefixScope;
+use crate::session::validation_retention::{REPLAY_CHUNK, ValidationRetention};
 
 const ONE: [u8; 4] = VALID;
 const TWO: [u8; 4] = INVALID;
@@ -29,6 +31,21 @@ fn without_refresh(session: &mut PeerSession) {
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![V4, V6];
     install_test_negotiated_session(session, negotiated);
+}
+
+/// When what the limits allow during a replay ends.
+fn deadline(session: &PeerSession) -> Option<tokio::time::Instant> {
+    let allowance = session.import_allowance.as_ref()?;
+    (!allowance.expired).then_some(allowance.deadline)
+}
+
+/// What the run loop does if that time has come.
+async fn expire(session: &mut PeerSession) -> bool {
+    let due = deadline(session).is_some_and(|at| at <= tokio::time::Instant::now());
+    if due {
+        session.expire_import_allowance().await;
+    }
+    due
 }
 
 /// Such a peer, with an accepted IPv4 limit.
@@ -81,7 +98,7 @@ impl Fixture {
         assert_eq!(self.session.fsm.state(), SessionState::Established, "{why}");
         assert_eq!(self.session.known_unicast_v4, accepted, "{why}");
         assert!(
-            self.session.import_hold.is_none() && self.session.import_excess.is_none(),
+            deadline(&self.session).is_none(),
             "{why}: the limits apply as configured again"
         );
     }
@@ -118,6 +135,263 @@ async fn a_swap_at_a_shutdown_limit_keeps_the_session() {
         SessionState::Idle,
         "one more is over the limit"
     );
+}
+
+/// The replay does not renew an allowance that ran out, though the session was
+/// within its limits then.
+#[tokio::test]
+async fn an_unfinished_replay_gets_no_second_allowance() {
+    for lower_aggregate in [false, true] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 1, deny(&[v4(TWO)])).await;
+        f.announce(ONE).await;
+        tokio::time::pause();
+        f.install(deny(&[v4(ONE)])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        assert!(expire(&mut f.session).await);
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        // Another edit does not renew it either.
+        let mut limits = ImportLimits::from(&f.session.config);
+        limits.max_prefixes = lower_aggregate.then_some(0);
+        f.install_with(deny(&[v4(ONE)]), limits).await.unwrap();
+        if !lower_aggregate {
+            f.replay(V4).await.unwrap();
+            f.replay(V6).await.unwrap();
+            f.announce(TWO).await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle);
+        tokio::time::resume();
+    }
+}
+
+/// A refresh in which the count drops below the bound ends the reported
+/// episode. It starts again if routes are still withheld after that.
+#[tokio::test]
+async fn a_refresh_leaves_the_reported_episode_right() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    negotiate(&mut f.session, true, false);
+    f.announce(ONE).await;
+    f.announce(TWO).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session
+        .process_update(model_withdraw((v4(ONE), 0), false))
+        .await;
+    for route in [TWO, THREE, [10, 9, 0, 0]] {
+        f.announce(route).await;
+    }
+    f.session
+        .process_update(model_withdraw((v4(TWO), 0), false))
+        .await;
+    let reported = |f: &Fixture| f.session.max_prefix_scope_blocking(MaxPrefixScope::Ipv4);
+    assert!(!reported(&f));
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.drain().await;
+    assert_eq!(f.session.known_unicast_v4, 1);
+    assert!(reported(&f), "one more is withheld");
+}
+
+/// One change makes `shutdown` the action and swaps which kept route is
+/// accepted, while a received-prefix limit withholds a third. The peer sends
+/// the one now allowed before the replay starts.
+#[tokio::test]
+async fn an_announcement_after_a_switch_to_shutdown_keeps_the_session() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[v4(ONE)])).await;
+    set_limits(&mut f.session, |config| {
+        config.max_prefixes_received_ipv4 = Some(2);
+    })
+    .await;
+    for route in [ONE, TWO, THREE] {
+        f.announce(route).await;
+    }
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::LimitWithheld)
+    );
+    let mut limits = ImportLimits::from(&f.session.config);
+    limits.max_prefix_action = MaxPrefixAction::Shutdown;
+    f.install_with(deny(&[v4(TWO)]), limits).await.unwrap();
+    f.announce(ONE).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    f.finish().await;
+    f.survives(1, "the new policy accepts one route");
+}
+
+/// A refused path does not make room for the withheld paths of its prefix.
+#[tokio::test]
+async fn a_refused_path_at_a_full_limit_costs_no_evaluation() {
+    let chain = import_chain(vec![PolicyStatement {
+        match_rpki_validation: None,
+        match_med_ge: Some(2),
+        ..deny_invalid_statement(true)
+    }]);
+    let mut f = limited(MaxPrefixAction::Block, 1, chain).await;
+    negotiate(&mut f.session, true, true);
+    for (route, id) in [(ONE, 1), (TWO, 1), (TWO, 2)] {
+        let sent = Sent {
+            med: id,
+            origin: 65010,
+        };
+        f.session
+            .process_update(sent_message((v4(route), id), sent, true))
+            .await;
+    }
+    assert_eq!(f.retained_path(TWO, 1), Some(false), "withheld");
+    assert_eq!(f.retained_path(TWO, 2), Some(false), "refused");
+    assert!(!f.session.revalidation_pending());
+}
+
+impl Fixture {
+    async fn announce_path(&mut self, key: Key, med: u32) {
+        let sent = Sent { med, origin: 65010 };
+        self.session
+            .process_update(sent_message(key, sent, true))
+            .await;
+    }
+
+    /// Path IDs of `prefix`, in the order they reached the RIB.
+    fn delivered_paths(&mut self, prefix: Prefix) -> Vec<u32> {
+        let mut paths = Vec::new();
+        while let Ok(message) = self.rib_rx.try_recv() {
+            if let RibUpdate::RoutesReceived { announced, .. } = message {
+                let of_prefix = announced.iter().filter(|route| route.prefix == prefix);
+                paths.extend(of_prefix.map(|route| route.path_id));
+            }
+        }
+        paths
+    }
+}
+
+/// A replay reaches both withheld paths of a prefix, so neither is queued on
+/// top once the other is accepted.
+#[tokio::test]
+async fn a_replay_admits_the_withheld_paths_of_a_prefix_once() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    negotiate(&mut f.session, true, true);
+    for key in [(v4(ONE), 1), (v4(TWO), 1), (v4(TWO), 2)] {
+        f.announce_path(key, 1).await;
+    }
+    assert_eq!(f.rib_routes().0, [v4(ONE)]);
+    f.install_limit(deny(&[v4(THREE)]), 2).await;
+    f.finish().await;
+    assert_eq!(f.delivered_paths(v4(TWO)), [1, 2]);
+}
+
+/// The replay has passed a path it had no room for when another path of the
+/// prefix gets room. It is offered again.
+#[tokio::test]
+async fn a_replay_offers_a_withheld_path_again_once_its_prefix_is_accepted() {
+    let [low, high] = [1, 2].map(|index| Prefix::V4(v4_prefix(index)));
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    negotiate(&mut f.session, true, true);
+    // The accepted route shares an UPDATE with the second path.
+    for (key, med) in [((high, 1), 2), ((low, 1), 1), ((low, 2), 2)] {
+        f.announce_path(key, med).await;
+    }
+    assert_eq!(f.rib_routes().0, [high]);
+    f.install(deny(&[high])).await.unwrap();
+    f.finish().await;
+    assert_eq!(f.delivered_paths(low), [2, 1]);
+}
+
+/// The paths a replay admits leave no second replay behind it, also where a
+/// page ends between two paths of a prefix.
+#[tokio::test]
+async fn a_replay_of_many_withheld_paths_queues_none_of_them_again() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    negotiate(&mut f.session, true, true);
+    f.announce_path((nth(Afi::Ipv4, 0).0, 1), 1).await;
+    for index in 1..=3 * REPLAY_CHUNK {
+        for path_id in [1, 2] {
+            f.announce_path((nth(Afi::Ipv4, index).0, path_id), 1).await;
+        }
+    }
+    f.install_limit(deny(&[v4(THREE)]), 20_000).await;
+    f.replay(V4).await.unwrap();
+    f.replay(V6).await.unwrap();
+    f.rib_routes();
+    for page in 0..6 {
+        f.session.advance_retention(true).await;
+        assert_eq!(f.rib_routes().0.len(), REPLAY_CHUNK, "page {page}");
+    }
+    f.drain().await;
+    assert_eq!(f.rib_routes().0.len(), 1);
+}
+
+/// Under `warning`, paths are only withheld from a safety ceiling on. There
+/// they get the room another one leaves, too.
+#[tokio::test]
+async fn a_path_over_the_safety_ceiling_takes_the_room_another_leaves() {
+    let mut f = limited(MaxPrefixAction::Warning, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    let last = u32::from(crate::session::DEFAULT_ADD_PATH_RECEIVE_MAX) + 1;
+    for path_id in 1..=last {
+        f.announce_path((v4(ONE), path_id), 1).await;
+    }
+    assert_eq!(f.retained_path(ONE, last), Some(false));
+    f.session
+        .process_update(model_withdraw((v4(ONE), 1), true))
+        .await;
+    f.drain().await;
+    assert_eq!(f.retained_path(ONE, last), Some(true));
+}
+
+/// A validation change swaps which of two routes is accepted, and the one it
+/// newly accepts comes first.
+#[tokio::test]
+async fn a_validation_swap_at_a_shutdown_limit_keeps_the_session() {
+    for retain in [false, true] {
+        let mut f = fixture_with(vrps(covering(&[ONE])), deny_invalid(true), |config| {
+            config.retain_pre_policy = retain;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes_ipv4 = Some(1);
+        })
+        .await;
+        without_refresh(&mut f.session);
+        f.announce(ONE).await;
+        f.session
+            .process_update(announce_from(TWO, vec![65002, 65003]))
+            .await;
+        assert_eq!(f.rib_routes().0, vec![v4(TWO)]);
+        f.revalidate(vrps(covering(&[TWO])), ValidationDelta::Rpki(None))
+            .await;
+        f.drain().await;
+        f.survives(1, "one route is not Invalid");
+        assert_eq!(f.retained(ONE), Some(true));
+        assert_eq!(f.rib_routes().1, vec![v4(TWO)]);
+
+        // Both are over the limit.
+        f.revalidate(vrps(vec![]), ValidationDelta::Rpki(None))
+            .await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{retain}");
+    }
+}
+
+/// What `local_revalidation` kept answers a validation change also after
+/// `retain_pre_policy` is turned on. It does not answer a policy change.
+#[tokio::test]
+async fn turning_the_setting_on_keeps_validation_changes_local() {
+    let mut f = fixture(vrps(covering(&[ONE])), deny_invalid(true)).await;
+    without_refresh(&mut f.session);
+    f.announce(ONE).await;
+    f.announce(TWO).await;
+    assert_eq!(f.rib_routes().0, vec![v4(TWO)]);
+    f.session.set_retain_pre_policy(true);
+    f.validation.send_replace(vrps(covering(&[TWO])));
+    let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
+    assert!(
+        matches!(answer, ImportRevalidation::Local { .. }),
+        "{answer:?}"
+    );
+    f.drain().await;
+    assert_eq!(f.rib_routes(), (vec![v4(ONE)], vec![v4(TWO)]));
+    assert_eq!(
+        coverage(&f.session, Afi::Ipv4),
+        Coverage::Partial(PrePolicyGap::StartedLate)
+    );
+    assert!(!f.session.import_replay_available());
 }
 
 /// A route that turns Invalid is withdrawn from a peer without Route Refresh,
@@ -397,20 +671,137 @@ async fn a_replay_does_not_hide_a_route_leak() {
 /// Changes that keep coming raise what a replay may hold, never how long.
 #[tokio::test]
 async fn later_changes_do_not_extend_the_allowance() {
+    // With the same limits, another family's, and a lower one.
+    for (ipv4, ipv6) in [(1, None), (1, Some(10)), (0, None)] {
+        let mut f = limited(MaxPrefixAction::Shutdown, 1, deny(&[])).await;
+        f.announce(ONE).await;
+        tokio::time::pause();
+        f.install(deny(&[v4(THREE)])).await.unwrap();
+        let first = deadline(&f.session).unwrap();
+        f.announce(TWO).await;
+        for chain in [deny(&[]), deny(&[v4(THREE)]), deny(&[])] {
+            tokio::time::advance(Duration::from_secs(90)).await;
+            assert!(!expire(&mut f.session).await);
+            let mut limits = ImportLimits::from(&f.session.config);
+            limits.max_prefixes_ipv4 = Some(ipv4);
+            limits.max_prefixes_ipv6 = ipv6;
+            f.install_with(chain, limits).await.unwrap();
+            assert_eq!(f.session.fsm.state(), SessionState::Established);
+            assert_eq!(deadline(&f.session), Some(first), "{ipv4} {ipv6:?}");
+        }
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert!(expire(&mut f.session).await);
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{ipv4} {ipv6:?}");
+        tokio::time::resume();
+    }
+}
+
+/// The run loop keeps the deadline while the RIB takes no input, but for the
+/// few seconds a withdrawal may need to be read.
+#[tokio::test]
+async fn a_later_change_does_not_extend_the_deadline_of_a_parked_session() {
     let mut f = limited(MaxPrefixAction::Shutdown, 1, deny(&[])).await;
     f.announce(ONE).await;
+    f.session.timers.stop_all();
+    tokio::time::pause();
     f.install(deny(&[v4(THREE)])).await.unwrap();
-    let deadline = |f: &Fixture| f.session.import_hold.as_ref().unwrap().deadline;
-    let first = deadline(&f);
     f.announce(TWO).await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-    f.install(deny(&[])).await.unwrap();
-    assert_eq!(deadline(&f), first);
-    f.announce(THREE).await;
-    assert_eq!(f.session.fsm.state(), SessionState::Established);
-    // What the run loop does at the deadline, with the replay still owed.
-    f.session.end_import_hold(false).await;
-    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+    let first = deadline(&f.session).unwrap();
+    tokio::time::advance(Duration::from_secs(240)).await;
+    let mut limits = ImportLimits::from(&f.session.config);
+    limits.max_prefixes_ipv6 = Some(10);
+    f.install_with(deny(&[]), limits).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.replay(V6).await.unwrap();
+    let rib = f.session.rib_tx.clone();
+    while rib.try_send(placeholder_routes_received()).is_ok() {}
+    f.session
+        .send_to_rib(placeholder_routes_received())
+        .unwrap();
+    let (commands, rx) = mpsc::channel(4);
+    f.session.commands = rx;
+    let actor = tokio::spawn(async move { f.session.run().await });
+    tokio::time::sleep_until(first + Duration::from_secs(7)).await;
+    let state = crate::PeerHandle::query_state_with(commands, Duration::from_secs(1))
+        .await
+        .unwrap();
+    actor.abort();
+    assert_eq!(state.fsm_state, SessionState::Idle);
+}
+
+/// Turned off, the setting drops the rejects no validation change reverses.
+/// Turned on again, a policy change needs them from the peer.
+#[tokio::test]
+async fn turning_the_setting_off_ends_the_claim_to_hold_all_but_withheld_routes() {
+    let mut f = limited(MaxPrefixAction::Block, 5, static_deny(&[v4(ONE)])).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4];
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.session.local_revalidation = true;
+    set_limits(&mut f.session, |config| {
+        config.max_prefixes_received_ipv4 = Some(2);
+    })
+    .await;
+    for route in [ONE, TWO, THREE] {
+        f.announce(route).await;
+    }
+    assert!(f.session.import_replay_available());
+    set_limits(&mut f.session, |config| config.retain_pre_policy = false).await;
+    assert_eq!(f.retained(ONE), None);
+    set_limits(&mut f.session, |config| config.retain_pre_policy = true).await;
+    let answer = f.install(deny(&[])).await;
+    assert!(matches!(
+        answer,
+        Err(PeerCommandError::RouteRefreshUnsupported)
+    ));
+}
+
+/// The new policy accepts another path of the prefix, and its ID comes first.
+#[tokio::test]
+async fn a_swap_of_path_ids_at_the_path_limit_keeps_the_newly_accepted_one() {
+    let by_med = |med| {
+        import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(med),
+            match_med_le: Some(med),
+            ..deny_invalid_statement(true)
+        }])
+    };
+    for action in [MaxPrefixAction::Shutdown, MaxPrefixAction::Block] {
+        let mut f = limited(action, 10, by_med(1)).await;
+        f.session.config.peer.paths_limit_receive_max = 1;
+        negotiate(&mut f.session, true, true);
+        for id in [1, 2] {
+            let sent = Sent {
+                med: id,
+                origin: 65010,
+            };
+            f.session
+                .process_update(sent_message((v4(ONE), id), sent, true))
+                .await;
+        }
+        assert_eq!(f.rib_routes().0, vec![v4(ONE)]);
+        f.install(by_med(2)).await.unwrap();
+        f.finish().await;
+        f.survives(1, "one path of the prefix is accepted");
+        assert_eq!(f.retained_path(ONE, 1), Some(true), "{action:?}");
+        assert_eq!(f.retained_path(ONE, 2), Some(false), "{action:?}");
+
+        // Two are over the limit, however they are ordered.
+        f.install(deny(&[])).await.unwrap();
+        f.finish().await;
+        if action == MaxPrefixAction::Shutdown {
+            assert_eq!(f.session.fsm.state(), SessionState::Idle);
+            continue;
+        }
+        assert_eq!(f.retained_path(ONE, 1), Some(true));
+        assert_eq!(f.retained_path(ONE, 2), Some(false));
+        f.session
+            .process_update(model_withdraw((v4(ONE), 1), true))
+            .await;
+        f.drain().await;
+        assert_eq!(f.retained_path(ONE, 2), Some(true), "its turn");
+    }
 }
 
 /// A random import policy. Local preference shows which policy, and which
@@ -581,32 +972,45 @@ struct World {
     asked: [bool; 2],
     sending: [Option<Vec<Key>>; 2],
     blocking: [bool; 2],
-    /// Replays, without Route Refresh, of a family that lacked routes withheld
-    /// as received since the change.
-    replayed_short: u32,
+    /// `retain_pre_policy`. Without it, `local_revalidation` keeps less.
+    retain: bool,
+    /// The peer was asked for routes under a change, and picks their order.
+    peer_order: bool,
+    /// The setting goes off and on.
+    switches: bool,
+    /// Announced over a limit that also bounds the store.
+    unkept: BTreeSet<Key>,
+    /// Since when more is accepted than a shutdown limit allows, and how often
+    /// the time for that ran out.
+    over_since: Option<tokio::time::Instant>,
+    expired: u32,
+    /// It did before the replay was done, which gets no more time.
+    strict: bool,
+    /// IPv4 alone, or IPv6 too.
+    families: u32,
 }
 
 impl World {
-    async fn new(seed: u64, configure: impl FnOnce(&mut TransportConfig)) -> Self {
+    async fn new(seed: u64, retain: bool, configure: impl FnOnce(&mut TransportConfig)) -> Self {
         let mut rng = Rng(seed + 1);
         // The rest of the seed picks the limits.
         let (add_path, refresh) = (seed % 2 == 1, seed / 24 % 3 == 1);
+        let families = 1 + u32::from(seed / 216 % 2 == 0);
         let rules = Rules::draw(&mut rng, 1);
         let table = random_vrps(&mut rng);
         let mut f = fixture_with(vrps(table.clone()), rules.chain(), |config| {
-            config.retain_pre_policy = true;
+            config.retain_pre_policy = retain;
             config.peer.families = vec![V4, V6];
             config.peer.paths_limit_receive_max = 4;
             configure(config);
         })
         .await;
         negotiate(&mut f.session, true, add_path);
-        if !refresh {
-            let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
-            negotiated.peer_route_refresh = false;
-            negotiated.peer_enhanced_route_refresh = false;
-            install_test_negotiated_session(&mut f.session, negotiated);
-        }
+        let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
+        negotiated.peer_route_refresh = refresh;
+        negotiated.peer_enhanced_route_refresh = refresh;
+        negotiated.negotiated_families.truncate(families as usize);
+        install_test_negotiated_session(&mut f.session, negotiated);
         // Nobody reads requests: `asked` stands in for them.
         f.session.writer_priority_tx = None;
         Self {
@@ -622,7 +1026,14 @@ impl World {
             asked: [false; 2],
             sending: [None, None],
             blocking: [false; 2],
-            replayed_short: 0,
+            retain,
+            peer_order: false,
+            switches: false,
+            unkept: BTreeSet::new(),
+            over_since: None,
+            expired: 0,
+            strict: false,
+            families,
         }
     }
 
@@ -747,53 +1158,79 @@ impl World {
     }
 
     /// Whether the session may close: what a new session would accept is over
-    /// a limit. The Add-Path receive limit also counts what is accepted now.
+    /// a limit. The daemon has no say in the order of what the peer sends.
     fn may_close(&self) -> bool {
-        self.over(&self.accepted()) || self.received_over() || self.paths_are_short()
+        self.over(&self.accepted())
+            || self.received_over()
+            || self.peer_order
+            || self.strict
+            || !self.covered()
     }
 
-    fn paths_are_short(&self) -> bool {
-        let limit = self.f.session.config.peer.paths_limit_receive_max;
-        most_paths(self.sent.keys()) > usize::from(limit)
+    /// The session lasts unless it may close, or did so `before`: closing
+    /// empties the store.
+    fn check_up(&self, before: bool, context: &str) {
+        assert!(
+            self.up() || before || self.may_close(),
+            "{context}: closed within its limits"
+        );
+    }
+
+    /// Whether what is kept answers a validation change.
+    fn covered(&self) -> bool {
+        let store = self.f.session.validation_retention.as_ref();
+        store.is_none_or(ValidationRetention::covers_validation)
+    }
+
+    fn negotiated(&self) -> Vec<(Afi, Safi)> {
+        [V4, V6][..self.families as usize].to_vec()
+    }
+
+    /// Whether the store takes every route of the family.
+    fn keeps_all(&self, family: usize) -> bool {
+        self.f.session.keeps_withheld()
+            && coverage(&self.f.session, [V4, V6][family].0) != Coverage::Missing
     }
 
     async fn announce(&mut self, key: Key, context: &str) {
         let update = sent_message(key, self.sent[&key], self.add_path);
+        let may_close = self.may_close();
         self.f.session.process_update(update).await;
         self.drain_rib();
-        assert!(
-            self.up() || self.may_close(),
-            "{context}: closed within its limits"
-        );
-        assert!(
-            !self.up()
-                || self.received_over()
-                || self.paths_are_short()
-                || self.kept().contains(&key),
-            "{context}: not kept"
-        );
+        self.check_up(may_close, context);
+        if self.up() && self.keeps_all(family_of(&key)) && !self.kept().contains(&key) {
+            assert!(self.received_over(), "{context}: not kept");
+            self.unkept.insert(key);
+        } else {
+            self.unkept.remove(&key);
+        }
+    }
+
+    /// What the run loop does before it takes any input.
+    async fn begin_turn(&mut self, context: &str) {
+        if !self.up() {
+            return;
+        }
+        let may_close = self.may_close();
+        self.f.session.settle_import_replay().await;
+        self.drain_rib();
+        self.check_up(may_close, &format!("{context} settling"));
+        self.strict &= self.f.session.import_replay_unfinished();
     }
 
     /// One run-loop turn on the kept input. It never drops input, and ends the
     /// session only for a result that is over a limit.
     async fn turn(&mut self, context: &str) -> bool {
-        self.f.session.settle_import_hold().await;
-        assert!(
-            self.up() || self.may_close(),
-            "{context}: closed when settled"
-        );
+        self.begin_turn(context).await;
         let (replaying, sweeping) = self.f.session.begin_retention_turn();
         if !replaying && !sweeping {
             return false;
         }
-        let before = self.kept();
+        let (before, may_close) = (self.kept(), self.may_close());
         self.f.session.advance_retention(replaying).await;
         self.drain_rib();
-        assert!(
-            self.up() || self.may_close(),
-            "{context}: closed by a replay"
-        );
-        if self.up() && !self.paths_are_short() {
+        self.check_up(may_close, &format!("{context} replaying"));
+        if self.up() && self.retain {
             assert_eq!(self.kept(), before, "{context}: a replay lost input");
         }
         true
@@ -802,7 +1239,7 @@ impl World {
     /// The peer announces a route, mostly one that fits the limits, or few
     /// sessions would last.
     async fn announce_any(&mut self, med: u32, context: &str) {
-        let family = self.rng.below(2) as usize;
+        let family = self.rng.below(self.families) as usize;
         let path_id = if self.add_path && family == 0 {
             1 + self.rng.below(3)
         } else {
@@ -829,6 +1266,7 @@ impl World {
     /// The peer and the run loop go on between two steps of a change.
     async fn meanwhile(&mut self, med: u32, context: &str) {
         for _ in 0..self.rng.below(3) {
+            self.begin_turn(context).await;
             if !self.up() {
                 return;
             }
@@ -843,25 +1281,19 @@ impl World {
     /// What the peer manager does for a change the session does not answer
     /// itself. The run loop may take turns between two requests.
     async fn replay_all(&mut self, med: u32, context: &str) {
-        for (family, name) in [V4, V6].into_iter().enumerate() {
-            let gap = |world: &Self| {
-                let store = world.f.session.validation_retention.as_ref();
-                store.and_then(|store| store.gap(name.0))
-            };
-            let before = gap(self);
+        for (family, name) in self.negotiated().into_iter().enumerate() {
             self.meanwhile(med, context).await;
             if !self.up() {
                 return;
             }
-            let short = gap(self) == Some(PrePolicyGap::LimitWithheld);
             let covered = self.f.session.retained_input_covers(name);
             let answer = self.f.replay(name).await;
             if covered {
                 answer.unwrap();
-                self.replayed_short += u32::from(short && before.is_none());
             } else {
                 assert!(self.refresh, "{context}: nobody can replay {name:?}");
                 self.asked[family] = true;
+                self.peer_order = true;
             }
         }
     }
@@ -896,6 +1328,8 @@ impl World {
             }
         }
         self.f.session.config = config;
+        let local = |name: &(Afi, Safi)| self.f.session.retained_input_covers(*name);
+        let local = self.negotiated().iter().all(local);
         if self
             .f
             .install_with(self.rules.chain(), limits)
@@ -907,10 +1341,20 @@ impl World {
             return;
         }
         self.drain_rib();
+        self.peer_order |= !local;
         assert!(
             self.up() || self.may_close(),
             "{context}: closed by the change"
         );
+        if self.up() && !self.refresh {
+            let kept = self.kept();
+            for key in self.sent.keys() {
+                assert!(
+                    kept.contains(key) || self.unkept.contains(key),
+                    "{context}: nobody can replay {key:?}"
+                );
+            }
+        }
         self.replay_all(step, context).await;
     }
 
@@ -1003,15 +1447,21 @@ impl World {
     }
 
     async fn step(&mut self, step: u32, context: &str) {
-        let family = self.rng.below(2) as usize;
+        let family = self.rng.below(self.families) as usize;
         let multipath = self.add_path && family == 0;
         let path_id = if multipath { 1 + self.rng.below(3) } else { 0 };
         let key = (model_prefix(family, self.rng.below(PREFIXES)), path_id);
         let context = format!("{context} step {step} {key:?}");
+        self.begin_turn(&context).await;
+        if !self.up() {
+            return;
+        }
+        self.peer_order &= self.asked != [false; 2] || self.sending.iter().any(Option::is_some);
         match self.rng.below(100) {
             0..=34 => self.announce_any(step, &context).await,
             35..=42 => {
                 self.sent.remove(&key);
+                self.unkept.remove(&key);
                 self.f
                     .session
                     .process_update(model_withdraw(key, multipath))
@@ -1022,10 +1472,50 @@ impl World {
             53..=62 => self.change_validation(step, &context).await,
             63..=65 if self.refresh => self.asked[family] = true,
             66..=78 if self.refresh => self.step_refresh(family, &context).await,
+            79..=84 if self.switches => {
+                self.retain ^= true;
+                self.f.session.set_retain_pre_policy(self.retain);
+                if self.retain && self.refresh {
+                    self.asked = [true, self.families == 2];
+                }
+            }
+            85..=90 => {
+                tokio::time::advance(Duration::from_secs(100 + u64::from(self.rng.below(200))))
+                    .await;
+                self.pass_deadline().await;
+            }
             _ => {
                 self.turn(&context).await;
             }
         }
+        self.check_time_over(&context);
+    }
+
+    async fn pass_deadline(&mut self) {
+        if expire(&mut self.f.session).await {
+            self.expired += 1;
+            self.strict = true;
+        }
+        self.drain_rib();
+    }
+
+    /// No order of changes keeps a session over its limits for longer than one
+    /// deadline.
+    fn check_time_over(&mut self, context: &str) {
+        let accepted: BTreeSet<_> = self.rib.keys().copied().collect();
+        if !self.up() || !self.over(&accepted) {
+            self.over_since = None;
+            return;
+        }
+        assert!(!self.strict, "{context}: more time for one replay");
+        let since = *self
+            .over_since
+            .get_or_insert_with(tokio::time::Instant::now);
+        assert!(
+            since.elapsed() < rustbgpd_rib::ERR_REFRESH_TIMEOUT,
+            "{context}: over a limit for {:?}",
+            since.elapsed()
+        );
     }
 
     /// Let the peer and the run loop finish what is left.
@@ -1040,9 +1530,12 @@ impl World {
                 }
             }
             if !worked || !self.up() {
-                return;
+                break;
             }
         }
+        // Routes only the peer could send again may still be over a limit.
+        tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+        self.pass_deadline().await;
     }
 
     /// What holds once nothing is left to do.
@@ -1059,13 +1552,15 @@ impl World {
         assert!(!owed(session), "{context}: a replay is still owed");
         let config = &session.config;
         // Only a limit that also bounds the store can leave it incomplete.
-        let store = session.validation_retention.as_ref().unwrap();
-        let bounded =
-            config.max_prefixes_received_ipv4.is_some() || config.peer.paths_limit_receive_max < 3;
-        assert!(store.is_complete() || bounded, "{context}: incomplete");
+        let bounded = config.max_prefixes_received_ipv4.is_some();
+        let store = session.validation_retention.as_ref();
+        assert!(
+            !self.retain || self.switches || bounded || store.unwrap().is_complete(),
+            "{context}: incomplete"
+        );
         // A family that lacks a route says so, also after a replay.
         for (family, (afi, _)) in [V4, V6].into_iter().enumerate() {
-            if store.gap(afi).is_none() {
+            if self.retain && store.unwrap().gap(afi).is_none() {
                 let of_family =
                     |keys: usize, key: &Key| keys + usize::from(family_of(key) == family);
                 assert_eq!(
@@ -1092,11 +1587,14 @@ impl World {
         for key in self.accepted().difference(&accepted) {
             let family = family_of(key);
             let (bound, received) = bounds[family];
-            let full = bound.is_some_and(|b| count[family] == b as usize)
-                && accepted.iter().all(|other| other.0 != key.0);
+            let paths = accepted.iter().filter(|other| other.0 == key.0).count();
+            let full = bound.is_some_and(|b| count[family] == b as usize) && paths == 0;
             if kept.contains(key) {
-                assert!(full, "{context}: {key:?} is withheld with room left");
-                withheld[family] = true;
+                assert!(
+                    full || paths >= usize::from(config.peer.paths_limit_receive_max),
+                    "{context}: {key:?} is withheld with room left"
+                );
+                withheld[family] |= full;
             } else if self.refresh && !self.add_path {
                 assert!(
                     full || received.is_some_and(|b| sent[family] > b as usize),
@@ -1108,7 +1606,7 @@ impl World {
             .into_iter()
             .enumerate()
         {
-            if store.holds_family([V4, V6][family].0) {
+            if store.is_some_and(|store| store.holds_family([V4, V6][family].0)) {
                 assert_eq!(
                     session.max_prefix_scope_blocking(scope),
                     withheld[family],
@@ -1119,75 +1617,87 @@ impl World {
     }
 }
 
-/// Random updates, withdrawals, policy and validation changes, refreshes and
-/// run-loop turns in every order, with and without each kind of limit. The
-/// session ends as a new one would, and only a result that is over a limit
-/// closes it or withholds a route.
+/// One random history, which ends as in a new session if it does not close.
+async fn random_session(seed: u64) -> World {
+    let block = seed % 4 < 2;
+    let limit = seed / 4 % 6;
+    // The setting is on, `local_revalidation` is alone, or it switches.
+    let retention = seed / 72 % 3;
+    let mut world = World::new(seed, retention != 1, |config| {
+        config.max_prefix_action = if block {
+            MaxPrefixAction::Block
+        } else {
+            MaxPrefixAction::Shutdown
+        };
+        match limit {
+            0 => {}
+            1 => {
+                config.max_prefixes_ipv4 = Some(3);
+                config.max_prefixes_ipv6 = Some(3);
+            }
+            2 if !block => config.max_prefixes = Some(5),
+            2 => config.max_prefixes_ipv6 = Some(2),
+            3 => {
+                config.max_prefixes_received_ipv4 = Some(5);
+                config.max_prefixes_received_ipv6 = Some(5);
+            }
+            4 => config.peer.paths_limit_receive_max = 1,
+            _ => {
+                config.max_prefixes_ipv4 = Some(3);
+                config.max_prefixes_received_ipv4 = Some(5);
+                config.peer.paths_limit_receive_max = 2;
+            }
+        }
+    })
+    .await;
+    world.switches = retention == 2;
+    let context = format!(
+        "seed {seed} block {block} limit {limit} retention {retention} families {} add_path {} \
+         refresh {}",
+        world.families, world.add_path, world.refresh
+    );
+    tokio::time::pause();
+    let steps = 20 + world.rng.below(120);
+    for step in 2..steps {
+        world.step(step, &context).await;
+        if !world.up() {
+            break;
+        }
+    }
+    if world.up() {
+        world.settle(&context).await;
+    }
+    tokio::time::resume();
+    if world.up() {
+        world.check(&context);
+    } else {
+        assert!(!block, "{context}: blocking never closes a session");
+    }
+    world
+}
+
+/// Random updates, withdrawals, policy and validation changes, refreshes,
+/// run-loop turns and waits in every order, with and without each kind of
+/// limit. The session ends as a new one would, and only a result that is over
+/// a limit closes it or withholds a route.
 #[tokio::test]
 async fn a_replay_ends_as_a_new_session_whatever_its_order() {
-    let (mut settled, mut closed, mut withheld, mut replayed_short) = (0, 0, 0, 0);
-    for seed in 0..1440_u64 {
-        let block = seed % 4 < 2;
-        let limit = seed / 4 % 6;
-        let mut world = World::new(seed, |config| {
-            config.max_prefix_action = if block {
-                MaxPrefixAction::Block
-            } else {
-                MaxPrefixAction::Shutdown
-            };
-            match limit {
-                0 => {}
-                1 => {
-                    config.max_prefixes_ipv4 = Some(3);
-                    config.max_prefixes_ipv6 = Some(3);
-                }
-                2 if !block => config.max_prefixes = Some(5),
-                2 => config.max_prefixes_ipv6 = Some(2),
-                3 => {
-                    config.max_prefixes_received_ipv4 = Some(5);
-                    config.max_prefixes_received_ipv6 = Some(5);
-                }
-                4 => config.peer.paths_limit_receive_max = 1,
-                _ => {
-                    config.max_prefixes_ipv4 = Some(3);
-                    config.max_prefixes_received_ipv4 = Some(5);
-                    config.peer.paths_limit_receive_max = 2;
-                }
-            }
-        })
-        .await;
-        let context = format!(
-            "seed {seed} block {block} limit {limit} add_path {} refresh {}",
-            world.add_path, world.refresh
-        );
-        let steps = 20 + world.rng.below(120);
-        for step in 2..steps {
-            world.step(step, &context).await;
-            if !world.up() {
-                break;
-            }
-        }
+    let (mut settled, mut closed, mut withheld, mut expired) = (0, 0, 0, 0);
+    for seed in 0..864 {
+        let world = random_session(seed).await;
+        expired += world.expired;
         if world.up() {
-            world.settle(&context).await;
-        }
-        replayed_short += world.replayed_short;
-        if world.up() {
-            world.check(&context);
             settled += 1;
             withheld += u32::from(world.rib.len() < world.accepted().len());
         } else {
-            assert!(!block, "{context}: blocking never closes a session");
             closed += 1;
         }
     }
-    assert!(settled > 1000, "only {settled} sessions lasted");
+    assert!(settled > 600, "only {settled} sessions lasted");
     assert!(closed > 100, "only {closed} sessions met a shutdown limit");
     assert!(
-        withheld > 30,
+        withheld > 50,
         "only {withheld} sessions met a blocking limit"
     );
-    assert!(
-        replayed_short > 2,
-        "only {replayed_short} incomplete replays"
-    );
+    assert!(expired > 20, "only {expired} deadlines passed");
 }

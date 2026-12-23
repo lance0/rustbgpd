@@ -2363,7 +2363,7 @@ impl PeerSession {
         admission: &super::PathReceiveAdmission,
     ) {
         let blocked = admission.exceeded.iter().filter_map(|path| match path.key {
-            super::PathCapKey::Prefix(prefix) if path.action == super::MaxPrefixAction::Block => {
+            super::PathCapKey::Prefix(prefix) if path.action != super::MaxPrefixAction::Warning => {
                 Some((prefix, path.path_id))
             }
             _ => None,
@@ -4940,11 +4940,22 @@ impl PeerSession {
                 .map(|route| (route.prefix, route.path_id))
                 .chain(denied_unicast)
                 .collect();
+            let exceeded = path_admission.iter().flat_map(|a| &a.exceeded);
+            let capped: std::collections::HashSet<RetainedKey> = exceeded
+                .filter_map(|path| match path.key {
+                    super::PathCapKey::Prefix(prefix) => Some((prefix, path.path_id)),
+                    super::PathCapKey::Vpn(_) => None,
+                })
+                .filter(|&(prefix, _)| self.keeps_capped(prefix))
+                .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
-                    *retain = retain
-                        .filter(|_| limit_withheld.contains(key))
-                        .map(|(reach, _)| (reach, RetainedVerdict::Withheld));
+                    let verdict = if limit_withheld.contains(key) {
+                        Some(RetainedVerdict::Withheld)
+                    } else {
+                        capped.contains(key).then_some(RetainedVerdict::Capped)
+                    };
+                    *retain = retain.and_then(|(reach, _)| Some((reach, verdict?)));
                 }
             }
             // Local replay only replaces live rows. Charging each synthetic
@@ -4983,6 +4994,10 @@ impl PeerSession {
         for route in &announced {
             self.forget_rejected_path(route.prefix, route.path_id);
             self.remember_known_path(route.prefix, route.path_id);
+        }
+        if replay_received_at.is_none() {
+            let withdrawn = withdrawn.iter().map(|&(prefix, _)| prefix);
+            self.offer_siblings(withdrawn.chain(announced.iter().map(|route| route.prefix)));
         }
         for key in &flowspec_withdrawn {
             self.forget_flowspec(key);
@@ -5087,6 +5102,12 @@ impl PeerSession {
             import_policy_routes_denied,
         );
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
+        if !exceeded_paths.is_empty() && self.capped_during_replay() {
+            exceeded_paths.retain(|path| match path.key {
+                super::PathCapKey::Prefix(prefix) => !self.keeps_capped(prefix),
+                super::PathCapKey::Vpn(_) => true,
+            });
+        }
         exceeded_paths.append(&mut vpn_labeled_exceeded);
         if !exceeded_paths.is_empty() && self.enforce_path_receive_limits(exceeded_paths).await {
             return;
