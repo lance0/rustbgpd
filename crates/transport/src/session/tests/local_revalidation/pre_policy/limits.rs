@@ -54,6 +54,14 @@ async fn expire(session: &mut PeerSession) -> bool {
     due
 }
 
+/// Change the action to `"shutdown"`, and nothing else.
+async fn stop_at_limits(session: &mut PeerSession) {
+    set_limits(session, |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+    })
+    .await;
+}
+
 /// Such a peer, with an accepted IPv4 limit.
 async fn limited(action: MaxPrefixAction, limit: u32, chain: PolicyChain) -> Fixture {
     let mut f = fixture_with(vrps(vec![]), chain, |config| {
@@ -537,6 +545,86 @@ async fn a_dataset_change_during_a_replay_evaluates_the_capped_paths_again() {
         );
         assert_eq!(f.retained_path(ONE, 1), Some(true));
     }
+}
+
+/// An edit of the action alone. `block` kept a path over the path limit, and
+/// `warning` let one in: `shutdown` closes the session for either.
+#[tokio::test]
+async fn a_switch_to_shutdown_closes_over_a_path_from_before() {
+    for action in [MaxPrefixAction::Block, MaxPrefixAction::Warning] {
+        for paths in [1, 2] {
+            let mut f = limited(action, 10, deny(&[])).await;
+            f.session.config.peer.paths_limit_receive_max = 1;
+            negotiate(&mut f.session, true, true);
+            for path_id in 1..=paths {
+                f.announce_path((v4(ONE), path_id), 1).await;
+            }
+            f.drain().await;
+            stop_at_limits(&mut f.session).await;
+            let within = f.session.fsm.state() == SessionState::Established;
+            assert_eq!(within, paths == 1, "{action:?}, {paths} paths");
+        }
+    }
+}
+
+/// The same edit while kept routes wait for a new policy, or for data that the
+/// session has yet to be told of. Only the result counts.
+#[tokio::test]
+async fn a_switch_to_shutdown_waits_for_a_replay_to_judge_the_paths() {
+    for action in [MaxPrefixAction::Block, MaxPrefixAction::Warning] {
+        for told in [true, false] {
+            for refuses in [true, false] {
+                let why = format!("{action:?}, told {told}, refuses {refuses}");
+                let mut f = limited(action, 10, deny_invalid(true)).await;
+                f.session.config.peer.paths_limit_receive_max = 1;
+                negotiate(&mut f.session, true, true);
+                f.announce_path((v4(ONE), 1), 1).await;
+                let sent = Sent {
+                    med: 1,
+                    origin: HOLDER,
+                };
+                f.session
+                    .process_update(sent_message((v4(ONE), 2), sent, true))
+                    .await;
+                f.drain().await;
+                let covered = if refuses { ONE } else { THREE };
+                f.validation.send_replace(vrps(covering(&[covered])));
+                if told {
+                    f.session.revalidate_import(&ValidationDelta::Rpki(None));
+                }
+                stop_at_limits(&mut f.session).await;
+                assert_eq!(f.session.fsm.state(), SessionState::Established, "{why}");
+                f.drain().await;
+                if refuses {
+                    f.survives(1, &why);
+                } else {
+                    assert_eq!(f.session.fsm.state(), SessionState::Idle, "{why}");
+                }
+            }
+        }
+    }
+}
+
+/// A policy that comes with the new action may refuse a path that the peer has
+/// yet to send again. Another family that is done does not end that wait.
+#[tokio::test]
+async fn a_switch_to_shutdown_with_a_policy_leaves_paths_the_peer_owes() {
+    let mut f = limited(MaxPrefixAction::Warning, 10, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    f.announce_path(nth(Afi::Ipv6, 0), 1).await;
+    for path_id in [1, 2] {
+        f.announce_path((v4(ONE), path_id), 1).await;
+    }
+    let mut limits = ImportLimits::from(&f.session.config);
+    limits.max_prefix_action = MaxPrefixAction::Shutdown;
+    f.install_with(deny(&[v4(THREE)]), limits).await.unwrap();
+    f.replay(V6).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }
 
 /// `warning` allows more paths than `block` and `shutdown`. The kept ones get

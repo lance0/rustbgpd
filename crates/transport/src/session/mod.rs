@@ -2079,32 +2079,58 @@ impl PeerSession {
             }
         }
         // For a change since then, which gets what is left of the time.
-        if (self.over_accepted_limit() || self.capped_family().is_some())
+        if (self.over_accepted_limit() || self.over_path_limit(true).is_some())
             && self.hold_limits_for_replay()
         {
             return;
         }
         self.reduce_import_replay_excess(None);
-        self.enforce_limits_after_replay().await;
+        self.enforce_limits_after_replay(true).await;
     }
 
-    async fn enforce_limits_after_replay(&mut self) {
+    async fn enforce_limits_after_replay(&mut self, awaits_peer: bool) {
         // At the deadline, paths over the path limit wait for the work that is
-        // left: they are not accepted, and most may only wait for their turn.
-        if !self.enforce_prefix_limits(true, false).await
-            && !self.revalidation_pending()
-            && let (bound, MaxPrefixAction::Shutdown) = self.path_receive_limit()
-            && let Some(afi) = self.capped_family()
+        // left: most may only wait for their turn, or to be refused.
+        if !self.enforce_prefix_limits(true, false).await && !self.revalidation_pending() {
+            self.enforce_path_limit(awaits_peer).await;
+        }
+    }
+
+    /// The action changed to `"shutdown"`, without another import policy. That
+    /// also covers the paths over the path limit that the one before let in or
+    /// kept waiting, once a replay in progress is done.
+    async fn enforce_path_limit_now(&mut self) {
+        if !self.holds_import_limits()
+            && self.over_path_limit(false).is_some()
+            && !self.hold_limits_for_replay()
+        {
+            self.enforce_path_limit(false).await;
+        }
+    }
+
+    async fn enforce_path_limit(&mut self, awaits_peer: bool) {
+        if let (bound, MaxPrefixAction::Shutdown) = self.path_receive_limit()
+            && let Some((count, family)) = self.over_path_limit(awaits_peer)
         {
             self.shutdown_for_prefix_violation(MaxPrefixViolation {
-                count: usize::from(bound) + 1,
+                count,
                 bound: u32::from(bound),
-                family: Some((afi, Safi::Unicast)),
+                family: Some(family),
                 received: true,
                 path_limit: true,
             })
             .await;
         }
+    }
+
+    /// Paths and family of a prefix over the path limit: it has too many, or
+    /// is full while a further one is kept.
+    fn over_path_limit(&self, awaits_peer: bool) -> Option<(usize, (Afi, Safi))> {
+        self.path_limit_excess(awaits_peer).or_else(|| {
+            let afi = self.capped_family()?;
+            let count = usize::from(self.path_receive_limit().0) + 1;
+            Some((count, (afi, Safi::Unicast)))
+        })
     }
 
     /// The deadline passed: the limits apply as configured, also to the rest
@@ -2117,7 +2143,7 @@ impl PeerSession {
             allowance.held = Some(PrefixBounds::default());
             allowance.expired = true;
         }
-        self.enforce_limits_after_replay().await;
+        self.enforce_limits_after_replay(false).await;
     }
 
     /// Whether an accepted-route bound a local replay can bring down again is
