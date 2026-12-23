@@ -90,6 +90,8 @@ drop restore-countdown Undone hot
 drop no-restart-after-disable OneAttempt
 drop crash-latch-ends-countdown Enabled
 drop recheck-replaces-start Gated '' strict
+drop undo-keeps-bfd-retry Gated hot strict
+drop undo-keeps-recheck Gated hot strict
 drop disabled-has-no-countdown OneAttempt hot
 drop disabled-has-no-countdown OneAttempt replace
 drop hold-owned-exit ExitHeld import
@@ -105,11 +107,6 @@ fault undone-interval-kept OneAttempt 's/IF n.every THEN "armed" ELSE "held"\] E
     's/Kinds = .*/Kinds = {"replace"}/'
 fault undo-forgets-start Runs 's/THEN IF s.late THEN Retract(x)/THEN IF TRUE THEN Retract(x)/' 's/Kinds = .*/Kinds = {"hot"}/'
 fault late-stop-never-sent Restarts 's| /\\ WF_vars(LateStop)||' ''
-
-# rustbgpd today: a disable drops the stop that BFD still owed a busy session.
-# If the reload is undone before the session takes the disable's own stop, the
-# session gets neither. Gated allows for that; without the allowance it fails.
-fault undo-loses-bfd-stop Gated 's| \\/ g.lost$||' 's/Kinds = .*/Kinds = {"hot"}/;s/"none"/"strict"/'
 
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done

@@ -79,8 +79,7 @@ drop refused-retime OneAttempt
 fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
 fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'
 
-# rustbgpd today: a neighbor that was admin_down before a trial counts as
-# disabled in it, so a stop during the trial is not owed the timed restart
-# that OneAttempt demands. Look past the first bad state to the lost timer.
+# A neighbor that was admin_down before a trial still counts as disabled after
+# the trial enables it. Look past the first bad state to the lost timer.
 fault down-before-trial OneAttempt '/^Breach ==$/,/^Enable ==$/s/!.owed = TRUE/!.owed = ~prior.down/
     s|n.latch /\\ n.owed /\\|n.latch /\\|'

@@ -50,7 +50,7 @@ All but `Restarts` are invariants. `Restarts` is a temporal property and relies 
 | `countdown-ends` (`Restarts`) | 1 command | none | in place |
 | `walk-import` | 1 command | none, non-strict | import only |
 
-The `walk-import` run uses one slot and only the import kind to keep the held-exit checks short. The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 6.5 million states and also passes, in about half a minute by itself.
+The `walk-import` run uses one slot and only the import kind to keep the held-exit checks short. The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 5.5 million states and also passes, in about half a minute by itself.
 
 Two crashes set the crash latch instead of three (one in `countdown-ends`), and a latched neighbor does not crash again. At most two notices wait at a time. There is no limit on the number of commands, reloads or breaches, or on trace length.
 
@@ -70,6 +70,8 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `undone-interval-kept`: only the undone reload had configured an interval, but its countdown stays | `OneAttempt` |
 | `no-restart-after-disable` (shipped): a breach reported after a disable arms a restart | `OneAttempt` |
 | `recheck-replaces-start` (shipped): an enable replaces a `Start` that BFD still owed the session, and the next BFD failure is not sent to the session | `Gated` |
+| `undo-keeps-bfd-retry`: a reload disables a neighbor whose session has yet to take a stop from BFD, and forgets that stop; the undo then takes back the reload's own | `Gated` |
+| `undo-keeps-recheck`: BFD failed and recovered before the session took either command; the undo of a reload records the session as stopped, and the next BFD failure is not sent to it | `Gated` |
 | `crash-latch-ends-countdown`: the countdown lifts a crash latch | `Enabled` |
 | `bfd-start-not-retried`: BFD's `Start` finds no room and is forgotten | `Runs` |
 | `undo-forgets-start`: an undone disable sends no `Start` although the session took the stop | `Runs` |
@@ -79,17 +81,7 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `return-held-once`: the walk returns the held exit twice | `ExitReturned` |
 | `original-attests-undo`: a replacement session attests the import undo | `ImportOriginal` |
 
-This model found `disabled-has-no-countdown`, `undone-interval-kept` and `recheck-replaces-start`. The second never restarted the neighbor, but the rejection announced a restart. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `bfd.rs` for the third, and `rolled_back_limit.rs` for the undone limit.
-
-### Known gap
-
-An undone reload takes back a disable that the busy session has not taken yet, and sends no `Start`. But the disable had also dropped the command that BFD still owed the session, and nothing puts that back:
-
-1. BFD fails while the session's queue is full. Its `Down` waits for a retry.
-2. A reload sets `admin_down`. The retry is dropped, and the `Stop` waits in line instead.
-3. The reload fails and is undone before the session takes the `Stop`. Neither command remains.
-
-The neighbor still counts as held for BFD, so another report of the same failure sends nothing. The session stays up, or dials, until BFD comes up and fails again, or its hold timer expires. `Gated` leaves this case out (`g.lost`). The `undo-loses-bfd-stop` run takes the exception away and must find the sequence. `Gated` looks at strict BFD only, but the code does the same without it.
+This model found `disabled-has-no-countdown`, `undone-interval-kept`, `recheck-replaces-start` and `undo-keeps-bfd-retry`. The second never restarted the neighbor, but the rejection announced a restart. `Gated` looks at strict BFD only, but the last two rules hold without it too. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `bfd.rs` for the third, `admin_down.rs` for both rules about an undo and BFD, and `rolled_back_limit.rs` for the undone limit.
 
 ## Action map
 
@@ -172,7 +164,7 @@ The static transaction replaces the session, which can run before the save succe
 
 ### Transaction defects
 
-The recipe checks all six invariants over 272,463 distinct states. It requires every action to run and each of the 30 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all six invariants over 272,463 distinct states. It requires every action to run and each of the 31 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -187,6 +179,7 @@ The recipe checks all six invariants over 272,463 distinct states. It requires e
 | `held-timer`: an unbound port misses its restored interval | `OneAttempt` |
 | `later-stop`: an enable hides a later stop when the trial removed the interval | `OneAttempt` |
 | `second-timer`: after a timed success and another breach, a replacing abort loses the second countdown | `OneAttempt` |
+| `down-before-trial`: a neighbor that was `admin_down` before the trial still counts as disabled after the trial enables it, so its later stop is owed no restart | `OneAttempt` |
 | `keep-added`: both interval adjustment and final settlement keep a timer that only the trial configured | `OneAttempt` |
 | `wrong-interval`, `arm-disabled`, `failed-release-spends-timer` | `OneAttempt` |
 | `no-release`, `ignore-count`, `lift-second`, `lift-crash`, `start-unbound` | `Undone` |
@@ -194,16 +187,6 @@ The recipe checks all six invariants over 272,463 distinct states. It requires e
 | `stay-down`: taking back `admin_down` leaves the neighbor disabled | `Undone` |
 | `forget-enable`, `forget-disable` | `OperatorWins` |
 | `keep-trial`: confirm clears the stop | `Confirmed` |
-
-### Where rustbgpd differs
-
-The model gives every stop during a trial its one timed restart. rustbgpd does not if the neighbor was `admin_down` before the trial. `begin_limit_trial` then counts it as disabled by an operator, and `install_max_prefix_latch` does not mark the restart as owed, although the countdown starts. The loss shows later:
-
-1. A transaction clears `admin_down`. The neighbor runs and exceeds its limit, and its countdown starts.
-2. The transaction is confirmed.
-3. A second transaction replaces the static session, which cancels the countdown, and is aborted or times out.
-
-No countdown comes back, so the neighbor stays down until an operator enables it. The last run, `down-before-trial`, puts this rule in the model and must fail `OneAttempt`.
 
 ### Transaction action map
 
