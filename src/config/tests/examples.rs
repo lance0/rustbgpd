@@ -767,7 +767,8 @@ fn m52_interop_config_enables_multipath_relax_with_mixed_asns() {
 fn m55_interop_config_pins_role_matrix_and_strict_neighbor() {
     // Pin the M55 interop fixture: it needs three compatible role pairs, one
     // incompatible Provider/Provider pair, one strict-role/no-remote-role peer,
-    // and one raw Customer fixture for deliberate OTC leak injection.
+    // one raw Customer fixture for deliberate OTC leak injection, and one route
+    // server that forwards a leaked OTC without checking it.
     let config = parse_with_shared_test_grpc_token(include_str!(
         "../../../tests/interop/configs/rustbgpd-m55-bgp-roles-otc.toml"
     ))
@@ -816,6 +817,12 @@ fn m55_interop_config_pins_role_matrix_and_strict_neighbor() {
                 "10.55.6.2".to_string(),
                 65007,
                 Some(BgpRole::Provider),
+                None,
+            ),
+            (
+                "10.55.7.2".to_string(),
+                65008,
+                Some(BgpRole::RouteServerClient),
                 None,
             ),
         ]
