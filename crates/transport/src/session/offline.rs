@@ -7,28 +7,29 @@
 //! No socket is opened and nothing outlives the harness. Every check, and
 //! every check added later, therefore applies here without a change.
 
-use super::inbound::InboundWarningClass;
+use super::inbound::{mp_reach_announced_count, raw_mp_reach_encodes_nlri};
 use super::{
-    Action, Afi, BgpMetrics, Capability, Event, Ipv4Addr, PeerCommand, PeerSession, PolicyChain,
-    RibUpdate, Safi, Session, SessionIdentity, SessionState, mpsc,
+    Action, Afi, BgpMetrics, Capability, Event, HashMap, HashSet, Ipv4Addr, PATH_CAP_FAMILIES,
+    PathAttribute, PeerCommand, PeerSession, PolicyChain, Prefix, RibUpdate, Safi, Session,
+    SessionIdentity, SessionState, mpsc, prefix_afi,
 };
 use crate::{ImportDecisionKey, RejectedRouteEntry, TransportConfig};
-use rustbgpd_wire::BgpRole;
-use rustbgpd_wire::constants::AS_TRANS;
+use rustbgpd_wire::constants::{AS_TRANS, HEADER_LEN};
 use rustbgpd_wire::notification::description;
+use rustbgpd_wire::{BgpRole, UpdateMessage};
 
 const UNICAST: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 /// More messages than one unicast UPDATE or session start hands the RIB.
 const RIB_CHANNEL: usize = 1024;
 
-/// What one recorded UPDATE did to the session.
+/// What one recorded message did to the session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OfflineUpdate {
-    /// The import path judged it.
+    /// The session processed it.
     Processed,
     /// This neighbor entry would not establish a session with the peer.
     Refused(String),
-    /// The UPDATE would end the session, which drops its routes.
+    /// The message would end the session, which drops its routes.
     Reset(String),
 }
 
@@ -39,8 +40,8 @@ pub struct OfflineImport {
     import_policy: Option<PolicyChain>,
     metrics: BgpMetrics,
     live: Option<Live>,
-    ignored_family_updates: u64,
-    paths_withheld: bool,
+    ignored_routes: u64,
+    misplaced_routes: u64,
     session_ends: u64,
     /// What the session handed the RIB, for the comparison with a live one.
     #[cfg(test)]
@@ -54,6 +55,97 @@ struct Live {
     _commands: mpsc::Sender<PeerCommand>,
     peer_asn: u32,
     four_octet_as: bool,
+    /// Whether the NLRI of a unicast family carry path IDs, once seen.
+    add_path: HashMap<Afi, bool>,
+}
+
+/// The unicast routes one UPDATE names, decoded apart from the session to
+/// check where the session put them.
+#[derive(Default)]
+struct NamedRoutes {
+    announced: HashSet<(Prefix, u32)>,
+    withdrawn: Vec<(Prefix, u32)>,
+    /// Announcements of families the session does not have.
+    ignored: usize,
+}
+
+impl NamedRoutes {
+    /// `None` when the UPDATE does not decode, which resets the session.
+    fn decode(
+        message: &[u8],
+        four_octet_as: bool,
+        is_ibgp: bool,
+        add_path: bool,
+        families: &[(Afi, Safi)],
+    ) -> Option<Self> {
+        let mut body = message.get(HEADER_LEN..)?;
+        let len = body.len();
+        let update = UpdateMessage::decode(&mut body, len).ok()?;
+        let add_path_families: &[_] = if add_path { &PATH_CAP_FAMILIES } else { &[] };
+        let (revised, _) = update
+            .parse_revised_observed_with_error_context(
+                four_octet_as,
+                is_ibgp,
+                add_path,
+                add_path_families,
+            )
+            .ok()?;
+        let parsed = revised.update;
+        let mut named = Self::default();
+        if families.contains(&(Afi::Ipv4, Safi::Unicast)) {
+            named.announced.extend(
+                (parsed.announced.iter()).map(|entry| (Prefix::V4(entry.prefix), entry.path_id)),
+            );
+            named.withdrawn.extend(
+                (parsed.withdrawn.iter()).map(|entry| (Prefix::V4(entry.prefix), entry.path_id)),
+            );
+        } else {
+            named.ignored += parsed.announced.len();
+        }
+        for attribute in &parsed.attributes {
+            match attribute {
+                PathAttribute::MpReachNlri(mp) if families.contains(&(mp.afi, mp.safi)) => {
+                    let routes = mp.announced.iter();
+                    (named.announced).extend(routes.map(|entry| (entry.prefix, entry.path_id)));
+                }
+                // The decoder drops NLRI types it does not know.
+                PathAttribute::MpReachNlri(mp) => {
+                    named.ignored += mp_reach_announced_count(mp).max(usize::from(
+                        raw_mp_reach_encodes_nlri(&update.path_attributes),
+                    ));
+                }
+                PathAttribute::MpUnreachNlri(mp) if families.contains(&(mp.afi, mp.safi)) => {
+                    let routes = mp.withdrawn.iter();
+                    (named.withdrawn).extend(routes.map(|entry| (entry.prefix, entry.path_id)));
+                }
+                _ => {}
+            }
+        }
+        Some(named)
+    }
+
+    /// Routes that are not where the UPDATE puts them: an announced one in
+    /// exactly one of the two sets, one only withdrawn in neither.
+    fn misplaced(&self, session: &PeerSession) -> usize {
+        let sets = |&(prefix, path_id): &(Prefix, u32)| {
+            let accepted = if session.receives_add_path_for_prefix(prefix) {
+                session.known_paths.contains(&(prefix, path_id))
+            } else {
+                session.known_plain_prefixes.contains(&prefix)
+            };
+            let rejected = session.rejected_routes.contains(&ImportDecisionKey {
+                afi: prefix_afi(prefix),
+                safi: Safi::Unicast,
+                prefix,
+                path_id,
+            });
+            usize::from(accepted) + usize::from(rejected)
+        };
+        let announced = self.announced.iter().filter(|route| sets(route) != 1);
+        let withdrawn = (self.withdrawn.iter())
+            .filter(|route| !self.announced.contains(route) && sets(route) != 0);
+        announced.count() + withdrawn.count()
+    }
 }
 
 impl OfflineImport {
@@ -85,6 +177,9 @@ impl OfflineImport {
         config.max_prefixes_received_ipv6 = None;
         config.max_prefixes_family = crate::FamilyPrefixLimits::default();
         config.dampening_admission = None;
+        // The recording may begin after End-of-RIB. Without graceful restart
+        // the session does not wait for one before it takes a refresh.
+        config.peer.graceful_restart = false;
         config.explain_enabled = false;
         config.local_revalidation = false;
         config.retain_pre_policy = false;
@@ -95,8 +190,8 @@ impl OfflineImport {
             import_policy,
             metrics,
             live: None,
-            ignored_family_updates: 0,
-            paths_withheld: false,
+            ignored_routes: 0,
+            misplaced_routes: 0,
             session_ends: 0,
             #[cfg(test)]
             to_rib: Vec::new(),
@@ -117,11 +212,24 @@ impl OfflineImport {
         add_path: bool,
         message: &[u8],
     ) -> OfflineUpdate {
-        // The peer's AS and the AS number width are fixed for a session's
-        // lifetime. A change means the file holds another session.
-        if (self.live.as_ref())
-            .is_none_or(|live| (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as))
-        {
+        let named = NamedRoutes::decode(
+            message,
+            four_octet_as,
+            peer_asn == self.config.peer.local_asn,
+            add_path,
+            &self.config.peer.families,
+        );
+        let families: HashSet<Afi> = (named.iter())
+            .flat_map(|named| named.announced.iter().chain(&named.withdrawn))
+            .map(|(prefix, _)| prefix_afi(*prefix))
+            .collect();
+        // The peer's AS, the AS number width and each family's path IDs are
+        // fixed for a session's lifetime. A change means the file holds
+        // another session.
+        if (self.live.as_ref()).is_none_or(|live| {
+            (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as)
+                || (families.iter()).any(|afi| live.add_path.get(afi) == Some(&!add_path))
+        }) {
             self.end_session();
             match self.establish(peer_asn, four_octet_as).await {
                 Ok(live) => self.live = Some(live),
@@ -129,11 +237,44 @@ impl OfflineImport {
             }
         }
         let live = self.live.as_mut().expect("established above");
-        let session = &mut live.session;
-        session.add_path_receive_families.clear();
-        if add_path {
-            session.add_path_receive_families.extend(UNICAST);
+        (live.add_path).extend(families.into_iter().map(|afi| (afi, add_path)));
+        // A family without routes in this UPDATE keeps its encoding.
+        live.session.add_path_receive_families = PATH_CAP_FAMILIES
+            .into_iter()
+            .filter(|(afi, safi)| {
+                (live.add_path.get(afi))
+                    .filter(|_| *safi == Safi::Unicast && named.is_some())
+                    .copied()
+                    .unwrap_or(add_path)
+            })
+            .collect();
+        let outcome = self.process(message).await;
+        if let (Some(live), Some(named)) = (&self.live, named) {
+            self.ignored_routes += named.ignored as u64;
+            self.misplaced_routes += named.misplaced(&live.session) as u64;
         }
+        outcome
+    }
+
+    /// Process a recorded begin or end marker of an enhanced route refresh.
+    /// Before the first UPDATE there is nothing it could remove.
+    ///
+    /// # Panics
+    ///
+    /// As [`Self::update`].
+    pub async fn refresh_marker(&mut self, peer_asn: u32, message: &[u8]) -> OfflineUpdate {
+        if (self.live.as_ref()).is_some_and(|live| live.peer_asn != peer_asn) {
+            self.end_session();
+        }
+        self.process(message).await
+    }
+
+    /// Run one message through the current session, if there is one.
+    async fn process(&mut self, message: &[u8]) -> OfflineUpdate {
+        let Some(live) = self.live.as_mut() else {
+            return OfflineUpdate::Processed;
+        };
+        let session = &mut live.session;
         session.read_buf.buf.extend_from_slice(message);
         Box::pin(session.process_read_buffer()).await;
         while let Ok(update) = live.rib_rx.try_recv() {
@@ -142,14 +283,6 @@ impl OfflineImport {
             #[cfg(not(test))]
             drop(update);
         }
-        self.ignored_family_updates += [
-            InboundWarningClass::UnnegotiatedMpReach,
-            InboundWarningClass::UnnegotiatedIpv4Body,
-        ]
-        .into_iter()
-        .map(|class| std::mem::take(&mut session.inbound_warning_updates[class as usize]))
-        .sum::<u64>();
-        self.paths_withheld |= session.unicast_announcement_withheld;
         if session.fsm.state() != SessionState::Established {
             let reason = std::mem::take(&mut session.last_error);
             self.live = None;
@@ -157,7 +290,7 @@ impl OfflineImport {
         }
         assert!(
             session.read_buf.buf.is_empty() && session.rib_backlog.is_empty(),
-            "a recorded UPDATE was left unprocessed"
+            "a recorded message was left unprocessed"
         );
         OfflineUpdate::Processed
     }
@@ -202,18 +335,29 @@ impl OfflineImport {
         })
     }
 
-    /// Announcements ignored because the neighbor does not configure their
-    /// family, over all sessions.
+    /// Announced routes of families the neighbor entry or this check does not
+    /// have, over all sessions and UPDATEs.
     #[must_use]
-    pub fn ignored_family_updates(&self) -> u64 {
-        self.ignored_family_updates
+    pub fn ignored_routes(&self) -> u64 {
+        self.ignored_routes
     }
 
-    /// Some paths exceeded the Add-Path limit per prefix and are in neither
-    /// count.
+    /// Routes that did not end up where their UPDATE puts them, over all
+    /// sessions and UPDATEs: announced but not in exactly one of the counts,
+    /// or withdrawn but still in one. The Add-Path limit per prefix is a known
+    /// cause; any other is a gap in this check.
     #[must_use]
-    pub fn paths_withheld(&self) -> bool {
-        self.paths_withheld
+    pub fn misplaced_routes(&self) -> u64 {
+        self.misplaced_routes
+    }
+
+    /// A route refresh began and did not end, so the counts can include
+    /// routes the peer no longer has.
+    #[must_use]
+    pub fn refresh_open(&self) -> bool {
+        self.live.as_ref().is_some_and(|live| {
+            (UNICAST.into_iter()).any(|family| live.session.refresh_accounting_has_window(family))
+        })
     }
 
     /// A session as the run loop leaves it after the OPEN exchange. The
@@ -296,6 +440,7 @@ impl OfflineImport {
             _commands: commands_tx,
             peer_asn,
             four_octet_as,
+            add_path: HashMap::new(),
         })
     }
 }

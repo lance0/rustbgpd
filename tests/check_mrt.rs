@@ -137,18 +137,57 @@ fn record(subtype: u8, host: u8, asn: u32, body: &[u8]) -> Vec<u8> {
 }
 
 fn message(kind: u8, body: &[u8]) -> Vec<u8> {
-    let len = u8::try_from(19 + body.len()).unwrap();
-    [&[0xff; 16][..], &[0, len, kind], body].concat()
+    let len = u16::try_from(19 + body.len()).unwrap();
+    [&[0xff; 16][..], &len.to_be_bytes(), &[kind], body].concat()
+}
+
+/// The body of an UPDATE with `path`, any `other` attributes, and `nlri`.
+fn body(path: &[u32], other: &[u8], nlri: &[u8]) -> Vec<u8> {
+    let mut attributes = vec![0x40, 1, 1, 0];
+    let hops = u8::try_from(path.len()).unwrap();
+    attributes.extend([0x40, 2, 2 + 4 * hops, 2, hops]);
+    attributes.extend(path.iter().flat_map(|asn| asn.to_be_bytes()));
+    attributes.extend(other);
+    let len = u16::try_from(attributes.len()).unwrap().to_be_bytes();
+    [&[0, 0][..], &len, &attributes, nlri].concat()
+}
+
+fn next_hop(host: u8) -> [u8; 7] {
+    [0x40, 3, 4, 10, 0, 0, host]
 }
 
 /// An UPDATE from 10.0.0.`host` announcing 198.51.100.`route`/32.
 fn announce(host: u8, asn: u16, route: u8) -> Vec<u8> {
-    let [high, low] = asn.to_be_bytes();
-    let mut body = vec![0, 0, 0, 20, 0x40, 1, 1, 0];
-    body.extend([0x40, 2, 6, 2, 1, 0, 0, high, low]);
-    body.extend([0x40, 3, 4, 10, 0, 0, host]);
-    body.extend([32, 198, 51, 100, route]);
+    let nlri = [32, 198, 51, 100, route];
+    let body = body(&[asn.into()], &next_hop(host), &nlri);
     record(4, host, asn.into(), &message(2, &body))
+}
+
+/// 198.51.100.7/32 from the Add-Path member 10.0.0.4, once per path ID.
+fn announce_paths(ids: &[u32]) -> Vec<u8> {
+    let nlri: Vec<u8> = (ids.iter())
+        .flat_map(|id| [&id.to_be_bytes()[..], &[32, 198, 51, 100, 7]].concat())
+        .collect();
+    let body = body(&[65004], &next_hop(4), &nlri);
+    record(9, 4, 65004, &message(2, &body))
+}
+
+/// An IPv6 unicast announcement of 2001:db8::/32 from 10.0.0.`host`.
+fn announce_v6(host: u8, asn: u16) -> Vec<u8> {
+    let mut reach = vec![0x80, 14, 26, 0, 2, 1, 16];
+    reach.extend([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, host]);
+    reach.extend([0, 32, 0x20, 1, 0x0d, 0xb8]);
+    record(
+        4,
+        host,
+        asn.into(),
+        &message(2, &body(&[asn.into()], &reach, &[])),
+    )
+}
+
+/// Enhanced route refresh for IPv4 unicast: 1 begins it, 2 ends it.
+fn refresh_marker(host: u8, asn: u32, subtype: u8) -> Vec<u8> {
+    record(4, host, asn, &message(5, &[0, 1, subtype, 1]))
 }
 
 fn withdraw(host: u8, asn: u32, route: u8) -> Vec<u8> {
@@ -268,6 +307,231 @@ fn another_as_for_the_same_address_is_another_session() {
     assert_eq!(counts(&member), (1, 0), "{member:#}");
     assert_eq!(member["session_ends"], 1);
     assert_eq!(member["status"], "partial");
+}
+
+/// Whether path IDs are present is fixed per family and session: another
+/// encoding in the same family is another session, in another family not.
+#[test]
+fn another_encoding_of_a_family_is_another_session() {
+    let dual = MEMBERS.replace(
+        "remote_asn = 65004",
+        "remote_asn = 65004\nfamilies = [\"ipv4_unicast\", \"ipv6_unicast\"]",
+    );
+    let lab = lab(&dual);
+    let file = lab.write(&[announce_paths(&[0]), withdraw(4, 65004, 7)]);
+    let member = lab.json(&file)["neighbors"][2].clone();
+    assert_eq!(counts(&member), (0, 0), "phantom route: {member:#}");
+    assert_eq!(member["session_ends"], 1);
+    assert_eq!(member["status"], "partial");
+
+    let file = lab.write(&[
+        announce_paths(&[1, 2]),
+        announce_v6(4, 65004),
+        announce_paths(&[3]),
+    ]);
+    let member = lab.json(&file)["neighbors"][2].clone();
+    assert_eq!(counts(&member), (4, 0), "{member:#}");
+    assert_eq!(member["session_ends"], 0);
+    assert_eq!(member["status"], "evaluated");
+}
+
+/// A finished enhanced refresh removes what it did not repeat, accepted or
+/// rejected. The recording may begin long after the session's End-of-RIB.
+#[test]
+fn a_finished_refresh_removes_routes_it_did_not_repeat() {
+    let lab = lab(MEMBERS);
+    let foreign = |route: u8| {
+        let body = body(&[65002], &next_hop(99), &[32, 198, 51, 100, route]);
+        record(4, 2, 65002, &message(2, &body))
+    };
+    let mut records = vec![
+        announce(2, 65002, 1),
+        foreign(2),
+        announce(2, 65002, 3),
+        foreign(4),
+        refresh_marker(2, 65002, 1),
+        announce(2, 65002, 3),
+        foreign(4),
+        announce(2, 65002, 5),
+    ];
+    // Not finished: the first two may or may not still exist.
+    let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+    assert_eq!(counts(&member), (3, 2), "{member:#}");
+    assert_eq!(member["status"], "partial");
+    assert!(notes(&member).contains("route refresh"), "{member:#}");
+
+    records.push(refresh_marker(2, 65002, 2));
+    let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+    assert_eq!(counts(&member), (2, 1), "{member:#}");
+    assert_eq!(member["updates"], 7);
+    assert_eq!(member["status"], "evaluated");
+
+    // The markers carry no path IDs, whatever the family's encoding.
+    let file = lab.write(&[
+        announce_paths(&[1, 2]),
+        refresh_marker(4, 65004, 1),
+        announce_paths(&[2]),
+        refresh_marker(4, 65004, 2),
+    ]);
+    let member = lab.json(&file)["neighbors"][2].clone();
+    assert_eq!(counts(&member), (1, 0), "{member:#}");
+    assert_eq!(member["status"], "evaluated");
+}
+
+/// A path the Add-Path limit withholds is in neither count.
+#[test]
+fn a_withheld_path_makes_the_result_partial() {
+    let lab = lab(&MEMBERS.replace(
+        "[neighbors.add_path]",
+        "max_prefix_action = \"block\"\n[neighbors.add_path]\nreceive_max = 1",
+    ));
+    let file = lab.write(&[announce_paths(&[1, 2])]);
+    let member = lab.json(&file)["neighbors"][2].clone();
+    assert_eq!(counts(&member), (1, 0));
+    assert_eq!(member["status"], "partial");
+    assert!(notes(&member).contains("withheld"), "{member:#}");
+}
+
+/// Routes of a family without an entry are counted one by one, also when the
+/// UPDATE fails an earlier check. Withdrawing one changes nothing.
+#[test]
+fn routes_of_an_unconfigured_family_are_counted() {
+    let lab = lab(&MEMBERS.replace("[\"ipv4_unicast\", \"ipv6_unicast\"]", "[\"ipv6_unicast\"]"));
+    let check = |body: &[u8]| {
+        let file = lab.write(&[record(4, 2, 65002, &message(2, body))]);
+        lab.json(&file)["neighbors"][0].clone()
+    };
+    let two = [32, 198, 51, 100, 1, 32, 198, 51, 100, 2];
+    for path in [&[65002][..], &[65002, 65001]] {
+        let member = check(&body(path, &next_hop(2), &two));
+        assert_eq!(counts(&member), (0, 0));
+        assert_eq!(member["status"], "partial", "{member:#}");
+        assert!(notes(&member).contains("2 announcements ignored"));
+    }
+    let member = check(&[0, 5, 32, 198, 51, 100, 1, 0, 0]);
+    assert_eq!(member["status"], "evaluated", "{member:#}");
+}
+
+#[test]
+fn inherited_group_settings_and_role_apply() {
+    let lab = lab(r#"
+[policy.neighbor_sets.fabric]
+peer_groups = ["fabric"]
+
+[policy.definitions.by-group]
+default_action = "permit"
+
+[[policy.definitions.by-group.statements]]
+action = "deny"
+match_neighbor_set = "fabric"
+
+[peer_groups.fabric]
+route_server_client = true
+role = "rs"
+strict_role = true
+import_policy_chain = ["by-group"]
+next_hop_ownership = "strict_peer"
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+peer_group = "fabric"
+"#);
+    let update = |attributes: &[u8], route: u8| {
+        let body = body(&[65002], attributes, &[32, 198, 51, 100, route]);
+        record(4, 2, 65002, &message(2, &body))
+    };
+    let otc = [&next_hop(2)[..], &[0xc0, 35, 4, 0, 0, 0xfd, 0xea]].concat();
+    let file = lab.write(&[
+        announce(2, 65002, 1),
+        update(&next_hop(99), 2),
+        update(&otc, 3),
+    ]);
+    let member = lab.json(&file)["neighbors"][0].clone();
+    assert_eq!(counts(&member), (0, 3), "{member:#}");
+    let reasons: Vec<_> = (member["reasons"].as_array().unwrap().iter())
+        .map(|reason| reason["reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        reasons,
+        ["next_hop_ownership", "otc_route_leak", "policy_reject"]
+    );
+}
+
+#[test]
+fn an_extended_message_and_an_ipv6_next_hop_for_ipv4_are_judged() {
+    let lab = lab(MEMBERS);
+    let nlri: Vec<u8> = (0..1000u16)
+        .flat_map(|route| {
+            let [high, low] = route.to_be_bytes();
+            [32, 198, 51, high, low]
+        })
+        .collect();
+    let long = body(&[65003], &next_hop(3), &nlri);
+    let long = record(4, 3, 65003, &message(2, &long));
+    let ipv6_next_hop = |host: u8| {
+        let mut reach = vec![0x80, 14, 26, 0, 1, 1, 16];
+        reach.extend([0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3]);
+        reach.extend([0, 32, 198, 51, 100, 3]);
+        let asn = 65000 + u32::from(host);
+        record(4, host, asn, &message(2, &body(&[asn], &reach, &[])))
+    };
+    let report = lab.json(&lab.write(&[long.clone(), ipv6_next_hop(2)]));
+    assert_eq!(counts(&report["neighbors"][1]), (1000, 0));
+    let member = &report["neighbors"][0];
+    assert_eq!(member["reasons"][0]["reason"], "next_hop_ownership");
+    // Without IPv6 unicast there is no extended next hop either.
+    let report = lab.json(&lab.write(&[long, ipv6_next_hop(3)]));
+    let member = &report["neighbors"][1];
+    assert_eq!(member["would_reset"]["first_record"], 2, "{member:#}");
+}
+
+/// A rejection from before the session end is gone too.
+#[test]
+fn our_own_as_is_rejected_and_forgotten_with_its_session() {
+    let lab = lab(MEMBERS);
+    let looping = body(&[65002, 65001], &next_hop(2), &[32, 198, 51, 100, 1]);
+    let looping = record(4, 2, 65002, &message(2, &looping));
+    let accepted = announce(2, 65002, 2);
+    let file = lab.write(&[looping.clone(), accepted.clone()]);
+    let member = lab.json(&file)["neighbors"][0].clone();
+    assert_eq!(counts(&member), (1, 1), "{member:#}");
+    assert_eq!(member["reasons"][0]["reason"], "as_path_loop");
+    let end = record(5, 2, 65002, &[0, 6, 0, 1]);
+    let file = lab.write(&[looping, end, accepted]);
+    let member = lab.json(&file)["neighbors"][0].clone();
+    assert_eq!(counts(&member), (1, 0), "{member:#}");
+}
+
+#[test]
+fn peers_without_an_entry_are_listed_by_address_and_as() {
+    let lab = lab(MEMBERS);
+    let file = lab.write(&[
+        announce(9, 65010, 1),
+        announce(9, 65009, 1),
+        announce(8, 65011, 1),
+        announce(9, 65010, 2),
+    ]);
+    let output = lab.check(&file, true);
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let peers: Vec<_> = (report["unmatched_peers"].as_array().unwrap().iter())
+        .map(|peer| {
+            let number = |key: &str| peer[key].as_u64().unwrap();
+            (
+                peer["address"].as_str().unwrap(),
+                number("asn"),
+                number("updates"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        peers,
+        [
+            ("10.0.0.8", 65011, 1),
+            ("10.0.0.9", 65009, 1),
+            ("10.0.0.9", 65010, 2),
+        ]
+    );
 }
 
 #[test]

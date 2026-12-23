@@ -117,7 +117,9 @@ Add `--json` for one JSON document with the same content.
 
 The numbers are the member's routes at the end of the recording. A later UPDATE
 for the same prefix replaces the earlier one, and a withdrawn route is not
-counted. With Add-Path, each path of a prefix counts.
+counted. When the member marks the begin and end of its refresh (RFC 7313),
+routes it did not repeat are removed too. With Add-Path, each path of a prefix
+counts.
 
 Each line below a neighbor is one reason: how many routes, the reason, its
 detail (for a policy, the name of the policy and term) and up to five prefixes.
@@ -136,8 +138,8 @@ A neighbor's state tells you how far to trust its numbers. The JSON calls it
 
 | Status | In the text | Meaning |
 |---|---|---|
-| `evaluated` | the counts | Every recorded UPDATE was checked, and nothing in this entry needs information the file lacks. |
-| `partial` | `PARTIAL, see notes` | The counts are real, but something could change them. The notes say what: for example, the policy uses RPKI state, a prefix limit is set, or the session ended during the recording. |
+| `evaluated` | the counts | Every route of every recorded UPDATE was accepted, rejected or withdrawn, and nothing in this entry needs information the file lacks. |
+| `partial` | `PARTIAL, see notes` | The counts are real, but something could change them. The notes say what: for example, the policy uses RPKI state, a prefix limit is set, the session ended during the recording, a refresh did not finish, or the member sends a family the entry does not configure. |
 | `not_evaluated` | `NOT EVALUATED` | There is no result for this neighbor. For example, the recorded AS number is not the configured one, so the session would never come up. |
 | `no_updates` | `no UPDATE recorded` | The file has nothing from this neighbor. |
 

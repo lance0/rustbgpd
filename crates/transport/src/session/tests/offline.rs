@@ -293,6 +293,8 @@ async fn offline(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (
     }
     let routes = routes(std::mem::take(&mut harness.to_rib), harness.rejections());
     assert_eq!(routes.len(), harness.accepted() + harness.rejected());
+    // Every route is accounted for, whatever the verdict.
+    assert_eq!(harness.misplaced_routes() + harness.ignored_routes(), 0);
     let OfflineUpdate::Reset(end) = harness.update(asn, true, false, last).await else {
         panic!("the last UPDATE must end the session");
     };
@@ -408,7 +410,10 @@ async fn offline_import_reports_what_it_cannot_judge() {
         OfflineUpdate::Processed
     );
     assert_eq!((harness.accepted(), harness.rejected()), (0, 0));
-    assert_eq!(harness.ignored_family_updates(), 1);
+    assert_eq!(
+        (harness.ignored_routes(), harness.misplaced_routes()),
+        (1, 0)
+    );
     // No unicast family at all.
     config.peer.families = vec![(Afi::L2Vpn, Safi::Evpn)];
     assert!(OfflineImport::new(config, None, BgpMetrics::new()).is_none());

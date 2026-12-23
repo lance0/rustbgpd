@@ -723,7 +723,6 @@ impl PeerSession {
         self.refresh_accounting.windows.len()
     }
 
-    #[cfg(test)]
     pub(super) fn refresh_accounting_has_window(&self, family: Family) -> bool {
         self.refresh_accounting.windows.contains_key(&family)
     }

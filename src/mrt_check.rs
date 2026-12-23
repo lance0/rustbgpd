@@ -76,7 +76,7 @@ struct Rejection {
     examples: Vec<String>,
 }
 
-/// UPDATEs that hit the same problem; the first one explains it.
+/// Messages that hit the same problem; the first one explains it.
 #[derive(Serialize)]
 struct Incident {
     updates: u64,
@@ -191,7 +191,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
         let interface = interface.interface.as_deref().unwrap_or_default();
         neighbors.push(unscoped(format!("%{interface}")));
     }
-    let mut unmatched: HashMap<IpAddr, UnmatchedPeer> = HashMap::new();
+    let mut unmatched: HashMap<(IpAddr, u32), UnmatchedPeer> = HashMap::new();
     let mut routes = 0;
     while let Some(message) = reader.next_message().map_err(|error| error.to_string())? {
         let address = message.peer_addr;
@@ -205,7 +205,8 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
                 routes = routes + neighbor.accepted + neighbor.rejected - before;
             }
             (None, RecordedEvent::Update { .. }) => {
-                let peer = unmatched.entry(address).or_insert_with(|| UnmatchedPeer {
+                let key = (address, message.peer_asn);
+                let peer = unmatched.entry(key).or_insert_with(|| UnmatchedPeer {
                     address,
                     asn: message.peer_asn,
                     updates: 0,
@@ -213,7 +214,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
                 });
                 peer.updates += 1;
             }
-            (None, RecordedEvent::SessionBoundary) => {}
+            (None, RecordedEvent::RefreshMarker { .. } | RecordedEvent::SessionBoundary) => {}
         }
         if routes + unmatched.len() > max_routes {
             return Err(format!(
@@ -224,7 +225,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
     }
     neighbors.iter_mut().for_each(Neighbor::finish);
     let mut unmatched_peers: Vec<_> = unmatched.into_values().collect();
-    unmatched_peers.sort_unstable_by_key(|peer| peer.address);
+    unmatched_peers.sort_unstable_by_key(|peer| (peer.address, peer.asn));
     Ok(Report {
         schema: "rustbgpd-check-mrt/1",
         input: "messages",
@@ -321,7 +322,7 @@ impl Neighbor {
         let Some(import) = self.import.as_mut() else {
             return;
         };
-        let (incident, reason) = match event {
+        let outcome = match event {
             RecordedEvent::SessionBoundary => {
                 import.end_session();
                 (self.accepted, self.rejected) = (0, 0);
@@ -338,16 +339,19 @@ impl Neighbor {
                         "recorded with Add-Path, which this neighbor does not configure: the member would send one path per prefix".into(),
                     );
                 }
-                let outcome = import
+                import
                     .update(peer_asn, four_octet_as, add_path, &message)
-                    .await;
-                (self.accepted, self.rejected) = (import.accepted(), import.rejected());
-                match outcome {
-                    OfflineUpdate::Processed => return,
-                    OfflineUpdate::Refused(reason) => (&mut self.refused, reason),
-                    OfflineUpdate::Reset(reason) => (&mut self.would_reset, reason),
-                }
+                    .await
             }
+            RecordedEvent::RefreshMarker { message } => {
+                import.refresh_marker(peer_asn, &message).await
+            }
+        };
+        (self.accepted, self.rejected) = (import.accepted(), import.rejected());
+        let (incident, reason) = match outcome {
+            OfflineUpdate::Processed => return,
+            OfflineUpdate::Refused(reason) => (&mut self.refused, reason),
+            OfflineUpdate::Reset(reason) => (&mut self.would_reset, reason),
         };
         let first = Incident {
             updates: 0,
@@ -372,7 +376,7 @@ impl Neighbor {
         }
         if let Some(first) = &self.would_reset {
             note(format!(
-                "{} UPDATEs would reset the session, which drops its earlier routes; first at record {}: {}",
+                "{} messages would reset the session, which drops its earlier routes; first at record {}: {}",
                 first.updates, first.first_record, first.reason
             ));
         }
@@ -383,15 +387,22 @@ impl Neighbor {
                 self.session_ends
             ));
         }
-        if import.ignored_family_updates() > 0 {
+        if import.ignored_routes() > 0 {
             note(format!(
-                "{} announcements ignored: this neighbor does not configure their address family",
-                import.ignored_family_updates()
+                "{} announcements ignored: their address family is not configured for this neighbor or not checked",
+                import.ignored_routes()
             ));
         }
-        if import.paths_withheld() {
+        if import.misplaced_routes() > 0 {
+            note(format!(
+                "{} routes are not counted as their UPDATE sent them, for example paths withheld by the Add-Path limit per prefix",
+                import.misplaced_routes()
+            ));
+        }
+        if import.refresh_open() {
             note(
-                "paths over the Add-Path limit per prefix were withheld and are not counted".into(),
+                "a route refresh began and did not end: routes it did not repeat are still counted"
+                    .into(),
             );
         }
         let mut reasons: BTreeMap<_, (usize, Vec<String>)> = BTreeMap::new();

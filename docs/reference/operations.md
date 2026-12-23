@@ -357,15 +357,23 @@ the accepted and rejected routes. It starts no session, opens no socket and
 does not touch `runtime_state_dir`. It takes no other option.
 
 - **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
-  Add-Path), plain or gzip. Received UPDATEs are evaluated. A received OPEN or
-  NOTIFICATION, a state change out of Established, or another AS number or AS
-  number width for the same address ends that neighbor's session and removes
-  its routes. Other records are skipped and counted.
+  Add-Path), plain or gzip. Received UPDATEs are evaluated. The markers of an
+  enhanced route refresh (RFC 7313) are applied: its end removes the routes it
+  did not repeat. A received OPEN or NOTIFICATION, or a state change out of
+  Established, ends that neighbor's session and removes its routes. So does
+  another AS number or AS number width for the same address, and NLRI of one
+  family with path IDs after NLRI without, or the reverse. Other records are
+  skipped and counted.
 - **Matching:** by peer address, against `[[neighbors]]` entries with an
   address. Peers without an entry are listed, not evaluated.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
   IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
   export. An accepted route is not necessarily announced to anyone.
+- **Complete or `partial`:** after each UPDATE the check looks up every route it
+  named. An announced route must be accepted or rejected, and a withdrawn one
+  gone. A route that is not, for example a path withheld by the Add-Path limit
+  per prefix, or one of a family the entry does not configure, makes the result
+  `partial`.
 - **Limits:** one record in memory at a time, and at most 2,000,000 routes plus
   unmatched peers per run.
 
@@ -382,8 +390,8 @@ JSON fields (`schema` is `rustbgpd-check-mrt/1`):
 | `neighbors[].session_ends` | Session ends in the file; the counts start after the last one. |
 | `neighbors[].reasons[]` | `reason` as in `rbgp rib received PEER --rejected`, `detail` when there is one, `count`, and up to five `examples`. |
 | `neighbors[].notes` | What could change the result. |
-| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or an UPDATE would reset it: `updates`, `first_record`, `peer_asn`, `reason`. |
-| `unmatched_peers[]` | `address`, `asn`, `updates`, `in_dynamic_range`. |
+| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or a message would reset it: `updates` (the number of such messages), `first_record`, `peer_asn`, `reason`. |
+| `unmatched_peers[]` | One entry per `address` and `asn`, with `updates` and `in_dynamic_range`. |
 
 Exit codes: 0 = the file was read to the end and a configured neighbor has an
 UPDATE, whatever the verdicts; 1 = the config was rejected; 2 = invalid

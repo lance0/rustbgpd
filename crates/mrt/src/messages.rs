@@ -37,6 +37,13 @@ pub enum RecordedEvent {
         /// The UPDATE's NLRI carry Add-Path path IDs.
         add_path: bool,
     },
+    /// A received ROUTE-REFRESH that begins or ends an enhanced route refresh
+    /// (RFC 7313), with its BGP header. The end removes what the peer did not
+    /// repeat.
+    RefreshMarker {
+        /// The complete message as received.
+        message: Bytes,
+    },
     /// The session ended or started again: a received OPEN or NOTIFICATION,
     /// or a state change out of Established.
     SessionBoundary,
@@ -108,8 +115,9 @@ impl MessageReader {
         self.records
     }
 
-    /// Records skipped because they are not a received UPDATE or a session
-    /// boundary: KEEPALIVEs, sent messages, table dumps, unknown types.
+    /// Records skipped because they do not change the peer's routes:
+    /// KEEPALIVEs, refresh requests, sent messages, table dumps, unknown
+    /// types.
     #[must_use]
     pub fn other_records(&self) -> u64 {
         self.other_records
@@ -221,17 +229,7 @@ impl MessageReader {
             {
                 return Err(malformed(start, "record does not hold one BGP message"));
             }
-            match body[18] {
-                message_type::UPDATE => Some(RecordedEvent::Update {
-                    message: body,
-                    four_octet_as,
-                    add_path: matches!(subtype, 8 | 9),
-                }),
-                message_type::OPEN | message_type::NOTIFICATION => {
-                    Some(RecordedEvent::SessionBoundary)
-                }
-                _ => None,
-            }
+            message_event(body, four_octet_as, matches!(subtype, 8 | 9))
         };
         Ok(event.map_or(Step::Other, |event| {
             Step::Message(RecordedMessage {
@@ -257,6 +255,23 @@ impl MessageReader {
             offset: self.offset,
             context,
         }
+    }
+}
+
+/// What one whole received message means for the peer's routes.
+fn message_event(message: Bytes, four_octet_as: bool, add_path: bool) -> Option<RecordedEvent> {
+    match message[18] {
+        message_type::UPDATE => Some(RecordedEvent::Update {
+            message,
+            four_octet_as,
+            add_path,
+        }),
+        // Subtypes 1 and 2; 0 asks for our routes.
+        message_type::ROUTE_REFRESH if matches!(message.get(21), Some(1 | 2)) => {
+            Some(RecordedEvent::RefreshMarker { message })
+        }
+        message_type::OPEN | message_type::NOTIFICATION => Some(RecordedEvent::SessionBoundary),
+        _ => None,
     }
 }
 
@@ -324,6 +339,8 @@ mod tests {
             &update(),
         ]
         .concat();
+        let marker = |subtype| message(message_type::ROUTE_REFRESH, &[0, 1, subtype, 1]);
+        let two_byte_marker = [&two_byte[..40], &marker(2)].concat();
         let file = [
             record(16, 4, &as4(&update())),
             record(16, 9, &as4(&update())),
@@ -332,8 +349,12 @@ mod tests {
             record(16, 4, &as4(&message(message_type::OPEN, &[0; 10]))),
             record(16, 4, &as4(&message(message_type::NOTIFICATION, &[6, 2]))),
             record(16, 5, &as4(&[0, 6, 0, 1])),
-            // Not of interest: a KEEPALIVE, the way up, a sent message, a
-            // table dump, an unknown subtype and an unknown type.
+            record(16, 4, &as4(&marker(1))),
+            record(16, 1, &two_byte_marker),
+            // Not of interest: a request for our routes, a KEEPALIVE, the way
+            // up, a sent message, a table dump, an unknown subtype and an
+            // unknown type.
+            record(16, 4, &as4(&marker(0))),
             record(16, 4, &as4(&message(message_type::KEEPALIVE, &[]))),
             record(16, 5, &as4(&[0, 5, 0, 6])),
             record(16, 7, b"sent"),
@@ -344,7 +365,7 @@ mod tests {
         .concat();
         let (messages, other, error) = read(file);
         assert!(error.is_none(), "{error:?}");
-        assert_eq!(other, 6);
+        assert_eq!(other, 7);
         let v4: IpAddr = "10.0.0.2".parse().unwrap();
         let event = |four_octet_as, add_path| RecordedEvent::Update {
             message: update().into(),
@@ -359,6 +380,18 @@ mod tests {
             (v4, RecordedEvent::SessionBoundary),
             (v4, RecordedEvent::SessionBoundary),
             (v4, RecordedEvent::SessionBoundary),
+            (
+                v4,
+                RecordedEvent::RefreshMarker {
+                    message: marker(1).into(),
+                },
+            ),
+            (
+                "::1".parse().unwrap(),
+                RecordedEvent::RefreshMarker {
+                    message: marker(2).into(),
+                },
+            ),
         ];
         assert_eq!(messages.len(), expected.len());
         for (message, (peer_addr, event)) in messages.iter().zip(expected) {
