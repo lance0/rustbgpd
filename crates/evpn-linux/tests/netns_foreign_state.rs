@@ -3468,3 +3468,260 @@ async fn l2_foreign_guard_refuses_after_a_cached_member_port_disappears() {
     assert_eq!(error.class(), FailureClass::Transient, "{error}");
     assert!(rows_for_bridge("br100", &guard_mac_str(mac)).is_empty());
 }
+
+// ─────────────────────────────────────────────────────────────────
+// Writes that the kernel refuses for a while
+// ─────────────────────────────────────────────────────────────────
+
+/// An actor that checks the kernel every 500 ms, and its latest report.
+struct RefusalActor {
+    intent_tx: watch::Sender<Arc<DataplaneIntent>>,
+    report: watch::Receiver<Option<rustbgpd_evpn::DataplaneReport>>,
+    shutdown: CancellationToken,
+    join: tokio::task::JoinHandle<()>,
+}
+
+impl RefusalActor {
+    async fn spawn() -> Self {
+        let (intent_tx, mut report_rx, shutdown, join) =
+            spawn_reconcile_actor_with(ReconcileActorConfig {
+                periodic_dump: Duration::from_millis(500),
+                fdb_adoption_reap_deferral: Duration::from_secs(3),
+                ..ReconcileActorConfig::for_tests()
+            })
+            .await;
+        let (tx, report) = watch::channel(None);
+        tokio::spawn(async move {
+            while let Some(report) = report_rx.recv().await {
+                tx.send_replace(Some(report));
+            }
+        });
+        Self {
+            intent_tx,
+            report,
+            shutdown,
+            join,
+        }
+    }
+
+    /// Still-refused writes of `kind`, once a pass has acted on `generation`.
+    async fn refused(&mut self, generation: u64, kind: &str) -> u64 {
+        let report = self.report.wait_for(|report| {
+            report
+                .as_ref()
+                .is_some_and(|report| report.intent_generation >= generation)
+        });
+        let report = tokio::time::timeout(Duration::from_secs(30), report)
+            .await
+            .expect("no report")
+            .unwrap();
+        let failures = &report.as_ref().unwrap().current_apply_failures;
+        let refused = failures
+            .iter()
+            .filter(|((_, k, class), _)| *k == kind && *class == "permanent");
+        refused.map(|(_, count)| count).sum()
+    }
+
+    async fn stop(self) {
+        self.shutdown.cancel();
+        self.join.await.unwrap();
+    }
+}
+
+/// Wait up to 12 periodic checks for `done`.
+async fn after_refusal(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..60 {
+        if done() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{what} 12 periodic checks after the cause of the refusal is gone");
+}
+
+/// The kernel refuses the route while the remote VTEP address is a local
+/// address in the VRF, and the neighbor while the L3VXLAN device has no IPv6.
+/// Both come back once the cause is gone.
+#[tokio::test]
+async fn l3_refused_routes_come_back() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l3-refused");
+        setup_l3_topology(&ns);
+        run_inner(&ns, "l3_refused_routes_come_back");
+        return;
+    }
+    for (family, prefix, hop, _) in L3_FAMILIES {
+        let local_vtep = l3_family_vtep(family);
+        if family == "-4" {
+            ip_line("link add in-vrf type dummy");
+            ip_line("link set in-vrf master vrf-test up");
+            ip_line(&format!("addr add {hop}/32 dev in-vrf"));
+        } else {
+            // A device below an MTU of 1280 has no IPv6.
+            ip_line("link set l3vxlan-test mtu 1200");
+        }
+        let mut routes = RemoteIpPrefixTable::new();
+        routes.insert_resolved(
+            IpVrfId::new(L3_VNI).unwrap(),
+            RemoteIpPrefixEntry::single(
+                l3_family_prefix(family),
+                hop.parse().unwrap(),
+                L3_VNI,
+                l3_router_mac(),
+            ),
+        );
+        let mut intent = (*l3_intent(1, false)).clone();
+        intent.ip_vrfs = Arc::new(l3_ip_vrfs_at(local_vtep));
+        intent.remote_ip_prefixes = Arc::new(routes);
+        let mut actor = RefusalActor::spawn().await;
+        actor.intent_tx.send(Arc::new(intent)).unwrap();
+        assert_ne!(actor.refused(1, "l3").await, 0, "{family}: not refused");
+        assert_eq!(l3_rows(family).0, "", "{family}");
+        if family == "-4" {
+            ip_line(&format!("addr del {hop}/32 dev in-vrf"));
+        } else {
+            ip_line("link set l3vxlan-test mtu 1450");
+        }
+        after_refusal(&format!("{family}: no route"), || {
+            l3_rows(family).0.contains(prefix)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(actor.refused(1, "l3").await, 0, "{family}");
+        actor.stop().await;
+    }
+}
+
+fn refused_macs_intent(
+    generation: u64,
+    instances: &EvpnInstanceTable,
+    macs: u16,
+) -> Arc<DataplaneIntent> {
+    let mut table = RemoteMacTable::builder();
+    for n in 0..macs {
+        let entry = RemoteMacEntry {
+            remote_vtep_ip: "10.0.0.2".parse().unwrap(),
+            mobility_sequence: None,
+            alias_vtep_ips: Vec::new(),
+            alias_group_key: None,
+            single_active_backup_vtep_ip: None,
+            source: RemoteMacSource::EvpnRibBestPath,
+        };
+        let [high, low] = n.to_be_bytes();
+        let mac = MacAddress::new([2, 0, 0, 0, high, low]);
+        let vni = EvpnInstanceId::new(GUARD_VNI).unwrap();
+        table.insert(vni, mac, entry).unwrap();
+    }
+    let mut intent = (*l2_intent(generation, false)).clone();
+    intent.instances = Arc::new(instances.clone());
+    intent.remote_macs = Arc::new(table.build());
+    Arc::new(intent)
+}
+
+/// Our rows on the VXLAN device: those of the device and those of the bridge.
+fn refused_mac_rows() -> (usize, usize) {
+    let rows = shell("bridge", &["fdb", "show", "dev", "vxlan100"]);
+    let ours = || rows.lines().filter(|row| row.contains("extern_learn"));
+    (
+        ours().filter(|row| row.contains(" self")).count(),
+        ours().filter(|row| row.contains(" master ")).count(),
+    )
+}
+
+fn vxlan_vlan(verb: &str, vid: &str) {
+    run("bridge", &["vlan", verb, "vid", vid, "dev", "vxlan100"]);
+}
+
+/// The VLAN leaves the VXLAN port while a pass writes 4,000 MACs. The kernel
+/// refuses the rest of them, and they come back with the VLAN.
+#[tokio::test]
+async fn l2_refused_macs_come_back() {
+    const MACS: u16 = 4_000;
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l2-refused");
+        setup_guard_vlan_topology(&ns);
+        run_inner(&ns, "l2_refused_macs_come_back");
+        return;
+    }
+    let mut actor = RefusalActor::spawn().await;
+    actor
+        .intent_tx
+        .send(refused_macs_intent(1, &guard_vlan_instance(), MACS))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while refused_mac_rows().1 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no MAC was installed");
+    vxlan_vlan("del", "10");
+    let _ = actor.refused(1, "fdb").await;
+    let all = usize::from(MACS);
+    assert!(refused_mac_rows().1 < all, "no write was refused");
+    vxlan_vlan("add", "10");
+    after_refusal("MACs still missing", || refused_mac_rows() == (all, all)).await;
+    actor.stop().await;
+}
+
+/// A MAC is withdrawn while its VLAN is off the VXLAN port, so that neither of
+/// its rows can be deleted. Both go once they can be attributed again: by the
+/// same process, after the instance went and came back, or after a restart.
+#[tokio::test]
+async fn l2_refused_vlan_does_not_keep_a_withdrawn_mac() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged foreign-state test");
+        return;
+    }
+    if !is_inner() {
+        let ns = NetnsFixture::create("l2-withdrawn");
+        setup_guard_vlan_topology(&ns);
+        run_inner(&ns, "l2_refused_vlan_does_not_keep_a_withdrawn_mac");
+        return;
+    }
+    let instances = guard_vlan_instance();
+    let pause = || tokio::time::sleep(Duration::from_millis(1_200));
+    for case in ["VLAN back", "deleted instance", "restart"] {
+        let mut actor = RefusalActor::spawn().await;
+        let send = |actor: &RefusalActor, generation, instances: &EvpnInstanceTable, macs| {
+            let intent = refused_macs_intent(generation, instances, macs);
+            actor.intent_tx.send(intent).unwrap();
+        };
+        send(&actor, 1, &instances, 1);
+        assert_eq!(actor.refused(1, "fdb").await, 0, "{case}");
+        assert_eq!(refused_mac_rows(), (1, 1), "{case}");
+        vxlan_vlan("del", "10");
+        pause().await;
+        send(&actor, 2, &instances, 0);
+        pause().await;
+        match case {
+            "deleted instance" => {
+                send(&actor, 3, &EvpnInstanceTable::new(), 0);
+                pause().await;
+            }
+            "restart" => {
+                actor.stop().await;
+                actor = RefusalActor::spawn().await;
+                send(&actor, 3, &instances, 0);
+                pause().await;
+            }
+            _ => {}
+        }
+        vxlan_vlan("add", "10");
+        pause().await;
+        send(&actor, 4, &instances, 0);
+        after_refusal(&format!("{case}: rows are still there"), || {
+            refused_mac_rows() == (0, 0)
+        })
+        .await;
+        actor.stop().await;
+    }
+}

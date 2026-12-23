@@ -2086,7 +2086,9 @@ async fn permanent_failure_suppression_is_per_op_fingerprint() {
         vlan: None,
         dst: ipa("10.0.0.2"),
     };
-    h.handle.inject_failure_kernel_too_old(Some(target));
+    for _ in 0..4 {
+        h.handle.inject_failure_kernel_too_old(Some(target.clone()));
+    }
 
     let mut macs = RemoteMacTable::builder();
     macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
@@ -2118,7 +2120,7 @@ async fn permanent_failure_suppression_is_per_op_fingerprint() {
         "first apply did not run; got count={after_first}"
     );
 
-    // Periodic dumps must not retry while the op shape is unchanged.
+    // Each periodic check tries the unchanged op once more.
     for _ in 0..3 {
         tokio::time::advance(Duration::from_secs(61)).await;
         tokio::task::yield_now().await;
@@ -2129,12 +2131,8 @@ async fn permanent_failure_suppression_is_per_op_fingerprint() {
             .iter()
             .any(|r| r.failed.is_empty() && r.instance_status[0].current_apply_failure_count == 1)
     );
-    assert_eq!(
-        h.handle.apply_count(),
-        after_first,
-        "suppressed op shape was re-applied (count {after_first} -> {})",
-        h.handle.apply_count()
-    );
+    assert_eq!(h.handle.apply_count(), after_first + 3);
+    let after_checks = h.handle.apply_count();
 
     // Publish a fresh intent generation with the SAME op shape
     // (still 10.0.0.2, no mobility seq). Per-op-fingerprint
@@ -2151,8 +2149,8 @@ async fn permanent_failure_suppression_is_per_op_fingerprint() {
     tokio::task::yield_now().await;
     let after_same_gen = h.handle.apply_count();
     assert_eq!(
-        after_same_gen, after_first,
-        "generation bump alone re-applied a suppressed op (count {after_first} -> {after_same_gen}); \
+        after_same_gen, after_checks,
+        "generation bump alone re-applied a suppressed op (count {after_checks} -> {after_same_gen}); \
          suppression must be per-op-fingerprint, not generation-wide"
     );
 
@@ -4610,7 +4608,9 @@ async fn l3_permanent_route_failure_suppresses_until_shape_changes() {
         next_hops: vec![ipa("10.0.0.2"), ipa("10.0.0.3")],
         router_mac: l3_router_mac(),
     };
-    h.handle.inject_failure_kernel_too_old(Some(target));
+    for _ in 0..4 {
+        h.handle.inject_failure_kernel_too_old(Some(target.clone()));
+    }
 
     h.intent_tx
         .send(l3_intent(
@@ -4635,11 +4635,9 @@ async fn l3_permanent_route_failure_suppresses_until_shape_changes() {
         tokio::task::yield_now().await;
     }
     let _ = h.try_drain_reports().await;
-    assert_eq!(
-        h.handle.apply_count(),
-        after_first,
-        "unchanged permanent-failed L3 route op retried"
-    );
+    // Each periodic check tries the unchanged op once more.
+    assert_eq!(h.handle.apply_count(), after_first + 3);
+    let after_first = h.handle.apply_count();
 
     h.intent_tx
         .send(l3_intent(
@@ -14070,6 +14068,312 @@ async fn refused_l3_nhg_rows_run_once_per_drift_check() {
         assert_eq!(h.handle.l3_routes().len(), 2 * rows);
         h.shutdown().await;
     }
+}
+
+/// The kernel refuses 4,000 writes, as after a lost capability. Each check
+/// tries each write once in its own pass, only the first refusal warns, and
+/// the writes land at the first check after the kernel accepts them.
+#[tokio::test(start_paused = true)]
+async fn refused_writes_run_once_per_check() {
+    const WRITES: u32 = 4_000;
+    const CHECKS: usize = 3;
+    for l3 in [false, true] {
+        let (capture, _guards) = capture_logs("op");
+        let mut h = spawn_l3_group_harness();
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let routes = l3_r2_table(1, WRITES, false);
+        let targets: Vec<_> = if l3 {
+            let prefixes = routes.iter().map(|((_, prefix), _)| *prefix);
+            let op = |prefix| DataplaneOp::AddRemoteIpRoute {
+                vrf_id: l3_vrf_id(),
+                prefix,
+                table_id: L3_TABLE_ID,
+                l3vxlan_ifindex: L3_IFINDEX,
+                next_hop: ipa("10.0.0.4"),
+                router_mac: l3_r2_mac(0),
+            };
+            prefixes.map(op).collect()
+        } else {
+            let op = |n| DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: numbered_mac(n),
+                vlan: None,
+                dst: ipa("10.0.0.2"),
+            };
+            (0..WRITES).map(op).collect()
+        };
+        for target in std::iter::repeat_n(&targets, CHECKS + 1).flatten() {
+            h.handle
+                .inject_failure_permission_denied(Some(target.clone()));
+        }
+        let wanted = if l3 {
+            l3_intent(1, l3_ip_vrfs(), routes)
+        } else {
+            let mut macs = RemoteMacTable::builder();
+            for n in 0..WRITES {
+                macs.insert(vni(100), numbered_mac(n), entry("10.0.0.2", None))
+                    .unwrap();
+            }
+            intent(1, skipped_row_instances(), macs.build())
+        };
+        h.intent_tx.send(wanted).unwrap();
+        let first = wait_for_generation(&mut h, 1).await;
+        let (scope, kind) = if l3 {
+            (l3_vrf_id().as_u32(), "l3")
+        } else {
+            (100, "fdb")
+        };
+        let refused = [((Some(vni(scope)), kind, "permanent"), u64::from(WRITES))];
+        assert_eq!(first.current_apply_failures, refused.into());
+        drain_reports_for(&mut h, 5).await;
+        let passes = h.handle.snapshot_dump_calls();
+        let writes = h.handle.apply_count();
+        drain_reports_for(&mut h, CHECKS as u64 * 60).await;
+        assert_eq!(h.handle.snapshot_dump_calls() - passes, CHECKS as u64);
+        assert_eq!(h.handle.apply_count() - writes, CHECKS * targets.len());
+        let landed = |h: &Harness| {
+            if l3 {
+                h.handle.l3_routes().len()
+            } else {
+                h.handle.kernel_snapshot().fdb_len()
+            }
+        };
+        assert_eq!(landed(&h), 0);
+        drain_reports_for(&mut h, 59).await;
+        assert_eq!(landed(&h), targets.len());
+        h.intent_tx
+            .send_modify(|wanted| Arc::make_mut(wanted).generation = 2);
+        let last = wait_for_generation(&mut h, 2).await;
+        assert!(last.current_apply_failures.is_empty());
+        h.shutdown().await;
+        let lines = capture.lines.lock().unwrap();
+        let count = |level, text| {
+            lines
+                .iter()
+                .filter(|(l, line)| *l == level && line.contains(text))
+                .count()
+        };
+        assert_eq!(
+            count(tracing::Level::WARN, "failed permanently"),
+            targets.len()
+        );
+        assert_eq!(
+            count(tracing::Level::DEBUG, "still refused"),
+            CHECKS * targets.len()
+        );
+    }
+}
+
+/// The check that would try a refused route again can't read which L3 rows are
+/// there, so the write waits. The route still counts as refused.
+#[tokio::test(start_paused = true)]
+async fn refused_route_counts_while_its_retry_waits() {
+    let mut h = spawn_l3_group_harness();
+    let routes = l3_r2_table(1, 1, false);
+    let route = DataplaneOp::AddRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix: routes.iter().next().unwrap().0.1,
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.4"),
+        router_mac: l3_r2_mac(0),
+    };
+    h.handle.inject_failure_permission_denied(Some(route));
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), routes))
+        .unwrap();
+    let first = wait_for_generation(&mut h, 1).await;
+    let scope = Some(vni(l3_vrf_id().as_u32()));
+    let refused = BTreeMap::from([((scope, "l3", "permanent"), 1)]);
+    assert_eq!(first.current_apply_failures, refused);
+    drain_reports_for(&mut h, 50).await;
+    h.handle.inject_l3_adoption_dump_failure();
+    let withheld = tokio::time::timeout(Duration::from_secs(15), h.report_rx.recv());
+    let withheld = withheld.await.expect("no check").unwrap();
+    assert!(h.handle.l3_routes().is_empty(), "the write has to wait");
+    assert_eq!(withheld.current_apply_failures, refused);
+    drain_reports_for(&mut h, 61).await;
+    assert_eq!(h.handle.l3_routes().len(), 1);
+    h.shutdown().await;
+}
+
+/// Rows that were installed vanish, and the kernel refuses each repair. They
+/// count as refused until they are back, also while a retry waits.
+#[tokio::test(start_paused = true)]
+async fn refused_repairs_count_until_the_rows_are_back() {
+    let [single_mac, group_mac] = [l3_r2_mac(0), l3_r2_mac(1)];
+    let routes = mixed_l3_prefixes(single_mac, group_mac);
+    let (mut h, first) = spawn_l3_ready(routes.clone()).await;
+    assert_eq!(first.current_apply_failures, BTreeMap::new());
+    let vrf_id = l3_vrf_id();
+    let prefix = EvpnIpPrefixValue::V4(Ipv4Prefix::new([203, 0, 113, 0].into(), 24));
+    h.handle.force_remove_l3_route(L3_TABLE_ID, prefix);
+    h.handle
+        .force_remove_l3_neighbor(L3_IFINDEX, ipa("10.0.0.2"));
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, single_mac);
+    let _ = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, group_mac);
+    for repair in [
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.4"),
+            router_mac: single_mac,
+        },
+        DataplaneOp::AddL3Neighbor {
+            vrf_id,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.2"),
+            router_mac: group_mac,
+        },
+        DataplaneOp::AddL3VxlanFdb {
+            vrf_id,
+            l3vxlan_ifindex: L3_IFINDEX,
+            router_mac: single_mac,
+            next_hop: ipa("10.0.0.4"),
+        },
+    ] {
+        h.handle.inject_failure_permission_denied(Some(repair));
+    }
+    h.handle.reject_l3_fdb_nhg_rows(1);
+    // The next pass repairs the route and the neighbor. The Router MACs wait
+    // for their retry.
+    for (generation, refused) in [(2, 4), (3, 2)] {
+        h.intent_tx
+            .send(l3_intent(generation, l3_ip_vrfs(), routes.clone()))
+            .unwrap();
+        let report = wait_for_generation(&mut h, generation).await;
+        let key = (Some(vni(vrf_id.as_u32())), "l3", "permanent");
+        assert_eq!(report.current_apply_failures, [(key, refused)].into());
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let repaired = tokio::time::timeout(Duration::from_secs(5), h.report_rx.recv());
+    let repaired = repaired.await.expect("no retry").unwrap();
+    assert_eq!(repaired.fdb_nhg_drift_counters.l3_fdb_repaired, 2);
+    assert_eq!(repaired.current_apply_failures, BTreeMap::new());
+    h.shutdown().await;
+}
+
+/// The kernel refuses to delete a withdrawn route, and something else removes
+/// it. The report of the pass that finds it gone no longer counts it.
+#[tokio::test(start_paused = true)]
+async fn refused_delete_stops_counting_once_the_route_is_gone() {
+    let (capture, _guards) = capture_logs("op");
+    let mut h = spawn_l3_group_harness();
+    let routes = l3_r2_table(1, 1, false);
+    let prefix = routes.iter().next().unwrap().0.1;
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), routes))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.l3_routes().len(), 1);
+    let delete = DataplaneOp::RemoveRemoteIpRoute {
+        vrf_id: l3_vrf_id(),
+        prefix,
+        table_id: L3_TABLE_ID,
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: ipa("10.0.0.4"),
+    };
+    h.handle.inject_failure_permission_denied(Some(delete));
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let mut report = wait_for_generation(&mut h, 2).await;
+    let scope = Some(vni(l3_vrf_id().as_u32()));
+    let refused = BTreeMap::from([((scope, "l3", "permanent"), 1)]);
+    h.handle.force_remove_l3_route(L3_TABLE_ID, prefix);
+    let retired = || {
+        let lines = capture.lines.lock().unwrap();
+        lines
+            .iter()
+            .any(|(_, line)| line.contains("retiring bookkeeping") && line.contains("IpRoute"))
+    };
+    while !retired() {
+        assert_eq!(report.current_apply_failures, refused);
+        let next = tokio::time::timeout(Duration::from_secs(300), h.report_rx.recv());
+        report = next.await.expect("no check").unwrap();
+    }
+    assert_eq!(report.current_apply_failures, BTreeMap::new());
+    h.shutdown().await;
+}
+
+/// A MAC is withdrawn while its VLAN is off the VXLAN port, where its VXLAN
+/// row is read without the VLAN. Both rows go once the instance is ready.
+#[tokio::test(start_paused = true)]
+async fn withdrawn_mac_goes_once_its_instance_is_ready_again() {
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    let send = |h: &Harness, generation, macs| {
+        let wanted = intent(generation, skipped_row_instances(), macs);
+        h.intent_tx.send(wanted).unwrap();
+    };
+    send(&h, 1, macs.build());
+    let _ = wait_for_generation(&mut h, 1).await;
+    let pair = h.handle.kernel_snapshot();
+    let pair = pair.find_fdb(vni(100), mac(1)).unwrap().clone();
+    let mut bridge_row = pair.clone();
+    bridge_row.dst = None;
+    bridge_row.flags.self_flag = false;
+    h.handle.pre_load_fdb(vni(100), bridge_row);
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "no VLAN".into(),
+        },
+    );
+    send(&h, 2, RemoteMacTable::new());
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.handle.pre_load_fdb(vni(100), pair);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    send(&h, 3, RemoteMacTable::new());
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+    h.shutdown().await;
+}
+
+/// Refused writes come back also after the kernel's nexthop list was refused,
+/// which ends the nexthop checks of this process. Group writes then come back
+/// without those checks.
+#[tokio::test(start_paused = true)]
+async fn refused_writes_come_back_without_nexthop_checks() {
+    let mut h = spawn_l3_group_harness();
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    let mut macs = RemoteMacTable::builder();
+    macs.insert(vni(100), mac(1), entry("10.0.0.2", None))
+        .unwrap();
+    let mut wanted = (*l3_intent(1, l3_ip_vrfs(), l3_r2_table(1, 1, true))).clone();
+    wanted.instances = skipped_row_instances().into();
+    h.intent_tx.send(Arc::new(wanted.clone())).unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert_eq!(h.handle.l3_vxlan_fdb().len(), 1);
+
+    h.handle.inject_failure_kernel_too_old(None);
+    drain_reports_for(&mut h, 60).await;
+    h.handle.clear_injected_failures();
+
+    h.handle
+        .inject_failure_permission_denied(Some(DataplaneOp::AddRemoteFdb {
+            vni: vni(100),
+            mac: mac(1),
+            vlan: None,
+            dst: ipa("10.0.0.2"),
+        }));
+    h.handle.reject_l3_fdb_nhg_rows(1);
+    wanted.generation = 2;
+    wanted.remote_macs = Arc::new(macs.build());
+    wanted.remote_ip_prefixes = Arc::new(l3_r2_table(2, 1, true));
+    h.intent_tx.send(Arc::new(wanted)).unwrap();
+    let refused = wait_for_generation(&mut h, 2).await;
+    assert_eq!(refused.current_apply_failures.len(), 2);
+    drain_reports_for(&mut h, 61).await;
+    assert!(h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert_eq!(h.handle.l3_vxlan_fdb().len(), 2);
+    h.shutdown().await;
 }
 
 /// A drift check clears the refusals, but the rows cannot be written: another

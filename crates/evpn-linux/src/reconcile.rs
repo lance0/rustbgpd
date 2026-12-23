@@ -1093,8 +1093,8 @@ struct ActorState {
     /// Same fingerprint-equality semantics as the BUM map: a new
     /// desired state for the same ifindex clears the suppression.
     ac_gate_permanent_failures: BTreeMap<u32, DataplaneOp>,
-    /// When refused port writes were last let through once more.
-    last_port_refusal_retry: Option<Instant>,
+    /// When refused port, FDB and L3 writes were last let through once more.
+    last_refusal_retry: Option<Instant>,
     /// AC ports whose last `SetAcPortState` returned `Unconfirmed`. Port
     /// identity lives in `last_ac_gate_managed`, which keeps them as blocked.
     ac_gate_unconfirmed: BTreeSet<u32>,
@@ -1183,6 +1183,9 @@ struct ActorState {
     /// and must stay at `debug!` until one full census observes the expected
     /// kernel row intact.
     warned_l3_fdb_drift: BTreeSet<(u32, MacAddress)>,
+    /// Router MAC rows whose repair the kernel refused, for the report. Their
+    /// retry runs on backoff.
+    refused_l3_fdb_repairs: BTreeMap<(u32, MacAddress), IpVrfId>,
     /// LAN-290: NHIDs inside rustbgpd's reserved ranges whose kernel
     /// object is shape-conflicting (written by a co-resident netlink
     /// agent in violation of the single-writer contract). Each ID is
@@ -1267,11 +1270,13 @@ struct ActorState {
     /// retry when the desired op changes, suppress when the exact
     /// permanent-failed op recurs.
     l3_permanent_failures: BTreeMap<L3OpKey, DataplaneOp>,
-    /// Group installs whose refusal a drift check cleared and that have not
-    /// run since. They still block adoption cleanup, and a repeated refusal
-    /// logs at debug. A key leaves when its install succeeds, is refused
-    /// again or leaves the plan.
-    l3_refusals_cleared: BTreeSet<L3OpKey>,
+    /// Refused ops that the next pass may run: a periodic check cleared them,
+    /// or they repair a lost route or neighbor, which no pass suppresses.
+    /// A group op among them still blocks adoption cleanup, and a repeated
+    /// refusal logs at debug. A key leaves when its op succeeds, is refused
+    /// again or leaves the plan. Any install of the same group row counts as
+    /// the same op.
+    l3_refusals_cleared: BTreeMap<L3OpKey, DataplaneOp>,
     /// ADR-0059 slice 3b: NHID allocator + per-group refcount state
     /// for FDB nexthop groups. Constructed empty; populated during
     /// the first reconcile pass by the startup-adoption helper, then
@@ -1496,7 +1501,7 @@ impl ActorState {
             hidden_ports: HiddenPorts::default(),
             ac_gate_retry: RetrySchedule::new(),
             ac_gate_permanent_failures: BTreeMap::new(),
-            last_port_refusal_retry: None,
+            last_refusal_retry: None,
             ac_gate_unconfirmed: BTreeSet::new(),
             last_drain_ports: PortDrainOutcome::Clean,
             last_ac_gate_managed: BTreeMap::new(),
@@ -1516,6 +1521,7 @@ impl ActorState {
             l3_repair_errors: BTreeSet::new(),
             l3_neighbors_tried: BTreeMap::new(),
             warned_l3_fdb_drift: BTreeSet::new(),
+            refused_l3_fdb_repairs: BTreeMap::new(),
             foreign_nhids: BTreeSet::new(),
             foreign_since_report: ForeignStateCounters::default(),
             warned_managed_netdevs: BTreeSet::new(),
@@ -1535,7 +1541,7 @@ impl ActorState {
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
-            l3_refusals_cleared: BTreeSet::new(),
+            l3_refusals_cleared: BTreeMap::new(),
             event_stream_open: true,
             lookup_budget: LookupBudget::default(),
             l3_confirm: <[L3Confirm; 2]>::default(),
@@ -2778,19 +2784,35 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             )
         });
         // The kernel may take now what it refused for good before: a port that
-        // left and rejoined its bridge between two link lists looks the same.
-        // So a refused port write runs once more every `periodic_dump`.
+        // left and rejoined its bridge between two link lists looks the same,
+        // and so does a VLAN, address or IPv6 setting that came back. So a
+        // refused port, FDB or L3 write runs once more every `periodic_dump`,
+        // planned from the current intent. It gets no timer of its own: that
+        // would wake a full pass per write.
         if !snapshot.link_dump_incomplete
             && drift_check_due(
-                self.state.last_port_refusal_retry,
+                self.state.last_refusal_retry,
                 pass_started,
                 self.config.periodic_dump,
                 from_periodic_tick,
             )
         {
-            self.state.last_port_refusal_retry = Some(pass_started);
+            self.state.last_refusal_retry = Some(pass_started);
             self.state.bum_permanent_failures.clear();
             self.state.ac_gate_permanent_failures.clear();
+            self.state.flood_permanent_failures.clear();
+            // The drift check first restores the nexthops that a refused group
+            // write names, and then lets that write through itself.
+            let drift_retries_groups = !self.state.drift_disabled;
+            self.state.permanent_failures.retain(|_, op| {
+                drift_retries_groups && matches!(op, DataplaneOp::InstallFdbNhg { .. })
+            });
+            if !drift_retries_groups {
+                self.state.nhg_permanent_failures.clear();
+            }
+            self.retry_refused_l3_ops(|op| {
+                !(drift_retries_groups && matches!(op, DataplaneOp::InstallL3FdbNhg { .. }))
+            });
         }
         let (applied, failed) = self
             .apply_plan(
@@ -3252,15 +3274,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             });
             if !self.state.l3_refusals_cleared.is_empty() {
-                let installs: BTreeSet<L3OpKey> = l3_plan
+                let cleared = &mut self.state.l3_refusals_cleared;
+                let planned: BTreeSet<L3OpKey> = l3_plan
                     .ops
                     .iter()
-                    .filter(|op| matches!(op, DataplaneOp::InstallL3FdbNhg { .. }))
-                    .filter_map(l3_op_key)
+                    .filter_map(|op| {
+                        let key = l3_op_key(op)?;
+                        let same = cleared.get(&key)? == op
+                            || matches!(op, DataplaneOp::InstallL3FdbNhg { .. });
+                        same.then_some(key)
+                    })
                     .collect();
-                self.state
-                    .l3_refusals_cleared
-                    .retain(|key| installs.contains(key));
+                cleared.retain(|key, _| planned.contains(key));
             }
             let l3_now_ms = self.state.now_ms();
             // Apply-time fail-stop: an `AddRemoteIpRoute` whose
@@ -3377,6 +3402,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                             if let Some(key) = l3_key.as_ref() {
                                 self.state.l3_permanent_failures.remove(key);
+                                self.state.l3_refusals_cleared.remove(key);
                                 self.state.l3_retry.record_success(*key);
                             }
                             continue;
@@ -3773,7 +3799,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     Ok(outcome) => {
                         crate::l3_diff::record_l3_success(&mut self.state.l3_owned, op);
                         let recovered = l3_key.as_ref().is_some_and(|key| {
-                            self.state.l3_refusals_cleared.remove(key)
+                            self.state.l3_refusals_cleared.remove(key).is_some()
                                 || self.state.l3_retry.next_due_for(*key).is_some()
                                 || self.state.l3_permanent_failures.contains_key(key)
                         });
@@ -3890,22 +3916,27 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 }
                             }
                             FailureClass::Permanent => {
-                                // A drift check runs a refused group install
-                                // again, so its first failure was logged.
-                                let repeated = l3_key
-                                    .is_some_and(|key| self.state.l3_refusals_cleared.remove(&key));
+                                // A periodic check runs a refused op again,
+                                // so its first failure was logged.
+                                let repeated = l3_key.is_some_and(|key| {
+                                    self.state.l3_refusals_cleared.remove(&key).is_some()
+                                });
                                 if let Some(key) = l3_key {
                                     // Drop from the transient schedule
                                     // so we don't double-tick; the
                                     // fingerprint suppression takes
-                                    // over until the op shape changes.
+                                    // over until the op shape changes
+                                    // or the next periodic check.
                                     self.state.l3_retry.record_success(key);
                                     // A lost row was written before, so the
                                     // kernel can take it again, for example
                                     // once IPv6 is back on.
-                                    if restore.is_none() {
-                                        self.state.l3_permanent_failures.insert(key, op.clone());
-                                    }
+                                    let refused = if restore.is_none() {
+                                        &mut self.state.l3_permanent_failures
+                                    } else {
+                                        &mut self.state.l3_refusals_cleared
+                                    };
+                                    refused.insert(key, op.clone());
                                 }
                                 if repeated {
                                     tracing::debug!(?op, error = %e, "L3 op is still refused");
@@ -3914,9 +3945,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         ?class,
                                         error = %e,
                                         ?op,
-                                        "L3 op failed permanently; suppressed until op shape \
-                                         changes, or until the next periodic check for \
-                                         nexthop-group installs"
+                                        "L3 op failed permanently; suppressed until the next \
+                                         periodic check or until op shape changes"
                                     );
                                 }
                             }
@@ -4001,6 +4031,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             self.state.l3_repair_errors.clear();
             self.state.l3_neighbors_tried.clear();
             self.state.warned_l3_fdb_drift.clear();
+            self.state.refused_l3_fdb_repairs.clear();
             // No L3 intent — clear any leftover retry entries so a
             // removed VRF's stale deadlines cannot keep waking the
             // actor.
@@ -4035,7 +4066,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///    `InvalidArgument`) won't help. If the op shape *differs*
     ///    (e.g., the operator changed the remote VTEP after MAC
     ///    mobility, or transitioned add → remove), the suppression
-    ///    is cleared inline and the op runs.
+    ///    is cleared inline and the op runs. The caller clears all but
+    ///    the managed-device records once per periodic check, because
+    ///    the kernel can take later what it refused before.
     /// 2. **Per-op transient backoff.** Ops whose `(VNI, MAC)` key
     ///    is in the retry schedule and not yet due are skipped; the
     ///    actor's outer `tokio::select!` re-fires on the retry timer
@@ -4574,17 +4607,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                         .insert(fdb_key_for_failed, op.clone());
                                 }
                             }
-                            // The slow retry of a refused port or nexthop-group
-                            // write is not a new failure.
-                            if matches!(
-                                op,
-                                DataplaneOp::SetBumPortFlags { .. }
-                                    | DataplaneOp::SetAcPortState { .. }
-                                    | DataplaneOp::InstallFdbNhg { .. }
-                                    | DataplaneOp::UpdateFdbNhgMembers { .. }
-                            ) && previous.is_some_and(|previous| {
-                                previous.class == FailureClass::Permanent && previous.op == *op
-                            }) {
+                            // The slow retry of a refused write is not a new
+                            // failure. A managed device has none: it runs again
+                            // only after a change.
+                            if managed_op_key(op).is_none()
+                                && previous.is_some_and(|previous| {
+                                    previous.class == FailureClass::Permanent && previous.op == *op
+                                })
+                            {
                                 tracing::debug!(?op, error = %err, "write is still refused");
                                 continue;
                             }
@@ -4598,8 +4628,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 ?op,
                                 error = %err,
                                 "dataplane op failed permanently; suppressed until op shape \
-                                 changes, or until the next periodic check for port and \
-                                 nexthop-group writes"
+                                 changes, or until the next periodic check for all but \
+                                 managed devices"
                             );
                         }
                     }
@@ -5047,20 +5077,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// Delete L3 NHIDs that were reserved from the kernel but never
     /// matched to an adopted L3VXLAN FDB-NHG row.
     async fn cleanup_unreferenced_l3_adoptions(&mut self) -> bool {
-        let any_l3_nhg_perm_failure = self.state.l3_permanent_failures.values().any(|op| {
+        // A cleared refusal still counts until its write has run: the router
+        // MAC may forward through a prior run's group whose row a dump left
+        // out.
+        let refused = self.state.l3_permanent_failures.values();
+        let mut refused = refused.chain(self.state.l3_refusals_cleared.values());
+        if refused.any(|op| {
             matches!(
                 op,
                 DataplaneOp::InstallL3FdbNhg { .. } | DataplaneOp::RemoveL3FdbNhg { .. }
             )
-        });
-        // A cleared refusal still counts until its write has run: the router
-        // MAC may forward through a prior run's group whose row a dump left
-        // out.
-        if any_l3_nhg_perm_failure || !self.state.l3_refusals_cleared.is_empty() {
+        }) {
             tracing::warn!(
                 adopted = self.state.adopted_l3_unreferenced.len(),
                 "L3 adoption cleanup blocked: L3 FDB-NHG op(s) refused and not applied since; \
-                 adopted IDs retained while each periodic check retries installs"
+                 adopted IDs retained while each periodic check retries them"
             );
             return false;
         }
@@ -5543,15 +5574,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // pass. One that is withheld there runs in the first pass that can
         // write it, and gets no retry timer: that would wake a full pass per
         // router MAC.
-        let cleared = &mut self.state.l3_refusals_cleared;
-        self.state.l3_permanent_failures.retain(|key, op| {
-            let refused_group = matches!(op, DataplaneOp::InstallL3FdbNhg { .. });
-            if refused_group {
-                cleared.insert(*key);
-            }
-            !refused_group
-        });
+        self.retry_refused_l3_ops(|op| matches!(op, DataplaneOp::InstallL3FdbNhg { .. }));
         true
+    }
+
+    /// Let the refused L3 ops that `retry` selects run once more.
+    fn retry_refused_l3_ops(&mut self, retry: impl Fn(&DataplaneOp) -> bool) {
+        let refused = std::mem::take(&mut self.state.l3_permanent_failures);
+        let (cleared, kept): (BTreeMap<_, _>, _) =
+            refused.into_iter().partition(|(_, op)| retry(op));
+        self.state.l3_permanent_failures = kept;
+        self.state.l3_refusals_cleared.extend(cleared);
     }
 
     /// Steady-state drift recovery for the ADR-0090 L3 FDB-NHG
@@ -5865,6 +5898,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             .hold_l3_fdb(candidate.vrf_id, key, target, lookup_cache);
                         break;
                     }
+                    if e.class() == FailureClass::Permanent {
+                        let refused = &mut self.state.refused_l3_fdb_repairs;
+                        refused.insert(key, candidate.vrf_id);
+                    }
                     let next_due_ms = self.state.l3_retry.record_failure(op_key, l3_now_ms);
                     let retry_in_ms =
                         u32::try_from(next_due_ms.saturating_sub(l3_now_ms)).unwrap_or(u32::MAX);
@@ -5902,6 +5939,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         self.state
             .warned_l3_fdb_drift
             .retain(|key| active_l3_fdb_keys.contains(key));
+        // A repair that is still due has a retry. A planned write of the same
+        // row counts by itself.
+        let retries = &self.state.l3_retry;
+        self.state
+            .refused_l3_fdb_repairs
+            .retain(|&(l3vxlan_ifindex, router_mac), vrf_id| {
+                let key = L3OpKey::Fdb {
+                    l3vxlan_ifindex,
+                    router_mac,
+                };
+                ready_l3vxlan_ifindex.contains_key(vrf_id)
+                    && !planned_l3_keys.contains(&key)
+                    && retries.next_due_for(key).is_some()
+            });
     }
 
     async fn repair_l3_nhg_members(
@@ -6786,9 +6837,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         Some(target) => {
                             steps.push(apply(None, Some(target), SelfReceiptAction::Own));
                         }
-                        // Still desired but not ready: keep the receipt
-                        // for the ready pass's initial repair.
-                        None if want.is_some() => {}
+                        // Still desired: keep the receipt for the ready
+                        // pass's initial repair. Not desired: the SELF leg
+                        // can still be there, because without its VLAN on
+                        // the VXLAN port it is read without a VLAN. Only a
+                        // ready pass can tell, and delete the pair.
+                        None if !ready => {}
                         // Withdrawal or shape/VLAN change: our SELF leg
                         // is already gone, so only the receipt retires.
                         None => steps.push(retire(false)),
@@ -8733,6 +8787,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .as_deref()
                     .map(|error| (failure.sequence, error));
             }
+        }
+        // A refusal that a check cleared stays one until its write has run.
+        let refused = self.state.l3_permanent_failures.values();
+        let refused = refused.chain(self.state.l3_refusals_cleared.values());
+        let repairs = self.state.refused_l3_fdb_repairs.values().copied();
+        for vrf in refused.map(l3_op_vrf_id).chain(repairs.map(Some)) {
+            let vni = vrf.and_then(|vrf| EvpnInstanceId::new(vrf.as_u32()).ok());
+            *current_apply_failures
+                .entry((vni, "l3", current_failure_class(FailureClass::Permanent)))
+                .or_insert(0) += 1;
         }
         for row in &mut payload.instance_status {
             if row.state == InstanceState::Ready

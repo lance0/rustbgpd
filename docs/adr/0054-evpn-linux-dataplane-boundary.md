@@ -299,6 +299,15 @@ different op for the same key (e.g., a new dst on mobility) is
 re-attempted immediately. Generation-wide suppression would mask real
 churn.
 
+*Amended 2026-12-22.* A refusal can end without a change on our side: the
+kernel refuses a MAC while its VLAN is off the VXLAN port, and an L3 route
+while IPv6 is off on the L3VXLAN device or the remote VTEP address is a local
+address in the VRF. Suppression therefore lasts until the op changes or until
+the next periodic dump. Each dump tries every refused FDB, flood, port and L3
+write once, planned from the current intent, in the pass that it starts
+anyway. Only the first refusal of a write is logged as a warning. Refused
+managed-device operations still wait for a change.
+
 The supervisor publishes a new `DataplaneIntent` only when the
 projected `RemoteMacTable` differs semantically from the last
 publication. The 5 s polling cadence does not bump
