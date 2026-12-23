@@ -4,6 +4,7 @@
 
 use std::net::Ipv6Addr;
 
+use rustbgpd_api::peer_types::AdminDownReason;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_rib::{PeerId, PeerRetention};
 use rustbgpd_transport::{LinkSnapshot, LinkState as KernelLink};
@@ -1966,7 +1967,7 @@ async fn a_session_crash_latch_moves_with_a_new_learned_address() {
     // Mutation-red: without the crash overlay's owner it reads Operator.
     assert_eq!(
         unbound.admin_down_reason,
-        Some(rustbgpd_api::peer_types::AdminDownReason::SessionCrashLatched)
+        Some(AdminDownReason::SessionCrashLatched)
     );
     h.links_changed(snapshot(true, &[("swp1", 7, true)]));
     h.bind("swp1", Some(endpoint(3, 7))).await;
@@ -3059,10 +3060,7 @@ async fn a_rebind_follows_a_changed_admin_down_and_keeps_an_operator_toggle() {
     let unbound = h.mgr.unbound_interface_only_infos();
     assert_eq!(
         (unbound[0].enabled, unbound[0].admin_down_reason),
-        (
-            false,
-            Some(rustbgpd_api::peer_types::AdminDownReason::ConfigAdminDown)
-        )
+        (false, Some(AdminDownReason::ConfigAdminDown))
     );
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert!(!h.mgr.peers[&swp1_key(2)].enabled, "configured down");
@@ -3080,6 +3078,13 @@ async fn a_rebind_follows_a_changed_admin_down_and_keeps_an_operator_toggle() {
     h.reload(config(false, 60)).await;
     assert_eq!(h.mgr.peers[&swp1_key(2)].hold_time, Some(60), "rebound");
     assert!(!h.mgr.peers[&swp1_key(2)].enabled, "operator disable kept");
+}
+
+/// What holds the only neighbor, which has no endpoint, down.
+fn unbound_state(h: &Harness) -> Option<AdminDownReason> {
+    let rows = h.mgr.unbound_interface_only_infos();
+    assert_eq!(rows[0].enabled, rows[0].admin_down_reason.is_none());
+    rows[0].admin_down_reason
 }
 
 /// An `admin_down` edit takes effect while the neighbor has no endpoint: a
@@ -3119,7 +3124,7 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         assert!(remaining(&h).is_some());
         for edit in edits {
             h.reload(config(edit)).await;
-            assert!(!h.mgr.unbound_interface_only_infos()[0].enabled);
+            assert_eq!(unbound_state(&h), Some(AdminDownReason::MaxPrefixLatched));
         }
         assert_eq!(remaining(&h), None);
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
@@ -3131,12 +3136,17 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         assert!(h.mgr.max_prefix_latches.contains_key(&next));
     }
     // Without an incident, an operator's own disable survives both edits, but
-    // an enable ends with the `admin_down` it overrode.
-    for (before, operator, edits, enabled) in [
-        ("", None, [down, ""], true),
-        ("", Some(false), [down, ""], false),
-        (down, Some(true), ["", down], false),
-        (down, None, [down, ""], true),
+    // an enable ends with the `admin_down` it overrode. The row without an
+    // endpoint already shows what the next one gets.
+    let (by_config, by_operator) = (AdminDownReason::ConfigAdminDown, AdminDownReason::Operator);
+    for (before, operator, edits, held) in [
+        ("", None, &[down, ""][..], None),
+        ("", Some(false), &[down, ""], Some(by_operator)),
+        ("", Some(false), &[down], Some(by_config)),
+        (down, Some(true), &["", down], Some(by_config)),
+        (down, Some(true), &[], None),
+        (down, None, &[down, ""], None),
+        (down, None, &[], Some(by_config)),
     ] {
         let mut h = harness(&[], &[("swp1", 7, true)]);
         h.reload(config(before)).await;
@@ -3151,13 +3161,12 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         for edit in edits {
             h.reload(config(edit)).await;
         }
+        let case = format!("{before:?} {operator:?} {edits:?}");
+        assert_eq!(unbound_state(&h), held, "{case}");
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
         h.bind("swp1", Some(endpoint(3, 7))).await;
-        assert_eq!(
-            h.mgr.peers[&swp1_key(3)].enabled,
-            enabled,
-            "{before:?} {operator:?} {edits:?}"
-        );
+        let managed = &h.mgr.peers[&swp1_key(3)];
+        assert_eq!(managed.enabled, held.is_none(), "{case}");
     }
 }
 

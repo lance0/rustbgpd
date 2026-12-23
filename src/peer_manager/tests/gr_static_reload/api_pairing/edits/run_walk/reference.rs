@@ -563,12 +563,20 @@ impl Neighbor {
     fn seen(&self, view: &View, now: Seconds) -> Option<Self> {
         // Open: which settings a neighbor without an address reports while a
         // transaction that changes them is not published.
-        let staged = self.staged.filter(|_| !self.bound());
-        (staged.into_iter().chain([self.settings]))
-            .find_map(|settings| self.seen_with(settings, view, now))
+        let staged = (self.staged.filter(|_| !self.bound())).map(|next| {
+            let mut shown = self.clone();
+            if next.down != shown.settings.down {
+                shown.off = next.down;
+            }
+            shown.settings = next;
+            shown
+        });
+        (staged.iter().chain([self])).find_map(|shown| self.seen_as(shown, view, now))
     }
 
-    fn seen_with(&self, settings: Settings, view: &View, now: Seconds) -> Option<Self> {
+    /// `self` if the daemon reports it with the settings of `shown`.
+    fn seen_as(&self, shown: &Self, view: &View, now: Seconds) -> Option<Self> {
+        let settings = shown.settings;
         let mut seen = self.clone();
         // A crash latch hides the countdown it blocks.
         let armed = (self.stop.and_then(|stop| stop.restart_at)).filter(|_| !self.crash_latched);
@@ -595,17 +603,11 @@ impl Neighbor {
             }
             (armed, due) => armed.is_none() && due.is_none(),
         };
-        let mut held = view.held == self.held();
-        if !self.bound() {
-            // Its report can show a disable that ends with its next address,
-            // or not show one, and shows an ended countdown as a stop. How it
-            // runs is compared once it has an address.
-            let disable = |held| !matches!(held, Some(Held::Crash | Held::Limit));
-            held |= disable(view.held) && disable(self.held());
-            if self.expired && view.restart_in == Some(0) {
-                (held, timer) = (view.held == Some(Held::Limit), true);
-                action |= view.action == "restart";
-            }
+        let mut held = view.held == shown.held();
+        if self.expired && view.restart_in == Some(0) {
+            // Without an address, an ended countdown still shows as a stop.
+            (held, timer) = (view.held == Some(Held::Limit), true);
+            action |= view.action == "restart";
         }
         let agrees = timer
             && held
