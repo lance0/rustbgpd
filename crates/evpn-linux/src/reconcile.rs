@@ -1268,8 +1268,9 @@ struct ActorState {
     /// Instances whose bridges and VLANs the dataplane now uses to attribute
     /// FDB rows: those of the last probe that succeeded.
     bound_instances: Arc<EvpnInstanceTable>,
-    /// Bridges with a shared (collect-metadata) VXLAN port in the last dump.
-    shared_vxlan_bridges: BTreeSet<String>,
+    /// Instances on a bridge with a shared (collect-metadata) VXLAN port in the
+    /// last dump, except those with a VXLAN port of their own.
+    on_shared_vxlan: BTreeSet<EvpnInstanceId>,
     /// L3 owned set: installed routes, refcounted neighbor entries,
     /// refcounted L3VXLAN FDB entries (Gate 9 slice 6c). Updated
     /// only on successful kernel apply; a failed op leaves the
@@ -1556,7 +1557,7 @@ impl ActorState {
             last_probes: Arc::new(InstanceProbes::new()),
             last_probed_instances: Arc::new(EvpnInstanceTable::new()),
             bound_instances: Arc::new(EvpnInstanceTable::new()),
-            shared_vxlan_bridges: BTreeSet::new(),
+            on_shared_vxlan: BTreeSet::new(),
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
@@ -2089,7 +2090,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if Arc::ptr_eq(instances, &bound) {
             return true;
         }
-        let shared = &self.state.shared_vxlan_bridges;
+        let shared = &self.state.on_shared_vxlan;
         let rebound: BTreeMap<EvpnInstanceId, bool> = bound
             .iter()
             .filter_map(|old| {
@@ -2101,8 +2102,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Rows without a VLAN need no binding. The flood rows have
                 // none, but on a shared port the VLAN leads to them.
                 old.bridge_vlan.or(new.and_then(|new| new.bridge_vlan))?;
-                let shared = old.bridge.as_ref().is_some_and(|it| shared.contains(it));
-                Some((old.id, shared || !stays))
+                Some((old.id, shared.contains(&old.id) || !stays))
             })
             .collect();
         if rebound.is_empty() {
@@ -2219,6 +2219,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
         let repaired = &self.state.repaired_self;
         let mut done = settled.is_ok() && !repaired.iter().any(|key| key.0 == vni);
+        // A shared port that lost the mapping to this VNI still has its rows.
+        let gone_with_device = !self.state.on_shared_vxlan.contains(&vni);
         let rows = self.state.owned.iter();
         let rows: Vec<_> = rows
             .filter(|&(&(it, mac), row)| it == vni && !repaired.contains(&(it, row.vlan, mac)))
@@ -2236,8 +2238,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     done = false;
                     continue;
                 }
-                // The row is gone, or went with its device.
-                Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => continue,
+                Ok(None) => continue,
+                Err(DataplaneError::LinkNotFound { .. }) => {
+                    done &= gone_with_device;
+                    continue;
+                }
                 Err(error) => {
                     tracing::debug!(%error, ?vni, %mac, ?vlan, "FDB lookup before a move failed");
                     if error.stops_fdb_pass() {
@@ -2297,7 +2302,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.drain_flood_vni(&found, vni).await;
                 done && self.state.owned.iter_flood_vni(vni).next().is_none()
             }
-            Err(DataplaneError::LinkNotFound { .. }) => done,
+            Err(DataplaneError::LinkNotFound { .. }) => done && gone_with_device,
             Err(error) => {
                 tracing::debug!(%error, ?vni, "flood lookup before a move failed");
                 false
@@ -2473,9 +2478,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         };
         self.state.progress.checkpoint();
         if !snapshot.link_dump_incomplete {
-            let bridges = snapshot.links.iter();
-            let shared = bridges.filter(|(_, link)| !link.svd_vxlan_ports.is_empty());
-            self.state.shared_vxlan_bridges = shared.map(|(name, _)| name.clone()).collect();
+            let shared = intent.instances.iter().filter(|instance| {
+                let name = instance.bridge.as_ref();
+                let ports = name.and_then(|name| snapshot.links.get(name));
+                let vlans = name.and_then(|name| snapshot.bum_vlans.get(name));
+                let target = vlans.and_then(|vlans| vlans.targets.get(&instance.id.as_u32()));
+                ports.is_some_and(|link| match target {
+                    Some(&(_, port)) => link.svd_vxlan_ports.iter().any(|it| it.ifindex == port),
+                    None => !link.svd_vxlan_ports.is_empty(),
+                })
+            });
+            self.state.on_shared_vxlan = shared.map(|instance| instance.id).collect();
         }
 
         if self.state.pending_fdb_attempt.is_some() {
@@ -19177,6 +19190,43 @@ mod accepted_probe_tests {
             self.handle
                 .set_vlan_bum_fixture("br100", vlans, Self::mac());
         }
+    }
+
+    /// When only the VLAN changes, a flood row on a VXLAN port of its own stays,
+    /// also next to a shared port. The shared port's rows depend on the VLAN.
+    #[tokio::test(start_paused = true)]
+    async fn vlan_change_keeps_the_flood_row_of_a_fixed_vni_next_to_a_shared_port() {
+        let mut f = VlanBumFixture::new(false);
+        let mut links = f.handle.kernel_snapshot().links;
+        let ports = &mut links.get_mut("br100").unwrap().svd_vxlan_ports;
+        ports.push(crate::snapshot::KernelSvdVxlanInfo {
+            ifindex: 9,
+            up: true,
+            vnifilter: true,
+            local_ip: None,
+            learning_disabled: Some(true),
+        });
+        f.handle.set_links(links);
+        let mut vlans = f.handle.kernel_snapshot().bum_vlans["br100"].clone();
+        vlans.targets.insert(200, (20, 9));
+        f.handle
+            .set_vlan_bum_fixture("br100", vlans, VlanBumFixture::mac());
+        let flood = [100, 200].map(|id| (vni(id), ["10.0.0.2".parse().unwrap()].into()));
+        let macs = RemoteMacTable::new().with_flood_vteps(flood.into());
+        f.intent
+            .send_modify(|intent| Arc::make_mut(intent).remote_macs = Arc::new(macs));
+        f.run().await;
+        let rows =
+            |f: &VlanBumFixture| [100, 200].map(|id| f.handle.kernel_flood_dsts(vni(id)).len());
+        assert_eq!(rows(&f), [1, 1]);
+        f.intent.send_modify(|intent| {
+            Arc::make_mut(intent).instances = Arc::new(table([100, 200].map(|id| {
+                instance(id, "br100").with_bridge_vlan(Some(BridgeVlan::new(id / 10 + 1).unwrap()))
+            })));
+        });
+        let intent = f.intent.borrow().clone();
+        assert!(f.actor.withdraw_rebound_fdb(&intent).await);
+        assert_eq!(rows(&f), [1, 0]);
     }
 
     #[tokio::test(start_paused = true)]

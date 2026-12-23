@@ -484,3 +484,38 @@ async fn other_instance_changes_do_not_prolong_a_removal() {
     }
     assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
 }
+
+/// A shared VXLAN port that lost the mapping to the VNI still has the flood
+/// row, and only the warning tells. With the device, the row is gone too.
+#[tokio::test(start_paused = true)]
+async fn row_of_a_lost_tunnel_mapping_is_not_left_silently() {
+    for shared in [true, false] {
+        let (capture, _guards) = capture_logs("message");
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let mut link = managed_link("br100", 5, true, vec![]);
+        if shared {
+            link.svd_vxlan_ports
+                .push(rustbgpd_evpn_linux::snapshot::KernelSvdVxlanInfo {
+                    ifindex: 8,
+                    up: true,
+                    vnifilter: true,
+                    local_ip: None,
+                    learning_disabled: Some(true),
+                });
+        }
+        h.handle.set_links([("br100".into(), link)].into());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.intent_tx
+            .send(intent(1, instances(&[(100, 10)]), wanted(&[100], 0)))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert_eq!(flood(&h.handle, 100), 1);
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        h.intent_tx
+            .send(intent(2, instances(&[]), RemoteMacTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert_eq!(warnings(&capture), usize::from(shared));
+        h.shutdown().await;
+    }
+}
