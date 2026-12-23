@@ -8488,15 +8488,14 @@ fn inbound_checks_follow_policy(
             ownership,
         )
     };
-    let dynamic_early = old.dynamic_neighbors.iter().any(|range| {
-        let (prior, next) = (
-            old.peer_groups.get(&range.peer_group),
-            new.peer_groups.get(&range.peer_group),
-        );
-        prior.zip(next).is_some_and(|(prior, next)| {
-            (shared || prior.import_policy_chain.iter().any(&changed))
-                && checks(None, prior) != checks(None, next)
-        })
+    // An accepted dynamic member can outlive its range, so a group that no
+    // static neighbor uses may still have some.
+    let dynamic_early = old.peer_groups.iter().any(|(name, prior)| {
+        (shared || prior.import_policy_chain.iter().any(&changed))
+            && (new.peer_groups.get(name))
+                .is_some_and(|next| checks(None, prior) != checks(None, next))
+            && ((old.dynamic_neighbors.iter()).any(|range| range.peer_group == *name)
+                || !(old.neighbors.iter()).any(|n| n.peer_group.as_ref() == Some(name)))
     });
     let next_by_key: HashMap<_, _> = new.neighbors.iter().map(|n| (neighbor_key(n), n)).collect();
     dynamic_early

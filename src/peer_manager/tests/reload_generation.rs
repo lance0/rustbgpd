@@ -11108,3 +11108,60 @@ async fn transaction_gate_membership_change_closes_its_pair_and_skips_ungated_in
         relay.abort();
     }
 }
+
+/// A dynamic member can outlive its range. A sequential reload that edits both
+/// its group's policy and its inbound settings would run the new policy with the
+/// old settings on it, so it is refused.
+#[tokio::test]
+async fn a_member_without_a_range_keeps_policy_and_checks_together() {
+    let toml = |action: &str, discard: &str, md5: &str| {
+        format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n\
+             [policy.definitions.members-in]\ndefault_action = \"{action}\"\n\
+             [peer_groups.members]\nroute_server_client = true\nimport_policy_chain = [\"members-in\"]\n{discard}\
+             [[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\n{md5}"
+        )
+    };
+    let old: Config = toml::from_str(&toml("permit", "", "")).unwrap();
+    let new: Config = toml::from_str(&toml(
+        "deny",
+        "discard_path_attributes = [8]\n",
+        "md5_password = \"secret\"\n",
+    ))
+    .unwrap();
+    let mut h = GenerationHarness::new(&old);
+    let member = h.add_dynamic("10.9.0.5", "members", true);
+    let before = h.mgr.peers[&member].import_policy.clone();
+    let definition = crate::policy_admin::named_policy_from_config(&new, "members-in").unwrap();
+    let _ = h
+        .mgr
+        .apply_policy_changes_owned(vec![("members-in".into(), definition)])
+        .await;
+    let definition = crate::policy_admin::named_peer_group_from_config(&new, "members").unwrap();
+    let affected = h.mgr.peer_group_member_keys("members");
+    let _ = h
+        .mgr
+        .apply_peer_group_change_owned_with(
+            ConfigEvent::SetPeerGroup {
+                name: "members".into(),
+                definition,
+                ack: None,
+            },
+            affected,
+            true,
+        )
+        .await;
+    let managed = &h.mgr.peers[&member];
+    let new_policy = managed.import_policy != before;
+    let discard = &managed.transport_config.discard_path_attributes;
+    let route = crate::config::diff_config(&old, &new).sighup_route;
+    assert!(
+        new_policy && discard.is_empty(),
+        "the steps run the new policy with the old settings"
+    );
+    assert!(
+        matches!(route, crate::config::SighupReloadRoute::Rejected { .. }),
+        "{route:?}"
+    );
+}

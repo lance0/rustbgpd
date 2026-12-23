@@ -870,31 +870,31 @@ fn sequential_inbound_checks_skip_an_overridden_group() {
     other.discard_path_attributes = Some([9].into());
     next.neighbors[0].peer_group = Some("other".into());
     assert_eq!(sequential_policy_conflict(&own_setting, &next), None);
-    // Spelling out a default changes nothing, nor do the settings of a group
-    // whose policy no session runs.
+    // Spelling out a default changes nothing.
     let mut next = prior.clone();
     deny(&mut next);
     next.neighbors[0].accept_origin_validation_state = Some(false);
     next.neighbors[0].discard_path_attributes = Some([].into());
     assert_eq!(sequential_policy_conflict(&prior, &next), None);
-    let mut unused = prior.clone();
-    for member in &mut unused.neighbors {
-        member.peer_group = None;
-    }
-    let mut next = unused.clone();
-    deny(&mut next);
-    let members = next.peer_groups.get_mut("members").unwrap();
-    members.discard_path_attributes = Some([8].into());
-    assert_eq!(sequential_policy_conflict(&unused, &next), None);
-    // Accepted dynamic members do run it.
+    // Neither does an edit of a group whose only member overrides it. Accepted
+    // dynamic members run the group's values, and may outlive their range.
+    let mut members = prior.clone();
+    members.neighbors[0].import_policy.clone_from(&inline);
+    members.neighbors[0].discard_path_attributes = Some([9].into());
+    members.neighbors[1].peer_group = None;
+    let mut ranged = members.clone();
     let range = "[[dynamic_neighbors]]\nprefix = \"192.0.2.0/24\"\npeer_group = \"members\"\n";
-    let dynamic = rs(&format!("{RS_TOML}\n{range}")).dynamic_neighbors;
-    unused.dynamic_neighbors.clone_from(&dynamic);
-    next.dynamic_neighbors = dynamic;
-    assert_eq!(
-        sequential_policy_conflict(&unused, &next),
-        Some("inbound route checks")
-    );
+    ranged.dynamic_neighbors = rs(&format!("{RS_TOML}\n{range}")).dynamic_neighbors;
+    let mut memberless = members.clone();
+    memberless.neighbors[0].peer_group = None;
+    let conflict = Some("inbound route checks");
+    for (prior, expected) in [(members, None), (ranged, conflict), (memberless, conflict)] {
+        let mut next = prior.clone();
+        deny(&mut next);
+        let group = next.peer_groups.get_mut("members").unwrap();
+        group.discard_path_attributes = Some([8].into());
+        assert_eq!(sequential_policy_conflict(&prior, &next), expected);
+    }
 }
 
 /// A reload applies a neighbor's own limit in place. A transaction rebuilds

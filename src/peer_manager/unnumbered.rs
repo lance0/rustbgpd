@@ -1662,22 +1662,20 @@ impl PeerManager {
             .map(|unnumbered| unnumbered.ports.keys().cloned().collect())
             .unwrap_or_default();
         for name in &existing {
-            if configured.contains_key(name)
-                && self.port_mut(name).bfd_removal_unsettled
-                && !self.settle_port_bfd_removal(name).await
-            {
+            let Some(settings) = configured.get(name) else {
+                self.remove_port(name).await;
                 continue;
+            };
+            // An unconfirmed BFD removal holds back the rebind, but not the
+            // edits that the held state follows. The rebind goes first: the
+            // next binding may come much later than this one's end.
+            if !self.port_mut(name).bfd_removal_unsettled
+                || self.settle_port_bfd_removal(name).await
+            {
+                self.rebind_reconfigured_port(name, settings.as_ref()).await;
             }
-            match configured.get(name) {
-                None => self.remove_port(name).await,
-                Some(settings) => {
-                    // First, so that the next step finds the held state of a
-                    // neighbor whose next binding may come much later.
-                    self.rebind_reconfigured_port(name, settings.as_ref()).await;
-                    if let Some(settings) = settings {
-                        self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
-                    }
-                }
+            if let Some(settings) = settings {
+                self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
             }
         }
         self.remove_stale_gtsm_selectors();

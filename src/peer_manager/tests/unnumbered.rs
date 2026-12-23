@@ -9658,3 +9658,36 @@ async fn a_fenced_manager_binds_no_inbound_neighbor() {
     assert_eq!(h.peers_at(ll(9)), []);
     assert_eq!(h.mgr.conditional_advertisements, paired);
 }
+
+/// Two edits that both land while the BFD actor has not confirmed the retired
+/// session count like two edits of any other unbound neighbor.
+#[tokio::test(start_paused = true)]
+async fn admin_down_set_again_during_bfd_cleanup_stays_down() {
+    for stalled in [false, true] {
+        let (mut h, bfd) = bfd_harness(&["swp1"], &[("swp1", 7, true)], true);
+        let up = h.mgr.current_config.clone();
+        let mut down = up.clone();
+        let mut neighbor = down.neighbors.interface_only_on("swp1").unwrap().clone();
+        neighbor.admin_down = Some(true);
+        down.neighbors.set_interface_only("swp1", Some(neighbor));
+        h.reload(down.clone()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        h.mgr.enable_peer(swp1_key(2)).await.unwrap();
+        bfd.unanswered.store(stalled, Ordering::SeqCst);
+        h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+        h.reconcile().await;
+        for edit in [&up, &down] {
+            bfd.unanswered.store(stalled, Ordering::SeqCst);
+            h.reload(edit.clone()).await;
+        }
+        bfd.unanswered.store(false, Ordering::SeqCst);
+        if let Some(retry) = h.mgr.unnumbered_retry_at() {
+            tokio::time::sleep_until(retry).await;
+            h.mgr.unnumbered_retry_due();
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        let enabled = h.mgr.peers[&swp1_key(3)].enabled;
+        assert!(!enabled, "configured down, stalled {stalled}");
+    }
+}
