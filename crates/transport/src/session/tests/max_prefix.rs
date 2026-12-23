@@ -1997,7 +1997,7 @@ async fn check_parked_replay(ingest_only: bool, reply: ReplayReply) {
     assert!(tokio::time::timeout(second, notices.recv()).await.is_err());
 
     if reply == ReplayReply::Blocked {
-        let notice = tokio::time::timeout(ImportExcess::PARK_GRACE, notices.recv())
+        let notice = tokio::time::timeout(ImportAllowance::PARK_GRACE, notices.recv())
             .await
             .unwrap();
         assert!(matches!(
@@ -2036,7 +2036,7 @@ async fn check_parked_replay(ingest_only: bool, reply: ReplayReply) {
         if reply == ReplayReply::Socket {
             tokio::time::pause();
         }
-        tokio::time::advance(ImportExcess::PARK_GRACE).await;
+        tokio::time::advance(ImportAllowance::PARK_GRACE).await;
         let state = crate::PeerHandle::query_state_with(commands.clone(), second)
             .await
             .unwrap();
