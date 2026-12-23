@@ -3935,8 +3935,7 @@ A PING checks only the nearest HTTP/2 hop. Behind a proxy that answers PINGs
 itself, a watch keeps its slot until the proxy ends the stream. If a client of
 your own sends PINGs, check what the servers on its path accept: a gRPC server
 with default settings closes a connection that sends them more often than every
-5 minutes, with `too_many_pings`. The daemon has no such limit, and the pinned
-h2, hyper, and tonic server stack implements no client-PING rate limit.
+5 minutes, with `too_many_pings`. The daemon has no such limit.
 
 Over TCP, `rbgp` also sends a PING when it has received nothing for 30 seconds
 while an RPC is open, and gives up if no answer arrives within 20 seconds. It
