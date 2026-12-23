@@ -1654,14 +1654,13 @@ rename.
   - A config transaction (`rbgp config apply`, rollback, gNMI `Set`)
     compensates its runtime change and returns `FAILED_PRECONDITION`.
   - A neighbor, policy, or peer-group RPC cannot undo its runtime change.
-    It returns `INTERNAL` and the daemon
-    [fences and exits 70](#runtime-config-settlement-fail-stop). The
-    supervisor restarts it from the edited file.
+    The daemon [fences and exits 70](#runtime-config-settlement-fail-stop),
+    so the call ends without a gRPC status. The supervisor restarts the
+    daemon from the edited file.
   - A FIB-table RPC restores its previous table set and returns
     `FAILED_PRECONDITION` (`FIB candidate was not published: …`); the
-    daemon keeps running. If that restoration cannot be proven, it returns
-    `INTERNAL` and the daemon
-    [fences and exits 70](#runtime-config-settlement-fail-stop).
+    daemon keeps running. If that restoration cannot be proven, the daemon
+    fences and exits 70 in the same way.
 
 A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
 the accepted config file's `[[fib_tables]]` differ from the running FIB
