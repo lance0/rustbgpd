@@ -3562,8 +3562,13 @@ family stays complete. When a prefix leaves or the limit goes up, the session
 evaluates as many withheld prefixes again as there is room for, without asking
 the peer. A path beyond `add_path.receive_max` is kept in the same way, and
 evaluated again when its prefix has room. The received-prefix limit bounds the
-kept routes too, so a route it withholds is not kept. With that limit, rejected
-paths also count toward `receive_max`, and a path beyond it is not kept either.
+kept routes too, so a new route it withholds is not kept. With that limit,
+rejected paths also count toward `receive_max`, and a new path beyond it is not
+kept either. Routes kept from before the limit was added or lowered stay, also
+if they are more than it allows. They count as received, and new prefixes are
+withheld until the count is below the limit. A reload that adds such a limit and
+is rolled back therefore loses none of them, only routes the peer sent for the
+first time in between.
 
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
@@ -3596,8 +3601,12 @@ withheld routes count like accepted ones. A family keeps at most as many routes
 as its received-prefix limit, or 2,097,152 without one (about 420 MiB). With
 Add-Path receive the bound counts paths: it is the received-prefix limit times
 `add_path.receive_max`, or without a `receive_max` the larger of the
-received-prefix limit and 2,097,152. A new route above the bound drops all kept
-routes of the family, a warning is logged and the session goes on without them.
+received-prefix limit and 2,097,152. Routes kept from before that limit was
+added or lowered can be more; they stay. Under `max_prefix_action = "block"` the
+limits withhold new routes beyond the bound; only a family with 2,097,152 kept
+routes or more can still exceed it. Otherwise a new route above the bound drops
+all kept routes of the family, a warning is logged and the session goes on
+without them.
 If a re-evaluation of them had not finished, the daemon requests a route
 refresh instead, and resets the session of a peer that cannot do one: its
 remaining routes would otherwise stay as the previous policy left them.

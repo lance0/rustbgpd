@@ -4947,16 +4947,23 @@ impl PeerSession {
                     super::PathCapKey::Prefix(prefix) => Some((prefix, path.path_id)),
                     super::PathCapKey::Vpn(_) => None,
                 })
-                .filter(|&(prefix, _)| self.keeps_capped(prefix))
+                .filter(|&key| self.keeps_capped(key))
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
-                    let verdict = if limit_withheld.contains(key) {
-                        Some(RetainedVerdict::Withheld)
-                    } else {
-                        capped.contains(key).then_some(RetainedVerdict::Capped)
-                    };
-                    *retain = retain.and_then(|(reach, _)| Some((reach, verdict?)));
+                    *retain = retain.and_then(|(reach, verdict)| {
+                        let verdict = if limit_withheld.contains(key) {
+                            RetainedVerdict::Withheld
+                        } else if !capped.contains(key) {
+                            return None;
+                        } else if verdict == RetainedVerdict::Accepted {
+                            RetainedVerdict::Capped
+                        } else {
+                            // Refused as well, which no room changes.
+                            verdict
+                        };
+                        Some((reach, verdict))
+                    });
                 }
             }
             // Local replay only replaces live rows. Charging each synthetic
@@ -5107,7 +5114,7 @@ impl PeerSession {
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
         if !exceeded_paths.is_empty() && self.capped_during_replay() {
             exceeded_paths.retain(|path| match path.key {
-                super::PathCapKey::Prefix(prefix) => !self.keeps_capped(prefix),
+                super::PathCapKey::Prefix(prefix) => !self.keeps_capped((prefix, path.path_id)),
                 super::PathCapKey::Vpn(_) => true,
             });
         }

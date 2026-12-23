@@ -2583,6 +2583,11 @@ impl PeerSession {
             return false;
         }
         self.refresh_accounting_replay_rejected(prefix, path_id);
+        self.count_rejected_path(prefix, path_id);
+        true
+    }
+
+    fn count_rejected_path(&mut self, prefix: Prefix, path_id: u32) {
         if !self.receives_add_path_for_prefix(prefix) {
             if self.rejected_plain_prefixes.insert(prefix) {
                 self.count_rejected_only(prefix, true);
@@ -2594,7 +2599,6 @@ impl PeerSession {
                 self.count_rejected_only(prefix, true);
             }
         }
-        true
     }
 
     /// Retire one rejected unicast identity: the peer withdrew it, this

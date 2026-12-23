@@ -208,7 +208,10 @@ impl PeerSession {
             .then(|| MaxPrefixScope::ALL.map(|scope| self.max_prefix_scope_usage(scope).1));
         let path_cap = self.path_cap();
         limits.apply(&mut self.config);
-        if self.path_cap() > path_cap
+        // Without a received-prefix limit, rejected paths take up no room.
+        let untracked = received_was_tracked[0].1 && limits.max_prefixes_received_ipv4.is_none()
+            || received_was_tracked[1].1 && limits.max_prefixes_received_ipv6.is_none();
+        if (self.path_cap() > path_cap || untracked)
             && let Some(store) = self.validation_retention.as_mut()
         {
             store.walk_capped();
@@ -229,6 +232,7 @@ impl PeerSession {
             if was_tracked && !tracked {
                 self.drop_received_tracking(afi);
             } else if !was_tracked && tracked {
+                self.count_kept_rejects(afi);
                 self.request_family_reannouncement(
                     (afi, Safi::Unicast),
                     "received-prefix bound enabled",
