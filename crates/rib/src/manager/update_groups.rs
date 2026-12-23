@@ -707,8 +707,9 @@ enum SlotChange {
 enum RsIndexProof {
     /// The prestage fence sealed it. A later write invalidates the proof.
     Sealed,
-    /// A paced founder built it. Staging maintains it until the first
-    /// controlled join, even while a writer or a full replay queue waits.
+    /// A paced founder or policy reload built it with its pages. Staging
+    /// maintains it until the first controlled join, even while a writer or
+    /// a full replay queue waits.
     Founder,
 }
 

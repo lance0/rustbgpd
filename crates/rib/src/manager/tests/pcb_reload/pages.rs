@@ -64,6 +64,7 @@ struct Model {
     /// Session of every live source, clients 1 and 2 included.
     sources: BTreeMap<u8, u64>,
     policy: PolicyChain,
+    profile: Profile,
     clients: BTreeMap<u8, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
     replies: Vec<Pending>,
 }
@@ -182,7 +183,7 @@ impl Model {
     }
 
     fn join(&mut self, n: u8, session: u64) -> Vec<RibUpdate> {
-        let (messages, rx) = client_up(n, session, &self.policy);
+        let (messages, rx) = client_up(n, session, &self.policy, self.profile);
         if n <= 2 {
             self.sources.insert(n, session);
         }
@@ -228,7 +229,7 @@ impl Model {
     fn check(&mut self, context: &str) {
         self.read();
         let clients: Vec<_> = self.clients.keys().copied().collect();
-        let mut fresh = Exchange::with_clients(&self.policy, &clients);
+        let mut fresh = Exchange::with_clients(&self.policy, &clients, self.profile);
         for session in self.sources.values_mut() {
             *session = 0;
         }
@@ -252,18 +253,27 @@ impl Model {
 
 /// Five clients under the old policy, with every path delivered.
 fn installed(seed: u32, rows: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
-    let old = community_chain(OLD);
+    installed_with(seed, rows, PER_CLIENT_BEST, community_chain(OLD))
+}
+
+fn installed_with(
+    seed: u32,
+    rows: u16,
+    profile: Profile,
+    old: PolicyChain,
+) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
     let Exchange {
         mut manager,
         primary,
         ..
-    } = Exchange::with_clients(&old, &[]);
+    } = Exchange::with_clients(&old, &[], profile);
     let mut model = Model {
         seed,
         rows,
         paths: BTreeMap::new(),
         sources: (3..=5).map(|n| (n, 0)).collect(),
         policy: old,
+        profile,
         clients: BTreeMap::new(),
         replies: Vec::new(),
     };
@@ -597,4 +607,150 @@ fn the_longest_turn_does_not_grow_with_the_clients() {
     // Every 16th row can be tagged: one verdict and two table lookups.
     let tagged = usize::from(TABLE) / 16;
     assert!(work[1] - work[0] <= 24 * 3 * tagged, "{work:?}");
+}
+
+fn indexed_rows() -> usize {
+    group_work().get("pcb_rs_index_keys").copied().unwrap_or(0)
+}
+
+/// Either selection with policy pairs whose tables keep the sources' control
+/// communities beside the rows, on the rows themselves, or one of each. The
+/// last pair adds a control community, which must not steer a row.
+fn control_cases() -> impl Iterator<Item = (bool, PolicyChain, PolicyChain)> {
+    let mut untagged = community_chain(OLD).policies;
+    let entries = &mut untagged[0].policy.entries;
+    entries[0].modifications = rustbgpd_policy::RouteModifications::default();
+    let untagged = PolicyChain::from_named(untagged);
+    [true, false].into_iter().flat_map(move |per_client_best| {
+        [
+            (community_chain(OLD), community_chain(NEW)),
+            (community_chain(OLD), untagged.share()),
+            (untagged.share(), community_chain(NEW)),
+            (community_chain(OLD), community_chain(RS)),
+        ]
+        .map(|(old, new)| (per_client_best, old, new))
+    })
+}
+
+/// Each page indexes the rows it stages and the move indexes none: the turn
+/// that also moves the clients has its own last page, and every row of the
+/// table is indexed once. Clients without control communities pay for no
+/// index.
+#[test]
+fn a_reload_indexes_each_control_row_with_its_page() {
+    const TABLE: u16 = 8192;
+    let mut again = Vec::new();
+    for (case, (per_client_best, old, new)) in control_cases().enumerate() {
+        for control in [true, false] {
+            let context = format!("case {case} per_client_best={per_client_best} {control}");
+            let profile = Profile {
+                per_client_best,
+                control,
+            };
+            let (mut manager, _primary, mut model) = installed_with(1, TABLE, profile, old.share());
+            model.policy = new.share();
+            let (command, mut response) = reload_command(&model.peers(), &new);
+            manager.accept_authoritative_replacement(command);
+            assert!(manager.first_group_build.is_some(), "{context}");
+            let mut turns = Vec::new();
+            while manager.first_group_build.is_some() {
+                let before = indexed_rows();
+                manager.advance_first_group_build();
+                turns.push(indexed_rows() - before);
+            }
+            let gid = manager.grouped_member_of(client(1)).unwrap();
+            let rows = manager.group_ribs[&gid].table.iter().count();
+            let last = *turns.last().unwrap();
+            let longest = *turns.iter().max().unwrap();
+            let indexed: usize = turns.iter().sum();
+            eprintln!("{context}: {rows} rows, {indexed} indexed, {last} last, {longest} longest");
+            let pending = response.try_recv().unwrap().unwrap();
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&context);
+            assert!(rows > usize::from(TABLE) / 2, "{context}: {rows}");
+            if (indexed, longest <= 1024) != (rows * usize::from(control), true) {
+                again.push((context, rows, turns));
+            }
+        }
+    }
+    assert_eq!(again, []);
+}
+
+/// Every client returns during the build with the opposite use of control
+/// communities; the returns wait for the commit and then join its table.
+#[tokio::test]
+async fn clients_that_return_with_or_without_control_match_fresh_ones() {
+    for (case, (per_client_best, old, new)) in control_cases().enumerate() {
+        for control in [true, false] {
+            let profile = Profile {
+                per_client_best,
+                control,
+            };
+            let mut sent = false;
+            let (mut manager, mut model, pending, pages) = reload_with(
+                installed_with(1, ROWS, profile, old.share()),
+                &new,
+                |model, _, replied| {
+                    if std::mem::replace(&mut sent, true) {
+                        return None;
+                    }
+                    assert!(!replied);
+                    model.profile.control = !control;
+                    let mut messages = Vec::new();
+                    for n in 1..=5 {
+                        messages.push(if n <= 2 {
+                            model.leave(n)
+                        } else {
+                            RibUpdate::PeerDown {
+                                peer: client(n),
+                                session_id: 1,
+                            }
+                        });
+                        messages.extend(model.join(n, 2));
+                    }
+                    Some(messages)
+                },
+            )
+            .await;
+            assert!(sent && pages > 2);
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&format!(
+                "case {case} per_client_best={per_client_best} {control}"
+            ));
+        }
+    }
+}
+
+/// A build that ends early retires its index with its rows.
+#[test]
+fn an_abandoned_build_retires_its_control_index() {
+    for per_client_best in [true, false] {
+        let profile = Profile {
+            per_client_best,
+            control: true,
+        };
+        let (mut manager, _primary, mut model) =
+            installed_with(1, 8192, profile, community_chain(OLD));
+        model.policy = community_chain(NEW);
+        let (command, mut response) = reload_command(&model.peers(), &model.policy);
+        manager.accept_authoritative_replacement(command);
+        for _ in 0..4 {
+            manager.advance_first_group_build();
+        }
+        for source in 1..=5 {
+            manager.handle_update(model.touch(source, 7));
+            drain_route_chunks(&mut manager);
+        }
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        assert_paced_fallbacks_where(
+            &manager.metrics,
+            |job| job == "reload_build",
+            &[("reload_build", "scan_repair_limit", 1.0)],
+        );
+        let pending = response.try_recv().unwrap().unwrap();
+        walk_pending(&mut manager, &mut model, pending);
+        model.check(&format!("per_client_best={per_client_best}"));
+    }
 }

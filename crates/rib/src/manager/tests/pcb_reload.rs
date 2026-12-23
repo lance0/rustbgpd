@@ -266,17 +266,31 @@ fn source_address(source: u8) -> Ipv4Addr {
     }
 }
 
+/// What every client negotiates, except that the fifth never uses control
+/// communities.
+#[derive(Clone, Copy, Debug)]
+struct Profile {
+    per_client_best: bool,
+    control: bool,
+}
+
+const PER_CLIENT_BEST: Profile = Profile {
+    per_client_best: true,
+    control: true,
+};
+
 /// The session and policy of client `n`, as its peer manager sends them.
 fn client_up(
     n: u8,
     session_id: u64,
     policy: &PolicyChain,
+    profile: Profile,
 ) -> ([RibUpdate; 2], mpsc::Receiver<OutboundRouteUpdate>) {
     let peer = peer_v4(Ipv4Addr::new(198, 51, 100, n));
     let control = RibUpdate::SetPeerRsControl {
         peer,
         session_id,
-        rs_control_asn: (n != 5).then_some(RS),
+        rs_control_asn: (profile.control && n != 5).then_some(RS),
     };
     let (out, rx) = mpsc::channel(4096);
     let mut up = test_peer_up(peer, session_id, out);
@@ -292,17 +306,17 @@ fn client_up(
     };
     *peer_asn = 64600 + u32::from(n);
     *export_policy = Some(policy.share());
-    *per_client_best = true;
+    *per_client_best = profile.per_client_best;
     *sendable_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
     ([control, up], rx)
 }
 
 impl Exchange {
     fn new(policy: &PolicyChain) -> Self {
-        Self::with_clients(policy, &[1, 2, 3, 4, 5])
+        Self::with_clients(policy, &[1, 2, 3, 4, 5], PER_CLIENT_BEST)
     }
 
-    fn with_clients(policy: &PolicyChain, clients: &[u8]) -> Self {
+    fn with_clients(policy: &PolicyChain, clients: &[u8], profile: Profile) -> Self {
         let (primary, rx) = mpsc::channel(512);
         let mut exchange = Self {
             manager: RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()),
@@ -312,7 +326,7 @@ impl Exchange {
             wire: vec![Wire::new(); clients.len()],
         };
         for &n in clients {
-            let (messages, rx) = client_up(n, 0, policy);
+            let (messages, rx) = client_up(n, 0, policy, profile);
             for message in messages {
                 exchange.manager.handle_update(message);
             }

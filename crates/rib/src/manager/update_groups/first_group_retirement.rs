@@ -52,9 +52,10 @@ impl GroupRibOut {
         if !self.source_control_passthrough {
             self.source_attrs.remove(&(prefix, 0));
         }
-        // Only a private founder seeded a count. Optional destinations
-        // retire even displaced index entries under their own budget.
-        if self.has_rs_members() {
+        // Only a private build seeded a count or keeps an index with its
+        // rows. Optional destinations retire even displaced index entries
+        // under their own budget.
+        if self.has_rs_members() || self.rs_index_proof == Some(super::RsIndexProof::Founder) {
             self.set_rs_targets((prefix, 0), None);
         }
         Some(source)
