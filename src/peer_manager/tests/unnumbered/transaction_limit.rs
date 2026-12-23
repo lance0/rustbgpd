@@ -175,8 +175,7 @@ async fn a_late_notice_starts_no_timer_for_a_disabled_port() {
 /// bound when it was deleted or not. A confirmed delete forgets them.
 #[tokio::test]
 async fn a_deleted_port_keeps_its_hold_until_the_transaction_is_confirmed() {
-    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
-    for (hold, bound, confirmed) in [
+    for (held, bound, confirmed) in [
         ("none", true, false),
         ("operator", true, false),
         ("operator", false, false),
@@ -187,52 +186,49 @@ async fn a_deleted_port_keeps_its_hold_until_the_transaction_is_confirmed() {
         ("crash", true, false),
         ("crash", false, false),
     ] {
-        let context = format!("{hold}, bound {bound}, confirmed {confirmed}");
+        let context = format!("{held}, bound {bound}, confirmed {confirmed}");
         let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
         let old = limit(100, "shutdown");
         h.reload(old.clone()).await;
         h.bind("swp1", Some(endpoint(2, 7))).await;
         let peer = swp1_key(2);
-        let drained = h.mgr.set_graceful_shutdown(Some(peer.clone()), true).await;
-        drained.unwrap();
-        match hold {
-            "operator" => disable(&mut h, &peer).await,
-            "limit" => {
-                let session = h.session(&peer);
-                h.mgr.peers.get_mut(&peer).unwrap().enabled = false;
-                let error = "earlier".to_owned();
-                assert!((h.mgr).install_max_prefix_latch(peer.clone(), session, error, None));
-            }
-            "crash" => (h.mgr).test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
-            _ => {}
-        }
+        hold(&mut h, &peer, "drain").await;
+        hold(&mut h, &peer, held).await;
         if !bound {
             h.links_changed(snapshot(true, &[("swp1", 7, false)]));
             h.reconcile().await;
         }
         let trial = begin(&mut h, config_with("")).await;
         assert!(!h.mgr.peers.contains_key(&peer), "{context}");
+        let label = rustbgpd_telemetry::interface_peer_label("swp1");
+        assert_eq!(series_for(&h, &label), Vec::<String>::new(), "{context}");
         if confirmed {
             let _ = Box::pin(h.mgr.finish_limit_trial(trial, false)).await;
             h.reload(old).await;
         } else {
             undo(&mut h, old, trial).await;
+            let series = series_for(&h, &label);
+            assert_eq!(
+                series.iter().any(|name| name == "bgp_max_prefix_latched"),
+                held == "limit",
+                "{context}: {series:?}"
+            );
         }
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
         h.bind("swp1", Some(endpoint(3, 7))).await;
         let peer = swp1_key(3);
-        let held = hold != "none" && !confirmed;
+        let kept = held != "none" && !confirmed;
         let managed = &h.mgr.peers[&peer];
-        assert_eq!(managed.enabled, !held, "{context}");
+        assert_eq!(managed.enabled, !kept, "{context}");
         assert_eq!(managed.advertise_graceful_shutdown, !confirmed, "{context}");
         assert_eq!(
             h.mgr.max_prefix_latches.contains_key(&peer),
-            held && hold == "limit",
+            kept && held == "limit",
             "{context}"
         );
         assert_eq!(
             h.mgr.session_crash_latched(&peer),
-            held && hold == "crash",
+            kept && held == "crash",
             "{context}"
         );
     }
@@ -401,4 +397,174 @@ async fn a_neighbor_that_stays_stopped_is_reported_without_its_binding() {
             );
         }
     }
+}
+
+/// Hold or drain the neighbor bound as `peer`.
+async fn hold(h: &mut Harness, peer: &PeerKey, hold: &str) {
+    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
+    match hold {
+        "none" => {}
+        "operator" => disable(h, peer).await,
+        "limit" => {
+            let session = h.session(peer);
+            h.mgr.peers.get_mut(peer).unwrap().enabled = false;
+            let error = "earlier".to_owned();
+            assert!((h.mgr).install_max_prefix_latch(peer.clone(), session, error, Some(60)));
+        }
+        "crash" => (h.mgr).test_record_session_crashes(peer, SESSION_CRASH_LATCH),
+        "drain" => {
+            let drained = h.mgr.set_graceful_shutdown(Some(peer.clone()), true).await;
+            drained.unwrap();
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// An aborted transaction added the neighbor, which was then held. One that a
+/// reload adds there later is new.
+#[tokio::test]
+async fn an_aborted_add_leaves_nothing_for_a_later_port() {
+    for (held, bound) in [
+        ("operator", true),
+        ("operator", false),
+        ("limit", true),
+        ("crash", true),
+        ("drain", true),
+    ] {
+        let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+        let added = timed();
+        let trial = begin(&mut h, added.clone()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        hold(&mut h, &swp1_key(2), held).await;
+        if !bound {
+            h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+            h.reconcile().await;
+        }
+        undo(&mut h, config_with(""), trial).await;
+        assert!(h.mgr.peers.is_empty());
+        h.reload(added).await;
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        let peer = swp1_key(3);
+        let managed = &h.mgr.peers[&peer];
+        let context = format!("{held}, bound {bound}");
+        assert!(managed.enabled, "{context}");
+        assert!(!managed.advertise_graceful_shutdown, "{context}");
+        assert!(!h.mgr.max_prefix_latches.contains_key(&peer), "{context}");
+        assert!(!h.mgr.session_crash_latched(&peer), "{context}");
+    }
+}
+
+fn timed() -> Config {
+    config_with(&port_stanza(
+        "swp1",
+        "max_prefixes = 100\nmax_prefix_restart_seconds = 60\n",
+    ))
+}
+
+/// Discovery does not start when an abort restores the last interface-only
+/// neighbor. Its hold waits for the retry, whatever happens in between, and
+/// ends with the neighbor.
+#[tokio::test]
+async fn a_hold_waits_for_discovery_to_start() {
+    for held in ["operator", "limit", "drain"] {
+        for next in ["retry", "confirmed", "aborted", "deleted"] {
+            let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+            let old = timed();
+            h.reload(old.clone()).await;
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            hold(&mut h, &swp1_key(2), held).await;
+            let trial = begin(&mut h, config_with("")).await;
+            h.mgr.unnumbered_runtime.spawn = Box::new(|_, _| Err("injected".into()));
+            undo(&mut h, old.clone(), trial).await;
+            let ended = h
+                .mgr
+                .configured_owner_publication(Publication::Discard(trial));
+            ended.await.unwrap();
+            assert!(h.mgr.unnumbered.is_none(), "discovery waits for its retry");
+            let mut running = old.clone();
+            match next {
+                "confirmed" => {
+                    running = limit(200, "shutdown");
+                    let trial = begin(&mut h, running.clone()).await;
+                    let _ = Box::pin(h.mgr.finish_limit_trial(trial, false)).await;
+                }
+                "aborted" => {
+                    let trial = begin(&mut h, limit(200, "shutdown")).await;
+                    undo(&mut h, old, trial).await;
+                }
+                "deleted" => h.reload(config_with("")).await,
+                _ => {}
+            }
+            let _launched = recording_launcher(&mut h.mgr);
+            h.reload(running).await;
+            h.bind("swp1", Some(endpoint(3, 7))).await;
+            let managed = &h.mgr.peers[&swp1_key(3)];
+            let kept = if held == "drain" {
+                managed.advertise_graceful_shutdown
+            } else {
+                !managed.enabled
+            };
+            assert_eq!(kept, next != "deleted", "{held}, {next}");
+        }
+    }
+}
+
+/// An all-peers drain during the trial reaches a deleted neighbor that has
+/// never been bound.
+#[tokio::test]
+async fn a_drain_during_the_trial_reaches_a_port_never_bound() {
+    let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+    h.reload(timed()).await;
+    let trial = begin(&mut h, config_with("")).await;
+    h.mgr.set_graceful_shutdown(None, true).await.unwrap();
+    undo(&mut h, timed(), trial).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert!(h.mgr.peers[&swp1_key(2)].advertise_graceful_shutdown);
+}
+
+/// The countdown runs out while the port is deleted: the neighbor starts once
+/// it is back.
+#[tokio::test(start_paused = true)]
+async fn a_countdown_that_ends_while_the_port_is_deleted() {
+    for bound in [false, true] {
+        let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+        h.reload(timed()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        hold(&mut h, &swp1_key(2), "limit").await;
+        if !bound {
+            h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+            h.reconcile().await;
+        }
+        let trial = begin(&mut h, config_with("")).await;
+        tokio::time::advance(Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        undo(&mut h, timed(), trial).await;
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        let peer = swp1_key(3);
+        assert!(h.mgr.peers[&peer].enabled, "bound {bound}");
+        assert!(!h.mgr.max_prefix_latches.contains_key(&peer));
+    }
+}
+
+/// The first rollback is itself undone and then retried.
+#[tokio::test]
+async fn a_retried_rollback_still_has_the_hold() {
+    let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+    h.reload(timed()).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    hold(&mut h, &swp1_key(2), "operator").await;
+    hold(&mut h, &swp1_key(2), "drain").await;
+    let trial = begin(&mut h, config_with("")).await;
+    for next in [timed(), config_with("")] {
+        let staged = h.mgr.stage_transaction_config(next, FullRestore).await;
+        staged.unwrap();
+        commit_stage(&mut h).await;
+    }
+    undo(&mut h, timed(), trial).await;
+    h.bind("swp1", Some(endpoint(3, 7))).await;
+    let managed = &h.mgr.peers[&swp1_key(3)];
+    assert!(!managed.enabled && managed.advertise_graceful_shutdown);
 }

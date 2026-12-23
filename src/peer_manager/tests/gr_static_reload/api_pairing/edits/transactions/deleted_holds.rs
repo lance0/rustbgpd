@@ -192,3 +192,68 @@ async fn a_confirmed_delete_forgets_the_hold() {
     assert_eq!(info.admin_down_reason, None);
     daemon.stop();
 }
+
+/// The countdown runs out while the neighbor is deleted: the neighbor starts
+/// once it is back.
+#[tokio::test]
+async fn a_countdown_that_ends_during_the_trial_starts_the_restored_neighbor() {
+    let mut before = neighbor();
+    before.neighbors[0].max_prefix_restart_seconds = std::num::NonZeroU32::new(1);
+    let (mut f, mut socket) = Box::pin(client(&before)).await;
+    let reason = Some(AdminDownReason::MaxPrefixLatched);
+    Box::pin(hold(&mut f, &mut socket, reason)).await;
+    let mut daemon = run(f);
+    let deleted = load_test_config(BASE);
+    let applied = daemon.apply(&deleted, "delete", async { true }).await;
+    applied.unwrap();
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    Box::pin(daemon.abort("delete")).await.unwrap();
+    let mut info = daemon.info().await;
+    for _ in 0..200 {
+        if info.enabled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        info = daemon.info().await;
+    }
+    assert!(info.enabled);
+    assert_eq!(info.admin_down_reason, None);
+    daemon.stop();
+}
+
+/// One transaction deletes a stopped neighbor and raises another's limit.
+/// The abort undoes both and keeps the hold.
+#[tokio::test]
+async fn a_delete_with_a_limit_edit_on_another_neighbor() {
+    let other = |limit| {
+        let mut config = load_test_config(&format!(
+            "{BASE}\n[[neighbors]]\naddress = \"127.0.0.50\"\nremote_asn = 65050\n"
+        ));
+        config.neighbors[0].max_prefixes = Some(limit);
+        config
+    };
+    let mut before = neighbor();
+    let (mut f, mut socket) = Box::pin(client(&before)).await;
+    let reason = Some(AdminDownReason::MaxPrefixLatched);
+    Box::pin(hold(&mut f, &mut socket, reason)).await;
+    let mut daemon = run(f);
+    before.neighbors.push(other(10).neighbors[0].clone());
+    daemon.commit(&before).await;
+    let applied = daemon.apply(&other(20), "delete", async { true }).await;
+    let limit = async |daemon: &Daemon| {
+        let (reply, info) = oneshot::channel();
+        let peer = key("127.0.0.50".parse().unwrap());
+        let command = PeerManagerCommand::GetPeerState { peer, reply };
+        daemon.peers.send(command).await.unwrap();
+        info.await.unwrap().unwrap().max_prefixes
+    };
+    applied.unwrap();
+    assert_eq!(limit(&daemon).await, Some(20));
+    Box::pin(daemon.abort("delete")).await.unwrap();
+    assert_eq!(limit(&daemon).await, Some(10));
+    let info = daemon.info().await;
+    assert_eq!((info.enabled, info.admin_down_reason), (false, reason));
+    let left = info.max_prefix_restart_remaining_millis;
+    assert!(left.is_some_and(|left| left < 600_000), "{left:?}");
+    daemon.stop();
+}

@@ -79,7 +79,7 @@ mod unnumbered {
 
     impl UnnumberedRuntime {
         pub(super) fn clear_gtsm_in_flight(&mut self) {}
-        pub(super) fn forget_trial_deleted(&mut self) {}
+        pub(super) fn retain_trial_deleted(&mut self, _: impl Fn(&str) -> bool) {}
         pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, _: bool) {}
     }
 

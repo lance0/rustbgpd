@@ -98,7 +98,6 @@ impl PeerManager {
                 deleted: BTreeMap::new(),
             })
         });
-        self.unnumbered_runtime.forget_trial_deleted();
     }
 
     /// Keep what a transaction's delete returned until the trial ends.
@@ -324,6 +323,14 @@ impl PeerManager {
         self.recompute_next_max_prefix_restart_deadline();
     }
 
+    /// Outside a trial, a deleted port's state stays only while the port is
+    /// configured, which is while it waits for discovery to start.
+    pub(in crate::peer_manager) fn settle_trial_deleted_ports(&mut self) {
+        let neighbors = &self.current_config.neighbors;
+        self.unnumbered_runtime
+            .retain_trial_deleted(|name| neighbors.interface_only_on(name).is_some());
+    }
+
     pub(in crate::peer_manager) async fn finish_limit_trial(
         &mut self,
         receipt: Receipt,
@@ -338,7 +345,7 @@ impl PeerManager {
         }
         if !restore {
             self.limit_trial = None;
-            self.unnumbered_runtime.forget_trial_deleted();
+            self.settle_trial_deleted_ports();
             return String::new();
         }
         // The stage can have committed before the run loop rebinds a port.
@@ -351,6 +358,7 @@ impl PeerManager {
             Box::pin(self.handle_session_notification(notice)).await;
         }
         let trial = self.limit_trial.take().expect("matching trial");
+        self.settle_trial_deleted_ports();
         self.settle_restored_timers();
         let mut message = String::new();
         let mut report = LimitReport {

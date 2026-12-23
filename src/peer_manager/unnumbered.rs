@@ -373,7 +373,8 @@ pub(crate) struct UnnumberedRuntime {
     /// A reload generation passed its preflight and has not applied yet.
     generation_hold: Option<GenerationHold>,
     /// What each neighbor deleted by the confirmed transaction now on trial
-    /// held, for the rollback that configures it again.
+    /// held, for the rollback that configures it again. If discovery does not
+    /// start then, the state waits here for the retry, past the trial's end.
     trial_deleted: BTreeMap<String, DeletedPort>,
     /// Spawn the actor.
     #[expect(
@@ -551,9 +552,9 @@ impl DeletedPort {
 }
 
 impl UnnumberedRuntime {
-    /// The trial ended with its deletes in force, or a new one starts.
-    pub(super) fn forget_trial_deleted(&mut self) {
-        self.trial_deleted.clear();
+    /// Forget the state of every deleted neighbor that `configured` rejects.
+    pub(super) fn retain_trial_deleted(&mut self, configured: impl Fn(&str) -> bool) {
+        self.trial_deleted.retain(|name, _| configured(name));
     }
 
     /// An all-peers graceful-shutdown toggle reaches the deleted neighbors.
@@ -1743,6 +1744,9 @@ impl PeerManager {
 
     /// Add, remove and rebind ports against `current_config`.
     async fn sync_unnumbered_ports(&mut self) {
+        if self.limit_trial.is_none() {
+            self.settle_trial_deleted_ports();
+        }
         // A GTSM peer that sends no RAs is learned from its inbound
         // connection, which completes only once the listener's SYN-ACKs
         // carry Hop Limit 255: raise it before any added or reconfigured
@@ -1956,6 +1960,7 @@ impl PeerManager {
             return;
         };
         info!(interface = %name, "unnumbered: interface-only neighbor removed");
+        let mut deleted = None;
         if let Some(key) = bound {
             self.drain_ready_session_notifications(Some(&key)).await;
             // Deleted while the port still owns it, so the deletion reaps
@@ -1963,13 +1968,7 @@ impl PeerManager {
             // `current_config`) in the session and, after its teardown, in
             // the RIB. The port keeps the RIB identity until released below.
             match self.delete_peer(key.clone(), false).await {
-                Ok(prior) => {
-                    if self.limit_trial.is_some() {
-                        let deleted = DeletedPort::from_prior(prior);
-                        let trial_deleted = &mut self.unnumbered_runtime.trial_deleted;
-                        trial_deleted.insert(name.to_owned(), deleted);
-                    }
-                }
+                Ok(prior) => deleted = Some(DeletedPort::from_prior(prior)),
                 Err(PeerLifecycleError::NotFound(_)) => {}
                 Err(error) => {
                     warn!(interface = %name, peer = %key, %error, "unnumbered: could not remove the deleted neighbor's peer; retrying");
@@ -1986,16 +1985,15 @@ impl PeerManager {
         // membership. A confirmed transaction keeps the first two aside until
         // it is confirmed, because its rollback configures the neighbor again.
         let port = self.port_mut(name);
-        let held = port.held.take();
-        let graceful_shutdown = std::mem::take(&mut port.graceful_shutdown);
-        if self.limit_trial.is_some() && (held.is_some() || graceful_shutdown) {
-            self.unnumbered_runtime.trial_deleted.insert(
-                name.to_owned(),
-                DeletedPort {
-                    held,
-                    graceful_shutdown,
-                },
-            );
+        let unbound = DeletedPort {
+            held: port.held.take(),
+            graceful_shutdown: std::mem::take(&mut port.graceful_shutdown),
+        };
+        if self.limit_trial.is_some() {
+            // A BFD cleanup retry finds nothing held: the first entry stays.
+            (self.unnumbered_runtime.trial_deleted)
+                .entry(name.to_owned())
+                .or_insert(deleted.unwrap_or(unbound));
         }
         self.planned_restart_interfaces.remove(name);
         let label = rustbgpd_telemetry::interface_peer_label(name);
