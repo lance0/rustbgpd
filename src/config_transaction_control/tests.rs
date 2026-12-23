@@ -14681,6 +14681,99 @@ async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
     rib_task.await.unwrap();
 }
 
+/// A peer-group edit that moves a policy chain and also changes a setting
+/// the peer manager owns applies both. The live-policy executor installs
+/// chains only, so such an edit takes the session-reshape executor.
+#[tokio::test(start_paused = true)]
+async fn a_group_policy_and_admin_down_transaction_stops_its_members() {
+    let toml = |action: &str, down: &str| {
+        base_toml(&format!(
+            "[policy.definitions.f]\ndefault_action = \"{action}\"\n\n\
+             [peer_groups.edge]\nimport_policy_chain = [\"f\"]\n{down}\n\
+             [[neighbors]]\naddress = \"10.0.0.20\"\nremote_asn = 65020\n\
+             peer_group = \"edge\"\n"
+        ))
+    };
+    let current = Config::load_toml_with_diagnostics(&toml("permit", ""), "current").unwrap();
+    let startup_peers = current
+        .resolved_neighbors_for_startup()
+        .unwrap()
+        .iter()
+        .map(crate::reload::build_peer_mgr_config)
+        .collect();
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    peer_manager
+        .add_configured_peers_for_test(startup_peers)
+        .await;
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let candidate_toml = toml("deny", "admin_down = true");
+    let plan = plan_candidate(&peer_tx, candidate_toml.clone(), String::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(plan.status, RuntimeConfigTransactionStatus::Committable);
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        Some(ConfigPersistCommitOutcome::PublishedDurable),
+        Arc::new(Mutex::new(None)),
+    ));
+    apply_config_transaction_with_internal(
+        deps(None, peer_tx.clone(), Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: plan.runtime_snapshot_token,
+            candidate_toml,
+            ..Default::default()
+        },
+        internal_tx,
+    )
+    .await
+    .unwrap();
+    bridge.await.unwrap();
+
+    let (reply, response) = oneshot::channel();
+    peer_tx
+        .send(PeerManagerCommand::ListPeers { reply })
+        .await
+        .unwrap();
+    let enabled: Vec<_> = response
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|peer| (peer.address.to_string(), peer.enabled))
+        .collect();
+    assert!(enabled.contains(&("10.0.0.2".into(), true)), "{enabled:?}");
+    assert!(
+        enabled.contains(&("10.0.0.20".into(), false)),
+        "the committed admin_down stops the member: {enabled:?}"
+    );
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+}
+
 /// What the snapshot restore reports about a live rollback whose reply is lost.
 async fn restore_after_lost_live_rollback<F>(
     rollback: impl FnOnce(

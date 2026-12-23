@@ -3844,33 +3844,12 @@ impl PeerManager {
                 let drained = self.peers.drain();
                 let mut shutdowns = JoinSet::new();
                 for (addr, managed) in drained {
-                    let (primary, _, mut managed) = managed.into_parts();
                     if shutdowns.len() == PEER_SHUTDOWN_CONCURRENCY
                         && let Some(Err(error)) = shutdowns.join_next().await
                     {
                         error!(%error, "peer shutdown worker failed");
                     }
-                    shutdowns.spawn(async move {
-                        debug!(peer = %addr, "shutting down peer");
-                        if let Some(pending) = managed.pending_inbound.take() {
-                            let _ = Self::shutdown_handle_bounded_owned(
-                                addr.address,
-                                "PeerManager shutdown pending inbound",
-                                pending.handle,
-                            )
-                            .await;
-                        }
-                        if Self::shutdown_handle_bounded_owned(
-                            addr.address,
-                            "PeerManager shutdown primary",
-                            primary,
-                        )
-                        .await
-                        .joined()
-                        {
-                            debug!(peer = %addr, "peer shut down");
-                        }
-                    });
+                    shutdowns.spawn(Self::shutdown_managed_peer(addr, managed));
                 }
                 while let Some(result) = shutdowns.join_next().await {
                     if let Err(error) = result {
@@ -3896,6 +3875,33 @@ impl PeerManager {
         }
         self.finish_operator_seam();
         ControlFlow::Continue(())
+    }
+
+    async fn shutdown_managed_peer(addr: PeerKey, mut managed: ManagedPeer) {
+        debug!(peer = %addr, "shutting down peer");
+        let late_stop = managed.take_late_stop();
+        let (primary, _, mut managed) = managed.into_parts();
+        if let Some(pending) = managed.pending_inbound.take() {
+            let _ = Self::shutdown_handle_bounded_owned(
+                addr.address,
+                "PeerManager shutdown pending inbound",
+                pending.handle,
+            )
+            .await;
+        }
+        let (outcome, _) = Self::stop_and_shutdown_handle_until(
+            addr.address,
+            "PeerManager shutdown primary",
+            primary,
+            late_stop,
+            None,
+            false,
+            tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT,
+        )
+        .await;
+        if outcome.joined() {
+            debug!(peer = %addr, "peer shut down");
+        }
     }
 
     /// The owner loop's reconciles, in dependency order. Retiring an
