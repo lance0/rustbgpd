@@ -214,9 +214,7 @@ impl PeerSession {
         } else if let Some(bounds) = previous {
             self.reduce_import_replay_excess(Some(&bounds));
         }
-        if self.holds_import_limits() {
-            self.hold_import_limits();
-        }
+        self.hold_limits_for_queued_replay();
         for (afi, was_tracked) in received_was_tracked {
             let tracked = match afi {
                 Afi::Ipv4 => limits.max_prefixes_received_ipv4.is_some(),
@@ -395,6 +393,7 @@ impl PeerSession {
                 return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
             }
             if self.replay_retained_family((afi, safi)) {
+                self.import_replay_requested(afi);
                 return Ok(());
             }
         }
@@ -411,7 +410,11 @@ impl PeerSession {
             return Err(PeerCommandError::FamilyNotNegotiated { afi, safi });
         }
         self.send_route_refresh(afi, safi)
-            .map_err(PeerCommandError::SendFailed)
+            .map_err(PeerCommandError::SendFailed)?;
+        if safi == Safi::Unicast {
+            self.import_replay_requested(afi);
+        }
+        Ok(())
     }
 
     /// Enqueue one plain ROUTE-REFRESH for a negotiated family.
@@ -2262,7 +2265,7 @@ impl PeerSession {
                     self.install_import_limits(*limits, changes_chain);
                 }
                 if changes_chain && self.fsm.state() == SessionState::Established {
-                    self.hold_limits_for_new_chain();
+                    self.hold_limits_for_queued_replay();
                 }
                 if limited {
                     let _ = reply.send(Ok(()));

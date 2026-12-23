@@ -7,6 +7,7 @@ mod fsm;
 pub mod import_decision_cache;
 pub(crate) mod inbound;
 mod io;
+pub mod offline;
 mod outbound;
 mod packing;
 pub mod pre_policy;
@@ -768,6 +769,9 @@ pub(crate) struct PeerSession {
     /// Ephemeral RFC 7313 stale-identity snapshots used to keep transport-owned
     /// max-prefix accounting aligned with the RIB's refresh sweep.
     refresh_accounting: refresh_accounting::RefreshMaxPrefixAccounting,
+    /// Set only by the offline import, whose result must not depend on how
+    /// fast it reads a recording. See [`Self::deadline_now`].
+    frozen_clock: Option<tokio::time::Instant>,
     /// Earliest active refresh-accounting deadline. Kept separate from the
     /// snapshot owner so the run loop can borrow it independently in `select!`.
     refresh_accounting_timer: Option<Pin<Box<Sleep>>>,
@@ -1532,6 +1536,13 @@ impl PeerSession {
             }
         })
     }
+    /// The clock for every deadline that processing a received message sets or
+    /// checks. It stands still in an offline import, so none of them passes
+    /// there; the timers of the run loop do not run there at all.
+    fn deadline_now(&self) -> tokio::time::Instant {
+        self.frozen_clock.unwrap_or_else(tokio::time::Instant::now)
+    }
+
     fn local_gr_restart_active(&mut self) -> bool {
         if let Some(deadline) = self.config.gr_restart_until {
             if Instant::now() < deadline {
@@ -2051,12 +2062,14 @@ impl PeerSession {
     /// Every kept route has its result: the limits apply as configured. Only
     /// routes the peer was asked to send again may still drain.
     async fn settle_import_allowance(&mut self) {
-        let owed = self.gr_retained_connection.import_replay_owed(|_| true);
         if let Some(allowance) = &mut self.import_allowance {
             allowance.held = None;
             allowance.expired = false;
-            if !owed {
-                allowance.inherited = PrefixBounds::default();
+            for scope in MaxPrefixScope::ALL {
+                let concerns = |family| scope.family().is_none_or(|only| only == family);
+                if !self.gr_retained_connection.import_replay_owed(concerns) {
+                    allowance.inherited[scope.index()] = 0;
+                }
             }
         }
         // For a change since then, which gets what is left of the time.
@@ -2067,10 +2080,6 @@ impl PeerSession {
         }
         self.reduce_import_replay_excess(None);
         self.enforce_limits_after_replay().await;
-    }
-
-    fn capped_family(&self) -> Option<Afi> {
-        self.validation_retention.as_ref()?.capped_family()
     }
 
     async fn enforce_limits_after_replay(&mut self) {
@@ -2092,7 +2101,7 @@ impl PeerSession {
     /// The deadline passed: the limits apply as configured, also to the rest
     /// of a replay that is not done.
     async fn expire_import_allowance(&mut self) {
-        if !self.import_replay_unfinished() {
+        if !self.revalidation_pending() {
             self.import_allowance = None;
         } else if let Some(allowance) = &mut self.import_allowance {
             allowance.inherited = PrefixBounds::default();
@@ -3186,6 +3195,7 @@ impl PeerSession {
             labeled_counts: family_limits::UniqueAfiCounts::default(),
             flowspec_counts: [0; 2],
             refresh_accounting: refresh_accounting::RefreshMaxPrefixAccounting::default(),
+            frozen_clock: None,
             refresh_accounting_timer: None,
             flap_count: 0,
             established_at: None,

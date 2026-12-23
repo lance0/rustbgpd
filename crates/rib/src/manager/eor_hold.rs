@@ -797,10 +797,16 @@ impl RibManager {
         self.eor
             .families(peer)
             .inspect(|_| self.replacement_checkpoint(false))
-            // A resync leaves an open first table to its pages.
-            .filter(|family| family.1 != Safi::Unicast || !self.loc_rib.first_table_open(peer))
             .filter(|&family| {
-                !self.eor_held_by(peer, family, HoldSet::ALL.minus(HoldSet::RESYNC_SATISFIES))
+                let mut satisfied = HoldSet::RESYNC_SATISFIES;
+                // A resync leaves the rows of an open first table to its
+                // pages, and so the markers of the families that owe them. A
+                // withheld family owes none: its marker goes along now, or it
+                // would need a slot of its own behind the resync.
+                if family.1 == Safi::Unicast && self.loc_rib.first_table_open(peer) {
+                    satisfied = satisfied.without(EorHold::OwedKeys);
+                }
+                !self.eor_held_by(peer, family, HoldSet::ALL.minus(satisfied))
             })
             .collect()
     }

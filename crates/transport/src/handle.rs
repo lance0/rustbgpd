@@ -5,7 +5,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -1210,12 +1210,23 @@ impl PeerCommand {
 /// re-evaluation ([`PeerCommand::RevalidateImport`]).
 #[derive(Debug, Clone)]
 pub enum ValidationDelta {
-    /// VRPs changed. `Some` lists every added or removed VRP; `None` (full
-    /// snapshot, cache reset, or first table) re-evaluates every retained route.
-    Rpki(Option<Arc<[rustbgpd_rpki::VrpEntry]>>),
-    /// ASPA records changed. `Some` holds the changed customer ASNs; `None`
+    /// VRPs changed. `Some` lists every added or removed VRP, with the table
+    /// they lead to; `None` (full snapshot, cache reset, or first table)
     /// re-evaluates every retained route.
-    Aspa(Option<Arc<rustc_hash::FxHashSet<u32>>>),
+    Rpki(
+        Option<(
+            Arc<[rustbgpd_rpki::VrpEntry]>,
+            Weak<rustbgpd_rpki::VrpTable>,
+        )>,
+    ),
+    /// ASPA records changed. `Some` holds the changed customer ASNs, with the
+    /// table they lead to; `None` re-evaluates every retained route.
+    Aspa(
+        Option<(
+            Arc<rustc_hash::FxHashSet<u32>>,
+            Weak<rustbgpd_rpki::AspaTable>,
+        )>,
+    ),
 }
 
 /// A session's answer to [`PeerCommand::RevalidateImport`].

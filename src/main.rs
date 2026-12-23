@@ -54,6 +54,7 @@ mod metrics_server;
 #[cfg(target_os = "linux")]
 use rustbgpd_evpn_linux::linux::netlink_request;
 mod gr_restart_marker;
+mod mrt_check;
 mod peer_manager;
 mod policy_admin;
 mod ra_discovery;
@@ -2199,15 +2200,15 @@ fn merge_validation_deltas(
 ) -> rustbgpd_transport::ValidationDelta {
     use rustbgpd_transport::ValidationDelta::{Aspa, Rpki};
     match (older, newer) {
-        (Rpki(Some(older)), Rpki(Some(newer))) => {
+        (Rpki(Some((older, _))), Rpki(Some((newer, table)))) => {
             let union: std::collections::HashSet<_> =
                 older.iter().chain(newer.iter()).cloned().collect();
-            Rpki((union.len() <= table_len).then(|| union.into_iter().collect()))
+            Rpki((union.len() <= table_len).then(|| (union.into_iter().collect(), table)))
         }
-        (Aspa(Some(older)), Aspa(Some(newer))) => {
+        (Aspa(Some((older, _))), Aspa(Some((newer, table)))) => {
             let mut union = (*older).clone();
             union.extend(newer.iter().copied());
-            Aspa((union.len() <= table_len).then(|| std::sync::Arc::new(union)))
+            Aspa((union.len() <= table_len).then(|| (std::sync::Arc::new(union), table)))
         }
         // A full re-evaluation of the cache covers any delta of it.
         (Rpki(_), Rpki(_)) => Rpki(None),
@@ -2831,8 +2832,14 @@ is an error.
 Compare the config against \fIPATH\fR and show what SIGHUP would
 change.
 .TP
+\fB\-\-check\-mrt\fR \fIFILE\fR
+Run the received BGP messages recorded in \fIFILE\fR (MRT BGP4MP,
+optionally gzip\-compressed) through the import path of the neighbor
+entries in the config, and report per neighbor what is accepted and what
+is rejected, with reasons. Starts no session and opens no socket.
+.TP
 \fB\-\-json\fR
-Output the diff as JSON (only with \fB\-\-diff\fR).
+Output as JSON (only with \fB\-\-diff\fR or \fB\-\-check\-mrt\fR).
 .TP
 \fB\-\-runtime\-state\-dir\fR \fIDIR\fR
 Assert the config's \fBruntime_state_dir\fR. The daemon (and
@@ -2901,7 +2908,10 @@ Invalid invocation: an unusable flag combination or a missing
 argument. For
 .BR \-\-diff ,
 also a candidate or current config that could not be loaded, or a
-diff that could not be serialized.
+diff that could not be serialized. For
+.BR \-\-check\-mrt ,
+also a recording that is damaged, unreadable or without an UPDATE from a
+configured neighbor.
 .TP
 .B 70
 Settlement fail\-stop: a running daemon could not prove that a runtime
@@ -2989,7 +2999,10 @@ fn main() -> ExitCode {
                --strict              With --check, exit 1 if anything was warned about (for CI\n                        \
                                      and deployment gates). Rejected without --check\n  \
                --diff PATH           Compare config against PATH and show what SIGHUP would change\n  \
-               --json                Output diff as JSON (only with --diff)\n  \
+               --check-mrt FILE      Report which routes in a recording of received BGP messages\n                        \
+                                     (MRT BGP4MP) the config accepts, and why it rejects the\n                        \
+                                     others; starts no session\n  \
+               --json                Output as JSON (only with --diff or --check-mrt)\n  \
                --runtime-state-dir DIR\n                        \
                                      Assert the config's runtime_state_dir; the daemon refuses\n                        \
                                      to start when they differ\n  \
@@ -3023,7 +3036,9 @@ fn main() -> ExitCode {
                   RPKI subsystem, BGP listener task, BGP accept-forwarding task, or\n     \
                   injection lease expiry task exit)\n  \
                2  Invalid invocation (unknown flag combination, missing argument).\n     \
-                  For --diff: also a config that could not be loaded\n  \
+                  For --diff: also a config that could not be loaded.\n     \
+                  For --check-mrt: also a file that is damaged, unreadable or\n     \
+                  without an UPDATE from a configured neighbor\n  \
                   --release-core-isolation exits 0 only when no owned link is left\n     \
                   down, and 1 otherwise\n  \
                70 Settlement fail-stop: a running daemon could not prove that a\n     \
@@ -3049,6 +3064,8 @@ fn main() -> ExitCode {
     let mut check_only = false;
     let mut strict = false;
     let mut diff_path: Option<String> = None;
+    let mut mrt_path: Option<String> = None;
+    let mut expect_mrt_path = false;
     let mut json_output = false;
     let mut init_profile: Option<String> = None;
     let mut to_stdout = false;
@@ -3079,6 +3096,12 @@ fn main() -> ExitCode {
             }
             diff_path = Some(arg.clone());
             expect_diff_path = false;
+        } else if expect_mrt_path {
+            if arg.starts_with('-') {
+                invalid_invocation("--check-mrt requires a file argument");
+            }
+            mrt_path = Some(arg.clone());
+            expect_mrt_path = false;
         } else if expect_init_profile {
             if arg.starts_with('-') {
                 invalid_invocation(format_args!(
@@ -3097,6 +3120,11 @@ fn main() -> ExitCode {
                 invalid_invocation("--diff may only be specified once");
             }
             expect_diff_path = true;
+        } else if arg == "--check-mrt" {
+            if mrt_path.is_some() {
+                invalid_invocation("--check-mrt may only be specified once");
+            }
+            expect_mrt_path = true;
         } else if arg == "--json" {
             json_output = true;
         } else if arg == "--init-config" {
@@ -3116,7 +3144,7 @@ fn main() -> ExitCode {
         } else {
             eprintln!("error: unknown option: {arg}");
             eprintln!(
-                "usage: rustbgpd [--runtime-state-dir DIR] [--check [--strict]] [--diff PATH] [--json] [--init-config PROFILE] [--dump-config-schema] [CONFIG_PATH]\n       rustbgpd --release-core-isolation --runtime-state-dir DIR\n       rustbgpd (--help | -h)\n       rustbgpd (--version | -V)\n       rustbgpd --man"
+                "usage: rustbgpd [--runtime-state-dir DIR] [--check [--strict]] [--diff PATH] [--check-mrt FILE] [--json] [--init-config PROFILE] [--dump-config-schema] [CONFIG_PATH]\n       rustbgpd --release-core-isolation --runtime-state-dir DIR\n       rustbgpd (--help | -h)\n       rustbgpd (--version | -V)\n       rustbgpd --man"
             );
             process::exit(2);
         }
@@ -3124,6 +3152,9 @@ fn main() -> ExitCode {
     if expect_diff_path {
         eprintln!("error: --diff requires a path argument");
         process::exit(2);
+    }
+    if expect_mrt_path {
+        invalid_invocation("--check-mrt requires a file argument");
     }
     if expect_runtime_state_dir {
         invalid_invocation("--runtime-state-dir requires a directory argument");
@@ -3160,9 +3191,20 @@ fn main() -> ExitCode {
         );
         process::exit(2);
     }
-    if json_output && diff_path.is_none() {
-        eprintln!("error: --json can only be used with --diff");
+    if json_output && diff_path.is_none() && mrt_path.is_none() {
+        eprintln!("error: --json can only be used with --diff or --check-mrt");
         process::exit(2);
+    }
+    if mrt_path.is_some()
+        && (check_only
+            || strict
+            || diff_path.is_some()
+            || init_profile.is_some()
+            || to_stdout
+            || dump_schema
+            || runtime_state_dir_flag.is_some())
+    {
+        invalid_invocation("--check-mrt takes only --json and CONFIG_PATH");
     }
     // `--strict` only modifies `--check`. Accepting it silently on a
     // daemon run would let a CI gate that meant `--check --strict` boot a
@@ -3239,7 +3281,8 @@ fn main() -> ExitCode {
     // daemon boot opens, sizes, or parses the candidate.  One-shot validation
     // and diff modes remain read-only and therefore do not inspect or consume
     // pending commit-confirm state.
-    let launch_identity = if !check_only && diff_path.is_none() {
+    let daemon_start = !check_only && diff_path.is_none() && mrt_path.is_none();
+    let launch_identity = if daemon_start {
         hold_sighup_until_handler();
         let identity = confirm_journal::v3::LaunchIdentity::resolve(Path::new(&config_path))
             .unwrap_or_else(|error| {
@@ -3315,6 +3358,25 @@ fn main() -> ExitCode {
             config.runtime_state_dir().display()
         );
         process::exit(1);
+    }
+
+    if let Some(file) = &mrt_path {
+        let result = mrt_check::run(&config, Path::new(file));
+        let report = result.unwrap_or_else(|error| {
+            eprintln!("error: {file}: {error}");
+            process::exit(2);
+        });
+        let output = if json_output {
+            report.json()
+        } else {
+            report.text()
+        };
+        let written = write_stdout(|writer| write!(writer, "{output}"));
+        if written.is_ok() && !report.has_updates() {
+            eprintln!("error: {file}: no UPDATE from a configured neighbor");
+            return ExitCode::from(2);
+        }
+        return stdout_exit(written);
     }
 
     // ADR-0142: interface-only neighbors receive Router Advertisements on a
@@ -5606,7 +5668,7 @@ async fn run<T>(
                     .delta
                     .as_deref()
                     .filter(|_| !first_table)
-                    .map(std::sync::Arc::<[rustbgpd_rpki::VrpEntry]>::from);
+                    .map(|delta| (delta.into(), std::sync::Arc::downgrade(&update.table)));
                 first_table = false;
                 (
                     RibUpdate::RpkiCacheUpdate {
@@ -5651,7 +5713,10 @@ async fn run<T>(
                     .changed_customer_asns
                     .clone()
                     .filter(|_| !first_table)
-                    .map(std::sync::Arc::new);
+                    .map(|changed| {
+                        let table = std::sync::Arc::downgrade(&update.table);
+                        (std::sync::Arc::new(changed), table)
+                    });
                 first_table = false;
                 (
                     RibUpdate::AspaTableUpdate {
@@ -8830,15 +8895,16 @@ mod tests {
         use futures::FutureExt as _;
 
         fn asns(list: &[u32]) -> rustbgpd_transport::ValidationDelta {
-            rustbgpd_transport::ValidationDelta::Aspa(Some(Arc::new(
-                list.iter().copied().collect(),
+            rustbgpd_transport::ValidationDelta::Aspa(Some((
+                Arc::new(list.iter().copied().collect()),
+                std::sync::Weak::new(),
             )))
         }
         fn sent_asns(
             command: PeerManagerCommand,
         ) -> (BTreeSet<u32>, oneshot::Sender<Result<(), String>>) {
             let PeerManagerCommand::SoftResetImportValidationDependents {
-                delta: rustbgpd_transport::ValidationDelta::Aspa(Some(asns)),
+                delta: rustbgpd_transport::ValidationDelta::Aspa(Some((asns, _))),
                 reply,
             } = command
             else {
@@ -8883,8 +8949,18 @@ mod tests {
         }
     }
 
+    fn asns(asn: u32) -> rustbgpd_transport::ValidationDelta {
+        rustbgpd_transport::ValidationDelta::Aspa(Some((
+            Arc::new([asn].into_iter().collect()),
+            std::sync::Weak::new(),
+        )))
+    }
+
     fn rpki_delta(entries: &[rustbgpd_rpki::VrpEntry]) -> rustbgpd_transport::ValidationDelta {
-        rustbgpd_transport::ValidationDelta::Rpki(Some(entries.iter().cloned().collect()))
+        rustbgpd_transport::ValidationDelta::Rpki(Some((
+            entries.iter().cloned().collect(),
+            std::sync::Weak::new(),
+        )))
     }
 
     /// Merged deltas keep every entry of both, and a full re-evaluation in
@@ -8893,11 +8969,16 @@ mod tests {
     fn validation_deltas_merge_without_losing_either() {
         use rustbgpd_transport::ValidationDelta::{Aspa, Rpki};
 
-        let Rpki(Some(merged)) =
-            merge_validation_deltas(rpki_delta(&[vrp(24)]), rpki_delta(&[vrp(25)]), 2)
+        let newest = vrp_table(65_000, 1);
+        let newer = Rpki(Some((Arc::from([vrp(25)]), Arc::downgrade(&newest))));
+        let Rpki(Some((merged, table))) = merge_validation_deltas(rpki_delta(&[vrp(24)]), newer, 2)
         else {
             panic!("two concrete VRP deltas merge into one");
         };
+        assert!(
+            table.ptr_eq(&Arc::downgrade(&newest)),
+            "it leads to the newer table"
+        );
         assert_eq!(
             merged
                 .iter()
@@ -8905,11 +8986,7 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             std::collections::HashSet::from([vrp(24), vrp(25)])
         );
-        let Aspa(Some(merged)) = merge_validation_deltas(
-            Aspa(Some(Arc::new([2].into_iter().collect()))),
-            Aspa(Some(Arc::new([3].into_iter().collect()))),
-            2,
-        ) else {
+        let Aspa(Some((merged, _))) = merge_validation_deltas(asns(2), asns(3), 2) else {
             panic!("two concrete ASPA deltas merge into one");
         };
         assert_eq!(
@@ -8939,11 +9016,7 @@ mod tests {
             Rpki(None)
         ));
         assert!(matches!(
-            merge_validation_deltas(
-                Aspa(Some(Arc::new([2].into_iter().collect()))),
-                Aspa(Some(Arc::new([3].into_iter().collect()))),
-                1,
-            ),
+            merge_validation_deltas(asns(2), asns(3), 1,),
             Aspa(None)
         ));
 
@@ -9127,7 +9200,7 @@ mod tests {
         let outcome = queue.finished().await;
         assert!(queue.complete(outcome).now_or_never().is_some());
         let Ok(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(merged)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((merged, _))),
             ..
         }) = peer_mgr_rx.try_recv()
         else {
@@ -9188,7 +9261,7 @@ mod tests {
             assert_eq!(sent, peer(index), "in arrival order");
         }
         let Some(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(first)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((first, _))),
             reply,
         }) = next(&mut peer_mgr_rx).await
         else {
@@ -9199,7 +9272,7 @@ mod tests {
 
         reply.send(Ok(())).unwrap();
         let Some(PeerManagerCommand::SoftResetImportValidationDependents {
-            delta: rustbgpd_transport::ValidationDelta::Rpki(Some(merged)),
+            delta: rustbgpd_transport::ValidationDelta::Rpki(Some((merged, _))),
             reply,
         }) = next(&mut peer_mgr_rx).await
         else {
@@ -9283,7 +9356,7 @@ mod tests {
                 let session_delta = update
                     .delta
                     .as_deref()
-                    .map(Arc::<[rustbgpd_rpki::VrpEntry]>::from);
+                    .map(|delta| (delta.into(), Arc::downgrade(&update.table)));
                 (
                     RibUpdate::RpkiCacheUpdate {
                         table: update.table,
@@ -12784,6 +12857,7 @@ mod tests {
             r"\-\-check",
             r"\-\-strict",
             r"\-\-diff",
+            r"\-\-check\-mrt",
             r"\-\-json",
             r"\-\-init\-config",
             r"\-\-stdout",

@@ -2,7 +2,7 @@ use super::*;
 use crate::update::PeerExportPolicyReplacement;
 
 #[test]
-fn authoritative_destination_requires_only_single_best_unicast() {
+fn authoritative_destination_requires_only_unicast() {
     let v6 = [(Afi::Ipv6, Safi::Unicast)];
     let evpn = [(Afi::L2Vpn, Safi::Evpn)];
     let mixed = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::MplsVpn)];
@@ -15,7 +15,7 @@ fn authoritative_destination_requires_only_single_best_unicast() {
         (&flowspec[..], false, false),
         (&evpn[..], false, false),
         (&mixed[..], false, false),
-        (&v6[..], true, false),
+        (&v6[..], true, true),
     ] {
         let (mut manager, _primary, _) = fixture(0);
         let peer = receiver(1);
@@ -72,11 +72,9 @@ fn authoritative_destination_requires_only_single_best_unicast() {
         // batch cannot share a delta with a receiver of a private family.
         let expected: &[_] = if paged {
             &[]
-        } else if !per_client_best {
+        } else {
             // A deferred cohort doesn't build a destination in this batch.
             &[("authoritative_cohort", "ineligible_shape", 1.0)]
-        } else {
-            &[("reload_build", "ineligible_shape", 1.0)]
         };
         crate::manager::tests::assert_paced_fallbacks(&manager.metrics, expected);
         let deferred = ack.try_recv().expect("one terminal reply").unwrap();

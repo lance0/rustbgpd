@@ -3435,7 +3435,9 @@ names:
   For a local `peer`, `customer` or `rs-client` role, a candidate already
   carrying OTC is skipped. A clean alternate sent to a Peer receives the
   local ASN in OTC on export. If the last eligible candidate disappears,
-  the server withdraws its prior advertisement.
+  the server withdraws its prior advertisement. This applies to IPv4 and
+  IPv6 unicast only. In every other family, FlowSpec included, a member whose
+  policy denies the best route gets none.
 
 ```toml
 [[neighbors]]
@@ -3570,6 +3572,16 @@ Then the limits apply as configured, and an evaluation that is not done by then
 gets no more time. Before the session closes over an accepted-prefix limit, it
 also makes sure that every kept route has been evaluated with the current RPKI,
 ASPA and dataset contents. The received-prefix limit gets no allowance.
+
+The allowance covers only routes that are evaluated from what the session
+keeps. When the daemon asks the peer for its routes instead, for example because
+a family is not complete, they arrive in the peer's order and count toward the
+limits as always. A change that swaps which of them are accepted can then close
+a session that is close to its limit. If the same change also lowered a limit,
+the routes already above it have five minutes to go. If some are still above it
+when the peer is done, the session closes at the end of that time, not before.
+The allowance does not wait for a peer that was asked, whether or not it
+answers.
 
 **Memory.** A kept route costs about 210 bytes besides its attributes, which
 the session keeps once per distinct set; 1.2 million routes from one peer added
@@ -4403,6 +4415,11 @@ during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
 session resets. A peer whose import-policy Route Refresh failed and awaits retry also
 falls back, because its retained input predates the policy change.
+
+While a peer is down, the routes Graceful Restart or LLGR keeps for it are not
+re-evaluated, with or without this setting. Each keeps its last import policy
+result until the peer sends it again, or until End-of-RIB or a stale timer
+removes it.
 
 The retained input costs memory in proportion to the routes received from
 validation-dependent peers. RFC 9324 Section 4 requires this control to be

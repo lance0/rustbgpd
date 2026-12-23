@@ -5709,6 +5709,14 @@ impl RibManager {
             self.force_outbound_peers.extend(withheld_force);
             #[cfg(feature = "bench-internals")]
             self.bench_group_capture_progress(None);
+            // A client that is made dirty again ahead of every tick never
+            // reaches the drain above. Each resync that leaves its first
+            // table to the pages is followed by one, so the restarts count
+            // and end in one turn.
+            if self.next_first_table() == Some(last) {
+                self.take_first_table_page(last);
+                self.owing_peer_step(last);
+            }
             // An evicted receiver's resync is a whole table whatever the
             // poll budget says: it is the tick's last unit, so the actor
             // loop takes queued input before the next receiver's. Refused
@@ -5995,8 +6003,16 @@ impl RibManager {
         let decision = self.primary_intake_for(&input);
         primary.shape = input.cached();
         match decision {
-            first_group_order::Intake::Apply => {}
+            first_group_order::Intake::Apply =>
+            {
+                #[cfg(test)]
+                if self.input_waits_beside_fifo() {
+                    slice_timing::record_work("passed_waiting_input", 1);
+                }
+            }
             first_group_order::Intake::Retain => {
+                #[cfg(test)]
+                slice_timing::record_work("waits_beside_queue", 1);
                 self.charge_primary_admission();
                 self.retain_first_group_intent(primary.update);
                 return None;
@@ -7271,6 +7287,8 @@ impl RibManager {
                     refresh: sorted(self.pending_refresh.get(&peer)),
                     end_of_rib: sort(self.eor_pending(peer).into_iter().collect()),
                     live_operation: self.outbound_operation_live(peer),
+                    paged: self.is_initial_member_replay(peer)
+                        || self.loc_rib.first_table_open(peer),
                     credit_rows: self.outbound_credit_rows(peer),
                     owed_pending: self
                         .owing(peer)
