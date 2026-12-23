@@ -19,6 +19,8 @@
   its attributes, so set a received-prefix limit with it.
   All kept routes of a family above
   the limit are dropped; if a policy change was still running over them and
-  the peer cannot send them again, the session is reset. The new
+  the peer cannot send them again, the session is reset. A reload that turns
+  the setting off frees the kept routes last, so they are still there if the
+  reload fails and is rolled back. The new
   `bgp_import_retained_routes{peer}` metric counts the kept routes. See
   [the configuration reference](../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).
