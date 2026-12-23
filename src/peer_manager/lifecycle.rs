@@ -4760,6 +4760,7 @@ impl PeerManager {
             for held in self.dead_lettered_pending.values_mut() {
                 held.graceful_shutdown = enabled;
             }
+            self.note_trial_graceful_shutdown(enabled);
             if let Some(unnumbered) = self.unnumbered.as_mut() {
                 let neighbors = &self.current_config.neighbors;
                 unnumbered.set_held_graceful_shutdown(enabled, |name| {

@@ -170,6 +170,74 @@ async fn a_late_notice_starts_no_timer_for_a_disabled_port() {
     }
 }
 
+/// A confirmed transaction deletes an interface-only neighbor and is undone.
+/// The neighbor keeps its hold and drain at the next binding, whether it was
+/// bound when it was deleted or not. A confirmed delete forgets them.
+#[tokio::test]
+async fn a_deleted_port_keeps_its_hold_until_the_transaction_is_confirmed() {
+    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
+    for (hold, bound, confirmed) in [
+        ("none", true, false),
+        ("operator", true, false),
+        ("operator", false, false),
+        ("operator", true, true),
+        ("limit", true, false),
+        ("limit", false, false),
+        ("limit", false, true),
+        ("crash", true, false),
+        ("crash", false, false),
+    ] {
+        let context = format!("{hold}, bound {bound}, confirmed {confirmed}");
+        let (mut h, _launched) = Harness::without_discovery(&[("swp1", 7, true)]);
+        let old = limit(100, "shutdown");
+        h.reload(old.clone()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let peer = swp1_key(2);
+        let drained = h.mgr.set_graceful_shutdown(Some(peer.clone()), true).await;
+        drained.unwrap();
+        match hold {
+            "operator" => disable(&mut h, &peer).await,
+            "limit" => {
+                let session = h.session(&peer);
+                h.mgr.peers.get_mut(&peer).unwrap().enabled = false;
+                let error = "earlier".to_owned();
+                assert!((h.mgr).install_max_prefix_latch(peer.clone(), session, error, None));
+            }
+            "crash" => (h.mgr).test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
+            _ => {}
+        }
+        if !bound {
+            h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+            h.reconcile().await;
+        }
+        let trial = begin(&mut h, config_with("")).await;
+        assert!(!h.mgr.peers.contains_key(&peer), "{context}");
+        if confirmed {
+            let _ = Box::pin(h.mgr.finish_limit_trial(trial, false)).await;
+            h.reload(old).await;
+        } else {
+            undo(&mut h, old, trial).await;
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        let peer = swp1_key(3);
+        let held = hold != "none" && !confirmed;
+        let managed = &h.mgr.peers[&peer];
+        assert_eq!(managed.enabled, !held, "{context}");
+        assert_eq!(managed.advertise_graceful_shutdown, !confirmed, "{context}");
+        assert_eq!(
+            h.mgr.max_prefix_latches.contains_key(&peer),
+            held && hold == "limit",
+            "{context}"
+        );
+        assert_eq!(
+            h.mgr.session_crash_latched(&peer),
+            held && hold == "crash",
+            "{context}"
+        );
+    }
+}
+
 /// What happens to the binding between the trial's breach and the restore.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Binding {

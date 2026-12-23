@@ -372,6 +372,9 @@ pub(crate) struct UnnumberedRuntime {
     pub(crate) probe: fn() -> Result<(), String>,
     /// A reload generation passed its preflight and has not applied yet.
     generation_hold: Option<GenerationHold>,
+    /// What each neighbor deleted by the confirmed transaction now on trial
+    /// held, for the rollback that configures it again.
+    trial_deleted: BTreeMap<String, DeletedPort>,
     /// Spawn the actor.
     #[expect(
         clippy::type_complexity,
@@ -419,6 +422,7 @@ impl Default for UnnumberedRuntime {
             running: None,
             probe: || crate::ra_discovery::probe_raw_socket().map_err(|error| error.to_string()),
             generation_hold: None,
+            trial_deleted: BTreeMap::new(),
             spawn: Box::new(|config, metrics| {
                 RaDiscovery::spawn(config, metrics).map_err(|error| error.to_string())
             }),
@@ -508,6 +512,56 @@ struct HeldState {
     /// next endpoint like the max-prefix latch.
     crashes: Option<super::notifications::SessionCrashes>,
     counters: rustbgpd_transport::NeighborCounters,
+}
+
+/// The state [`Port`] holds for the next peer, of a deleted port.
+#[derive(Debug)]
+struct DeletedPort {
+    held: Option<HeldState>,
+    graceful_shutdown: bool,
+}
+
+impl DeletedPort {
+    /// The state of a port whose bound peer was deleted as `prior`.
+    fn from_prior(prior: rustbgpd_api::peer_types::PeerManagerNeighborConfig) -> Self {
+        let (latch, crashes) = prior
+            .restore_deleted_incidents
+            .map_or((None, None), |incidents| {
+                (incidents.max_prefix_latch, incidents.session_crashes)
+            });
+        let crashes = crashes.map(super::notifications::SessionCrashes::from_restore);
+        let crash_held =
+            (crashes.as_ref()).is_some_and(super::notifications::SessionCrashes::latched);
+        let admin_down = prior.admin_down.is_some();
+        Self {
+            held: Some(HeldState {
+                enabled: prior.restore_admin_enabled != Some(false)
+                    && latch.is_none()
+                    && !crash_held,
+                config_admin_down: admin_down,
+                adopted_admin_down: admin_down,
+                max_prefix_restart_seconds: prior.max_prefix_restart_seconds,
+                latch,
+                crashes,
+                counters: rustbgpd_transport::NeighborCounters::default(),
+            }),
+            graceful_shutdown: prior.restore_graceful_shutdown,
+        }
+    }
+}
+
+impl UnnumberedRuntime {
+    /// The trial ended with its deletes in force, or a new one starts.
+    pub(super) fn forget_trial_deleted(&mut self) {
+        self.trial_deleted.clear();
+    }
+
+    /// An all-peers graceful-shutdown toggle reaches the deleted neighbors.
+    pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, enabled: bool) {
+        for port in self.trial_deleted.values_mut() {
+            port.graceful_shutdown = enabled;
+        }
+    }
 }
 
 impl HeldState {
@@ -1727,6 +1781,7 @@ impl PeerManager {
             {
                 self.rebind_reconfigured_port(name, settings.as_ref()).await;
             }
+            self.restore_trial_deleted_port(name);
             if let Some(settings) = settings {
                 self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
             }
@@ -1754,12 +1809,15 @@ impl PeerManager {
             }
         }
         if let Some(unnumbered) = self.unnumbered.as_mut() {
-            for name in added {
+            for name in &added {
                 info!(interface = %name, "unnumbered: interface-only neighbor added");
                 unnumbered.discovery.start(name);
-                unnumbered.ports.insert(name.clone(), Port::default());
+                unnumbered.ports.insert((*name).clone(), Port::default());
             }
             unnumbered.reconcile_due = true;
+        }
+        for name in added {
+            self.restore_trial_deleted_port(name);
         }
         self.feed_unnumbered_links();
         self.publish_running_interface_only();
@@ -1772,6 +1830,24 @@ impl PeerManager {
             info!("unnumbered: no interface-only neighbor left; stopping discovery");
             unnumbered.shutdown().await;
         }
+    }
+
+    /// The rollback of a confirmed transaction configures `name` again: its
+    /// next peer takes the state the deleted one had.
+    fn restore_trial_deleted_port(&mut self, name: &str) {
+        let Some(deleted) = self.unnumbered_runtime.trial_deleted.remove(name) else {
+            return;
+        };
+        if (deleted.held.as_ref()).is_some_and(|held| held.latch.is_some()) {
+            self.metrics.set_max_prefix_latched(
+                &rustbgpd_telemetry::interface_peer_label(name),
+                name,
+                true,
+            );
+        }
+        let port = self.port_mut(name);
+        port.held = deleted.held;
+        port.graceful_shutdown = deleted.graceful_shutdown;
     }
 
     /// Duration and `admin_down` edits take effect when configuration is
@@ -1887,7 +1963,14 @@ impl PeerManager {
             // `current_config`) in the session and, after its teardown, in
             // the RIB. The port keeps the RIB identity until released below.
             match self.delete_peer(key.clone(), false).await {
-                Ok(_) | Err(PeerLifecycleError::NotFound(_)) => {}
+                Ok(prior) => {
+                    if self.limit_trial.is_some() {
+                        let deleted = DeletedPort::from_prior(prior);
+                        let trial_deleted = &mut self.unnumbered_runtime.trial_deleted;
+                        trial_deleted.insert(name.to_owned(), deleted);
+                    }
+                }
+                Err(PeerLifecycleError::NotFound(_)) => {}
                 Err(error) => {
                     warn!(interface = %name, peer = %key, %error, "unnumbered: could not remove the deleted neighbor's peer; retrying");
                     self.arm_unnumbered_retry();
@@ -1900,10 +1983,20 @@ impl PeerManager {
         }
         // Only cleanup ownership survives deletion, not the old neighbor's
         // operator state, safety latch, lifetime counters or planned-restart
-        // membership.
+        // membership. A confirmed transaction keeps the first two aside until
+        // it is confirmed, because its rollback configures the neighbor again.
         let port = self.port_mut(name);
-        port.held = None;
-        port.graceful_shutdown = false;
+        let held = port.held.take();
+        let graceful_shutdown = std::mem::take(&mut port.graceful_shutdown);
+        if self.limit_trial.is_some() && (held.is_some() || graceful_shutdown) {
+            self.unnumbered_runtime.trial_deleted.insert(
+                name.to_owned(),
+                DeletedPort {
+                    held,
+                    graceful_shutdown,
+                },
+            );
+        }
         self.planned_restart_interfaces.remove(name);
         let label = rustbgpd_telemetry::interface_peer_label(name);
         // BGP teardown is settled; a pending BFD cleanup must not let a

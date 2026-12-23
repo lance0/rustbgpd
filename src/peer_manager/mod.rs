@@ -79,6 +79,8 @@ mod unnumbered {
 
     impl UnnumberedRuntime {
         pub(super) fn clear_gtsm_in_flight(&mut self) {}
+        pub(super) fn forget_trial_deleted(&mut self) {}
+        pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, _: bool) {}
     }
 
     impl Unnumbered {
@@ -1028,7 +1030,7 @@ pub struct PeerManager {
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
     /// Tightened shutdown limits, only for the duration of a hot cohort.
     limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
-    limit_trial: Option<lifecycle::LimitTrial>,
+    limit_trial: Option<Box<lifecycle::LimitTrial>>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -3071,7 +3073,11 @@ impl PeerManager {
                 sync_config_snapshot,
                 reply,
             } => {
-                let result = boxed(|| self.add_peer(config, sync_config_snapshot)).await;
+                let result = boxed(|| {
+                    let config = self.with_trial_deletion(config);
+                    self.add_peer(config, sync_config_snapshot)
+                })
+                .await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::AddConfiguredPeers { configs, reply } => {
@@ -3084,6 +3090,9 @@ impl PeerManager {
                 reply,
             } => {
                 let result = boxed(|| self.delete_peer_runtime(peer, sync_config_snapshot)).await;
+                if let Ok(prior) = &result {
+                    self.note_trial_deletion(prior);
+                }
                 let _ = reply.send(result);
             }
             PeerManagerCommand::OwnedNeighborMutation { mutation, reply } => {
@@ -4322,6 +4331,7 @@ impl PeerManager {
                                 if let Err(error) = boxed(|| self.restore_transaction_config(rollback)).await {
                                     error!(%error, "failed to unwind an abandoned config stage");
                                 }
+                                self.limit_trial = None;
                             }
                         }
                         Some(InternalCommand::RestoreTransactionConfig {
