@@ -4,7 +4,7 @@
 
 use super::{AdjRibOut, GroupMembership, GroupRibOut, RibManager, policy_transition};
 use crate::PeerId;
-use crate::loc_rib::{REGISTRATION_PAGE_SIZE, REGISTRATION_REPAIR_LIMIT};
+use crate::loc_rib::{REGISTRATION_REPAIR_LIMIT, registration_page_rows};
 use crate::manager::helpers::unicast_routes_equal;
 use crate::manager::initial_member_replay::{PacedFallbackCause as Cause, PacedJob};
 use crate::manager::private_departure::PrivateTables;
@@ -88,7 +88,7 @@ impl Move {
             let end = self
                 .slots
                 .end
-                .min(self.slots.start + REGISTRATION_PAGE_SIZE);
+                .min(self.slots.start + registration_page_rows());
             for slot in self.slots.start..end {
                 #[cfg(test)]
                 crate::manager::tests::grouped_move_work::count("handoff slots", 1);
@@ -99,15 +99,15 @@ impl Move {
             self.slots.start = end;
             return Ok(false);
         }
-        let mut keys: Vec<_> = writes.take_repairs(REGISTRATION_PAGE_SIZE).collect();
-        keys.extend(local.take_repairs(REGISTRATION_PAGE_SIZE - keys.len()));
+        let mut keys: Vec<_> = writes.take_repairs(registration_page_rows()).collect();
+        keys.extend(local.take_repairs(registration_page_rows() - keys.len()));
         self.repairs += keys.len();
         if self.repairs > REGISTRATION_REPAIR_LIMIT {
             return Err(Cause::ScanRepairLimit);
         }
         #[cfg(test)]
         crate::manager::tests::grouped_move_work::count("handoff repairs", keys.len());
-        let full = keys.len() == REGISTRATION_PAGE_SIZE;
+        let full = keys.len() == registration_page_rows();
         for key in keys {
             self.project(group, private, key)?;
         }

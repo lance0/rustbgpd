@@ -53,6 +53,12 @@ jobs:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      # Same staged build as ci.yml's core tests: building every test target
+      # at once needs more memory than the 16 GB runner has.
+      - name: Build every workspace test target
+        run: |
+          cargo test --locked --workspace --bins --no-run
+          cargo test --locked --workspace --no-run --jobs 2
       - run: cargo test --locked --workspace
 
   build:

@@ -124,9 +124,12 @@ pub enum ReadError {
     /// Gzip input inflated past [`MAX_DECOMPRESSED_LEN`].
     #[error("decompressed size exceeds cap of {MAX_DECOMPRESSED_LEN} bytes")]
     DecompressedTooLarge,
+    /// The input could not be read, or its gzip stream is damaged.
+    #[error("read failed: {0}")]
+    Io(#[from] std::io::Error),
 }
 
-fn malformed(offset: usize, context: impl Into<String>) -> ReadError {
+pub(crate) fn malformed(offset: usize, context: impl Into<String>) -> ReadError {
     ReadError::Malformed {
         offset,
         context: context.into(),

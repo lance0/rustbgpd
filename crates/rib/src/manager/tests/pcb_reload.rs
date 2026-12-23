@@ -7,6 +7,8 @@ use super::*;
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::LargeCommunity;
 
+mod pages;
+
 const RS: u32 = 64512;
 const OLD: u32 = 0xfde8_000b;
 const NEW: u32 = 0xfde8_000c;
@@ -181,13 +183,24 @@ fn a_tagged_runner_up_walks_nobody() {
 
 type Wire = BTreeMap<(Prefix, u32), (PeerId, Arc<AttrSet>, Option<NextHopAction>)>;
 
-/// A route server with five clients (the last one without control
+/// A route server for dual-stack clients (the fifth one without control
 /// communities), whose paths carry random control and informational tags.
 struct Exchange {
     manager: RibManager,
+    primary: mpsc::Sender<RibUpdate>,
     members: Vec<PeerId>,
     feeds: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
     wire: Vec<Wire>,
+}
+
+/// Every other path is IPv6.
+fn path_key(i: u16) -> Prefix {
+    if i.is_multiple_of(2) {
+        Prefix::V4(prefix(i))
+    } else {
+        let address = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, i);
+        Prefix::V6(Ipv6Prefix::new(address, 128))
+    }
 }
 
 const PATHS: u16 = 300;
@@ -207,6 +220,7 @@ fn tagged_path(seed: u32, i: u16, source: u8) -> Option<Route> {
         return None;
     }
     let mut route = make_route_with_lp(prefix(i), source_address(source), 100 + 50 * random(6));
+    route.prefix = path_key(i);
     let target = 64601 + random(5);
     let (standard, large) = match random(12) {
         0 => (vec![target], vec![]),
@@ -252,38 +266,59 @@ fn source_address(source: u8) -> Ipv4Addr {
     }
 }
 
+/// The session and policy of client `n`, as its peer manager sends them.
+fn client_up(
+    n: u8,
+    session_id: u64,
+    policy: &PolicyChain,
+) -> ([RibUpdate; 2], mpsc::Receiver<OutboundRouteUpdate>) {
+    let peer = peer_v4(Ipv4Addr::new(198, 51, 100, n));
+    let control = RibUpdate::SetPeerRsControl {
+        peer,
+        session_id,
+        rs_control_asn: (n != 5).then_some(RS),
+    };
+    let (out, rx) = mpsc::channel(4096);
+    let mut up = test_peer_up(peer, session_id, out);
+    let RibUpdate::PeerUp {
+        export_policy,
+        peer_asn,
+        per_client_best,
+        sendable_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = 64600 + u32::from(n);
+    *export_policy = Some(policy.share());
+    *per_client_best = true;
+    *sendable_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+    ([control, up], rx)
+}
+
 impl Exchange {
     fn new(policy: &PolicyChain) -> Self {
-        let (_tx, rx) = mpsc::channel(1);
+        Self::with_clients(policy, &[1, 2, 3, 4, 5])
+    }
+
+    fn with_clients(policy: &PolicyChain, clients: &[u8]) -> Self {
+        let (primary, rx) = mpsc::channel(512);
         let mut exchange = Self {
             manager: RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()),
+            primary,
             members: Vec::new(),
             feeds: Vec::new(),
-            wire: vec![Wire::new(); 5],
+            wire: vec![Wire::new(); clients.len()],
         };
-        for i in 1..=5_u8 {
-            let peer = peer_v4(Ipv4Addr::new(198, 51, 100, i));
-            exchange.manager.handle_update(RibUpdate::SetPeerRsControl {
-                peer,
-                session_id: 0,
-                rs_control_asn: (i != 5).then_some(RS),
-            });
-            let (out, rx) = mpsc::channel(4096);
-            let mut up = test_peer_up(peer, 0, out);
-            let RibUpdate::PeerUp {
-                export_policy,
-                peer_asn,
-                per_client_best,
-                ..
-            } = &mut up
-            else {
-                unreachable!()
-            };
-            *peer_asn = 64600 + u32::from(i);
-            *export_policy = Some(policy.share());
-            *per_client_best = true;
-            exchange.manager.handle_update(up);
-            exchange.members.push(peer);
+        for &n in clients {
+            let (messages, rx) = client_up(n, 0, policy);
+            for message in messages {
+                exchange.manager.handle_update(message);
+            }
+            exchange
+                .members
+                .push(peer_v4(Ipv4Addr::new(198, 51, 100, n)));
             exchange.feeds.push(rx);
         }
         for source in 3..=5 {
@@ -308,7 +343,7 @@ impl Exchange {
             for i in (0..PATHS).filter(|&i| only(i)) {
                 match tagged_path(seed, i, source) {
                     Some(route) => announced.push(route),
-                    None => withdrawn.push((Prefix::V4(prefix(i)), 0)),
+                    None => withdrawn.push((path_key(i), 0)),
                 }
             }
             self.manager.handle_update(update);
@@ -319,20 +354,34 @@ impl Exchange {
 
     fn read(&mut self) {
         for (rx, wire) in self.feeds.iter_mut().zip(&mut self.wire) {
-            while let Ok(update) = rx.try_recv().map(delivered) {
-                for key in update.unicast_withdrawals() {
-                    wire.remove(key);
-                }
-                for (i, route) in update.announce.iter().enumerate() {
-                    if update.announces(i) && update.announce_source_exclusion != Some(route.peer) {
-                        let next_hop = update.next_hop_override.get(i).cloned().flatten();
-                        let row = (route.peer, Arc::clone(&route.attributes), next_hop);
-                        wire.insert((route.prefix, route.path_id), row);
-                    }
-                }
+            read_feed(rx, wire);
+        }
+    }
+}
+
+fn read_feed(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Wire) {
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for key in update.unicast_withdrawals() {
+            wire.remove(key);
+        }
+        for (i, route) in update.announce.iter().enumerate() {
+            if update.announces(i) && update.announce_source_exclusion != Some(route.peer) {
+                let next_hop = update.next_hop_override.get(i).cloned().flatten();
+                let row = (route.peer, Arc::clone(&route.attributes), next_hop);
+                wire.insert((route.prefix, route.path_id), row);
             }
         }
     }
+}
+
+/// Tag every permitted row, after denying what `deny` matches.
+fn denying(tag: u32, deny: impl FnOnce(&mut rustbgpd_policy::PolicyStatement)) -> PolicyChain {
+    let mut chain = community_chain(tag).policies;
+    let mut entry = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    entry.prefix = None;
+    deny(&mut entry);
+    chain[0].policy.entries.insert(0, entry);
+    PolicyChain::from_named(chain)
 }
 
 /// Every client's wire after a reload equals that of a client joining fresh
@@ -340,23 +389,15 @@ impl Exchange {
 /// when they come and go before the handed-back clients take their walk.
 #[test]
 fn a_reload_of_tagged_paths_matches_fresh_clients() {
-    let deny = |set: fn(&mut rustbgpd_policy::PolicyStatement)| {
-        let mut chain = community_chain(NEW).policies;
-        let mut entry = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
-        entry.prefix = None;
-        set(&mut entry);
-        chain[0].policy.entries.insert(0, entry);
-        PolicyChain::from_named(chain)
-    };
     let mut strip = community_chain(NEW).policies;
     strip[0].policy.entries[0].modifications.communities_remove = vec![RS, 64601, 64602];
     let policies = [
         community_chain(NEW),
         PolicyChain::from_named(strip),
         // Shortens the ranked lists and never replaces a winner.
-        deny(|entry| entry.match_local_pref_le = Some(200)),
+        denying(NEW, |entry| entry.match_local_pref_le = Some(200)),
         // Replaces tagged winners, so every client takes its own walk.
-        deny(|entry| entry.match_local_pref_ge = Some(350)),
+        denying(NEW, |entry| entry.match_local_pref_ge = Some(350)),
     ];
     let mut shared = [0; 4];
     for seed in 0..24 {
@@ -390,7 +431,7 @@ fn a_reload_of_tagged_paths_matches_fresh_clients() {
             fresh.announce(seed + 100, churned);
             for (ix, (moved, fresh)) in moved.wire.iter().zip(&fresh.wire).enumerate() {
                 for i in 0..PATHS {
-                    let key = (Prefix::V4(prefix(i)), 0);
+                    let key = (path_key(i), 0);
                     assert_eq!(
                         moved.get(&key),
                         fresh.get(&key),

@@ -88,6 +88,9 @@ In particular:
   lease listings. Like the controller boundary, this pins the API shape only;
   forwarding and timing after controller loss stay outside the promise
   ([guarded mutations](v1-stable-contract.md#guarded-flowspec-mutations)).
+- `rustbgpd --check-mrt`, its text and its `rustbgpd-check-mrt/1` JSON are
+  outside the inventory and may change between releases
+  ([offline import check](../how-to/offline-import-check.md)).
 - Files under `runtime_state_dir` remain outside the inventory; the
   contract's [on-disk runtime state](v1-stable-contract.md#on-disk-runtime-state)
   section records how each reader treats older and newer versions today.

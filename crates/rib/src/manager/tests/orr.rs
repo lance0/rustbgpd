@@ -571,7 +571,7 @@ async fn staged_output_identical_with_and_without_vantages() {
 // --- RFC 9107 ORR per-vantage best selection ---
 
 /// Feed peer for the square topology (never registered for outbound).
-const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
+pub(super) const ORR_FEED: Ipv4Addr = Ipv4Addr::new(10, 9, 9, 9);
 /// iBGP source announcing via NH-X — lower peer address, so its route
 /// is the standard Loc-RIB best when everything else ties.
 const ORR_SRC_X: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
@@ -3032,7 +3032,7 @@ async fn conditional_advertisement_gates_the_orr_winner_after_earlier_gates() {
 
 /// The first fixture link, A→X, re-advertised with `metric`. From vantage
 /// A the scenario prefix exits via NH-X while this stays below 10.
-fn a_x_link(metric: u32) -> crate::route::BgpLsRibRoute {
+pub(super) fn a_x_link(metric: u32) -> crate::route::BgpLsRibRoute {
     use crate::orr::fixtures::{A, X, link_route, v4_interface, v4_neighbor};
     link_route(
         ORR_FEED,
@@ -3062,7 +3062,7 @@ fn b_y_link(metric: u32) -> crate::route::BgpLsRibRoute {
     )
 }
 
-fn feed_update(
+pub(super) fn feed_update(
     announced: Vec<crate::route::BgpLsRibRoute>,
     withdrawn: Vec<crate::route::BgpLsRouteKey>,
 ) -> RibUpdate {
