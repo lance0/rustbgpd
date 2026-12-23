@@ -56,6 +56,7 @@ pub(crate) const NEIGHBOR_RESERVED_WORDS: &[&str] = &[
     "softreset",
     "refresh-out",
     "replay-out",
+    "prefix-limits",
     "help",
     "list",
     "show",
@@ -439,6 +440,23 @@ async fn query_neighbor(
         )
         .map(NeighborShow::Comparison),
         None => Ok(NeighborShow::Detail(Box::new(state))),
+    }
+}
+
+/// Full state rows of every neighbor, or of the one at `address`.
+pub(super) async fn states(
+    connection: Connection,
+    address: Option<&str>,
+) -> Result<Vec<crate::proto::NeighborState>, CliError> {
+    let Some(address) = address else {
+        return match neighbor_list_view(connection, false).await? {
+            NeighborListView::Table(neighbors) => Ok(neighbors),
+            NeighborListView::Empty(_) | NeighborListView::Json(_) => Ok(Vec::new()),
+        };
+    };
+    match query_neighbor(connection, address, None).await? {
+        NeighborShow::Detail(state) => Ok(vec![*state]),
+        NeighborShow::Comparison(_) => unreachable!("no comparison was requested"),
     }
 }
 

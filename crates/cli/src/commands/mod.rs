@@ -15,6 +15,7 @@ pub mod orr;
 pub mod peer_group;
 pub mod policy;
 pub mod policy_input;
+pub mod prefix_limits;
 pub mod rib;
 pub mod rpki;
 pub mod topology;

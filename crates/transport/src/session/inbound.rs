@@ -275,10 +275,15 @@ fn otc_ingress_action(
         OtcState::Present(_) if matches!(local_role, BgpRole::Provider | BgpRole::RouteServer) => {
             OtcIngressAction::DropUnicastAnnouncements(OtcBlockReason::IngressFromCustomerRsclient)
         }
-        OtcState::Present(asn)
-            if local_role == BgpRole::Peer && remote_asn.is_some_and(|remote| asn != remote) =>
-        {
-            OtcIngressAction::DropUnicastAnnouncements(OtcBlockReason::IngressPeerMismatch)
+        OtcState::Present(asn) if remote_asn.is_some_and(|remote| asn != remote) => {
+            let reason = match local_role {
+                BgpRole::Peer => OtcBlockReason::IngressPeerMismatch,
+                // draft-ietf-idr-otc-rs-verification-02 §3: a transparent
+                // server's ASN comes from the session, not AS_PATH.
+                BgpRole::RouteServerClient => OtcBlockReason::IngressRsMismatch,
+                _ => return OtcIngressAction::None,
+            };
+            OtcIngressAction::DropUnicastAnnouncements(reason)
         }
         OtcState::Absent
             if matches!(

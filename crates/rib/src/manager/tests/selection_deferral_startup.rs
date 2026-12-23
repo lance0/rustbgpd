@@ -545,6 +545,9 @@ fn refused_private_release_marker_retries_after_its_drain() {
     for family in [Family::Labeled(Afi::Ipv4), Family::FlowSpec(Afi::Ipv4)] {
         let afi_safi = family.afi_safi();
         let (mut manager, key, mut outputs) = private_release(family, 17);
+        // Every receiver's owed drain must finish in one resync tick so a
+        // later marker visit follows it regardless of host speed.
+        manager.flush_poll_budget = Duration::MAX;
         let builds = manager.adj_rib_out_commit_stats.resync_builds;
         release_waiter(&mut manager, afi_safi);
         let mut parked = HashSet::new();

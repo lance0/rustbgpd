@@ -695,6 +695,13 @@ impl RsTargets {
     }
 }
 
+/// One member's wire change at one key of a shared group move.
+enum SlotChange {
+    Same,
+    Announce(Box<(Route, Option<NextHopAction>)>),
+    Withdraw,
+}
+
 /// Proof available before the first controlled member takes the index.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RsIndexProof {
@@ -819,9 +826,6 @@ pub(in crate::manager) struct GroupRibOut {
     /// winner on every staging of the prefix. Always empty for plain
     /// groups.
     runner_up: PolicyRows<Prefix, RunnerUp>,
-    /// Number of lane entries with received communities. A cold controlled
-    /// move cannot rule out a tagged supplement without examining these.
-    lanes_with_communities: usize,
     /// Ranked alternatives for member-specific control-community selection and
     /// diagnostics. A marked diagnostic row can never occupy an advertised slot.
     rs_fallback: PolicyRows<Prefix, RsFallback>,
@@ -1093,7 +1097,6 @@ impl GroupRibOut {
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
             vpn_member_counts: AddrMap::default(),
             runner_up: PolicyRows::default(),
-            lanes_with_communities: 0,
             rs_fallback: PolicyRows::default(),
             rs_members: AddrMap::default(),
             rs_tagged: PolicyRows::default(),
@@ -1385,13 +1388,11 @@ impl GroupRibOut {
         let outgoing = match entry {
             Some(entry) => {
                 self.lane_counts.entry(entry.winner_source).or_default()[slot] += 1;
-                self.lanes_with_communities += usize::from(entry.source_attrs.is_some());
                 self.runner_up.insert(prefix, entry)
             }
             None => self.runner_up.remove(&prefix),
         };
         if let Some(old) = outgoing {
-            self.lanes_with_communities -= usize::from(old.source_attrs.is_some());
             let Some(counts) = self.lane_counts.get_mut(&old.winner_source) else {
                 return;
             };
@@ -1789,6 +1790,87 @@ impl GroupRibOut {
                 }
             }
         }
+    }
+
+    /// How `member`'s wire slot at `key` changes when it moves here from
+    /// `source`, with RFC 7947 control resolved and applied on both sides.
+    fn rs_slot_change(
+        &self,
+        source: &Self,
+        member: PeerId,
+        (prefix, path_id): (Prefix, u32),
+        rs: (u32, u32),
+    ) -> SlotChange {
+        let old = source.adv_entry_for(member, &prefix, path_id, Some(rs));
+        let Some(new) = self.adv_entry_for(member, &prefix, path_id, Some(rs)) else {
+            return old.map_or(SlotChange::Same, |_| SlotChange::Withdraw);
+        };
+        let route = self.rewritten_entry_route(new, rs);
+        if old.is_some_and(|old| {
+            old.nh == new.nh
+                && old.local_source == new.local_source
+                && routes_equal(&source.rewritten_entry_route(old, rs), &route)
+        }) {
+            return SlotChange::Same;
+        }
+        SlotChange::Announce(Box::new((route, new.nh.cloned())))
+    }
+
+    /// The control-index entries [`Self::rs_member_changes`] visits, or
+    /// `None` when a table has no index to find them with.
+    pub(in crate::manager) fn rs_change_visits(
+        &self,
+        source: &Self,
+        rs: (u32, u32),
+    ) -> Option<usize> {
+        let indexed = |group: &Self| !group.rs_members.is_empty() || group.rs_index_proof.is_some();
+        (indexed(self) && indexed(source))
+            .then(|| self.rs_posting_count(rs) + source.rs_posting_count(rs))
+    }
+
+    /// The corrections `member` needs beside the shared rows of a move here
+    /// from `source`: each prefix where control communities can hide a
+    /// winner or lane entry from it. A slot holding the staged winner rides
+    /// the shared rows, a key missing here the shared withdrawals, and the
+    /// member's own winners the inventory's supplement.
+    pub(in crate::manager) fn rs_member_changes(
+        &self,
+        source: &Self,
+        member: PeerId,
+        rs: (u32, u32),
+        checkpoint: &mut impl FnMut(),
+    ) -> BatchedMemberSupplement {
+        let mut changes = BatchedMemberSupplement::default();
+        let mut visit = |key: (Prefix, u32)| {
+            #[cfg(test)]
+            super::slice_timing::record_work("rs_member_changes", 1);
+            let Some(winner) = self.table.get(&key.0, key.1) else {
+                return;
+            };
+            if winner.peer == member
+                || self
+                    .adv_entry_for(member, &key.0, key.1, Some(rs))
+                    .is_some_and(|slot| std::ptr::eq(slot.route, winner))
+            {
+                return;
+            }
+            match self.rs_slot_change(source, member, key, rs) {
+                SlotChange::Same => {}
+                SlotChange::Announce(row) => changes.announce.push(*row),
+                SlotChange::Withdraw => changes.withdraw.push(key),
+            }
+        };
+        self.visit_rs_member_keys(rs, &mut *checkpoint, &mut visit);
+        source.visit_rs_member_keys(rs, &mut *checkpoint, |key| {
+            if !self
+                .rs_tagged
+                .get(&key)
+                .is_some_and(|targets| targets.names(rs))
+            {
+                visit(key);
+            }
+        });
+        changes
     }
 
     /// Visit the staged rows RFC 7947 control hides from `member`, found
@@ -5634,6 +5716,8 @@ impl RibManager {
             && let Some(group_ledger) = self
                 .hold_exempt_withdrawn
                 .get(&super::HoldWithdrawOwner::Group(gid))
+            // A released group's ledger can still be awaiting its page.
+            && self.helper_stale_may_hold(peer)
         {
             let keys: Vec<_> = group_ledger
                 .iter()
@@ -5666,8 +5750,12 @@ impl RibManager {
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {
-        self.hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid));
+        if let Some(ledger) = self
+            .hold_exempt_withdrawn
+            .remove(&super::HoldWithdrawOwner::Group(gid))
+        {
+            self.retire_helper_set(ledger);
+        }
         if let Some(mut group) = self.group_ribs.remove(&gid) {
             group.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
             self.replacement_checkpoint_at("retirement", true);

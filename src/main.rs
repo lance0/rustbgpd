@@ -4227,6 +4227,7 @@ fn observe_rpki_cache_metrics(
     let readiness = metrics.clone();
     let connectivity = metrics.clone();
     let end_of_data = metrics.clone();
+    let records = metrics.clone();
     let faults = metrics.clone();
     let resync = metrics.clone();
     let accepted = std::sync::atomic::AtomicUsize::new(0);
@@ -4242,6 +4243,13 @@ fn observe_rpki_cache_metrics(
         })
         .with_connectivity_observer(move |server, connected| {
             connectivity.set_rpki_cache_connected(&server.to_string(), connected);
+        })
+        .with_record_observer(move |server, row, low| {
+            records.set_rpki_cache_records(
+                &server.to_string(),
+                row.map(|r| [r.vrp_v4_count, r.vrp_v6_count, r.aspa_count]),
+                low,
+            );
         })
         .with_end_of_data_observer(move |server, accepted_at| {
             end_of_data.set_rpki_cache_end_of_data_accepted_at(&server.to_string(), accepted_at);

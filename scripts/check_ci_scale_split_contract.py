@@ -59,6 +59,21 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[5], None): Counter(test=3),
     (WORKFLOWS[6], None): Counter(test=1),
 }
+# The largest test builds do not fit the runner's memory together: these jobs
+# build the binaries' tests first, then the rest with two build jobs.
+STAGED_TEST_BUILDS = {
+    (workflow, job): (
+        "      - name: Build every workspace test target\n"
+        "        run: |\n"
+        f"          {cargo} --locked --workspace --bins --no-run\n"
+        f"          {cargo} --locked --workspace --no-run {jobs} 2\n"
+    )
+    for workflow, job, cargo, jobs in (
+        (WORKFLOWS[0], "core_tests", "cargo nextest run", "--build-jobs"),
+        (WORKFLOWS[1], "test", "cargo test", "--jobs"),
+        (WORKFLOWS[4], "test", "cargo test", "--jobs"),
+    )
+}
 # The route-work matrix runs in its own job beside scale_receipts; neither
 # job may lose its Cargo commands to the other.
 SCALE_ROUTE_WORK_COMMANDS = (
@@ -92,7 +107,6 @@ BENCH_SMOKE_COMMANDS = (
 # The binaries root tests start through a nested Cargo `run -p` build first,
 # one package per command, so no test compiles them inside its own timeout.
 CORE_TESTS_COMMANDS = (
-    "cargo nextest run --locked --workspace --no-run",
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
@@ -336,6 +350,14 @@ def _check_dependency_commands(root: Path, errors: list[str]) -> None:
             errors.append(f"{scope}: root Cargo commands removed: {dict(missing)}")
 
 
+def _check_staged_test_builds(root: Path, errors: list[str]) -> None:
+    for (workflow, job), step in STAGED_TEST_BUILDS.items():
+        before, found, _ = _jobs((root / workflow).read_text()).get(job, "").partition(step)
+        earlier = any(re.search(r"\bcargo (?:nextest run|test|build)\b", line) for line in _logical_lines(before))
+        if not found or earlier:
+            errors.append(f"{workflow}:{job}: must first build the binaries' tests, then the rest with two build jobs")
+
+
 def check(root: Path) -> list[str]:
     text = (root / ".github/workflows/ci.yml").read_text()
     jobs = _jobs(text)
@@ -346,6 +368,7 @@ def check(root: Path) -> list[str]:
         )
     _check_dependency_commands(root, errors)
     _check_msrv_pins(root, errors)
+    _check_staged_test_builds(root, errors)
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     if manifest.get("profile", {}).get("scale") != SCALE_PROFILE:
         errors.append("Cargo.toml: scale profile must match former scale release settings")
