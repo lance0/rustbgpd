@@ -1102,3 +1102,146 @@ async fn rebuild_with_an_unblocked_replacement_admission_starts_without_warning(
     let text = log.text();
     assert!(!text.contains("keeps it disabled"), "{text}");
 }
+
+/// All slots open together. Shutdown must not overtake the queued Stop.
+#[tokio::test(start_paused = true)]
+async fn queued_admin_down_precedes_daemon_shutdown() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (handle, _, mut stops) = recording_admin_handle();
+    let commands = handle.commands_sender();
+    let slots = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    insert_test_managed_peer(&mut mgr, addr, handle, false);
+    let mut down = forward_config(&mgr, addr);
+    down.admin_down = Some("maintenance".into());
+    assert!(
+        mgr.hot_update_peer_in_place(
+            down,
+            rustbgpd_transport::ImportPolicyInstall::Change,
+            false,
+            &mut super::super::policy::CleanStateQueryWindow::default(),
+            OperatorReadAdmission::Served,
+        )
+        .await
+        .unwrap()
+    );
+    drop(slots);
+    let _ = mgr.dispatch_command(PeerManagerCommand::Shutdown).await;
+    assert_eq!(
+        stops.try_recv().unwrap(),
+        Some(rustbgpd_wire::notification::encode_shutdown_communication(
+            "maintenance"
+        ))
+    );
+}
+
+/// A range member is released while its disable still waits for a slot.
+#[tokio::test(start_paused = true)]
+async fn queued_stop_precedes_dynamic_release() {
+    let mut mgr = dynamic_test_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
+    let (handle, _, mut stops) = recording_admin_handle();
+    let commands = handle.commands_sender();
+    let slots = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        1,
+        handle,
+        true,
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
+        8,
+        "ix-members",
+    );
+    mgr.dynamic_ranges.clear();
+    let reason = bytes::Bytes::from_static(b"\x03bye");
+    mgr.disable_peer(key(addr), Some(reason.clone()))
+        .await
+        .unwrap_err();
+    drop(slots);
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
+    assert_eq!(stops.try_recv().unwrap(), Some(reason));
+}
+
+/// An exhausted task budget must not make a free queue look full.
+#[tokio::test(start_paused = true)]
+async fn exhausted_budget_does_not_leave_a_stop_in_line() {
+    let mut mgr = test_peer_manager();
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let (handle, _, _stops) = recording_admin_handle();
+    insert_test_managed_peer(&mut mgr, addr, handle, false);
+    let mut down = forward_config(&mgr, addr);
+    down.admin_down = Some("maintenance".into());
+    while tokio::task::coop::has_budget_remaining() {
+        assert!(futures::poll!(Box::pin(tokio::task::coop::consume_budget())).is_ready());
+    }
+    let mut window = super::super::policy::CleanStateQueryWindow::default();
+    let queued = futures::poll!(Box::pin(mgr.hot_update_peer_in_place(
+        down,
+        rustbgpd_transport::ImportPolicyInstall::Change,
+        false,
+        &mut window,
+        OperatorReadAdmission::Served,
+    )));
+    assert!(
+        matches!(queued, std::task::Poll::Ready(Ok(false))),
+        "{queued:?}"
+    );
+}
+
+/// A stop that won the race with rollback needs exactly one Start. A
+/// cancelled send must leave neither command behind when the queue drains.
+#[tokio::test(start_paused = true)]
+async fn undo_starts_only_a_session_that_took_the_queued_stop() {
+    for taken in [false, true] {
+        let mut mgr = test_peer_manager();
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let (handle, starts, mut stops) = recording_admin_handle();
+        let commands = handle.commands_sender();
+        let mut slots = Some(
+            commands
+                .reserve_many(commands.max_capacity())
+                .await
+                .unwrap(),
+        );
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        let prior = PeerManager::removed_peer_config(&key(addr), &mgr.peers[&key(addr)]);
+        let mut down = forward_config(&mgr, addr);
+        down.admin_down = Some("maintenance".into());
+        let mut window = super::super::policy::CleanStateQueryWindow::default();
+        assert!(
+            mgr.hot_update_peer_in_place(
+                down,
+                rustbgpd_transport::ImportPolicyInstall::Change,
+                false,
+                &mut window,
+                OperatorReadAdmission::Served,
+            )
+            .await
+            .unwrap()
+        );
+        if taken {
+            drop(slots.take());
+            stops.recv().await.unwrap();
+        }
+        mgr.hot_update_peer_in_place(
+            prior,
+            rustbgpd_transport::ImportPolicyInstall::Restore,
+            false,
+            &mut window,
+            OperatorReadAdmission::Served,
+        )
+        .await
+        .unwrap();
+        drop(slots);
+        settle(&mgr, addr).await;
+        assert!(stops.try_recv().is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), u32::from(taken));
+    }
+}

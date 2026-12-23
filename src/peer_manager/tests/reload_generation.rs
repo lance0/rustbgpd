@@ -571,7 +571,7 @@ async fn admin_down_reload_does_not_wait_one_window_per_full_queue() {
             panic!("{outcome:?}");
         };
         assert_eq!(receipt.stops_pending.len(), count);
-        for (peer, managed) in harness.mgr.peers.iter() {
+        for (peer, managed) in &harness.mgr.peers {
             assert!(!managed.enabled && receipt.stops_pending.contains(peer));
         }
         harness.rib.abort();

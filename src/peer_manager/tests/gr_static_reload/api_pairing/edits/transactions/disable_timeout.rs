@@ -973,3 +973,76 @@ async fn sequential_reload_receipt_lists_only_a_stop_still_in_line() {
     let stop = vec![("neighbors.stop", SOURCE.to_string())];
     assert_eq!(listed, [(false, stop), (true, vec![])], "taken, unapplied");
 }
+
+/// A later neighbor refuses its edit. The first session is still too busy
+/// to take Stop when the old 500 ms enable deadline would have elapsed.
+#[tokio::test]
+async fn undone_reload_keeps_a_session_busy_for_700_ms_established() {
+    use SessionLifecycleEventType::{PeerDisabled, PeerEnabled};
+
+    for strict in [false, true] {
+        let mut d = dialing_with_restart(1).await;
+        let (desired, view) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+        if strict {
+            let (_, states) = crate::bfd_runtime::state_change_channel();
+            let params = crate::peer_manager::tests::bfd::bfd_params(SOURCE, true);
+            d.mgr = d
+                .mgr
+                .with_bfd_coupling(desired, states, HashMap::from([(SOURCE, params)]));
+        }
+        d.mgr.inject_hot_update_refusals.insert(key(LAST));
+        tokio::time::pause();
+        let slots = d
+            .commands
+            .reserve_many(d.commands.max_capacity())
+            .await
+            .unwrap();
+        let release = async move {
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            drop(slots);
+        };
+        let undo = undone_reload(&mut d.mgr, |next| {
+            next.neighbors.all_mut().last().unwrap().description = Some("edited".into());
+        });
+        let ((), reason) = tokio::join!(release, undo);
+        tokio::time::resume();
+        assert!(reason.contains("injected hot update refusal"), "{reason}");
+        if strict {
+            assert!(
+                view.borrow()
+                    .sessions
+                    .iter()
+                    .any(|p| p.peer == SOURCE && p.enabled)
+            );
+            assert!(d.mgr.bfd_withholding(&SOURCE));
+            bfd_up(&mut d.mgr).await;
+            assert!(!d.mgr.bfd_withholding(&SOURCE));
+        }
+        let info = d.mgr.get_peer_info(&key(SOURCE)).await.unwrap();
+        assert_eq!(
+            (info.enabled, info.state),
+            (true, SessionState::Established)
+        );
+        assert_eq!(
+            peer_identity_gauge(
+                &d.mgr.metrics,
+                "bgp_peer_admin_enabled",
+                &SOURCE.to_string(),
+                ""
+            ),
+            Some(1.0)
+        );
+        let events = query_session_event_history(
+            &d.mgr,
+            Some(SOURCE),
+            [PeerDisabled, PeerEnabled].into_iter().collect(),
+            2,
+        )
+        .await;
+        assert_eq!(
+            events.iter().map(|e| e.event_type).collect::<Vec<_>>(),
+            [PeerDisabled, PeerEnabled]
+        );
+        d.rib_task.abort();
+    }
+}

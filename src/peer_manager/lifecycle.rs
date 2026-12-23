@@ -89,6 +89,13 @@ struct PrefixRestart {
     restore_bfd_failure: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EnableSource {
+    Operator,
+    Config,
+    Rollback,
+}
+
 /// One 2 KB list of stopped and restarted peers for the rejection. Keep each
 /// entry (including its recovery command) intact and count the rest.
 struct LimitReport<'a> {
@@ -2982,14 +2989,19 @@ impl PeerManager {
             // refusal here is not a no-effect `Precondition`: that class is
             // reserved for a refusal of the first step above.
             Some(true) if !enabled && self.hold_against_config_enable(&peer, &config).is_none() => {
-                self.start_enabled_peer(peer.clone(), false).await.map_err(
-                    |error| match error {
+                let source = if config.restore_admin_enabled.is_some() {
+                    EnableSource::Rollback
+                } else {
+                    EnableSource::Config
+                };
+                self.start_enabled_peer(peer.clone(), source)
+                    .await
+                    .map_err(|error| match error {
                         PeerLifecycleError::Precondition(message) => {
                             PeerLifecycleError::Internal(message)
                         }
                         error => error,
-                    },
-                )?;
+                    })?;
             }
             _ => {}
         }
@@ -4379,15 +4391,14 @@ impl PeerManager {
     /// An explicit operator enable: it also ends a max-prefix latch and
     /// forgets the peer's session-task crashes.
     pub(super) async fn enable_peer(&mut self, peer: PeerKey) -> Result<(), PeerLifecycleError> {
-        self.start_enabled_peer(peer, true).await
+        self.start_enabled_peer(peer, EnableSource::Operator).await
     }
 
-    /// Enable `peer`. Only an explicit enable (`acknowledge`) clears its
-    /// incident records; a config enable keeps its crash history.
+    /// Only an operator enable clears the peer's incident records.
     async fn start_enabled_peer(
         &mut self,
         peer: PeerKey,
-        acknowledge: bool,
+        source: EnableSource,
     ) -> Result<(), PeerLifecycleError> {
         if self.peers.get(&peer).is_some_and(|managed| {
             managed
@@ -4428,7 +4439,18 @@ impl PeerManager {
             // once, the later sender can enqueue first. No start, BFD's
             // included, may overtake the stop.
             if let Some(stop) = &mut late_stop {
-                let _ = stop.await;
+                // Rollback can retract the rejected change's Stop. Tokio's
+                // send is cancel-safe: only a cancelled join proves the
+                // session never took it. A completed send still needs Start.
+                if source == EnableSource::Rollback {
+                    stop.abort();
+                }
+                if let Err(error) = stop.await
+                    && source == EnableSource::Rollback
+                    && error.is_cancelled()
+                {
+                    return Ok(());
+                }
             }
             match commands {
                 Some(commands) => (commands.send(PeerCommand::Start).await)
@@ -4466,7 +4488,7 @@ impl PeerManager {
             .expect("enable owns the peer")
             .enabled = true;
         self.publish_peer_admin_enabled_metric(&peer, true);
-        if acknowledge {
+        if source == EnableSource::Operator {
             self.remove_max_prefix_latch(&peer);
             // Enable is also the recovery from a session-crash latch.
             self.clear_session_crashes(&peer);
