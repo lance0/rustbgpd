@@ -2420,6 +2420,10 @@ pub struct MaxPrefixLatch {
     pub generation: u64,
     pub source_session_id: u64,
     pub deadline: Option<tokio::time::Instant>,
+    /// Whether this stop may still get its one automatic restart when a
+    /// rollback restores an interval. False once the attempt was used, or
+    /// when only an explicit enable may end the stop.
+    pub restart_owed: bool,
 }
 
 impl MaxPrefixLatch {
@@ -2433,6 +2437,21 @@ impl MaxPrefixLatch {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
         true
+    }
+
+    /// Settle the countdown after a rollback restored a `seconds` interval:
+    /// none without one, else the running countdown, or a new one if this
+    /// stop is still owed its attempt. A neighbor restored to disabled
+    /// (`admin_down`) gets no new one.
+    pub fn settle_deadline(&mut self, admin_down: bool, seconds: Option<u32>) {
+        if self.deadline.is_none() && (admin_down || !self.restart_owed) {
+            return;
+        }
+        self.deadline = seconds.map(|seconds| {
+            self.deadline.unwrap_or_else(|| {
+                tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+            })
+        });
     }
 }
 

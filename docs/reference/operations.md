@@ -1373,7 +1373,9 @@ For `known_partial`, applied identities come from acknowledged reload operations
 and unapplied identities are planned operations that failed or were not reached.
 A `complete` reload can list `neighbors.stop <peer>` there: the reload disabled
 that neighbor, but its session had not taken the stop yet
-([Administrative state](reload-matrix.md#administrative-state)). It can also
+([Administrative state](reload-matrix.md#administrative-state)). A
+`rejected_no_effect` reload lists it when the reload had enabled the neighbor
+and undoing that left the stop waiting. A `complete` reload can also
 list `neighbors.left_running <peer> (<what it kept>)`: a dynamic neighbor that no
 range would accept into its peer group again keeps its old policy, session
 settings or both
@@ -2218,6 +2220,16 @@ Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 preventing the over-limit routes from being retained as stale. By default the
 peer is not automatically re-enabled — use `rbgp neighbor <addr> enable` or the
 gRPC `EnableNeighbor` RPC to restart it.
+
+If a trial limit stopped a neighbor and the save failed, or a confirmed
+transaction was aborted or expired, check the rejection or rollback result
+before enabling it. After restoring the previous settings, rustbgpd requests
+one restart if the reported count fits those settings. A restart request
+does not mean the session is Established. Dynamic neighbors must reconnect
+and interface-only neighbors need a binding. Earlier stops, later operator
+actions and Add-Path violations still require normal recovery. See the
+[reload matrix](reload-matrix.md).
+
 `max_prefix_action` selects a non-teardown response instead. Under `"block"`,
 a net-new prefix that would take a slot beyond a full per-family bound is
 withheld — never installed, never delivered to the RIB — while the session
@@ -3690,13 +3702,14 @@ drop that already recovered.
 Established sessions without `bgp_peer_update_group` membership for that
 `instance` and `peer` address. Any present value, including group `0` or the
 private-path sentinel `-1`, means registered. Queued imports take priority over
-initial outbound registration. If a client's group table is ready and
-[goes out in pages](rib-lifecycle.md#session-comes-up), one such client joins
+initial outbound registration. If a client's table
+[goes out in pages](rib-lifecycle.md#session-comes-up), either its group's
+ready table or its own unicast table with Add-Path send, one such client joins
 for every 64 registration turns that find input queued. Other clients can
 still wait without a fixed maximum delay while imports never pause: those with
-Add-Path send, one of the BGP Roles `route_server_client`, `customer` or
-`peer`, an outbound prefix limit or another setting that sends the table in one
-turn.
+an outbound prefix limit, those without Add-Path send that have one of the BGP
+Roles `route_server_client`, `customer` or `peer`, or those with another
+setting that sends the table in one turn.
 Five minutes is an investigation policy, not a guaranteed startup budget or
 proof that registration was lost. Inspect peer state and RIB backlog before
 attributing the absence to a fault; slow-peer and writer-queue signals can stay

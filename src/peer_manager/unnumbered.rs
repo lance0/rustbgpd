@@ -1055,6 +1055,59 @@ impl PeerManager {
         })
     }
 
+    /// The latches unbound neighbors hold for their next binding, each with
+    /// the adopted `admin_down` and restart interval.
+    pub(super) fn held_latches(
+        &mut self,
+    ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        (self.unnumbered.iter_mut())
+            .flat_map(|unnumbered| unnumbered.ports.values_mut())
+            .filter_map(|port| port.held.as_mut())
+            .filter_map(|held| {
+                let (admin_down, seconds) =
+                    (held.adopted_admin_down, held.max_prefix_restart_seconds);
+                Some((held.latch.as_mut()?, admin_down, seconds))
+            })
+    }
+
+    /// The latch the unbound neighbor on `name` holds for its next binding.
+    pub(super) fn held_latch(&self, name: &str) -> Option<&super::MaxPrefixLatch> {
+        let port = self.unnumbered.as_ref()?.ports.get(name)?;
+        port.held.as_ref()?.latch.as_ref()
+    }
+
+    /// With no endpoint, the next bind is the restart. Do not manufacture
+    /// an endpoint or lose a crash hold when clearing the trial shutdown.
+    pub(super) fn release_held_trial_limit(&mut self, name: &str, source: u64) -> bool {
+        let Some(held) = self
+            .unnumbered
+            .as_mut()
+            .and_then(|u| u.ports.get_mut(name))
+            .and_then(|port| port.held.as_mut())
+        else {
+            return false;
+        };
+        if held
+            .latch
+            .as_ref()
+            .is_none_or(|latch| latch.source_session_id != source)
+            || held
+                .crashes
+                .as_ref()
+                .is_some_and(super::notifications::SessionCrashes::latched)
+        {
+            return false;
+        }
+        held.latch = None;
+        held.enabled = true;
+        self.metrics.set_max_prefix_latched(
+            &rustbgpd_telemetry::interface_peer_label(name),
+            name,
+            false,
+        );
+        true
+    }
+
     /// The peer bound for the interface-only neighbor on `interface`.
     pub(super) fn unnumbered_bound_peer(&self, interface: &str) -> Option<PeerKey> {
         self.unnumbered

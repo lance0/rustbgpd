@@ -232,6 +232,46 @@ pub(super) async fn wire_history_admission() -> DampeningAdmission {
     fixture.admission
 }
 
+/// The capacity disable cancels a prefix-limit timer for good. A rolled-back
+/// transaction must not arm it again.
+#[tokio::test]
+async fn a_transaction_arms_no_timer_after_a_capacity_disable() {
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let mut fixture = Box::pin(CapacityFixture::new()).await;
+    let mgr = &mut fixture.manager;
+    mgr.next_session_id = 1;
+    let begin = mgr.configured_owner_publication(Publication::Begin).await;
+    let trial = begin.unwrap();
+    mgr.begin_limit_trial();
+    mgr.next_session_id = 10;
+    let managed = mgr.peers.get_mut(&fixture.peer).unwrap();
+    managed.transport_config.max_prefixes = Some(1);
+    managed.max_prefix_restart_seconds = Some(60);
+    mgr.handle_session_notification(SessionNotification::MaxPrefixExceeded {
+        session_id: 1,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: fixture.peer.address,
+        count: 2,
+        bound: 1,
+        family: None,
+        received: false,
+        path_limit: false,
+    })
+    .await;
+    assert!(mgr.max_prefix_latches[&fixture.peer].deadline.is_some());
+    let notice = fixture.exhaust().await;
+    let mgr = &mut fixture.manager;
+    assert!(matches!(
+        mgr.disable_dampening_capacity(notice).await,
+        Outcome::Applied
+    ));
+    let message = Box::pin(mgr.finish_limit_trial(trial, true)).await;
+    assert!(message.contains("remains disabled"), "{message}");
+    assert_eq!(mgr.max_prefix_latches[&fixture.peer].deadline, None);
+    fixture.rib_task.abort();
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,

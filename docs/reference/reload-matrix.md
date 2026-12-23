@@ -395,8 +395,33 @@ An earlier shutdown, an Add-Path violation or a count above the restored
 limit still requires normal recovery. A wider import policy can raise the
 accepted count even when the limit stays the same. Rollback does not
 recount routes under the old policy or restart a neighbor solely because
-the policy changed. This recovery does not apply to configuration
-transactions or commit-confirm rollback.
+the policy changed.
+
+A refused configuration transaction, a commit-confirm abort or a timeout
+can restore a different session. After a successful rollback, rustbgpd
+also requests a restart for a neighbor stopped by the trial limit if the
+reported count fits the restored settings. This includes a change from
+`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+restored range. One that exceeds the trial limit while the rollback is
+already resetting its session can stay stopped until you enable it. An
+interface-only neighbor with no address waits for its next binding. After
+an operator enable or disable during the trial, or a second shutdown, the
+rollback requests no restart.
+
+A neighbor that stays stopped follows the restored
+`max_prefix_restart_seconds`. If the change had canceled its countdown, or
+the neighbor was stopped under a different interval or none, a new countdown
+starts at the rollback. None starts if:
+
+- the timed restart already failed
+- the neighbor was waiting for an explicit enable before the change
+- an operator disabled it
+- a session-crash latch or a dampening capacity block holds it
+- the restored settings set `admin_down`, even if an operator had enabled
+  the neighbor. This also cancels a countdown that started during the change,
+  unless the stopped session was already running before it
+
+Confirming the change keeps the trial limit and does not restart the neighbor.
 
 ### Administrative state
 
@@ -418,12 +443,17 @@ transactions or commit-confirm rollback.
   waiting for room in the session's command queue. The reload can finish
   as `complete` while the session is still up. The peer is disabled, and
   the stop stays ahead of any later enable. If the stop is still waiting
-  when the reload settles, `rbgp reload` and
+  when the peer changes finish, `rbgp reload` and
   `rbgp config last-reload` list the peer under unapplied operations as
-  `neighbors.stop <peer>`. The log warns when a stop has to wait, and
-  `rbgp doctor` warns while the session is up. The receipt
-  is not updated when the session stops later; `rbgp neighbor <addr>` shows
-  that.
+  `neighbors.stop <peer>`. The rest of the reload can take longer, for
+  example to restore the RIB after a rejection. A session that stops or is
+  replaced in that time can still be listed. A rejected reload lists it too,
+  when it had enabled the neighbor before a later step failed: the neighbor
+  is disabled again, and its session may start before it takes the stop. The
+  log warns when a stop has to wait, and `rbgp doctor` warns while the
+  session is up.
+  The receipt is not updated when the session stops later;
+  `rbgp neighbor <addr>` shows that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a
   session-crash latch or a dampening capacity block, whether the reload
   applies in place or rebuilds the session. The cleared key is recorded, but

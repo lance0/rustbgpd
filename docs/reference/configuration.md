@@ -1227,6 +1227,11 @@ prints `unlimited` when a limit is absent, while JSON and gRPC preserve that
 state as field absence rather than a synthetic zero. A stale neighbor snapshot
 withholds headroom because its zero count is only a placeholder.
 
+If one UPDATE both withdraws and announces the same IPv4 prefix in its
+classic body, rustbgpd treats it as a replacement. With Add-Path, the path
+ID must also match. The route keeps its slot even if you lowered a `block`
+limit below the current count. Withdrawals of other paths still apply.
+
 `max_prefix_restart_seconds` is inheritable and hot-applied. Changing it while
 a hold-down countdown is armed reschedules that one pending attempt to
 `now + new duration`; removing it cancels the countdown. Adding a duration to
@@ -1234,7 +1239,9 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. Clearing
+rolled-back change puts the countdown back with its original deadline. If a
+commit-confirm transaction had canceled it, the abort or expiry starts a new one
+([exceptions](reload-matrix.md#inbound-limits-and-import-policy)). Clearing
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
 Before an
 explicit enable, inspect `rbgp neighbor <addr>`:
@@ -3415,7 +3422,7 @@ unauthorized next hop — and it is fail-closed:
 Rejected announcements are dropped treat-as-withdraw style: a rejection that
 replaces a previously accepted route withdraws exactly that prior
 `(prefix, path_id)` identity; a first-seen rejection emits no withdrawal.
-Withdrawals in the same UPDATE are always processed. A rejecting UPDATE
+Withdrawals of other routes in the same UPDATE still apply. A rejecting UPDATE
 logs at `warn` with the peer, the rejected prefixes, the offending next-hop
 tuple, and a stable `reason` token (`foreign_next_hop`,
 `unverified_link_local_companion`, or `unscoped_link_local`). Each reason
