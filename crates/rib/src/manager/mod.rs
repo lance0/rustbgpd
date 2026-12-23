@@ -9121,9 +9121,9 @@ impl RibManager {
         // (e.g. a withdraw of a key not held, or an empty batch), so the
         // Adj-RIB-In topology union is byte-identical and the SPF surface
         // cannot have moved — skip the topology rebuild + per-vantage SPF
-        // (LAN-189). Vantage-config changes take the direct
-        // `recompute_orr()` path in peer_lifecycle, not this seam, so
-        // they are unaffected by this guard.
+        // (LAN-189). Vantage-config changes go through `bind_orr_vantage`
+        // and a direct `recompute_orr_owned()` at teardown, not this seam,
+        // so they are unaffected by this guard.
         if affected.is_empty() {
             return;
         }
@@ -9344,26 +9344,17 @@ impl RibManager {
         );
         for vantage in vantages {
             vantage_step();
-            let node = topology.resolve_node_with_checkpoint(vantage, &mut vantage_step);
-            let was_resolved = self.orr.resolved.get(&vantage).copied();
-            // Log once per transition (a fresh vantage counts as one).
-            match (was_resolved, node.is_some()) {
-                (Some(true) | None, false) => warn!(
-                    %vantage,
-                    "ORR vantage does not resolve to a BGP-LS topology node — \
-                     bound peers fall back to the standard best path"
-                ),
-                (Some(false) | None, true) => {
-                    info!(%vantage, "ORR vantage resolved to a BGP-LS topology node");
-                }
-                (Some(true), true) | (Some(false), false) => {}
-            }
-            resolved.insert(vantage, node.is_some());
-            if let Some(node) = node {
-                let result = topology.spf_with_checkpoint(node, &mut spf_step);
-                self.metrics.record_orr_spf_run();
-                let signature =
-                    topology.spf_signature_with_checkpoint(&result, &mut signature_step);
+            let results = Self::orr_vantage_results(
+                &self.metrics,
+                &topology,
+                vantage,
+                self.orr.resolved.get(&vantage).copied(),
+                &mut vantage_step,
+                &mut spf_step,
+                &mut signature_step,
+            );
+            resolved.insert(vantage, results.is_some());
+            if let Some((result, signature)) = results {
                 if lookup_changed
                     || self.orr.signatures.get(&vantage).is_none_or(|previous| {
                         !crate::orr::eq_with_checkpoint(previous, &signature, &mut signature_step)
@@ -9411,6 +9402,82 @@ impl RibManager {
         )
         .retire_with(&mut retire);
         changed
+    }
+
+    /// The cached results of one vantage over `topology`: one SPF and its
+    /// signature, or `None` if the vantage resolves to no node.
+    fn orr_vantage_results(
+        metrics: &BgpMetrics,
+        topology: &crate::orr::OrrTopology,
+        vantage: IpAddr,
+        was_resolved: Option<bool>,
+        vantage_step: &mut impl FnMut(),
+        spf_step: &mut impl FnMut(),
+        signature_step: &mut impl FnMut(),
+    ) -> Option<(crate::orr::SpfResult, crate::orr::SpfSignature)> {
+        let node = topology.resolve_node_with_checkpoint(vantage, vantage_step);
+        // Log once per transition (a fresh vantage counts as one).
+        match (was_resolved, node.is_some()) {
+            (Some(true) | None, false) => warn!(
+                %vantage,
+                "ORR vantage does not resolve to a BGP-LS topology node — \
+                 bound peers fall back to the standard best path"
+            ),
+            (Some(false) | None, true) => {
+                info!(%vantage, "ORR vantage resolved to a BGP-LS topology node");
+            }
+            (Some(true), true) | (Some(false), false) => {}
+        }
+        let result = topology.spf_with_checkpoint(node?, spf_step);
+        metrics.record_orr_spf_run();
+        let signature = topology.spf_signature_with_checkpoint(&result, signature_step);
+        Some((result, signature))
+    }
+
+    /// Bind a registering peer to its ORR vantage, with the vantage's results
+    /// cached before the peer's initial table reads them. A cached vantage
+    /// costs nothing and a new one a single SPF over the cached topology;
+    /// only the first vantage builds the topology.
+    ///
+    /// An owed rebuild is paid before the peer is bound, so its resync
+    /// reaches only the peers bound before.
+    pub(super) fn bind_orr_vantage(&mut self, peer: PeerId, vantage: IpAddr) {
+        if self.orr_rebuild_owed_updates > 0 {
+            self.rebuild_orr_and_resync();
+        }
+        self.peer_orr_vantage.insert(peer, vantage);
+        if self.orr.is_empty() {
+            // The changed set can only name this peer's vantage, and its
+            // initial table follows.
+            self.recompute_orr_owned();
+        } else if !self.orr.resolved.contains_key(&vantage) {
+            self.with_ingest_readiness(|manager| manager.add_orr_vantage(vantage));
+        }
+    }
+
+    fn add_orr_vantage(&mut self, vantage: IpAddr) {
+        let readiness = self.replacement_readiness.clone();
+        let results = Self::orr_vantage_results(
+            &self.metrics,
+            &self.orr.topology,
+            vantage,
+            None,
+            &mut || replacement_readiness_checkpoint_at(&readiness, "orr_vantages", false),
+            &mut || replacement_readiness_checkpoint_at(&readiness, "orr_spf", false),
+            &mut || replacement_readiness_checkpoint_at(&readiness, "orr_signature", false),
+        );
+        self.orr.resolved.insert(vantage, results.is_some());
+        if let Some((spf, signature)) = results {
+            self.orr.spf.insert(vantage, spf);
+            self.orr.signatures.insert(vantage, signature);
+        }
+        self.publish_orr_unresolved_vantages();
+    }
+
+    fn publish_orr_unresolved_vantages(&self) {
+        let unresolved = self.orr.resolved.values().filter(|resolved| !**resolved);
+        self.metrics
+            .set_orr_unresolved_vantages(i64::try_from(unresolved.count()).unwrap_or(i64::MAX));
     }
 
     /// Run the RIB manager event loop until the channel is closed.

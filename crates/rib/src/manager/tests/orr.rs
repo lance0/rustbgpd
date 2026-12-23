@@ -6349,3 +6349,39 @@ async fn a_selection_hold_that_starts_late_hides_the_topology_from_every_client(
     drop(tx);
     handle.await.unwrap();
 }
+
+/// A client that joins after the topology moved ranks by the new costs: with
+/// its vantage cached, and after the vantage's last client left before the
+/// move, both while another vantage keeps the cache and when none does.
+#[test]
+fn an_orr_joiner_ranks_by_the_topology_as_it_is_now() {
+    let sole = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let first_best = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        drain_final_unicast(rx)[&orr_prefix_key()].next_hop
+    };
+    for (left_before, other_vantage) in [(false, false), (true, true), (true, false)] {
+        let mut burst = OrrClientBurst::new(64);
+        assert_eq!(burst.announced_next_hops(), vec![orr_nh_x()]);
+        let (up, _other) = orr_joiner(peer_v4(Ipv4Addr::new(10, 0, 0, 4)), vantage_at_node_b());
+        if other_vantage {
+            burst.manager.handle_update(up);
+        }
+        if left_before {
+            burst.manager.handle_update(RibUpdate::PeerDown {
+                peer: sole,
+                session_id: 0,
+            });
+        }
+        // A→X now costs more than A→Y.
+        burst
+            .manager
+            .handle_update(feed_update(vec![a_x_link(100)], vec![]));
+        let (up, mut out) = orr_joiner(peer_v4(Ipv4Addr::new(10, 0, 0, 3)), vantage_at_node_a());
+        burst.manager.handle_update(up);
+        assert_eq!(
+            first_best(&mut out),
+            orr_nh_y(),
+            "vantage left before the change: {left_before}, another in use: {other_vantage}"
+        );
+    }
+}

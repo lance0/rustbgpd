@@ -1372,11 +1372,16 @@ pub struct OrrPrefixSnapshot {
     pub metric: u32,
 }
 
+/// Canonical distance signature of one SPF (see
+/// [`OrrTopology::spf_signature`]).
+pub(crate) type SpfSignature = Vec<(Vec<u8>, u64)>;
+
 /// Cached ORR state held by the RIB manager beside the Loc-RIB: the
 /// topology graph plus one SPF (and its canonical distance signature,
-/// for change detection) per distinct configured vantage. Rebuilt by
-/// `RibManager::recompute_orr` at every BGP-LS mutation seam; stays
-/// empty (zero steady-state cost) while no vantage is configured.
+/// for change detection) per distinct configured vantage. Rebuilt whole by
+/// `RibManager::recompute_orr` at every BGP-LS mutation seam; a client's
+/// join adds one vantage's results over the topology held here. Stays empty (zero steady-state cost) while no vantage is
+/// configured.
 #[derive(Debug, Default)]
 pub struct OrrState {
     /// The topology the SPF results below were computed over.
@@ -1391,7 +1396,7 @@ pub struct OrrState {
     /// Canonical distance signature per resolved vantage (see
     /// [`OrrTopology::spf_signature`]); compared across rebuilds to
     /// detect which vantages' SPF surface actually changed.
-    pub signatures: HashMap<IpAddr, Vec<(Vec<u8>, u64)>>,
+    pub signatures: HashMap<IpAddr, SpfSignature>,
 }
 
 impl OrrState {

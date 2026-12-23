@@ -359,6 +359,78 @@ fn orr_vantage_bind_and_unbind_answer_readiness_inside_the_rebuild() {
     );
 }
 
+/// The ORR work `turn` does: SPF runs, and checkpoints per rebuild stage.
+fn orr_work(
+    manager: &mut RibManager,
+    turn: impl FnOnce(&mut RibManager),
+) -> (u64, BTreeMap<&'static str, usize>) {
+    let stages = || {
+        let mut stages = crate::manager::slice_timing::checkpoints();
+        stages.retain(|stage, _| stage.starts_with("orr_"));
+        stages
+    };
+    let (runs, before) = (spf_runs(&manager.metrics), stages());
+    turn(manager);
+    let mut work = stages();
+    for (stage, count) in &before {
+        *work.get_mut(stage).unwrap() -= count;
+    }
+    work.retain(|_, count| *count > 0);
+    (spf_runs(&manager.metrics) - runs, work)
+}
+
+fn orr_client_up(peer: PeerId, vantage: IpAddr) -> RibUpdate {
+    let mut up = registering_peer_up(peer, 0);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        orr_vantage,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *orr_vantage = Some(vantage);
+    up
+}
+
+/// With the topology unchanged, a client's join costs the same however many
+/// vantages are cached. A cached vantage costs no ORR work, and a new one a
+/// single SPF over the topology the cache holds.
+#[test]
+fn orr_client_join_work_is_flat_in_the_cached_vantages() {
+    const NODES: u8 = 64;
+    let work = [1, 8, 32].map(|cached| {
+        let (tx, rx) = mpsc::channel(16);
+        drop(tx);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        feed_chain(&mut manager, NODES, cached);
+        let known = peer_v4(CLIENT);
+        let new = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+        let new_vantage = chain_vantage(40);
+        let work = [
+            orr_client_up(known, chain_vantage(1)),
+            orr_client_up(new, new_vantage),
+        ]
+        .map(|update| orr_work(&mut manager, |manager| manager.handle_update(update)));
+        assert_eq!(manager.orr.topology.node_count(), usize::from(NODES));
+        work
+    });
+    let [known_up, new_up] = &work[0];
+    assert_eq!(*known_up, (0, BTreeMap::new()));
+    assert_eq!(new_up.0, 1);
+    for stage in new_up.1.keys() {
+        assert!(
+            !["orr_scan", "orr_build", "orr_compare"].contains(stage),
+            "{new_up:?}"
+        );
+    }
+    assert_eq!(work[0], work[1]);
+    assert_eq!(work[0], work[2]);
+}
+
 struct Burst {
     manager: RibManager,
     tx: mpsc::Sender<RibUpdate>,
