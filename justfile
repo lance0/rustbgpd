@@ -158,6 +158,10 @@ check-session-takeover:
 check-kept-routes:
     bash formal/kept-routes/check.sh
 
+# Check what a client holds while its outbound prefix limit changes in TLC.
+check-outbound-limits:
+    bash formal/outbound-limits/check.sh
+
 
 # Check the pinned developer tooling versions.
 check-devtools:

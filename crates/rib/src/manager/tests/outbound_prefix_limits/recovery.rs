@@ -468,7 +468,8 @@ fn a_low_limit_during_a_rebuild_is_checked_against_the_group() {
 /// Every client is held at one route and behind its writer when the fleet
 /// loses its limit. The resync that sends a client the table also ends its
 /// recovery. Otherwise each client keeps a set of the whole table until its
-/// own recovery comes, and those run one a tick.
+/// own recovery comes, and those run one a tick. A recovery does not run ahead
+/// of the resync either, so each client is sent the table once.
 #[test]
 fn a_fleet_removal_leaves_no_whole_table_sets() {
     const TABLE: u32 = 1_000;
@@ -488,20 +489,25 @@ fn a_fleet_removal_leaves_no_whole_table_sets() {
         install(&mut m, 2, limit_config(&[], &[]));
         assert_eq!(m.outbound_prefix_limits.len(), peers.len());
         drop(held);
-        let mut wires = vec![Received::new(); peers.len()];
+        let mut sent = vec![0; peers.len()];
         let mut most = 0;
         for _ in 0..4 * peers.len() {
             m.resync_dirty_peers_bounded();
             let sets = m.outbound_prefix_limits.values();
             most = most.max(sets.map(|limits| limits.grouped_len(Afi::Ipv4)).sum());
-            for (feed, wire) in feeds.iter_mut().zip(&mut wires) {
-                receive(feed, wire);
+            for (feed, sent) in feeds.iter_mut().zip(&mut sent) {
+                while let Ok(update) = feed.try_recv() {
+                    *sent += update.announce.len();
+                }
             }
         }
         // At most one admitted route each, for the clients still waiting.
         assert!(most <= peers.len(), "{clients} clients kept {most} rows");
         assert!(m.outbound_prefix_limits.is_empty() && !m.resync_tick_pending());
-        assert!(wires.iter().all(|wire| wire.len() == TABLE as usize));
+        assert!(
+            sent.iter().all(|&sent| sent == TABLE as usize),
+            "{clients} clients were sent {sent:?} rows"
+        );
     }
 }
 

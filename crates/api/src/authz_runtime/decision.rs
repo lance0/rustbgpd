@@ -1,6 +1,5 @@
 use rustbgpd_telemetry::BgpMetrics;
 use tonic::Status;
-use tonic::body::Body;
 use tonic::codegen::http;
 use tracing::{debug, info, warn};
 
@@ -241,7 +240,7 @@ pub(super) fn audit_level(tier: AuthTier, path: &str, result: &str) -> tracing::
     }
 }
 
-pub(super) fn audit_result_for_response(response: &http::Response<Body>) -> &'static str {
+pub(super) fn audit_result_for_response<B>(response: &http::Response<B>) -> &'static str {
     if let Some(status) = Status::from_header_map(response.headers()) {
         return audit_result_for_code(status.code());
     }
