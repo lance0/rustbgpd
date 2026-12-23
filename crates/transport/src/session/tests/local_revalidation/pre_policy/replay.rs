@@ -203,7 +203,7 @@ async fn incomplete_input_asks_the_peer_and_touches_no_route() {
         asks(&mut f, gap).await;
     }
 
-    let mut f = retaining(|_| {}).await;
+    let mut f = retaining(|config| config.peer.graceful_restart = true).await;
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![V4, V6];
     negotiated.peer_route_refresh = true;
@@ -276,6 +276,32 @@ async fn a_peer_without_route_refresh_can_change_policy_when_all_input_is_kept()
     assert!(f.session.import_replay_available());
     f.session.set_retain_pre_policy(false);
     refused(&mut f, "the setting off").await;
+}
+
+/// With Graceful Restart off here, no route outlives its connection, so a
+/// policy change need not wait for a restarted peer's End-of-RIB.
+#[tokio::test]
+async fn a_restarted_peer_replays_locally_when_graceful_restart_is_off_here() {
+    let mut f = retaining(|config| config.peer.graceful_restart = false).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![V4, V6];
+    negotiated.peer_restart_state = true;
+    negotiated.peer_gr_families = [V4, V6]
+        .map(|(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+        })
+        .to_vec();
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.announce(VALID).await;
+    f.rib_routes();
+
+    let valid = Prefix::V4(prefix(VALID));
+    f.install(deny(&[valid])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.drain().await;
+    assert_eq!(f.rib_routes(), (vec![], vec![valid]));
 }
 
 /// Families other than IPv4 and IPv6 unicast are not kept.

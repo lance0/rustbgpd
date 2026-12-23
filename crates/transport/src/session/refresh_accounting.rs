@@ -159,7 +159,7 @@ impl PeerSession {
         self.refresh_accounting.windows.insert(
             family,
             RefreshMaxPrefixWindow {
-                deadline: Instant::now() + rustbgpd_rib::ERR_REFRESH_TIMEOUT,
+                deadline: self.deadline_now() + rustbgpd_rib::ERR_REFRESH_TIMEOUT,
                 stale,
                 stale_rejected,
                 stale_retained,
@@ -193,7 +193,7 @@ impl PeerSession {
                 .map(|&(afi, _)| afi)
                 .collect();
             // An `EoRR` still held at the deadline counts as late.
-            let timed_out = window.deadline <= Instant::now();
+            let timed_out = window.deadline <= self.deadline_now();
             if let Some(retention) = self.validation_retention.as_mut() {
                 retention.end_refresh(afi, &unicast, timed_out);
             }
@@ -257,7 +257,7 @@ impl PeerSession {
 
         loop {
             // Recompute after every admitted timeout, which closes its window.
-            let now = Instant::now();
+            let now = self.deadline_now();
             let next_due = self
                 .refresh_accounting
                 .windows
@@ -723,7 +723,6 @@ impl PeerSession {
         self.refresh_accounting.windows.len()
     }
 
-    #[cfg(test)]
     pub(super) fn refresh_accounting_has_window(&self, family: Family) -> bool {
         self.refresh_accounting.windows.contains_key(&family)
     }

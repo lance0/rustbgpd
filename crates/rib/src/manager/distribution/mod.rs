@@ -6868,15 +6868,7 @@ impl RibManager {
                     // exhausted common-family recovery uses the conservative
                     // legacy duty until that receiver settles.
                     let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
-                    let group_wire_may_hold = per_client_best_member
-                        && self.pending_group_admitted.get(&peer).map_or_else(
-                            || {
-                                self.group_recovery_fallback(peer).is_some()
-                                    || group_prior.contains(&key)
-                            },
-                            |keys| keys.contains(&key),
-                        );
-                    if (group_wire_may_hold
+                    if (self.admitted_outside_private_table(peer, &key, &group_prior)
                         || self
                             .adj_ribs_out
                             .get(&peer)
@@ -7844,8 +7836,6 @@ impl RibManager {
         }
         if let Some((keys, results, exclusions)) = common_probe_input.take() {
             let mut decision = ExactExportOverlayDecision::default();
-            let admitted = self.pending_group_admitted.get(&peer);
-            let fallback = self.group_recovery_fallback(peer).is_some();
             for ((key, result), excluded) in keys.into_iter().zip(results).zip(exclusions) {
                 self.replacement_checkpoint(false);
                 if !matches!(
@@ -7855,10 +7845,7 @@ impl RibManager {
                 ) {
                     continue;
                 }
-                let prior = admitted.map_or_else(
-                    || fallback || group_prior.contains(&key),
-                    |proof| proof.contains(&key),
-                );
+                let prior = self.admitted_outside_private_table(peer, &key, &group_prior);
                 decision.reconcile(
                     self.peer_unexportable.get(&peer),
                     &mut overlay_changes,
@@ -13702,6 +13689,24 @@ impl RibManager {
             .collect()
     }
 
+    /// Whether `peer` may hold `key` according to its admission proof, the
+    /// conservative duty that replaces a refused proof, or `group_prior`.
+    /// The private table is not read: a client that was behind when it left
+    /// its group holds keys that are not in it. A gate of the final commit
+    /// that drops a unicast or VPN announcement owes such a key a withdrawal,
+    /// because staging withdrew nothing for a key it announced.
+    fn admitted_outside_private_table(
+        &self,
+        peer: PeerId,
+        key: &ExactExportKey,
+        group_prior: &FastSet<ExactExportKey>,
+    ) -> bool {
+        self.pending_group_admitted.get(&peer).map_or_else(
+            || group_prior.contains(key) || self.group_recovery_fallback(peer).is_some(),
+            |proof| proof.contains(key),
+        )
+    }
+
     /// The keys `keep` holds back whose row at `peer` is still an exempt local
     /// route. The group replaced it while this writer was full, and a held
     /// announcement cannot, so it is owed a withdrawal, as at a private
@@ -15073,20 +15078,21 @@ impl RibManager {
                         && !self.selection_partial_caught_up(peer);
                     let evpn_coverage_required =
                         evpn_group_owned || self.has_private_evpn_handoff(peer);
-                    // A grouped force-only resync intentionally re-announces the
-                    // current group table and ignores pass tombstones/deltas. Its
-                    // setters synchronously run an empty distribution pass, so it
-                    // cannot meet a genuine change pass — an all-affected-only
-                    // pass included, since that stages real deltas for
-                    // per-client-best groups. A failed force send is
-                    // also dirty and is valid here: dirty assembly includes the
-                    // tombstones needed to heal subsequent churn.
+                    // A grouped force-only resync re-announces the current group
+                    // table and ignores pass tombstones/deltas. Its setters
+                    // normally run an empty distribution pass at once, but under
+                    // a selection hold the force stays until the release, and a
+                    // changed local route ends the peer's caught-up state. That
+                    // pass then owes withdrawals, which only the admitted keys
+                    // captured before its staging name. A peer whose capture was
+                    // refused is dirty, and dirty assembly reads the tombstones.
                     debug_assert!(
                         member_of.is_none()
                             || !is_force
                             || is_dirty
-                            || (best_changed.is_empty() && all_affected.is_empty()),
-                        "a grouped force-only resync cannot share a nonempty distribution pass"
+                            || (best_changed.is_empty() && all_affected.is_empty())
+                            || self.pending_group_admitted.contains_key(&peer),
+                        "a grouped force-only resync in a change pass needs its admitted keys"
                     );
                     // Dirty and forced resyncs build the peer's whole table: one
                     // whole-table operation, admitted before anything is built,
@@ -17118,6 +17124,8 @@ impl RibManager {
                     // private bodies. Complete proof remains authoritative;
                     // after proof refusal, retain its existing conservative
                     // extra-key withdrawal duties through final selection.
+                    // An announced key needs none here: a commit gate that
+                    // drops the announcement withdraws the key.
                     if is_dirty && member_of.is_none() {
                         use crate::update::ExactExportKey;
                         let admitted = self.pending_group_admitted.get(&peer);

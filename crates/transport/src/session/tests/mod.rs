@@ -2407,6 +2407,7 @@ mod mp_reflected_reconnect;
 mod mrt_next_hop;
 mod next_hop;
 mod notification;
+mod offline;
 mod orf;
 mod orf_action_codes;
 mod otc;

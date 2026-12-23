@@ -8,14 +8,15 @@
 use rustbgpd_telemetry::metrics::RibActorWorkUnit;
 
 use super::distribution::ReleaseDistribution;
-use super::graceful_restart::RetentionPages;
+use super::graceful_restart::{RetentionMark, RetentionPages};
 use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
-use super::initial_member_replay::PacedFallbackCause;
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::intake::{RouteInput, operation};
 use super::private_departure::PrivateTables;
 use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
+use crate::update::ExactExportKey;
 use std::collections::hash_set;
 
 pub(super) const KEYS_PER_PAGE: usize = 16;
@@ -130,29 +131,15 @@ enum Page {
 /// Unicast rows a departure selects in pages.
 enum SourceInput {
     Detached(Box<AdjRibIn>),
-    Retained {
-        removed: HashSet<Prefix>,
-        promote: Vec<(Afi, Safi)>,
-    },
+    Retained(Box<RetentionPages>),
 }
 
 impl SourceInput {
-    /// The job's detached table, retained pages and retired prefixes.
-    fn into_parts(
-        self,
-    ) -> (
-        Option<Box<AdjRibIn>>,
-        Option<Box<RetentionPages>>,
-        Vec<Prefix>,
-    ) {
+    /// The job's detached table and retained pages.
+    fn into_parts(self) -> (Option<Box<AdjRibIn>>, Option<Box<RetentionPages>>) {
         match self {
-            Self::Detached(rib) => (Some(rib), None, Vec::new()),
-            Self::Retained { removed, promote } => {
-                let mut removed: Vec<_> = removed.into_iter().collect();
-                removed.sort_unstable();
-                let pages = RetentionPages::new(promote);
-                (None, Some(Box::new(pages)), removed)
-            }
+            Self::Detached(rib) => (Some(rib), None),
+            Self::Retained(pages) => (None, Some(pages)),
         }
     }
 }
@@ -185,6 +172,7 @@ pub(super) struct SourceDeparture {
     // FlowSpec selection has already removed every withdrawn winner.
     family_keys: HashMap<(Afi, Safi), usize>,
     page: Option<Page>,
+    pub(super) refusals: RefusalCleanup,
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
     page_rows: usize,
@@ -193,6 +181,35 @@ pub(super) struct SourceDeparture {
     /// [`RECEIVER_ROWS_PER_POLL`] of them, so the UPDATEs admitted during a
     /// departure are bounded by its own work, whatever its page width.
     progress: usize,
+}
+
+/// How a departure ends the clients' refusals of the source's routes.
+#[derive(Default)]
+pub(super) struct RefusalCleanup {
+    /// Clients with more refusals than one turn reads. Each page looks up its
+    /// own prefixes in their sets. Empty if the pages miss some of the
+    /// source's routes or the lookups cost more than a page allows; then
+    /// these clients count as the others.
+    pub(super) looked_up: Vec<PeerId>,
+    /// Large clients lost the lookup, and no fallback counts this departure.
+    pub(super) uncounted: bool,
+    /// The highest path ID to look up. An UPDATE that runs between two pages
+    /// shares no prefix with the job, so it adds none.
+    path_id_max: u32,
+    /// The other clients. After the last page a turn prunes whole sets, up to
+    /// about [`super::ROUTES_RECEIVED_CHUNK_SIZE`] entries.
+    others: Option<Vec<PeerId>>,
+    /// The unit that just ran read refusals.
+    read: bool,
+}
+
+impl RefusalCleanup {
+    /// The most keys a page may look up.
+    fn width(&self) -> usize {
+        QUIET_PAGE_RECEIVER_KEYS
+            .checked_div(self.looked_up.len() * (self.path_id_max as usize + 1))
+            .unwrap_or(usize::MAX)
+    }
 }
 
 impl SourceDeparture {
@@ -215,6 +232,7 @@ impl SourceDeparture {
             flowspec: HashSet::new().into_iter(),
             family_keys: HashMap::new(),
             page: None,
+            refusals: RefusalCleanup::default(),
             primary: PrimaryTurn::CheckFrom {
                 head: None,
                 offset: 0,
@@ -282,7 +300,8 @@ impl SourceDeparture {
                     }
                     Exporters::Private => page_width(keys.len(), KEYS_PER_PAGE, private_width),
                     Exporters::Mixed => page_width(keys.len(), KEYS_PER_PAGE, KEYS_PER_PAGE),
-                };
+                }
+                .min(self.refusals.width());
                 let mut page: HashSet<_> =
                     keys.drain(keys.len().saturating_sub(key_limit)..).collect();
                 self.page_rows = page.len() * self.peers.len();
@@ -464,13 +483,12 @@ impl RibManager {
         self.install_source_departure(source, affected, best, fs_affected, None);
     }
 
-    /// Re-select in pages a table whose rows have just been marked stale,
-    /// `removed` lists the prefixes that lost rows, and promote the GR-stale
-    /// rows of `promote` as their pages come.
+    /// Mark a retained table stale and re-select it in pages, and promote the
+    /// GR-stale rows of `promote` as their pages come.
     pub(super) fn start_paged_retention(
         &mut self,
         source: PeerId,
-        removed: HashSet<Prefix>,
+        mark: Option<RetentionMark>,
         promote: Vec<(Afi, Safi)>,
     ) {
         self.install_source_departure(
@@ -478,7 +496,9 @@ impl RibManager {
             HashSet::new(),
             HashSet::new(),
             &HashSet::new(),
-            Some(SourceInput::Retained { removed, promote }),
+            Some(SourceInput::Retained(Box::new(RetentionPages::new(
+                mark, promote,
+            )))),
         );
     }
 
@@ -543,8 +563,7 @@ impl RibManager {
         input: Option<SourceInput>,
     ) {
         debug_assert!(self.source_departure.is_none());
-        let (detached, retention, retired_prefixes) =
-            input.map_or_else(Default::default, SourceInput::into_parts);
+        let (detached, retention) = input.map_or_else(Default::default, SourceInput::into_parts);
         let (held, unicast) = self.departure_unicast_keys(&affected, &best);
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
@@ -570,10 +589,6 @@ impl RibManager {
                     family_keys.insert((afi, Safi::Unicast), count);
                 }
             }
-        }
-        for prefix in &retired_prefixes {
-            checkpoint();
-            *family_keys.entry(prefix_family(prefix)).or_default() += 1;
         }
         if detached.is_none() && family_keys.is_empty() {
             return;
@@ -613,7 +628,7 @@ impl RibManager {
             private_only: false,
             had_input: retention.is_none(),
             retention,
-            retired_prefixes,
+            retired_prefixes: Vec::new(),
             best,
             held,
             unicast,
@@ -621,6 +636,7 @@ impl RibManager {
             flowspec: flowspec.into_iter(),
             family_keys,
             page: None,
+            refusals: self.departure_refusals(source, fs_affected),
             primary,
             page_rows: 0,
             progress: 0,
@@ -677,9 +693,8 @@ impl RibManager {
         let readiness = self.replacement_readiness.clone();
         if let Some(mut pages) = work.retention.take() {
             let source = work.source;
-            let removed = std::mem::take(&mut work.retired_prefixes);
             let mut progress = 0;
-            let affected = self.retention_page(source, &mut pages, &removed, &mut || {
+            let affected = self.retention_page(source, &mut pages, &mut || {
                 progress += 1;
                 super::replacement_readiness_checkpoint_at(&readiness, "gr_page", false);
             });
@@ -688,7 +703,6 @@ impl RibManager {
                 .as_mut()
                 .expect("departure owns the actor");
             work.retention = Some(pages);
-            work.retired_prefixes = removed;
             work.progress += progress;
             self.select_departure_page(affected);
             return;
@@ -756,7 +770,7 @@ impl RibManager {
         let inline_entries = if self.source_departure.is_some() {
             0
         } else {
-            crate::loc_rib::REGISTRATION_PAGE_SIZE
+            crate::loc_rib::registration_page_rows()
         };
         if tables.visible_entries() <= inline_entries {
             tables.retire_page(self);
@@ -781,6 +795,14 @@ impl RibManager {
                 && work.unicast.iter().all(Vec::is_empty)
                 && work.flowspec.len() == 0
         })
+    }
+
+    /// Whether the last unit read refusals, for a page or a batch of clients.
+    /// Such a unit ends a quiet run, however fast it was.
+    pub(super) fn take_departure_refusal_read(&mut self) -> bool {
+        self.source_departure
+            .as_mut()
+            .is_some_and(|work| std::mem::take(&mut work.refusals.read))
     }
 
     pub(super) fn advance_source_departure(&mut self) {
@@ -828,7 +850,10 @@ impl RibManager {
             }
             let (source, private_only, had_input) =
                 (work.source, work.private_only, work.had_input);
-            let kept_all = work.kept_every_route();
+            if self.prune_departure_refusals() {
+                return;
+            }
+            let work = self.source_departure.as_mut().expect("active departure");
             let after = work.after.take();
             self.source_departure = None;
             // The last admitted export can release the final strong reference
@@ -844,9 +869,6 @@ impl RibManager {
             } else {
                 super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
-                        if !kept_all {
-                            manager.prune_exact_export_rejections();
-                        }
                         manager.begin_peer_attribute_gc_round();
                     });
                 });
@@ -888,6 +910,129 @@ impl RibManager {
         if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
             work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
+        self.forget_page_refusals(&page);
+    }
+
+    /// Choose the clients whose refusals the pages look up.
+    fn departure_refusals(&self, source: PeerId, rules: &HashSet<FlowSpecKey>) -> RefusalCleanup {
+        let path_id_max = self.refused_path_id_max;
+        let mut looked_up: Vec<_> = (self.peer_unexportable.iter())
+            .filter(|&(&peer, keys)| {
+                peer != source && keys.len() > super::ROUTES_RECEIVED_CHUNK_SIZE
+            })
+            .map(|(&peer, _)| peer)
+            .collect();
+        // Pages skip the prefixes of a selection hold and the FlowSpec rules
+        // whose winner does not change, such as one that had none.
+        let lost = !looked_up.is_empty()
+            && (self.selection_deferred_any()
+                || !rules.is_empty()
+                || looked_up.len() * (path_id_max as usize + 1)
+                    > QUIET_PAGE_RECEIVER_KEYS / KEYS_PER_PAGE);
+        if lost {
+            looked_up.clear();
+        }
+        RefusalCleanup {
+            looked_up,
+            uncounted: lost,
+            path_id_max,
+            others: None,
+            read: false,
+        }
+    }
+
+    /// Forget what clients with many refusals were refused of a delivered
+    /// page's prefixes that have no route left. Until its delivery a refusal
+    /// is what suppresses a withdrawal the client must not get.
+    fn forget_page_refusals(&mut self, page: &Page) {
+        let Page::Unicast(delivered) = page else {
+            return;
+        };
+        let work = self.source_departure.as_mut().expect("active departure");
+        if work.refusals.looked_up.is_empty() || work.kept_every_route() {
+            return;
+        }
+        work.refusals.read = true;
+        let path_id_max = work.refusals.path_id_max;
+        let clients = std::mem::take(&mut work.refusals.looked_up);
+        self.with_replacement_readiness(|manager| {
+            let readiness = manager.replacement_readiness.clone();
+            let mut checkpoint = || {
+                super::replacement_readiness_checkpoint_at(
+                    &readiness,
+                    "exact_rejection_retirement",
+                    false,
+                );
+            };
+            let mut gone: Vec<_> = delivered.prefixes.iter().copied().collect();
+            gone.retain(|&prefix| {
+                checkpoint();
+                let route = ExactExportKey::Unicast(prefix, 0);
+                !manager.exact_export_nlri_is_live(&route, &mut checkpoint)
+            });
+            for &peer in &clients {
+                for &prefix in &gone {
+                    for path_id in 0..=path_id_max {
+                        checkpoint();
+                        let key = ExactExportKey::Unicast(prefix, path_id);
+                        if (manager.peer_unexportable.get(&peer))
+                            .is_some_and(|refusals| refusals.contains(&key))
+                            && !manager.peer_owes_proofless_grouped_withdrawal(peer, &key)
+                        {
+                            manager.set_exact_export_rejection(peer, key, false);
+                        }
+                    }
+                }
+            }
+        });
+        let work = self.source_departure.as_mut().expect("active departure");
+        work.refusals.looked_up = clients;
+    }
+
+    /// Prune the refusals of the next clients that no page looked up. Returns
+    /// whether clients are left for another turn.
+    fn prune_departure_refusals(&mut self) -> bool {
+        let work = self.source_departure.as_mut().expect("active departure");
+        if work.private_only || work.kept_every_route() {
+            return false;
+        }
+        if std::mem::take(&mut work.refusals.uncounted) {
+            let source = work.source;
+            self.note_paced_fallback(
+                PacedJob::SourceDeparture,
+                PacedFallbackCause::IneligibleShape,
+                source,
+            );
+        }
+        let work = self.source_departure.as_mut().expect("active departure");
+        work.refusals.read = true;
+        let RefusalCleanup {
+            looked_up, others, ..
+        } = &mut work.refusals;
+        let unpruned = others.get_or_insert_with(|| {
+            (self.peer_unexportable.keys().copied())
+                .filter(|peer| !looked_up.contains(peer))
+                .collect()
+        });
+        let mut entries = 0;
+        let mut overlay = HashMap::new();
+        while entries < super::ROUTES_RECEIVED_CHUNK_SIZE
+            && let Some(peer) = unpruned.pop()
+        {
+            if let Some(keys) = self.peer_unexportable.remove(&peer) {
+                entries += keys.len();
+                overlay.insert(peer, keys);
+            }
+        }
+        let more = !unpruned.is_empty();
+        work.progress += entries;
+        if more && let PrimaryTurn::AfterBatch { head, offset } = work.primary {
+            work.primary = PrimaryTurn::CheckFrom { head, offset };
+        }
+        super::with_executor_handoff(|| {
+            self.with_replacement_readiness(|manager| manager.prune_client_rejections(overlay));
+        });
+        more
     }
 
     /// Run one departure unit or one primary dispatch. Returns `false` when
