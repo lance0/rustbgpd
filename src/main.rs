@@ -4690,7 +4690,7 @@ fn safe_sighup_target(bucket: &str, raw: &str, trace: &SighupReloadTrace) -> Str
     };
     if raw.len() <= 128
         && raw.bytes().all(|byte| {
-            byte.is_ascii_alphanumeric() || b"._:-%[]".contains(&byte) || words.contains(&byte)
+            byte.is_ascii_alphanumeric() || b"._:-%[],".contains(&byte) || words.contains(&byte)
         })
     {
         raw.to_string()
@@ -10284,6 +10284,20 @@ mod tests {
             "prefix_limit.activate",
         ] {
             assert_eq!(safe_sighup_target(bucket, "", &trace), "[neighbors]");
+        }
+    }
+
+    #[test]
+    fn a_comma_in_an_interface_name_does_not_hide_the_neighbor() {
+        let trace = SighupReloadTrace::default();
+        for (raw, shown) in [
+            ("fe80::1%swp1,x", "fe80::1%swp1,x"),
+            ("fe80::1%swp1, token", "[redacted]"),
+            ("a,token='private'", "[redacted]"),
+            ("a,/private/credential.toml", "[redacted]"),
+        ] {
+            let target = safe_sighup_target("neighbors.stop", raw, &trace);
+            assert_eq!(target, shown, "{raw}");
         }
     }
 

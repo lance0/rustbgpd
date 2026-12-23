@@ -341,29 +341,27 @@ pub(super) async fn rollback_live_policy_and_snapshot(
     )
     .await;
     match (live_rollback, snapshot_rollback) {
-        (Ok(reset_sessions), Ok(()))
-            if reset_sessions.is_empty() && !chains_changed && !gates_moved =>
-        {
-            original
+        // Re-evaluating and restoring chains re-advertised routes to each
+        // changed peer, even if none of the sessions had to reset.
+        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => {
+            original.snapshot_restored(chains_changed || gates_moved)
         }
-        // The candidate chains were re-evaluated and then restored, which
-        // re-advertised routes to each changed peer.
-        (Ok(reset_sessions), Ok(())) if reset_sessions.is_empty() => original.fully_compensated(),
         // Exact, but not without effect: each reset session flapped, which
         // its peer saw, so this is not the clean no-effect refusal.
-        (Ok(reset_sessions), Ok(())) => ConfigTransactionApplyError::Internal(format!(
-            "{}; the prior live policy was restored, and {} session(s) that did not \
+        (Ok(reset_sessions), Ok(())) => {
+            ApplyFailure::from(ConfigTransactionApplyError::Internal(format!(
+                "{}; the prior live policy was restored, and {} session(s) that did not \
                  negotiate Route Refresh were reset so each resends its routes under it: {}",
-            original.error,
-            reset_sessions.len(),
-            reset_sessions
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ))
-        .fully_compensated()
-        .into(),
+                original.error,
+                reset_sessions.len(),
+                reset_sessions
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )))
+            .snapshot_restored(true)
+        }
         (live_result, snapshot_result) => combine_rollback_errors(
             &original.error,
             "live policy rollback",

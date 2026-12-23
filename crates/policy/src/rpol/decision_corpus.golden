@@ -1,10 +1,10 @@
-# rpol decision corpus: 307 programs, 2163 cases. Regenerate with
+# rpol decision corpus: 310 programs, 2243 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
 ast.policy.default-action 47
 ast.policy.parameters 37
-ast.stmt.if 648
+ast.stmt.if 652
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
@@ -12,27 +12,27 @@ ast.stmt.for 123
 ast.stmt.call 96
 ast.for.field 102
 ast.for.set 21
-ast.action.accept 1416
+ast.action.accept 1472
 ast.action.done 23
-ast.action.reject 509
+ast.action.reject 533
 ast.action.set-local-pref 208
 ast.action.set-med 342
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
-ast.action.community-literal 529
+ast.action.community-literal 569
 ast.action.large-community-admin-wildcard 22
 ast.action.community-all 77
 ast.action.community-binding 23
 ast.action.community-in-set 27
 ast.action.community-not-in-set 23
-ast.community.add 501
+ast.community.add 541
 ast.community.remove 173
-ast.community.kind.standard 548
+ast.community.kind.standard 588
 ast.community.kind.large 94
 ast.community.kind.extended 60
 ast.community.kind.any 2
-ast.literal.standard 486
+ast.literal.standard 526
 ast.literal.large 29
 ast.literal.route-target 13
 ast.literal.route-origin 2
@@ -49,7 +49,7 @@ ast.action.continue 3
 ast.expr.or 11
 ast.expr.and 45
 ast.expr.not 5
-ast.expr.cmp 334
+ast.expr.cmp 338
 ast.expr.in 134
 ast.expr.ident-in 49
 ast.expr.has 12
@@ -76,17 +76,17 @@ ast.arith.sub 35
 ast.arith.mul 102
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 226
+ast.cmp.eq 230
 ast.cmp.ne 40
 ast.cmp.ge 221
 ast.cmp.le 4
 ast.rhs.integer 165
 ast.rhs.identifier 92
 ast.rhs.ip 9
-ast.rhs.prefix 57
+ast.rhs.prefix 61
 ast.rhs.string 9
 ast.rhs.field 9
-ast.field.route.prefix 148
+ast.field.route.prefix 152
 ast.field.route.communities 80
 ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
@@ -204,10 +204,10 @@ ast.test.with.without.local-pref 5
 ast.test.with.without.med 4
 ast.test.with.without.next-hop 1
 ast.test.with.without.prepend 1
-ir.guard.true 1581
+ir.guard.true 1657
 ir.guard.prefix-in-set 222
 ir.guard.address-in-set 13
-ir.guard.prefix-eq 286
+ir.guard.prefix-eq 306
 ir.guard.prefix-ne 12
 ir.guard.community-contains 59
 ir.guard.community-in-set 25
@@ -252,9 +252,9 @@ ir.value.binary 181
 ir.value.min 51
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1378
+ir.action.permit 1434
 ir.action.done 38
-ir.action.deny 463
+ir.action.deny 487
 ir.action.continue 343
 ir.action.bind 180
 ir.action.for-each 135
@@ -271,7 +271,7 @@ ir.mod.set-med-computed 153
 ir.mod.set-next-hop 24
 ir.mod.prepend 34
 ir.mod.prepend-computed 22
-ir.mod.community-add 480
+ir.mod.community-add 520
 ir.mod.community-remove 33
 ir.mod.large-community-add 11
 ir.mod.large-community-remove 17
@@ -385,6 +385,7 @@ docs/artifacts/soak/soak-rs-flagship-20261108T172214Z/scenario/member.rpol = doc
 docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
@@ -779,6 +780,16 @@ docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | memb
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | member-in | row member-in drop-blocked => #1 reject
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | member-out | row member-out tag => #1 accept with add community 65400:2000
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | stable-out | row stable-out tag => #1 accept with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | row member-in default => #2 accept
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | row member-in drop-blocked => #1 reject
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | row member-out tag => #1 accept with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | row probe-none rest => #1 reject
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | row stable-out tag => #1 accept with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | row member-in default => #2 accept
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | row member-in drop-blocked => #1 reject
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | row member-out tag => #1 accept with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | row probe-none rest => #1 reject
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | row stable-out tag => #1 accept with add community 65400:9000
 docs/cookbook/manrs-ixp-action1.md#c50e2b751c466af7 | member-a-irr | row member-a-irr accept-authorized => #1 accept
 docs/cookbook/manrs-ixp-action1.md#c50e2b751c466af7 | member-a-irr | row member-a-irr reject-unauthorized => #2 reject
 docs/cookbook/policy-quickstart.md#a3fd935127a98e08 | bogon-filter | row bogon-filter clean => #2 accept
@@ -2039,6 +2050,86 @@ docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | stab
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | stable-out | m08-host-routes => permit with add community 65400:9000
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | stable-out | m09-evpn => permit with add community 65400:9000
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol | stable-out | m10-v6-bogon => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m01-v4-transit => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m02-v4-invalid-long => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m03-v6-tagged => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m04-bare => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m05-internal => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m06-local-as-set => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m07-default => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m08-host-routes => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m09-evpn => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-in | m10-v6-bogon => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m01-v4-transit => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m02-v4-invalid-long => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m03-v6-tagged => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m04-bare => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m05-internal => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m06-local-as-set => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m07-default => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m08-host-routes => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m09-evpn => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | member-out | m10-v6-bogon => permit with add community 65400:1000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m01-v4-transit => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m02-v4-invalid-long => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m03-v6-tagged => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m04-bare => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m05-internal => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m06-local-as-set => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m07-default => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m08-host-routes => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m09-evpn => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | stable-out | m10-v6-bogon => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m01-v4-transit => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m02-v4-invalid-long => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m03-v6-tagged => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m04-bare => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m05-internal => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m06-local-as-set => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m07-default => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m08-host-routes => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m09-evpn => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol | probe-none | m10-v6-bogon => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m01-v4-transit => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m02-v4-invalid-long => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m03-v6-tagged => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m04-bare => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m05-internal => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m06-local-as-set => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m07-default => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m08-host-routes => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m09-evpn => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-in | m10-v6-bogon => permit
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m01-v4-transit => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m02-v4-invalid-long => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m03-v6-tagged => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m04-bare => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m05-internal => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m06-local-as-set => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m07-default => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m08-host-routes => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m09-evpn => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | member-out | m10-v6-bogon => permit with add community 65400:2000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m01-v4-transit => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m02-v4-invalid-long => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m03-v6-tagged => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m04-bare => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m05-internal => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m06-local-as-set => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m07-default => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m08-host-routes => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m09-evpn => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | stable-out | m10-v6-bogon => permit with add community 65400:9000
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m01-v4-transit => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m02-v4-invalid-long => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m03-v6-tagged => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m04-bare => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m05-internal => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m06-local-as-set => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m07-default => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m08-host-routes => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m09-evpn => deny
+docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol | probe-none | m10-v6-bogon => deny
 docs/cookbook/manrs-ixp-action1.md#c50e2b751c466af7 | member-a-irr | m01-v4-transit => deny
 docs/cookbook/manrs-ixp-action1.md#c50e2b751c466af7 | member-a-irr | m02-v4-invalid-long => deny
 docs/cookbook/manrs-ixp-action1.md#c50e2b751c466af7 | member-a-irr | m03-v6-tagged => deny
