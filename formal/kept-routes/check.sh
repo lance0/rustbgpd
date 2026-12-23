@@ -8,6 +8,7 @@ if [[ -z ${TMPDIR:-} && -d /dev/shm && -w /dev/shm ]]; then export TMPDIR=/dev/s
 # shellcheck source=formal/tlc.sh
 source formal/tlc.sh
 workers=${TLC_WORKERS:-8}
+export TLC_HEAP=${TLC_HEAP:-320m}
 
 # job COMMAND...: run it in the background with its own directory, at most
 # $workers at a time. One TLC with one worker each wastes the least.
@@ -35,8 +36,8 @@ job shape stop-plain "$(lasts Live Ends)"
 job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
 for focus in local families stop-dataset stop-validation stop-paths-marked marked switch-marked \
-    stop-edit stop-marked stop-switch stop block-marked stop-reads stop-dataset-paths \
-    validation switch block block-plain block-set block-paths block-queue siblings siblings-marked received \
+    stop-edit-marked stop-edit stop-marked stop-switch stop block-marked stop-reads stop-dataset-paths \
+    validation switch block block-plain block-set block-paths block-warning block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
     job shape "$focus"
 done
@@ -97,6 +98,7 @@ job fault room-stop stop-paths FairStop
 job fault early-paths stop-paths NoOrderStop
 job fault switch-hold stop-switch NoOrderStop
 job fault renew stop-time OneDeadline
+job fault edit-renews stop-edit-marked OneDeadline
 job fault second-allowance stop-time OneDeadline
 job fault joint-aggregate stop-time Within
 job fault peer-open stop-plain HoldEnds
@@ -105,6 +107,8 @@ job fault early-table stop-set NoOrderStop
 job fault ask-table stop-dataset NoOrderStop
 job fault forget-table stop-reads NoOrderStop
 job fault keep-dataset stop-dataset HoldEnds
+job fault no-room block-warning Exact
+job fault extra-awaited validation Bounded
 job fault capped-left stop-paths-marked NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
 job fault newest-table stop-validation NoOrderStop

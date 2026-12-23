@@ -64,6 +64,11 @@ Shape == CASE Focus = "local" ->
            [] Focus = "block-paths" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.pfx = <<1, 1, 2>>, !.acts = Block,
                    !.paths = 1, !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1]]
+           \* The action becomes "warning".
+           [] Focus = "block-warning" ->
+                [Default EXCEPT !.fams = <<1, 1, 1>>, !.pfx = <<1, 1, 2>>, !.acts = Block,
+                   !.paths = 1, !.swaps = {"warning"},
+                   !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.cap = 2]]
            [] Focus = "block-queue" ->
                 [Default EXCEPT !.fams = <<1, 1, 1, 1>>, !.acts = Block,
                    !.budget = [@ EXCEPT !.pol = 1, !.cap = 1]]
@@ -95,6 +100,11 @@ Shape == CASE Focus = "local" ->
            [] Focus = "stop-edit" ->
                 [Default EXCEPT !.acts = Stop, !.swaps = {"stop", "block"},
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.cap = 2, !.old = 2]]
+           \* The limit changes alone while the peer has yet to answer.
+           [] Focus = "stop-edit-marked" ->
+                [Default EXCEPT !.fams = <<1, 1, 1>>, !.refresh = "marked", !.rule = "validation",
+                   !.acts = Stop, !.caps = <<9, 1>>, !.routes = {"a", "d"},
+                   !.budget = [@ EXCEPT !.in = 1, !.pol = 1, !.val = 1, !.cap = 1, !.old = 2]]
            [] Focus = "stop-marked" ->
                 [Default EXCEPT !.refresh = "marked", !.acts = Stop,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.win = 1, !.late = 1,
@@ -205,6 +215,8 @@ Limited(k) == Shape.agg \/ Fams[k] = 1
 Prefixes(set) == {Pfx(k) : k \in set}
 Count(set) == Cardinality(Prefixes({k \in set : Limited(k)}))
 Used(x) == Count(Known(x))
+\* path_cap: with "warning" only a high safety ceiling is left.
+Room(x) == IF x.act = "warning" THEN 9 ELSE Shape.paths
 Paths(set, p) == Cardinality({k \in set : Pfx(k) = p})
 
 -----------------------------------------------------------------------------
@@ -337,10 +349,12 @@ NewAl(a) == IF ~a.on THEN [NoAl EXCEPT !.on = TRUE, !.left = 1]
 Holds(x) == x.al.held # -1
 Bound(x) == Most(x.cap, Most(x.al.held, x.al.inh))
 Over(x) == Used(x) > Bound(x)
-\* set_inherited_excess, reduce_import_replay_excess
+\* set_inherited_excess, reduce_import_replay_excess. The allowance stays while
+\* more is accepted than the limit: a new one would have a new deadline.
 Inherit(x, n) ==
     IF (n = 0 /\ ~x.al.on) \/ x.al.exp THEN x
-    ELSE IF n = 0 /\ ~Holds(x) THEN [x EXCEPT !.al = NoAl]
+    ELSE IF n = 0 /\ ~Holds(x) /\ (x.act # "stop" \/ Used(x) <= x.cap \/ Fault = "edit-renews")
+         THEN [x EXCEPT !.al = NoAl]
     ELSE [x EXCEPT !.al = [NewAl(@) EXCEPT !.inh = n]]
 Reduce(x) == IF ~x.al.on THEN x
              ELSE LET n == IF x.al.inh # 0 /\ Used(x) > x.cap THEN Least(x.al.inh, Used(x)) ELSE 0
@@ -371,10 +385,10 @@ HoldForReplay(x) ==
 \* came with the policy, or every kept path has room. "order": all that the policy and the data accept fits,
 \* and neither a passed deadline nor what waits for the peer excuses the stop.
 \* capped_family: a prefix that is full while a further path of it is kept
-Full(x) == \E k \in Out(x, "cap") : Paths(Known(x), Pfx(k)) >= Shape.paths
+Full(x) == \E k \in Out(x, "cap") : Paths(Known(x), Pfx(k)) >= Room(x)
 Capped(x) == IF Fault = "room-stop" THEN Out(x, "cap") # {} ELSE Full(x)
 Fitting(x, set) == /\ Count(set) <= x.cap
-                   /\ \A k \in Keys : Paths(set, Pfx(k)) <= Shape.paths
+                   /\ \A k \in Keys : Paths(set, Pfx(k)) <= Room(x)
 FitsAll(x) == Fitting(x, Wanted(x))
 Close(x, path) == [x EXCEPT !.stop =
     IF ~path /\ Used(x) <= (IF x.mgr.op = "idle" THEN x.cap ELSE Cap(x.pol)) THEN "unfair"
@@ -440,6 +454,13 @@ Recap(x, f) == IF /\ Limit /\ Holds(x) /\ Fault # "capped-left"
                   /\ (Fault = "capped-data" => x.mgr.op # "data")
                   /\ \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x
 
+\* walk_capped, when the limits changed from those of `old`
+RECURSIVE Widened(_, _, _)
+Widened(x, old, fams) ==
+    LET f == Min(fams)
+    IN IF fams = {} \/ Room(x) <= Room(old) \/ Fault = "no-room" THEN x
+       ELSE Widened(IF \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x, old, fams \ {f})
+
 \* offer_siblings: other paths of a prefix get its room (`off`). They wait
 \* until all else is evaluated, as a walk may still come past them.
 RECURSIVE QueueAll(_, _)
@@ -453,7 +474,7 @@ First(set, n) == IF set = {} \/ n <= 0 THEN {} ELSE {Min(set)} \cup First(set \ 
 Siblings(x, p) ==
     LET of(v) == {k \in Out(x, v) : Pfx(k) = p}
         used == Paths(Known(x), p)
-    IN (IF used > 0 THEN of("with") ELSE {}) \cup First(of("cap"), Shape.paths - used)
+    IN (IF used > 0 THEN of("with") ELSE {}) \cup First(of("cap"), Room(x) - used)
 Offer(x, p) == IF Siblings(x, p) = {} THEN x ELSE [x EXCEPT !.off = @ \cup {p}]
 RECURSIVE OfferAll(_, _)
 OfferAll(x, set) == IF set = {} THEN x ELSE OfferAll(Offer(x, Min(set)), set \ {Min(set)})
@@ -466,7 +487,7 @@ Evaluate(x, k, r, peer) ==
         ok == Good(x, k, r)
         received == /\ Shape.rcap < 9 /\ x.act = "block" /\ p \notin Prefixes(x.rec)
                     /\ Cardinality(Prefixes(x.rec)) >= Shape.rcap
-        path == ok /\ k \notin Known(x) /\ Paths(Known(x), p) >= Shape.paths
+        path == ok /\ k \notin Known(x) /\ Paths(Known(x), p) >= Room(x)
         full == /\ x.act = "block" /\ ok /\ ~received /\ ~path /\ Limited(k)
                 /\ p \notin Prefixes(Known(x)) /\ Used(x) >= x.cap
         keeps == x.has /\ (All(x) \/ x.act = "stop")
@@ -534,9 +555,11 @@ Chunk(x) ==
         row == IF keys = <<>> THEN Empty ELSE y.kept[k]
         back == row.m = "wait" /\ row.v = "acc" /\ Fault # "skip-waiting"
         no == Denied(y, row.r)
-        refuse == [y EXCEPT !.rib[k] = Gone,
-                     !.kept[k] = IF All(y) \/ no = "dval" THEN [@ EXCEPT !.v = no]
-                                 ELSE Empty]
+        gone == [y EXCEPT !.rib[k] = Gone]
+        refuse == IF ~All(y) /\ no = "den" THEN [gone EXCEPT !.kept[k] = Empty]
+                  ELSE IF /\ ~All(y) /\ Cardinality(Refused(y)) >= Shape.rejects
+                          /\ Fault # "extra-awaited" THEN OverflowAll(gone)
+                  ELSE [gone EXCEPT !.kept[k].v = no]
         z == IF row.m = "live" \/ (Fault = "replay-waiting" /\ row.m # "gone")
              THEN Evaluate(y, k, row.r, FALSE)
              ELSE IF back
@@ -673,7 +696,7 @@ Install(x, p) ==
         same == y.cap = x.cap /\ y.act = x.act
         inh == IF ~Limit \/ same THEN y
                ELSE Inherit(y, IF y.act = "stop" /\ Used(y) > y.cap THEN Used(y) ELSE 0)
-        z == Leave(HoldQueued(inh), {f \in Families : ~Covers(x, f)})
+        z == Leave(HoldQueued(Widened(inh, x, Families)), {f \in Families : ~Covers(x, f)})
     IN IF Limit THEN Enforce(z, z.al.exp /\ Fault # "joint-aggregate", TRUE) ELSE z
 Change ==
     /\ s.mgr = Idle /\ s.stop = None /\ Can("pol")
@@ -776,7 +799,7 @@ Set == Shape.rule # "validation" /\ Can("set") /\ s.stop = None /\ LET x == [Use
 Relimit == Runs /\ s.mgr = Idle /\ Can("cap") /\ \E n \in {1, 2, 9}, act \in Shape.swaps \cup {s.act} :
     /\ n # s.cap \/ act # s.act
     /\ LET x == Inherit([Use(s, "cap") EXCEPT !.cap = n, !.act = act, !.chg = TRUE], 0)
-           y == HoldQueued(x)
+           y == HoldQueued(Widened(x, s, Families))
        IN s' = Settle([y EXCEPT !.lone = act = "stop" /\ Over(y)])
 \* Time passes, but not beyond a deadline that has come.
 Tick == Runs /\ Can("old") /\ s.al.on /\ (s.al.exp \/ s.al.left > 0) /\
@@ -846,11 +869,9 @@ ShortIsShort == \A f \in Families : Runs /\ All(s) /\ Short(s, f) =>
 \* While the peer is away, none of its routes shows an older policy.
 RestartCurrent == ~s.up => \A k \in Keys : s.rib[k] = Gone \/ s.rib[k].p = s.pol
 \* Only a new route is refused for the ceiling, so a store that grew past it
-\* under the validation rule may stay there. The bound on rejects does not count
-\* accepted routes that a replay refuses while an open window has yet to re-send
-\* them: they are kept already, and gone or evaluated again when it ends.
+\* under the validation rule may stay there.
 Bounded == IF All(s) THEN Local \/ \A f \in Families : Cardinality(Held(s, f)) <= Ceiling
-           ELSE Cardinality({k \in Refused(s) : s.kept[k].m = "live"}) <= Shape.rejects
+           ELSE Cardinality(Refused(s)) <= Shape.rejects
 ShortQueue == Len(s.pend) <= 2
 SettingApplied == All(s) /\ ~s.retain /\ s.has => Work(s) \/ s.stop # None
 \* A limit never stops a session whose accepted routes fit the limit that
@@ -864,7 +885,7 @@ NoOrderStop == s.stop # "order"
 FreeSlot == Settled /\ s.act = "block" =>
     \A k \in Wanted(s) : s.rib[k] = Gone =>
         \/ Used(s) >= s.cap /\ Pfx(k) \notin Prefixes(Known(s))
-        \/ Paths(Known(s), Pfx(k)) >= Shape.paths
+        \/ Paths(Known(s), Pfx(k)) >= Room(s)
         \/ s.kept[k].m = "gone" /\ (Refresh = None \/ Shape.rcap < 9)
 \* The reported episode: open while a kept route is withheld, else over.
 EpisodeRight == Runs /\ s.act = "block" /\ All(s) /\ s.has

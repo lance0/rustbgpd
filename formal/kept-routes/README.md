@@ -26,9 +26,11 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `switch`, `switch-marked` | Both settings, `retain_pre_policy` turned on and off, without Route Refresh and with enhanced route refresh |
 | `block`, `block-plain`, `block-marked`, `block-set` | A limit with `"block"`: no Route Refresh, plain and enhanced route refresh, and the setting turned off beside an overflow |
 | `block-paths`, `siblings`, `siblings-marked` | `"block"` with Add-Path: paths of one prefix, a limit on paths, and room that a refresh makes |
+| `block-warning` | `"block"` with a limit on paths becomes `"warning"`, which lifts it |
 | `block-queue` | More withheld routes than a page |
 | `received` | `"block"` with a received-prefix limit as well |
 | `stop`, `stop-time`, `stop-edit` | A limit with `"shutdown"`: an aggregate over two families, the deadline, and edits of the limit or its action alone |
+| `stop-edit-marked` | An edit of the limit alone while the peer has yet to answer a policy change |
 | `stop-marked`, `stop-plain`, `stop-restart`, `stop-set` | `"shutdown"` when the peer has to send some of the routes again |
 | `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
 | `stop-switch` | `"block"` becomes `"shutdown"` with the policy |
@@ -84,8 +86,8 @@ A limit with `"shutdown"`:
   path is kept over the limit on paths. Routes
   above a limit that came down together with the policy may stay until the
   deadline.
-- `OneDeadline`: a replay has one deadline, whatever changes meanwhile. After
-  it the replay gets no allowance.
+- `OneDeadline`: a replay has one deadline, whatever changes meanwhile, also if
+  only the limit does. After it the replay gets no allowance.
 - `HoldEnds`, `Ends`: a replay raises the limits only after a change and only
   while kept routes wait to be evaluated. This ends also if the peer is asked
   for its routes and does not answer. There is one exception: after a policy
@@ -124,6 +126,7 @@ limits were being built, and expects each to fail:
 | `early-paths` | At the deadline a session stopped over a waiting path that the current policy or data would refuse |
 | `switch-hold` | `"block"` that became `"shutdown"` during a replay got no allowance |
 | `renew` | A later change moved the deadline |
+| `edit-renews` | An edit of the limit alone dropped the allowance of routes that were still over it, and the next check started another five minutes |
 | `second-allowance` | A replay whose deadline had passed got another allowance |
 | `joint-aggregate` | A policy and limit edit after the deadline did not check the aggregate limit |
 | `peer-open` | A replay stayed open while a peer was asked for its routes, and a peer with plain Route Refresh never ended it |
@@ -133,6 +136,8 @@ limits were being built, and expects each to fail:
 | `ask-table` | A request for an older change counted for data that the session had yet to be told of |
 | `forget-table` | The same, but only for a request that follows a change of policy |
 | `keep-dataset` | A request for a changed dataset did not count for it, so a later route leak got an allowance |
+| `no-room` | Paths over the limit stayed out when `"warning"` lifted it |
+| `extra-awaited` | Accepted routes that a replay refused during a refresh went over the bound on rejected routes |
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 | `capped-data` | The same for a new dataset |
 
@@ -156,7 +161,7 @@ back) and `all-free` (one page at a time).
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
 | `Turn`, `SettleStore` | `advance_retention`, `sweep_page`, `begin_retention_turn` |
 | `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge`, `Recap` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request` |
-| `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
+| `Room`, `Widened`, `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `path_cap`, `walk_capped`, `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
 | `Begin`, `End`, `Late` | `begin_refresh_accounting`, `end_refresh_accounting` in [refresh_accounting.rs](../../crates/transport/src/session/refresh_accounting.rs), `begin_refresh`, `end_refresh` |
 | `Marker`, `Admit` | `on_rib_admission` in [inbound.rs](../../crates/transport/src/session/inbound.rs), `refresh_boundary_held` |
 | `Announce`, `Resend`, `Withdraw`, `Unsafe`, `Evaluate`, `Forget` | `process_decoded_update`, `path_receive_admission`, `block_over_limit_announcements` |
@@ -184,7 +189,9 @@ It leaves out:
 - several updates handled between two checks of the allowance, and one update
   with many routes
 - the grace period of the deadline while input waits for the RIB
-- the `"warning"` action, and a received-prefix limit with `"shutdown"`
+- a received-prefix limit with `"shutdown"`, and what `"warning"` reports
+- an action that an edit of the limits alone changes from `"block"` to
+  `"shutdown"`, or to `"warning"` and back, while a path or route waits
 - a limit per family for both families at once, and one that counts other
   address families
 - RPKI and ASPA changing on their own: there is one kind of validation data. An
