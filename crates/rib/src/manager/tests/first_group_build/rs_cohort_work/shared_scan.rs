@@ -1,4 +1,4 @@
-//! Joiners of one group table ride one scan of the Loc-RIB. Its rows do not
+//! Joiners of one group table ride one scan of that table. Its rows do not
 //! grow with the riders, a late joiner completes one pass after it joined,
 //! and a rider that falls a whole log behind reconciles on its own.
 use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
@@ -16,19 +16,31 @@ fn buckets() -> usize {
     crate::loc_rib::REGISTRATION_VISITS.with(|visits| visits.get().0)
 }
 
-// Rows scanned per cohort: the Loc-RIB buckets a mass rejoin visits stay
-// flat as the cohort grows. With one scan per member they grow with it.
+// Rows scanned per cohort: the table rows a mass rejoin visits stay flat as
+// the cohort grows. With one scan per member they grow with it. No member has
+// a denied key to publish, so nobody reads the Loc-RIB buckets.
 #[tokio::test]
-async fn a_join_cohort_scans_the_loc_rib_once_whatever_its_size() {
+async fn a_join_cohort_scans_its_table_once_whatever_its_size() {
+    let rows = || work("initial_member_replay_visits") - work("initial_member_proof_walk_rows");
+    // What building the published group reads.
+    let before = buckets();
+    drop(published());
+    let build = buckets() - before;
     let mut scanned = Vec::new();
     for joiners in [8, 32] {
-        let before = buckets();
+        let before = (rows(), buckets());
         Box::pin(rejoin(joiners)).await;
-        scanned.push(buckets() - before);
+        assert_eq!(buckets() - before.1, build);
+        scanned.push(rows() - before.0);
     }
-    eprintln!("Loc-RIB buckets scanned at 8 and 32 joiners: {scanned:?}");
+    eprintln!("table rows scanned at 8 and 32 joiners: {scanned:?}");
     assert!(
-        scanned[1] <= scanned[0] + REGISTRATION_PAGE_SIZE,
+        (ROWS..=2 * ROWS).contains(&scanned[0]),
+        "one pass, and one more for members that registered late: {scanned:?}"
+    );
+    // The scan moves on by a few pages while the further members register.
+    assert!(
+        scanned[1] <= scanned[0] + 2 * REGISTRATION_PAGE_SIZE,
         "rows scanned grew with the cohort: {scanned:?}"
     );
 }
@@ -350,12 +362,14 @@ fn a_rider_admits_a_shared_page_without_a_proof_lookup_per_key() {
             tx: _tx,
             ..
         } = published();
-        let before = KEY_COMPARISONS.with(std::cell::Cell::get);
+        // The lookup of each page key's position, once per cohort page.
+        let count = || KEY_COMPARISONS.with(std::cell::Cell::get) - work("cohort_page_resolves");
+        let before = count();
         let mut riders: Vec<_> = (1..=joiners)
             .map(|n| Rider::join(&mut manager, n, 1 << 12))
             .collect();
         run(&mut manager, &mut riders, &[], complete);
-        let comparisons = KEY_COMPARISONS.with(std::cell::Cell::get) - before;
+        let comparisons = count() - before;
         for rider in &riders {
             assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);
             assert_eq!(rider.private, 0, "rider {}", rider.n);
@@ -440,7 +454,6 @@ fn a_riders_admitted_counts_leave_out_the_shared_rows_it_sourced() {
 // not grow with the riders.
 #[test]
 fn a_change_per_turn_resolves_no_other_page_again_whatever_the_cohort_size() {
-    let hot = prefixes(0)[0];
     let mut resolved = Vec::new();
     for joiners in [8_u8, 32] {
         let Published {
@@ -452,9 +465,14 @@ fn a_change_per_turn_resolves_no_other_page_again_whatever_the_cohort_size() {
         let mut riders: Vec<_> = (1..=joiners)
             .map(|n| Rider::join(&mut manager, n, 1 << 12))
             .collect();
+        let held = |riders: &[Rider]| {
+            let mut keys = riders[0].table.keys().copied();
+            keys.find(|key| riders.iter().all(|rider| rider.table.contains_key(key)))
+        };
         run(&mut manager, &mut riders, &[], |_, riders| {
-            riders.iter().all(|rider| rider.table.contains_key(&hot))
+            held(riders).is_some()
         });
+        let hot = held(&riders).unwrap();
         assert!(riders.iter().all(|rider| rider.table.len() < ROWS));
         let mut changes = 0_u32;
         for _ in 0..100_000 {
@@ -1533,3 +1551,5 @@ fn a_transparent_joiner_finishes_its_initial_replay_during_steady_updates() {
         eprintln!("pages={pages} clean_turns={clean} churn_turns={churn} bound={budget}");
     }
 }
+
+mod table_order;
