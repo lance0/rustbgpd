@@ -3105,11 +3105,19 @@ impl PeerManager {
         managed.transport_config.local_ipv6_nexthop = config.local_ipv6_nexthop;
         managed.transport_config.remove_private_as = config.remove_private_as;
         managed.transport_config.retain_pre_policy = config.retain_pre_policy;
+        // An opt-in acts at the next link change, but undoing an opt-out must
+        // also catch one from the meantime.
+        let owes_link_check = config.restore_admin_enabled.is_some()
+            && config.fast_external_failover
+            && !managed.transport_config.fast_external_failover;
         managed.transport_config.fast_external_failover = config.fast_external_failover;
         managed
             .transport_config
             .link_state
             .set_enabled(config.fast_external_failover);
+        if owes_link_check {
+            self.owe_link_check(&peer);
+        }
         self.publish_peer_info_metric(&peer);
         info!(%peer, stop_pending, "hot-applied neighbor config change in place (no session rebuild)");
         Ok(stop_pending)

@@ -1,6 +1,6 @@
 ### Changed
 
-- When a neighbor with more than 1,024 unicast routes enters graceful restart,
+- When a neighbor with more than about 1,024 unicast routes enters graceful restart,
   or its routes become long-lived stale at session end or when the restart
   timer ends, the RIB re-selects and sends the affected routes in pages of at
   most 1,024 instead of one long turn. Updates for other prefixes run between
