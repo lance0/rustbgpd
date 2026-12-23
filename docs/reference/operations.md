@@ -2740,7 +2740,10 @@ every route: `slot_busy` and `selection_release` as above, and
 when a new session replaces the old one before it ended, and when the restart
 timer ends after the peer has returned. A smaller table that keeps every route
 adds zero. An outbound prefix limit does not refuse these pages either, with
-the same effect on a client at its limit.
+the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
+after a restart removes the routes that did not come back in the same pages,
+and counts once for the same causes when a table of more than 1,024 slots
+cannot use them.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2756,7 +2759,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, and re-selection of the routes a restart keeps |
+| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
@@ -2787,7 +2790,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
-| `prefix_limit` | The member has an outbound prefix limit |
+| `prefix_limit` | The member has an outbound prefix limit. For a paged initial table or resync under way, a limit that withheld routes from earlier pages was removed, so the pages started over |
 | `retained_proof` | The member's admitted-key proof is held while its initial table waits on selection deferral |
 | `orf_pending` | The member's initial table waits for its ORF ROUTE-REFRESH (RFC 5291) |
 | `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
@@ -3002,6 +3005,38 @@ Two fail-signal counters outside that pack also deserve an alert:
 `bgp_grpc_credential_reloads_total{outcome="failure"}` counts gRPC credential
 rotations that kept the last-known-good generation (see
 [security.md](security.md)).
+
+### gRPC calls by method
+
+| Metric | What it measures |
+|--------|------------------|
+| `bgp_grpc_requests_in_flight{method}` | Calls waiting for headers or still sending a response. A watch counts until the server finishes its response body or drops it, including after a client disconnect. |
+| `bgp_grpc_request_duration_seconds{method,result}` | Time from dispatch to response headers or earlier failure or cancellation. For a watch this measures opening the stream, not how long it stays open. Histogram bounds in seconds: 0.001, 0.01, 0.1, 0.5, 2 and 10, plus `+Inf`. |
+
+`method` is the full [inventory](grpc-method-inventory.md) path, for example
+`/rustbgpd.v1.EventService/WatchEvents`. Unknown and retired paths share
+`unknown`. Series appear on first use across TCP and Unix listeners. They
+include incoming gNMI `Subscribe`, not outgoing dial-out `Publish`. Calls
+refused before dispatch, including authentication and authorization failures,
+appear only in `bgp_grpc_authz_decisions_total` among these RPC metrics.
+
+`result="response"` means the headers showed no error. Even a unary call
+can report its final status in trailers. `error` means an HTTP, gRPC or
+service error before or at headers. `cancelled` means a `CANCELLED` status
+at headers or a call dropped before headers, including a handler panic.
+Later stream errors do not change this observation.
+
+To find slow methods, compare the 95th percentile of time to headers with
+the number of calls still open. A stuck call contributes to the gauge but
+not yet to the histogram. A long-lived watch can keep the gauge high even
+when new watches open quickly. If you read these metrics through `GetMetrics`,
+the gauge includes that call. An HTTP `/metrics` scrape adds no gRPC call.
+
+```promql
+histogram_quantile(0.95, sum by (instance, method, le) (
+  rate(bgp_grpc_request_duration_seconds_bucket{result="response"}[5m])
+))
+```
 
 ### HTTP probes
 

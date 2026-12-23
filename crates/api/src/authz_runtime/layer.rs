@@ -1,9 +1,12 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
+use std::time::Instant;
 
+use hyper::body::{Body as HttpBody, Frame, SizeHint};
 use rustbgpd_telemetry::BgpMetrics;
+use rustbgpd_telemetry::metrics::GrpcRequestGuard;
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::http;
@@ -80,7 +83,7 @@ impl<S> GrpcAuthzService<S> {
         path: &str,
         lookup: &GrpcAuthAuditLookup,
         principal: &str,
-    ) -> Option<http::Response<Body>> {
+    ) -> Option<http::Response<GrpcResponseBody>> {
         let pending = self
             .startup_gate
             .as_ref()
@@ -91,7 +94,7 @@ impl<S> GrpcAuthzService<S> {
         let response = Status::unavailable(
             "the configured neighbors are not registered yet; nothing was changed, retry",
         )
-        .into_http::<Body>();
+        .into_http::<GrpcResponseBody>();
         record_audit_decision(
             path,
             lookup,
@@ -114,11 +117,27 @@ struct CallAudit {
     principal: String,
     metrics: BgpMetrics,
     handle: GrpcAuditHandle,
+    started: Instant,
     result: &'static str,
+}
+
+impl CallAudit {
+    fn method(&self) -> &'static str {
+        self.lookup.method.map_or("unknown", |method| method.path)
+    }
 }
 
 impl Drop for CallAudit {
     fn drop(&mut self) {
+        // Even a unary response can carry its final status in trailers.
+        // Classify only what was known when the response future ended.
+        let result = match self.result {
+            "handler_ok" => "response",
+            "handler_cancelled" => "cancelled",
+            _ => "error",
+        };
+        self.metrics
+            .observe_grpc_request_duration(self.method(), result, self.started.elapsed());
         record_audit_decision(
             &self.path,
             &self.lookup,
@@ -131,13 +150,47 @@ impl Drop for CallAudit {
     }
 }
 
+/// Keep the call counted while tonic serves the body, not just until it
+/// returns headers. Tonic boxes the outer body, so this wrapper stays inline.
+#[derive(Debug, Default)]
+pub struct GrpcResponseBody {
+    inner: Body,
+    in_flight: Option<GrpcRequestGuard>,
+}
+
+impl HttpBody for GrpcResponseBody {
+    type Data = bytes::Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
+        // Trailers, EOF and errors end the body even if the caller retains
+        // it. Otherwise normal drop covers disconnects and cancellation.
+        if !matches!(&frame, Some(Ok(frame)) if frame.is_data()) || self.inner.is_end_stream() {
+            self.in_flight = None;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 impl<S, B> Service<http::Request<B>> for GrpcAuthzService<S>
 where
     S: Service<http::Request<B>, Response = http::Response<Body>> + Send + 'static,
     S::Future: Send + 'static,
     S::Error: Send + 'static,
 {
-    type Response = http::Response<Body>;
+    type Response = http::Response<GrpcResponseBody>;
     type Error = S::Error;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
@@ -167,7 +220,7 @@ where
                 "authn_failed",
                 None,
             );
-            let response = status.into_http::<Body>();
+            let response = status.into_http::<GrpcResponseBody>();
             return Box::pin(async move { Ok(response) });
         }
         if decision.tier > self.context.max_tier {
@@ -188,7 +241,7 @@ where
                  on this listener in the daemon config and restart the daemon, \
                  or use a listener without the cap"
             ))
-            .into_http::<Body>();
+            .into_http::<GrpcResponseBody>();
             return Box::pin(async move { Ok(response) });
         }
         if let Some(denial) = self.context.role_denial(principal.as_ref(), decision.tier) {
@@ -203,7 +256,7 @@ where
             );
             let response = denial
                 .status(principal.as_ref(), decision.tier, &path)
-                .into_http::<Body>();
+                .into_http::<GrpcResponseBody>();
             return Box::pin(async move { Ok(response) });
         }
         if let Some(response) = self.startup_refusal(&path, &lookup, principal.as_ref()) {
@@ -230,8 +283,10 @@ where
             principal: principal.into_owned(),
             metrics: self.metrics.clone(),
             handle: audit_handle,
+            started: Instant::now(),
             result: "handler_cancelled",
         };
+        let in_flight = self.metrics.grpc_request_guard(audit.method());
         let fut = self.inner.call(req);
         Box::pin(async move {
             let response = fut.await;
@@ -240,7 +295,10 @@ where
                 Err(_) => "handler_service_error",
             };
             drop(audit);
-            response
+            Ok(response?.map(|inner| GrpcResponseBody {
+                in_flight: (!inner.is_end_stream()).then_some(in_flight),
+                inner,
+            }))
         })
     }
 }
