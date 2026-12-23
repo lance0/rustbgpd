@@ -1452,6 +1452,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   these records and every ordinary turn after it writes another, in turn with
   route input, until all are complete. A page holds 1,024 old and new denied
   paths, whatever the number of clients; a route with more is written whole.
+  The build pages list the routes that either table denies a path of, and the
+  record pages read that list once for each client. A route that input denies
+  after the move goes into every record in the same turn, so it adds no entry
+  to the list, and steady input cannot hold the pages back. If the new policy
+  accepted a path that input then has denied, that is a new event, also for a
+  client whose record still had the old denial.
   A client that leaves the group drops its place, an authoritative reload
   starts the records over for its new table, and a clean transition of a
   client whose record is incomplete is refused

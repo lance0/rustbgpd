@@ -157,3 +157,85 @@ fn every_row_is_compared_once_in_its_page() {
     assert_eq!(work[0], work[1]);
     assert_eq!(work[0][0], usize::from(ROWS));
 }
+
+/// No page hashes again what the pages before it collected: not the control
+/// rules, one for every route here, and not the routes to withdraw, which a
+/// denial of all of them makes of the whole old table.
+#[test]
+fn no_page_grows_what_the_others_collected() {
+    const ROWS: u16 = 16 * 1024 + 2048;
+    let deny_all = denying(NEW, |entry| entry.match_local_pref_ge = Some(1));
+    for policy in [community_chain(NEW), deny_all] {
+        let mut exchange = Exchange::with_clients(&community_chain(OLD), &[1, 2], PER_CLIENT_BEST);
+        for start in (0..ROWS).step_by(2048) {
+            let routes = (start..start + 2048).map(|i| {
+                let mut route = path(i, 3, 0);
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.push(PathAttribute::Communities(vec![100 + u32::from(i)]));
+                });
+                route
+            });
+            let update = test_routes_received(peer_v4(source_address(3)), routes.collect());
+            exchange.manager.handle_update(update);
+            drain_route_chunks(&mut exchange.manager);
+            exchange.read();
+        }
+        let manager = &mut exchange.manager;
+        manager.first_group_build_min_routes = 1;
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&exchange.members, &policy),
+            reply,
+        });
+        let rules = || group_work().get("rule_index_rehash").copied().unwrap_or(0);
+        let mut longest = [0; 2];
+        while manager.first_group_build.is_some() {
+            let before = [rules(), crate::test_support::REHASHED_KEYS.get()];
+            manager.advance_first_group_build();
+            if manager.first_group_build.is_some() {
+                longest[0] = longest[0].max(rules() - before[0]);
+                longest[1] = longest[1].max(crate::test_support::REHASHED_KEYS.get() - before[1]);
+            }
+        }
+        assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        assert_eq!(longest[0], 0, "{longest:?}");
+    }
+}
+
+/// A client that keeps its policy can have the best path of a route, and be
+/// kept from the next best one. The move of the others is still compared.
+#[test]
+fn a_client_that_stays_can_own_the_best_path() {
+    let clients = [1, 2, 3];
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &clients, PER_CLIENT_BEST);
+    for source in [1, 2] {
+        let mut route = path(1, source, 0);
+        if source == 2 {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(vec![64601]));
+            });
+        }
+        let peer = peer_v4(source_address(source));
+        let update = test_routes_received(peer, vec![route]);
+        exchange.manager.handle_update(update);
+        drain_route_chunks(&mut exchange.manager);
+        exchange.read();
+    }
+    let manager = &mut exchange.manager;
+    manager.first_group_build_min_routes = 1;
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&exchange.members[1..], &community_chain(NEW)),
+        reply,
+    });
+    assert!(manager.first_group_build.is_some());
+    finish(&mut exchange);
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert!(exchange.wire[0].is_empty());
+    for wire in &exchange.wire[1..] {
+        let (_, attrs, _) = &wire[&(Prefix::V4(prefix(1)), 0)];
+        assert!(attrs.iter().any(|attr| {
+            matches!(attr, PathAttribute::Communities(tags) if tags.contains(&NEW))
+        }));
+    }
+}

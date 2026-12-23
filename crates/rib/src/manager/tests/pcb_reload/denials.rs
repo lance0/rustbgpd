@@ -1,7 +1,7 @@
 //! Every client keeps its own record of the paths its policy denies, written
 //! in pages after the turn that moves it.
 use super::*;
-use crate::manager::slice_timing::checkpoint_count;
+use crate::manager::slice_timing::{checkpoint_count, group_work};
 
 /// Paths of this preference are denied by one policy and not by the other.
 const DENIED: u32 = 1000;
@@ -195,6 +195,269 @@ fn denied_paths_are_recorded_in_pages() {
             }
         }
     }
+}
+
+/// Move every client of `exchange` in pages. The records after the first page
+/// stay owed. Returns the visits of the turn that moved the clients.
+fn move_in_pages(exchange: &mut Exchange, policy: &PolicyChain) -> usize {
+    let manager = &mut exchange.manager;
+    manager.first_group_build_min_routes = 1;
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&exchange.members, policy),
+        reply,
+    });
+    assert!(manager.first_group_build.is_some());
+    let mut commit = 0;
+    while manager.first_group_build.is_some() {
+        let before = checkpoint_count();
+        manager.advance_first_group_build();
+        commit = checkpoint_count() - before;
+    }
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    exchange.read();
+    commit
+}
+
+/// The old policy denies every path. The new one accepts the best two of each
+/// route and looks at no other until one of them goes. Denying the others is
+/// then a new event, whether or not the client's record still has the old
+/// one. The departure of a session replaces that many denials in pages of its
+/// own.
+#[test]
+fn a_denial_after_the_reload_accepted_the_route_is_a_new_event() {
+    const SOURCES: u8 = 150;
+    const ROUTES: u16 = 2;
+    for departure in [false, true] {
+        for drain in [false, true] {
+            let old = denying(OLD, |entry| entry.match_local_pref_ge = Some(1));
+            let best: fn(u16, u8) -> bool = |_, s| s >= SOURCES - 1;
+            let mut exchange = installed(PER_CLIENT_BEST, 3, ROUTES, SOURCES, best, &old);
+            let client = exchange.members[2];
+            let events = |manager: &RibManager| {
+                let mut count = HashMap::new();
+                for event in &manager.route_event_history {
+                    if event.event_type == RouteEventType::PolicyFiltered
+                        && event.target_peer == Some(client.addr())
+                        && event.peer < Some(source(SOURCES - 1).addr())
+                    {
+                        *count.entry((event.peer, event.prefix)).or_insert(0) += 1;
+                    }
+                }
+                assert_eq!(count.len(), usize::from(ROUTES) * usize::from(SOURCES - 2));
+                count.into_values().collect::<HashSet<_>>()
+            };
+            assert_eq!(events(&exchange.manager), HashSet::from([1]));
+            crate::loc_rib::TEST_PAGE_ROWS.set(16);
+            let new = denying(NEW, |entry| entry.match_local_pref_le = Some(DENIED));
+            move_in_pages(&mut exchange, &new);
+            assert_eq!(exchange.wire[2].len(), usize::from(ROUTES));
+            let manager = &mut exchange.manager;
+            assert!(manager.denial_record_pending(client));
+            if drain {
+                while manager.advance_denial_records() {}
+                assert_eq!(records(manager, client).len(), 0);
+            }
+            if departure {
+                let session_id = manager.current_session_id(source(SOURCES)).unwrap();
+                manager.handle_update(RibUpdate::PeerDown {
+                    peer: source(SOURCES),
+                    session_id,
+                });
+                while manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                }
+            } else {
+                let mut update = test_routes_received(source(SOURCES), vec![]);
+                let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                    unreachable!()
+                };
+                withdrawn.extend((0..ROUTES).map(|i| (Prefix::V4(prefix(i)), 0)));
+                manager.handle_update(update);
+                drain_route_chunks(manager);
+            }
+            while manager.advance_denial_records() {}
+            let context = format!("departure={departure} drain={drain}");
+            assert_eq!(events(manager), HashSet::from([2]), "{context}");
+            for &member in &exchange.members {
+                let denied = usize::from(ROUTES) * usize::from(SOURCES - 2);
+                assert_eq!(records(&exchange.manager, member).len(), denied);
+            }
+            exchange.read();
+            for wire in &exchange.wire {
+                let second = source(SOURCES - 1);
+                assert!(wire.values().all(|(peer, ..)| *peer == second));
+                assert_eq!(wire.len(), usize::from(ROUTES), "{context}");
+            }
+            crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+        }
+    }
+}
+
+fn entries() -> usize {
+    let work = group_work();
+    work.get("denial_record_entries").copied().unwrap_or(0)
+}
+
+/// Have one page of records before the message and before each of its chunks,
+/// as the actor does. Returns how many pages there were.
+fn send_between_pages(exchange: &mut Exchange, update: RibUpdate) -> usize {
+    let manager = &mut exchange.manager;
+    let page = |manager: &mut RibManager| {
+        let before = entries();
+        let more = manager.advance_denial_records();
+        let read = entries() - before;
+        assert!(read <= crate::loc_rib::registration_page_rows(), "{read}");
+        usize::from(more)
+    };
+    let mut pages = page(manager);
+    manager.handle_update(update);
+    while !manager.pending_route_batches.is_empty() {
+        pages += page(manager);
+        manager.process_next_route_chunk();
+    }
+    exchange.read();
+    pages
+}
+
+fn paths(rows: std::ops::Range<u16>, pref: u32) -> RibUpdate {
+    let address = Ipv4Addr::new(203, 0, 113, 1);
+    let routes = rows.map(|i| make_route_with_lp(prefix(i), address, pref));
+    test_routes_received(source(1), routes.collect())
+}
+
+/// The list of denied routes is complete when the clients move. Input that
+/// denies more, always ahead of the page, or that permits all of it, changes
+/// neither the number of pages nor what one page reads.
+#[test]
+fn input_adds_no_page_of_records() {
+    const ROUTES: u16 = 2048;
+    const BATCH: u16 = 384;
+    let single_best = Profile {
+        per_client_best: false,
+        control: true,
+    };
+    for (profile, clients) in [
+        (PER_CLIENT_BEST, 8),
+        (PER_CLIENT_BEST, 32),
+        (single_best, 8),
+    ] {
+        for input in ["none", "ascending", "permitted"] {
+            let context = format!("{profile:?} clients={clients} input={input}");
+            let old = community_chain(OLD);
+            let mut exchange = installed(profile, clients, ROUTES, 1, |_, _| true, &old);
+            crate::loc_rib::TEST_PAGE_ROWS.set(256);
+            let new = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+            move_in_pages(&mut exchange, &new);
+            // The move wrote the first page.
+            let mut pages = 1;
+            let mut denied = ROUTES;
+            let mut at = 0;
+            // One for each entry and one for each client, with nothing
+            // denied or recorded any more. A path that is denied and
+            // recorded counts twice.
+            let most = (usize::from(ROUTES) * usize::from(clients)).div_ceil(255 / 2) + 1;
+            while exchange.manager.denial_records_runnable() {
+                let update = match input {
+                    "ascending" => {
+                        denied += BATCH;
+                        paths(denied - BATCH..denied, DENIED)
+                    }
+                    "permitted" => {
+                        at = (at + BATCH) % ROUTES;
+                        paths(at..ROUTES.min(at + BATCH), 100)
+                    }
+                    _ => paths(0..0, DENIED),
+                };
+                pages += send_between_pages(&mut exchange, update);
+                assert!(pages <= most, "{context}: {pages} of {most}");
+            }
+            if input == "ascending" {
+                let recorded = records(&exchange.manager, exchange.members[0]).len();
+                assert_eq!(recorded, usize::from(denied), "{context}");
+            }
+            for &member in &exchange.members {
+                let first = records(&exchange.manager, exchange.members[0]);
+                assert_eq!(records(&exchange.manager, member), first, "{context}");
+            }
+            crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+        }
+    }
+}
+
+/// Neither the size of the table nor the number of denied routes counts for
+/// the turn that moves the clients, if both policies deny the same.
+#[test]
+fn the_moving_turn_does_not_read_the_denied_routes() {
+    let commit = [2048, 8192].map(|rows| {
+        let deny = |tag| denying(tag, |entry| entry.match_local_pref_ge = Some(DENIED));
+        let mut exchange = installed(PER_CLIENT_BEST, 3, rows, 1, |_, _| true, &deny(OLD));
+        let commit = move_in_pages(&mut exchange, &deny(NEW));
+        assert!(exchange.manager.denial_records_runnable());
+        while exchange.manager.advance_denial_records() {}
+        for &member in &exchange.members {
+            assert_eq!(records(&exchange.manager, member).len(), usize::from(rows));
+        }
+        commit
+    });
+    assert!(commit[1] <= commit[0] + commit[0] / 10, "{commit:?}");
+}
+
+/// A client that moves again keeps what its record owes from the first move,
+/// although neither table of the second one denies anything.
+#[test]
+fn a_second_reload_finishes_the_records_of_the_first() {
+    let deny = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let mut exchange = installed(PER_CLIENT_BEST, 3, 1024, 1, |_, _| true, &deny);
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    for tag in [NEW, OLD] {
+        move_in_pages(&mut exchange, &community_chain(tag));
+        let manager = &mut exchange.manager;
+        assert!(manager.denial_record_pending(exchange.members[0]));
+        while manager.optional_destination_retirement_active() {
+            manager.advance_optional_destination_retirement();
+        }
+    }
+    while exchange.manager.advance_denial_records() {}
+    for &member in &exchange.members {
+        assert!(records(&exchange.manager, member).is_empty());
+    }
+    assert!(exchange.manager.denial_records.is_empty());
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+}
+
+/// A denied path that input permits or withdraws before its page is not an
+/// event. Every other one is, once.
+#[test]
+fn a_path_that_is_gone_before_its_page_is_no_event() {
+    let old = community_chain(OLD);
+    let mut exchange = installed(PER_CLIENT_BEST, 3, 96, 1, |_, _| true, &old);
+    let client = exchange.members[2];
+    crate::loc_rib::TEST_PAGE_ROWS.set(16);
+    let new = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+    move_in_pages(&mut exchange, &new);
+    assert!(exchange.manager.denial_record_pending(client));
+    let mut update = paths(94..95, 100);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((Prefix::V4(prefix(95)), 0));
+    exchange.manager.handle_update(update);
+    drain_route_chunks(&mut exchange.manager);
+    while exchange.manager.advance_denial_records() {}
+    let history = exchange.manager.route_event_history.iter();
+    let mut events: Vec<_> = history
+        .filter(|event| {
+            event.event_type == RouteEventType::PolicyFiltered
+                && event.target_peer == Some(client.addr())
+        })
+        .map(|event| event.prefix)
+        .collect();
+    events.sort_unstable();
+    let expected: Vec<_> = (0..94).map(|i| Prefix::V4(prefix(i))).collect();
+    assert_eq!(events, expected);
+    assert_eq!(records(&exchange.manager, client).len(), 94);
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }
 
 /// A route with more denied paths than a page has room for is written whole,
