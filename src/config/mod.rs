@@ -3553,6 +3553,9 @@ pub struct ConfigDiff {
     /// the families visible in a diff. Dataset content and the compiled
     /// TCP-AO rotation shape are known only at reload time.
     pub sighup_route: SighupReloadRoute,
+    /// Count the resets of a config transaction instead of a SIGHUP.
+    #[serde(skip)]
+    applied_by_transaction: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
@@ -3708,7 +3711,7 @@ pub struct EffectiveNeighborImpact {
     /// neighbor record).
     #[serde(skip)]
     pub is_dynamic_range: bool,
-    /// Whether applying the diff ends the session. A SIGHUP applies some
+    /// Whether a SIGHUP of the diff ends the session. It applies some
     /// `session_reshape` impacts in place; a transaction applies none.
     #[serde(skip)]
     pub resets_session: bool,
@@ -3920,13 +3923,22 @@ impl ConfigDiff {
             .neighbors
             .changed
             .iter()
-            .filter(|change| change.changes.iter().any(FieldChange::resets_session))
+            .filter(|change| {
+                self.applied_by_transaction
+                    || change.changes.iter().any(FieldChange::resets_session)
+            })
             .map(|change| (change.address.as_str(), change.interface.as_deref()))
             .collect();
         entries.extend(
             self.effective_neighbor_impact
                 .iter()
-                .filter(|impact| impact.resets_session)
+                .filter(|impact| {
+                    if self.applied_by_transaction {
+                        !impact.kind.is_policy_chain()
+                    } else {
+                        impact.resets_session
+                    }
+                })
                 .map(|impact| (impact.address.as_str(), impact.interface.as_deref())),
         );
         entries.extend(
@@ -3938,11 +3950,10 @@ impl ConfigDiff {
     }
 
     /// Count the resets of a config transaction instead of a SIGHUP: it
-    /// rebuilds or resets every session that is not a pure policy move.
+    /// rebuilds every changed neighbor, whatever the field, and rebuilds or
+    /// resets every inherited change that is not a pure policy move.
     pub fn expect_transaction_resets(&mut self) {
-        for impact in &mut self.effective_neighbor_impact {
-            impact.resets_session = !impact.kind.is_policy_chain();
-        }
+        self.applied_by_transaction = true;
     }
 }
 
@@ -6411,6 +6422,7 @@ pub fn diff_config_with(
         managed_svd_binding_changes,
         listener_inbound_auth_changed,
         sighup_route: SighupReloadRoute::Generation,
+        applied_by_transaction: false,
     };
     diff.sighup_route = match &diff.reload_validation_error {
         Some(error) => SighupReloadRoute::Rejected {

@@ -808,6 +808,21 @@ fn sequential_inbound_checks_follow_only_an_earlier_policy_step() {
     }));
 }
 
+/// A reload applies a neighbor's own limit in place. A transaction rebuilds
+/// every changed neighbor, whatever the field.
+#[test]
+fn a_transaction_counts_each_changed_neighbor_as_a_reset() {
+    let prior = rs(RS_TOML);
+    let mut next = prior.clone();
+    next.neighbors[2].max_prefixes = Some(77);
+    let mut diff = diff_config(&prior, &next);
+    assert!(!diff.neighbors.changed[0].changes[0].resets_session());
+    assert_eq!(diff.session_reset_entries(), 0);
+    diff.expect_transaction_resets();
+    assert_eq!(diff.session_reset_entries(), 1);
+    assert!(!diff.neighbors.changed[0].changes[0].resets_session());
+}
+
 /// The reset count of a group edit follows what the reload does: a member that
 /// overrides the changed field, a purely in-place edit and accepted dynamic
 /// members keep their sessions. A transaction rebuilds or resets them all.
