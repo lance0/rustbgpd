@@ -833,6 +833,16 @@ fn large_community_admin_wildcard_is_route_only_and_concrete_end_to_end() {
     );
     let mut hits = compiled.zero_term_hits();
     assert_eq!(compiled.evaluate_recording_hits(&ctx, &mut hits), live);
+    let at_bound = vec![own_a; 5_461];
+    let at_bound_ctx = RouteContext {
+        large_communities: &at_bound,
+        ..ctx
+    };
+    assert_eq!(
+        compiled.evaluate(&at_bound_ctx).action,
+        PolicyAction::Permit,
+        "the wire bound itself is allowed"
+    );
     let oversized = vec![own_a; 5_462];
     let oversized_ctx = RouteContext {
         large_communities: &oversized,
@@ -7048,6 +7058,32 @@ fn fn_explain_renders_call_source_level() {
     );
 }
 
+/// A rendered call keeps exactly the parentheses its value depends on.
+#[test]
+fn fn_explain_keeps_only_the_parentheses_an_argument_needs() {
+    for (argument, rendered) in [
+        ("1 + (2 * route.med)", "1 + 2 * route.med"),
+        ("(1 + route.med) * 3", "(1 + route.med) * 3"),
+        ("(2 * route.med) * 4", "2 * route.med * 4"),
+        ("2 * (route.med / 4)", "2 * (route.med / 4)"),
+        ("9 - (route.med - 2)", "9 - (route.med - 2)"),
+        ("(9 - route.med) - 2", "9 - route.med - 2"),
+        ("clamp(route.med, 1, 3)", "clamp(route.med, 1, 3)"),
+    ] {
+        let chain = compile_ok(&format!(
+            "fn larger(x: u32, y: u32) -> u32 {{ max(x, y) }}
+             policy p {{ term t {{ if larger({argument}, 1) >= 5 {{ reject }} }} }}"
+        ));
+        let guards: Vec<String> = chain.policies[0]
+            .terms
+            .iter()
+            .map(|term| crate::engine::explain::render_expr(&term.guard, &chain))
+            .collect();
+        let expected = format!("larger({rendered}, 1) >= 5");
+        assert!(guards.contains(&expected), "{expected}: {guards:?}");
+    }
+}
+
 /// Per-term hit counters survive inlining: the body dissolves into
 /// `t.<n>` terms of the calling source term, so the counter grid stays
 /// a function of the source and every walk counts the term once per
@@ -9961,12 +9997,10 @@ fn nested_if_conjoins_the_enclosing_path() {
     );
 }
 
-/// A branch guard evaluates only where the source reaches it. An inner
-/// guard that would fail closed (an absent origin AS in checked
-/// arithmetic) denies only when its enclosing guard holds, even when
-/// that enclosing guard is the costlier set probe.
+/// A comparison on a missing origin AS is false in a nested guard and in
+/// an `else if` guard alike, so neither branch decides the route.
 #[test]
-fn nested_guard_evaluates_only_under_its_enclosing_guard() {
+fn branch_guard_on_a_missing_operand_is_false() {
     let chain = compile_ok(
         "prefix-set ours { 10.0.0.0/8 le 32 }
          policy p {
@@ -9983,8 +10017,8 @@ fn nested_guard_evaluates_only_under_its_enclosing_guard() {
     let mut outside = med_lp_ctx(None, None);
     outside.prefix = Some(v4(192, 0, 2, 0, 24));
     let inside = med_lp_ctx(None, None);
-    // Outside the set, the else-if guard is reached and fails closed;
-    // inside it, the nested guard is.
+    // Outside the set the else-if guard is reached; inside it, the nested
+    // guard is.
     for ctx in [&outside, &inside] {
         let result = chain.evaluate(ctx);
         assert_eq!(result.action, PolicyAction::Deny);
@@ -9999,12 +10033,9 @@ fn nested_guard_evaluates_only_under_its_enclosing_guard() {
              }
          }",
     );
-    let result = chain.evaluate(&outside);
-    assert_eq!(
-        result.action,
-        PolicyAction::Permit,
-        "outside the set the nested guard never evaluates, so no eval error denies"
-    );
+    for ctx in [&outside, &inside] {
+        assert_eq!(chain.evaluate(ctx).action, PolicyAction::Permit);
+    }
 }
 
 fn nested_ifs(depth: usize) -> String {
@@ -12249,6 +12280,10 @@ fn typed_parameter_misuse_is_a_compile_error() {
         ),
         (
             "policy p(x: u32) { term t { set next-hop x } }",
+            "parameter `x`",
+        ),
+        (
+            "policy p(x: ip) { term t { if route.med == x { accept } } }",
             "parameter `x`",
         ),
         (
@@ -16474,5 +16509,99 @@ policy route_attr_only {
             .expect_err("zero-param chain over MAX_EVAL_COST must fail");
         let rendered = err.render("multi.rpol", &multi, false);
         assert!(rendered.contains("MAX_EVAL_COST"), "{rendered}");
+    }
+}
+
+#[test]
+fn route_type_local_matches_only_local_routes() {
+    use crate::engine::RouteType;
+
+    let chain = reject_if("route.route-type == local");
+    for (route_type, expected) in [
+        (Some(RouteType::Local), PolicyAction::Deny),
+        (Some(RouteType::Internal), PolicyAction::Permit),
+        (Some(RouteType::External), PolicyAction::Permit),
+        (None, PolicyAction::Permit),
+    ] {
+        let mut ctx = route_ctx(v4(10, 0, 0, 0, 8), &[], RpkiValidation::NotFound);
+        ctx.route_type = route_type;
+        assert_eq!(chain.evaluate(&ctx).action, expected, "{route_type:?}");
+    }
+}
+
+/// An empty branch that matches still skips the `else`.
+#[test]
+fn an_empty_branch_keeps_its_else_from_running() {
+    let chain =
+        compile_ok("policy p { term t { if route.local-pref >= 200 { } else { reject } accept } }");
+    for (local_pref, expected) in [(200, PolicyAction::Permit), (199, PolicyAction::Deny)] {
+        let ctx = med_lp_ctx(None, Some(local_pref));
+        assert_eq!(chain.evaluate(&ctx).action, expected, "{local_pref}");
+    }
+}
+
+/// A computed comparison with a missing operand is false, so one ahead of
+/// the invalid check leaves an invalid route either rejected early or
+/// rejected by the check. One that can accept the route, or an action that
+/// can fail, keeps the posture unknown.
+#[test]
+fn posture_sees_past_a_computed_comparison() {
+    use crate::ir::{ValidationDimension, ValidationDisposition};
+
+    for (state, dimension) in [
+        ("route.rpki", ValidationDimension::Rpki),
+        ("route.aspa", ValidationDimension::Aspa),
+    ] {
+        let posture = |terms: &str| {
+            compile_ok(&format!("policy p {{ {terms} term rest {{ accept }} }}"))
+                .invalid_validation_disposition(dimension, &mut 0, 100_000)
+        };
+        let check = format!("term check {{ if {state} == invalid {{ reject }} }}");
+        for computed in [
+            "route.communities.len >= 100",
+            "route.origin-as >= 64512",
+            "route.med + 1 >= 10",
+        ] {
+            for guard in [
+                computed.to_string(),
+                format!("!({computed})"),
+                format!("{computed} && route.local-pref >= 200"),
+                format!("{computed} || route.local-pref >= 200"),
+            ] {
+                assert_eq!(
+                    posture(&format!("term first {{ if {guard} {{ reject }} }} {check}")),
+                    ValidationDisposition::Enforced,
+                    "{state}: reject if {guard}"
+                );
+                assert_eq!(
+                    posture(&format!("term first {{ if {guard} {{ accept }} }} {check}")),
+                    ValidationDisposition::Unknown,
+                    "{state}: accept if {guard}"
+                );
+            }
+            for (guard, expected) in [
+                (
+                    format!("{computed} || {state} == invalid"),
+                    ValidationDisposition::Enforced,
+                ),
+                (
+                    format!("{computed} && {state} == invalid"),
+                    ValidationDisposition::Unknown,
+                ),
+            ] {
+                assert_eq!(
+                    posture(&format!("term check {{ if {guard} {{ reject }} }}")),
+                    expected,
+                    "{state}: only check is {guard}"
+                );
+            }
+            assert_eq!(
+                posture(&format!(
+                    "term first {{ if {computed} {{ set med route.origin-as }} }} {check}"
+                )),
+                ValidationDisposition::Unknown,
+                "{state}: action can fail behind {computed}"
+            );
+        }
     }
 }

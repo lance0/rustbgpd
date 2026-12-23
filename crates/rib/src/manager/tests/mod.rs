@@ -2091,6 +2091,7 @@ mod restart_entry;
 mod rib_series_reap;
 mod rpki;
 mod rs_control;
+mod rs_control_model;
 mod rtc;
 mod selection_deferral;
 mod selection_deferral_backpressure;

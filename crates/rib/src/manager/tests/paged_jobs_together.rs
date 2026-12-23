@@ -13,6 +13,11 @@
 //! turns, not counting those of a departure or those a build holds the head of
 //! the queue.
 //!
+//! In half of the histories one client of the other side has an outbound
+//! prefix limit. Which prefixes it is sent depends on the order of the turns,
+//! so its table only has to be part of the reference's, never above the
+//! limit, and full when prefixes are left out.
+//!
 //! `RUSTBGPD_PAGED_JOBS_SEEDS=first..end` runs other histories, and
 //! `RUSTBGPD_PAGED_JOBS_SHRINK=1` drops events from the first failures while
 //! they still fail.
@@ -54,6 +59,9 @@ const STILL: usize = 4;
 /// Three clients that share an export policy, and reload together. The next
 /// one takes every winner as it is.
 const COHORT: std::ops::Range<usize> = 5..8;
+/// The one with an outbound prefix limit, and that limit.
+const LIMITED: usize = 7;
+const LIMIT: usize = 1_000;
 const FEW_PATHS: usize = 9;
 const ALL_PATHS: usize = 10;
 const CLIENT_BEST: usize = 11;
@@ -143,6 +151,7 @@ struct History {
     /// Envelopes a rejoining peer's writer queue holds.
     queue: usize,
     events: Vec<(Event, Gap)>,
+    limited: bool,
 }
 
 fn history(seed: u64) -> History {
@@ -214,6 +223,7 @@ fn history(seed: u64) -> History {
         long_lived,
         queue,
         events,
+        limited: rng.below(2) == 0,
     }
 }
 
@@ -256,6 +266,8 @@ struct Coverage {
     /// restart entries, the messages queued ahead of it, and the seed.
     longest: (u32, usize, u64),
     settled: (u32, u64),
+    /// Histories that ended with a client at its limit.
+    capped: usize,
     /// Withdrawals of rows a peer did not hold.
     unknown: usize,
 }
@@ -307,6 +319,7 @@ fn watch(manager: &RibManager) {
         || !manager.pending_route_batches.is_empty()
         || !manager.dirty_peers.is_empty()
         || !manager.pending_refresh.is_empty()
+        || manager.outbound_limit_recovery_pending()
         || any(&|peer| {
             manager.is_initial_member_replay(peer)
                 || manager.owing(peer).is_some()
@@ -410,6 +423,7 @@ struct Peer {
     refresh: Option<usize>,
     answering: Option<usize>,
     policy: Option<u32>,
+    limit: usize,
 }
 
 impl Peer {
@@ -426,6 +440,7 @@ impl Peer {
             refresh: None,
             answering: None,
             policy: (COHORT.contains(&who) || who == ALL_PATHS).then_some(0),
+            limit: usize::MAX,
         }
     }
 
@@ -481,6 +496,10 @@ impl Peer {
             self.held.insert(key, held);
             self.resent(position, &key);
         }
+        let current = self.held.values().filter(|held| held.current).count();
+        if current > self.limit {
+            return Err(format!("peer {who} was sent {current} prefixes"));
+        }
         if marked(RouteRefreshSubtype::EoRR) {
             if self.answering.take() >= self.refresh {
                 self.refresh = None;
@@ -513,7 +532,7 @@ impl Peer {
     fn whole(&self, marker: &str, who: usize) -> Result<(), String> {
         let steady = self.held.values().filter(|held| held.row.0 == id(STILL));
         let steady = steady.count();
-        if who == STILL || steady == STEADY as usize {
+        if who == STILL || self.limit < usize::MAX || steady == STEADY as usize {
             Ok(())
         } else {
             Err(format!("{marker} to peer {who} after {steady} steady rows"))
@@ -624,6 +643,14 @@ impl Side {
             probes: 0,
             failure: None,
         };
+        if paged && history.limited {
+            use super::outbound_prefix_limits::{apply, limit_config, prepare};
+            let limit = u32::try_from(LIMIT).unwrap();
+            let config = limit_config(&[(id(LIMITED), Some(limit), None)], &[]);
+            prepare(&mut manager, 1, config).unwrap();
+            apply(&mut manager, 1, true).unwrap();
+            side.peers[LIMITED].limit = LIMIT;
+        }
         let steady = |row| make_route(prefix(4_000 + row * 9), address(STILL));
         for (peer, routes) in [
             (STILL, (0..STEADY).map(steady).collect()),
@@ -669,6 +696,7 @@ impl Side {
         state.output = output;
         state.reads = last.reads;
         state.policy = last.policy;
+        state.limit = last.limit;
         state.held = last.held;
         for held in state.held.values_mut() {
             held.current = false;
@@ -1029,7 +1057,7 @@ struct Outcome {
 }
 
 impl Outcome {
-    fn compare(&self, reference: &Self) -> Result<(), String> {
+    fn compare(&self, reference: &Self, limited: bool) -> Result<(), String> {
         fn same<T: PartialEq + std::fmt::Debug>(got: &[T], want: &[T]) -> Result<(), String> {
             if got == want {
                 return Ok(());
@@ -1044,6 +1072,13 @@ impl Outcome {
         }
         same(&self.best, &reference.best).map_err(|what| format!("Loc-RIB has {what}"))?;
         for (who, (got, want)) in self.held.iter().zip(&reference.held).enumerate() {
+            if limited && who == LIMITED && want.len() > LIMIT {
+                if got.len() != LIMIT || !got.iter().all(|row| want.contains(row)) {
+                    let got = got.len();
+                    return Err(format!("peer {who} holds {got} rows at its limit"));
+                }
+                continue;
+            }
             same(got, want).map_err(|what| format!("peer {who} holds {what}"))?;
         }
         Ok(())
@@ -1123,9 +1158,12 @@ async fn check(history: &History) -> Result<(), String> {
         .await
         .map_err(|what| format!("in one turn: {what}"))?;
     let paged = run(history, true).await?;
+    if history.limited && reference[0].held[LIMITED].len() > LIMIT {
+        MEETINGS.with_borrow_mut(|coverage| coverage.capped += 1);
+    }
     for (index, when) in ["settled", "expired"].into_iter().enumerate() {
         paged[index]
-            .compare(&reference[index])
+            .compare(&reference[index], history.limited)
             .map_err(|what| format!("{when}: {what}"))?;
     }
     Ok(())
@@ -1201,6 +1239,8 @@ async fn random_histories_end_as_if_every_table_went_out_in_one_turn() {
             }
         }
     }
+    eprintln!("{} histories ended at the limit", coverage.capped);
+    assert!(range.is_some() || coverage.capped > 0);
     eprintln!(
         "amid two jobs: {} End-of-RIB, {} small updates; longest wait (turns without a \
          departure, messages ahead, seed) {:?}; longest settle {:?}; {} unknown withdrawals",
