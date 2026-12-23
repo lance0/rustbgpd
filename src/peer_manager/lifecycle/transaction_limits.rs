@@ -9,7 +9,7 @@ use rustbgpd_transport::SessionNotification;
 
 use super::{
     Afi, ImportLimitPair, ImportLimits, LimitReport, MaxPrefixAction, PeerKey, PeerManager,
-    PrefixRestart, Safi,
+    PeerManagerNeighborConfig, PrefixRestart, Safi,
 };
 use crate::peer_manager::MaxPrefixLatch;
 
@@ -55,6 +55,10 @@ pub(in crate::peer_manager) struct LimitTrial {
     receipt: Receipt,
     first_session: u64,
     incidents: BTreeMap<Owner, Incident>,
+    /// The priors of the neighbors the trial deleted, for whichever undo adds
+    /// them back. An abort or expiry adds them from the configuration, which
+    /// has no operator state and no holds.
+    deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
 }
 
 impl PeerManager {
@@ -75,10 +79,8 @@ impl PeerManager {
         for (latch, ..) in self.held_latches() {
             latch.restart_owed &= latch.deadline.is_some();
         }
-        self.limit_trial = self
-            .configured_owners
-            .pending_receipt()
-            .map(|receipt| LimitTrial {
+        self.limit_trial = self.configured_owners.pending_receipt().map(|receipt| {
+            Box::new(LimitTrial {
                 receipt,
                 first_session: self.next_session_id,
                 incidents: self
@@ -94,7 +96,50 @@ impl PeerManager {
                         (self.trial_owner(peer), incident)
                     })
                     .collect(),
-            });
+                deleted: BTreeMap::new(),
+            })
+        });
+    }
+
+    /// Keep what a transaction's delete returned until the trial ends.
+    pub(in crate::peer_manager) fn note_trial_deletion(
+        &mut self,
+        prior: &PeerManagerNeighborConfig,
+    ) {
+        if let Some(trial) = &mut self.limit_trial {
+            let peer = PeerKey::new(prior.address, prior.interface.clone());
+            trial.deleted.insert(peer, prior.clone());
+        }
+    }
+
+    /// Give a neighbor the trial deleted and `config` adds back the runtime
+    /// state of its prior, whether `config` is that prior or configuration: an
+    /// all-peers toggle since the delete reached only the copy here. The entry
+    /// stays: a failed rollback can be retried.
+    pub(in crate::peer_manager) fn with_trial_deletion(
+        &self,
+        mut config: PeerManagerNeighborConfig,
+    ) -> PeerManagerNeighborConfig {
+        let peer = PeerKey::new(config.address, config.interface.clone());
+        if let Some(prior) = (self.limit_trial.as_ref()).and_then(|trial| trial.deleted.get(&peer))
+        {
+            config.restore_admin_enabled = prior.restore_admin_enabled;
+            config.restore_graceful_shutdown = prior.restore_graceful_shutdown;
+            (config.restore_deleted_incidents).clone_from(&prior.restore_deleted_incidents);
+        }
+        config
+    }
+
+    /// An all-peers graceful-shutdown toggle reaches the neighbors the trial
+    /// deleted, so an abort does not undo it.
+    pub(in crate::peer_manager) fn note_trial_graceful_shutdown(&mut self, enabled: bool) {
+        if let Some(trial) = &mut self.limit_trial {
+            for prior in trial.deleted.values_mut() {
+                prior.restore_graceful_shutdown = enabled;
+            }
+        }
+        self.unnumbered_runtime
+            .set_trial_deleted_graceful_shutdown(enabled);
     }
 
     pub(in crate::peer_manager) fn exclude_trial_restart(&mut self, peer: &PeerKey) {
@@ -285,6 +330,14 @@ impl PeerManager {
         self.recompute_next_max_prefix_restart_deadline();
     }
 
+    /// Outside a trial, a deleted port's state stays only while the port is
+    /// configured, which is while it waits for discovery to start.
+    pub(in crate::peer_manager) fn settle_trial_deleted_ports(&mut self) {
+        let neighbors = &self.current_config.neighbors;
+        self.unnumbered_runtime
+            .retain_trial_deleted(|name| neighbors.interface_only_on(name).is_some());
+    }
+
     pub(in crate::peer_manager) async fn finish_limit_trial(
         &mut self,
         receipt: Receipt,
@@ -299,6 +352,7 @@ impl PeerManager {
         }
         if !restore {
             self.limit_trial = None;
+            self.settle_trial_deleted_ports();
             return String::new();
         }
         // The stage can have committed before the run loop rebinds a port.
@@ -311,6 +365,7 @@ impl PeerManager {
             Box::pin(self.handle_session_notification(notice)).await;
         }
         let trial = self.limit_trial.take().expect("matching trial");
+        self.settle_trial_deleted_ports();
         self.settle_restored_timers(trial.first_session);
         let mut message = String::new();
         let mut report = LimitReport {

@@ -2561,6 +2561,16 @@ Dynamic peers:
   [`[global]`](#global))
 - count against `global.dynamic_neighbor_limit`, including idle peers kept
   for graceful restart retention
+- give way to a static neighbor at the same address. When a reload or a config
+  transaction adds one, or a rollback puts one back, the dynamic session ends,
+  its routes go, and the static neighbor starts with its own settings. A runtime
+  graceful-shutdown drain on the dynamic peer carries over. It belongs to that
+  session, so undoing the change does not drain the router's next dynamic peer.
+  A dynamic peer that an operator disabled gives way only to a rollback, and the
+  static neighbor is then disabled too. A new static neighbor there is refused:
+  enable the dynamic peer first.
+  `AddNeighbor` refuses the address with `ALREADY_EXISTS` while the dynamic peer
+  is connected
 
 | Field         | Type   | Required | Default | Description |
 |---------------|--------|----------|---------|-------------|

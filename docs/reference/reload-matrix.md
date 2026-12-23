@@ -466,13 +466,16 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
   of a config-up peer lasts the same way.
-- A runtime toggle does not survive deleting the neighbor. A confirmed
-  transaction that deletes a disabled neighbor and is then aborted, or times
-  out, adds it back enabled unless `admin_down` is set
+- Deleting a neighbor ends its runtime toggle. If the delete is undone, by a
+  refused save, a rejected reload, or an abort or timeout of a confirmed
+  transaction, the neighbor comes back with the toggle
   ([Operations](operations.md#config-diff-dry-run-reload)).
 - A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
   that lands while a transaction is applying is kept if that transaction fails
-  and rolls its neighbor changes back.
+  and rolls its neighbor changes back. A neighbor that only the failed
+  transaction added goes away with what was set on it, also where it had
+  replaced a connected dynamic peer: that router reconnects through its range,
+  enabled and not draining.
 
 | Field | Class | Notes |
 |---|---|---|

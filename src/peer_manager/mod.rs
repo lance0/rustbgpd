@@ -10,8 +10,9 @@ use rustbgpd_api::peer_types::{
     OwnedCatalogMutation, OwnedCatalogMutationOutcome, OwnedHotUpdatePeerOutcome,
     OwnedNeighborMutation, OwnedNeighborMutationError, OwnedNeighborMutationOutcome, PeerKey,
     PeerManagerCommand, PeerManagerNeighborConfig, PeerManagerOperatorQuery,
-    PeerManagerReadinessQuery, PeerReconcileAuthority, PolicyEvent, RuntimeConfigDiff,
-    RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent, SessionLifecycleEvent,
+    PeerManagerReadinessQuery, PeerReconcileAuthority, PeerReconfigureError, PolicyEvent,
+    RuntimeConfigDiff, RuntimeConfigDiffError, RuntimeConfigTransactionPlanError, SessionEvent,
+    SessionLifecycleEvent,
 };
 use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
@@ -79,6 +80,8 @@ mod unnumbered {
 
     impl UnnumberedRuntime {
         pub(super) fn clear_gtsm_in_flight(&mut self) {}
+        pub(super) fn retain_trial_deleted(&mut self, _: impl Fn(&str) -> bool) {}
+        pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, _: bool) {}
     }
 
     impl Unnumbered {
@@ -848,6 +851,8 @@ struct ManagedPeerState {
     description: String,
     peer_group: Option<String>,
     enabled: bool,
+    /// An explicit disable is in force, whatever latch the peer has as well.
+    operator_disabled: bool,
     /// Config-owned administrative-down state the peer was added or last
     /// reloaded with. Reload compares it with the candidate: only a change
     /// overrides the runtime `enabled` toggle.
@@ -1028,7 +1033,7 @@ pub struct PeerManager {
     max_prefix_latches: HashMap<PeerKey, MaxPrefixLatch>,
     /// Tightened shutdown limits, only for the duration of a hot cohort.
     limit_rollback: BTreeMap<PeerKey, lifecycle::LimitRollback>,
-    limit_trial: Option<lifecycle::LimitTrial>,
+    limit_trial: Option<Box<lifecycle::LimitTrial>>,
     /// Session-task crashes per neighbor, owned by the manager for the same
     /// reason: they outlive each session, and a latched entry keeps the
     /// neighbor disabled until explicit enable.
@@ -3071,7 +3076,20 @@ impl PeerManager {
                 sync_config_snapshot,
                 reply,
             } => {
-                let result = boxed(|| self.add_peer(config, sync_config_snapshot)).await;
+                let peer = PeerKey::new(config.address, config.interface.clone());
+                let over_member = self.peers.get(&peer).is_some_and(|peer| peer.is_dynamic);
+                let result = boxed(|| {
+                    let config = self.with_trial_deletion(config);
+                    self.add_peer(config, sync_config_snapshot)
+                })
+                .await
+                .map_err(|error| {
+                    if over_member && !self.peers.contains_key(&peer) {
+                        PeerReconfigureError::FullyCompensated(error)
+                    } else {
+                        PeerReconfigureError::NoEffect(error)
+                    }
+                });
                 let _ = reply.send(result);
             }
             PeerManagerCommand::AddConfiguredPeers { configs, reply } => {
@@ -3084,6 +3102,9 @@ impl PeerManager {
                 reply,
             } => {
                 let result = boxed(|| self.delete_peer_runtime(peer, sync_config_snapshot)).await;
+                if let Ok(prior) = &result {
+                    self.note_trial_deletion(prior);
+                }
                 let _ = reply.send(result);
             }
             PeerManagerCommand::OwnedNeighborMutation { mutation, reply } => {
@@ -4321,6 +4342,10 @@ impl PeerManager {
                                 self.staged_policy_routes_prior = None;
                                 if let Err(error) = boxed(|| self.restore_transaction_config(rollback)).await {
                                     error!(%error, "failed to unwind an abandoned config stage");
+                                }
+                                // Undoing a rollback's stage returns to the trial.
+                                if scope == TransactionConfigScope::Full {
+                                    self.limit_trial = None;
                                 }
                             }
                         }
