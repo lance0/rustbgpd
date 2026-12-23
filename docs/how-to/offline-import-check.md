@@ -118,8 +118,10 @@ Add `--json` for one JSON document with the same content.
 The numbers are the member's routes at the end of the recording. A later UPDATE
 for the same prefix replaces the earlier one, and a withdrawn route is not
 counted. When the member marks the begin and end of its refresh (RFC 7313),
-routes it did not repeat are removed too. With Add-Path, each path of a prefix
-counts.
+routes it did not repeat are removed too. If such a refresh removes routes and
+the file has neither the member's OPEN nor an earlier End-of-RIB, the result is
+`partial`, because a session ignores a refresh before End-of-RIB from a member
+with graceful restart. With Add-Path, each path of a prefix counts.
 
 Each line below a neighbor is one reason: how many routes, the reason, its
 detail (for a policy, the name of the policy and term) and up to five prefixes.
