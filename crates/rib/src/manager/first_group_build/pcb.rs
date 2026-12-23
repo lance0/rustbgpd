@@ -8,7 +8,7 @@ use super::super::distribution::release_pcb::{
     CANDIDATES_PER_POLL, FirstGroupSelection, PreparedPcb,
 };
 use super::super::update_groups::{FirstPcbCommit, GroupRibOut};
-use super::{BEHIND_TURNS_BEFORE_SEAL, REGISTRATION_PAGE_SIZE, RibManager};
+use super::{BEHIND_TURNS_BEFORE_SEAL, RibManager, registration_page_rows};
 use crate::manager::distribution::ExportMemo;
 
 /// Partial ranks of one prefix that input may discard before the build ranks
@@ -66,7 +66,9 @@ impl FirstGroupPcb {
             // The rejoin left: its turns are not the next one's. Keep the
             // rest of the founder's equal turns.
             (RepairPace::Sharing(_), false) => *behind_turns = 0,
-            (RepairPace::Burst(_), true) => self.pace = RepairPace::Sharing(REGISTRATION_PAGE_SIZE),
+            (RepairPace::Burst(_), true) => {
+                self.pace = RepairPace::Sharing(registration_page_rows());
+            }
             _ => {}
         }
     }
@@ -79,20 +81,20 @@ impl FirstGroupPcb {
                 *behind_turns += 1;
                 if *behind_turns == BEHIND_TURNS_BEFORE_SEAL {
                     *behind_turns = 0;
-                    self.pace = RepairPace::Burst(REGISTRATION_PAGE_SIZE);
+                    self.pace = RepairPace::Burst(registration_page_rows());
                     return true;
                 }
             }
             RepairPace::Burst(left) => {
                 *left -= 1;
                 if *left == 0 {
-                    self.pace = RepairPace::Sharing(REGISTRATION_PAGE_SIZE);
+                    self.pace = RepairPace::Sharing(registration_page_rows());
                 }
             }
             RepairPace::Sharing(left) => {
                 *left = left.saturating_sub(1);
                 if *left == 0 && repairs {
-                    self.pace = RepairPace::Burst(REGISTRATION_PAGE_SIZE);
+                    self.pace = RepairPace::Burst(registration_page_rows());
                 }
             }
             RepairPace::Watching | RepairPace::Contended => {}

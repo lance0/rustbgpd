@@ -28,7 +28,7 @@ use super::update_groups::admitted_recovery::{
 };
 use super::{PeerId, RibManager};
 use crate::fast_hash::FastSet;
-use crate::loc_rib::{REGISTRATION_PAGE_SIZE, RegistrationScanStatus, ScanBoundary};
+use crate::loc_rib::{RegistrationScanStatus, ScanBoundary, registration_page_rows};
 use crate::route::Route;
 use crate::update::{
     ExactExportCandidate, ExactExportKey, OutboundRouteUpdate, RouteQueryKey, route_query_key,
@@ -1509,7 +1509,7 @@ impl RibManager {
             // outside its original mask, not the current tables: either group
             // can change while its writer waits. A page can shift the whole
             // sparse run, so don't start another over more than a page.
-            if sparse > REGISTRATION_PAGE_SIZE && job.resync && self.eor.owes_peer(peer) {
+            if sparse > registration_page_rows() && job.resync && self.eor.owes_peer(peer) {
                 Some(PacedFallbackCause::GroupChanged)
             } else {
                 if rewind {
@@ -1664,7 +1664,7 @@ impl RibManager {
         let mut last = None;
         // The ordered iterator revisits the one single-best row at its inclusive seek.
         let mut visits = usize::from(cohort.after.is_some());
-        let remaining = REGISTRATION_PAGE_SIZE - visits;
+        let remaining = registration_page_rows() - visits;
         let keys = table
             .iter_ordered_from(cohort.after)
             .take(remaining)
@@ -1686,7 +1686,7 @@ impl RibManager {
             super::slice_timing::record_work("initial_member_replay_visits", visits);
             super::slice_timing::record_work("initial_member_proof_walk_rows", visits);
         }
-        if visits == REGISTRATION_PAGE_SIZE {
+        if visits == registration_page_rows() {
             cohort.after = last;
         } else {
             cohort.walked = true;
@@ -1733,7 +1733,7 @@ impl RibManager {
         let mut reconciled = Vec::new();
         let mut keys = HashSet::new();
         let mut units = 0;
-        while units < REGISTRATION_PAGE_SIZE
+        while units < registration_page_rows()
             && let Some(prefix) = replay.carry.pop_front()
         {
             // One unit per key, plus each fallback row its slot searched.
@@ -1875,7 +1875,7 @@ impl RibManager {
                         next_hop_override: entry.nh,
                     });
                 }
-                if candidates.len() + rewritten.len() == REGISTRATION_PAGE_SIZE {
+                if candidates.len() + rewritten.len() == registration_page_rows() {
                     break;
                 }
             }
@@ -1946,7 +1946,7 @@ impl RibManager {
         };
         let replay = &self.initial_member_replays.members[&peer];
         let (keys, mut next, visited) =
-            admitted.sweep_unicast(replay.swept, REGISTRATION_PAGE_SIZE);
+            admitted.sweep_unicast(replay.swept, registration_page_rows());
         let mut checked = None;
         let group = &self.group_ribs[&gid];
         let mut units = 0;
@@ -1955,7 +1955,7 @@ impl RibManager {
         for key in keys {
             // An RS-control slot may search the prefix's fallback rows: the
             // next page resumes after the last key this one checked.
-            if units >= REGISTRATION_PAGE_SIZE {
+            if units >= registration_page_rows() {
                 next = checked;
                 break;
             }
@@ -2014,7 +2014,7 @@ impl RibManager {
             .get(&peer)
             .into_iter()
             .flat_map(|history| history.range((after.map_or(Unbounded, Excluded), Unbounded)))
-            .take(REGISTRATION_PAGE_SIZE)
+            .take(registration_page_rows())
             .map(|(prefix, _)| {
                 visits += 1;
                 last = Some(*prefix);
@@ -2032,7 +2032,7 @@ impl RibManager {
             .members
             .get_mut(&peer)
             .expect("live replay");
-        replay.denials_done = visits < REGISTRATION_PAGE_SIZE;
+        replay.denials_done = visits < registration_page_rows();
         replay.denied = last;
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);

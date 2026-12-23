@@ -770,7 +770,7 @@ impl RibManager {
         let inline_entries = if self.source_departure.is_some() {
             0
         } else {
-            crate::loc_rib::REGISTRATION_PAGE_SIZE
+            crate::loc_rib::registration_page_rows()
         };
         if tables.visible_entries() <= inline_entries {
             tables.retire_page(self);
