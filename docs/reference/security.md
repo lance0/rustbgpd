@@ -216,9 +216,11 @@ Preferred posture:
 - Peer-group read RPCs redact `md5_password` rather than echoing stored
   secret material; they expose only the non-secret `has_md5_password`
   presence flag. The write path preserves an omitted redacted MD5 value by
-  default. `has_md5_password=false` creates a new group without a password, but
-  can't remove the password of an existing one: that change is rejected with
-  `FAILED_PRECONDITION`, so make it through the configuration file and SIGHUP.
+  default. `has_md5_password=false` creates a new group without a password;
+  on an existing group, any change to `md5_password`, `ttl_security`, or
+  `ttl_security_hops` returns `FAILED_PRECONDITION`, even when the group has
+  no password yet. Edit the configuration file and send SIGHUP (or restart)
+  to change these fields.
   Treat the
   remaining peer-group template, policy, and topology data as sensitive
   operational metadata.
@@ -753,6 +755,11 @@ the roadmap:
   role enforcement, management-network controls, client deadlines, and the
   documented `grpc_authz` / stream metrics
   to detect or constrain accepted-client abuse in v1.
+  TCP clients have 10 seconds to send the full 24-byte HTTP/2 preface,
+  starting at accept for plain TCP or after the TLS handshake. Sending
+  part of the preface does not extend the deadline. On timeout the daemon
+  closes the connection without a gRPC status and logs at debug level.
+  Unix sockets have no preface deadline.
   On TCP listeners the daemon sends an HTTP/2 PING after 30 seconds without
   request data and ends every RPC on the connection if the client does not
   answer within 20 seconds, so a client that vanished frees its streams.
