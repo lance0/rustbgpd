@@ -12,12 +12,10 @@ mod source_departure;
 use super::*;
 use crate::SelectionDeferralConfig;
 use crate::SelectionDeferralWaiterConfig;
-use crate::attr_set::AttrSet;
 use crate::manager::tests::update_groups::community_chain;
 use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_policy::sets::PrefixSetEntry;
-use rustbgpd_wire::{AsPath, Origin, PathAttribute};
 
 const TAG: u32 = 0xfde8_0019;
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -846,40 +844,6 @@ async fn runtime_cancellation_of_a_replay_leaves_no_marker() {
     );
 }
 
-fn local_route(prefix: Prefix, local_pref: u32) -> Route {
-    let mut route = match prefix {
-        Prefix::V4(v4) => make_route(v4, Ipv4Addr::UNSPECIFIED),
-        Prefix::V6(v6) => make_v6_route(v6, Ipv6Addr::UNSPECIFIED),
-    };
-    set_peer(&mut route, PeerId::LOCAL);
-    route.origin_type = crate::route::RouteOrigin::Local;
-    route.attributes = AttrSet::new(vec![
-        PathAttribute::Origin(Origin::Igp),
-        PathAttribute::AsPath(AsPath { segments: vec![] }),
-        PathAttribute::LocalPref(local_pref),
-    ]);
-    route
-}
-
-fn inject_local(manager: &mut RibManager, route: Route) {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute { route, reply });
-    response.try_recv().unwrap().unwrap();
-}
-
-fn withdraw_local(manager: &mut RibManager, prefix: Prefix, path_id: u32) {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawInjected {
-        prefix,
-        path_id,
-        allow_missing: false,
-        owner: String::new(),
-        override_owner: false,
-        reply,
-    });
-    assert!(response.try_recv().unwrap().unwrap().removed);
-}
-
 fn apply_unicast_page(table: &mut Inventory, page: &OutboundRouteUpdate) {
     for &(prefix, _) in page.unicast_withdrawals() {
         table.remove(&prefix);
@@ -957,7 +921,7 @@ async fn local_route_changes_during_paged_replay_match_steady_state() {
     inject_local(&mut manager, local_route(admitted, 200));
     inject_local(&mut manager, local_route(added, 150));
     inject_local(&mut manager, local_route(temporary, 100));
-    withdraw_local(&mut manager, temporary, 0);
+    withdraw_local(&mut manager, temporary);
     inject_local(&mut manager, local_route(added, 250));
     expected.insert(admitted, (PeerId::LOCAL, 200));
     expected.insert(added, (PeerId::LOCAL, 250));
@@ -1013,7 +977,7 @@ async fn local_route_changes_during_first_group_build_match_steady_state() {
     inject_local(&mut manager, local_route(replaced, 200));
     inject_local(&mut manager, local_route(added, 150));
     inject_local(&mut manager, local_route(temporary, 100));
-    withdraw_local(&mut manager, temporary, 0);
+    withdraw_local(&mut manager, temporary);
     inject_local(&mut manager, local_route(added, 250));
     expected.insert(replaced, (PeerId::LOCAL, 200));
     expected.insert(added, (PeerId::LOCAL, 250));
@@ -1097,7 +1061,7 @@ async fn last_condition_match_changes_behind_the_first_page() {
         });
         drain_source_departure(&mut manager);
         if !keep_local {
-            withdraw_local(&mut manager, watched, 0);
+            withdraw_local(&mut manager, watched);
         }
         if reconnect {
             register_test_peer(&mut manager, peer_v4(OTHER), 1);

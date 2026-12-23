@@ -1113,9 +1113,8 @@ impl Receiver {
         (session, remote)
     }
 
-    /// Forward what the session handed over. Returns the paths held per
-    /// family, and how many of them are stale.
-    async fn held(&mut self) -> ([usize; 2], usize) {
+    /// Forward what the session handed over before querying the same FIFO.
+    async fn received(&mut self) -> Vec<rustbgpd_rib::Route> {
         while let Ok(update) = self.relay.try_recv() {
             self.rib.send(update).await.unwrap();
         }
@@ -1135,7 +1134,12 @@ impl Receiver {
             })
             .await
             .unwrap();
-        let routes = page.await.unwrap().unwrap().routes;
+        page.await.unwrap().unwrap().routes
+    }
+
+    /// Paths held per family, and how many of them are stale.
+    async fn held(&mut self) -> ([usize; 2], usize) {
+        let routes = self.received().await;
         let v4 = routes
             .iter()
             .filter(|route| matches!(route.prefix, Prefix::V4(_)))
@@ -1223,7 +1227,18 @@ async fn blocking_one_replayed_path_leaves_its_stale_sibling_until_end_of_rib() 
     second.process_update(replay_path(1, 1, 65001)).await;
     assert_eq!(receiver.held().await, ([3, 0], 2));
     second.process_update(replay_path(1, 2, 65001)).await;
-    assert_eq!(receiver.held().await, ([2, 0], 1));
+    let routes = receiver.received().await;
+    assert_eq!(routes.len(), 2);
+    for (id, stale) in [(1, false), (3, true)] {
+        assert!(
+            routes.iter().any(|route| {
+                route.prefix == Prefix::V4(v4_prefix(1))
+                    && route.path_id == id
+                    && route.is_stale == stale
+            }),
+            "expected path {id} with stale={stale}"
+        );
+    }
     second
         .process_update(UpdateMessage::build(
             &[],

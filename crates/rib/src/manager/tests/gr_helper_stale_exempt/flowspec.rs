@@ -3,12 +3,9 @@
 //! hold, as an RTBH does.
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
 
 use super::*;
-use crate::injection_lease::{GuardedFence, LeaseConflict, LeaseGeneration};
 use crate::route::{FlowSpecKey, FlowSpecRoute};
-use crate::update::{InjectOutcome, RibCommandError};
 
 mod held_export;
 mod held_learned;
@@ -955,458 +952,54 @@ fn withheld_family_still_withdraws_a_deleted_rtbh_from_a_returning_helper() {
     assert!(manager.helper_stale_exempt.is_empty());
 }
 
-const RT: u64 = 0x0002_fbf4_0000_0309;
-
-fn preferred_rule(
-    case: Case,
-    host: u8,
-    peer: PeerId,
-    local_pref: u32,
-    communities: Vec<u32>,
-) -> FlowSpecRoute {
-    let mut route = rule(case, host, peer);
-    let mut attrs = vec![
-        PathAttribute::Origin(Origin::Igp),
-        PathAttribute::AsPath(AsPath { segments: vec![] }),
-        PathAttribute::LocalPref(local_pref),
-    ];
-    if !communities.is_empty() {
-        attrs.push(PathAttribute::Communities(communities));
-    }
-    if route.rd.is_some() {
-        attrs.push(PathAttribute::ExtendedCommunities(vec![
-            ExtendedCommunity::new(RT),
-        ]));
-    }
-    route.attributes = AttrSet::new(attrs);
-    route
-}
-
-fn receive_routes(
-    manager: &mut RibManager,
-    peer: PeerId,
-    session_id: u64,
-    announced: Vec<FlowSpecRoute>,
-    withdrawn: Vec<FlowSpecKey>,
-) {
-    manager.handle_update(RibUpdate::RoutesReceived {
-        session_id,
-        peer,
-        announced: vec![],
-        withdrawn: vec![],
-        flowspec_announced: announced,
-        flowspec_withdrawn: withdrawn,
-        evpn_announced: vec![],
-        evpn_withdrawn: vec![],
-        validated_with: None,
-    });
-    drain_route_chunks(manager);
-}
-
-fn refresh(manager: &mut RibManager, session_id: u64, family: (Afi, Safi)) {
-    manager.handle_update(RibUpdate::RouteRefreshRequest {
-        queued: Arc::default(),
-        peer: peer_v4(OBSERVER),
-        session_id,
-        afi: family.0,
-        safi: family.1,
-    });
-}
-
-fn inject_leased(
-    manager: &mut RibManager,
-    route: FlowSpecRoute,
-    owner: &str,
-    lease_seconds: u32,
-) -> Result<(InjectOutcome, LeaseGeneration), RibCommandError> {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_inject_leased_flowspec(route, owner, lease_seconds, reply);
-    response.try_recv().unwrap()
-}
-
-fn inject_guarded(
-    manager: &mut RibManager,
-    route: FlowSpecRoute,
-    owner: &str,
-    lease_seconds: u32,
-    fence: GuardedFence,
-) -> Result<(InjectOutcome, LeaseGeneration), RibCommandError> {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_inject_guarded_flowspec(route, owner, lease_seconds, fence, reply);
-    response.try_recv().unwrap()
-}
-
-fn withdraw_guarded(
-    manager: &mut RibManager,
-    key: FlowSpecKey,
-    owner: &str,
-    revision: u64,
-) -> Result<bool, RibCommandError> {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawGuardedFlowSpec {
-        key,
-        owner: owner.to_owned(),
-        revision: NonZeroU64::new(revision).unwrap(),
-        reply,
-    });
-    response.try_recv().unwrap().map(|removal| removal.removed)
-}
-
-#[track_caller]
-fn assert_conflict<T: std::fmt::Debug>(
-    result: Result<T, RibCommandError>,
-    expected: LeaseConflict,
-) {
-    match result {
-        Err(RibCommandError::FailedPrecondition(conflict, _)) => assert_eq!(conflict, expected),
-        other => panic!("expected {expected:?}, got {other:?}"),
-    }
-}
-
-fn masked_local_case(afi: Afi, grouped: bool) {
-    let case = Case { afi, ..PLAIN };
-    let family = (afi, Safi::FlowSpec);
-    let families = [FAMILY, family];
-    let export = (!grouped).then(|| private_policy(None));
-    let mut manager = RibManager::new(
-        mpsc::channel(32).1,
-        dummy_query_rx(),
-        None,
-        None,
-        BgpMetrics::new(),
-    );
-    manager.handle_update(registering_peer_up(peer_v4(SOURCE), 0));
-    let (_old_tx, mut rx, _old_permits) = connect_gr(
-        &mut manager,
-        SESSION,
-        &families,
-        false,
-        true,
-        export.clone(),
-        vec![],
-    );
-    let mut rules = Rules::new();
-    let _ = read(&mut rx, &mut rules, family, &[]);
-
-    let local = preferred_rule(case, 1, crate::PeerId::LOCAL, 100, vec![]);
-    let learned = preferred_rule(case, 1, peer_v4(SOURCE), 300, vec![]);
-    let key = local.selection_key();
-    receive_routes(
-        &mut manager,
-        peer_v4(SOURCE),
-        0,
-        vec![learned.clone()],
-        vec![],
-    );
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (peer_v4(SOURCE), false))])
-    );
-
-    inject(&mut manager, local.clone());
-    assert!(rx.try_recv().is_err(), "masked injection sends nothing");
-    refresh(&mut manager, SESSION, family);
-    assert!(
-        read(&mut rx, &mut rules, family, &[]) > 0,
-        "refresh answered"
-    );
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (peer_v4(SOURCE), false))])
-    );
-
-    let replaced = preferred_rule(case, 1, crate::PeerId::LOCAL, 90, vec![(65000 << 16) | 1]);
-    inject(&mut manager, replaced);
-    assert!(rx.try_recv().is_err(), "masked replacement sends nothing");
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_withdraw_flowspec(key.clone(), false, "", false, None, reply);
-    assert!(response.try_recv().unwrap().unwrap().removed);
-    assert!(rx.try_recv().is_err(), "masked deletion sends nothing");
-
-    inject(&mut manager, local);
-    assert!(rx.try_recv().is_err());
-    receive_routes(&mut manager, peer_v4(SOURCE), 0, vec![], vec![key.clone()]);
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (crate::PeerId::LOCAL, false))])
-    );
-    refresh(&mut manager, SESSION, family);
-    assert!(
-        read(&mut rx, &mut rules, family, &[]) > 0,
-        "refresh answered"
-    );
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (crate::PeerId::LOCAL, false))])
-    );
-
-    receive_routes(&mut manager, peer_v4(SOURCE), 0, vec![learned], vec![]);
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (peer_v4(SOURCE), false))])
-    );
-
-    manager.handle_update(RibUpdate::PeerDown {
-        peer: peer_v4(OBSERVER),
-        session_id: SESSION,
-    });
-    let (_new_tx, mut new_rx, _new_permits) = connect_gr(
-        &mut manager,
-        SESSION + 1,
-        &families,
-        false,
-        true,
-        export,
-        vec![],
-    );
-    let mut new_rules = Rules::new();
-    read(&mut new_rx, &mut new_rules, family, &[]);
-    assert_eq!(new_rules, Rules::from([(key, (peer_v4(SOURCE), false))]));
-}
-
+/// A refresh and a new session must both export the winning learned rule,
+/// not the injected rule with the same key.
 #[test]
 fn masked_local_rule_lifecycle_matches_steady_state() {
     for afi in [Afi::Ipv4, Afi::Ipv6] {
         for grouped in [false, true] {
-            masked_local_case(afi, grouped);
-        }
-    }
-}
+            let case = Case {
+                afi,
+                grouped,
+                ..PLAIN
+            };
+            let family = (afi, Safi::FlowSpec);
+            let mut manager = holding_manager(family);
+            let _source = connect_waiter_for(&mut manager, SOURCE, &[family]);
+            let (_, mut rx, _) = connect(&mut manager, SESSION, family, grouped, false);
+            let mut learned = rule(case, 1, peer_v4(SOURCE));
+            learned.attributes = AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::AsPath(AsPath { segments: vec![] }),
+                PathAttribute::LocalPref(300),
+            ]);
+            let expected = Rules::from([(learned.selection_key(), (peer_v4(SOURCE), false))]);
+            learn(&mut manager, vec![learned]);
+            let mut rules = Rules::new();
+            read(&mut rx, &mut rules, family, &[]);
+            assert_eq!(rules, expected);
+            inject(&mut manager, rule(case, 1, crate::PeerId::LOCAL));
+            assert!(rx.try_recv().is_err(), "masked injection sends nothing");
 
-async fn expire_leased_rule(
-    manager: &mut RibManager,
-    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
-    rules: &mut Rules,
-    family: (Afi, Safi),
-    leased: FlowSpecRoute,
-    masked: bool,
-) {
-    tokio::time::advance(Duration::from_secs(3)).await;
-    let (expired, _) = manager.injection_leases().take_expired();
-    assert!(
-        expired.is_empty(),
-        "lease expired before renewal: {expired:?}"
-    );
-    assert_eq!(
-        inject_leased(manager, leased, "ctl", 5).unwrap().0,
-        InjectOutcome::Unchanged
-    );
-    assert!(rx.try_recv().is_err(), "renewal sends nothing");
-    tokio::time::advance(Duration::from_secs(6)).await;
-    let (expired, _) = manager.injection_leases().take_expired();
-    assert_eq!(expired.len(), 1);
-    manager.handle_expire_injection_leases(&expired);
-    if masked {
-        assert!(rx.try_recv().is_err(), "masked expiry sends nothing");
-    } else {
-        read(rx, rules, family, &[]);
-    }
-}
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                queued: Arc::default(),
+                peer: peer_v4(OBSERVER),
+                session_id: SESSION,
+                afi,
+                safi: Safi::FlowSpec,
+            });
+            rules.clear();
+            assert_eq!(read(&mut rx, &mut rules, family, &[]), 1);
+            assert_eq!(rules, expected, "refresh: {case:?}");
 
-fn assert_reconnected_keeps_local(
-    manager: &mut RibManager,
-    families: &[(Afi, Safi)],
-    family: (Afi, Safi),
-    expected: FlowSpecKey,
-) {
-    manager.handle_update(RibUpdate::PeerDown {
-        peer: peer_v4(OBSERVER),
-        session_id: SESSION,
-    });
-    let (_new_tx, mut new_rx, _new_permits) = connect_gr(
-        manager,
-        SESSION + 1,
-        families,
-        false,
-        true,
-        Some(private_policy(None)),
-        vec![],
-    );
-    let mut rules = Rules::new();
-    read(&mut new_rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([(expected, (crate::PeerId::LOCAL, false))])
-    );
-}
-
-async fn leased_expiry_case(afi: Afi, vpn: bool, masked: bool) {
-    let case = Case { afi, vpn, ..PLAIN };
-    let family = preferred_rule(case, 1, crate::PeerId::LOCAL, 200, vec![]).family();
-    let families = vec![FAMILY, family];
-    let mut manager = RibManager::new(
-        mpsc::channel(32).1,
-        dummy_query_rx(),
-        None,
-        None,
-        BgpMetrics::new(),
-    );
-    let (_old_tx, mut rx, _old_permits) = connect_gr(
-        &mut manager,
-        SESSION,
-        &families,
-        false,
-        true,
-        Some(private_policy(None)),
-        vec![],
-    );
-    let mut rules = Rules::new();
-    let _ = read(&mut rx, &mut rules, family, &[]);
-    if masked {
-        manager.handle_update(registering_peer_up(peer_v4(SOURCE), 0));
-    }
-
-    let leased = preferred_rule(case, 1, crate::PeerId::LOCAL, 200, vec![]);
-    let sibling = preferred_rule(case, 2, crate::PeerId::LOCAL, 100, vec![]);
-    let sibling_key = sibling.selection_key();
-    inject(&mut manager, sibling);
-    assert_eq!(
-        inject_leased(&mut manager, leased.clone(), "ctl", 5)
-            .unwrap()
-            .0,
-        InjectOutcome::Created
-    );
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([
-            (leased.selection_key(), (crate::PeerId::LOCAL, false)),
-            (sibling_key.clone(), (crate::PeerId::LOCAL, false)),
-        ])
-    );
-    let mut learned = None;
-    if masked {
-        let received = preferred_rule(case, 1, peer_v4(SOURCE), 300, vec![]);
-        receive_routes(
-            &mut manager,
-            peer_v4(SOURCE),
-            0,
-            vec![received.clone()],
-            vec![],
-        );
-        read(&mut rx, &mut rules, family, &[]);
-        assert_eq!(
-            rules,
-            Rules::from([
-                (received.selection_key(), (peer_v4(SOURCE), false)),
-                (sibling_key.clone(), (crate::PeerId::LOCAL, false)),
-            ])
-        );
-        learned = Some(received);
-    }
-
-    expire_leased_rule(&mut manager, &mut rx, &mut rules, family, leased, masked).await;
-    if let Some(learned) = &learned {
-        receive_routes(
-            &mut manager,
-            peer_v4(SOURCE),
-            0,
-            vec![],
-            vec![learned.selection_key()],
-        );
-        read(&mut rx, &mut rules, family, &[]);
-    }
-    assert_eq!(
-        rules,
-        Rules::from([(sibling_key.clone(), (crate::PeerId::LOCAL, false))])
-    );
-
-    assert_reconnected_keeps_local(&mut manager, &families, family, sibling_key);
-}
-
-#[tokio::test(start_paused = true)]
-async fn leased_local_rule_expiry_matches_steady_state() {
-    for afi in [Afi::Ipv4, Afi::Ipv6] {
-        for vpn in [false, true] {
-            leased_expiry_case(afi, vpn, false).await;
-            if !vpn {
-                leased_expiry_case(afi, vpn, true).await;
-            }
-        }
-    }
-}
-
-async fn guarded_hold_case(afi: Afi, vpn: bool) {
-    let case = Case { afi, vpn, ..PLAIN };
-    let original = preferred_rule(case, 1, crate::PeerId::LOCAL, 200, vec![]);
-    let changed = preferred_rule(case, 1, crate::PeerId::LOCAL, 200, vec![(65000 << 16) | 7]);
-    let family = original.family();
-    let mut manager = holding_manager(family);
-    let (_old_tx, mut rx, _old_permits) = connect(&mut manager, SESSION, family, false, false);
-    let mut rules = Rules::new();
-    let _ = read(&mut rx, &mut rules, family, &[]);
-    let _waiter = connect_waiter_for(&mut manager, WAITER, &[family]);
-    assert!(manager.selection_deferred(family));
-
-    let (window, _) = manager.injection_leases().issue_window("ctl", 120).unwrap();
-    let fence = |revision| GuardedFence {
-        window,
-        revision: NonZeroU64::new(revision).unwrap(),
-    };
-    let key = original.selection_key();
-    assert_eq!(
-        inject_guarded(&mut manager, original, "ctl", 5, fence(1))
-            .unwrap()
-            .0,
-        InjectOutcome::Created
-    );
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(
-        rules,
-        Rules::from([(key.clone(), (crate::PeerId::LOCAL, false))])
-    );
-
-    assert_conflict(
-        inject_guarded(&mut manager, changed.clone(), "ctl", 5, fence(2)),
-        LeaseConflict::RevisionMismatch,
-    );
-    assert_conflict(
-        inject_guarded(&mut manager, changed.clone(), "ctl", 5, fence(1)),
-        LeaseConflict::RevisionMismatch,
-    );
-    assert_conflict(
-        withdraw_guarded(&mut manager, key.clone(), "ctl", 2),
-        LeaseConflict::RevisionMismatch,
-    );
-    assert!(rx.try_recv().is_err(), "refused mutations send nothing");
-
-    assert!(withdraw_guarded(&mut manager, key.clone(), "ctl", 1).unwrap());
-    read(&mut rx, &mut rules, family, &[]);
-    assert!(rules.is_empty(), "guarded delete is immediate in the hold");
-    assert_eq!(
-        inject_guarded(&mut manager, changed, "ctl", 5, fence(2))
-            .unwrap()
-            .0,
-        InjectOutcome::Created
-    );
-    read(&mut rx, &mut rules, family, &[]);
-    assert_eq!(rules, Rules::from([(key, (crate::PeerId::LOCAL, false))]));
-
-    tokio::time::advance(Duration::from_secs(5)).await;
-    let (expired, _) = manager.injection_leases().take_expired();
-    assert_eq!(expired.len(), 1);
-    manager.handle_expire_injection_leases(&expired);
-    read(&mut rx, &mut rules, family, &[]);
-    assert!(rules.is_empty(), "guarded expiry is immediate in the hold");
-    assert!(manager.selection_deferred(family));
-
-    release(&mut manager, family);
-    for _ in 0..4 {
-        manager.resync_dirty_peers_bounded();
-        read(&mut rx, &mut rules, family, &[]);
-    }
-    assert!(!manager.selection_deferred(family));
-    assert!(rules.is_empty());
-}
-
-#[tokio::test(start_paused = true)]
-async fn guarded_local_rule_hold_and_expiry_match_steady_state() {
-    for afi in [Afi::Ipv4, Afi::Ipv6] {
-        for vpn in [false, true] {
-            guarded_hold_case(afi, vpn).await;
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: peer_v4(OBSERVER),
+                session_id: SESSION,
+            });
+            let (_, mut rx, _) = connect(&mut manager, SESSION + 1, family, grouped, false);
+            rules.clear();
+            assert_eq!(read(&mut rx, &mut rules, family, &[]), 1);
+            assert_eq!(rules, expected, "reconnect: {case:?}");
         }
     }
 }

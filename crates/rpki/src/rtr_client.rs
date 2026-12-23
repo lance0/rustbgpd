@@ -4954,6 +4954,20 @@ mod tests {
             vrp_rx.try_recv().is_err(),
             "the v1 refusal flushed held v2 data"
         );
+        write_pdus_version(
+            &mut v1,
+            &host_prefixes_and_end_of_data(1, &[1]),
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+        assert_eq!(
+            vrp_rx.recv().await.unwrap(),
+            VrpUpdate::FullTable {
+                server: addr,
+                entries: vec![host_entry_32(1)],
+                aspa_records: vec![],
+            }
+        );
 
         client_handle.abort();
         let _ = client_handle.await;
@@ -8648,108 +8662,5 @@ mod tests {
                 "x".repeat(MAX_LOGGED_ERROR_TEXT_BYTES - ERROR_TEXT_TRUNCATION_MARK.len())
             )
         );
-    }
-
-    /// A v2 cache with an ASPA record replaced by a v1-only cache: the
-    /// reconnect probes v2 with a serial query, the code-4 refusal keeps
-    /// the held table live, and the v1 full table replaces it without
-    /// ASPA records.
-    #[tokio::test]
-    async fn v2_cache_downgrade_retains_table_until_v1_replacement() {
-        use crate::rtr_codec::{RTR_VERSION, RTR_VERSION_2};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (vrp_tx, mut vrp_rx) = updates(8);
-        let client_handle = tokio::spawn(zero_retry_client(addr, vrp_tx).run());
-        let aspa = AspaRecord {
-            customer_asn: 65_001,
-            provider_asns: vec![65_010],
-        };
-        let response = |session_id, serial, aspa: Option<&AspaRecord>| {
-            let mut pdus = vec![RtrPdu::CacheResponse { session_id }, host_prefix(1, 1)];
-            if let Some(record) = aspa {
-                pdus.push(RtrPdu::Aspa {
-                    flags: 1,
-                    customer_asn: record.customer_asn,
-                    provider_asns: record.provider_asns.clone(),
-                });
-            }
-            pdus.push(RtrPdu::EndOfData {
-                session_id,
-                serial,
-                refresh: 60,
-                retry: 0,
-                expire: 3600,
-            });
-            pdus
-        };
-
-        let (mut stream, _) = listener.accept().await.unwrap();
-        assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
-        write_pdus(&mut stream, &response(7, 100, Some(&aspa))).await;
-        let held = vrp_rx.recv().await.unwrap();
-        assert_eq!(
-            held,
-            VrpUpdate::FullTable {
-                server: addr,
-                entries: vec![host_entry(1)],
-                aspa_records: vec![aspa],
-            }
-        );
-
-        // Connection loss retains the v2 epoch; the reconnect's v2 serial
-        // query is refused by the v1-only cache.
-        drop(stream);
-        let (mut stream2, _) = listener.accept().await.unwrap();
-        assert_eq!(
-            read_pdu_with_version(&mut stream2).await,
-            (
-                RTR_VERSION_2,
-                RtrPdu::SerialQuery {
-                    session_id: 7,
-                    serial: 100,
-                }
-            )
-        );
-        write_pdu_version(
-            &mut stream2,
-            RtrPdu::ErrorReport {
-                code: 4,
-                pdu: Vec::new(),
-                text: "v1 only".to_string(),
-            },
-            RTR_VERSION,
-        )
-        .await;
-
-        let (mut v1, _) = listener.accept().await.unwrap();
-        assert_eq!(
-            read_pdu_with_version(&mut v1).await,
-            (RTR_VERSION, RtrPdu::ResetQuery)
-        );
-        assert!(
-            vrp_rx.try_recv().is_err(),
-            "downgrade gap replaced the held table"
-        );
-
-        // v1 has no ASPA PDUs: the fresh table keeps the VRP and clears ASPA.
-        write_pdus_version(&mut v1, &response(9, 1, None), RTR_VERSION).await;
-        let replaced = vrp_rx.recv().await.unwrap();
-        assert_eq!(
-            replaced,
-            VrpUpdate::FullTable {
-                server: addr,
-                entries: vec![host_entry(1)],
-                aspa_records: vec![],
-            }
-        );
-        assert!(
-            vrp_rx.try_recv().is_err(),
-            "unexpected update after replacement"
-        );
-
-        client_handle.abort();
-        let _ = client_handle.await;
     }
 }

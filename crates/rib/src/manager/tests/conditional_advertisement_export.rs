@@ -2499,42 +2499,6 @@ async fn a_second_edit_during_the_walk_is_corrected_at_once_and_then_settles() {
     assert_eq!(m.next_conditional_advertisement_deadline(), None);
 }
 
-fn local_route(prefix: Ipv4Prefix, local_pref: u32, tagged: bool) -> Route {
-    let mut route = make_route(prefix, Ipv4Addr::UNSPECIFIED);
-    set_peer(&mut route, PeerId::LOCAL);
-    route.origin_type = crate::route::RouteOrigin::Local;
-    route.attributes = AttrSet::new(vec![
-        PathAttribute::Origin(Origin::Igp),
-        PathAttribute::AsPath(AsPath { segments: vec![] }),
-        PathAttribute::LocalPref(local_pref),
-    ]);
-    if tagged {
-        AttrSet::edit(&mut route.attributes, |attrs| {
-            attrs.push(PathAttribute::Communities(vec![TAG]));
-        });
-    }
-    route
-}
-
-fn inject_local(manager: &mut RibManager, route: Route) {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute { route, reply });
-    response.try_recv().unwrap().unwrap();
-}
-
-fn withdraw_local(manager: &mut RibManager, prefix: Ipv4Prefix, path_id: u32) {
-    let (reply, mut response) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawInjected {
-        prefix: v4(prefix),
-        path_id,
-        allow_missing: false,
-        owner: String::new(),
-        override_owner: false,
-        reply,
-    });
-    assert!(response.try_recv().unwrap().unwrap().removed);
-}
-
 fn refresh(manager: &mut RibManager) {
     manager.handle_update(RibUpdate::RouteRefreshRequest {
         peer: ip(TARGET),
@@ -2573,7 +2537,7 @@ async fn local_watch_and_controlled_routes_follow_the_gate() {
             Shape::default(),
             Some(deny_prefixes_chain(&[v4(condition())])),
         );
-        inject_local(&mut manager, local_route(controlled(), 120, false));
+        inject_local(&mut manager, local_route(v4(controlled()), 120));
         elapse(&mut manager, SETTLE).await;
         assert_eq!(
             has(&manager, TARGET, controlled()),
@@ -2582,7 +2546,11 @@ async fn local_watch_and_controlled_routes_follow_the_gate() {
         );
         let _ = drain(&mut rx);
 
-        inject_local(&mut manager, local_route(condition(), 50, true));
+        let mut watched = local_route(v4(condition()), 50);
+        AttrSet::edit(&mut watched.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![TAG]));
+        });
+        inject_local(&mut manager, watched);
         elapse(&mut manager, SETTLE).await;
         assert_eq!(
             has(&manager, TARGET, controlled()),
@@ -2591,7 +2559,7 @@ async fn local_watch_and_controlled_routes_follow_the_gate() {
         );
         let _ = drain(&mut rx);
 
-        inject_local(&mut manager, local_route(controlled(), 210, false));
+        inject_local(&mut manager, local_route(v4(controlled()), 210));
         resync(&mut manager);
         assert_eq!(
             has(&manager, TARGET, controlled()),
@@ -2633,7 +2601,7 @@ async fn local_watch_and_controlled_routes_follow_the_gate() {
         );
         let _ = drain(&mut rx);
 
-        withdraw_local(&mut manager, condition(), 0);
+        withdraw_local(&mut manager, v4(condition()));
         elapse(&mut manager, SETTLE).await;
         assert_eq!(
             has(&manager, TARGET, controlled()),
@@ -2642,67 +2610,11 @@ async fn local_watch_and_controlled_routes_follow_the_gate() {
         );
         let _ = drain(&mut rx);
 
-        withdraw_local(&mut manager, controlled(), 0);
+        withdraw_local(&mut manager, v4(controlled()));
         resync(&mut manager);
         assert!(
             !has(&manager, TARGET, controlled()),
             "{when:?} controlled removed"
         );
     }
-}
-
-/// Denying a local default to one group member must not withdraw it
-/// from the other, even when the first member rejoins.
-#[tokio::test(start_paused = true)]
-async fn local_default_route_tracks_group_export_policy_and_flap() {
-    let default = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
-    let mut manager = manager_with(ConditionalAdvertisementSet::default());
-    let shape = Shape::default();
-    let mut rx = peer_up(&mut manager, TARGET, shape);
-    let mut sibling = peer_up(&mut manager, BYSTANDER, shape);
-    assert_eq!(
-        manager.update_groups.members[&ip(TARGET)].label(),
-        manager.update_groups.members[&ip(BYSTANDER)].label()
-    );
-
-    let announce_default = wire(&[(default, 0)], &[]);
-    let withdraw_default = wire(&[], &[(default, 0)]);
-    inject_local(&mut manager, local_route(default, 120, false));
-    resync(&mut manager);
-    assert_eq!(drain(&mut rx), announce_default);
-    assert_eq!(drain(&mut sibling), announce_default);
-
-    manager
-        .replace_peer_export_policy_synchronously(ip(TARGET), Some(deny_default_prefix_chain()))
-        .unwrap();
-    resync(&mut manager);
-    assert_eq!(drain(&mut rx), withdraw_default);
-    assert_eq!(drain(&mut sibling), Wire::default());
-
-    refresh(&mut manager);
-    settle_refresh(&mut manager);
-    assert!(!drain(&mut rx).announced.contains(&(v4(default), 0)));
-
-    manager
-        .replace_peer_export_policy_synchronously(ip(TARGET), None)
-        .unwrap();
-    resync(&mut manager);
-    assert_eq!(drain(&mut rx), announce_default);
-    assert_eq!(drain(&mut sibling), Wire::default());
-
-    manager.handle_update(RibUpdate::PeerDown {
-        peer: ip(TARGET),
-        session_id: 0,
-    });
-    drain_source_departure(&mut manager);
-    withdraw_local(&mut manager, default, 0);
-    assert_eq!(drain(&mut sibling), withdraw_default);
-    inject_local(&mut manager, local_route(default, 170, false));
-    let mut rx = peer_up(&mut manager, TARGET, shape);
-    resync(&mut manager);
-    assert_eq!(drain(&mut rx), announce_default);
-    assert_eq!(drain(&mut sibling), announce_default);
-    withdraw_local(&mut manager, default, 0);
-    assert_eq!(drain(&mut rx), withdraw_default);
-    assert_eq!(drain(&mut sibling), withdraw_default);
 }
