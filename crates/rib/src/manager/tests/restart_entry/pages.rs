@@ -8,12 +8,18 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
+mod end_of_rib;
+
 /// One row more than a table that is still re-selected in one turn.
 const LARGE: u32 = 1025;
 const SOURCE_JOB: &str = "source_departure";
 
 /// What the checks read after each actor turn.
 #[derive(Clone, Copy)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is an independent observation of the actor"
+)]
 pub(super) struct Turn {
     paging: bool,
     /// The source's rows, those GR-stale, and those retained in all.
@@ -26,6 +32,8 @@ pub(super) struct Turn {
     third: usize,
     /// Room for prefixes the source left.
     left: usize,
+    /// The source's first table is on its way to it.
+    joining: bool,
 }
 
 impl Turn {
@@ -43,6 +51,7 @@ thread_local! {
             unrelated: false,
             third: 0,
             left: 0,
+            joining: false,
         })
     };
     static FOLLOWED: Cell<u32> = const { Cell::new(0) };
@@ -69,6 +78,9 @@ fn observe(manager: &RibManager) {
         unrelated: manager.loc_rib.get(&unrelated()).is_some(),
         third: manager.ribs.get(&peer_v4(THIRD)).map_or(0, AdjRibIn::len),
         left: manager.left_prefix_capacity(),
+        joining: manager.first_group_build.is_some()
+            || !manager.pending_initial_registrations.is_empty()
+            || manager.is_initial_member_replay(peer_v4(SOURCE)),
     });
 }
 
@@ -1080,4 +1092,77 @@ async fn an_emptied_table_starts_no_pages() {
     manager.handle_update(restart(SOURCE, 2, 120, 360));
     assert!(!manager.paging_retention());
     assert!(!manager.stale_suppliers.contains_key(&peer_v4(SOURCE)));
+}
+
+/// Which lane a read behind the restart takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ReadLane {
+    None,
+    /// The queue of the updates, where a read keeps its place.
+    Updates,
+    /// The queue of its own that operator reads take.
+    Own,
+}
+
+/// An UPDATE with no prefix of the source reaches a per-client-best client
+/// within a flat number of polls, unless a read in the queue of the updates
+/// is ahead of it. Such a read waits for the last page, and nothing behind it
+/// may pass it.
+#[tokio::test(start_paused = true)]
+async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
+    let mut waited = Vec::new();
+    for lane in [ReadLane::None, ReadLane::Own, ReadLane::Updates] {
+        for count in [4096, 16_384] {
+            let mut manager = new_manager();
+            let (queries, query_rx) = mpsc::channel(8);
+            manager.query_rx = query_rx;
+            let mut out: Vec<_> = (0..8)
+                .map(|index| join(&mut manager, index, Receives::ClientBest))
+                .collect();
+            announce(&mut manager, SOURCE, rows(SOURCE, count, 100));
+            register_test_peer(&mut manager, peer_v4(OTHER), 1);
+            let (tx, mut driven) = Driven::new(manager);
+            tx.try_send(llgr_end(SOURCE)).unwrap();
+            let (reply, _answer) = oneshot::channel();
+            let read = RibUpdate::QueryLocRibCount { reply };
+            match lane {
+                ReadLane::None => {}
+                ReadLane::Updates => tx.try_send(read).unwrap(),
+                ReadLane::Own => queries.try_send(read).unwrap(),
+            }
+            let route = make_route(prefix(60_000), OTHER);
+            tx.try_send(received(OTHER, 1, vec![route])).unwrap();
+            driven.reach_pages(0).await;
+            let first = driven.polls;
+            let mut arrived = None;
+            while driven.poll().await.paging {
+                for rx in &mut out {
+                    while let Ok(update) = rx.try_recv().map(delivered) {
+                        if update
+                            .announce
+                            .iter()
+                            .any(|route| route.prefix == unrelated())
+                        {
+                            arrived.get_or_insert(driven.polls - first);
+                        }
+                    }
+                }
+            }
+            waited.push((lane, count, arrived, driven.polls - first));
+            drop((tx, queries));
+            driven.finish().await;
+        }
+    }
+    eprintln!("(lane, rows, polls before it arrived, polls of the job): {waited:?}");
+    for &(lane, _, arrived, polls) in &waited {
+        if lane == ReadLane::Updates {
+            assert_eq!(arrived, None, "{waited:?}");
+        } else {
+            assert!(
+                arrived.is_some_and(|arrived| arrived < polls / 4),
+                "{waited:?}"
+            );
+        }
+    }
+    assert_eq!(waited[0].2, waited[1].2, "{waited:?}");
 }
