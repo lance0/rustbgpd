@@ -642,4 +642,75 @@ fn a_restart_stops_at_the_outbound_limit_inside_a_mixed_page() {
     }
 }
 
+/// A limit is set, moved and removed at every phase of a restart whose pages
+/// mix held, changed, unpositioned and new rows. The counts equal the rows on
+/// the wire after every turn, and an unlimited client ends with the table.
+#[test]
+fn a_limit_changes_during_a_restart_with_mixed_pages() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let mut mixed_total = 0;
+    for start in 0..24 {
+        let (mut published, mut rx, mut wire) = restarted_after(1 + start % 16);
+        let manager = &mut published.manager;
+        let gid = manager.grouped_member_of(receiver(1)).unwrap();
+        let mut gained = u16::try_from(ROWS).unwrap();
+        let mut generation = 0;
+        let mut limited = false;
+        for turns in 0.. {
+            assert!(turns < 10_000, "no End-of-RIB");
+            if turns % 5 == start % 5 && turns < 60 {
+                let held: Vec<_> = wire.keys().copied().collect();
+                let new = prefixes(gained)[0];
+                gained += 1;
+                announce(
+                    manager,
+                    OTHER,
+                    vec![
+                        route(held[(turns * 7) % held.len()], OTHER, 200),
+                        route(new, OTHER, 100),
+                    ],
+                );
+            }
+            if turns % 11 == start % 11 && turns < 80 {
+                generation += 1;
+                limited = !limited;
+                let config = if limited {
+                    let cap = u32::try_from(wire.len() + (turns + start) % 30).unwrap();
+                    limit_config(&[(receiver(1), Some(cap), None)], &[])
+                } else {
+                    limit_config(&[], &[])
+                };
+                if prepare(manager, generation, config).is_ok() {
+                    apply(manager, generation, true).unwrap();
+                } else {
+                    limited = !limited;
+                }
+            }
+            let (mixed, end) = restart_turn(manager, &mut rx, &mut wire);
+            mixed_total += mixed;
+            if end {
+                break;
+            }
+        }
+        let rows = manager.group_ribs[&gid].table.iter().count();
+        if limited {
+            assert!(wire.len() <= rows);
+            continue;
+        }
+        for _ in 0..200 {
+            manager.resync_dirty_peers_bounded();
+            turn(manager);
+            receive(&mut rx, &mut wire);
+        }
+        let table = &manager.group_ribs[&gid].table;
+        let missing = table
+            .iter()
+            .filter(|row| !wire.contains_key(&row.prefix))
+            .count();
+        assert_eq!([missing, wire.len()], [0, rows], "start {start}");
+    }
+    assert_ne!(mixed_total, 0, "no page mixed held and new rows");
+}
+
 mod random;
