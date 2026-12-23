@@ -3072,6 +3072,69 @@ async fn a_rebind_follows_a_changed_admin_down_and_keeps_an_operator_toggle() {
     assert!(!h.mgr.peers[&swp1_key(2)].enabled, "operator disable kept");
 }
 
+/// An `admin_down` edit takes effect while the neighbor has no endpoint: a
+/// later clear neither revives the countdown nor lifts the latch.
+#[tokio::test(start_paused = true)]
+async fn an_unbound_neighbor_follows_each_admin_down_edit() {
+    let config = |line: &str| {
+        config_with(&port_stanza(
+            "swp1",
+            &format!("max_prefix_restart_seconds = 60\n{line}"),
+        ))
+    };
+    let down = "admin_down = true\n";
+    // `before` is configured when the prefix limit stops the neighbor. An
+    // operator had enabled the one configured down.
+    for (before, edits) in [("", [down, ""]), (down, ["", down])] {
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        h.reload(config(before)).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let key = swp1_key(2);
+        let session = h.mgr.peers[&key].session_id();
+        h.mgr
+            .install_max_prefix_latch(key.clone(), session, "max-prefix".into(), Some(60));
+        h.mgr.peers.get_mut(&key).unwrap().enabled = false;
+        h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+        h.reconcile().await;
+        assert!(!h.mgr.peers.contains_key(&key));
+        let remaining = |h: &Harness| {
+            h.mgr.unbound_interface_only_infos()[0].max_prefix_restart_remaining_millis
+        };
+        assert!(remaining(&h).is_some());
+        // A staged edit that rolls back leaves the countdown alone.
+        h.mgr.config_snapshot_staged = true;
+        h.reload(config(edits[0])).await;
+        h.mgr.config_snapshot_staged = false;
+        h.reload(config(before)).await;
+        assert!(remaining(&h).is_some());
+        for edit in edits {
+            h.reload(config(edit)).await;
+            assert!(!h.mgr.unbound_interface_only_infos()[0].enabled);
+        }
+        assert_eq!(remaining(&h), None);
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        let next = swp1_key(3);
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        assert!(!h.mgr.peers[&next].enabled, "no automatic restart");
+        assert!(h.mgr.max_prefix_latches.contains_key(&next));
+    }
+    // Without an incident, an operator's own disable survives both edits.
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    h.reload(config("")).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    h.mgr.disable_peer(swp1_key(2), None).await.unwrap();
+    h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+    h.reconcile().await;
+    for edit in [down, ""] {
+        h.reload(config(edit)).await;
+    }
+    h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+    h.bind("swp1", Some(endpoint(3, 7))).await;
+    assert!(!h.mgr.peers[&swp1_key(3)].enabled);
+}
+
 /// Configuring `admin_down` on a latched neighbor cancels its restart, as on
 /// a static neighbor: the latch stays, and only an enable lifts it.
 #[tokio::test(start_paused = true)]

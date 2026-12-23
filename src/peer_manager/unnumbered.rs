@@ -499,12 +499,29 @@ struct HeldState {
     /// keeps the operator's toggle only while this is unchanged, as
     /// `lifecycle::config_admin_enable` does for a static neighbor.
     config_admin_down: bool,
+    /// The `admin_down` last adopted, which can change more than once before
+    /// the next endpoint.
+    adopted_admin_down: bool,
     max_prefix_restart_seconds: Option<u32>,
     latch: Option<super::MaxPrefixLatch>,
     /// The neighbor's session-task crashes, latched or not, carried to its
     /// next endpoint like the max-prefix latch.
     crashes: Option<super::notifications::SessionCrashes>,
     counters: rustbgpd_transport::NeighborCounters,
+}
+
+impl HeldState {
+    /// Note an adopted `admin_down`. Setting it cancels the neighbor's
+    /// automatic restart, for good: clearing it later revives nothing.
+    fn follow_admin_down(&mut self, down: bool) {
+        if down
+            && !self.adopted_admin_down
+            && let Some(latch) = &mut self.latch
+        {
+            latch.deadline = None;
+        }
+        self.adopted_admin_down = down;
+    }
 }
 
 impl Unnumbered {
@@ -1654,7 +1671,7 @@ impl PeerManager {
                 None => self.remove_port(name).await,
                 Some(settings) => {
                     if let Some(settings) = settings {
-                        self.sync_interface_restart_policy(name, settings.2);
+                        self.sync_interface_restart_policy(name, settings.1.is_some(), settings.2);
                     }
                     self.rebind_reconfigured_port(name, settings.as_ref()).await;
                 }
@@ -1703,11 +1720,22 @@ impl PeerManager {
         }
     }
 
-    /// Duration edits take effect when configuration is adopted, even when
-    /// the next binding arrives much later.
-    fn sync_interface_restart_policy(&mut self, name: &str, restart_seconds: Option<u32>) {
+    /// Duration and `admin_down` edits take effect when configuration is
+    /// adopted, even when the next binding arrives much later.
+    fn sync_interface_restart_policy(
+        &mut self,
+        name: &str,
+        admin_down: bool,
+        restart_seconds: Option<u32>,
+    ) {
         let bound = self.port_mut(name).bound.clone();
         if let Some(key) = bound {
+            // The rebind that disables the peer may have to be retried.
+            if admin_down
+                && (self.peers.get(&key)).is_some_and(|managed| managed.admin_down.is_none())
+            {
+                self.invalidate_max_prefix_restart(&key);
+            }
             if self
                 .peers
                 .get(&key)
@@ -1719,6 +1747,7 @@ impl PeerManager {
                 }
             }
         } else if let Some(mut held) = self.port_mut(name).held.take() {
+            held.follow_admin_down(admin_down);
             if held.max_prefix_restart_seconds != restart_seconds {
                 if let Some(latch) = &mut held.latch {
                     let generation = self.allocate_max_prefix_latch_generation();
@@ -2372,12 +2401,12 @@ impl PeerManager {
             .peers
             .get(key)
             .is_some_and(|managed| managed.advertise_graceful_shutdown);
+        let config_admin_down =
+            (self.peers.get(key)).is_some_and(|managed| managed.admin_down.is_some());
         let held = HeldState {
             enabled: self.peers.get(key).is_none_or(|managed| managed.enabled),
-            config_admin_down: self
-                .peers
-                .get(key)
-                .is_some_and(|managed| managed.admin_down.is_some()),
+            config_admin_down,
+            adopted_admin_down: config_admin_down,
             max_prefix_restart_seconds: self
                 .peers
                 .get(key)
@@ -3160,7 +3189,7 @@ impl PeerManager {
         }
         // Carry the previous endpoint's state: a disable stays, and a latch
         // keeps the new peer down until its restart deadline or an enable.
-        let held = self.port_mut(name).held.take();
+        let mut held = self.port_mut(name).held.take();
         let graceful_shutdown = std::mem::take(&mut self.port_mut(name).graceful_shutdown);
         // A changed configured admin state takes effect; an unchanged one
         // keeps the operator's toggle. The max-prefix latch is separate.
@@ -3169,14 +3198,12 @@ impl PeerManager {
             Some(held) if held.config_admin_down == next_down => held.enabled,
             _ => !next_down,
         };
+        // An incident reported while the peer retired is still armed.
+        if let Some(held) = &mut held {
+            held.follow_admin_down(next_down);
+        }
         let mut carried_latch = false;
-        if let Some(held) = &held
-            && let Some(mut latch) = held.latch.clone()
-        {
-            // Configuring a neighbor down cancels its automatic restart.
-            if next_down && !held.config_admin_down {
-                latch.deadline = None;
-            }
+        if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
             self.max_prefix_latches.insert(key.clone(), latch);
             self.publish_max_prefix_latched_metric(&key, true);
             self.recompute_next_max_prefix_restart_deadline();
