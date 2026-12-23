@@ -134,7 +134,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_group_per_client_best_prefix(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
-        rib_out: &AdjRibOut,
+        rib_out: Option<&AdjRibOut>,
         prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         prefix: &Prefix,
@@ -2778,7 +2778,7 @@ impl RibManager {
     pub(in crate::manager) fn distribute_group_per_client_best_prefix_with_checkpoint(
         ribs: &HashMap<PeerId, AdjRibIn>,
         prefix_peers: &UnicastPrefixPeers,
-        rib_out: &AdjRibOut,
+        rib_out: Option<&AdjRibOut>,
         prior: &crate::adj_rib_out::PrefixLookup<'_>,
         peer_is_rr_client: &HashMap<PeerId, bool>,
         prefix: &Prefix,
@@ -2842,7 +2842,7 @@ impl RibManager {
         for candidate in candidates {
             if walk.consume(
                 candidate,
-                Some((rib_out, Some(prior))),
+                rib_out.map(|table| (table, Some(prior))),
                 prefix,
                 group_local_role,
                 export_pol,

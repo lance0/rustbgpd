@@ -17,7 +17,7 @@ use super::update_groups::{
     GroupRibOut, OptionalGroupRetirement, OptionalInventoryRetirement, RejectedBatchedInventory,
 };
 use super::{OutboundRouteUpdate, PeerId, RibManager};
-use crate::loc_rib::{REGISTRATION_PAGE_SIZE, RegistrationScanStatus};
+use crate::loc_rib::{RegistrationScanStatus, registration_page_rows};
 use crate::update::{DatasetSwap, RibUpdate};
 
 /// Build turns in one attempt on which a build that keeps something waiting
@@ -78,6 +78,8 @@ pub(super) struct FirstGroupBuild {
     policy: Option<Box<FirstGroupPolicy>>,
     pcb: Option<Box<pcb::FirstGroupPcb>>,
     table: GroupRibOut,
+    /// A canceled per-client-best reload table while its pages retire.
+    retiring: Option<Box<OptionalGroupRetirement>>,
     // Shares modified attributes across pages, as one synchronous build does.
     memo: ExportMemo,
 }
@@ -120,7 +122,7 @@ pub(super) fn page_memo(memo: &mut ExportMemo) -> &mut ExportMemo {
     // the per-route outcome scan and the drop at three pages; it never
     // triggers before the source bound for a reload policy. A per-client-best
     // poll adds at most one of each per candidate unit it spends.
-    if memo.len() > REGISTRATION_PAGE_SIZE || memo.outcomes() > 2 * REGISTRATION_PAGE_SIZE {
+    if memo.len() > registration_page_rows() || memo.outcomes() > 2 * registration_page_rows() {
         *memo = ExportMemo::default();
     }
     memo
@@ -159,7 +161,11 @@ struct FirstGroupPolicy {
 
 impl FirstGroupPolicy {
     fn start(chain: &PolicyChain, loc_rib: &mut crate::loc_rib::LocRib) -> Box<Self> {
-        loc_rib.track_displaced_registration_winners();
+        // Per-client best evaluates more than the winner, so its repairs
+        // count again, as the same UPDATE would after a one-turn reload.
+        if !loc_rib.tracks_registration_candidates() {
+            loc_rib.track_displaced_registration_winners();
+        }
         Box::new(Self {
             datasets: chain
                 .compiled()
@@ -332,6 +338,7 @@ impl RibManager {
             table,
             policy,
             pcb,
+            retiring: None,
             memo: ExportMemo::default(),
         }))
     }
@@ -406,6 +413,9 @@ impl RibManager {
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
             job.reload = Some(source);
+            // The staging kernel ranks whole prefixes under the reload policy;
+            // the founder's candidate pager cannot evaluate one.
+            job.pcb = None;
         } else {
             // Preserve the reason at admission. Only the terminal planner
             // knows whether this batch will actually build a missing table.
@@ -793,16 +803,16 @@ impl RibManager {
             .optional_destination_retirement
             .as_mut()
             .expect("optional retirement");
-        let mut budget = REGISTRATION_PAGE_SIZE;
+        let mut budget = registration_page_rows();
         while let Some(inventory) = retirement.inventories.last_mut() {
             if !inventory.retire_page(&mut budget) {
-                return REGISTRATION_PAGE_SIZE - budget;
+                return registration_page_rows() - budget;
             }
             retirement.inventories.pop();
         }
         if retirement.detached.is_empty() {
             if budget == 0 {
-                return REGISTRATION_PAGE_SIZE;
+                return registration_page_rows();
             }
             budget -= 1;
         }
@@ -811,17 +821,17 @@ impl RibManager {
                 budget -= 1;
             }
             if !table.withdrawn.is_empty() || !table.group.retire_page(&mut budget) {
-                return REGISTRATION_PAGE_SIZE - budget;
+                return registration_page_rows() - budget;
             }
             if table.interned_policy.is_some() {
                 if budget == 0 {
-                    return REGISTRATION_PAGE_SIZE;
+                    return registration_page_rows();
                 }
                 budget -= 1;
                 drop(table.interned_policy.take());
             }
             if budget == 0 {
-                return REGISTRATION_PAGE_SIZE;
+                return registration_page_rows();
             }
             budget -= 1;
             if let Some(batch_id) = table.source_batch {
@@ -833,12 +843,12 @@ impl RibManager {
             }
             retirement.detached.pop();
             if budget == 0 && !retirement.detached.is_empty() {
-                return REGISTRATION_PAGE_SIZE;
+                return registration_page_rows();
             }
         }
         self.optional_destination_retirement = None;
         self.clear_first_group_commit_frontier();
-        REGISTRATION_PAGE_SIZE - budget
+        registration_page_rows() - budget
     }
 
     pub(super) fn registration_waits_for_optional_destination(&self, peer: PeerId) -> bool {
@@ -1302,10 +1312,10 @@ impl RibManager {
         let Some(job) = self.first_group_build.as_ref() else {
             return;
         };
-        // A per-client-best rank holds candidate identities from candidate
-        // capture; a departing source's table is already detached, so keep
-        // those builds waiting for the ordinary path.
-        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.pcb.is_some() {
+        // A per-client-best build reads every candidate path; a departing
+        // source's table is already detached, so keep those builds waiting
+        // for the ordinary path.
+        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.table.per_client_best {
             return;
         }
         self.advance_first_group_build_inner(false);
@@ -1587,7 +1597,7 @@ impl RibManager {
             super::slice_timing::record_work("first_group_discovery", page.bucket_visits);
             super::slice_timing::record_work("first_group_repairs", page.repairs);
         }
-        debug_assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
+        debug_assert!(page.bucket_visits + page.repairs <= registration_page_rows());
         page
     }
 
@@ -1784,7 +1794,7 @@ impl RibManager {
         let mut budget = if job.pcb.is_some() {
             super::distribution::release_pcb::CANDIDATES_PER_POLL
         } else {
-            REGISTRATION_PAGE_SIZE
+            registration_page_rows()
         };
         if let Some(policy) = &mut job.policy {
             let count = budget.min(policy.retiring.len());
@@ -1800,6 +1810,14 @@ impl RibManager {
         }
         let retired = if let Some(pcb) = &mut job.pcb {
             pcb.retire(&mut job.table, budget)
+        } else if job.retiring.is_some() || job.table.per_client_best {
+            if job.retiring.is_none() {
+                let empty = job.table.empty_first_group_table();
+                let table = std::mem::replace(&mut job.table, empty);
+                job.retiring = Some(Box::new(OptionalGroupRetirement::with_refusal(table, None)));
+            }
+            let owner = job.retiring.as_mut().expect("just installed");
+            owner.retire_page(&mut budget)
         } else {
             job.table.retire_first_group_page(budget)
         };

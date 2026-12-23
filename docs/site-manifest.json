@@ -13,6 +13,7 @@
   "security.md": "docs/reference/security.md",
   "limitations.md": "docs/reference/limitations.md",
   "explain.md": "docs/how-to/explain.md",
+  "offline-import-check.md": "docs/how-to/offline-import-check.md",
   "ribdiff.md": "docs/how-to/ribdiff.md",
   "migrate-gobgp-grpc-clients.md": "docs/how-to/migrate-gobgp-grpc-clients.md",
   "ixp-evaluation.md": "docs/explanation/ixp-evaluation.md",

@@ -20,10 +20,18 @@
 //! `BEHIND_CLIENT_THREADS` the worker count. A failure is shrunk by deleting
 //! operations and printed with its configuration.
 //!
+//! [`small_pages`] runs the same harness with pages of eight routes.
+//!
 //! Not modeled: graceful restart, ORF, BGP-LS, received Add-Path and
-//! next-hop resolution. The tables are too small for paged replays, paged
-//! resyncs and paged refreshes, so those run in one turn here. A client under an outbound limit may keep any
+//! next-hop resolution. A client under an outbound limit may keep any
 //! allowed prefixes, so only their number and values are checked.
+//!
+//! The RIB sends a table in pages only from 1,025 routes. One history in
+//! [`PAGED_EVERY`] therefore adds a source of [`FILLER`] routes that never
+//! change, and starts one of the four paged sends ([`PAGED_SENDS`]) before it
+//! changes other routes. In the rest every table goes out in one turn.
+
+use std::collections::VecDeque;
 
 use rustbgpd_policy::{
     NeighborSetMatch, Policy, PolicyAction, PolicyChain, RouteModifications, sets::PrefixSetEntry,
@@ -37,6 +45,9 @@ use crate::update::{
     PeerExportPolicyReplacement,
 };
 
+mod restart_histories;
+mod small_pages;
+
 const RS_ASN: u32 = 65_000;
 /// Peers `0..CLIENTS` are the clients; the last two only supply routes.
 const CLIENTS: usize = 4;
@@ -49,7 +60,20 @@ const QUIET_ROUNDS: usize = 3;
 const MAX_ROUNDS: usize = 256;
 /// Several of these fail when a forced refresh or a regroup drops the
 /// withdrawals of routes that RFC 7947 control hides.
-const DEFAULT_SEEDS: u64 = 600;
+const DEFAULT_SEEDS: u64 = 500;
+const PAGED_EVERY: u64 = 6;
+/// More than one page, and enough for the threshold of the paged sends.
+const FILLER: u16 = 1100;
+/// The peer that supplies them.
+const FILLER_PEER: usize = PEERS;
+/// The work counters of a paged initial replay, forced refresh and dirty
+/// resync of a group member, and of an Add-Path client's paged first table.
+const PAGED_SENDS: [&str; 4] = [
+    "paged_initial_replays",
+    "paged_forced_refreshes",
+    "paged_dirty_resyncs",
+    "paged_first_tables",
+];
 
 /// splitmix64.
 struct Rng(u64);
@@ -126,7 +150,7 @@ impl Fam {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "each flag is an independent input of the registration"
@@ -138,11 +162,16 @@ struct Client {
     /// Zero sends one path.
     add_path: u32,
     enhanced: bool,
-    /// Bit set of [`Fam::ALL`]; IPv4 unicast is always on.
+    /// Bit set of [`Fam::ALL`] it negotiated; IPv4 unicast is always on.
     families: u8,
+    /// IPv6 unicast is negotiated but not sent until [`Op::Unlock`].
+    withheld: bool,
+    /// Routes are ranked by the cost from one node of the topology.
+    orr: bool,
     policy: u8,
     limit: u8,
     conditional: bool,
+    role: Option<rustbgpd_wire::BgpRole>,
 }
 
 impl Client {
@@ -160,13 +189,16 @@ impl Client {
 struct Config {
     clients: [Client; CLIENTS],
     ibgp: bool,
+    small_pages: bool,
     /// Bytes for records of what a behind client holds; `None` is the
     /// daemon's own limit.
     proof_limit: Option<usize>,
     /// Table size from which first group builds and registrations are paced;
-    /// `None` keeps the daemon's own thresholds. A replay of a joined member
-    /// needs more than 1,024 rows, which these tables never have.
+    /// `None` keeps the daemon's own thresholds. The paged sends also need
+    /// more than 1,024 routes, whatever this says.
     paced_from: Option<usize>,
+    /// Whether [`FILLER_PEER`] supplies its routes.
+    filler: bool,
     credit: Option<usize>,
     settle_ms: u64,
 }
@@ -199,8 +231,13 @@ enum Op {
     Reload(u8),
     Slow(usize, bool),
     Condition(bool),
+    /// A reload supplies the next hop for withheld IPv6 routes.
+    Unlock(usize),
+    /// The cost to the first of the two sources: near or far.
+    Topology(bool),
     Attach(usize, bool),
     Limit(usize, u8),
+    Paged(small_pages::Op),
 }
 
 fn addr(peer: usize) -> Ipv4Addr {
@@ -231,6 +268,12 @@ fn condition() -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 251), 32)
 }
 
+/// The node of the topology that ranks routes for a client with `orr`.
+fn vantage() -> IpAddr {
+    use crate::orr::fixtures::{A, X};
+    IpAddr::V4(Ipv4Addr::new(10, 0, A, X))
+}
+
 fn range((first, count): (u8, u8), keys: u8) -> impl Iterator<Item = u8> {
     (0..count.min(keys)).map(move |n| (first + n) % keys)
 }
@@ -252,6 +295,9 @@ fn attributes(config: &Config, peer: usize, (pref, hide): Body) -> Vec<PathAttri
         .filter(|bit| hide & (1 << bit) != 0)
         .map(|bit| if bit == CLIENTS { RS_ASN } else { asn(bit) })
         .collect();
+    if hide & small_pages::ONLY_TO_CUSTOMER != 0 {
+        attributes.push(PathAttribute::OnlyToCustomer(asn(peer)));
+    }
     if !hidden.is_empty() {
         attributes.push(PathAttribute::Communities(hidden));
     }
@@ -426,6 +472,7 @@ fn policy(variant: u8) -> Option<PolicyChain> {
             }),
             PolicyAction::Deny,
         ),
+        small_pages::LISTED => Some(small_pages::listed_chain()),
         // Depends on the client, so it cannot share a group.
         _ => {
             let mut statement = deny_statement(v4(0));
@@ -480,6 +527,22 @@ struct Link {
     session_id: u64,
     enhanced: bool,
     held: Table,
+    /// The families whose End-of-RIB has not arrived.
+    joining: BTreeSet<Fam>,
+    /// Every filler route is due before IPv4's End-of-RIB: no policy or limit
+    /// kept one back.
+    filler_due: bool,
+    /// The most IPv4 prefixes it may hold. Amid its first table the client can
+    /// grow past a new limit before that is active. The RIB then holds back
+    /// further prefixes: the allowance is what the client had, less every
+    /// withdrawal, down to the limit.
+    allowance: usize,
+    /// The outbound limit, or `usize::MAX`.
+    limit: usize,
+    /// New limits, each with the envelopes that were unread when it came.
+    new_limits: VecDeque<(usize, usize)>,
+    /// It held more than a new limit once.
+    outgrown: bool,
     /// Keys an open RFC 7313 refresh window has not replaced yet.
     unreplaced: BTreeMap<Fam, BTreeSet<Key>>,
 }
@@ -499,14 +562,20 @@ fn rows(update: &OutboundRouteUpdate) -> (Vec<Key>, Vec<(Key, String)>) {
         .map(|&(prefix, path_id)| unicast_key(prefix, path_id))
         .collect();
     let mut announced = Vec::new();
+    // Most rows share the attributes of the row before.
+    let mut last: Option<(&Arc<AttrSet>, String)> = None;
     for (i, row) in update.announce.iter().enumerate() {
         if update.announces(i) {
             let next_hop = update.next_hop_override.get(i).cloned().flatten();
-            let attributes = row.attributes.to_vec();
+            let attributes = match last.take() {
+                Some((set, text)) if *set == row.attributes => text,
+                _ => format!("{:?}", row.attributes.to_vec()),
+            };
             announced.push((
                 unicast_key(row.prefix, row.path_id),
-                format!("{} {} {attributes:?} {next_hop:?}", row.peer, row.next_hop),
+                format!("{} {} {attributes} {next_hop:?}", row.peer, row.next_hop),
             ));
+            last = Some((&row.attributes, attributes));
         }
     }
     macro_rules! family {
@@ -604,18 +673,82 @@ impl Link {
         for key in &withdrawn {
             self.held.remove(key);
         }
+        self.lower_allowance();
         for (key, value) in announced {
             if let Some(keys) = self.unreplaced.get_mut(&key.0) {
                 keys.remove(&key);
             }
             self.held.insert(key, value);
         }
+        let count = self.ipv4_prefixes();
+        if count > self.allowance {
+            let (limit, allowance) = (self.limit, self.allowance);
+            return Err(format!(
+                "limit: {count} prefixes, {allowance} allowed under {limit}"
+            ));
+        }
+        for &family in &update.end_of_rib {
+            let joined = self.joining.remove(&Fam::of(family));
+            if joined && family == Fam::V4.afi_safi() && self.filler_due {
+                let filler = |key: &&Key| {
+                    key.0 == Fam::V4 && key.1.starts_with("10.2") && !key.1.starts_with("10.200.")
+                };
+                let held = self.held.keys().filter(filler).count();
+                if held != usize::from(FILLER) {
+                    return Err(format!("order: End-of-RIB behind {held} filler routes"));
+                }
+            }
+        }
         for fam in self.marked(update, RouteRefreshSubtype::EoRR) {
             for key in self.unreplaced.remove(&fam).unwrap_or_default() {
                 self.held.remove(&key);
             }
         }
+        self.lower_allowance();
+        for (unread, _) in &mut self.new_limits {
+            *unread -= 1;
+        }
+        self.start_limits();
         Ok(())
+    }
+
+    /// Distinct IPv4 prefixes, counted only for a client under a limit.
+    fn ipv4_prefixes(&self) -> usize {
+        if self.allowance == usize::MAX {
+            return 0;
+        }
+        let keys = self.held.keys().filter(|key| key.0 == Fam::V4);
+        keys.map(|key| &key.1).collect::<BTreeSet<_>>().len()
+    }
+
+    fn lower_allowance(&mut self) {
+        if self.allowance > self.limit {
+            self.allowance = self.ipv4_prefixes().clamp(self.limit, self.allowance);
+        }
+    }
+
+    /// `limit` counts from behind the `unread` envelopes.
+    fn set_limit(&mut self, unread: usize, limit: u8) {
+        self.new_limits.push_back((unread, most(limit)));
+        self.start_limits();
+    }
+
+    fn start_limits(&mut self) {
+        while let Some((_, limit)) = self.new_limits.pop_front_if(|(unread, _)| *unread == 0) {
+            self.limit = limit;
+            // Count under any limit: the client may have had none so far.
+            self.allowance = 0;
+            self.allowance = self.ipv4_prefixes().max(limit);
+            self.outgrown |= self.allowance > limit;
+        }
+    }
+}
+
+/// Zero is no limit.
+fn most(limit: u8) -> usize {
+    match limit {
+        0 => usize::MAX,
+        limit => usize::from(limit),
     }
 }
 
@@ -646,17 +779,24 @@ struct Harness {
     actor: tokio::task::JoinHandle<()>,
     sessions: Vec<Option<Link>>,
     next_session: u64,
-    routes: [BTreeMap<(Fam, u8), Body>; PEERS],
+    routes: [BTreeMap<(Fam, u8), Body>; PEERS + 1],
     policies: [u8; CLIENTS],
     limits: [u8; CLIENTS],
     attached: [bool; CLIENTS],
+    withheld: [bool; CLIENTS],
     condition: bool,
     txn: u64,
+    /// Sources whose session ended with their routes retained.
+    restarted: BTreeSet<usize>,
     reload: Option<Reload>,
     /// The final sessions have room for everything.
     unbounded: bool,
     /// Operations on a client that was behind.
     behind: usize,
+    /// Operations on a client whose table was going out in pages.
+    paging: usize,
+    /// Ended sessions that held more than a new outbound limit.
+    outgrown: usize,
 }
 
 impl Harness {
@@ -675,25 +815,36 @@ impl Harness {
             manager.initial_dump_defer_min_routes = rows;
             manager.initial_member_replays.min_routes = Some(rows);
         }
+        if config.small_pages {
+            small_pages::prepare(&mut manager);
+        }
         let actor = tokio::spawn(manager.run());
         let mut harness = Self {
             config,
             tx,
             actor,
-            sessions: (0..PEERS).map(|_| None).collect(),
+            sessions: (0..=FILLER_PEER).map(|_| None).collect(),
             next_session: 1,
             routes: Default::default(),
             policies: config.clients.map(|client| client.policy),
             limits: config.clients.map(|client| client.limit),
             attached: config.clients.map(|client| client.conditional),
+            withheld: config.clients.map(|client| client.withheld),
             condition: false,
             txn: 0,
+            restarted: BTreeSet::new(),
             reload: None,
             unbounded: false,
             behind: 0,
+            paging: 0,
+            outgrown: 0,
         };
-        harness.install_limits().await;
+        harness.install_limits(None).await.expect("no session yet");
         harness.install_conditions().await;
+        if config.filler {
+            harness.up(FILLER_PEER).await;
+            harness.fill().await;
+        }
         for peer in (0..PEERS).rev() {
             harness.up(peer).await;
         }
@@ -711,6 +862,11 @@ impl Harness {
     }
 
     async fn sync(&self) {
+        // Any query will do. This one costs a copy of every route.
+        if self.config.filler {
+            self.dirty(0).await;
+            return;
+        }
         self.ask(|reply| RibUpdate::QueryBestRoutes {
             deadline: full_snapshot_query_deadline(),
             reply,
@@ -718,9 +874,11 @@ impl Harness {
         .await;
     }
 
-    /// Whether the RIB accepted the limits; it refuses to go below a
-    /// client's usage.
-    async fn install_limits(&mut self) -> bool {
+    /// Install the limits, of which `client` has a new one. Returns whether
+    /// the RIB accepted them; it refuses to go below a client's usage. The
+    /// daemon saves its configuration ahead of the activation, so more of a
+    /// table can go out in between.
+    async fn install_limits(&mut self, client: Option<usize>) -> Result<bool, String> {
         self.txn += 1;
         let txn = self.txn;
         let limited = (0..CLIENTS).filter(|&client| self.limits[client] != 0);
@@ -739,16 +897,38 @@ impl Harness {
             .ask(|reply| RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply })
             .await;
         if prepared.is_err() {
-            return false;
+            return Ok(false);
         }
-        self.ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
-            txn,
-            activate: true,
-            reply,
-        })
-        .await
-        .expect("a prepared edit applies");
-        true
+        if let Some(client) = client {
+            for _ in 0..4 {
+                let Some(session) = &mut self.sessions[client] else {
+                    break;
+                };
+                if !session.joining.contains(&Fam::V4) {
+                    break;
+                }
+                session.read(Some(1))?;
+                self.tick().await?;
+            }
+        }
+        let applied = self
+            .ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
+                txn,
+                activate: true,
+                reply,
+            })
+            .await;
+        if applied.is_err() {
+            return Ok(false);
+        }
+        if let Some(client) = client
+            && let Some(session) = &mut self.sessions[client]
+        {
+            // The RIB may send a page between any count ahead of the
+            // activation and the activation itself.
+            session.set_limit(session.rx.len(), self.limits[client]);
+        }
+        Ok(true)
     }
 
     async fn install_conditions(&self) {
@@ -765,6 +945,7 @@ impl Harness {
     async fn down(&mut self, peer: usize) {
         // The dying session discards its queue.
         if let Some(session) = self.sessions[peer].take() {
+            self.outgrown += usize::from(session.outgrown);
             self.send(RibUpdate::PeerDown {
                 peer: id(peer),
                 session_id: session.session_id,
@@ -773,8 +954,10 @@ impl Harness {
         }
     }
 
+    #[expect(clippy::too_many_lines, reason = "one linear registration")]
     async fn up(&mut self, peer: usize) {
         self.down(peer).await;
+        self.restarted.remove(&peer);
         let session_id = self.next_session;
         self.next_session += 1;
         let client = self.config.clients.get(peer).copied();
@@ -784,6 +967,8 @@ impl Harness {
             Some(client) if !self.unbounded => client.capacity,
             _ => 4096,
         };
+        let withheld = client.is_some() && self.withheld[peer] && families.contains(&Fam::V6);
+        let sendable = families.iter().filter(|&&fam| !withheld || fam != Fam::V6);
         let (tx, rx) = mpsc::channel(capacity);
         let mut up = lifecycle::test_peer_up(id(peer), session_id, tx);
         let RibUpdate::PeerUp {
@@ -795,6 +980,7 @@ impl Harness {
             route_reflector_client,
             per_client_best,
             add_path_send_families,
+            orr_vantage,
             ..
         } = &mut up
         else {
@@ -802,22 +988,27 @@ impl Harness {
         };
         *peer_asn = if self.config.ibgp { RS_ASN } else { asn(peer) };
         *peer_router_id = addr(peer);
-        *sendable_families = families.iter().map(|fam| fam.afi_safi()).collect();
+        *sendable_families = sendable.clone().map(|fam| fam.afi_safi()).collect();
         *is_ebgp = !self.config.ibgp;
         *route_reflector_client = self.config.ibgp;
         if let Some(client) = client {
             *export_policy = policy(self.policies[peer]);
             *per_client_best = client.per_client_best;
+            *orr_vantage = client.orr.then(vantage);
             if client.add_path != 0 {
-                let unicast = families
-                    .iter()
-                    .filter(|fam| matches!(fam, Fam::V4 | Fam::V6));
+                let unicast = sendable.filter(|fam| matches!(fam, Fam::V4 | Fam::V6));
                 *add_path_send_families =
                     add_path_limits(unicast.map(|fam| fam.afi_safi()), client.add_path);
             }
         }
         for mut update in reconnect_registration(id(peer), session_id, up) {
+            if self.config.small_pages && client.is_none() {
+                small_pages::keep_routes_across_a_restart(&mut update);
+            }
             match &mut update {
+                RibUpdate::SetPeerExportContext { local_role, .. } => {
+                    *local_role = client.and_then(|client| client.role);
+                }
                 RibUpdate::SetPeerRsControl { rs_control_asn, .. } => {
                     *rs_control_asn = client.is_some_and(|client| client.rs).then_some(RS_ASN);
                 }
@@ -825,15 +1016,28 @@ impl Harness {
                     peer_enhanced_refresh,
                     ..
                 } => *peer_enhanced_refresh = enhanced,
+                RibUpdate::SetPeerWithheldFamilies { families, .. } if !withheld => {
+                    families.clear();
+                }
                 _ => {}
             }
             self.send(update).await;
         }
+        let limit = client.map_or(usize::MAX, |_| most(self.limits[peer]));
         self.sessions[peer] = Some(Link {
             rx,
             session_id,
             enhanced,
             held: Table::new(),
+            joining: families.iter().copied().collect(),
+            filler_due: client.is_some()
+                && self.config.filler
+                && self.policies[peer] != 1
+                && self.limits[peer] == 0,
+            allowance: limit,
+            limit,
+            new_limits: VecDeque::new(),
+            outgrown: false,
             unreplaced: BTreeMap::new(),
         });
         let mut tables = BTreeMap::<Fam, Vec<(u8, Body)>>::new();
@@ -857,6 +1061,59 @@ impl Harness {
         if peer == PEERS - 1 {
             self.set_condition(self.condition).await;
         }
+    }
+
+    async fn fill(&self) {
+        let source = addr(FILLER_PEER);
+        let attributes = AttrSet::new(attributes(&self.config, FILLER_PEER, (0, 0)));
+        let rows = (0..FILLER).map(|index| {
+            let [high, low] = index.to_be_bytes();
+            let prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 201 + high, low, 0), 24);
+            let mut row = make_route_with_lp(prefix, source, 100);
+            row.attributes = attributes.clone();
+            row
+        });
+        let session = self.sessions[FILLER_PEER].as_ref().expect("the filler");
+        self.send(lifecycle::test_session_routes_received(
+            id(FILLER_PEER),
+            session.session_id,
+            rows.collect(),
+        ))
+        .await;
+        self.topology(true).await;
+        self.sync().await;
+    }
+
+    /// Links from the vantage to each source: one of cost 10 to the second,
+    /// and a cheaper or a dearer one to the first.
+    async fn topology(&self, near: bool) {
+        use crate::orr::fixtures::{A, X, Y, link_route, v4_interface, v4_neighbor};
+        let Some(session) = &self.sessions[FILLER_PEER] else {
+            return;
+        };
+        let links = [
+            (X, CLIENTS, if near { 1 } else { 100 }),
+            (Y, CLIENTS + 1, 10),
+        ];
+        self.send(RibUpdate::BgpLsRoutesReceived {
+            session_id: session.session_id,
+            peer: id(FILLER_PEER),
+            announced: links
+                .map(|(remote, source, cost)| {
+                    let interface = v4_interface(Ipv4Addr::new(10, 0, A, remote));
+                    let neighbor = v4_neighbor(addr(source));
+                    link_route(
+                        addr(FILLER_PEER),
+                        A,
+                        remote,
+                        Some(cost),
+                        &[interface, neighbor],
+                    )
+                })
+                .into(),
+            withdrawn: vec![],
+        })
+        .await;
     }
 
     /// The last source supplies the condition's prefix.
@@ -950,12 +1207,16 @@ impl Harness {
         | Op::Policy(client, _)
         | Op::Slow(client, _)
         | Op::Attach(client, _)
+        | Op::Unlock(client)
         | Op::Limit(client, _) = *op
         {
             if self.sessions[client].is_none() {
                 return Ok(());
             }
             self.behind += usize::from(self.dirty(client).await);
+            if self.config.filler {
+                self.paging += usize::from(self.owed(client).await.paged);
+            }
         }
         match *op {
             Op::Update {
@@ -977,6 +1238,7 @@ impl Harness {
                 self.tick().await?;
             }
             Op::Sync => self.sync().await,
+            Op::Paged(op) => self.apply_paged(op).await,
             Op::Refresh(client) => {
                 let _ = self
                     .ask(|reply| RibUpdate::RefreshPeerOutbound {
@@ -1003,6 +1265,7 @@ impl Harness {
             Op::Policy(client, variant) => {
                 self.finish_reload().await;
                 self.policies[client] = variant;
+                self.hide_filler(client, variant == 1);
                 let replaced = self
                     .ask(|reply| RibUpdate::ReplacePeerExportPolicy {
                         peer: id(client),
@@ -1026,6 +1289,9 @@ impl Harness {
                     .collect();
                 if live.is_empty() {
                     return Ok(());
+                }
+                for client in 0..CLIENTS {
+                    self.hide_filler(client, variant == 1);
                 }
                 let replacements = replacements(&live, variant);
                 let pending = self
@@ -1055,6 +1321,24 @@ impl Harness {
                 .await;
             }
             Op::Condition(present) => self.set_condition(present).await,
+            Op::Unlock(client) => {
+                let config = self.config.clients[client];
+                if config.families().contains(&Fam::V6)
+                    && std::mem::take(&mut self.withheld[client])
+                {
+                    let session = self.sessions[client].as_mut().expect("a live client");
+                    session.joining.insert(Fam::V6);
+                    let session_id = session.session_id;
+                    self.send(RibUpdate::PeerFamilySendable {
+                        peer: id(client),
+                        session_id,
+                        family: Fam::V6.afi_safi(),
+                        add_path_send_limit: (config.add_path != 0).then_some(config.add_path),
+                    })
+                    .await;
+                }
+            }
+            Op::Topology(near) => self.topology(near).await,
             Op::Attach(client, attached) => {
                 self.finish_reload().await;
                 self.attached[client] = attached;
@@ -1063,12 +1347,19 @@ impl Harness {
             Op::Limit(client, limit) => {
                 self.finish_reload().await;
                 let previous = std::mem::replace(&mut self.limits[client], limit);
-                if !self.install_limits().await {
+                self.hide_filler(client, true);
+                if !self.install_limits(Some(client)).await? {
                     self.limits[client] = previous;
                 }
             }
         }
         Ok(())
+    }
+
+    fn hide_filler(&mut self, client: usize, hidden: bool) {
+        if let Some(session) = &mut self.sessions[client] {
+            session.filler_due &= !hidden;
+        }
     }
 
     async fn dirty(&self, peer: usize) -> bool {
@@ -1079,9 +1370,21 @@ impl Harness {
         .await
     }
 
+    async fn owed(&self, peer: usize) -> crate::update::OutboundOwed {
+        self.ask(|reply| RibUpdate::TestQueryPeerOutboundOwed {
+            peer: id(peer),
+            reply,
+        })
+        .await
+    }
+
     /// Pass one resync interval. The sources always keep up.
     async fn tick(&mut self) -> Result<(), String> {
         tokio::time::advance(TICK).await;
+        if self.config.small_pages {
+            // One page goes out on each turn of the actor.
+            small_pages::turns(200).await;
+        }
         self.sync().await;
         self.sync().await;
         for source in self.sessions[CLIENTS..].iter_mut().flatten() {
@@ -1090,20 +1393,21 @@ impl Harness {
         Ok(())
     }
 
-    /// Whether the RIB owes no live client anything.
+    /// Whether every live client has its whole table and the RIB owes it
+    /// nothing. A registration that waits its turn does not show as owed.
     async fn clean(&self) -> bool {
-        let live = (0..CLIENTS).filter(|&client| self.sessions[client].is_some());
-        for client in live {
-            let owed = self
-                .ask(|reply| RibUpdate::TestQueryPeerOutboundOwed {
-                    peer: id(client),
-                    reply,
-                })
-                .await;
+        for (client, session) in self.sessions[..CLIENTS].iter().enumerate() {
+            let Some(session) = session else { continue };
+            if !session.joining.is_empty() {
+                return false;
+            }
+            let owed = self.owed(client).await;
             if self.dirty(client).await
+                || owed.paged
                 || owed.resync
                 || owed.live_operation
                 || !owed.refresh.is_empty()
+                || !owed.end_of_rib.is_empty()
                 || !owed.owed.is_empty()
             {
                 return false;
@@ -1130,10 +1434,25 @@ impl Harness {
                 return Ok(());
             }
         }
-        Err(format!("liveness: not quiet after {MAX_ROUNDS} rounds"))
+        let mut left = Vec::new();
+        for (client, session) in self.sessions[..CLIENTS].iter().enumerate() {
+            let Some(session) = session else { continue };
+            let (joining, owed) = (&session.joining, self.owed(client).await);
+            let dirty = self.dirty(client).await;
+            left.push(format!(
+                "client {client}: dirty {dirty}, joining {joining:?}, {owed:?}"
+            ));
+        }
+        Err(format!(
+            "liveness: not quiet after {MAX_ROUNDS} rounds\n{}",
+            left.join("\n")
+        ))
     }
 
     async fn check(&mut self) -> Result<(), String> {
+        for source in std::mem::take(&mut self.restarted) {
+            self.up(source).await;
+        }
         self.settle().await?;
         let limits = std::mem::take(&mut self.limits);
         let mut held = Vec::new();
@@ -1142,29 +1461,39 @@ impl Harness {
             if !session.unreplaced.is_empty() {
                 return Err(format!("window: client {client}'s refresh never ended"));
             }
-            held.push((client, session.held.clone()));
+            held.push((client, session.held.clone(), session.allowance));
         }
         // Every client gets a new session, on groups built again.
         for client in 0..CLIENTS {
             self.down(client).await;
         }
-        assert!(self.install_limits().await, "no client is left to refuse");
+        let removed = self.install_limits(None).await?;
+        assert!(removed, "no client is left to refuse");
         self.unbounded = true;
-        for &(client, _) in &held {
+        for &(client, ..) in &held {
             self.up(client).await;
         }
         self.settle().await?;
-        for (client, held) in &held {
+        for (client, held, allowance) in &held {
             let fresh = self.sessions[*client].as_ref().expect("reconnected");
-            compare(held, &fresh.held, usize::from(limits[*client]))
+            compare(held, &fresh.held, usize::from(limits[*client]), *allowance)
                 .map_err(|(kind, what)| format!("{kind}: client {client} {what}"))?;
         }
         Ok(())
     }
 }
 
-/// Zero is no limit on the IPv4 prefixes.
-fn compare(held: &Table, fresh: &Table, limit: usize) -> Result<(), (&'static str, String)> {
+/// Zero is no limit on the IPv4 prefixes. `allowance` is that of
+/// [`Link::allowance`].
+fn compare(
+    held: &Table,
+    fresh: &Table,
+    limit: usize,
+    allowance: usize,
+) -> Result<(), (&'static str, String)> {
+    if limit == 0 && held == fresh {
+        return Ok(());
+    }
     let (held, fresh) = (paths(held), paths(fresh));
     for (key, value) in &held {
         match fresh.get(key) {
@@ -1184,7 +1513,7 @@ fn compare(held: &Table, fresh: &Table, limit: usize) -> Result<(), (&'static st
         table.keys().filter(|key| key.0 == Fam::V4).count()
     };
     let (count, want) = (count(&held), count(&fresh).min(limit));
-    if limit != 0 && count != want {
+    if limit != 0 && (count < want || count > allowance) {
         return Err(("limit", format!("has {count} prefixes, not {want}")));
     }
     Ok(())
@@ -1210,8 +1539,11 @@ fn random_client(rng: &mut Rng) -> Client {
         enhanced: rng.one_in(2),
         families: if rng.one_in(2) { 1 } else { 1 | rng.byte(128) },
         policy: rng.pick(&[0, 0, 0, 0, 0, 1, 2, 3, 4, 5]),
+        withheld: false,
+        orr: false,
         limit: rng.pick(&[0, 0, 0, 0, 0, 0, 10, 50]),
         conditional: rng.one_in(8),
+        role: None,
     }
 }
 
@@ -1234,10 +1566,46 @@ fn random_config(rng: &mut Rng) -> Config {
     Config {
         clients,
         ibgp,
+        small_pages: false,
         proof_limit: rng.pick(&[None, None, Some(0), Some(0), Some(0), Some(0), Some(8192)]),
         paced_from: rng.pick(&[None, Some(1), Some(1), Some(32)]),
         credit: rng.pick(&[None, None, Some(16)]),
         settle_ms: rng.pick(&[0, 2500]),
+        filler: false,
+    }
+}
+
+/// Let `victim`'s table go out in pages: by a paged send of `send`'s kind if
+/// nothing else of the configuration rules it out.
+fn paged_config(rng: &mut Rng, config: &mut Config, victim: usize, send: usize) {
+    config.filler = true;
+    config.paced_from = Some(1);
+    config.proof_limit = rng.pick(&[None, None, None, None, None, Some(65_536)]);
+    config.credit = rng.pick(&[None, None, Some(256)]);
+    for client in &mut config.clients {
+        client.capacity = rng.pick(&[1, 1, 2]);
+        if !rng.one_in(4) {
+            client.families &= 0b11;
+        }
+    }
+    let client = &mut config.clients[victim];
+    client.limit = 0;
+    client.conditional = false;
+    client.policy = rng.pick(&[0, 0, 2, 3, 4]);
+    if PAGED_SENDS[send] == "paged_first_tables" {
+        client.add_path = rng.pick(&[2, 8]);
+        client.per_client_best = false;
+        client.orr = rng.one_in(2);
+        if rng.one_in(2) {
+            client.families |= 0b10;
+            client.withheld = true;
+        }
+    } else {
+        client.add_path = 0;
+        client.families &= 0b11;
+        if client.per_client_best {
+            client.policy = 0;
+        }
     }
 }
 
@@ -1292,6 +1660,8 @@ fn random_event(rng: &mut Rng, config: &Config, client: usize) -> Op {
         5..=8 => Op::Policy(client, rng.byte(POLICIES)),
         9 => Op::Reload(rng.byte(POLICIES)),
         10..=11 => Op::Slow(client, !rng.one_in(3)),
+        12 if config.clients[client].withheld => Op::Unlock(client),
+        12 if config.clients[client].orr => Op::Topology(rng.one_in(2)),
         12 => Op::Condition(rng.one_in(2)),
         13 => Op::Attach(client, rng.one_in(2)),
         _ => Op::Limit(client, rng.pick(&[0, 5, 20, 40, 80])),
@@ -1318,8 +1688,8 @@ fn random_op(rng: &mut Rng, config: &Config, aim: Aim) -> Op {
     }
 }
 
-/// Fill the victim's queue, change routes behind it, then let events act.
-fn staged_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
+/// Fill the victim's queue.
+fn fill_queue(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
     let mut ops = Vec::new();
     let peer = rng.pick(&[CLIENTS, CLIENTS + 1]);
     let first = rng.byte(PREFIXES);
@@ -1334,6 +1704,12 @@ fn staged_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
         });
         ops.push(Op::Sync);
     }
+    ops
+}
+
+/// Change routes behind the victim, then let events act.
+fn behind_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
+    let mut ops = Vec::new();
     for _ in 0..=rng.below(3) {
         let source = rng.pick(&[CLIENTS, CLIENTS + 1]);
         ops.push(match rng.below(6) {
@@ -1364,10 +1740,73 @@ fn staged_ops(rng: &mut Rng, config: &Config, aim: Aim) -> Vec<Op> {
     ops
 }
 
+/// Start one paged send to the victim and act on it between its pages.
+fn paged_ops(rng: &mut Rng, config: &Config, aim: Aim, send: usize) -> Vec<Op> {
+    let client = config.clients[aim.victim];
+    let mut ops = Vec::new();
+    if client.withheld {
+        // Routes that the client gets once it is sent IPv6.
+        ops.push(Op::Update {
+            peer: CLIENTS,
+            fam: Fam::V6,
+            announce: (0, FEW),
+            body: (0, 0),
+            withdraw: (0, 0),
+        });
+    }
+    ops.extend(match PAGED_SENDS[send] {
+        "paged_forced_refreshes" => vec![Op::Refresh(aim.victim)],
+        "paged_dirty_resyncs" => {
+            let mut ops = fill_queue(rng, config, aim);
+            ops.push(Op::Read(aim.victim, None));
+            ops.push(Op::Tick);
+            ops
+        }
+        _ => {
+            let mut ops = vec![Op::Up(aim.victim)];
+            // A limit that the table outgrows before it is active.
+            if !client.withheld && rng.one_in(4) {
+                ops.push(Op::Limit(aim.victim, rng.pick(&[5, 20])));
+            }
+            // The registration takes a few turns. Then the table starts, and
+            // the full queue keeps it open.
+            if !rng.one_in(4) {
+                ops.extend(std::iter::repeat_n(Op::Tick, 6));
+            }
+            ops
+        }
+    });
+    if client.withheld {
+        ops.push(Op::Unlock(aim.victim));
+    }
+    if client.orr {
+        for change in 0..rng.below(12) {
+            ops.push(Op::Topology(change % 2 == 1));
+            ops.push(Op::Tick);
+            ops.push(Op::Read(aim.victim, rng.pick(&[None, Some(1)])));
+        }
+    }
+    for _ in 0..=rng.below(2) {
+        // The first page is queued, and the next one waits for room.
+        if !rng.one_in(4) {
+            ops.push(Op::Sync);
+        }
+        ops.extend(behind_ops(rng, config, aim));
+        ops.push(Op::Read(aim.victim, Some(1)));
+    }
+    ops
+}
+
 fn history(seed: u64) -> (Config, Vec<Op>) {
     let mut rng = Rng(seed);
-    let config = random_config(&mut rng);
+    let mut config = random_config(&mut rng);
     let victim = rng.index(CLIENTS);
+    let paged = seed
+        .is_multiple_of(PAGED_EVERY)
+        .then(|| rng.index(PAGED_SENDS.len()));
+    if let Some(send) = paged {
+        paged_config(&mut rng, &mut config, victim, send);
+    }
     let fam = if rng.one_in(2) {
         rng.pick(&config.clients[victim].families())
     } else {
@@ -1389,23 +1828,46 @@ fn history(seed: u64) -> (Config, Vec<Op>) {
     }
     ops.extend((0..=rng.below(6)).map(|_| random_update(&mut rng, &config, aim)));
     // Start most histories with every client up to date.
-    if !rng.one_in(6) {
-        for _ in 0..3 {
+    if paged.is_some() || !rng.one_in(6) {
+        for _ in 0..if paged.is_some() { 8 } else { 3 } {
             ops.push(Op::Tick);
             ops.extend((0..CLIENTS).map(|client| Op::Read(client, None)));
         }
     }
-    if rng.one_in(3) {
+    if let Some(send) = paged {
+        ops.extend(paged_ops(&mut rng, &config, aim, send));
+    } else if rng.one_in(3) {
         let count = 4 + rng.below(20);
         ops.extend((0..count).map(|_| random_op(&mut rng, &config, aim)));
     } else {
-        ops.extend(staged_ops(&mut rng, &config, aim));
+        ops.extend(fill_queue(&mut rng, &config, aim));
+        ops.extend(behind_ops(&mut rng, &config, aim));
     }
     (config, ops)
 }
 
-/// How many operations found their client behind, or what went wrong.
-fn run(config: Config, ops: &[Op]) -> Result<usize, String> {
+/// What the histories exercised.
+#[derive(Clone, Copy, Debug, Default)]
+struct Reach {
+    /// Operations that found their client behind.
+    behind: usize,
+    /// Operations that found their client's table going out in pages.
+    paging: usize,
+    /// Sessions that held more than a new outbound limit.
+    outgrown: usize,
+    /// How many of each of [`PAGED_SENDS`] started.
+    sends: [usize; PAGED_SENDS.len()],
+}
+
+/// The paged sends this thread's actors started so far.
+fn paged_sends() -> [usize; PAGED_SENDS.len()] {
+    let work = crate::manager::slice_timing::group_work();
+    PAGED_SENDS.map(|send| work.get(send).copied().unwrap_or(0))
+}
+
+/// What the history exercised, or what went wrong.
+fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
+    let before = paged_sends();
     let checked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()
@@ -1417,13 +1879,25 @@ fn run(config: Config, ops: &[Op]) -> Result<usize, String> {
             for op in ops {
                 harness.apply(op).await?;
             }
+            // The new sessions of the check start paged replays of their own.
+            let after = paged_sends();
             harness.check().await?;
             let Harness {
-                tx, actor, behind, ..
+                tx,
+                actor,
+                behind,
+                paging,
+                outgrown,
+                ..
             } = harness;
             drop(tx);
             actor.await.expect("the actor ends cleanly");
-            Ok(behind)
+            Ok(Reach {
+                behind,
+                paging,
+                outgrown,
+                sends: std::array::from_fn(|send| after[send] - before[send]),
+            })
         })
     }));
     checked.unwrap_or_else(|panic| {
@@ -1475,7 +1949,7 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
     let seeds = seeds();
     let threads = std::env::var("BEHIND_CLIENT_THREADS").map_or(2, |n| n.parse().unwrap());
     let next = std::sync::atomic::AtomicU64::new(seeds.start);
-    let behind = std::sync::atomic::AtomicUsize::new(0);
+    let reach = std::sync::Mutex::new(Reach::default());
     let failures = std::sync::Mutex::new(Vec::new());
     let relaxed = std::sync::atomic::Ordering::Relaxed;
     std::thread::scope(|scope| {
@@ -1488,8 +1962,14 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
                     }
                     let (config, ops) = history(seed);
                     match run(config, &ops) {
-                        Ok(count) => {
-                            behind.fetch_add(count, relaxed);
+                        Ok(one) => {
+                            let mut all = reach.lock().unwrap();
+                            all.behind += one.behind;
+                            all.paging += one.paging;
+                            all.outgrown += one.outgrown;
+                            for (all, one) in all.sends.iter_mut().zip(one.sends) {
+                                *all += one;
+                            }
                         }
                         Err(reason) => failures.lock().unwrap().push((seed, reason)),
                     }
@@ -1497,15 +1977,20 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
             });
         }
     });
-    let (histories, behind) = (seeds.end - seeds.start, behind.into_inner());
+    let (histories, reach) = (seeds.end - seeds.start, reach.into_inner().unwrap());
     let mut failures = failures.into_inner().unwrap();
     failures.sort();
     eprintln!(
-        "{} histories, {} failed, {} operations on a client that was behind",
-        histories,
+        "{histories} histories, {} failed, {} operations on a client that was behind, \
+         {} between the pages of its table, {} sessions above a new limit",
         failures.len(),
-        behind
+        reach.behind,
+        reach.paging,
+        reach.outgrown,
     );
+    for (send, count) in PAGED_SENDS.iter().zip(reach.sends) {
+        eprintln!("{send}: {count}");
+    }
     for (seed, reason) in &failures {
         eprintln!("seed {seed}: {reason}");
     }
@@ -1515,6 +2000,12 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
         let reason = run(config, &ops).expect_err("the shrunk history fails");
         panic!("seed {seed}: {reason}\n{config:#?}\n{ops:#?}");
     }
-    // A default run that never catches a client behind checks nothing.
-    assert!(histories < DEFAULT_SEEDS || behind as u64 > histories / 2);
+    // A default run that never catches a client behind or above its limit, or
+    // never sends its table in pages, does not check that.
+    if histories >= DEFAULT_SEEDS {
+        assert!(reach.behind as u64 > histories / 2, "{reach:?}");
+        assert!(reach.paging as u64 > histories / 20, "{reach:?}");
+        assert!(reach.outgrown > 0, "{reach:?}");
+        assert!(reach.sends.iter().all(|&count| count > 0), "{reach:?}");
+    }
 }

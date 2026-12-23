@@ -354,15 +354,11 @@ async fn partial_per_client_best_and_closed_writers_keep_healthy_members_shared(
             if closed {
                 feeds.drain(..2);
             }
-            let mut reply = submit(&mut m, &peers, target, restore);
-            let back = if closed {
-                // A surviving writer can start the paged build even when
-                // the first two writers closed. Per-client best cannot.
-                assert!(reply.poll().is_none());
-                finish(&mut m, reply)
-            } else {
-                reply.poll().unwrap()
-            };
+            // A surviving writer can start the paged build even when the
+            // first two writers closed.
+            let reply = submit(&mut m, &peers, target, restore);
+            assert!(m.accepted_reload_build());
+            let back = finish(&mut m, reply);
             assert_eq!(back, peers[..2]);
             assert_eq!(shared(&m), 3);
             if closed {
@@ -492,8 +488,8 @@ async fn retiring_a_per_client_best_destination_releases_winner_source_attribute
         feeds.iter_mut().for_each(Feed::read);
     }
     let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
-    let mut reply = submit(&mut m, &peers, &table.policies[1], false);
-    assert_eq!(reply.poll().unwrap(), peers);
+    let reply = submit(&mut m, &peers, &table.policies[1], false);
+    assert_eq!(finish(&mut m, reply), peers);
     assert!(m.optional_destination_retirement_active());
     settle(&mut m, &mut feeds);
     assert!(!m.optional_destination_retirement_active());

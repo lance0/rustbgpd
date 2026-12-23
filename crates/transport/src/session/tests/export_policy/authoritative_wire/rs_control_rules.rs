@@ -369,9 +369,12 @@ async fn replace_individually(
 }
 
 // Member 0 supplies the winner but must receive the non-self lane.
-// Member 1 needs the same alternate because the winner suppresses it.
-// Member 2 should receive the winner with the control tag stripped.
-async fn ranked_wire(batch: bool) -> Vec<Delta> {
+// Each suppressed member needs the same alternate, because the winner's
+// control tags name it. Any other member receives the winner with the control
+// tags stripped. The batch corrects suppressed members inside its shared move
+// for up to one visit per row of the two tables, which one of them uses up
+// here; it hands a second one back, for the paced command to move.
+async fn ranked_wire(batch: bool, suppressed: &[usize]) -> Vec<Delta> {
     let (primary, rx) = mpsc::channel(64);
     let (query, queries) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -387,7 +390,9 @@ async fn ranked_wire(batch: bool) -> Vec<Delta> {
     let mut winner = make_sourced_route(ADDRESSES[0], prefix, ASNS[0]);
     AttrSet::edit(&mut winner.attributes, |attrs| {
         attrs.push(PathAttribute::LocalPref(200));
-        attrs.push(PathAttribute::Communities(vec![ASNS[1]]));
+        attrs.push(PathAttribute::Communities(
+            suppressed.iter().map(|&i| ASNS[i]).collect(),
+        ));
     });
     let alternate = make_sourced_route(SOURCE, prefix, 65_009);
     for (route, session_id) in [(winner, 1), (alternate, 0)] {
@@ -427,24 +432,34 @@ async fn ranked_wire(batch: bool) -> Vec<Delta> {
             })
             .await
             .unwrap();
-        assert_eq!(result.await.unwrap().unwrap(), [peers[1]]);
-        assert_eq!(group(&primary, peers[1]).await.unwrap(), source);
-        assert_eq!(members[1].read_delta().await, Delta::default());
-        let (reply, result) = oneshot::channel();
-        primary
-            .send(RibUpdate::ApplyPacedExportPolicies {
-                replacements: vec![replacement(peers[1])],
-                cost: None,
-                reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.await.unwrap().unwrap().applied, 1);
+        let handed_back: Vec<_> = suppressed.iter().skip(1).map(|&i| peers[i]).collect();
+        assert_eq!(result.await.unwrap().unwrap(), handed_back);
+        for &i in suppressed.iter().skip(1) {
+            assert_eq!(group(&primary, peers[i]).await.unwrap(), source);
+            assert_eq!(members[i].read_delta().await, Delta::default());
+            let (reply, result) = oneshot::channel();
+            primary
+                .send(RibUpdate::ApplyPacedExportPolicies {
+                    replacements: vec![replacement(peers[i])],
+                    cost: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(result.await.unwrap().unwrap().applied, 1);
+        }
+        let moved = group(&primary, peers[0]).await.unwrap();
+        assert_ne!(moved, source);
+        for peer in peers {
+            assert_eq!(group(&primary, peer).await.unwrap(), moved);
+        }
     } else {
         replace_individually(&primary, replacements).await;
     }
     let mut deltas = Vec::new();
-    for (member, origin) in members.iter_mut().zip([65_009, 65_009, ASNS[0]]) {
+    for (i, member) in members.iter_mut().enumerate() {
+        let alternate = i == 0 || suppressed.contains(&i);
+        let origin = if alternate { 65_009 } else { ASNS[0] };
         let delta = member.read_delta().await;
         assert!(delta.withdraw.is_empty());
         assert_eq!(delta.announce.len(), 1);
@@ -462,8 +477,11 @@ async fn ranked_wire(batch: bool) -> Vec<Delta> {
 
 #[tokio::test]
 async fn ranked_batch_and_paced_target_match_individual_tcp_updates() {
-    let individual = Box::pin(ranked_wire(false)).await;
-    assert_eq!(Box::pin(ranked_wire(true)).await, individual);
+    for suppressed in [&[1][..], &[1, 2]] {
+        let individual = Box::pin(ranked_wire(false, suppressed)).await;
+        let batch = Box::pin(ranked_wire(true, suppressed)).await;
+        assert_eq!(batch, individual, "suppressed members {suppressed:?}");
+    }
 }
 
 #[tokio::test]

@@ -79,6 +79,11 @@ fn select_dynamic_range(ranges: &[DynamicRange], addr: IpAddr) -> Option<&Dynami
         .max_by_key(|r| r.prefix_len)
 }
 
+/// Whether `config` accepts connections from `addr` through a dynamic range.
+pub(crate) fn in_dynamic_range(config: &Config, addr: IpAddr) -> bool {
+    select_dynamic_range(&PeerManager::parse_dynamic_ranges(config), addr).is_some()
+}
+
 /// Parse an `addr/len` dynamic-range prefix with the same bounds as
 /// config-load validation. Returns the unmasked address + length.
 fn parse_dynamic_prefix(prefix: &str) -> Result<(IpAddr, u8), String> {
