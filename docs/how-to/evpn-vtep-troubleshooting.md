@@ -187,8 +187,10 @@ lowest RD.
    human `instances` and `diagnose` views show the overview when failures exist.
    A Ready bridge can still have an FDB write failure. The count includes
    operations waiting for retry and operations suppressed after a permanent
-   kernel error, so a period without new warnings does not imply the
-   failure cleared. `rbgp evpn diagnose` summarizes the per-instance count;
+   kernel error. Those run again at each periodic kernel check (every 60
+   seconds; a refused managed-device operation only after a change), but only
+   the first refusal is a warning, so a period without new warnings does not
+   imply the failure cleared. `rbgp evpn diagnose` summarizes the per-instance count;
    compare with `evpn_current_apply_failures{vni,kind,class}` for the
    failure class and operation kind. `vni="unscoped"` covers bridge-port and
    managed-netdev operations that
@@ -222,6 +224,43 @@ lowest RD.
    the masters. A static master, a static row on another port, or a foreign
    `vlan 1` row on a VLAN-unaware bridge still blocks the MAC. rustbgpd then
    logs a warning and increments `evpn_foreign_replaces_blocked_total`.
+
+## Remote MACs left in an old bridge VLAN
+
+A reload that deletes an instance, or changes its `bridge` or `bridge_vlan`,
+removes the instance's entries from the old VLAN. Reload the configuration
+first, and take the old VLAN off the bridge or the VXLAN port afterward. In the
+other order the daemon can no longer match the entries to the instance. It then
+logs `FDB entries of a removed or moved EVPN instance could not be removed`
+and leaves them in the kernel. The same happens without the warning if the
+VLAN is off the port at a daemon restart and returns after the 500-second
+cleanup window. Entries that the kernel refuses to delete, or doesn't answer
+about for 5 seconds, are left with the same warning.
+
+If only the VLAN changes, the remote MACs are out of the kernel until the
+daemon has read it again and written them to the new VLAN: a few seconds with
+4,000 MACs. Traffic to them is flooded meanwhile, because the flood
+entries of a VXLAN device with its own VNI stay. On a shared
+(collect-metadata) VXLAN device, the flood entries go and come back too.
+
+Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
+VLAN on the `master` line:
+
+```bash
+bridge fdb show dev vxlan100 | grep extern_learn
+```
+
+Check that no other program manages the device. Then remove the `master` line.
+Remove the `self` line only if the MAC has no `master` line in another VLAN.
+The commands are the same for an entry with `dst` and one with `nhid`; on a
+shared VXLAN device, add `src_vni <vni>` to the second one:
+
+```bash
+bridge fdb del <mac> dev vxlan100 master vlan <old-vlan>
+bridge fdb del <mac> dev vxlan100 self
+```
+
+The next daemon start removes nexthops of rustbgpd that no entry uses any more.
 
 ## IMET missing or not withdrawn
 
@@ -840,7 +879,17 @@ or installs remote prefixes.
    `RouterMacConflict` (two prefixes mapping `(L3VXLAN ifindex,
    router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
-6. `L3 write unanswered` means the kernel did not confirm an L3 route,
+6. `L3 op failed permanently` means the kernel refused an L3 route,
+   neighbor or Router MAC write; the log line names the error and
+   `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes
+   that are still refused. It also counts refused repairs of rows that the
+   kernel lost; their log lines start with `drift:`. While the IP-VRF is
+   not `Ready`, nothing is tried and the count can drop to 0 (step 1).
+   Common causes are IPv6 turned off on the L3VXLAN
+   device (or an MTU below 1280) and a remote VTEP address that is also a
+   local address in the VRF. Correct the cause; the daemon tries each refused
+   write again at the next periodic kernel check, within 60 seconds.
+7. `L3 write unanswered` means the kernel did not confirm an L3 route,
    neighbor or Router MAC write within two seconds. Unlike a missing
    nexthop object reply, **this stops all EVPN L3 programming**
    across VRFs until the daemon can verify the result. L2 and managed device

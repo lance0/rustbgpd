@@ -1104,6 +1104,7 @@ async fn received_block_withdraws_the_stale_route_of_a_withheld_reject() {
         });
     let (rib_tx, mut rib_rx) = mpsc::channel(8);
     session.rib_tx = rib_tx;
+    session.config.peer.graceful_restart = true;
     let mut negotiated = negotiated_session(65002, false);
     negotiated.peer_restart_state = true;
     negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {

@@ -75,13 +75,15 @@
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh nexthop_raw
 #       (all five raw RTM_NEWNEXTHOP/RTM_DELNEXTHOP proofs)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_l2
-#       (L2 foreign takeover, PVID-only siblings, and stale-plan checks)
+#       (L2 foreign takeover, PVID-only siblings, stale-plan checks, lost
+#        nexthops, and refused MAC writes)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_l2_dst
 #       (owned remote-MAC destination drift repair + unmarked rewrite relinquish)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_nhid
 #       (reserved-NHID foreign-object non-clobber proof)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_state_l3
-#       (L3 foreign-takeover and connected-prefix preservation; requires VRF)
+#       (L3 foreign-takeover, connected-prefix preservation, and refused
+#        route writes; requires VRF)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh l3_route_event
 #       (route-event wake proof; requires VRF)
 #   bash crates/evpn-linux/tests/docker/run-netns-tests.sh dataplane_vlan_fdb
@@ -192,7 +194,7 @@ case "${1:-all}" in
     interface_only_neighbors) FILTER=""; RUSTBGPD_TEST_BIN="interface_only_neighbors_binary" ;;
     ac_gate)            TEST_BIN="netns_ac_gate"; FILTER="" ;;
     nexthop_raw)        TEST_BIN="netns_nexthop_raw"; FILTER="" ;;
-    foreign_state_l2)   TEST_BIN="netns_foreign_state"; FILTER="l2_foreign_"; EXACT_FILTER=0 ;;
+    foreign_state_l2)   TEST_BIN="netns_foreign_state"; FILTER="l2_"; EXACT_FILTER=0 ;;
     foreign_state_l2_dst) TEST_BIN="netns_foreign_state"; FILTER="l2_owned_destination_drift_is_repaired_and_unmarked_rewrite_relinquished" ;;
     foreign_state_nhid) TEST_BIN="netns_foreign_state"; FILTER="nhid_reserved_range_foreign_object_not_clobbered_adopted_or_reaped" ;;
     foreign_state_l3)   TEST_BIN="netns_foreign_state"; FILTER="l3_"; EXACT_FILTER=0 ;;

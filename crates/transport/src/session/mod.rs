@@ -7,6 +7,7 @@ mod fsm;
 pub mod import_decision_cache;
 pub(crate) mod inbound;
 mod io;
+pub mod offline;
 mod outbound;
 mod packing;
 pub mod pre_policy;
@@ -767,6 +768,9 @@ pub(crate) struct PeerSession {
     /// Ephemeral RFC 7313 stale-identity snapshots used to keep transport-owned
     /// max-prefix accounting aligned with the RIB's refresh sweep.
     refresh_accounting: refresh_accounting::RefreshMaxPrefixAccounting,
+    /// Set only by the offline import, whose result must not depend on how
+    /// fast it reads a recording. See [`Self::deadline_now`].
+    frozen_clock: Option<tokio::time::Instant>,
     /// Earliest active refresh-accounting deadline. Kept separate from the
     /// snapshot owner so the run loop can borrow it independently in `select!`.
     refresh_accounting_timer: Option<Pin<Box<Sleep>>>,
@@ -1518,6 +1522,13 @@ impl PeerSession {
             }
         })
     }
+    /// The clock for every deadline that processing a received message sets or
+    /// checks. It stands still in an offline import, so none of them passes
+    /// there; the timers of the run loop do not run there at all.
+    fn deadline_now(&self) -> tokio::time::Instant {
+        self.frozen_clock.unwrap_or_else(tokio::time::Instant::now)
+    }
+
     fn local_gr_restart_active(&mut self) -> bool {
         if let Some(deadline) = self.config.gr_restart_until {
             if Instant::now() < deadline {
@@ -3022,6 +3033,7 @@ impl PeerSession {
             labeled_counts: family_limits::UniqueAfiCounts::default(),
             flowspec_counts: [0; 2],
             refresh_accounting: refresh_accounting::RefreshMaxPrefixAccounting::default(),
+            frozen_clock: None,
             refresh_accounting_timer: None,
             flap_count: 0,
             established_at: None,
