@@ -123,7 +123,7 @@ impl LimitReport<'_> {
 
     fn stopped(
         &mut self,
-        peer: &PeerKey,
+        peer: &impl std::fmt::Display,
         latch: &super::MaxPrefixLatch,
         reason: std::fmt::Arguments<'_>,
     ) {
@@ -780,7 +780,10 @@ impl PeerManager {
         let deadline = restart_seconds.map(|seconds| {
             tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
         });
-        let restart_owed = !self.trial_disabled(&peer);
+        // A crash latch or a dampening block needs an explicit enable, so no
+        // timed restart can end this stop.
+        let restart_owed =
+            !self.trial_disabled(&peer) && self.explicit_enable_hold(&peer).is_none();
         self.publish_max_prefix_latched_metric(&peer, true);
         self.max_prefix_latches.insert(
             peer,
@@ -836,7 +839,8 @@ impl PeerManager {
     /// countdown, which the replacement must not inherit. So does a prior that
     /// carried none and restores the peer to disabled: the countdown is from
     /// an incident since then and would start the peer again. `replay` is the
-    /// admin state a replay restored.
+    /// admin state a replay restored. A countdown it leaves running is from an
+    /// incident during the change, so it follows the restored interval.
     fn replace_max_prefix_restart(
         &mut self,
         peer: &PeerKey,
@@ -859,6 +863,12 @@ impl PeerManager {
                 latch.generation = carried.generation;
                 latch.deadline = carried.deadline;
                 self.recompute_next_max_prefix_restart_deadline();
+                return;
+            }
+            let restored =
+                (self.peers.get(peer)).and_then(|managed| managed.max_prefix_restart_seconds);
+            if restored != previous.max_prefix_restart_seconds {
+                self.rearm_max_prefix_restart(peer, restored);
             }
             return;
         }

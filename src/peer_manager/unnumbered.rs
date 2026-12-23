@@ -1070,6 +1070,12 @@ impl PeerManager {
             })
     }
 
+    /// The latch the unbound neighbor on `name` holds for its next binding.
+    pub(super) fn held_latch(&self, name: &str) -> Option<&super::MaxPrefixLatch> {
+        let port = self.unnumbered.as_ref()?.ports.get(name)?;
+        port.held.as_ref()?.latch.as_ref()
+    }
+
     /// With no endpoint, the next bind is the restart. Do not manufacture
     /// an endpoint or lose a crash hold when clearing the trial shutdown.
     pub(super) fn release_held_trial_limit(&mut self, name: &str, source: u64) -> bool {
