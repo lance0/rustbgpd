@@ -15,15 +15,15 @@ use serde::Serialize;
 
 use crate::config::{Config, ResolvedNeighbor};
 
-/// Routes held over all neighbors: a full table from two members, or a large
-/// exchange. A rejected route takes at most about 512 bytes.
-const MAX_ROUTES: usize = 1 << 22;
+/// Routes held over all neighbors: about 1.2 GiB if every one is rejected.
+const MAX_ROUTES: usize = 2_000_000;
 const MAX_EXAMPLES: usize = 5;
 const ASSUMPTIONS: [&str; 3] = [
     "Each member offers the capabilities and role that its neighbor entry offers.",
     "The file cannot prove that it holds every route: record a full refresh of each member.",
     "Counts are the state at the end of the file: a later UPDATE for the same prefix and path ID replaces an earlier one, and a session end removes that member's routes.",
 ];
+const NOT_CHECKED: &str = "RPKI and ASPA state, prefix limits, families other than IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and export policy. Accepted does not mean announced to anyone.";
 
 #[derive(Serialize)]
 pub(crate) struct Report {
@@ -32,6 +32,7 @@ pub(crate) struct Report {
     records: u64,
     other_records: u64,
     assumptions: [&'static str; 3],
+    not_checked: &'static str,
     neighbors: Vec<Neighbor>,
     unmatched_peers: Vec<UnmatchedPeer>,
 }
@@ -157,6 +158,7 @@ impl Report {
         for assumption in self.assumptions {
             let _ = writeln!(out, "  - {assumption}");
         }
+        let _ = writeln!(out, "\nNot checked: {}", self.not_checked);
         out
     }
 }
@@ -215,7 +217,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
         }
         if routes + unmatched.len() > max_routes {
             return Err(format!(
-                "record {}: more than {max_routes} routes; record fewer members per file",
+                "record {}: more than {max_routes} routes, no result; record fewer neighbors or a shorter time per file",
                 reader.records()
             ));
         }
@@ -229,6 +231,7 @@ async fn evaluate(config: &Config, file: &Path, max_routes: usize) -> Result<Rep
         records: reader.records(),
         other_records: reader.other_records(),
         assumptions: ASSUMPTIONS,
+        not_checked: NOT_CHECKED,
         neighbors,
         unmatched_peers,
     })
@@ -424,5 +427,27 @@ impl Neighbor {
         } else {
             Status::Partial
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Past the cap there is an error that says what to do, never a report
+    /// over part of the file.
+    #[tokio::test]
+    async fn too_many_routes_is_an_error_with_advice() {
+        let toml = crate::config::profiles::profile_toml("lab").unwrap();
+        let config = Config::load_toml_with_diagnostics(toml, "test").unwrap();
+        let file = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/mrt/bird-2.19.3-messages.mrt");
+        // Seven IPv4 routes of the configured member, and one other peer.
+        assert!(evaluate(&config, &file, 8).await.is_ok());
+        let Err(error) = evaluate(&config, &file, 7).await else {
+            panic!("reported over the cap");
+        };
+        assert!(error.contains("more than 7 routes"), "{error}");
+        assert!(error.contains("record fewer neighbors"), "{error}");
     }
 }

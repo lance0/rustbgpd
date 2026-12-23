@@ -219,6 +219,8 @@ fn text_report_names_reasons_assumptions_and_unmatched_peers() {
         "Each member offers the capabilities and role that its neighbor entry offers.",
         "The file cannot prove that it holds every route",
         "Counts are the state at the end of the file",
+        "Not checked: RPKI and ASPA state, prefix limits,",
+        "Accepted does not mean announced to anyone.",
     ] {
         assert!(text.contains(expected), "missing {expected:?}:\n{text}");
     }
