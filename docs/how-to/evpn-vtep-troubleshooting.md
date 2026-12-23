@@ -235,9 +235,7 @@ logs `FDB entries of a removed or moved EVPN instance could not be removed`
 and leaves them in the kernel. The same happens without the warning if the
 VLAN is off the port at a daemon restart and returns after the 500-second
 cleanup window. Entries that the kernel refuses to delete, or doesn't answer
-about for 5 seconds, are left with the same warning. If the kernel's reply to
-the write of an entry is lost just before the reload, that entry can stay
-without a warning, and with it the nexthops that it uses.
+about for 5 seconds, are left with the same warning.
 
 If only the VLAN changes, the remote MACs are out of the kernel until the
 daemon has read it again and written them to the new VLAN: a few seconds with

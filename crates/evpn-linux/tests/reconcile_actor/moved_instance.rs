@@ -63,11 +63,11 @@ async fn reload(h: &mut Harness, rows: &[(u32, u16)], macs: RemoteMacTable) {
         });
     }
     let (started, resume) = h.handle.gate_next_snapshot();
-    h.intent_tx.send(intent(2, instances(rows), macs)).unwrap();
+    h.intent_tx.send(intent(3, instances(rows), macs)).unwrap();
     started.await.unwrap();
     h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
     resume.send(()).unwrap();
-    wait_for_generation(h, 2).await;
+    wait_for_generation(h, 3).await;
 }
 
 fn warnings(capture: &Capture) -> usize {
@@ -248,4 +248,93 @@ async fn vlan_change_keeps_the_flood_row() {
     wait_for_generation(&mut h, 2).await;
     assert_eq!(unicast(&h.handle, 100), 5);
     h.shutdown().await;
+}
+
+/// The reply to a write is lost, and the next thing is a reload that deletes
+/// the instance. What the write left in the kernel must go too.
+#[tokio::test(start_paused = true)]
+async fn write_with_a_lost_reply_is_removed_too() {
+    let (mac, vlan) = (numbered_mac(0), Some(10));
+    let one = |dst| {
+        let mut table = RemoteMacTable::builder();
+        table.insert(vni(100), mac, entry(dst, None)).unwrap();
+        table.build()
+    };
+    let mut group = RemoteMacTable::builder();
+    let members = skipped_row_nhg_entry("10.0.0.2", "10.0.0.3");
+    group.insert(vni(100), mac, members).unwrap();
+    let flooded = [(vni(100), [ipa("10.0.0.2")].into())].into();
+    let (vni, dst) = (vni(100), ipa("10.0.0.2"));
+    let cases = [
+        (
+            one("10.0.0.2"),
+            DataplaneOp::AddRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst,
+            },
+        ),
+        (
+            one("10.0.0.2"),
+            DataplaneOp::UpdateRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst,
+            },
+        ),
+        (
+            group.build(),
+            DataplaneOp::InstallFdbNhg {
+                vni,
+                mac,
+                vlan,
+                group_key: rustbgpd_evpn_linux::group_state::AliasGroupKey::new(
+                    vni,
+                    EthernetSegmentIdentifier::new([7; 10]),
+                    EthernetTagId(0),
+                ),
+                members: vec![],
+                standby: None,
+                convert_from_dst: false,
+            },
+        ),
+        (
+            RemoteMacTable::new().with_flood_vteps(flooded),
+            DataplaneOp::AddFloodFdb { vni, dst },
+        ),
+    ];
+    for (table, op) in cases {
+        for unreadable in [false, true] {
+            if unreadable && matches!(op, DataplaneOp::AddFloodFdb { .. }) {
+                continue;
+            }
+            let case = format!("{op:?}, unreadable {unreadable}");
+            let (capture, _guards) = capture_logs("message");
+            let before = match op {
+                DataplaneOp::UpdateRemoteFdb { .. } => one("10.0.0.4"),
+                _ => RemoteMacTable::new(),
+            };
+            let mut h = installed(&[(100, 10)], before).await;
+            h.handle.inject_lost_reply(op.clone(), true);
+            h.intent_tx
+                .send(intent(2, instances(&[(100, 10)]), table.clone()))
+                .unwrap();
+            wait_for_generation(&mut h, 2).await;
+            assert_eq!(unicast(&h.handle, 100) + flood(&h.handle, 100), 1, "{case}");
+            if unreadable {
+                h.handle.set_remote_fdb_lookup_failing_mac(Some(mac));
+            }
+            reload(&mut h, &[], RemoteMacTable::new()).await;
+            let left = unicast(&h.handle, 100) + flood(&h.handle, 100);
+            assert_eq!(left, usize::from(unreadable), "{case}");
+            assert_eq!(warnings(&capture), left, "{case}");
+            if !unreadable {
+                drain_reports_for(&mut h, 120).await;
+                assert_eq!(h.handle.nexthop_ops().len(), 0, "{case}");
+            }
+            h.shutdown().await;
+        }
+    }
 }

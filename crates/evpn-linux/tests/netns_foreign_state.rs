@@ -3656,9 +3656,13 @@ async fn l2_refused_macs_come_back() {
         .intent_tx
         .send(refused_macs_intent(1, &guard_vlan_instance(), MACS))
         .unwrap();
-    while refused_mac_rows().1 == 0 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while refused_mac_rows().1 == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("no MAC was installed");
     vxlan_vlan("del", "10");
     let _ = actor.refused(1, "fdb").await;
     let all = usize::from(MACS);

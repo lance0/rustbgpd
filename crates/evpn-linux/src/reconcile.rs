@@ -2082,7 +2082,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// these rows, so they must go before it. A row that the kernel doesn't let
     /// go keeps its record. `false` means that the daemon stops: the pass must
     /// end before the probe, so that the shutdown drain still finds the rows.
-    async fn withdraw_rebound_fdb(&mut self, instances: &Arc<EvpnInstanceTable>) -> bool {
+    async fn withdraw_rebound_fdb(&mut self, intent: &DataplaneIntent) -> bool {
+        let instances = &intent.instances;
         let bound = Arc::clone(&self.state.bound_instances);
         if Arc::ptr_eq(instances, &bound) {
             return true;
@@ -2110,7 +2111,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => false,
-            () = self.withdraw_instances(rebound) => true,
+            () = self.withdraw_instances(rebound, &intent.remote_macs) => true,
         }
     }
 
@@ -2118,7 +2119,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// the value says so. The instances take turns, so that one that gets no
     /// answer can't hold up the others. A turn that ends in the middle of a
     /// call is like a lost reply: the record stays.
-    async fn withdraw_instances(&mut self, mut todo: BTreeMap<EvpnInstanceId, bool>) {
+    async fn withdraw_instances(
+        &mut self,
+        mut todo: BTreeMap<EvpnInstanceId, bool>,
+        desired: &RemoteMacTable,
+    ) {
         let records =
             |owned: &OwnedSet| owned.len() + owned.peer_sync.len() + owned.iter_flood().count();
         let mut progress = Instant::now();
@@ -2134,7 +2139,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     break 'rounds;
                 }
                 let before = records(&self.state.owned);
-                let turn = self.withdraw_instance(vni, flood);
+                let turn = self.withdraw_instance(vni, flood, desired);
                 let done = tokio::time::timeout(rest.min(REBOUND_TURN), turn).await;
                 if done == Ok(true) {
                     todo.remove(&vni);
@@ -2155,14 +2160,54 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         );
     }
 
+    /// Settle a write to `vni` that got no reply, so that a row it left has a
+    /// record. An empty snapshot stands for the dump: flood and peer-sync
+    /// writes then keep or get a record, and the other rows are read by key.
+    async fn settle_rebound_attempt(
+        &mut self,
+        vni: EvpnInstanceId,
+        desired: &RemoteMacTable,
+    ) -> Result<(), DataplaneError> {
+        let pending = match &self.state.pending_fdb_attempt {
+            Some(PendingFdbAttempt::SelfLeg { vni, .. }) => *vni,
+            Some(PendingFdbAttempt::Op(op)) => fdb_op_vni(op),
+            None => return Ok(()),
+        };
+        if pending != vni {
+            return Ok(());
+        }
+        let mut found = KernelSnapshot::new();
+        if let Some((_, vlan, mac)) = self.skipped_pending_fdb_key(&found) {
+            match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
+                Ok(Some(row)) => found.insert_fdb(vni, row),
+                Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        self.settle_pending_fdb_attempt(&found, desired);
+        Ok(())
+    }
+
     /// Returns whether all entries are gone. The first call without an answer
     /// ends the attempt.
-    async fn withdraw_instance(&mut self, vni: EvpnInstanceId, flood: bool) -> bool {
+    async fn withdraw_instance(
+        &mut self,
+        vni: EvpnInstanceId,
+        flood: bool,
+        desired: &RemoteMacTable,
+    ) -> bool {
+        let settled = self.settle_rebound_attempt(vni, desired).await;
+        if let Err(error) = &settled {
+            tracing::debug!(%error, ?vni, "lookup of an unconfirmed write before a move failed");
+            if error.stops_fdb_pass() {
+                return false;
+            }
+        }
         if self.drain_repaired_self(|it| it == vni, true).await {
             return false;
         }
         let repaired = &self.state.repaired_self;
-        let mut done = !repaired.iter().any(|key| key.0 == vni);
+        let mut done = settled.is_ok() && !repaired.iter().any(|key| key.0 == vni);
         let rows = self.state.owned.iter();
         let rows: Vec<_> = rows
             .filter(|&(&(it, mac), row)| it == vni && !repaired.contains(&(it, row.vlan, mac)))
@@ -2306,7 +2351,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .retain(|&vni, _| previous.get(vni) == intent.instances.get(vni));
         }
 
-        if !self.withdraw_rebound_fdb(&intent.instances).await {
+        if !self.withdraw_rebound_fdb(&intent).await {
             return;
         }
 
