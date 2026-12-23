@@ -437,3 +437,50 @@ async fn repaired_self_row_with_a_lost_reply_is_removed_too() {
         h.shutdown().await;
     }
 }
+
+/// An instance comes back while its rows are being removed: the rows that are
+/// left stay. The rows of an instance that is gone for good still go.
+#[tokio::test(start_paused = true)]
+async fn restored_instance_keeps_its_rows() {
+    let rows = [(100, 10), (200, 20)];
+    let mut h = installed(&rows, wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (started, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, instances(&[]), RemoteMacTable::new()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    h.handle.set_silent_removals(None);
+    h.intent_tx
+        .send(intent(3, instances(&rows[..1]), wanted(&[100], 5)))
+        .unwrap();
+    started.await.unwrap();
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    assert_eq!((unicast(&h.handle, 200), flood(&h.handle, 200)), (0, 0));
+    resume.send(()).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    h.shutdown().await;
+}
+
+/// Changes to other instances don't start the removal again, so its time limit
+/// holds.
+#[tokio::test(start_paused = true)]
+async fn other_instance_changes_do_not_prolong_a_removal() {
+    let h = installed(&[(100, 10), (200, 20)], wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (mut started, _resume) = h.handle.gate_next_snapshot();
+    let sent = tokio::time::Instant::now();
+    for (generation, rows) in (2..).zip([&[(300, 30)][..], &[]].into_iter().cycle()) {
+        h.intent_tx
+            .send(intent(generation, instances(rows), RemoteMacTable::new()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if started.try_recv().is_ok() {
+            break;
+        }
+        assert!(sent.elapsed() < Duration::from_secs(8));
+    }
+    assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
+}

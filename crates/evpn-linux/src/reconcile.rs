@@ -2080,8 +2080,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     ///
     /// The probe replaces the VLAN bindings by which the dataplane attributes
     /// these rows, so they must go before it. A row that the kernel doesn't let
-    /// go keeps its record. `false` means that the daemon stops: the pass must
-    /// end before the probe, so that the shutdown drain still finds the rows.
+    /// go keeps its record. `false` means that the pass must end before the
+    /// probe: the daemon stops and the shutdown drain must still find the rows,
+    /// or one of the instances is wanted back and keeps the rows that are left.
     async fn withdraw_rebound_fdb(&mut self, intent: &DataplaneIntent) -> bool {
         let instances = &intent.instances;
         let bound = Arc::clone(&self.state.bound_instances);
@@ -2108,9 +2109,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return true;
         }
         let shutdown = self.shutdown.clone();
+        let mut newer = self.intent_rx.clone();
+        let leaving: Vec<_> = rebound.keys().filter_map(|&vni| bound.get(vni)).collect();
+        let restored = newer.wait_for(|next| {
+            leaving.iter().any(|old| {
+                next.instances.get(old.id).is_some_and(|new| {
+                    (&new.bridge, new.bridge_vlan) == (&old.bridge, old.bridge_vlan)
+                })
+            })
+        });
         tokio::select! {
             biased;
             () = shutdown.cancelled() => false,
+            Ok(_) = restored => false,
             () = self.withdraw_instances(rebound, &intent.remote_macs) => true,
         }
     }
