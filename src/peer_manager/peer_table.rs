@@ -34,8 +34,7 @@ pub(super) struct ManagedPeer {
     handle: PeerHandle,
     session_id: u64,
     recovery_reset: Option<super::recovery::SessionRecoveryReset>,
-    /// The `Stop` that timed out waiting for room in this session's queue and
-    /// is still in line.
+    /// The `Stop` still in line for this session after a reload or RPC timeout.
     late_stop: Option<JoinHandle<()>>,
     state: ManagedPeerState,
 }
@@ -152,7 +151,7 @@ impl PeerTable {
         (pending.session_id == session_id).then_some((&pending.handle, &mut pending.recovery_reset))
     }
 
-    /// Whether the current session's timed-out `Stop` is still in line.
+    /// Whether the current session's `Stop` is still in line.
     pub(super) fn late_stop_pending(&self, key: &PeerKey) -> bool {
         self.peers
             .get(key)

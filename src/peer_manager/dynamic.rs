@@ -610,6 +610,7 @@ impl PeerManager {
         let mut reaped = Vec::with_capacity(stale.len());
         let mut shutdowns = Vec::with_capacity(stale.len());
         for peer_key in stale {
+            let late_stop = self.peers.late_stop_mut(&peer_key).and_then(Option::take);
             let Some(managed) = self.peers.remove(&peer_key) else {
                 continue;
             };
@@ -643,6 +644,7 @@ impl PeerManager {
                     address,
                     "disabled dynamic release primary",
                     handle,
+                    late_stop,
                     Some(super::lifecycle::FinalStop(None)),
                     false,
                     tokio::time::Instant::now() + super::PEER_LIFECYCLE_COMMAND_TIMEOUT,

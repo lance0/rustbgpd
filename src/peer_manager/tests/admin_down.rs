@@ -240,6 +240,52 @@ async fn config_admin_down_replacement_follows_key_changes_only() {
     assert_eq!(mgr.peers[&key(addr)].admin_down.as_deref(), Some("bye"));
 }
 
+/// Free every slot at once, without yielding to the queued Stop. A delete
+/// or replacement could enqueue its own teardown first and lose the reason.
+#[tokio::test(start_paused = true)]
+async fn queued_admin_down_precedes_delete_and_replacement() {
+    for replace in [false, true] {
+        let mut mgr = test_peer_manager();
+        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        let (handle, _, mut stops) = recording_admin_handle();
+        let commands = handle.commands_sender();
+        let slots = commands
+            .reserve_many(commands.max_capacity())
+            .await
+            .unwrap();
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        let mut down = forward_config(&mgr, addr);
+        down.admin_down = Some("maintenance".into());
+        let queued = mgr
+            .hot_update_peer_in_place(
+                down.clone(),
+                rustbgpd_transport::ImportPolicyInstall::Change,
+                false,
+                &mut super::super::policy::CleanStateQueryWindow::default(),
+                OperatorReadAdmission::Served,
+            )
+            .await
+            .unwrap();
+        assert!(queued);
+        drop(slots);
+        if replace {
+            down.hold_time = Some(45);
+            mgr.reconfigure_peer(down).await.unwrap();
+            assert!(!mgr.peers[&key(addr)].enabled);
+        } else {
+            mgr.delete_peer(key(addr), false).await.unwrap();
+            assert!(!mgr.peers.contains_key(&key(addr)));
+        }
+        assert_eq!(
+            stops.try_recv().unwrap(),
+            Some(rustbgpd_wire::notification::encode_shutdown_communication(
+                "maintenance"
+            )),
+            "replace={replace}"
+        );
+    }
+}
+
 /// A replacement that also sets the key closes the Established session with
 /// the configured shutdown communication, like the in-place disable.
 #[tokio::test]

@@ -398,13 +398,14 @@ transactions or commit-confirm rollback.
   inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification
   Graceful Restart, so neither side keeps the other's routes as stale.
   Clearing it enables the peer.
-- A session whose command queue stays full for 500 ms has not taken the stop
-  when the reload settles. The reload is still `complete`: the peer is
-  disabled, and the stop stays queued ahead of any later enable. Until the
-  session takes it, the session stays up. `rbgp reload` and
+- When a reload sets `admin_down` in place, it queues the stop without
+  waiting for room in the session's command queue. The reload can finish
+  as `complete` while the session is still up. The peer is disabled, and
+  the stop stays ahead of any later enable. If the stop is still waiting
+  when the reload settles, `rbgp reload` and
   `rbgp config last-reload` list the peer under unapplied operations as
-  `neighbors.stop <peer>`, the log warns that its session has not taken the
-  stop yet, and `rbgp doctor` warns while the session is up. The receipt
+  `neighbors.stop <peer>`. The log warns when a stop has to wait, and
+  `rbgp doctor` warns while the session is up. The receipt
   is not updated when the session stops later; `rbgp neighbor <addr>` shows
   that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a

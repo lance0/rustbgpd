@@ -599,12 +599,22 @@ async fn last_notification(session: &mut TcpStream) -> Option<u8> {
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_late_stop_or_lose_its_cease() {
     let mut ceases = Vec::new();
-    for (disabled, released) in [(false, true), (true, true), (true, false)] {
+    for (disabled, released) in [
+        (None, true),
+        (Some(false), true),
+        (Some(false), false),
+        (Some(true), true),
+        (Some(true), false),
+    ] {
         let (mut f, mut socket) = Box::pin(client(&static_config(90))).await;
         let commands = commands(&f);
         let slots = commands.reserve_many(commands.max_capacity()).await;
-        if disabled {
-            f.mgr.disable_peer(key(SOURCE), None).await.unwrap_err();
+        match disabled {
+            Some(true) => assert!(set_admin_down(&mut f.mgr, true).await.unwrap()),
+            Some(false) => {
+                f.mgr.disable_peer(key(SOURCE), None).await.unwrap_err();
+            }
+            None => {}
         }
         let started = tokio::time::Instant::now();
         let mut shutdown = Box::pin(f.mgr.dispatch_command(PeerManagerCommand::Shutdown));
@@ -624,7 +634,7 @@ async fn shutdown_does_not_wait_for_a_late_stop_or_lose_its_cease() {
     }
     // A session that never takes a command is aborted without a Cease, with
     // or without a stop in line.
-    assert_eq!(ceases, [Some(6), Some(6), None]);
+    assert_eq!(ceases, [Some(6), Some(6), None, Some(6), None]);
 }
 
 const REMOVED: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
@@ -866,12 +876,10 @@ async fn reload_receipt_omits_a_stop_taken_before_it_settles() {
     next.neighbors.all_mut().last().unwrap().max_prefixes = Some(1_000);
     let actions = plan_reload_peer_actions(&d.mgr.current_config, &next).unwrap();
     let datasets = PreparedDatasetGeneration::default();
-    let started = tokio::time::Instant::now();
     let outcome = Box::pin(d.mgr.apply_reload_generation(next, actions, datasets)).await;
     let ReloadGenerationOutcome::Applied(receipt) = outcome else {
         panic!("{outcome:?}");
     };
-    assert!(started.elapsed() >= Duration::from_millis(500), "timed out");
     assert_eq!(receipt.stops_pending, []);
     assert!(ends(&mut d.session).await);
     d.rib_task.abort();
