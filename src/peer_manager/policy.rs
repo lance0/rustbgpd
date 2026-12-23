@@ -6475,6 +6475,12 @@ impl PeerManager {
         self.peers
             .iter()
             .filter_map(|(peer_key, managed)| {
+                // Any policy sees ASPA `unknown` for every iBGP route.
+                if matches!(dependency, ImportValidationDependency::Aspa)
+                    && managed.remote_asn == self.local_asn
+                {
+                    return None;
+                }
                 // An unknown installed chain may depend on the cache even when
                 // the recorded one does not.
                 let depends_on_cache = managed.import_install_unknown
@@ -6483,11 +6489,7 @@ impl PeerManager {
                         .as_ref()
                         .is_some_and(|chain| match dependency {
                             ImportValidationDependency::Rpki => chain.requires_rpki_validation(),
-                            // Policy sees ASPA `unknown` for every iBGP route.
-                            ImportValidationDependency::Aspa => {
-                                managed.remote_asn != self.local_asn
-                                    && chain.requires_aspa_validation()
-                            }
+                            ImportValidationDependency::Aspa => chain.requires_aspa_validation(),
                         });
                 depends_on_cache.then(|| peer_key.clone())
             })

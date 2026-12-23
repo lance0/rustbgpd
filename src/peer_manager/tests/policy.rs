@@ -1785,19 +1785,24 @@ async fn aspa_changes_leave_ibgp_peers_alone() {
         false,
     );
     assert_eq!(mgr.local_asn, 65001);
-    for (dependency, refreshes) in [
-        (ImportValidationDependency::Aspa, 0),
-        (ImportValidationDependency::Rpki, 1),
+    // An unknown installed chain may read either cache, but still sees only
+    // `unknown` for ASPA.
+    for (dependency, install_unknown, refreshes) in [
+        (ImportValidationDependency::Aspa, false, 0),
+        (ImportValidationDependency::Aspa, true, 0),
+        (ImportValidationDependency::Rpki, false, 1),
+        (ImportValidationDependency::Rpki, true, 2),
     ] {
-        mgr.peers.get_mut(&key(peer)).unwrap().import_policy =
-            Some(validation_policy_chain(dependency));
+        let managed = mgr.peers.get_mut(&key(peer)).unwrap();
+        managed.import_policy = (!install_unknown).then(|| validation_policy_chain(dependency));
+        managed.import_install_unknown = install_unknown;
         mgr.soft_reset_import_validation_dependents(dependency)
             .await
             .unwrap();
         assert_eq!(
             counters.route_refresh.load(Ordering::SeqCst),
             refreshes,
-            "{dependency:?}"
+            "{dependency:?}, install unknown: {install_unknown}"
         );
     }
 }
