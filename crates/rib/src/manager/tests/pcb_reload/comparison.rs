@@ -238,9 +238,10 @@ fn every_row_is_compared_once_in_its_page() {
 /// No page hashes again what the pages before it collected: not the control
 /// rules, one for every route here and more that input brings during the
 /// build, and not the routes to withdraw, which a denial of all of them makes
-/// of the whole old table.
+/// of the whole old table. This bounds the hashes, not the entries that a page
+/// moves when the rule index grows: it moves all of them.
 #[test]
-fn no_page_grows_what_the_others_collected() {
+fn no_page_hashes_again_what_the_others_collected() {
     const ROWS: u16 = 13 * 1024;
     let send = |exchange: &mut Exchange, rows: std::ops::Range<u16>| {
         let routes = rows.map(|i| {

@@ -1,0 +1,483 @@
+//! What the wait for the denied-path records must not hold back.
+use super::pages::reload_command;
+use super::*;
+use crate::manager::slice_timing::group_work;
+
+const ROWS: u16 = 2048;
+
+fn entries() -> usize {
+    let work = group_work();
+    work.get("denial_record_entries").copied().unwrap_or(0)
+}
+
+fn source(n: u8) -> PeerId {
+    peer_v4(Ipv4Addr::new(192, 0, 2, n))
+}
+
+fn announced(from: u8, rows: std::ops::Range<u16>, med: u32) -> RibUpdate {
+    let address = Ipv4Addr::new(192, 0, 2, from);
+    let routes = rows.map(|i| {
+        let mut route = make_route_with_lp(prefix(i), address, 100);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::Med(med));
+        });
+        route
+    });
+    test_routes_received(source(from), routes.collect())
+}
+
+/// `clients` just moved to a policy that denies every path of source 3. Only
+/// the first page of their records is written.
+fn moved(clients: u8, rows: u16) -> (Exchange, PolicyChain) {
+    let ids: Vec<u8> = (1..=clients).collect();
+    let mut exchange = Exchange::with_clients(&community_chain(OLD), &ids, PER_CLIENT_BEST);
+    let manager = &mut exchange.manager;
+    manager.handle_update(announced(3, 0..rows, 1));
+    drain_route_chunks(manager);
+    let new = denying(NEW, |entry| entry.match_local_pref_le = Some(100));
+    manager.first_group_build_min_routes = 1;
+    let (command, mut response) = reload_command(&exchange.members, &new);
+    manager.handle_update(command);
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    while manager.optional_destination_retirement_active() {
+        manager.advance_optional_destination_retirement();
+    }
+    exchange.read();
+    (exchange, new)
+}
+
+type Restored = oneshot::Receiver<
+    Result<Vec<crate::update::PeerExportPolicyRestoreReceipt>, crate::RibCommandError>,
+>;
+
+fn restore(peers: &[PeerId], policy: &PolicyChain) -> (RibUpdate, Restored) {
+    let (reply, response) = oneshot::channel();
+    let command = RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(peers, policy),
+        reply,
+    };
+    (command, response)
+}
+
+/// The caller of a waiting reload gave up. The command does nothing any more
+/// when it runs, so it must not hold what is behind it.
+#[test]
+fn an_abandoned_reload_waits_for_no_records() {
+    let (mut exchange, _) = moved(8, ROWS);
+    let (second, response) = reload_command(&exchange.members, &community_chain(OLD + 7));
+    let manager = &mut exchange.manager;
+    manager.handle_update(second);
+    assert!(manager.held_for_denial_records().is_some());
+    drop(response);
+    assert!(
+        manager.held_for_denial_records().is_none(),
+        "an abandoned reload still waits"
+    );
+    let command = manager.take_first_group_deferred_intent().unwrap();
+    manager.handle_update(command);
+    assert!(manager.first_group_deferred_intents.is_empty());
+    assert!(manager.first_group_build.is_none());
+}
+
+/// Rolling back a reload that never ran moves nobody.
+#[test]
+fn a_rollback_that_moves_nobody_waits_for_no_records() {
+    let (mut exchange, installed) = moved(8, ROWS);
+    let (command, mut response) = restore(&exchange.members, &installed);
+    let manager = &mut exchange.manager;
+    manager.handle_update(command);
+    let answered = response.try_recv();
+    assert!(answered.is_ok(), "waits for records that it does not need");
+    // Nothing of the records was lost or told twice.
+    while manager.advance_denial_records() {}
+    for &member in &exchange.members {
+        let record = retained_policy_rejection_keys(manager, member);
+        assert_eq!(record.len(), usize::from(ROWS));
+        let told = manager.route_event_history.iter().filter(|event| {
+            event.event_type == RouteEventType::PolicyFiltered
+                && event.target_peer == Some(member.addr())
+        });
+        assert!(told.count() <= usize::from(ROWS));
+    }
+}
+
+/// The peer manager gives up on a waiting reload and sends the rollback, as
+/// `restore_export_policies_in_rib` does. Counts the record entries read
+/// before the rollback is answered, through the actor.
+#[tokio::test]
+async fn the_rollback_of_a_reload_that_timed_out_is_prompt() {
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    let (exchange, installed) = moved(8, ROWS);
+    let Exchange {
+        manager,
+        primary,
+        members,
+        feeds: _feeds,
+        ..
+    } = exchange;
+    let (second, response) = reload_command(&members, &community_chain(OLD + 7));
+    primary.try_send(second).unwrap();
+    let mut response = Some(response);
+    let (command, mut restored) = restore(&members, &installed);
+    let (clean, handoff) = oneshot::channel();
+    let mut handoff = Some(handoff);
+    let mut first = Some(RibUpdate::RestorePeerExportPolicies {
+        replacements: batch_replacements(&members, &installed),
+        reply: clean,
+    });
+    let mut command = Some(command);
+    let mut primary = Some(primary);
+    let mut actor = Box::pin(manager.run_actor());
+    let (mut polls, mut from, mut read) = (0, 0, None);
+    let manager = std::future::poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        polls += 1;
+        assert!(polls < 50_000);
+        let polled = std::future::Future::poll(actor.as_mut(), cx);
+        if polls == 10 {
+            assert!(response.as_mut().unwrap().try_recv().is_err());
+            response.take();
+            from = entries();
+            primary
+                .as_ref()
+                .unwrap()
+                .try_send(first.take().unwrap())
+                .unwrap();
+        }
+        if let Some(waiting) = &mut handoff
+            && let Ok(outcome) = waiting.try_recv()
+        {
+            handoff.take();
+            outcome.unwrap();
+            primary
+                .as_ref()
+                .unwrap()
+                .try_send(command.take().unwrap())
+                .unwrap();
+        }
+        if read.is_none() && restored.try_recv().is_ok() {
+            read = Some(entries() - from);
+            primary.take();
+        }
+        polled
+    })
+    .await;
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    let read = read.expect("the rollback was answered");
+    let all = usize::from(ROWS) * members.len();
+    drop(manager);
+    assert!(read < all / 4, "{read} of {all}");
+}
+
+/// The clients that a reload waits for are looked up when it arrives, not
+/// again for each page or each message that passes it.
+#[test]
+fn a_waiting_reload_looks_up_its_clients_once() {
+    let (mut exchange, _) = moved(8, ROWS);
+    let manager = &mut exchange.manager;
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    let checks = || {
+        let work = group_work();
+        work.get("awaited_client_checks").copied().unwrap_or(0)
+    };
+    let before = checks();
+    // The other half of the clients has its records written first.
+    let (second, mut response) = reload_command(&exchange.members[4..], &community_chain(OLD + 7));
+    manager.handle_update(second);
+    let mut pages = 0;
+    while manager.held_for_denial_records().is_some() {
+        manager.handle_update(announced(4, 0..1, pages));
+        drain_route_chunks(manager);
+        manager.advance_denial_records();
+        pages += 1;
+    }
+    assert!(pages > 100, "{pages}");
+    assert_eq!(checks() - before, 4);
+    run_held_reload(manager);
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    assert!(response.try_recv().unwrap().is_ok());
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+}
+
+/// A waiting client that leaves its group on its own gets the rest of its
+/// record there. The reload waits for the others only.
+#[test]
+fn a_reload_does_not_wait_for_a_client_that_left() {
+    let (mut exchange, _) = moved(3, ROWS);
+    let manager = &mut exchange.manager;
+    let (second, _response) = reload_command(&exchange.members[1..2], &community_chain(OLD + 7));
+    manager.handle_update(second);
+    assert!(manager.held_for_denial_records().is_some());
+    manager.settle_denial_record(exchange.members[1]);
+    assert!(manager.held_for_denial_records().is_none());
+    assert!(manager.denial_record_pending(exchange.members[2]));
+}
+
+thread_local! {
+    static AT_TOP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static LONGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pages owed after a long departure look at the timers in between. With
+/// no time for a second page in a turn, each page is a turn of its own.
+#[tokio::test]
+async fn pages_after_a_departure_still_serve_timers() {
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    let (mut exchange, _) = moved(8, 8192);
+    register_test_peer(&mut exchange.manager, source(9), 0);
+    exchange
+        .manager
+        .handle_update(announced(9, 10_000..30_000, 1));
+    drain_route_chunks(&mut exchange.manager);
+    exchange.read();
+    crate::loc_rib::TEST_PAGE_ROWS.set(16);
+    AT_TOP.set(entries());
+    LONGEST.set(0);
+    exchange.manager.flush_poll_budget = std::time::Duration::ZERO;
+    exchange.manager.actor_turn_check = Some(|_| {
+        let now = entries();
+        LONGEST.set(LONGEST.get().max(now - AT_TOP.replace(now)));
+    });
+    let Exchange {
+        manager,
+        primary,
+        members,
+        mut feeds,
+        mut wire,
+    } = exchange;
+    let (second, mut response) = reload_command(&members, &community_chain(OLD + 7));
+    primary.try_send(second).unwrap();
+    primary
+        .try_send(RibUpdate::PeerDown {
+            peer: source(9),
+            session_id: 0,
+        })
+        .unwrap();
+    primary.try_send(announced(3, 0..10, 7)).unwrap();
+    let mut primary = Some(primary);
+    let mut actor = Box::pin(manager.run_actor());
+    std::future::poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        let polled = std::future::Future::poll(actor.as_mut(), cx);
+        for (rx, wire) in feeds.iter_mut().zip(&mut wire) {
+            read_feed(rx, wire);
+        }
+        if response.try_recv().is_ok() {
+            primary.take();
+        }
+        polled
+    })
+    .await;
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    assert!(entries() > 8 * 8192);
+    assert!(LONGEST.get() <= 16, "{} entries in a turn", LONGEST.get());
+}
+
+/// Several paths of one source for a route, by path id. Records and events
+/// written in small pages equal those written at once, path by path, except
+/// for routes that input changed.
+#[expect(
+    clippy::too_many_lines,
+    reason = "three reloads with input run the same way in both modes"
+)]
+#[test]
+fn every_add_path_id_is_recorded_as_at_once() {
+    const FEW: u16 = 48;
+    let set = |seed: u32, i: u16, id: u32| {
+        let mut state = seed
+            .wrapping_mul(0x9E37_79B9)
+            .wrapping_add(u32::from(i) * 977 + id * 131);
+        state ^= state >> 15;
+        state = state.wrapping_mul(0x2C1B_3C6D);
+        state ^= state >> 12;
+        (!state.is_multiple_of(5)).then_some(100 + 50 * (state / 5 % 6))
+    };
+    let batch = |seed: u32, from: u8, only: &dyn Fn(u16) -> bool| {
+        let address = Ipv4Addr::new(192, 0, 2, from);
+        let mut update = test_routes_received(source(from), vec![]);
+        let RibUpdate::RoutesReceived {
+            announced,
+            withdrawn,
+            ..
+        } = &mut update
+        else {
+            unreachable!()
+        };
+        for i in (0..FEW).filter(|&i| only(i)) {
+            for id in 1..=4 {
+                match set(seed + u32::from(from), i, id) {
+                    Some(pref) => {
+                        let mut route = make_route_with_lp(prefix(i), address, pref);
+                        route.path_id = id;
+                        announced.push(route);
+                    }
+                    None => withdrawn.push((Prefix::V4(prefix(i)), id)),
+                }
+            }
+        }
+        update
+    };
+    let deny = |tag, pref| denying(tag, |entry| entry.match_local_pref_le = Some(pref));
+    let mut lines = 0;
+    for seed in 0..40_u32 {
+        let run = |paged: bool| {
+            let mut exchange = Exchange::with_clients(&deny(OLD, 150), &[1, 2, 3], PER_CLIENT_BEST);
+            for from in 3..=5 {
+                let update = batch(seed * 7, from, &|_| true);
+                exchange.manager.handle_update(update);
+                drain_route_chunks(&mut exchange.manager);
+            }
+            exchange.read();
+            exchange.manager.route_event_history.clear();
+            let members = exchange.members.clone();
+            let mut told = BTreeMap::new();
+            let mut input = seed * 7;
+            for (tag, pref) in [(NEW, 300), (OLD + 5, 200), (OLD + 6, 250)] {
+                let manager = &mut exchange.manager;
+                let policy = deny(tag, pref);
+                crate::loc_rib::TEST_PAGE_ROWS.set(if paged { 7 } else { 1024 });
+                manager.first_group_build_min_routes = 1;
+                let (command, mut answer) = reload_command(&members, &policy);
+                manager.handle_update(command);
+                run_held_reload(manager);
+                while manager.first_group_build.is_some() {
+                    manager.advance_first_group_build();
+                }
+                let pending = answer.try_recv().unwrap().unwrap();
+                while manager.optional_destination_retirement_active() {
+                    manager.advance_optional_destination_retirement();
+                }
+                crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+                finish_paced_replacements(manager, pending, &policy);
+                while !paged && manager.advance_denial_records() {}
+                for n in 0..4_u16 {
+                    input += 1;
+                    let from = 3 + u8::try_from(input % 3).unwrap();
+                    let update = batch(input * 13, from, &|i| i % 12 == n);
+                    exchange.manager.handle_update(update);
+                    drain_route_chunks(&mut exchange.manager);
+                    crate::loc_rib::TEST_PAGE_ROWS.set(if paged { 7 } else { 1024 });
+                    exchange.manager.advance_denial_records();
+                    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+                    exchange.read();
+                }
+            }
+            while exchange.manager.advance_denial_records() {}
+            for event in &exchange.manager.route_event_history {
+                if event.event_type == RouteEventType::PolicyFiltered {
+                    let path = (event.target_peer, event.peer, event.prefix, event.path_id);
+                    *told.entry(path).or_insert(0_usize) += 1;
+                }
+            }
+            let records: Vec<_> = members
+                .iter()
+                .map(|&peer| retained_policy_rejection_keys(&exchange.manager, peer))
+                .collect();
+            assert!(exchange.manager.dirty_peers.is_empty());
+            (exchange.wire, records, told)
+        };
+        let (paged, whole) = (run(true), run(false));
+        assert_eq!(paged.0, whole.0, "seed {seed}: routes");
+        assert_eq!(paged.1, whole.1, "seed {seed}: records");
+        for key in paged.2.keys().chain(whole.2.keys()) {
+            let [in_pages, once] =
+                [&paged.2, &whole.2].map(|told| told.get(key).copied().unwrap_or(0));
+            assert!(in_pages <= once, "seed {seed} {key:?}: {in_pages} > {once}");
+            let Prefix::V4(route) = key.2 else {
+                unreachable!()
+            };
+            if route.addr.octets()[3] % 12 >= 4 {
+                assert_eq!(in_pages, once, "seed {seed} {key:?}");
+                lines += 1;
+            }
+        }
+    }
+    assert!(lines > 5000);
+}
+
+/// Timers that are due while a reload waits, with a session end beside the
+/// queue or a new session of a waiting client at its head, stop nothing.
+#[tokio::test]
+async fn a_due_timer_does_not_stop_a_waiting_reload() {
+    for case in 0..4 {
+        let (exchange, _) = moved(8, ROWS);
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        let Exchange {
+            mut manager,
+            primary,
+            members,
+            mut feeds,
+            mut wire,
+        } = exchange;
+        manager.handle_update(announced(4, 5000..5064, 1));
+        drain_route_chunks(&mut manager);
+        let third = community_chain(OLD + 7);
+        let (second, mut response) = reload_command(&members, &third);
+        primary.try_send(second).unwrap();
+        primary
+            .try_send(RibUpdate::PeerGracefulRestart {
+                peer: source(4),
+                session_id: 0,
+                restart_time: 0,
+                stale_routes_time: 0,
+                gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            })
+            .unwrap();
+        if case % 2 == 1 {
+            primary
+                .try_send(RibUpdate::PeerDown {
+                    peer: members[2],
+                    session_id: 0,
+                })
+                .unwrap();
+        }
+        let mut again = None;
+        if case >= 2 {
+            let (messages, feed) = client_up(4, 1, &third, PER_CLIENT_BEST);
+            again = Some(feed);
+            for message in messages {
+                primary.try_send(message).unwrap();
+            }
+        }
+        for med in 2..6 {
+            primary.try_send(announced(5, 0..20, med)).unwrap();
+        }
+        let mut primary = Some(primary);
+        let mut actor = Box::pin(manager.run_actor());
+        let mut polls = 0;
+        let manager = std::future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            polls += 1;
+            assert!(polls < 50_000, "case {case}: no reply");
+            let polled = std::future::Future::poll(actor.as_mut(), cx);
+            for (rx, wire) in feeds.iter_mut().zip(&mut wire) {
+                read_feed(rx, wire);
+            }
+            if let Some(feed) = &mut again {
+                while feed.try_recv().is_ok() {}
+            }
+            if polls > 20_000 && response.try_recv().is_ok() {
+                primary.take();
+            }
+            polled
+        })
+        .await;
+        assert!(manager.denial_records.is_empty());
+        assert!(manager.first_group_deferred_intents.is_empty());
+        assert!(
+            manager.loc_rib.get(&Prefix::V4(prefix(5000))).is_none(),
+            "case {case}"
+        );
+        assert_eq!(wire[0].len(), usize::from(ROWS), "case {case}");
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    }
+}

@@ -23,7 +23,6 @@ use rustbgpd_wire::Prefix;
 use super::{PolicyFilteredBucket, PolicyFilteredRouteKey, RibManager};
 use crate::PeerId;
 use crate::loc_rib::registration_page_rows;
-use crate::update::PeerExportPolicyReplacement;
 
 /// Clients of one table whose records are not written yet.
 pub(super) struct DenialRecords {
@@ -69,18 +68,10 @@ impl RibManager {
             .any(|job| job.clients.contains(&peer))
     }
 
-    /// Whether a client that `replacements` name still lacks denials of its
-    /// table. Every admission asks while a reload waits, and the last client
-    /// in line is the likeliest.
-    pub(super) fn lacks_denial_records(
-        &self,
-        replacements: &[PeerExportPolicyReplacement],
-    ) -> bool {
-        let mut waiting = self
-            .denial_records
-            .iter()
-            .flat_map(|job| job.clients.iter().rev());
-        waiting.any(|client| replacements.iter().any(|moving| moving.peer == *client))
+    /// The clients whose records are not complete.
+    pub(super) fn pending_denial_clients(&self) -> HashSet<PeerId> {
+        let jobs = self.denial_records.iter();
+        jobs.flat_map(|job| job.clients.iter().copied()).collect()
     }
 
     /// Whether a page is due.
@@ -103,6 +94,7 @@ impl RibManager {
             0
         };
         job.clients.retain(|&client| client != peer);
+        self.awaited_denials.remove(&peer);
         if self.outbound_peers.contains_key(&peer) {
             for page in job.list[next..].chunks(registration_page_rows()) {
                 let prefixes = page.iter().copied().collect();
@@ -196,6 +188,7 @@ impl RibManager {
             if !finished {
                 break;
             }
+            self.awaited_denials.remove(&peer);
         }
         budget < page
     }

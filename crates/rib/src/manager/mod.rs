@@ -1494,6 +1494,8 @@ pub struct RibManager {
     /// Inert policy requests behind the current preparation, in admission
     /// order. Bounded by the primary channel capacity.
     first_group_deferred_intents: VecDeque<RibUpdate>,
+    /// Clients whose denied-path records the first of them waits for.
+    awaited_denials: HashSet<PeerId>,
     /// The oldest observed head behind the bounded intent queue, across both lanes.
     first_group_held_head: first_group_order::HeldHead,
     /// Process-local mutation versions bound into opaque route-page tokens.
@@ -3944,6 +3946,7 @@ impl RibManager {
             stale_expiry: None,
             first_group_commit_remaining: None,
             first_group_deferred_intents: VecDeque::new(),
+            awaited_denials: HashSet::new(),
             first_group_held_head: first_group_order::HeldHead::Open,
             parked: parked_primaries::ParkedPrimaries::default(),
             orr_rebuild_owed_updates: 0,
@@ -6413,8 +6416,13 @@ impl RibManager {
             self.release_primary_reads.push_back(update);
             return;
         }
-        if self.waits_for_denial_records(&update) || self.reserve_other_policy_destination(&update)
-        {
+        let awaited = self.clients_lacking_denials(&update);
+        if !awaited.is_empty() {
+            self.awaited_denials = awaited;
+            self.first_group_deferred_intents.push_front(update);
+            return;
+        }
+        if self.reserve_other_policy_destination(&update) {
             self.first_group_deferred_intents.push_front(update);
             return;
         }
@@ -9401,8 +9409,10 @@ impl RibManager {
         let latch_released = Arc::clone(&self.outbound_latch_released);
         let mut query_rx_open = true;
         let mut primary_run = PrimaryRunBudget::default();
-        // When the last denied-path pages that a reload waits for ended.
+        // When the last denied-path pages that a reload waits for ended, and
+        // the time that they are owed.
         let mut awaited_pages_ended: Option<std::time::Instant> = None;
+        let mut awaited_pages_owed = std::time::Duration::ZERO;
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
@@ -9821,6 +9831,7 @@ impl RibManager {
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
+                let pages_started = std::time::Instant::now();
                 let recorded_denials = self.advance_denial_records();
                 let progressed = validated_unicast
                     || validated_flowspec
@@ -9834,21 +9845,27 @@ impl RibManager {
                 }
                 // One UPDATE can take a hundred times longer than a page, and
                 // the caller of a waiting reload has a deadline. Give the
-                // pages the time that went to input since the last ones.
-                let input = awaited_pages_ended.map(|ended| ended.elapsed());
-                let pages_started = std::time::Instant::now();
-                while self.held_for_denial_records().is_some()
-                    && input.is_some_and(|input| pages_started.elapsed() < input)
-                {
+                // pages the time that went to other work since the last ones,
+                // and look at the timers and the service above in between.
+                if let Some(ended) = awaited_pages_ended.take() {
+                    awaited_pages_owed += pages_started.duration_since(ended);
+                }
+                let budget = awaited_pages_owed.min(self.flush_poll_budget);
+                while self.held_for_denial_records().is_some() && pages_started.elapsed() < budget {
                     self.advance_denial_records();
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
                     tokio::task::yield_now().await;
                 }
-                awaited_pages_ended = self
-                    .held_for_denial_records()
-                    .is_some()
-                    .then(std::time::Instant::now);
+                if self.held_for_denial_records().is_some() {
+                    awaited_pages_owed = awaited_pages_owed.saturating_sub(pages_started.elapsed());
+                    if !awaited_pages_owed.is_zero() {
+                        continue;
+                    }
+                    awaited_pages_ended = Some(std::time::Instant::now());
+                } else {
+                    awaited_pages_owed = std::time::Duration::ZERO;
+                }
 
                 let release_pending = self.marker_release_pending();
                 if release_pending && !marker_release_armed {

@@ -5,7 +5,7 @@ mod pcb;
 pub(super) use pcb::RANK_DISCARDS_BEFORE_FORCED;
 
 use super::intake::operation;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
 use smallvec::{SmallVec, smallvec};
@@ -596,27 +596,48 @@ impl RibManager {
     }
 
     /// The first retained command, if the build slot does not keep it and it
-    /// moves a client whose record of denied paths is not complete. Route
-    /// input and reads pass it, and what must follow it is retained too.
+    /// waits for records of denied paths. Route input and reads pass it, and
+    /// what must follow it is retained too. It does nothing any more, and so
+    /// waits for nothing, once the caller of a reload has given up.
     pub(super) fn held_for_denial_records(&self) -> Option<&RibUpdate> {
         let slot = self.first_group_build.as_ref();
-        if self.denial_records.is_empty()
+        if self.awaited_denials.is_empty()
             || slot.is_some_and(|job| job.writer.is_some() || job.other_destination_waits)
         {
             return None;
         }
-        let command = self.first_group_deferred_intents.front()?;
-        self.waits_for_denial_records(command).then_some(command)
+        let held = self.first_group_deferred_intents.front()?;
+        let abandoned = matches!(
+            operation(held),
+            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } if reply.is_closed()
+        );
+        (!abandoned).then_some(held)
     }
 
-    /// Whether `update` is a reload of a client that lacks part of its record.
-    pub(super) fn waits_for_denial_records(&self, update: &RibUpdate) -> bool {
-        let command = operation(update);
-        matches!(
-            command,
-            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
-                | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
-        ) && self.lacks_denial_records(authoritative_replacements(command))
+    /// The clients that `update` gives another policy while they lack part of
+    /// their records. A rollback names clients that never moved, too.
+    pub(super) fn clients_lacking_denials(&self, update: &RibUpdate) -> HashSet<PeerId> {
+        let replacements = match operation(update) {
+            RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            } if !reply.is_closed() => replacements,
+            RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                replacements
+            }
+            _ => return HashSet::new(),
+        };
+        if !self.denial_records_runnable() {
+            return HashSet::new();
+        }
+        let pending = self.pending_denial_clients();
+        let moving = replacements.iter().filter(|replacement| {
+            #[cfg(test)]
+            super::slice_timing::record_work("awaited_client_checks", 1);
+            pending.contains(&replacement.peer)
+                && self.export_chains.get(&replacement.peer) != Some(&replacement.export_policy)
+        });
+        moving.map(|replacement| replacement.peer).collect()
     }
 
     fn writer_needs_group(&mut self, update: &RibUpdate, gid: usize) -> bool {

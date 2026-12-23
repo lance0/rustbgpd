@@ -10,6 +10,7 @@ use rustbgpd_wire::LargeCommunity;
 mod comparison;
 mod denials;
 mod pages;
+mod record_waits;
 
 const RS: u32 = 64512;
 const OLD: u32 = 0xfde8_000b;

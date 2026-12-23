@@ -1460,12 +1460,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   client whose record still had the old denial.
   A record must be complete before its client moves again. An authoritative
   reload, or its rollback, that names a client whose record is not waits for
-  the pages, and the wait counts against its deadline. Meanwhile route input
-  and reads go on, the pages get as much time as the input, and later policy
-  commands stay in order behind the reload. Input that must not pass the
-  reload, such as the new session of a client in it, stops the queue until the
-  pages are written, which then take every turn. A clean transition of such a
-  client is refused (`clean_transition/inventory_rejected`), so the
+  the pages, and the wait counts against its deadline. A reload whose caller
+  gave up, or a rollback to the policy that the clients already have, does not
+  wait. Meanwhile route input and reads go on, the pages get as much time as
+  the input, and later policy commands stay in order behind the reload. Input
+  that must not pass the reload, such as the new session of a client in it,
+  stops the queue until the pages are written, which then take every turn. A
+  clean transition of such a client is refused (`clean_transition/inventory_rejected`), so the
   authoritative reload takes over. A client that leaves the group alone first
   gets the rest of its record. If its session ends, the unfinished record goes
   with it, and the next session starts a new one. A path withdrawn before its

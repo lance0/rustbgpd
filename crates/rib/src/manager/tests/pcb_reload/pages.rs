@@ -15,13 +15,13 @@ const THIRD: u32 = 0xfde8_000d;
 /// Several pages of up to 1,024 buckets.
 const ROWS: u16 = 3000;
 
-type Pending = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
+pub(super) type Pending = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
 
 fn client(n: u8) -> PeerId {
     peer_v4(Ipv4Addr::new(198, 51, 100, n))
 }
 
-fn reload_command(peers: &[PeerId], policy: &PolicyChain) -> (RibUpdate, Pending) {
+pub(super) fn reload_command(peers: &[PeerId], policy: &PolicyChain) -> (RibUpdate, Pending) {
     let (reply, response) = oneshot::channel();
     let command = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: batch_replacements(peers, policy),
@@ -524,7 +524,7 @@ async fn a_waiting_reload_gets_its_turn() {
         assert!(manager.denial_records_runnable(), "case {case}");
         model.policy = denying(THIRD, |entry| entry.match_local_pref_le = Some(200));
         let (second, response) = reload_command(&model.peers(), &model.policy);
-        assert!(manager.waits_for_denial_records(&second));
+        assert!(!manager.clients_lacking_denials(&second).is_empty());
         if !paged {
             manager.first_group_build_min_routes = usize::MAX;
         }
@@ -580,7 +580,7 @@ async fn a_waiting_reload_outlives_its_clients() {
         manager.handle_update(first);
         build(&mut manager);
         let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
-        assert!(manager.waits_for_denial_records(&second));
+        assert!(!manager.clients_lacking_denials(&second).is_empty());
         if !paged {
             manager.first_group_build_min_routes = usize::MAX;
         }
@@ -630,8 +630,10 @@ async fn a_waiting_reload_gets_half_of_the_time() {
     manager.handle_update(first);
     build(&mut manager);
     let (second, mut response) = reload_command(&model.peers(), &deny(THIRD));
-    assert!(manager.waits_for_denial_records(&second));
+    assert!(!manager.clients_lacking_denials(&second).is_empty());
     manager.first_group_build_min_routes = usize::MAX;
+    // With one page in a turn, the pages need many turns to catch up.
+    manager.flush_poll_budget = std::time::Duration::ZERO;
     primary.try_send(second).unwrap();
     let entries = || work("denial_record_entries");
     let (before, mut sent) = (entries(), 0);
@@ -1158,4 +1160,161 @@ fn an_abandoned_build_retires_its_control_index() {
         walk_pending(&mut manager, &mut model, pending);
         model.check(&manager, &format!("per_client_best={per_client_best}"));
     }
+}
+
+type Told = BTreeMap<(std::net::IpAddr, Option<std::net::IpAddr>, Prefix), usize>;
+
+/// Which denials the clients were told of since the last call.
+fn told(manager: &mut RibManager, told: &mut Told) {
+    assert!(manager.route_event_history.len() < 4096, "history overflow");
+    for event in std::mem::take(&mut manager.route_event_history) {
+        if event.event_type == RouteEventType::PolicyFiltered {
+            let key = (event.target_peer.unwrap(), event.peer, event.prefix);
+            *told.entry(key).or_default() += 1;
+        }
+    }
+}
+
+/// Three reloads with input between and during the record pages. Written in
+/// small pages or all at once, the records, routes and counters are equal.
+/// Without input on a prefix its events are equal too, and input can only
+/// take some away.
+#[expect(
+    clippy::too_many_lines,
+    reason = "three reloads with input run the same way in both modes"
+)]
+#[test]
+fn record_pages_match_records_written_at_once() {
+    const FEW: u16 = 120;
+    let at_most = |tag, pref| denying(tag, |entry| entry.match_local_pref_le = Some(pref));
+    let at_least = |tag, pref| denying(tag, |entry| entry.match_local_pref_ge = Some(pref));
+    let (mut pending_events, mut held, mut same) = (0, 0, 0);
+    for seed in 0..60_u32 {
+        let policies = match seed % 4 {
+            0 => [at_most(NEW, 250), at_most(THIRD, 150), at_most(NEW, 300)],
+            1 => [at_most(NEW, 300), community_chain(THIRD), at_most(NEW, 200)],
+            2 => [at_most(NEW, 200), at_least(THIRD, 250), at_most(OLD, 300)],
+            _ => [
+                at_least(NEW, 300),
+                at_most(THIRD, 300),
+                community_chain(OLD),
+            ],
+        };
+        let old = if seed % 3 == 0 {
+            community_chain(OLD)
+        } else {
+            at_most(OLD, 200)
+        };
+        let run = |paged: bool, counts: &mut [usize; 2]| {
+            let (mut manager, _primary, mut model) =
+                full_pages(|| installed_with(seed, FEW, PER_CLIENT_BEST, old.share()));
+            manager.route_event_history.clear();
+            let (mut events, mut touched) = (Told::new(), HashSet::new());
+            for (round, policy) in (0_u32..).zip(&policies) {
+                model.policy = policy.share();
+                let (command, mut answer) = reload_command(&model.peers(), policy);
+                TEST_PAGE_ROWS.set(if paged { 16 } else { 1024 });
+                manager.handle_update(command);
+                while manager.held_for_denial_records().is_some() {
+                    counts[1] += 1;
+                    // The events are also read in between.
+                    if counts[1].is_multiple_of(5) && paged {
+                        manager.advance_denial_records();
+                        told(&mut manager, &mut events);
+                    }
+                    manager.advance_denial_records();
+                }
+                if let Some(command) = manager.take_first_group_deferred_intent() {
+                    manager.handle_update(command);
+                }
+                build(&mut manager);
+                let mut pending = answer.try_recv().unwrap().unwrap();
+                while manager.optional_destination_retirement_active() {
+                    manager.advance_optional_destination_retirement();
+                }
+                full_pages(|| {
+                    finish_paced_replacements(&mut manager, pending.split_off(0), policy);
+                });
+                if !paged {
+                    while manager.advance_denial_records() {}
+                }
+                told(&mut manager, &mut events);
+                for n in 0..5 {
+                    let event = INPUT[(seed + round + n) as usize % 3];
+                    counts[0] += usize::from(manager.denial_records_runnable());
+                    let before = model.paths.clone();
+                    let salt = seed * 131 + round * 17 + n * 5;
+                    for message in model.send(event, salt) {
+                        full_pages(|| {
+                            manager.handle_update(message);
+                            drain_route_chunks(&mut manager);
+                        });
+                    }
+                    for i in 0..FEW {
+                        let of = |paths: &BTreeMap<(u16, u8), Route>| -> Vec<_> {
+                            let rows = paths.range((i, 0)..=(i, u8::MAX));
+                            rows.map(|(key, route)| (*key, Arc::clone(&route.attributes)))
+                                .collect()
+                        };
+                        if of(&before) != of(&model.paths) || u32::from(i) % 97 == salt % 97 {
+                            touched.insert(path_key(i));
+                        }
+                    }
+                    told(&mut manager, &mut events);
+                    manager.advance_denial_records();
+                    told(&mut manager, &mut events);
+                    model.read();
+                }
+            }
+            while manager.advance_denial_records() {
+                told(&mut manager, &mut events);
+            }
+            told(&mut manager, &mut events);
+            TEST_PAGE_ROWS.set(1024);
+            model.read();
+            let records: Vec<_> = model
+                .peers()
+                .iter()
+                .map(|&peer| retained_policy_rejection_keys(&manager, peer))
+                .collect();
+            let counters: Vec<_> = model
+                .peers()
+                .iter()
+                .map(|peer| {
+                    let now = manager.export_policy_counters[peer].snapshot();
+                    (
+                        now.export_policy_routes_permitted,
+                        now.export_policy_routes_denied,
+                    )
+                })
+                .collect();
+            let wires: Vec<_> = model
+                .clients
+                .values()
+                .map(|(_, wire)| wire.clone())
+                .collect();
+            assert!(manager.dirty_peers.is_empty());
+            model.check(&manager, &format!("seed {seed} paged={paged}"));
+            (wires, records, counters, events, touched)
+        };
+        let mut counts = [0; 2];
+        let paged = run(true, &mut counts);
+        let whole = run(false, &mut [0; 2]);
+        pending_events += counts[0];
+        held += counts[1];
+        assert_eq!(paged.0, whole.0, "seed {seed}: routes");
+        assert_eq!(paged.1, whole.1, "seed {seed}: records");
+        assert_eq!(paged.2, whole.2, "seed {seed}: counters");
+        assert_eq!(paged.4, whole.4);
+        for key in paged.3.keys().chain(whole.3.keys()) {
+            let [in_pages, once] =
+                [&paged.3, &whole.3].map(|told| told.get(key).copied().unwrap_or(0));
+            assert!(in_pages <= once, "seed {seed} {key:?}: {in_pages} > {once}");
+            if !paged.4.contains(&key.2) {
+                assert_eq!(in_pages, once, "seed {seed} {key:?}");
+                same += 1;
+            }
+        }
+    }
+    assert!(pending_events > 100 && held > 100 && same > 1000);
 }
