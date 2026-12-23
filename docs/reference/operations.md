@@ -1653,10 +1653,14 @@ rename.
   and the edit stays on disk.
   - A config transaction (`rbgp config apply`, rollback, gNMI `Set`)
     compensates its runtime change and returns `FAILED_PRECONDITION`.
-  - A neighbor, policy, peer-group or FIB-table RPC cannot undo its runtime
-    change. It returns `INTERNAL` and the daemon
-    [fences and exits 70](#runtime-config-settlement-fail-stop). The
-    supervisor restarts it from the edited file.
+  - A neighbor, policy, or peer-group RPC cannot undo its runtime change.
+    The daemon [fences and exits 70](#runtime-config-settlement-fail-stop),
+    so the call ends without a gRPC status. The supervisor restarts the
+    daemon from the edited file.
+  - A FIB-table RPC restores its previous table set and returns
+    `FAILED_PRECONDITION` (`FIB candidate was not published: …`); the
+    daemon keeps running. If that restoration cannot be proven, the daemon
+    fences and exits 70 in the same way.
 
 A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
 the accepted config file's `[[fib_tables]]` differ from the running FIB
@@ -3005,7 +3009,7 @@ The telemetry HTTP listener exposes these read-only paths:
 
 | Path | Success | Failure |
 |------|---------|---------|
-| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render exceeds 5 s (the render itself keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
+| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render slot plus the render itself exceeds 5 s (the render keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
 | `/livez` | `200 ok` once the listener accepts connections | No actor checks. While all 64 connections are in use, the listener closes connections that have not sent their request line within 250 ms of being accepted, oldest first, so idle or slow-sending clients cannot keep `/livez` and `/readyz` waiting for a connection |
 | `/readyz` | `200 ready` when PeerManager and RIB respond within 200 ms total and the gRPC server is not being restarted | `503 not ready: <reason>`; `gRPC server is restarting` between an unexpected gRPC server exit and its restart |
 | `/dp-readyz` (opt-in alpha) | `200 dataplane workers ready` after each configured FIB/EVPN worker has completed an initial attempt and continues making progress | `404` when disabled; `503` when not configured, starting, unavailable, closed, stale, or an EVPN L3 write remains unresolved for more than two dump intervals (`evpn kernel held L3 write`) |
