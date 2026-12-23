@@ -86,8 +86,10 @@ Enable ==
     /\ incident' = [Empty EXCEPT !.exclude = "operator"]
     /\ g' = [g EXCEPT !.manual = TRUE, !.last = "run"]
     /\ UNCHANGED <<prior, candidate, pc, result>>
+\* A disabled neighbor keeps an idle session, which can still crash.
 Stop(why) ==
-    /\ n.place # "held" /\ n.hold = "none" /\ (why = "disable" \/ n.enabled \/ n.latch)
+    /\ n.place # "held" /\ n.hold = "none"
+    /\ (why \in {"disable", "crash"} \/ n.enabled \/ n.latch)
     /\ n' = [n EXCEPT !.enabled = FALSE, !.hold = why, !.left = Off,
                       !.owed = @ /\ ~Rule(why)]
     /\ carried' = Off

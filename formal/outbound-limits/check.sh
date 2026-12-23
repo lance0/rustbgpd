@@ -29,6 +29,8 @@ control tombstone NothingLost
 control keep-blocked Settled
 control headroom Settled
 control page-settles Settled TRUE
+control serve Served
+control serve Served TRUE
 
 # The code itself does not keep the strict rule in these two states.
 for state in InGroup AfterSplit; do

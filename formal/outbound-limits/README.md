@@ -17,6 +17,8 @@ group's table, the client's own admitted set (only while a limit or its removal
 is open), a record of what a client that fell behind was sent, and candidate
 withdrawals. That record can be refused for lack of room.
 
+- `Served`: while work is pending and the client reads, the daemon can always
+  take a step of its own. No work waits for a table change or an operator.
 - `Settled`: with nothing pending, the client holds only current prefixes, and
   as many as the limit admits. Which ones is left open.
 - `NothingLost`: the sender can always name every prefix that the client holds
@@ -31,9 +33,8 @@ withdrawals. That record can be refused for lack of room.
   checked against its group's count, a split one against nothing.
 
 TLC explores every reachable state, twice: once with resyncs in one turn, once
-with resyncs in pages where the code allows them. It also checks for deadlock;
-the model can stop only with no pending work. This is a safety check, not a
-bound on time.
+with resyncs in pages where the code allows them. This is a safety check: it
+does not show that the pending work ends, or when.
 
 | Resync | Distinct states |
 |---|---|
@@ -69,6 +70,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `tombstone`: a withdrawal that the client missed is not recorded | `NothingLost` |
 | `keep-blocked`: during a rebuild a blocked prefix is not withdrawn | `Settled` |
 | `headroom`: room that opens under a limit is not used | `Settled` |
+| `serve`: the daemon never catches up by itself | `Served` |
 | `page-settles`: the end of a paged resync also cancels the resend of a removed limit | `Settled` |
 
 ## Action map

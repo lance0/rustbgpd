@@ -66,6 +66,7 @@ fault start-unbound Undone 's/"held" -> "wait"/"held" -> "start"/'
 fault forget-enable OperatorWins 's/incident.exclude # "operator"/TRUE/'
 fault forget-disable OperatorWins 's|ELSE @ /\\ ~prior.down|ELSE (@ \\/ n.hold = "disable") /\\ ~prior.down|'
 fault enable-disabled Undone 's|incident.exclude # "disabled" /\\|TRUE /\\|'
+fault enable-crashed Undone '/^Reenables ==/s/"disable"}/"disable", "crash"}/'
 fault stay-down Undone 's/IF candidate.down THEN Reenables/IF candidate.down THEN @/'
 fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/
     s/ELSE Delay(new)/ELSE IF new = 0 THEN t ELSE Delay(new)/'

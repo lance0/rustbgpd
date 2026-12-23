@@ -159,13 +159,13 @@ The recipe checks `ComesDue` separately on a static neighbor with that two-tick 
 
 One static or interface-only neighbor, initially running, configured down, disabled by an operator or stopped by a prefix limit. An earlier stop can have no countdown, a running countdown or one already due. The trial can clear `admin_down`, which does not clear a latch, and the undo then restores it. On a static neighbor the trial can also set `admin_down`. Interface-only neighbors follow the same rule, which only `unnumbered/transaction_limit.rs` tests. A trial that keeps an `admin_down` already in place is not modeled, nor one that starts after an operator enabled the neighbor against `admin_down`. Limits range over 1 and 2; counts of 2 and 3 include equality with the restored limit and a breach of both limits. Intervals vary independently over absent, one tick and two ticks. Either setting, both or neither can change.
 
-`Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
+`Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch, which the idle session of a neighbor that the trial disabled can also do. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
 The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, a matching receipt and a notice from the current or retiring primary. It omits dynamic admission, BFD, queues, path limits and journal recovery. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
-The recipe checks all six invariants over 272,463 distinct states. It requires every action to run and each of the 31 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all six invariants over 272,967 distinct states. It requires every action to run and each of the 32 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -185,6 +185,7 @@ The recipe checks all six invariants over 272,463 distinct states. It requires e
 | `wrong-interval`, `arm-disabled`, `failed-release-spends-timer` | `OneAttempt` |
 | `no-release`, `ignore-count`, `lift-second`, `lift-crash`, `start-unbound` | `Undone` |
 | `enable-disabled`: taking back `admin_down` enables a neighbor that an operator had disabled | `Undone` |
+| `enable-crashed`: taking back `admin_down` enables a neighbor that the session-crash latch holds | `Undone` |
 | `stay-down`: taking back `admin_down` leaves the neighbor disabled | `Undone` |
 | `forget-enable`, `forget-disable` | `OperatorWins` |
 | `keep-trial`: confirm clears the stop | `Confirmed` |

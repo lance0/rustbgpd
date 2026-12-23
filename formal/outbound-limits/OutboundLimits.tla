@@ -5,7 +5,6 @@ EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS Keys, Limits, Paged, Omit
 VARIABLES table, c, limit, counted, edit
 
-vars == <<table, c, limit, counted, edit>>
 None == 0       \* no limit
 Max == 9        \* a removed limit whose resend is owed (NonZeroU32::MAX)
 Refused == [known |-> FALSE, keys |-> {}]
@@ -207,10 +206,13 @@ Stall == ~c.full /\ (Grouped(c) \/ c.dirty) /\ Put([c EXCEPT !.full = TRUE])
 Read == c.full /\ Put([c EXCEPT !.full = FALSE])
 
 Pending(p) == p.dirty \/ p.paging \/ p.due
-\* Deadlock checking then requires a step for all pending work.
-Done == ~Pending(c) /\ UNCHANGED vars
-Next == Change \/ Resync \/ StartPages \/ Page \/ EndPages \/ Recover
-        \/ Split \/ Edit \/ Stall \/ Read \/ Done
+\* What the daemon does by itself to catch up.
+Serve == Omit # "serve" /\ (Resync \/ StartPages \/ Page \/ EndPages \/ Recover)
+Next == Change \/ Serve \/ Split \/ Edit \/ Stall \/ Read
+
+\* Pending work never waits for a table change or an operator, only for the
+\* client to read. Deadlock checking cannot see this: Change is always possible.
+Served == Pending(c) /\ ~c.full => ENABLED Serve
 
 \* Nothing pending: exactly the allowed prefixes, as many as the limit admits.
 Settled == ~Pending(c) =>
