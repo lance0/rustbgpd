@@ -3,7 +3,9 @@ use super::*;
 use crate::config::AcceptedConfigSnapshot;
 use crate::config_persister::ConfigMutation;
 use crate::peer_manager::InternalCommand;
-use crate::peer_manager::generation::{ReloadGenerationOutcome, ReloadGenerationReceipt};
+use crate::peer_manager::generation::{
+    CompensatedGeneration, ReloadGenerationOutcome, ReloadGenerationReceipt,
+};
 use crate::reload::{AcceptedBridgeReplacement, SighupReloadOutcome, SighupReloadPlan};
 
 fn generation_reply(
@@ -58,7 +60,10 @@ async fn evpn_source_authority_follows_generation_bridge_adoption() {
     for outcome in [
         ReloadGenerationOutcome::Applied(ReloadGenerationReceipt::default()),
         ReloadGenerationOutcome::RejectedNoEffect("injected rejection".into()),
-        ReloadGenerationOutcome::FullyCompensated("injected compensation".into()),
+        ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration {
+            error: "injected compensation".into(),
+            stops_pending: Vec::new(),
+        }),
     ] {
         let applied = matches!(outcome, ReloadGenerationOutcome::Applied(_));
         let dir = tempfile::tempdir().unwrap();

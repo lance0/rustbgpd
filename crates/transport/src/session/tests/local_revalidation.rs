@@ -74,6 +74,31 @@ fn deny_invalid_statement(rpki: bool) -> PolicyStatement {
     statement
 }
 
+/// A change that names no table: one that is not in use.
+fn changed_vrps(entries: Vec<VrpEntry>) -> ValidationDelta {
+    ValidationDelta::Rpki(Some((entries.into(), std::sync::Weak::new())))
+}
+
+fn changed_asns(customers: &[u32]) -> ValidationDelta {
+    let changed = customers.iter().copied().collect();
+    ValidationDelta::Aspa(Some((Arc::new(changed), std::sync::Weak::new())))
+}
+
+/// `delta` as the change that leads to `snapshot`.
+fn leading_to(snapshot: &ValidationSnapshot, delta: ValidationDelta) -> ValidationDelta {
+    match delta {
+        ValidationDelta::Rpki(Some((vrps, _))) => {
+            let table = snapshot.vrp_table.as_ref().map(Arc::downgrade);
+            ValidationDelta::Rpki(Some((vrps, table.unwrap_or_default())))
+        }
+        ValidationDelta::Aspa(Some((changed, _))) => {
+            let table = snapshot.aspa_table.as_ref().map(Arc::downgrade);
+            ValidationDelta::Aspa(Some((changed, table.unwrap_or_default())))
+        }
+        full => full,
+    }
+}
+
 struct Fixture {
     session: PeerSession,
     rib_rx: mpsc::Receiver<RibUpdate>,
@@ -185,6 +210,7 @@ impl Fixture {
     /// Publish the new snapshot, then run the session's answer and every
     /// queued chunk, as the run loop would.
     async fn revalidate(&mut self, snapshot: ValidationSnapshot, delta: ValidationDelta) {
+        let delta = leading_to(&snapshot, delta);
         self.validation.send_replace(snapshot);
         assert_eq!(
             self.session.revalidate_import(&delta),
@@ -221,7 +247,7 @@ async fn vrp_added_admits_previously_invalid_route_without_route_refresh() {
 
     f.revalidate(
         vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+        changed_vrps(vec![vrp(INVALID, 65002)]),
     )
     .await;
 
@@ -238,7 +264,7 @@ async fn vrp_removed_withdraws_accepted_route_locally() {
 
     f.revalidate(
         vrps(vec![vrp(VALID, 65099)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(VALID, 65002), vrp(VALID, 65099)]))),
+        changed_vrps(vec![vrp(VALID, 65002), vrp(VALID, 65099)]),
     )
     .await;
 
@@ -344,7 +370,7 @@ async fn unrelated_delta_touches_no_retained_route() {
         vrp(INVALID, 65099),
         vrp(OTHER, 65002),
     ]));
-    let delta = ValidationDelta::Rpki(Some(Arc::from(vec![vrp(OTHER, 65002)])));
+    let delta = changed_vrps(vec![vrp(OTHER, 65002)]);
     assert!(matches!(
         f.session.revalidate_import(&delta),
         ImportRevalidation::Local { .. }
@@ -362,7 +388,7 @@ async fn unrelated_delta_touches_no_retained_route() {
 async fn withdrawn_retained_route_is_not_resurrected() {
     let mut f = fixture(vrps(vec![vrp(INVALID, 65099)]), deny_invalid(true)).await;
     let fixed = || vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]);
-    let delta = || ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)])));
+    let delta = || changed_vrps(vec![vrp(INVALID, 65002)]);
 
     // Withdrawn before the delta.
     f.announce(INVALID).await;
@@ -432,9 +458,7 @@ async fn reject_bound_overflow_falls_back_to_route_refresh() {
     // locally, so the session asks for the peer's replay at once.
     assert!(matches!(
         f.session
-            .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![vrp(
-                VALID, 65002
-            )])))),
+            .revalidate_import(&changed_vrps(vec![vrp(VALID, 65002)])),
         ImportRevalidation::Local { .. }
     ));
     f.announce(INVALID).await;
@@ -501,7 +525,7 @@ async fn enhanced_refresh_window_sweeps_unreplayed_retained_input() {
     // The peer has not re-sent the route yet: nothing local to replay.
     f.revalidate(
         vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+        changed_vrps(vec![vrp(INVALID, 65002)]),
     )
     .await;
     assert_eq!(f.rib_routes(), (vec![], vec![]));
@@ -603,7 +627,7 @@ async fn mid_session_store_completes_after_every_unicast_family_refreshes() {
     f.rib_routes();
     f.revalidate(
         vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+        changed_vrps(vec![vrp(INVALID, 65002)]),
     )
     .await;
     assert_eq!(f.rib_routes(), (vec![Prefix::V4(prefix(INVALID))], vec![]));
@@ -817,7 +841,7 @@ async fn aspa_change_admits_and_withdraws_locally() {
     // An unrelated customer ASN changes: nothing is queued.
     f.validation
         .send_replace(aspa(vec![(65004, 65099), (65003, 65002), (65123, 1)]));
-    let unrelated = ValidationDelta::Aspa(Some(Arc::new([65123].into_iter().collect())));
+    let unrelated = changed_asns(&[65123]);
     assert!(matches!(
         f.session.revalidate_import(&unrelated),
         ImportRevalidation::Local { .. }
@@ -827,7 +851,7 @@ async fn aspa_change_admits_and_withdraws_locally() {
     // 65004 now authorizes 65002, 65003 stops doing so.
     f.revalidate(
         aspa(vec![(65004, 65002), (65003, 65099)]),
-        ValidationDelta::Aspa(Some(Arc::new([65003, 65004].into_iter().collect()))),
+        changed_asns(&[65003, 65004]),
     )
     .await;
     assert_eq!(
@@ -911,7 +935,7 @@ async fn aspa_change_revalidates_ipv6_and_add_path_locally() {
     // Flip U-SPAS entries: path_id 2 becomes Valid (admitted), path_id 1 becomes Invalid (withdrawn).
     f.revalidate(
         aspa(vec![(65003, 65099), (65004, 65002)]),
-        ValidationDelta::Aspa(Some(Arc::new([65003, 65004].into_iter().collect()))),
+        changed_asns(&[65003, 65004]),
     )
     .await;
     let mut announced = Vec::new();
@@ -968,7 +992,7 @@ async fn ipv6_mp_reach_input_replays_with_its_next_hop() {
         ]))),
         aspa_table: None,
     });
-    let delta = ValidationDelta::Rpki(Some(Arc::from(vec![covering(65002)])));
+    let delta = changed_vrps(vec![covering(65002)]);
     assert!(matches!(
         f.session.revalidate_import(&delta),
         ImportRevalidation::Local { .. }
@@ -1013,7 +1037,7 @@ async fn run_loop_answers_then_replays_queued_work() {
     let (reply, answer) = oneshot::channel();
     cmd_tx
         .send(PeerCommand::RevalidateImport {
-            delta: ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+            delta: changed_vrps(vec![vrp(INVALID, 65002)]),
             reply,
         })
         .await
@@ -1078,7 +1102,7 @@ async fn queued_revalidation_waits_behind_a_spent_ingest_budget() {
         let (reply, answer) = oneshot::channel();
         cmd_tx
             .send(PeerCommand::RevalidateImport {
-                delta: ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+                delta: changed_vrps(vec![vrp(INVALID, 65002)]),
                 reply,
             })
             .await
@@ -1154,7 +1178,7 @@ async fn replay_normalizes_discarded_attributes_without_recounting_them() {
 
     f.revalidate(
         vrps(vec![vrp(INVALID, 65099), vrp(INVALID, 65002)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(INVALID, 65002)]))),
+        changed_vrps(vec![vrp(INVALID, 65002)]),
     )
     .await;
 
@@ -1223,8 +1247,7 @@ async fn replay_keeps_unspecified_global_link_local_route_without_capability_77(
         f.validation
             .send_replace(vrps(vec![vrp(65099), vrp(65002)]));
         assert!(matches!(
-            f.session
-                .revalidate_import(&ValidationDelta::Rpki(Some(Arc::from(vec![vrp(65002)])))),
+            f.session.revalidate_import(&changed_vrps(vec![vrp(65002)])),
             ImportRevalidation::Local { .. }
         ));
         while f.session.revalidation_pending() {
@@ -1282,7 +1305,7 @@ async fn local_revalidation_preserves_received_at_for_mrt_originated_time() {
     tokio::time::sleep(Duration::from_millis(1100)).await;
     f.revalidate(
         vrps(vec![vrp(VALID, 65002), vrp(VALID, 65099)]),
-        ValidationDelta::Rpki(Some(Arc::from(vec![vrp(VALID, 65099)]))),
+        changed_vrps(vec![vrp(VALID, 65099)]),
     )
     .await;
     let second = next_announced_route(&mut f);

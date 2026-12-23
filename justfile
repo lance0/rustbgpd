@@ -150,6 +150,10 @@ check-eor-wait:
 check-session-takeover:
     bash formal/session-takeover/check.sh
 
+# Check what a replay of a neighbor's kept routes accepts in TLC.
+check-kept-routes:
+    bash formal/kept-routes/check.sh
+
 
 # Check the pinned developer tooling versions.
 check-devtools:

@@ -1,0 +1,339 @@
+{
+  "verdict": "pass",
+  "samples": 2928,
+  "reloads_issued": 48,
+  "reloads_complete": 48,
+  "trips_executed": 6,
+  "trips_planned": 6,
+  "peak_rss_mb": 684.9,
+  "rss_late_slope_per_hour": -0.4993134313295793,
+  "intern_late_slope_per_hour": -0.003420923155919361,
+  "slope_window_evaluated": true,
+  "max_registration_wait_sec": 0,
+  "gates": {
+    "min_samples": {
+      "value": 2928,
+      "limit": 2592.0,
+      "pass": true
+    },
+    "session_floor": {
+      "value": {
+        "violations": 0,
+        "first": []
+      },
+      "pass": true
+    },
+    "reload_accounting": {
+      "value": {
+        "issued": 48,
+        "complete": 48,
+        "planned": 48
+      },
+      "pass": true
+    },
+    "trip_accounting": {
+      "value": {
+        "executed": 6,
+        "planned": 6,
+        "defects": {}
+      },
+      "pass": true
+    },
+    "exceeded_exact": {
+      "value": 6,
+      "limit": 6,
+      "pass": true
+    },
+    "flap_budget": {
+      "value": 6,
+      "limit": 6,
+      "pass": true
+    },
+    "msgs_sent_monotone": {
+      "value": {
+        "breaks": 0
+      },
+      "pass": true
+    },
+    "readyz": {
+      "value": {
+        "bad_samples": 0,
+        "status_failures": 0,
+        "latency_failures": 0,
+        "longest_consecutive": 0,
+        "first": [],
+        "in_reload_window": 0,
+        "limit_ms": 250.0,
+        "limit_consecutive": 3,
+        "sample_scrape_failures": 0,
+        "observation_gaps": [],
+        "observation_gap_count": 0
+      },
+      "pass": true
+    },
+    "rss_peak_mb": {
+      "value": 684.9,
+      "limit": 3072.0,
+      "pass": true
+    },
+    "rss_late_slope_per_hour": {
+      "value": -0.4993134313295793,
+      "limit": 10.0,
+      "pass": true,
+      "note": null
+    },
+    "intern_late_slope_per_hour": {
+      "value": -0.003420923155919361,
+      "limit": 100.0,
+      "pass": true,
+      "note": null
+    },
+    "no_abort": {
+      "value": [],
+      "pass": true
+    },
+    "outbound_registration_wait": {
+      "value": {
+        "max_seconds": 0,
+        "at_elapsed_sec": 0.0,
+        "samples_over_limit": 0
+      },
+      "limit": 300,
+      "pass": true
+    },
+    "neighbor_churn": {
+      "value": {
+        "planned": 48,
+        "first_mismatch": null
+      },
+      "pass": true
+    },
+    "daemon_log": {
+      "value": {
+        "records": 80419,
+        "errors": 0,
+        "defects": 0,
+        "warnings_by_message": {
+          "TCP connect failed": 6,
+          "gRPC authorization audit decision": 96,
+          "inbound connection from unknown peer, dropping": 147,
+          "max prefix exceeded": 6
+        },
+        "first_administrative_shutdown_unix": 1798012536.376164,
+        "sighup_settlements_unix": [
+          1797924698.337394,
+          1797926508.474285,
+          1797928319.355502,
+          1797930130.659221,
+          1797931945.183375,
+          1797933758.231208,
+          1797935572.543785,
+          1797937387.682808,
+          1797939320.389263,
+          1797941134.685219,
+          1797942944.790053,
+          1797944757.430474,
+          1797946567.908689,
+          1797948379.991338,
+          1797950190.729702,
+          1797952004.337317,
+          1797953936.952904,
+          1797955752.056392,
+          1797957566.95158,
+          1797959377.339464,
+          1797961187.9523,
+          1797963000.034496,
+          1797964811.897173,
+          1797966629.026392,
+          1797968562.90517,
+          1797970377.922826,
+          1797972193.013118,
+          1797974004.415316,
+          1797975815.42755,
+          1797977625.624474,
+          1797979438.154015,
+          1797981249.637261,
+          1797983182.98753,
+          1797984994.325832,
+          1797986805.320636,
+          1797988616.177036,
+          1797990428.415764,
+          1797992243.21171,
+          1797994053.944686,
+          1797995865.319269,
+          1797997802.960638,
+          1797999613.918303,
+          1798001425.238534,
+          1798003236.62654,
+          1798005052.034175,
+          1798006863.231229,
+          1798008678.193121,
+          1798010489.814911
+        ],
+        "examples": []
+      },
+      "pass": true
+    },
+    "management_evidence": {
+      "value": {
+        "errors": [],
+        "count_mismatches": []
+      },
+      "pass": true
+    },
+    "management_lifetime": {
+      "value": {
+        "load_start": 7988286.547378,
+        "measured_start": 7988286.660394724,
+        "measured_end": 8076161.737746789,
+        "stop_requested": 8076161.776483,
+        "load_end": 8076161.777523,
+        "last_operation_completed": 8076161.77297,
+        "engine_finish_release": 8076161.907149591,
+        "load_end_unix": 1798012536.1646154,
+        "engine_first_shutdown_unix": 1798012536.376164
+      },
+      "pass": true
+    },
+    "management_operations": {
+      "value": {
+        "metrics": 87845,
+        "neighbor": 17575,
+        "policy_stats": 17575,
+        "rib_prefix": 17575,
+        "doctor": 147
+      },
+      "pass": true
+    },
+    "management_completion": {
+      "value": {
+        "metrics": {
+          "scheduled": 87876,
+          "completed": 87845,
+          "ratio": 0.9996472301879922
+        },
+        "neighbor": {
+          "scheduled": 17575,
+          "completed": 17575,
+          "ratio": 1.0
+        },
+        "policy_stats": {
+          "scheduled": 17575,
+          "completed": 17575,
+          "ratio": 1.0
+        },
+        "rib_prefix": {
+          "scheduled": 17575,
+          "completed": 17575,
+          "ratio": 1.0
+        },
+        "doctor": {
+          "scheduled": 147,
+          "completed": 147,
+          "ratio": 1.0
+        }
+      },
+      "limit": 0.9,
+      "pass": true
+    },
+    "management_cadence": {
+      "value": {
+        "defects": [],
+        "operations": {
+          "metrics": {
+            "missed": 31,
+            "per_reload": {
+              "1": 1,
+              "2": 1,
+              "6": 1,
+              "8": 1,
+              "9": 1,
+              "10": 1,
+              "11": 1,
+              "12": 1,
+              "15": 1,
+              "16": 1,
+              "17": 1,
+              "21": 1,
+              "22": 1,
+              "23": 1,
+              "24": 1,
+              "26": 1,
+              "28": 1,
+              "30": 1,
+              "31": 1,
+              "32": 1,
+              "33": 1,
+              "34": 1,
+              "36": 1,
+              "39": 1,
+              "40": 1,
+              "41": 1,
+              "42": 1,
+              "43": 1,
+              "44": 1,
+              "45": 1,
+              "46": 1
+            },
+            "outside_windows": []
+          },
+          "neighbor": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "policy_stats": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "rib_prefix": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "doctor": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          }
+        }
+      },
+      "limit": 2,
+      "pass": true
+    },
+    "management_failures": {
+      "value": {
+        "count": 0,
+        "first": []
+      },
+      "pass": true
+    },
+    "management_availability": {
+      "value": {
+        "count": 0,
+        "per_operation": {
+          "metrics": 0,
+          "neighbor": 0,
+          "policy_stats": 0,
+          "rib_prefix": 0,
+          "doctor": 0
+        },
+        "misses": [],
+        "violations": [],
+        "limit_consecutive": 2,
+        "limit_per_operation": 3,
+        "reload_margin_sec": 10.0
+      },
+      "pass": true
+    },
+    "management_doctor": {
+      "value": {
+        "attempts": 147,
+        "failures": [],
+        "availability_misses": 0
+      },
+      "pass": true
+    }
+  }
+}
