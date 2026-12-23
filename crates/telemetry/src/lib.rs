@@ -18,10 +18,12 @@
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
+mod log_writer;
 pub mod logging;
 pub mod metrics;
 pub mod reason_labels;
 
+pub use log_writer::{LOG_FLUSH_LIMIT, flush_logs, write_stderr};
 pub use logging::{
     LOG_THROTTLE_INTERVAL, LogThrottle, LoggingError, PeerLevelHandle, init_logging,
     peer_level_layer, reload_per_peer_levels,

@@ -149,7 +149,7 @@ mod tests {
                 visibility,
             )
 
-    def test_lazy_gauge_must_return_the_literal_constructor(self):
+    def test_lazy_metric_must_return_the_literal_constructor(self):
         source = '''
 static LIVE: LazyLock<IntGauge> = LazyLock::new(|| {
     IntGauge::with_opts(Opts::new("bgp_live", "help")).expect("valid")
@@ -158,7 +158,12 @@ static LIVE: LazyLock<IntGauge> = LazyLock::new(|| {
         self.assertEqual(
             CHECK.static_metric_definitions(source), {"LIVE": ("bgp_live", "ordinary")}
         )
+        self.assertEqual(
+            CHECK.static_metric_definitions(source.replace("IntGauge", "IntCounter")),
+            {"LIVE": ("bgp_live", "ordinary")},
+        )
         for broken in (
+            source.replace("LazyLock<IntGauge>", "LazyLock<IntCounter>"),
             source.replace('"bgp_live"', "dynamic_name()"),
             source.replace('expect("valid")', 'expect("valid"); other_gauge()'),
         ):

@@ -14,6 +14,16 @@ use prometheus::{
     proto::MetricFamily,
 };
 
+/// Log lines dropped by the log writer. Process-wide like the log output
+/// itself: logging starts before any [`BgpMetrics`], and each registers it.
+pub(crate) static LOG_LINES_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::with_opts(Opts::new(
+        "bgp_log_lines_dropped_total",
+        "Log lines, gRPC audit lines included, that could not be written: the reader of the daemon's output had stalled and the log queue was full, or the write failed.",
+    ))
+    .expect("valid metric definition")
+});
+
 // ── Indexed per-peer metric vectors ───────────────────────────────
 //
 // A deletion must not collect a whole family: a `PeerVec` keeps a
@@ -4361,6 +4371,9 @@ impl BgpMetrics {
             .expect("metric not already registered");
         registry
             .register(Box::new(rib_stalled.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(LOG_LINES_DROPPED.clone()))
             .expect("metric not already registered");
         registry
             .register(Box::new(management_server_crashes.clone()))

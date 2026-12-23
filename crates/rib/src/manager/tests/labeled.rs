@@ -393,6 +393,8 @@ async fn labeled_add_path_no_advertise_compacts_and_withdraws_ranks() {
     let (announced, withdrawn) = drain_labeled_delta(&mut out_rx, &mut state);
     assert_eq!(announced.len(), 1);
     assert_eq!((announced[0].path_id, announced[0].peer), (1, second.peer));
+    assert_eq!(announced[0].nlri.labels, second.nlri.labels);
+    assert_eq!(announced[0].next_hop, second.next_hop);
     assert_eq!(
         withdrawn,
         vec![crate::route::LabeledRibRouteKey { prefix, path_id: 2 }]
@@ -1105,6 +1107,88 @@ async fn route_refresh_labeled_re_advertises_routes() {
 
     drop(tx);
     handle.await.unwrap();
+}
+
+/// Reannouncing a prefix under a new label refreshes the same key. Both
+/// an explicit end and a timeout sweep only the omitted key of this AFI.
+#[tokio::test(start_paused = true)]
+async fn labeled_refresh_keeps_the_new_label_and_sweeps_only_its_afi() {
+    let address = Ipv4Addr::new(10, 0, 0, 1);
+    let peer = peer_v4(address);
+    let kept = make_labeled_rib_route(address, 31, 100, 100);
+    let omitted = make_labeled_rib_route(address, 32, 101, 100);
+    let sibling = labeled_route_at(
+        address,
+        Prefix::V6(Ipv6Prefix::new("2001:db8:31::".parse().unwrap(), 48)),
+        "2001:db8::1".parse().unwrap(),
+        100,
+    );
+    for timeout in [false, true] {
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        manager.handle_update(registering_peer_up(peer, 0));
+        let (tx, mut out) = mpsc::channel(8);
+        let mut up = registration_with_sender(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), 0, tx);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = vec![kept.afi_safi(), sibling.afi_safi()];
+        manager.handle_update(up);
+        manager.handle_labeled_routes_received(
+            peer,
+            vec![kept.clone(), omitted.clone(), sibling.clone()],
+            vec![],
+        );
+        let mut table = HashMap::new();
+        drain_labeled_delta(&mut out, &mut table);
+        assert_eq!(table.len(), 3);
+
+        let (afi, safi) = kept.afi_safi();
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            session_id: 0,
+            peer,
+            afi,
+            safi,
+        });
+        let v4_deadline = manager.next_refresh_deadline().unwrap();
+        // Keep both snapshots stale, but only IPv4 due at the first deadline.
+        let lag = Duration::from_secs(1);
+        tokio::time::advance(lag).await;
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            session_id: 0,
+            peer,
+            afi: Afi::Ipv6,
+            safi,
+        });
+        let relabeled = make_labeled_rib_route(address, 31, 555, 100);
+        manager.handle_labeled_routes_received(peer, vec![relabeled], vec![]);
+        if timeout {
+            manager.expire_refresh_windows(v4_deadline);
+        } else {
+            manager.handle_update(RibUpdate::EndRouteRefresh {
+                session_id: 0,
+                peer,
+                afi,
+                safi,
+            });
+        }
+        let (sent, withdrawn) = drain_labeled_delta(&mut out, &mut table);
+        assert_eq!(withdrawn, [omitted.key()], "timeout={timeout}");
+        let stale = &manager.refresh_stale_labeled[&peer];
+        assert_eq!(stale.len(), 1);
+        assert!(stale.contains_key(&sibling.key()));
+        let active = &manager.refresh_in_progress[&peer];
+        assert_eq!(active.len(), 1);
+        assert!(active.contains(&sibling.afi_safi()));
+        assert_eq!(manager.next_refresh_deadline(), Some(v4_deadline + lag));
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].key(), kept.key());
+        assert_eq!(table[&kept.key()].nlri.labels[0].label, 555);
+        assert_eq!(table[&sibling.key()].nlri.labels, sibling.nlri.labels);
+    }
 }
 
 /// RFC 7313 `BoRR` snapshots the peer's labeled Adj-RIB-In as stale;
@@ -1941,6 +2025,22 @@ async fn labeled_llgr_stale_unchanged_toward_llgr_capable_ebgp_peer() {
         }
     }
     assert!(reannounced, "community must ride to the LLGR-capable peer");
+
+    // Refresh must apply the same negotiated LLGR gate as live updates.
+    tx.send(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        session_id: 0,
+        peer: target,
+        afi: Afi::Ipv4,
+        safi: Safi::LabeledUnicast,
+    })
+    .await
+    .unwrap();
+    let replay = fixture_update(out_rx.recv()).await;
+    assert_eq!(replay.labeled_announce.len(), 1);
+    assert_eq!(replay.labeled_announce[0].key(), key);
+    assert!(replay.labeled_announce[0].is_llgr_stale);
+    assert_eq!(replay.end_of_rib, labeled_sendable());
 
     drop(tx);
     handle.await.unwrap();
