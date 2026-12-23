@@ -29,6 +29,8 @@
 //! change, and starts one of the four paged sends ([`PAGED_SENDS`]) before it
 //! changes other routes. In the rest every table goes out in one turn.
 
+use std::collections::VecDeque;
+
 use rustbgpd_policy::{
     NeighborSetMatch, Policy, PolicyAction, PolicyChain, RouteModifications, sets::PrefixSetEntry,
 };
@@ -518,9 +520,17 @@ struct Link {
     /// Every filler route is due before IPv4's End-of-RIB: no policy or limit
     /// kept one back.
     filler_due: bool,
-    /// It may stay above its outbound limit, which came during its first
-    /// table: the RIB does not refuse that, and holds back further prefixes.
-    over_limit: bool,
+    /// The most IPv4 prefixes it may hold. Amid its first table the client can
+    /// grow past a new limit before that is active. The RIB then holds back
+    /// further prefixes: the allowance is what the client had, less every
+    /// withdrawal, down to the limit.
+    allowance: usize,
+    /// The outbound limit, or `usize::MAX`.
+    limit: usize,
+    /// New limits, each with the envelopes that were unread when it came.
+    new_limits: VecDeque<(usize, usize)>,
+    /// It held more than a new limit once.
+    outgrown: bool,
     /// Keys an open RFC 7313 refresh window has not replaced yet.
     unreplaced: BTreeMap<Fam, BTreeSet<Key>>,
 }
@@ -651,11 +661,19 @@ impl Link {
         for key in &withdrawn {
             self.held.remove(key);
         }
+        self.lower_allowance();
         for (key, value) in announced {
             if let Some(keys) = self.unreplaced.get_mut(&key.0) {
                 keys.remove(&key);
             }
             self.held.insert(key, value);
+        }
+        let count = self.ipv4_prefixes();
+        if count > self.allowance {
+            let (limit, allowance) = (self.limit, self.allowance);
+            return Err(format!(
+                "limit: {count} prefixes, {allowance} allowed under {limit}"
+            ));
         }
         for &family in &update.end_of_rib {
             let joined = self.joining.remove(&Fam::of(family));
@@ -674,7 +692,51 @@ impl Link {
                 self.held.remove(&key);
             }
         }
+        self.lower_allowance();
+        for (unread, _) in &mut self.new_limits {
+            *unread -= 1;
+        }
+        self.start_limits();
         Ok(())
+    }
+
+    /// Distinct IPv4 prefixes, counted only for a client under a limit.
+    fn ipv4_prefixes(&self) -> usize {
+        if self.allowance == usize::MAX {
+            return 0;
+        }
+        let keys = self.held.keys().filter(|key| key.0 == Fam::V4);
+        keys.map(|key| &key.1).collect::<BTreeSet<_>>().len()
+    }
+
+    fn lower_allowance(&mut self) {
+        if self.allowance > self.limit {
+            self.allowance = self.ipv4_prefixes().clamp(self.limit, self.allowance);
+        }
+    }
+
+    /// `limit` counts from behind the `unread` envelopes.
+    fn set_limit(&mut self, unread: usize, limit: u8) {
+        self.new_limits.push_back((unread, most(limit)));
+        self.start_limits();
+    }
+
+    fn start_limits(&mut self) {
+        while let Some((_, limit)) = self.new_limits.pop_front_if(|(unread, _)| *unread == 0) {
+            self.limit = limit;
+            // Count under any limit: the client may have had none so far.
+            self.allowance = 0;
+            self.allowance = self.ipv4_prefixes().max(limit);
+            self.outgrown |= self.allowance > limit;
+        }
+    }
+}
+
+/// Zero is no limit.
+fn most(limit: u8) -> usize {
+    match limit {
+        0 => usize::MAX,
+        limit => usize::from(limit),
     }
 }
 
@@ -719,6 +781,8 @@ struct Harness {
     behind: usize,
     /// Operations on a client whose table was going out in pages.
     paging: usize,
+    /// Ended sessions that held more than a new outbound limit.
+    outgrown: usize,
 }
 
 impl Harness {
@@ -755,8 +819,9 @@ impl Harness {
             unbounded: false,
             behind: 0,
             paging: 0,
+            outgrown: 0,
         };
-        harness.install_limits().await;
+        harness.install_limits(None).await.expect("no session yet");
         harness.install_conditions().await;
         if config.filler {
             harness.up(FILLER_PEER).await;
@@ -791,9 +856,11 @@ impl Harness {
         .await;
     }
 
-    /// Whether the RIB accepted the limits; it refuses to go below a
-    /// client's usage.
-    async fn install_limits(&mut self) -> bool {
+    /// Install the limits, of which `client` has a new one. Returns whether
+    /// the RIB accepted them; it refuses to go below a client's usage. The
+    /// daemon saves its configuration ahead of the activation, so more of a
+    /// table can go out in between.
+    async fn install_limits(&mut self, client: Option<usize>) -> Result<bool, String> {
         self.txn += 1;
         let txn = self.txn;
         let limited = (0..CLIENTS).filter(|&client| self.limits[client] != 0);
@@ -812,16 +879,38 @@ impl Harness {
             .ask(|reply| RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply })
             .await;
         if prepared.is_err() {
-            return false;
+            return Ok(false);
         }
-        self.ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
-            txn,
-            activate: true,
-            reply,
-        })
-        .await
-        .expect("a prepared edit applies");
-        true
+        if let Some(client) = client {
+            for _ in 0..4 {
+                let Some(session) = &mut self.sessions[client] else {
+                    break;
+                };
+                if !session.joining.contains(&Fam::V4) {
+                    break;
+                }
+                session.read(Some(1))?;
+                self.tick().await?;
+            }
+        }
+        let applied = self
+            .ask(|reply| RibUpdate::ApplyOutboundPrefixLimits {
+                txn,
+                activate: true,
+                reply,
+            })
+            .await;
+        if applied.is_err() {
+            return Ok(false);
+        }
+        if let Some(client) = client
+            && let Some(session) = &mut self.sessions[client]
+        {
+            // The RIB may send a page between any count ahead of the
+            // activation and the activation itself.
+            session.set_limit(session.rx.len(), self.limits[client]);
+        }
+        Ok(true)
     }
 
     async fn install_conditions(&self) {
@@ -838,6 +927,7 @@ impl Harness {
     async fn down(&mut self, peer: usize) {
         // The dying session discards its queue.
         if let Some(session) = self.sessions[peer].take() {
+            self.outgrown += usize::from(session.outgrown);
             self.send(RibUpdate::PeerDown {
                 peer: id(peer),
                 session_id: session.session_id,
@@ -907,6 +997,7 @@ impl Harness {
             }
             self.send(update).await;
         }
+        let limit = client.map_or(usize::MAX, |_| most(self.limits[peer]));
         self.sessions[peer] = Some(Link {
             rx,
             session_id,
@@ -917,7 +1008,10 @@ impl Harness {
                 && self.config.filler
                 && self.policies[peer] != 1
                 && self.limits[peer] == 0,
-            over_limit: false,
+            allowance: limit,
+            limit,
+            new_limits: VecDeque::new(),
+            outgrown: false,
             unreplaced: BTreeMap::new(),
         });
         let mut tables = BTreeMap::<Fam, Vec<(u8, Body)>>::new();
@@ -1227,10 +1321,8 @@ impl Harness {
                 self.finish_reload().await;
                 let previous = std::mem::replace(&mut self.limits[client], limit);
                 self.hide_filler(client, true);
-                if !self.install_limits().await {
+                if !self.install_limits(Some(client)).await? {
                     self.limits[client] = previous;
-                } else if let Some(session) = &mut self.sessions[client] {
-                    session.over_limit |= session.joining.contains(&Fam::V4);
                 }
             }
         }
@@ -1334,33 +1426,35 @@ impl Harness {
             if !session.unreplaced.is_empty() {
                 return Err(format!("window: client {client}'s refresh never ended"));
             }
-            held.push((client, session.held.clone(), session.over_limit));
+            held.push((client, session.held.clone(), session.allowance));
         }
         // Every client gets a new session, on groups built again.
         for client in 0..CLIENTS {
             self.down(client).await;
         }
-        assert!(self.install_limits().await, "no client is left to refuse");
+        let removed = self.install_limits(None).await?;
+        assert!(removed, "no client is left to refuse");
         self.unbounded = true;
         for &(client, ..) in &held {
             self.up(client).await;
         }
         self.settle().await?;
-        for (client, held, over) in &held {
+        for (client, held, allowance) in &held {
             let fresh = self.sessions[*client].as_ref().expect("reconnected");
-            compare(held, &fresh.held, usize::from(limits[*client]), *over)
+            compare(held, &fresh.held, usize::from(limits[*client]), *allowance)
                 .map_err(|(kind, what)| format!("{kind}: client {client} {what}"))?;
         }
         Ok(())
     }
 }
 
-/// Zero is no limit on the IPv4 prefixes. The client may be `over` another.
+/// Zero is no limit on the IPv4 prefixes. `allowance` is that of
+/// [`Link::allowance`].
 fn compare(
     held: &Table,
     fresh: &Table,
     limit: usize,
-    over: bool,
+    allowance: usize,
 ) -> Result<(), (&'static str, String)> {
     if limit == 0 && held == fresh {
         return Ok(());
@@ -1384,7 +1478,7 @@ fn compare(
         table.keys().filter(|key| key.0 == Fam::V4).count()
     };
     let (count, want) = (count(&held), count(&fresh).min(limit));
-    if limit != 0 && (count < want || (count > want && !over)) {
+    if limit != 0 && (count < want || count > allowance) {
         return Err(("limit", format!("has {count} prefixes, not {want}")));
     }
     Ok(())
@@ -1633,6 +1727,10 @@ fn paged_ops(rng: &mut Rng, config: &Config, aim: Aim, send: usize) -> Vec<Op> {
         }
         _ => {
             let mut ops = vec![Op::Up(aim.victim)];
+            // A limit that the table outgrows before it is active.
+            if !client.withheld && rng.one_in(4) {
+                ops.push(Op::Limit(aim.victim, rng.pick(&[5, 20])));
+            }
             // The registration takes a few turns. Then the table starts, and
             // the full queue keeps it open.
             if !rng.one_in(4) {
@@ -1718,6 +1816,8 @@ struct Reach {
     behind: usize,
     /// Operations that found their client's table going out in pages.
     paging: usize,
+    /// Sessions that held more than a new outbound limit.
+    outgrown: usize,
     /// How many of each of [`PAGED_SENDS`] started.
     sends: [usize; PAGED_SENDS.len()],
 }
@@ -1750,6 +1850,7 @@ fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
                 actor,
                 behind,
                 paging,
+                outgrown,
                 ..
             } = harness;
             drop(tx);
@@ -1757,6 +1858,7 @@ fn run(config: Config, ops: &[Op]) -> Result<Reach, String> {
             Ok(Reach {
                 behind,
                 paging,
+                outgrown,
                 sends: std::array::from_fn(|send| after[send] - before[send]),
             })
         })
@@ -1827,6 +1929,7 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
                             let mut all = reach.lock().unwrap();
                             all.behind += one.behind;
                             all.paging += one.paging;
+                            all.outgrown += one.outgrown;
                             for (all, one) in all.sends.iter_mut().zip(one.sends) {
                                 *all += one;
                             }
@@ -1842,10 +1945,11 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
     failures.sort();
     eprintln!(
         "{histories} histories, {} failed, {} operations on a client that was behind, \
-         {} between the pages of its table",
+         {} between the pages of its table, {} sessions above a new limit",
         failures.len(),
         reach.behind,
         reach.paging,
+        reach.outgrown,
     );
     for (send, count) in PAGED_SENDS.iter().zip(reach.sends) {
         eprintln!("{send}: {count}");
@@ -1859,11 +1963,12 @@ fn clients_that_fell_behind_end_with_a_new_sessions_table() {
         let reason = run(config, &ops).expect_err("the shrunk history fails");
         panic!("seed {seed}: {reason}\n{config:#?}\n{ops:#?}");
     }
-    // A default run that never catches a client behind, or never sends its
-    // table in pages, does not check that.
+    // A default run that never catches a client behind or above its limit, or
+    // never sends its table in pages, does not check that.
     if histories >= DEFAULT_SEEDS {
         assert!(reach.behind as u64 > histories / 2, "{reach:?}");
         assert!(reach.paging as u64 > histories / 20, "{reach:?}");
+        assert!(reach.outgrown > 0, "{reach:?}");
         assert!(reach.sends.iter().all(|&count| count > 0), "{reach:?}");
     }
 }
