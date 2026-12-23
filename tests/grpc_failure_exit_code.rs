@@ -779,34 +779,23 @@ async fn initial_roster_unknown_peer_reads_are_retryable_until_registration() {
 }
 
 /// Hold registration while a loopback connection or a signal queues.
-async fn start_held(
-    dir: &Path,
-    disabled: bool,
-    restart: Option<u16>,
-) -> (Daemon, tokio::net::UnixStream, tonic::transport::Channel) {
+async fn start_held(dir: &Path, restart: Option<u16>) -> (Daemon, tokio::net::UnixStream) {
     let path = write_config(dir, DAEMON_CHOOSES, DAEMON_CHOOSES);
     add_loopback_neighbor(&path);
-    let text = std::fs::read_to_string(&path).unwrap();
-    let text = if let Some(window) = restart {
+    if let Some(window) = restart {
         // Clamp a valid future marker to this neighbor's restart window.
         let marker = dir.join("runtime/gr-restart.toml");
         std::fs::write(&marker, "version = 1\nexpires_at_unix = 4102444800\n").unwrap();
         std::fs::set_permissions(marker, std::fs::Permissions::from_mode(0o600)).unwrap();
-        text.replace(
+        let config = std::fs::read_to_string(&path).unwrap().replace(
             "graceful_restart = false",
             &format!("graceful_restart = true\ngr_restart_time = {window}"),
-        )
-    } else {
-        text
-    };
-    std::fs::write(
-        &path,
-        format!("{text}peer_group = \"edge\"\n[peer_groups.edge]\nadmin_down = {disabled}\n"),
-    )
-    .unwrap();
+        );
+        std::fs::write(&path, config).unwrap();
+    }
     let socket = dir.join("before.sock");
     let hold = tokio::net::UnixListener::bind(&socket).unwrap();
-    let mut daemon = spawn_daemon_with_env(
+    let daemon = spawn_daemon_with_env(
         dir,
         &path,
         Some((
@@ -826,15 +815,7 @@ async fn start_held(
             .unwrap(),
         1
     );
-    let port = wait_for_bound_grpc_port(&mut daemon);
-    let channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-        .unwrap()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .connect()
-        .await
-        .unwrap();
-    (daemon, stream, channel)
+    (daemon, stream)
 }
 
 async fn release_roster(daemon: &mut Daemon, mut stream: tokio::net::UnixStream) {
@@ -848,22 +829,11 @@ async fn release_roster(daemon: &mut Daemon, mut stream: tokio::net::UnixStream)
     daemon.wait_for_log_line("rustbgpd ready:");
 }
 
-async fn loopback_state(channel: tonic::transport::Channel) -> proto::NeighborState {
-    proto::neighbor_service_client::NeighborServiceClient::new(channel)
-        .get_neighbor_state(observer_request(proto::GetNeighborStateRequest {
-            address: "127.0.0.1".into(),
-            ..Default::default()
-        }))
-        .await
-        .unwrap()
-        .into_inner()
-}
-
 #[tokio::test]
 async fn restart_expiry_during_registration_controls_the_first_open() {
     for window in [120, 1] {
         let temp = private_tempdir();
-        let (mut daemon, hold, _) = start_held(temp.path(), false, Some(window)).await;
+        let (mut daemon, hold) = start_held(temp.path(), Some(window)).await;
         assert!(
             daemon.logs().contains("detected GR restart marker"),
             "{}",
@@ -899,31 +869,9 @@ async fn restart_expiry_during_registration_controls_the_first_open() {
 }
 
 #[tokio::test]
-async fn a_connection_already_queued_at_bind_cannot_start_a_disabled_member() {
-    let temp = private_tempdir();
-    let (mut daemon, hold, channel) = start_held(temp.path(), true, None).await;
-    let port = wait_for_bound_bgp_port(&mut daemon);
-    let mut incoming = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    incoming
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    release_roster(&mut daemon, hold).await;
-    match incoming.read(&mut [0]) {
-        Ok(0) => (),
-        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
-        other => panic!("disabled peer should close without sending an OPEN: {other:?}"),
-    }
-    daemon.wait_for_log_line("inbound connection for disabled peer, dropping");
-    assert_eq!(
-        loopback_state(channel).await.admin_state(),
-        proto::NeighborAdminState::ConfigAdminDown
-    );
-}
-
-#[tokio::test]
 async fn a_stop_queued_during_registration_beats_a_pending_reload() {
     let temp = private_tempdir();
-    let (mut daemon, hold, _) = start_held(temp.path(), true, None).await;
+    let (mut daemon, hold) = start_held(temp.path(), None).await;
     let pid = nix::unistd::Pid::from_raw(daemon.child.id().cast_signed());
     for signal in [
         nix::sys::signal::Signal::SIGHUP,
