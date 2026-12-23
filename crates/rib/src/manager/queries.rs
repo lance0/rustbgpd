@@ -3560,7 +3560,7 @@ impl RibManager {
     ) -> Option<(std::num::NonZeroU32, usize)> {
         let afi = prefix_family(prefix).0;
         let limits = self.outbound_prefix_limits.get(&peer)?;
-        let limit = limits.family(afi)?.limit?;
+        let limit = limits.family(afi)?.configured_limit()?;
         let grouped = self.grouped_member_of(peer).is_some();
         // A peer that left its group behind its writer keeps the bounded set
         // until its private table is resynced; commits read that set too.

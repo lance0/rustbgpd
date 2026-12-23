@@ -1185,7 +1185,7 @@ impl RibManager {
     /// grouped arms in `assemble_group_resync` and `assemble_group_vpn_resync`,
     /// and the per-peer arm from the extras a dirty leaver carried out of its
     /// group. Keyed lookups only; a clean peer leaves at the first.
-    fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
+    pub(super) fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
         if !self.dirty_peers.contains(&peer) || self.pending_group_admitted.contains_key(&peer) {
             return false;
         }
@@ -2655,12 +2655,9 @@ impl RibManager {
                     }),
             );
         }
-        let prior_blocking =
-            matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery).then(|| {
-                let blocking = self.outbound_blocking(peer, afi);
-                self.set_outbound_blocking(peer, afi, false);
-                blocking
-            });
+        let lifted = matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery)
+            .then(|| self.lift_for_limit_recovery(peer, afi))
+            .flatten();
         // An ORF-deferred or backpressured initial dump still owes its first
         // EoR. RFC 7313 §4 forbids BoRR before that marker reaches the queue.
         let initial_eor_owed = deferred_eor || self.eor.owes(peer, family);
@@ -2798,8 +2795,8 @@ impl RibManager {
             )
         };
         if let Err(failure) = admission {
-            if let Some(blocking) = prior_blocking {
-                self.set_outbound_blocking(peer, afi, blocking);
+            if let Some(lifted) = lifted {
+                self.restore_after_limit_recovery(peer, afi, lifted);
             }
             match replay_kind {
                 FamilyReplayKind::PeerRefresh { .. } => {

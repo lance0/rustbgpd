@@ -42,7 +42,10 @@ fn proofless_inventory_follows_the_limited_family_not_the_group_or_writer() {
         assert!(rebuilding(&m, peer, Afi::Ipv4));
         assert!(rebuilding(&m, peer, Afi::Ipv6));
         edit(&mut m, 4, None, 4);
-        assert!(!rebuilding(&m, peer, Afi::Ipv4));
+        // The keys stay unknown until the removal's own recovery commits.
+        assert_eq!(ipv4_row(&m, peer).limit, None);
+        assert_eq!(ipv4_row(&m, peer).usage, u64::MAX);
+        assert!(rebuilding(&m, peer, Afi::Ipv4));
         edit(&mut m, 5, Some(3), 4);
         assert!(rebuilding(&m, peer, Afi::Ipv4));
         if regroup {
@@ -106,6 +109,18 @@ fn receive(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Received) {
             wire.insert(key, route.local_pref());
         }
     }
+}
+
+/// Ticks, with a client that keeps reading.
+fn settle(m: &mut RibManager, rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Received) {
+    for _ in 0..64 {
+        receive(rx, wire);
+        if !m.resync_tick_pending() {
+            return;
+        }
+        m.resync_dirty_peers_bounded();
+    }
+    panic!("work left after 64 ticks");
 }
 
 fn advertised(m: &mut RibManager, peer: PeerId) -> Received {
@@ -403,4 +418,148 @@ fn add_path_departure_removes_the_old_second_rank() {
     drain_resync_ticks(&mut m);
     receive(&mut rx, &mut wire);
     assert!(wire.is_empty());
+}
+
+/// A client whose admission record was refused holds two routes, and its set
+/// is empty until the resync rebuilds it. A limit below what it holds must
+/// not pass, whether the first limit was removed or raised before.
+#[test]
+fn a_low_limit_during_a_rebuild_is_checked_against_the_group() {
+    for edit in [None, Some(9)] {
+        for low in [1, 3] {
+            let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+            let ip = Ipv4Addr::new(192, 0, 2, 113);
+            let source = peer_v4(ip);
+            let (_tx, rx) = mpsc::channel(1);
+            let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            let mut rx = register_peer(&mut m, peer);
+            let mut wire = Received::new();
+            let send = |m: &mut RibManager, n| {
+                announce(m, source, vec![make_route_with_lp(prefix(n), ip, 100)]);
+            };
+            let config = |n| limit_config(&[(peer, n, None)], &[]);
+            send(&mut m, 0);
+            send(&mut m, 1);
+            receive(&mut rx, &mut wire);
+            assert_eq!(wire.len(), 2);
+            m.pending_group_admitted.set_test_peer_limit(0);
+            let full = fill_writer(&m, peer);
+            send(&mut m, 2);
+            install(&mut m, 1, config(Some(4)));
+            assert!(rebuilding(&m, peer, Afi::Ipv4));
+            install(&mut m, 2, config(edit));
+            assert!(rebuilding(&m, peer, Afi::Ipv4));
+            let answer = prepare(&mut m, 3, config(Some(low)));
+            // The group has three routes, and the client can hold any two.
+            assert_eq!(answer.is_ok(), low == 3, "{edit:?} {low} {answer:?}");
+            if answer.is_ok() {
+                apply(&mut m, 3, true).unwrap();
+            }
+            drop(full);
+            settle(&mut m, &mut rx, &mut wire);
+            assert_eq!(wire.len(), 3, "{edit:?} {low}");
+            assert_eq!(wire, advertised(&mut m, peer));
+            assert_eq!(ipv4_row(&m, peer).usage, 3);
+            assert!(!rebuilding(&m, peer, Afi::Ipv4));
+        }
+    }
+}
+
+/// Every client is held at one route and behind its writer when the fleet
+/// loses its limit. The resync that sends a client the table also ends its
+/// recovery. Otherwise each client keeps a set of the whole table until its
+/// own recovery comes, and those run one a tick.
+#[test]
+fn a_fleet_removal_leaves_no_whole_table_sets() {
+    const TABLE: u32 = 1_000;
+    for clients in [8_u8, 32] {
+        let ip = Ipv4Addr::new(192, 0, 2, 113);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peers: Vec<_> = (1..=clients)
+            .map(|n| peer_v4(Ipv4Addr::new(10, 113, 0, n)))
+            .collect();
+        let mut feeds: Vec<_> = peers.iter().map(|&p| register_peer(&mut m, p)).collect();
+        let limits: Vec<_> = peers.iter().map(|&p| (p, Some(1), None)).collect();
+        install(&mut m, 1, limit_config(&limits, &[]));
+        let held: Vec<_> = peers.iter().map(|&p| fill_writer(&m, p)).collect();
+        let table = (0..TABLE).map(|i| make_route_with_lp(prefix(i), ip, 100));
+        announce(&mut m, peer_v4(ip), table.collect());
+        install(&mut m, 2, limit_config(&[], &[]));
+        assert_eq!(m.outbound_prefix_limits.len(), peers.len());
+        drop(held);
+        let mut wires = vec![Received::new(); peers.len()];
+        let mut most = 0;
+        for _ in 0..4 * peers.len() {
+            m.resync_dirty_peers_bounded();
+            let sets = m.outbound_prefix_limits.values();
+            most = most.max(sets.map(|limits| limits.grouped_len(Afi::Ipv4)).sum());
+            for (feed, wire) in feeds.iter_mut().zip(&mut wires) {
+                receive(feed, wire);
+            }
+        }
+        // At most one admitted route each, for the clients still waiting.
+        assert!(most <= peers.len(), "{clients} clients kept {most} rows");
+        assert!(m.outbound_prefix_limits.is_empty() && !m.resync_tick_pending());
+        assert!(wires.iter().all(|wire| wire.len() == TABLE as usize));
+    }
+}
+
+/// A selection hold parks the resync that owes a withdrawal, and with it the
+/// recovery of the removed limit. The release ends both.
+#[test]
+fn a_recovery_behind_an_owed_withdrawal_ends_with_the_selection_hold() {
+    use super::super::selection_deferral_dirty_rtbh::{
+        WAITER, connect, manager_with_dormant_waiter,
+    };
+    let ip = Ipv4Addr::new(192, 0, 2, 81);
+    let obs = Ipv4Addr::new(192, 0, 2, 82);
+    let peer = peer_v4(obs);
+    let mut m = manager_with_dormant_waiter();
+    let _source = connect(&mut m, ip, 64, false, false);
+    let received =
+        |routes| super::super::lifecycle::test_session_routes_received(peer_v4(ip), 81, routes);
+    let mut rx = connect(&mut m, obs, 8, false, false);
+    install(&mut m, 1, limit_config(&[(peer, Some(1), None)], &[]));
+    for n in [1, 2] {
+        m.handle_update(received(source_routes(ip, &[n])));
+        drain_route_chunks(&mut m);
+    }
+    let mut wire = Received::new();
+    receive(&mut rx, &mut wire);
+    assert_eq!(wire.len(), 1);
+    m.pending_group_admitted.set_test_peer_limit(0);
+    let full = fill_writer(&m, peer);
+    let mut gone = received(vec![]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone {
+        withdrawn.extend(wire.keys().copied());
+    }
+    m.handle_update(gone);
+    drain_route_chunks(&mut m);
+    assert!(m.dirty_peers.contains(&peer));
+    install(&mut m, 2, limit_config(&[], &[]));
+    let _waiter = connect(&mut m, WAITER, 64, true, false);
+    drop(full);
+    for _ in 0..8 {
+        m.resync_dirty_peers_bounded();
+        receive(&mut rx, &mut wire);
+        assert!(ipv4_row(&m, peer).usage >= wire.len() as u64);
+    }
+    assert!(m.peer_has_outbound_limit_recovery(peer));
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: 83,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    drain_unicast_release(&mut m);
+    for _ in 0..8 {
+        m.resync_dirty_peers_bounded();
+        receive(&mut rx, &mut wire);
+    }
+    assert!(!m.peer_has_outbound_limit_recovery(peer) && !m.dirty_peers.contains(&peer));
+    assert!(!m.outbound_prefix_limits.contains_key(&peer));
+    assert_eq!(wire.len(), 1);
+    assert_eq!(wire, advertised(&mut m, peer));
+    assert_eq!(ipv4_row(&m, peer).usage, 1);
 }

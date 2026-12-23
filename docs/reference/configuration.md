@@ -1304,6 +1304,9 @@ Edits are live and never reset the session. Raising or removing a maximum
 sends nothing if the peer is up to date and the limit withheld no routes.
 Otherwise rustbgpd can resend the affected family to catch the peer up,
 including routes the peer already has. An edit does not cancel pending recovery.
+Until the peer's send queue accepts that resend, its usage and advertised
+routes show what it was actually sent. You can set a maximum again meanwhile:
+it is checked against that usage, and the rest of the resend obeys it.
 
 When you add or lower a maximum, rustbgpd checks every affected live peer
 (static or accepted dynamic) against its new maximum after peer-group inheritance.

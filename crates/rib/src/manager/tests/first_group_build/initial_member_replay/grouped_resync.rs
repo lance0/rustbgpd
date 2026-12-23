@@ -900,6 +900,31 @@ fn a_large_retained_proof_counts_ineligible_resync() {
     );
 }
 
+// A removed limit that still owes its recovery withholds nothing, so it does
+// not keep a member's resync out of its pages.
+#[test]
+fn a_removed_limit_leaves_the_resync_in_pages() {
+    let rows = u16::try_from(2 * REGISTRATION_PAGE_SIZE).unwrap();
+    let mut lagged = Lagged::new(rows, 2, 0);
+    let (peer, cap) = (lagged.peer, u32::from(rows) + 1);
+    set_resync_limit(&mut lagged.manager, peer, 1, Some(cap));
+    set_resync_limit(&mut lagged.manager, peer, 2, None);
+    assert!(lagged.manager.outbound_prefix_limits.contains_key(&peer));
+    assert!(lagged.manager.dirty_peers.contains(&peer));
+    lagged.read();
+    // As in a tick whose one recovery went to another client.
+    assert!(lagged.manager.reconcile_grouped_resync(peer).is_ok());
+    lagged.settle(|_, _| {});
+    while lagged.manager.outbound_limit_recovery_pending() {
+        lagged.tick();
+    }
+    lagged.read();
+    lagged.assert_exact();
+    assert!(!lagged.manager.outbound_prefix_limits.contains_key(&peer));
+    assert_eq!(lagged.reconciles(), 1);
+    crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
+}
+
 // A marker the member already owes is held through the reconcile and sent
 // once, after the complete table.
 #[test]
