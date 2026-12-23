@@ -288,3 +288,62 @@ async fn a_rejected_reload_over_a_live_member_leaves_the_address_to_the_range() 
         f.rib_task.abort();
     }
 }
+
+/// The neighbor was held when it was deleted. A member that ran at its address
+/// in between does not lift that.
+#[tokio::test]
+async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
+    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
+    use rustbgpd_api::peer_types::AdminDownReason;
+    for (reason, undo) in [
+        (AdminDownReason::Operator, Undo::Abort),
+        (AdminDownReason::Operator, Undo::Expiry),
+        (AdminDownReason::MaxPrefixLatched, Undo::Abort),
+        (AdminDownReason::MaxPrefixLatched, Undo::Expiry),
+        (AdminDownReason::SessionCrashLatched, Undo::Abort),
+        (AdminDownReason::SessionCrashLatched, Undo::Expiry),
+    ] {
+        let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
+        let (mut f, mut socket) = Box::pin(client(&before)).await;
+        let peer = key(SOURCE);
+        match reason {
+            AdminDownReason::Operator => f.mgr.disable_peer(peer.clone(), None).await.unwrap(),
+            AdminDownReason::MaxPrefixLatched => {
+                send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+                while !f.mgr.max_prefix_latches.contains_key(&peer) {
+                    let notice = f.mgr.session_notify_rx.recv().await.unwrap();
+                    f.mgr.handle_session_notification(notice).await;
+                }
+            }
+            _ => f
+                .mgr
+                .test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
+        }
+        f.mgr.set_graceful_shutdown(Some(peer), true).await.unwrap();
+        let mut daemon = run(f);
+        let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
+        let member = async {
+            drop(socket);
+            router(&peers, &rib_tx).await
+        };
+        let _member = Box::pin(undone(&mut daemon, &range(), undo, member)).await;
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic, "{undo:?} {reason:?}");
+        assert_eq!(
+            (info.enabled, info.admin_down_reason),
+            (false, Some(reason)),
+            "{undo:?}"
+        );
+        assert!(
+            info.graceful_shutdown_advertise_intent,
+            "{undo:?} {reason:?}"
+        );
+        assert_eq!(
+            info.max_prefix_restart_remaining_millis.is_some(),
+            reason == AdminDownReason::MaxPrefixLatched,
+            "{undo:?}"
+        );
+        await_loc_rib_count(&rib_tx, 0).await;
+        daemon.stop();
+    }
+}
