@@ -17,6 +17,12 @@ fn records(manager: &RibManager, peer: PeerId) -> HashSet<(PeerId, Prefix)> {
         .collect()
 }
 
+/// Clients that no control community addresses.
+const TRANSPARENT: Profile = Profile {
+    per_client_best: true,
+    control: false,
+};
+
 struct Reload {
     /// Records written or removed by the shared move and by each client's own
     /// step after it.
@@ -28,6 +34,7 @@ struct Reload {
 
 /// `clients` under `old`, with a path of every source for every route.
 fn installed(
+    profile: Profile,
     clients: u8,
     rows: u16,
     sources: u8,
@@ -35,7 +42,7 @@ fn installed(
     old: &PolicyChain,
 ) -> Exchange {
     let ids: Vec<u8> = (1..=clients).collect();
-    let mut exchange = Exchange::with_clients(old, &ids, PER_CLIENT_BEST);
+    let mut exchange = Exchange::with_clients(old, &ids, profile);
     for s in 1..=sources {
         register_test_peer(&mut exchange.manager, source(s), 0);
         let routes = (0..rows).map(|i| {
@@ -50,9 +57,22 @@ fn installed(
     exchange
 }
 
+fn changed(before: &[usize], after: &[usize]) -> usize {
+    let each = before.iter().zip(after);
+    each.map(|(before, after)| before.abs_diff(*after)).sum()
+}
+
 /// Move `clients` to or from a policy that denies the paths `deny` selects
-/// and compare each of them with the first, which always shares.
-fn reload(clients: u8, rows: u16, sources: u8, deny: fn(u16, u8) -> bool, on: bool) -> Reload {
+/// and compare each of them with the first, which always shares. Transparent
+/// clients take a small table, which the command builds in its own turn.
+fn reload(
+    profile: Profile,
+    clients: u8,
+    rows: u16,
+    sources: u8,
+    deny: fn(u16, u8) -> bool,
+    on: bool,
+) -> Reload {
     let (plain, denying) = (
         community_chain(OLD),
         denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED)),
@@ -62,7 +82,7 @@ fn reload(clients: u8, rows: u16, sources: u8, deny: fn(u16, u8) -> bool, on: bo
     } else {
         (denying, plain)
     };
-    let mut exchange = installed(clients, rows, sources, deny, &old);
+    let mut exchange = installed(profile, clients, rows, sources, deny, &old);
     let members = exchange.members.clone();
     let counters = |manager: &RibManager| -> Vec<_> {
         let count = |peer| manager.export_policy_counters[peer].snapshot();
@@ -72,19 +92,19 @@ fn reload(clients: u8, rows: u16, sources: u8, deny: fn(u16, u8) -> bool, on: bo
         let count = |&peer| records(manager, peer).len();
         members.iter().map(count).collect()
     };
-    let changed = |before: &[usize], after: &[usize]| -> usize {
-        let each = before.iter().zip(after);
-        each.map(|(before, after)| before.abs_diff(*after)).sum()
-    };
     let (counted, mut before) = (counters(&exchange.manager), written(&exchange.manager));
     let manager = &mut exchange.manager;
-    manager.first_group_build_min_routes = 1;
+    if profile.control {
+        manager.first_group_build_min_routes = 1;
+    }
     let (reply, mut response) = oneshot::channel();
+    let start = checkpoint_count();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: batch_replacements(&members, &new),
         reply,
     });
-    let mut visits = 0;
+    let mut visits = checkpoint_count() - start;
+    assert_eq!(manager.first_group_build.is_some(), profile.control);
     while manager.first_group_build.is_some() {
         assert_eq!(written(manager), before);
         let start = checkpoint_count();
@@ -159,34 +179,84 @@ fn reload(clients: u8, rows: u16, sources: u8, deny: fn(u16, u8) -> bool, on: bo
 /// records is cheap, so a policy that stops denying moves everybody at once.
 #[test]
 fn a_step_writes_the_denied_paths_of_one_client() {
-    let [few, many] = [8, 32].map(|clients| {
-        let work = reload(clients, 1024, 8, |_, s| s > 2, true);
-        eprintln!("clients={clients} steps={:?} {}", work.steps, work.visits);
-        assert_eq!(work.per_client, 6 * 1024);
-        assert_eq!(work.steps, vec![work.per_client; usize::from(clients)]);
-        let forget = reload(clients, 1024, 8, |_, s| s > 2, false);
-        eprintln!(
-            "clients={clients} forget={:?} {}",
-            forget.steps, forget.visits
-        );
-        assert_eq!(forget.steps, [work.per_client * usize::from(clients)]);
-        work.visits
-    });
-    assert!(many <= few + few / 10, "{few} {many}");
+    for profile in [PER_CLIENT_BEST, TRANSPARENT] {
+        let [few, many] = [8, 32].map(|clients| {
+            let work = reload(profile, clients, 1024, 8, |_, s| s > 2, true);
+            eprintln!(
+                "{profile:?} clients={clients} steps={:?} {}",
+                work.steps, work.visits
+            );
+            assert_eq!(work.per_client, 6 * 1024);
+            assert_eq!(work.steps, vec![work.per_client; usize::from(clients)]);
+            let forget = reload(profile, clients, 1024, 8, |_, s| s > 2, false);
+            eprintln!(
+                "clients={clients} forget={:?} {}",
+                forget.steps, forget.visits
+            );
+            assert_eq!(forget.steps, [work.per_client * usize::from(clients)]);
+            work.visits
+        });
+        assert!(many <= few + few / 10, "{few} {many}");
+    }
 }
 
 /// A few percent of denied paths hand no client back, however many share.
 #[test]
 fn a_few_denied_paths_leave_every_client_sharing() {
-    for clients in [8, 32, 128] {
+    for (profile, clients) in [PER_CLIENT_BEST, TRANSPARENT]
+        .into_iter()
+        .flat_map(|profile| [8, 32, 128].map(|clients| (profile, clients)))
+    {
         for on in [true, false] {
             let few = |i: u16, s: u8| (u32::from(i) * 31 + u32::from(s) * 17) % 100 < 3;
-            let work = reload(clients, 2048, 8, few, on);
+            let work = reload(profile, clients, 2048, 8, few, on);
             eprintln!(
-                "on={on} clients={clients} per client={} handed back={} visits={}",
+                "{profile:?} on={on} clients={clients} per client={} handed back={} visits={}",
                 work.per_client, work.handed_back, work.visits
             );
             assert_eq!(work.handed_back, 0);
         }
+    }
+}
+
+/// A client that still owes a resync moves and resyncs in the shared turn of
+/// a small table. Its records count like any other client's, so with many of
+/// them it stays under the old policy until its own step.
+#[test]
+fn many_denied_paths_hand_a_lagging_client_back() {
+    for (sources, moved) in [(1..=8, 1), (1..=2, 3)] {
+        let old = community_chain(OLD);
+        let mut exchange = installed(TRANSPARENT, 3, 1024, 8, |_, s| s > 2, &old);
+        let members = exchange.members.clone();
+        let manager = &mut exchange.manager;
+        manager.mark_outbound_dirty(members[1]);
+        let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+        for s in (1..=8).filter(|s| !sources.contains(s)) {
+            let mut gone = test_routes_received(source(s), vec![]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+                unreachable!()
+            };
+            withdrawn.extend((0..1024).map(|i| (Prefix::V4(prefix(i)), 0)));
+            manager.handle_update(gone);
+            drain_route_chunks(manager);
+        }
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&members, &policy),
+            reply,
+        });
+        let pending = response.try_recv().unwrap().unwrap();
+        assert_eq!(members.len() - pending.len(), moved);
+        assert_eq!(pending.contains(&members[1]), moved == 1);
+        finish_paced_replacements(manager, pending, &policy);
+        assert!(manager.dirty_peers.is_empty());
+        let expected = records(manager, members[0]);
+        assert_eq!(expected.len(), if moved == 1 { 6 * 1024 } else { 0 });
+        for &member in &members {
+            assert_eq!(records(manager, member), expected);
+        }
+        exchange.read();
+        assert!(exchange.wire.iter().all(|wire| wire == &exchange.wire[0]));
+        assert_eq!(exchange.wire[0].len(), 1024);
     }
 }

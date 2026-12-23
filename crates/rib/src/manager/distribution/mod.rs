@@ -10252,7 +10252,8 @@ impl RibManager {
                 source,
                 destination,
                 &mut members,
-                handback.then_some((&mut residual, &mut unused)),
+                matches!(mode, ResidualMode::DeferChanged).then_some((&mut residual, &mut unused)),
+                handback,
                 receipt,
             ) {
                 n_shared_members += members.len();
@@ -10671,6 +10672,7 @@ impl RibManager {
         destination: usize,
         members: &mut Vec<PeerId>,
         handback: Option<(&mut Vec<PeerId>, &mut Vec<usize>)>,
+        planned_handback: bool,
         receipt: &mut AuthoritativeTransitionReceipt,
     ) -> bool {
         self.replacement_checkpoint(false);
@@ -10934,10 +10936,21 @@ impl RibManager {
             })
             .unwrap_or_default();
         receipt.tombstones += source_tombstones.len();
+        // Each member also records every denied path in this turn. That counts
+        // once it outgrows the rows the member's own walk would visit; below
+        // that, handing the member back costs more than it saves, and so it
+        // does while all records together fit a page. Only a per-client-best
+        // table can deny more paths than it has routes.
+        let recorded_denials = inventory.denied_paths();
+        let many_denials = handback.is_some()
+            && recorded_denials > self.loc_rib.len()
+            && recorded_denials.saturating_mul(members.len())
+                > crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        let handback = handback.filter(|_| planned_handback || many_denials);
         // Without handback, move lagging members and resync them here.
-        // With handback, the caller already set them aside before the ensure.
+        // With a planned one, the caller already set them aside.
         let mut lagging = HashSet::new();
-        if handback.is_none() {
+        if !planned_handback {
             lagging.extend(members.iter().copied().filter(|&peer| {
                 self.replacement_checkpoint(false);
                 self.policy_member_lagging(peer)
@@ -10959,11 +10972,6 @@ impl RibManager {
         // turn. Further members take their own walk.
         let mut correction_visits =
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
-        // Each member also records every denied path in this turn. That counts
-        // once it outgrows the rows the member's own walk would visit; below
-        // that, handing the member back costs more than it saves.
-        let recorded_denials = inventory.denied_paths();
-        let many_denials = handback.is_some() && recorded_denials > self.loc_rib.len();
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -10990,6 +10998,10 @@ impl RibManager {
                 self.enroll_held_policy_move(peer, mask);
             }
             if lagging.contains(&peer) {
+                if handback.is_some() {
+                    let cause = PacedFallbackCause::AlreadyDirty;
+                    self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, peer);
+                }
                 continue;
             }
             // The held projection and the reserved-refusal clear read the raw
@@ -11146,6 +11158,7 @@ impl RibManager {
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()
         {
+            lagging.clear();
             // Only the reserved members commit. Failed members still own
             // their source proof and any withdrawals under the old policy.
             members.retain(|peer| {
@@ -17967,6 +17980,7 @@ impl RibManager {
             destination,
             &mut members.to_vec(),
             None,
+            false,
             &mut receipt,
         );
         (applied, receipt.destination_ensures)
