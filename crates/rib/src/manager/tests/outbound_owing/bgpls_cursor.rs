@@ -437,3 +437,89 @@ fn marker_progresses_under_continuous_rewrites() {
         r.charged_pages(8);
     }
 }
+
+/// Hold `family` and connect its waiter.
+fn hold(m: &mut RibManager, family: Family) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let rx = connect_families(m, WAITER, vec![family], true);
+    assert!(m.selection_deferred(family));
+    rx
+}
+
+fn release(m: &mut RibManager, family: Family) {
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: 83,
+        afi: family.0,
+        safi: family.1,
+    });
+    assert!(!m.selection_deferred(family));
+}
+
+/// Every session reads between ticks until none is due.
+fn settle(
+    m: &mut RibManager,
+    waiter: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    receivers: &mut [&mut Receiver],
+) {
+    for _ in 0..64 {
+        send_all(waiter);
+        for r in receivers.iter_mut() {
+            r.read();
+        }
+        if !m.resync_tick_pending() {
+            return;
+        }
+        m.resync_dirty_peers_bounded();
+    }
+    panic!("ticks did not settle");
+}
+
+/// A release that changes one winner still owes a receiver that joined in the
+/// hold every unchanged winner. Red when a release logs only changed keys.
+#[test]
+fn a_release_that_changes_one_winner_still_sends_the_unchanged_ones() {
+    for family in FAMILIES {
+        let (mut m, mut r) = start(family, 32, 8);
+        r.drain(&mut m);
+        let mut waiter = hold(&mut m, family);
+        let mut late = Receiver::connect(&mut m, family, 0, 2);
+        send(&mut m, vec![object(family, 0, 1)], vec![]);
+        release(&mut m, family);
+        settle(&mut m, &mut waiter, &mut [&mut r, &mut late]);
+        let mut expected = table(family, 32);
+        expected.insert(object(family, 0, 0).key(), 101);
+        assert_eq!(r.table, expected);
+        late.settled(&m, &expected);
+        assert_eq!((r.announces, late.announces), (33, 32));
+    }
+}
+
+/// A receiver's debt is dropped with a withdrawal in it, as a refused send
+/// leaves it, and its resync runs inside the hold, which skips the held
+/// family. The release inventory does not name that key, so the receiver
+/// owes a rebuild. Red when the skipped family is not recorded.
+#[test]
+fn a_dirty_resync_inside_a_hold_loses_no_withdrawal() {
+    for family in FAMILIES {
+        let (mut m, mut r) = start(family, 32, 64);
+        r.drain(&mut m);
+        let charge = OutboundCharge::new(&m.outbound_credit_handle(r.peer), 64);
+        let gone = object(family, 5, 0).key();
+        send(&mut m, vec![], vec![gone.clone()]);
+        assert!(m.owes(r.peer, family));
+        assert!(r.rx.is_empty());
+        let mut waiter = hold(&mut m, family);
+        m.drop_peer_owing(r.peer);
+        m.mark_outbound_dirty(r.peer);
+        drop(charge);
+        settle(&mut m, &mut waiter, &mut [&mut r]);
+        assert_eq!(r.withdrawals, 0, "{family:?} is still held");
+        release(&mut m, family);
+        settle(&mut m, &mut waiter, &mut [&mut r]);
+        let mut expected = table(family, 32);
+        expected.remove(&gone);
+        assert_eq!(r.table, expected);
+        assert!(!m.owes(r.peer, family) && !m.dirty_peers.contains(&r.peer));
+        assert_eq!((r.announces, r.withdrawals), (32, 1));
+    }
+}
