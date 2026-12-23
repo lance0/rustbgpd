@@ -114,7 +114,7 @@ fn raw_path_attribute(mut attrs: &[u8], type_code: u8) -> Option<&[u8]> {
 
 /// Whether the raw `MP_REACH_NLRI` encodes any NLRI octets after its AFI,
 /// SAFI, next-hop length, next hop and reserved octet.
-fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
+pub(super) fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
     use rustbgpd_wire::constants::{attr_flags, attr_type};
     raw_path_attribute(raw_attrs, attr_type::MP_REACH_NLRI).is_some_and(|attr| {
         let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
@@ -232,7 +232,7 @@ fn otc_state(attrs: &[PathAttribute]) -> OtcState {
 }
 
 /// Announced NLRI of every family one `MP_REACH_NLRI` carries.
-fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
+pub(super) fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
     mp.announced.len()
         + mp.flowspec_announced.len()
         + mp.evpn_announced.len()
@@ -2323,12 +2323,15 @@ impl PeerSession {
     /// The RIB, not this TCP session, owns routes retained from the old
     /// connection. Its `PeerUp` keeps listed GR/LLGR families until their
     /// End-of-RIB. A retained connection can reconnect with the R-bit clear.
+    /// With Graceful Restart off here nothing is retained, so the peer's R-bit
+    /// alone means nothing.
     /// Shared with the disconnect decision: a family this session accepted
     /// nothing in can still hold the previous connection's rows.
     pub(super) fn rib_may_retain(&self, family: (Afi, Safi)) -> bool {
         !self.received_eor_families.contains(&family)
             && self.negotiated.as_ref().is_some_and(|n| {
-                (self.inherited_stale_replay || n.peer_restart_state)
+                (self.inherited_stale_replay
+                    || self.config.peer.graceful_restart && n.peer_restart_state)
                     && (n.peer_gr_families.iter().any(|f| (f.afi, f.safi) == family)
                         || n.peer_llgr_families
                             .iter()

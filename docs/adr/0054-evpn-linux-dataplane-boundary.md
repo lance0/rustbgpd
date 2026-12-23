@@ -299,6 +299,15 @@ different op for the same key (e.g., a new dst on mobility) is
 re-attempted immediately. Generation-wide suppression would mask real
 churn.
 
+*Amended 2026-12-22.* A refusal can end without a change on our side: the
+kernel refuses a MAC while its VLAN is off the VXLAN port, and an L3 route
+while IPv6 is off on the L3VXLAN device or the remote VTEP address is a local
+address in the VRF. Suppression therefore lasts until the op changes or until
+the next periodic dump. Each dump tries every refused FDB, flood, port and L3
+write once, planned from the current intent, in the pass that it starts
+anyway. Only the first refusal of a write is logged as a warning. Refused
+managed-device operations still wait for a change.
+
 The supervisor publishes a new `DataplaneIntent` only when the
 projected `RemoteMacTable` differs semantically from the last
 publication. The 5 s polling cadence does not bump
@@ -315,6 +324,15 @@ Deletes are conservative:
 - when an instance disappears from desired intent, withdraw only
   rustbgpd-owned FDB entries for that instance and mark local learned
   observations stale upward.
+
+*Amended 2026-12-22.* The kernel keeps no VLAN on the VXLAN half of an entry on
+a fixed-VNI device, so the actor needs the instance's bridge and VLAN to
+recognize its own entries. When an intent removes an instance or changes its
+bridge or VLAN, the actor withdraws the old entries before the next probe takes
+over the new VLANs. The flood entries of a fixed-VNI device stay if only the
+VLAN changes: they don't depend on it. After three rounds or 5 seconds without
+progress the reload goes on, the actor warns, and the ownership record stays. A
+shutdown ends the withdrawal at once, before that probe.
 
 ### 7. Shutdown leaves host topology intact and removes owned FDB entries
 

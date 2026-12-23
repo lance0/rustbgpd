@@ -3435,7 +3435,9 @@ names:
   For a local `peer`, `customer` or `rs-client` role, a candidate already
   carrying OTC is skipped. A clean alternate sent to a Peer receives the
   local ASN in OTC on export. If the last eligible candidate disappears,
-  the server withdraws its prior advertisement.
+  the server withdraws its prior advertisement. This applies to IPv4 and
+  IPv6 unicast only. In every other family, FlowSpec included, a member whose
+  policy denies the best route gets none.
 
 ```toml
 [[neighbors]]
@@ -4413,6 +4415,11 @@ during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
 session resets. A peer whose import-policy Route Refresh failed and awaits retry also
 falls back, because its retained input predates the policy change.
+
+While a peer is down, the routes Graceful Restart or LLGR keeps for it are not
+re-evaluated, with or without this setting. Each keeps its last import policy
+result until the peer sends it again, or until End-of-RIB or a stale timer
+removes it.
 
 The retained input costs memory in proportion to the routes received from
 validation-dependent peers. RFC 9324 Section 4 requires this control to be

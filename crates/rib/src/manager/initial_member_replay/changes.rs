@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, VecDeque};
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::Prefix;
 
-use super::{PacedFallbackCause, Phase, REGISTRATION_PAGE_SIZE, RibManager};
+use super::{PacedFallbackCause, Phase, RibManager, registration_page_rows};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::manager::distribution::OutboundCommitBatch;
@@ -165,7 +165,8 @@ impl ReplayChanges {
         if row.is_none() && delta.old_source.is_none_or(|source| source == peer) {
             return true;
         }
-        if self.ordered_turns >= MAX_ORDERED_TURNS || self.pending.len() >= REGISTRATION_PAGE_SIZE {
+        if self.ordered_turns >= MAX_ORDERED_TURNS || self.pending.len() >= registration_page_rows()
+        {
             return false;
         }
         let change = if let Some((route, action)) = row {
@@ -273,7 +274,7 @@ impl RibManager {
         }
         // A stage larger than one page goes to the repairs whole, so the
         // log never holds part of one publication.
-        let oversized = stage.deltas.len() > REGISTRATION_PAGE_SIZE;
+        let oversized = stage.deltas.len() > registration_page_rows();
         for delta in &stage.deltas {
             // A write outside the scan's repair scope must go to the normal
             // resync before the receiver can settle its initial table.
@@ -310,7 +311,7 @@ impl RibManager {
         let limit = if self.outbound_prefix_limits.contains_key(&peer) {
             1
         } else {
-            REGISTRATION_PAGE_SIZE
+            registration_page_rows()
         };
         let page = self
             .initial_member_replays
@@ -396,7 +397,7 @@ impl RibManager {
             let key = ExactExportKey::Unicast(prefix, 0);
             if admitted_view.is_some_and(|view| view.contains(&key)) {
                 changes.absent.remove(&prefix);
-            } else if changes.absent.len() < REGISTRATION_PAGE_SIZE {
+            } else if changes.absent.len() < registration_page_rows() {
                 // Past the cap, a later page that reaches this key probes it
                 // again and admits only what the current group row allows.
                 changes.absent.insert(prefix);

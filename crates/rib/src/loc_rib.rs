@@ -31,8 +31,22 @@ const ORDERED_JOURNAL_MIN_CAP: usize = 64;
 pub(crate) const REGISTRATION_PAGE_SIZE: usize = 1024;
 pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
+/// The rows that one turn of a paged table scan reads.
+#[cfg(not(test))]
+pub(crate) const fn registration_page_rows() -> usize {
+    REGISTRATION_PAGE_SIZE
+}
+
+#[cfg(test)]
+pub(crate) fn registration_page_rows() -> usize {
+    TEST_PAGE_ROWS.get()
+}
+
 #[cfg(test)]
 thread_local! {
+    /// Lets a test with a small table send it in many pages.
+    pub(crate) static TEST_PAGE_ROWS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(REGISTRATION_PAGE_SIZE) };
     /// Physical (bucket probes, repair pops), independently of the page's reported budget.
     pub(crate) static REGISTRATION_VISITS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
@@ -165,7 +179,7 @@ impl RegistrationScan {
             // A split of the original single table rewinds its only cursor, shard 0.
             self.rewound_pages = self
                 .rewound_pages
-                .saturating_add(self.bucket.div_ceil(REGISTRATION_PAGE_SIZE));
+                .saturating_add(self.bucket.div_ceil(registration_page_rows()));
             self.bucket = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
@@ -750,7 +764,7 @@ impl LocRib {
         if !scan.repair_turn()
             && let Some((_, slots)) = &mut scan.group_slots
         {
-            let visits = slots.len().min(REGISTRATION_PAGE_SIZE);
+            let visits = slots.len().min(registration_page_rows());
             let keys = slots
                 .by_ref()
                 .take(visits)
@@ -1027,7 +1041,7 @@ impl LocRib {
         // on which the log is at most half full, at least one per message.
         if !discover || scan.repair_turn() {
             scan.repair_due = false;
-            let count = scan.repairs.len().min(REGISTRATION_PAGE_SIZE);
+            let count = scan.repairs.len().min(registration_page_rows());
             page.keys.reserve_exact(count);
             // Changes to just-serviced keys rejoin behind older outstanding repairs.
             for key in scan.take_repairs(count) {
@@ -1045,7 +1059,7 @@ impl LocRib {
         let shards = routes.shards();
         while let Some(shard) = shards.get(scan.shard) {
             let end = shard.num_buckets();
-            let count = (end - scan.bucket).min(REGISTRATION_PAGE_SIZE - page.bucket_visits);
+            let count = (end - scan.bucket).min(registration_page_rows() - page.bucket_visits);
             for index in scan.bucket..scan.bucket + count {
                 #[cfg(test)]
                 REGISTRATION_VISITS
@@ -1064,7 +1078,7 @@ impl LocRib {
                 scan.shard += 1;
                 scan.bucket = 0;
             }
-            if page.bucket_visits == REGISTRATION_PAGE_SIZE {
+            if page.bucket_visits == registration_page_rows() {
                 break;
             }
         }

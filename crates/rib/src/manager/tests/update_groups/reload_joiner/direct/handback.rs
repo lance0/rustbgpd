@@ -422,8 +422,8 @@ async fn all_refused_per_client_best_retires_winners_and_denials_in_pages() {
     let (mut m, mut feeds) = receivers(&table, 2, 0, Miss::RejectPcb);
     let target = &table.policies[1];
     let peers: Vec<_> = feeds.iter().map(|feed| feed.peer).collect();
-    let (mut rx, _) = accept(&mut m, &feeds, target);
-    assert_eq!(rx.try_recv().unwrap().unwrap(), peers);
+    let (rx, _) = accept(&mut m, &feeds, target);
+    assert_eq!(finish(&mut m, Reply::Batch(rx)), peers);
     assert!(m.optional_destination_retirement_active());
     let mut pages = 0;
     while m.optional_destination_retirement_active() {
