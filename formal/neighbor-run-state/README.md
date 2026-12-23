@@ -129,25 +129,32 @@ Session paths are relative to `crates/transport/src`. The BFD functions the mana
 
 Run `just check-transaction-limits` to check [TransactionLimits.tla](TransactionLimits.tla) with the same tools. This optional recipe runs one TLC process at a time, with two workers for the model and one for each seeded defect.
 
-A rollback can request a `Start` because the reported count fits the restored limit. The stop also has a **timed** attempt if the settings provide one. A failed rollback request leaves the countdown alone. A failed timed start spends the attempt, even if the transaction later restores the same interval. A fitting limit can still justify a separate rollback request.
+Rollback makes two decisions. It can request a `Start` immediately if the trial limit alone stopped the neighbor. Separately, the current stop can have one **timed** restart under the restored settings. A failed rollback request leaves that countdown alone. A failed or blocked timed start spends the attempt. A fitting limit can still justify a separate rollback request.
 
 | Invariant | What TLC checks |
 |---|---|
-| `Undone` | A clean undo restores the settings. It releases a first stop caused by the trial limit, unless an operator intervened, a crash latched the neighbor or the restored configuration disables it. A failed request leaves the latch in place. An unbound port waits for a binding. |
+| `Undone` | A clean undo restores the settings. It releases a first stop caused by the trial limit unless an earlier stop, operator command, crash latch, dampening capacity block or restored `admin_down` prevents it. A failed request leaves the latch in place. An unbound port waits for a binding. |
 | `OperatorWins` | Undo honors a disable and does not undo an enable. A new stop after an enable prevents an immediate restart, but can have its own timer. Restoring `admin_down` disables the neighbor. |
-| `OneAttempt` | A stop that still holds the neighbor gets the interval in force, unless the attempt ran or a disable or crash canceled it. A changed interval or a replacement starts a fresh countdown. A due, bound neighbor can take either timed outcome. |
+| `Disabled` | An operator disable stands even if the retiring session reports a breach, the port rebinds and time passes. Only an explicit enable ends the disable. |
+| `OneAttempt` | Undo gives a remaining stop the right deadline. No timer for a spent or blocked attempt, a disable, a crash latch, a capacity stop or a stop that entered the trial without a countdown. A bound neighbor can take a due attempt. |
 | `Spent` | At most one timed attempt per stop. Once spent, it has no deadline. |
 | `Confirmed` | Confirm leaves the trial settings, binding, enabled state, latches and remaining time untouched. |
 
-`g` records decisions, counts and attempts independently of the manager's trial record. In particular, an exclusion blocks **immediate** recovery for the rest of the transaction. It does not cancel a later stop's timed attempt. Try a timed success, another breach, then an abort that replaces the session. The replacement loses the deadline. The new stop still needs one.
+`g` records what happened independently of the manager's trial record. An exclusion blocks **immediate** recovery for the rest of the transaction. It does not cancel a later stop's timed attempt. For example, after a timed success and a second breach, a replacing abort drops the deadline. The second stop still needs one.
+
+### Can a transaction keep pushing the deadline back?
+
+Yes, if it cancels the countdown and is then aborted or times out. Undo starts the full restored interval again. With two ticks left, let one tick pass, replace the session without a timer and abort. The same stop now has two ticks left. Repeat before the second tick and the attempt never comes due.
+
+The recipe checks `ComesDue` separately on a static neighbor with that two-tick countdown. `Refusals` must pass: save compensation puts back the original deadline. `Aborts` must produce a cycle on the unmodified model. Both runs require each trial to make progress and the clock to keep ticking between trials. There are no new breaches, operator commands or other holds in these runs.
 
 ### Transaction bounds
 
-One transaction and one initially unlatched static or interface-only neighbor. The trial enables the neighbor. The prior configuration can restore it to disabled. Both limits range over 1 and 2; counts of 2 and 3 include equality with the restored limit and a breach of both limits. Both intervals range independently over absent, one tick and two ticks. The trial can change neither setting, either one or both.
+One static or interface-only neighbor, initially running, configured down or stopped by a prefix limit. An earlier stop can have no countdown, a running countdown or one already due. The trial configuration enables the neighbor but does not clear a latch. The prior configuration can restore it to disabled. Limits range over 1 and 2; counts of 2 and 3 include equality with the restored limit and a breach of both limits. Intervals vary independently over absent, one tick and two ticks. Either setting, both or neither can change.
 
-There is no bound on trial events. The history distinguishes zero, one and two or more stops. A crash stands for reaching the session-crash latch. An unbound port carries its state across a change of address. Time can pass while it lacks a binding, but a timed start needs a binding. TLC checks safety, not how soon the clock or the manager runs.
+`Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
-A static session can run under the trial settings before the save succeeds. A port adopts them at commit. Events can still arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, one current source of notices, and a matching transaction receipt. It omits dynamic admission, earlier incidents, BFD, queues, path limits and journal recovery. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, a matching receipt and a notice from the current or retiring primary. It omits dynamic admission, BFD, queues, path limits and journal recovery. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
@@ -155,7 +162,12 @@ The recipe requires every action to run and each defect to violate the named inv
 
 | Faults | Invariant |
 |---|---|
-| `spent`: undo revives a failed timed attempt | `Spent` |
+| `spent`, `blocked`: undo revives a failed or blocked timed attempt | `Spent` |
+| `disable`, `crash`, `capacity`: a stronger stop fails to cancel the attempt | `OneAttempt` |
+| `late-disable`, `late-crash`: a primary reports a breach after a disable or a candidate crash latch, and undo arms a timer | `OneAttempt` |
+| `late-retirement`: a disabled port gets a deadline during retirement, then restarts after abort and rebind | `Disabled` |
+| `indefinite`: a stop that had no countdown acquires one | `OneAttempt` |
+| `reset-refused`, `lose-canceled`: compensation moves a saved deadline or abort fails to restore a canceled countdown | `OneAttempt` |
 | `held-timer`: an unbound port misses its restored interval | `OneAttempt` |
 | `later-stop`: an enable hides a later stop when the trial removed the interval | `OneAttempt` |
 | `second-timer`: after a timed success and another breach, a replacing abort loses the second countdown | `OneAttempt` |
@@ -174,8 +186,10 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | `Refuse`, `Abort`, `Timeout` | Save compensation, `abort_locked` and `auto_revert` in `src/config_transaction_control.rs` |
 | `Confirm` | `confirm_locked` calls `finish_transaction_limits` without restoration |
 | `Breach` | `MaxPrefixExceeded` in `notifications.rs`, `install_max_prefix_latch`, `note_trial_breach` |
-| `Enable`, `Disable`, `Crash` | `enable_peer`, `disable_peer`, `note_operator_admin`, `latch_crashed_peer` |
-| `Tick`, `TimedSuccess`, `TimedFailure` | `MaxPrefixLatch.deadline`, `handle_due_max_prefix_restarts`, `restart_max_prefix_peers` |
+| `Enable`, `Disable`, `Crash`, `Capacity` | `enable_peer`, `disable_peer`, `note_trial_admin`, `latch_crashed_peer`, `disable_dampening_capacity` |
+| `LateNotice`, `RetireDisabled` | `MaxPrefixExceeded` after another stop, `finish_bound_peer_retirement` in `unnumbered.rs` |
+| `Tick`, `TimedSuccess`, `TimedFailure`, `TimedBlocked` | `MaxPrefixLatch.deadline`, `handle_due_max_prefix_restarts`, `restart_max_prefix_peers`, `forfeit_max_prefix_restart` |
 | `Unbind`, `Bind` | `HeldState`, `sync_interface_restart_policy` and the latch transfer in `unnumbered.rs` |
 | `Undo` | `finish_transaction_limits` after compensation or `remove_pending_after_rollback`; `finish_limit_trial`, `restored_trial_peer` and `Breach::covered_by` in `src/peer_manager/lifecycle/transaction_limits.rs` |
-| `Restore`, `SettleTimer` | `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule` and settlement of the matching bound or held latch |
+| `Restore`, `SettleTimer` | `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule`, `settle_restored_timers`, `MaxPrefixLatch::settle_deadline` |
+| `Resume`, `Again` | Return to the run loop, then the next `begin_limit_trial` checks `restart_owed` against the surviving deadline |

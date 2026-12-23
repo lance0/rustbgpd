@@ -1,181 +1,229 @@
 ---- MODULE TransactionLimits ----
-\* One neighbor, one transaction. A rollback Start and the stop's one
-\* timed Start are different operations. Only the latter spends the timer.
+\* One neighbor. The trial owns the immediate restart decision. The latch
+\* owns the timed attempt, even while a replacement has no deadline.
 EXTENDS Integers
 CONSTANT Dropped
 Rule(name) == name \notin Dropped
 
-VARIABLES prior, candidate, pc, n, incident, result, g
-\* n belongs to the manager (or the port while unbound). incident is the
-\* trial's record for this owner. Only the properties consult the history g.
-vars == <<prior, candidate, pc, n, incident, result, g>>
+VARIABLES prior, candidate, pc, n, incident, carried, result, g
+vars == <<prior, candidate, pc, n, incident, carried, result, g>>
 Off == -1                    \* 0 means due, not absent
 Delay(seconds) == IF seconds = 0 THEN Off ELSE seconds
-Empty == [exclude |-> "none", count |-> 0, ended |-> FALSE]
-Running(x) == [x EXCEPT !.enabled = TRUE, !.latch = FALSE, !.left = Off]
+Age(t) == IF t > 0 THEN t - 1 ELSE t
+Settings == [limit : 1..2, every : 0..2, down : BOOLEAN]
+Trials == [limit : 1..2, every : 0..2, down : {FALSE}]
+Empty == [exclude |-> "none", count |-> 0]
+Running(x) == [x EXCEPT !.enabled = TRUE, !.latch = FALSE, !.owed = FALSE,
+                         !.hold = "none", !.left = Off]
+\* History is for the properties. Record the stop, not the trial's verdict.
+History(x, uses) == [last |-> IF x.latch THEN "earlier" ELSE "run", manual |-> FALSE,
+               stops |-> 0, fits |-> FALSE, uses |-> uses, original |-> x.left,
+               expected |-> Off, confirmed |-> TRUE]
 
 Init ==
-    /\ prior \in [limit : 1..2, every : 0..2, down : BOOLEAN]
-    /\ candidate \in [limit : 1..2, every : 0..2, down : {FALSE}]
-    /\ pc = "ready"
-    /\ \E place \in {"peer", "bound"} :
-        n = [cfg |-> prior, place |-> place, enabled |-> ~prior.down,
-             latch |-> FALSE, crashed |-> FALSE, left |-> Off]
-    /\ incident = Empty
-    /\ result = "none"
-    /\ g = [last |-> "run", manual |-> FALSE, stops |-> 0, fits |-> FALSE,
-            uses |-> 0, before |-> n, replaced |-> FALSE]
+    /\ \E cfg \in Settings, place \in {"peer", "bound"}, stopped \in BOOLEAN :
+       \E left \in Off..cfg.every :
+        /\ stopped => ~cfg.down
+        /\ left # Off => stopped /\ cfg.every > 0
+        /\ n = [cfg |-> cfg, place |-> place, enabled |-> ~cfg.down /\ ~stopped,
+                latch |-> stopped, hold |-> "none", owed |-> stopped, left |-> left]
+    /\ prior = n.cfg /\ candidate \in Trials /\ pc = "ready"
+    /\ incident = Empty /\ carried = Off /\ result = "none" /\ g = History(n, 0)
 
-\* Only a static peer can reconnect under the new limit before the save.
-\* The port takes its settings when the stage commits.
+Open == pc \in {"saving", "pending", "refused", "abort", "timeout"}
+Undoing == pc \in {"refused", "abort", "timeout"}
+Settled == pc \in {"undone", "confirmed"}
+\* A new trial can inherit the same stop, including one with no countdown.
+Again ==
+    /\ (Settled \/ pc = "after") /\ n.hold = "none" /\ (n.enabled \/ n.latch)
+    /\ UNCHANGED n /\ prior' = n.cfg /\ candidate' \in Trials /\ pc' = "ready"
+    /\ incident' = Empty /\ carried' = Off /\ result' = "none"
+    /\ g' = History(n, IF n.latch THEN g.uses ELSE 0)
+
+\* A static replacement cancels the earlier timer and saves the deadline
+\* for compensation. A port adopts a changed duration at commit instead.
+Retime(t, old, new) == IF t = Off \/ old = new THEN t ELSE Delay(new)
 Apply ==
     /\ pc = "ready"
     /\ pc' = IF n.place = "peer" THEN "saving" ELSE "pending"
-    /\ n' = [n EXCEPT !.cfg = candidate, !.enabled = TRUE]
-    /\ UNCHANGED <<prior, candidate, incident, result, g>>
-Move(to) == pc' = to /\ UNCHANGED <<prior, candidate, n, incident, result, g>>
+    /\ incident' = [Empty EXCEPT !.exclude = IF n.latch THEN "earlier" ELSE "none"]
+    /\ carried' = IF n.place = "peer" THEN n.left ELSE Off
+    /\ n' = [n EXCEPT !.cfg = candidate, !.enabled = ~n.latch,
+        !.owed = @ /\ (n.left # Off \/ ~Rule("indefinite")),
+        !.left = IF n.place = "peer" THEN Off ELSE Retime(@, prior.every, candidate.every)]
+    /\ UNCHANGED <<prior, candidate, result, g>>
+Move(to) == pc' = to /\ UNCHANGED <<prior, candidate, n, incident, carried, result, g>>
 Save == pc = "saving" /\ Move("pending")
 Refuse == pc = "saving" /\ Move("refused")
 Abort == pc = "pending" /\ Move("abort")
 Timeout == pc = "pending" /\ Move("timeout")
-Undoing == pc \in {"refused", "abort", "timeout"}
-Open == pc \in {"saving", "pending"} \/ Undoing
-Settled == pc \in {"undone", "confirmed"}
 
-\* Also let the clock run and the port rebind after settlement. Check the
-\* settlement itself before the first of these steps can change the peer.
-Advance ==
-    /\ pc # "ready"
-    /\ pc' = CASE pc = "undone" -> "restored"
-               [] pc = "confirmed" -> "kept"
-               [] OTHER -> pc
-    /\ UNCHANGED <<prior, candidate, result>>
 Unbind ==
-    /\ Open /\ n.place = "bound" /\ Advance
-    /\ n' = [n EXCEPT !.place = "held"]
-    /\ UNCHANGED <<incident, g>>
+    /\ Open /\ n.place = "bound" /\ n' = [n EXCEPT !.place = "held"]
+    /\ UNCHANGED <<prior, candidate, pc, incident, carried, result, g>>
 Bind ==
-    /\ n.place = "held" /\ Advance
-    /\ n' = [n EXCEPT !.place = "bound"]
-    /\ UNCHANGED <<incident, g>>
+    /\ n.place = "held" /\ ~Settled /\ n' = [n EXCEPT !.place = "bound"]
+    /\ UNCHANGED <<prior, candidate, pc, incident, carried, result, g>>
 
-\* An exclusion lasts for the trial, but the timer belongs to the latest
-\* stop. After a successful timed Start a second stop gets a fresh attempt.
 Breach ==
-    /\ Open /\ n.place # "held" /\ n.enabled /\ Advance
+    /\ Open /\ n.place # "held" /\ n.enabled
     /\ \E count \in 2..3 :
         /\ count > n.cfg.limit
-        /\ n' = [n EXCEPT !.enabled = FALSE, !.latch = TRUE, !.left = Delay(n.cfg.every)]
-        /\ incident' = [incident EXCEPT !.count = count, !.ended = FALSE,
+        /\ n' = [n EXCEPT !.enabled = FALSE, !.latch = TRUE, !.owed = TRUE,
+                          !.left = Delay(n.cfg.every)]
+        /\ incident' = [incident EXCEPT !.count = count,
                 !.exclude = IF @ = "none" /\ incident.count > 0 THEN "repeat" ELSE @]
         /\ g' = [g EXCEPT !.last = "limit", !.fits = count <= prior.limit,
                           !.stops = IF @ = 0 THEN 1 ELSE 2, !.uses = 0]
+    /\ UNCHANGED <<prior, candidate, pc, carried, result>>
 
-Operator(on) ==
-    /\ n.place # "held" /\ Advance
-    /\ n' = IF on THEN [Running(n) EXCEPT !.crashed = FALSE]
-            ELSE [n EXCEPT !.enabled = FALSE, !.left = Off]
+Enable ==
+    /\ Open /\ n.place # "held" /\ n' = Running(n) /\ carried' = Off
     /\ incident' = [Empty EXCEPT !.exclude = "operator"]
-    /\ g' = [g EXCEPT !.manual = TRUE, !.last = IF on THEN "run" ELSE "disable"]
-Enable == Open /\ Operator(TRUE)
-Disable == Open /\ Operator(FALSE)
-Crash ==
-    /\ Open /\ n.place # "held" /\ ~n.crashed /\ Advance
-    /\ n' = [n EXCEPT !.enabled = FALSE, !.crashed = TRUE, !.left = Off]
-    /\ incident' = [incident EXCEPT !.ended = TRUE]
-    /\ g' = [g EXCEPT !.last = "crash"]
+    /\ g' = [g EXCEPT !.manual = TRUE, !.last = "run"]
+    /\ UNCHANGED <<prior, candidate, pc, result>>
+Stop(why) ==
+    /\ n.place # "held" /\ n.hold = "none"
+    /\ n' = [n EXCEPT !.enabled = FALSE, !.hold = why, !.left = Off,
+                      !.owed = @ /\ ~Rule(why)]
+    /\ carried' = Off
+    /\ incident' = IF why = "disable" THEN [Empty EXCEPT !.exclude = "disabled"] ELSE incident
+    /\ g' = [g EXCEPT !.last = why, !.manual = @ \/ why = "disable"]
+    /\ UNCHANGED <<prior, candidate, pc, result>>
+Disable == Open /\ Stop("disable")
+Crash == Open /\ Stop("crash")
+Capacity == Open /\ Stop("capacity")
 
+\* A primary can report a breach after an operator disable or after a
+\* candidate crash latched the peer. Capacity disable joins the old actors.
+LateNotice ==
+    /\ Open /\ n.hold \in {"disable", "crash"} /\ ~n.latch /\ n.place # "held"
+    /\ n' = [n EXCEPT !.latch = TRUE,
+        !.owed = IF n.hold = "disable" THEN ~Rule("late-disable") ELSE ~Rule("late-crash")]
+    /\ UNCHANGED <<prior, candidate, pc, incident, carried, result, g>>
+
+\* The port is already detached when Shutdown returns the terminal notice.
+\* The old retirement path manufactured a deadline even with owed = FALSE.
+RetireDisabled ==
+    /\ Open /\ n.place = "bound" /\ n.hold = "disable" /\ ~n.latch
+    /\ n' = [n EXCEPT !.latch = TRUE, !.place = "held", !.owed = FALSE,
+                      !.left = IF Rule("late-retirement") THEN Off ELSE Delay(n.cfg.every)]
+    /\ UNCHANGED <<prior, candidate, pc, incident, carried, result, g>>
+
+\* Age even a saved absolute deadline while its replacement is stopped.
 Tick ==
-    /\ n.left > 0 /\ Advance
-    /\ n' = [n EXCEPT !.left = @ - 1]
-    /\ UNCHANGED <<incident, g>>
-TimedStart(ok) ==
-    /\ n.place # "held" /\ Advance
-    /\ n' = IF ok THEN Running(n) ELSE [n EXCEPT !.left = Off]
-    /\ incident' = [incident EXCEPT !.ended = TRUE]
-    /\ g' = [g EXCEPT !.uses = @ + 1, !.last = IF ok THEN "run" ELSE @]
-TimedSuccess == n.left = 0 /\ TimedStart(TRUE)
-TimedFailure == n.left = 0 /\ TimedStart(FALSE)
+    /\ (n.left > 0 \/ carried > 0)
+    /\ n' = [n EXCEPT !.left = Age(@)] /\ carried' = Age(carried)
+    /\ g' = [g EXCEPT !.original = Age(@), !.expected = Age(@)]
+    /\ UNCHANGED <<prior, candidate, pc, incident, result>>
+TimedStart(outcome) ==
+    /\ n.place # "held" /\ (Open \/ pc = "after")
+    /\ n' = IF outcome = "success" THEN Running(n)
+            ELSE [n EXCEPT !.left = Off, !.owed = ~Rule(outcome)]
+    /\ g' = [g EXCEPT !.uses = @ + 1, !.expected = Off,
+        !.last = IF outcome = "success" /\ @ \in {"earlier", "limit"} THEN "run" ELSE @]
+    /\ UNCHANGED <<prior, candidate, pc, incident, carried, result>>
+TimedSuccess == n.left = 0 /\ TimedStart("success")
+TimedFailure == n.left = 0 /\ TimedStart("spent")
+TimedBlocked == n.left = 0 /\ TimedStart("blocked")
 
 ----
 Confirm ==
     /\ pc = "pending" /\ pc' = "confirmed"
     /\ n' = IF Rule("keep-trial") THEN n ELSE Running(n)
-    /\ incident' = Empty
-    /\ g' = [g EXCEPT !.before = n]
+    /\ g' = [g EXCEPT !.confirmed = (n' = n), !.expected = n.left]
+    /\ incident' = Empty /\ carried' = Off
     /\ UNCHANGED <<prior, candidate, result>>
 
-\* Ordinary config reconciliation can retime an armed countdown, but
-\* cannot create one. Replacing the static session can discard it entirely.
-Restore(replace) ==
+Restore ==
     [n EXCEPT !.cfg = prior, !.enabled = @ /\ ~prior.down,
-        !.left = CASE replace \/ prior.down -> Off
-                   [] @ = Off \/ prior.every = n.cfg.every -> @
-                   [] OTHER -> Delay(prior.every)]
-
-\* Settle the timer independently of permission to start immediately.
-\* The two exclusion faults lose the record needed by this step.
-SettleTimer(x, replace) ==
-    IF ~x.latch \/ incident.count = 0 \/ prior.down
-       \/ (incident.ended /\ Rule("spent"))
+        !.left = CASE prior.down -> Off
+                   [] pc = "refused" -> IF carried # Off THEN carried ELSE @
+                   [] n.place = "peer" -> Off
+                   [] OTHER -> Retime(@, candidate.every, prior.every)]
+SettleTimer(x) ==
+    IF ~x.latch \/ prior.down \/ ~x.owed
        \/ (x.place = "held" /\ ~Rule("held-timer"))
-       \/ (incident.exclude = "operator" /\ n.cfg.every = 0 /\ ~Rule("later-stop"))
-       \/ (incident.exclude = "repeat" /\ pc = "abort" /\ replace /\ ~Rule("second-timer"))
+       \/ (incident.exclude = "operator" /\ candidate.every = 0 /\ ~Rule("later-stop"))
+       \/ (incident.exclude = "repeat" /\ pc = "abort" /\ n.place = "peer" /\ ~Rule("second-timer"))
     THEN x
-    ELSE [x EXCEPT !.left = IF @ = Off THEN Delay(prior.every) ELSE @]
-
-Covered == n.cfg.limit < prior.limit /\ incident.count <= prior.limit
+    ELSE [x EXCEPT !.left = IF prior.every = 0 THEN Off
+                            ELSE IF @ = Off THEN prior.every ELSE @]
 MayRelease ==
-    /\ n.latch /\ incident.count # 0 /\ Covered /\ ~prior.down
+    /\ n.latch /\ incident.count # 0 /\ incident.count <= prior.limit /\ ~prior.down
     /\ incident.exclude # "operator" /\ incident.exclude # "repeat"
-    /\ ~n.crashed
+    /\ incident.exclude # "earlier" /\ n.hold = "none"
 
+\* Expected deadline from the history of this stop, independent of owed.
+Expected ==
+    CASE prior.down \/ prior.every = 0 \/ g.uses > 0 -> Off
+      [] g.last = "earlier" /\ g.original = Off -> Off
+      [] g.last \notin {"limit", "earlier"} -> Off
+      [] pc = "refused" /\ g.last = "earlier" -> g.original
+      [] pc = "refused" /\ n.left # Off -> n.left
+      [] n.place # "peer" /\ prior.every = candidate.every -> n.left
+      [] OTHER -> prior.every
 Undo ==
     /\ Undoing /\ pc' = "undone"
-    /\ \E replace, busy \in BOOLEAN :
-        /\ replace => n.place = "peer" /\ pc # "refused"
+    /\ \E busy \in BOOLEAN :
         /\ busy => MayRelease /\ n.place # "held"
-        /\ LET x == SettleTimer(Restore(replace), replace)
-           IN /\ result' = CASE ~MayRelease -> "none"
-                              [] busy -> "failed"
-                              [] x.place = "held" -> "wait"
-                              [] OTHER -> "start"
-              /\ n' = IF result' \in {"start", "wait"} THEN Running(x) ELSE x
-        /\ g' = [g EXCEPT !.before = n, !.replaced = replace]
-    /\ incident' = Empty
+        /\ result' = CASE ~MayRelease -> "none"
+                       [] busy -> "failed"
+                       [] n.place = "held" -> "wait"
+                       [] OTHER -> "start"
+        /\ LET x == SettleTimer(Restore)
+           IN n' = IF result' \in {"start", "wait"} THEN Running(x) ELSE x
+    /\ g' = [g EXCEPT !.expected = IF result' \in {"start", "wait"} THEN Off ELSE Expected]
+    /\ incident' = Empty /\ carried' = Off
     /\ UNCHANGED <<prior, candidate>>
 
-Done == (Settled \/ pc \in {"restored", "kept"}) /\ UNCHANGED vars
+Resume == Settled /\ Move("after")
+Done == pc = "after" /\ UNCHANGED vars
 Next ==
-    \/ Apply \/ Save \/ Breach \/ Enable \/ Disable \/ Crash \/ Unbind \/ Bind
-    \/ Tick \/ TimedSuccess \/ TimedFailure
-    \/ Refuse \/ Abort \/ Timeout \/ Confirm \/ Undo \/ Done
+    \/ Apply \/ Save \/ Breach \/ Enable \/ Disable \/ Crash \/ Capacity \/ LateNotice \/ RetireDisabled
+    \/ Unbind \/ Bind \/ Tick \/ TimedSuccess \/ TimedFailure \/ TimedBlocked
+    \/ Refuse \/ Abort \/ Timeout \/ Confirm \/ Undo \/ Again \/ Resume \/ Done
 
 ----
-\* The oracle uses accepted events, not the manager's incident record.
-\* A failed rollback send is still one request, and spends no timed attempt.
 Recover == g.last = "limit" /\ g.stops = 1 /\ g.fits /\ ~g.manual /\ ~prior.down
+           /\ g.original = Off
 Undone == pc = "undone" =>
     /\ n.cfg = prior
     /\ (result # "none" <=> Recover)
-    /\ (result = "wait" <=> Recover /\ g.before.place = "held")
+    /\ (result = "wait" <=> Recover /\ n.place = "held")
     /\ (n.enabled <=> ~prior.down /\ (g.last = "run" \/ (Recover /\ result # "failed")))
-    /\ (g.last = "limit" => (n.latch <=> ~n.enabled))
+Disabled == g.last = "disable" => ~n.enabled
 OperatorWins == pc = "undone" /\ g.manual =>
     /\ result = "none"
     /\ (n.enabled <=> g.last = "run" /\ ~prior.down)
     /\ (g.last = "disable" => n.left = Off)
-Confirmed == pc = "confirmed" => n = g.before /\ n.cfg = candidate /\ result = "none"
-
+Confirmed == pc = "confirmed" => g.confirmed /\ n.cfg = candidate /\ result = "none"
 Spent == g.uses <= 1 /\ (g.uses = 1 => n.left = Off)
 OneAttempt ==
-    LET cfg == IF pc \in {"ready", "undone", "restored"} THEN prior ELSE candidate
-        owed == g.last = "limit" /\ g.uses = 0 /\ result \notin {"start", "wait"}
-                /\ ~cfg.down /\ cfg.every > 0
-    IN /\ (n.left # Off <=> owed)
-       /\ owed =>
-            /\ ~n.enabled /\ n.latch /\ n.left \in 0..cfg.every
-            /\ (n.left = 0 /\ n.place # "held" => ENABLED TimedSuccess /\ ENABLED TimedFailure)
-            /\ pc = "undone" =>
-                n.left = IF g.replaced \/ prior.every # candidate.every THEN prior.every ELSE g.before.left
+    /\ (n.left # Off => ~n.enabled /\ n.latch /\ n.owed /\ n.hold = "none" /\ n.left \in 0..2)
+    /\ (n.left = 0 /\ n.place # "held" /\ (Open \/ pc = "after") =>
+            ENABLED TimedSuccess /\ ENABLED TimedFailure)
+    /\ (Settled => n.left = g.expected)
+
+----
+\* Keep changing the same static neighbor, without a new breach. Require
+\* time to advance between trials, and each trial to settle. Is the original
+\* attempt ever due? Compare abort with save refusal under the same clock.
+RepeatInit ==
+    /\ Init /\ n.place = "peer" /\ n.left = 2 /\ prior.limit = 2
+    /\ candidate.limit = 1 /\ candidate.every = 0
+Between == pc = "ready" /\ Tick
+Round(abort) ==
+    \/ Between
+    \/ n.left > 0 /\ Apply
+    \/ IF abort THEN Save \/ Abort ELSE Refuse
+    \/ Undo
+    \/ Again /\ candidate' = candidate
+Refusals ==
+    /\ RepeatInit /\ [][Round(FALSE)]_vars
+    /\ WF_vars(Round(FALSE)) /\ SF_vars(Between)
+Aborts ==
+    /\ RepeatInit /\ [][Round(TRUE)]_vars
+    /\ WF_vars(Round(TRUE)) /\ SF_vars(Between)
+ComesDue == <>(pc = "ready" /\ n.left = 0)
 ====
