@@ -1600,6 +1600,10 @@ impl RibManager {
         // log has the changes that the client missed while it was dirty, so
         // the rows it already holds of that family are owed by key: at most a
         // page of them. A refresh behind its ORF gate can have sent more.
+        // A denied route that left while the client was dirty is not owed:
+        // its denial record stays, so a later denial of the same path
+        // publishes no second event. Finding it means reading the client's
+        // whole denial history in this turn.
         let mut held = Vec::new();
         for &family in &families {
             if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {

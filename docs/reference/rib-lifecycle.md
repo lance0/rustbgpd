@@ -1057,9 +1057,14 @@ This covers a withdrawal even before the first page of `refresh-out` or
 a graceful shutdown resend. Until the resend finishes its first pass,
 the RIB also checks whether each retained route still fits the writer's
 message limit. It withdraws a route that the shutdown community makes
-too large. The comparison walks the member's saved keys, including
-positions it no longer holds. No further resync pages start after the
-close flush, even if the writer returns credit.
+too large. After the first pass, it checks only the routes that changed
+since the resend sent them. The comparison walks the member's saved keys,
+including positions it no longer holds. No further resync pages start
+after the close flush, even if the writer returns credit. A route change
+that arrives while the sessions drain goes straight to the member's
+writer, as it does for a member without a resend
+(`close_withdraws_a_route_the_stopped_resend_can_no_longer_send` in
+[`grouped_resync/clean_force.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync/clean_force.rs)).
 
 The RIB batches message-size checks but still walks each receiver's
 saved keys in one turn. With 400,000 IPv4 routes per receiver and 64

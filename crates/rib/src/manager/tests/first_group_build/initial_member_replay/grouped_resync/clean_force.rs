@@ -385,7 +385,7 @@ fn direct_refresh_leaves_proof_room_for_a_join() {
     assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "proof_budget", 1.0)]);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CloseAt {
     Before,
     Mid,
@@ -614,4 +614,84 @@ async fn pacing_signal_follows_rewinds_and_ends_with_the_writer_or_manager() {
         }
         assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
     }
+}
+
+/// A neighbor that keeps routes across the restart must not keep one that
+/// left, or that a replacement made too large to send, just before the close
+/// or while sessions still drain after it.
+#[test]
+fn close_withdraws_a_route_the_stopped_resend_can_no_longer_send() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let close = |at: CloseAt, late: bool, too_large: bool, key: Prefix| {
+        let (mut m, _tx, mut rx, _) = settled(12);
+        let peer = receiver(1);
+        let encoder = MockExactExportEncoder::accepting(1);
+        m.peer_export_encoders.insert(peer, encoder.clone());
+        let _done = request(&mut m, peer);
+        let page = matches!(at, CloseAt::Mid).then(|| first_page(&mut m, &mut rx));
+        if matches!(at, CloseAt::Sweep) {
+            for _ in 0..128 {
+                if m.initial_member_replay_sweeping(peer) {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                m.wake_initial_member_replay();
+                m.advance_pending_initial_registration();
+            }
+            assert!(m.initial_member_replay_sweeping(peer));
+            while rx.try_recv().is_ok() {}
+        }
+        let change = |m: &mut RibManager| {
+            let update = if too_large {
+                encoder.set_profile(1, [ExactExportKey::Unicast(key, 0)]);
+                test_routes_received(peer_v4(SOURCE), vec![route(key, SOURCE, 125)])
+            } else {
+                let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+                let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                    unreachable!()
+                };
+                withdrawn.push((key, 0));
+                update
+            };
+            m.handle_update(update);
+            drain_route_chunks(m);
+        };
+        if !late {
+            change(&mut m);
+        }
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::BeginClose { reply });
+        ack.try_recv().unwrap();
+        if late {
+            assert!(m.is_initial_member_replay(peer));
+            assert!(rx.is_empty());
+            change(&mut m);
+        }
+        drop(page);
+        let mut gone = Vec::new();
+        for _ in 0..16 {
+            while let Ok(batch) = rx.try_recv() {
+                assert!(batch.announce.is_empty() && batch.end_of_rib.is_empty());
+                gone.extend(batch.unicast_withdrawals().copied());
+            }
+            m.wake_initial_member_replay();
+            m.advance_pending_initial_registration();
+        }
+        gone == [(key, 0)]
+    };
+    let mut kept = Vec::new();
+    for at in [CloseAt::Before, CloseAt::Mid, CloseAt::Sweep] {
+        for late in [false, true] {
+            for too_large in [false, true] {
+                for key in prefixes(77) {
+                    if !close(at, late, too_large, key) {
+                        kept.push((at, late, too_large, key));
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept.is_empty(), "(at, late, too large, key): {kept:?}");
 }

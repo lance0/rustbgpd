@@ -15055,7 +15055,7 @@ impl RibManager {
                             if self.recover_initial_member_replay(peer, cause) {
                                 break 'member;
                             }
-                        } else {
+                        } else if !self.resync_stopped(peer) {
                             // The replay scan delivers current winners and repairs against
                             // actual admission. The live pass owns its policy evaluations.
                             if let Some(gid) = member_of

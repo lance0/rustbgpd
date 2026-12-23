@@ -1383,3 +1383,70 @@ fn grouped_resync_reconcile_matches_the_synchronous_resync() {
         }
     }
 }
+
+// A change that lands while the sessions drain reaches a member whose resend
+// the close stopped, through its own view of the group: the member is left
+// with no route that a member without a resend would have lost.
+#[test]
+fn changes_after_the_close_leave_no_route_that_the_member_lost() {
+    const PLAIN: Shape = Shape { rs: false, ..RS };
+    let run = |shape: Shape, turns: usize, seed: u64, one_turn: bool| {
+        let mut run = Run::start(false, shape);
+        settle(&mut run.manager);
+        run.read();
+        run.manager.initial_member_replays.min_routes = Some(1);
+        run.manager.initial_member_replays.resync_in_one_turn = one_turn;
+        let hot: Vec<Prefix> = run.table.keys().copied().step_by(31).take(8).collect();
+        let mut rng = seed;
+        let mut next = move |bound: usize| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(rng >> 33).unwrap() % bound
+        };
+        let mut change = |manager: &mut RibManager| {
+            let source = next(SOURCES.len());
+            let pref = 50 + 50 * u32::try_from(next(6)).unwrap();
+            Change {
+                source,
+                prefix: hot[next(8)],
+                pref: (next(6) == 0).then_some(if source == 3 { 400 } else { pref }),
+                suppress: next(2) == 0,
+            }
+            .apply(manager);
+        };
+        let (reply, mut accepted) = oneshot::channel();
+        run.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: receiver(1),
+            reply,
+            done: None,
+        });
+        accepted.try_recv().unwrap().unwrap();
+        for _ in 0..turns {
+            change(&mut run.manager);
+            run.turn();
+        }
+        assert_eq!(run.replaying(), !one_turn, "{shape:?} turns={turns}");
+        let (reply, mut ack) = oneshot::channel();
+        run.manager.handle_update(RibUpdate::BeginClose { reply });
+        ack.try_recv().unwrap();
+        for _ in 0..96 {
+            change(&mut run.manager);
+            run.turn();
+        }
+        let lost = hot.iter().any(|key| !run.table.contains_key(key));
+        assert!(lost || !one_turn, "{shape:?} turns={turns}: no route left");
+        run.table.into_keys().collect::<BTreeSet<_>>()
+    };
+    for shape in SHAPES.into_iter().chain([PLAIN]) {
+        for (turns, seed) in [(0, 1), (2, 7), (4, 42)] {
+            let stopped = run(shape, turns, seed, false);
+            let reference = run(shape, turns, seed, true);
+            let kept: Vec<_> = stopped.difference(&reference).collect();
+            assert!(
+                kept.is_empty(),
+                "{shape:?} turns={turns} seed={seed}: {kept:?}"
+            );
+        }
+    }
+}

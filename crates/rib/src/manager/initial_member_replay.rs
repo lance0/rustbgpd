@@ -327,6 +327,17 @@ impl RibManager {
         self.initial_member_replays.members.contains_key(&peer)
     }
 
+    /// Whether the close stopped `peer`'s resync. Its scan sends no repairs,
+    /// so a later change goes straight to the writer.
+    pub(super) fn resync_stopped(&self, peer: PeerId) -> bool {
+        self.outbound_closing
+            && self
+                .initial_member_replays
+                .members
+                .get(&peer)
+                .is_some_and(|job| job.resync)
+    }
+
     /// A rider evicted from its cohort can be reconciling without a dirty
     /// episode, even while it still owes the initial End-of-RIB.
     pub(super) fn is_member_reconcile(&self, peer: PeerId) -> bool {
@@ -1501,7 +1512,7 @@ impl RibManager {
             return;
         }
         // A late rewind or regroup can put a stopped resync back on the queue.
-        if self.outbound_closing && job.resync {
+        if self.resync_stopped(peer) {
             return;
         }
         let gid = job.gid;
@@ -1843,11 +1854,12 @@ impl RibManager {
             .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
         let rs_control = self.rs_control_context(peer);
         // Until R1 finishes, adding GSHUT can make even an unchanged
-        // slot too large. A GR helper can retain it across our Cease.
+        // slot too large. After it, only a changed slot can be. A GR helper
+        // can retain either across our Cease.
         let encoder = self
             .peer_export_encoders
             .get(&peer)
-            .filter(|_| job.forced)
+            .filter(|_| job.forced || job.changes.unsent())
             .map(|e| e.snapshot());
         let mut withdraw = Vec::new();
         let mut prior = FastSet::default();
@@ -1869,7 +1881,7 @@ impl RibManager {
                 if held[usize::from(matches!(prefix, Prefix::V6(_)))] {
                     continue;
                 }
-                if encoder.is_none() {
+                if encoder.is_none() || !(job.forced || job.changes.coalesced(&prefix)) {
                     if !group.member_retains(peer, &prefix, id, rs_control) {
                         remove(prefix, id);
                     }
@@ -1905,7 +1917,7 @@ impl RibManager {
             }
             let (results, _) = super::distribution::probe_exact_export_announcements(
                 peer,
-                encoder.as_deref().expect("only forced rows need probes"),
+                encoder.as_deref().expect("only probed rows are candidates"),
                 &candidates,
                 &mut || self.replacement_checkpoint(false),
             );
