@@ -4,12 +4,18 @@
   session left no room in its command queue for 500 ms, `rbgp neighbor <addr>
   disable` returned an error with the neighbor marked disabled, and the session
   stayed up and was still sent routes. A reload that set `admin_down`, on the
-  neighbor or on its peer group, fenced the daemon in the same case. The stop
-  now stays queued and ends the session when the session takes it, and a later
-  enable takes effect after it. `rbgp neighbor <addr> disable` still exits 1 in
-  this case. The reload completes. If the session has still not taken the stop
-  by then, `rbgp config last-reload` lists the neighbor as unapplied
-  `neighbors.stop`. See [Enable / disable a
+  neighbor or on its peer group, failed on the first busy session and left the
+  daemon fenced. The stop now stays queued and ends the session when the
+  session takes it, and a later enable takes effect after it.
+  `rbgp neighbor <addr> disable` still waits up to 500 ms and exits 1 in this
+  case. The reload completes without waiting for each session, with every stop
+  queued. If a stop is still waiting when the reload has made its peer
+  changes, `rbgp config last-reload` lists the neighbor as unapplied
+  `neighbors.stop`. If the reload is undone before the session takes the stop,
+  the neighbor stays connected.
+  A rejected reload that had enabled a neighbor lists it the same way when the
+  stop that disables it again is still waiting.
+  See [Enable / disable a
   peer](../docs/reference/operations.md#enable--disable-a-peer).
 - A max-prefix breach by a session that was still closing after an explicit
   disable no longer schedules the automatic restart that enabled the neighbor

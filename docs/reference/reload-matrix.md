@@ -368,6 +368,13 @@ even if the peer sent nothing. Received-prefix limits count before policy and ge
 allowance. With `block`, existing routes stay but new prefixes cannot take
 a slot beyond the new limit.
 
+A session that keeps
+[pre-policy routes](configuration.md#keep-pre-policy-routes-retain_pre_policy)
+replays them itself, and its order is not the peer's. Until that is done,
+`shutdown` allows for the routes accepted at the change on top of the limit,
+also when only the policy changed. `block` keeps what an accepted-prefix limit
+withholds and evaluates it again when there is room.
+
 If a reload or `SetPeerGroup` rolls back after a tighter inbound limit
 stopped a neighbor, restoring the settings cannot undo the disconnect.
 After a clean rollback, rustbgpd requests one restart if the reported count
@@ -436,12 +443,17 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   waiting for room in the session's command queue. The reload can finish
   as `complete` while the session is still up. The peer is disabled, and
   the stop stays ahead of any later enable. If the stop is still waiting
-  when the reload settles, `rbgp reload` and
+  when the peer changes finish, `rbgp reload` and
   `rbgp config last-reload` list the peer under unapplied operations as
-  `neighbors.stop <peer>`. The log warns when a stop has to wait, and
-  `rbgp doctor` warns while the session is up. The receipt
-  is not updated when the session stops later; `rbgp neighbor <addr>` shows
-  that.
+  `neighbors.stop <peer>`. The rest of the reload can take longer, for
+  example to restore the RIB after a rejection. A session that stops or is
+  replaced in that time can still be listed. A rejected reload lists it too,
+  when it had enabled the neighbor before a later step failed: the neighbor
+  is disabled again, and its session may start before it takes the stop. The
+  log warns when a stop has to wait, and `rbgp doctor` warns while the
+  session is up.
+  The receipt is not updated when the session stops later;
+  `rbgp neighbor <addr>` shows that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a
   session-crash latch or a dampening capacity block, whether the reload
   applies in place or rebuilds the session. The cleared key is recorded, but
