@@ -3,7 +3,7 @@
 //! daemon's code. Where the documents allow more than one result, or an
 //! event can land on either side of a change, a step returns every result
 //! they allow, and the walk keeps those the daemon still agrees with.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Seconds since the walk began.
 pub(super) type Seconds = u64;
@@ -580,8 +580,14 @@ impl Neighbor {
     /// `self` with the restart time the daemon reports, if they agree.
     fn seen(&self, view: &View, now: Seconds) -> Option<Self> {
         // Without an address it reports what a transaction will give it.
-        let staged = self.staged.filter(|_| !self.bound());
-        let settings = staged.unwrap_or(self.settings);
+        let mut shown = self.clone();
+        if let Some(next) = self.staged.filter(|_| !self.bound()) {
+            if next.down != shown.settings.down {
+                shown.off = next.down || self.disabled;
+            }
+            shown.settings = next;
+        }
+        let settings = shown.settings;
         let mut seen = self.clone();
         // A crash latch hides the countdown it blocks.
         let armed = (self.stop.and_then(|stop| stop.restart_at)).filter(|_| !self.crash_latched);
@@ -601,13 +607,7 @@ impl Neighbor {
             }
             (armed, due) => armed.is_none() && due.is_none(),
         };
-        let mut held = view.held == self.held();
-        if !self.bound() {
-            // Its report can show a disable that ends with its next address,
-            // or not show one. How it runs is compared once it has one.
-            let disable = |held| !matches!(held, Some(Held::Crash | Held::Limit));
-            held |= disable(view.held) && disable(self.held());
-        }
+        let held = view.held == shown.held();
         let agrees = timer
             && held
             && view.action == action
@@ -652,8 +652,9 @@ struct Trial {
     before: BTreeMap<&'static str, Neighbor>,
     /// Each neighbor if the change never reaches it.
     untouched: BTreeMap<&'static str, Vec<Neighbor>>,
-    /// Neighbors an operator enabled or disabled since.
-    operator: BTreeSet<&'static str>,
+    /// Neighbors an operator enabled or disabled since, and whether the last
+    /// of these commands was a disable.
+    operator: BTreeMap<&'static str, bool>,
     published: bool,
     /// How often a limit stopped each neighbor since.
     stops: BTreeMap<&'static str, u32>,
@@ -750,7 +751,7 @@ impl World {
             let known = (self.neighbors.get(name))
                 .is_some_and(|n| n.bound() && n.member.is_none_or(|member| member.listed));
             if known && matches!(event, Event::Enable | Event::Disable) {
-                trial.operator.insert(name);
+                trial.operator.insert(name, event == Event::Disable);
             }
             if let Some(untouched) = trial.untouched.get_mut(name) {
                 let before = std::mem::take(untouched);
@@ -793,7 +794,7 @@ impl World {
             untouched: (self.neighbors.iter())
                 .map(|(name, neighbor)| (*name, vec![neighbor.clone()]))
                 .collect(),
-            operator: BTreeSet::new(),
+            operator: BTreeMap::new(),
             published: false,
             stops: BTreeMap::new(),
         });
@@ -889,43 +890,32 @@ impl World {
             return self.undone_member(name, before, member, current, trial, undo);
         }
         let Some(mut current) = current else {
-            // The change deleted the neighbor.
-            let fresh = Neighbor::new(name, restored);
+            // The change deleted the neighbor. It comes back with its runtime
+            // state, and its countdown went on.
             let prior = Neighbor {
                 session: None,
                 ..before.clone()
             };
-            return match (undo, trial.kind) {
-                (Undo::Reverted, _) => vec![fresh],
-                (_, Kind::Reload) => vec![prior],
-                // Open: whether a refused transaction gives a neighbor it
-                // deleted its runtime state back.
-                (_, Kind::Transaction) => vec![prior, fresh],
-            };
+            return prior.passed(self.now);
         };
         current.staged = None;
         if current.settings == restored {
-            let mut ends = vec![current.clone()];
-            if restored.down && undo != Undo::Failed && trial.stops.contains_key(name) {
-                // Open: whether the countdown of a stop during the change also
-                // ends if the change left this neighbor alone.
-                ends.push(current.without_countdown());
-            }
-            return ends;
+            return vec![current];
         }
         let from = std::mem::replace(&mut current.settings, restored);
-        let acted = trial.operator.contains(name);
-        let mut offs = vec![current.off];
+        let operator = trial.operator.get(name).copied();
+        let acted = operator.is_some();
+        let mut off = current.off;
         if from.down != restored.down {
-            if !acted {
-                offs = vec![before.off];
-            }
+            off = operator.unwrap_or(before.off);
             if undo == Undo::Reverted {
-                // Open: taking the `admin_down` change back enables or
-                // disables the neighbor, or returns the toggle of before,
-                // and what an operator did since counts or not.
-                offs.push(restored.down);
+                // An operator's disable stays, but not an enable over
+                // `admin_down`.
+                off |= restored.down;
             }
+        }
+        if !restored.down {
+            current.disabled = off;
         }
         let stops = trial.stops.get(name).copied().unwrap_or(0);
         let mut stop_ends = self.undone_stop(before, restored, &current, from, stops, acted, undo);
@@ -945,21 +935,19 @@ impl World {
             trial.kind == Kind::Transaction || from.hold != restored.hold
         };
         let mut ends = Vec::new();
-        for off in offs {
-            for stop in &stop_ends {
-                let mut end = Neighbor {
-                    off,
-                    stop: *stop,
-                    ..current.clone()
-                };
-                if replaced || end.held().is_some() {
-                    end.session = None;
-                }
-                if off {
-                    end = end.without_countdown();
-                }
-                ends.extend(end.recount(from, self.aggregate, self.now));
+        for stop in stop_ends {
+            let mut end = Neighbor {
+                off,
+                stop,
+                ..current.clone()
+            };
+            if replaced || end.held().is_some() {
+                end.session = None;
             }
+            if off {
+                end = end.without_countdown();
+            }
+            ends.extend(end.recount(from, self.aggregate, self.now));
         }
         ends
     }
@@ -1014,7 +1002,7 @@ impl World {
             }
             return ends;
         }
-        let acted = trial.operator.contains(name);
+        let acted = trial.operator.contains_key(name);
         let stops = trial.stops.get(name).copied().unwrap_or(0);
         let stop_ends = choices.iter().flat_map(|settings| {
             let restored = Settings {

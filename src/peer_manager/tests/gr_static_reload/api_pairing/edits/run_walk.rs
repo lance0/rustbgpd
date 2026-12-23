@@ -40,9 +40,6 @@ const INTERFACE: (&str, u32) = ("swp1", 7);
 /// Configured last and never connected: its edit is the one that fails.
 const LAST: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 250));
 const MAX_ROUTES: u32 = 3;
-/// Whether a transaction can delete a neighbor. Off until taking such a
-/// transaction back keeps what an operator did meanwhile.
-const TRANSACTIONS_DELETE: bool = false;
 /// How long an applied transaction waits for its confirmation.
 const CONFIRM: Seconds = 97;
 /// Real time the daemon has to reach the expected state. A step without any
@@ -1123,11 +1120,6 @@ impl Walk {
             return Ok(());
         }
         let mut next = edited(&self.configured, &change.edits, self.aggregate);
-        if change.kind == Kind::Transaction && !TRANSACTIONS_DELETE {
-            for (name, settings) in &self.configured {
-                next.entry(name).or_insert(*settings);
-            }
-        }
         for (name, settings) in &mut next {
             let Some(prior) = self.configured.get(name) else {
                 continue;
