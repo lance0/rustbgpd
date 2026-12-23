@@ -349,6 +349,49 @@ deployment gates that must not accept a valid-but-risky config.
 workflow table in [deployment.md](../how-to/deployment.md) for the full exit-code
 contract.
 
+## Offline import check
+
+`rustbgpd --check-mrt FILE [--json] [CONFIG_PATH]` runs recorded BGP messages
+through the import path of the configured neighbors and reports, per neighbor,
+the accepted and rejected routes. It starts no session, opens no socket and
+does not touch `runtime_state_dir`. It takes no other option.
+
+- **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
+  Add-Path), plain or gzip. Received UPDATEs are evaluated. A received OPEN or
+  NOTIFICATION, or a state change out of Established, ends that neighbor's
+  session and removes its routes. Other records are skipped and counted.
+- **Matching:** by peer address, against `[[neighbors]]` entries with an
+  address. Peers without an entry are listed, not evaluated.
+- **Not evaluated:** RPKI and ASPA state, prefix limits, families other than
+  IPv4 and IPv6 unicast, neighbors in dynamic ranges, best-path selection and
+  export. An accepted route is not necessarily announced to anyone.
+- **Limits:** one record in memory at a time, and at most 2,000,000 routes plus
+  unmatched peers per run.
+
+JSON fields (`schema` is `rustbgpd-check-mrt/1`):
+
+| Field | Meaning |
+|---|---|
+| `input` | `messages`. |
+| `records`, `other_records` | MRT records read, and those that were not relevant. |
+| `assumptions`, `not_checked` | What the result rests on and leaves out, as text. |
+| `neighbors[].status` | `evaluated`, `partial` (see `notes`), `not_evaluated` or `no_updates`. |
+| `neighbors[].updates` | Recorded UPDATEs of this neighbor. |
+| `neighbors[].accepted`, `rejected` | Routes at the end of the file, by prefix and path ID. |
+| `neighbors[].session_ends` | Session ends in the file; the counts start after the last one. |
+| `neighbors[].reasons[]` | `reason` as in `rbgp rib received PEER --rejected`, `detail` when there is one, `count`, and up to five `examples`. |
+| `neighbors[].notes` | What could change the result. |
+| `neighbors[].refused`, `would_reset` | Present when the entry would refuse the session, or an UPDATE would reset it: `updates`, `first_record`, `peer_asn`, `reason`. |
+| `unmatched_peers[]` | `address`, `asn`, `updates`, `in_dynamic_range`. |
+
+Exit codes: 0 = the file was read to the end and a configured neighbor has an
+UPDATE, whatever the verdicts; 1 = the config was rejected; 2 = invalid
+arguments, a damaged or unreadable file, too many routes, or no UPDATE from a
+configured neighbor.
+
+See [Check a config against recorded routes](../how-to/offline-import-check.md)
+for making a recording and reading the result.
+
 ## Config diff (dry-run reload)
 
 Preview what a SIGHUP reload would change before sending it:
