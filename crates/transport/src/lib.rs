@@ -86,6 +86,8 @@ pub use session::import_decision_cache::{
     AllPathMatchLimitExceeded, CachedDecision, CachedOutcome, CachedPolicyContext,
     ImportDecisionKey, ImportExplainReply, LookupResult, ResolvedMatch,
 };
+// Recorded UPDATEs through the import path, for the offline check.
+pub use session::offline::{OfflineImport, OfflineUpdate};
 // LAN-472: rejected-route retention types crossing into the api +
 // binary layers (PeerManagerCommand reply, PolicyService mapping).
 pub use session::rejected_routes::{RejectedRouteEntry, RejectedRoutesReply};

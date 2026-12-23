@@ -410,6 +410,7 @@ async fn linkstate_refresh_frees_only_the_swept_safis_slots() {
 
 fn enable_replay(session: &mut PeerSession, family: PrefixLimitFamily) {
     let (afi, safi) = family.afi_safi();
+    session.config.peer.graceful_restart = true;
     let n = Arc::make_mut(session.negotiated.as_mut().unwrap());
     n.peer_restart_state = true;
     n.peer_gr_capable = true;

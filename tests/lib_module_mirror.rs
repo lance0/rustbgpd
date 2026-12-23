@@ -43,6 +43,7 @@ const NOT_MIRRORED: &[&str] = &[
     "host_ipv6_runtime",
     "link_failover",
     "metrics_server",
+    "mrt_check",
     "peer_manager",
     "policy_admin",
     "ra_discovery",

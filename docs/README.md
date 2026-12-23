@@ -27,6 +27,7 @@ Follow a procedure for a specific task.
 |------|-------|
 | [Deployment](how-to/deployment.md) | Install, validate, reload, and upgrade a daemon. |
 | [Explain route decisions](how-to/explain.md) | Find why a route was selected, rejected, or advertised. |
+| [Check a config against recorded routes](how-to/offline-import-check.md) | See what the import side accepts before a member connects. |
 | [Compare advertised routes](how-to/ribdiff.md) | Compare a shadow route server with the incumbent. |
 | [Migrate GoBGP gRPC clients](how-to/migrate-gobgp-grpc-clients.md) | Port route injection, RIB queries, event streams, and FlowSpec rules. |
 | [Settlement watchdog](how-to/settlement-watchdog.md) | Recover when configuration settlement cannot be proved. |

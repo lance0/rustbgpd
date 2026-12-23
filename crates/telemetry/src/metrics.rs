@@ -3677,7 +3677,7 @@ impl BgpMetrics {
         let evpn_current_apply_failures = IntGaugeVec::new(
             Opts::new(
                 "evpn_current_apply_failures",
-                "Still-current Linux EVPN L2 apply failures, including suppressed and backoff-deferred operations. VNI is 'unscoped' for bridge-port and managed-netdev operations.",
+                "Still-current Linux EVPN apply failures: L2 operations, including suppressed and backoff-deferred ones, and L3 writes that the kernel refuses (kind 'l3', by L3VNI). VNI is 'unscoped' for bridge-port and managed-netdev operations.",
             ),
             &["vni", "kind", "class"],
         )
