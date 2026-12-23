@@ -357,7 +357,7 @@ async fn a_refresh_of_a_complete_family_is_a_gap_until_it_ends() {
 /// graceful restart that this session never received.
 #[tokio::test]
 async fn a_restarted_family_waits_for_end_of_rib() {
-    let mut f = retaining(|_| {}).await;
+    let mut f = retaining(|config| config.peer.graceful_restart = true).await;
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![V4, V6];
     negotiated.peer_restart_state = true;

@@ -2323,12 +2323,15 @@ impl PeerSession {
     /// The RIB, not this TCP session, owns routes retained from the old
     /// connection. Its `PeerUp` keeps listed GR/LLGR families until their
     /// End-of-RIB. A retained connection can reconnect with the R-bit clear.
+    /// With Graceful Restart off here nothing is retained, and the peer need
+    /// not send End-of-RIB, so its R-bit alone means nothing.
     /// Shared with the disconnect decision: a family this session accepted
     /// nothing in can still hold the previous connection's rows.
     pub(super) fn rib_may_retain(&self, family: (Afi, Safi)) -> bool {
         !self.received_eor_families.contains(&family)
             && self.negotiated.as_ref().is_some_and(|n| {
-                (self.inherited_stale_replay || n.peer_restart_state)
+                (self.inherited_stale_replay
+                    || self.config.peer.graceful_restart && n.peer_restart_state)
                     && (n.peer_gr_families.iter().any(|f| (f.afi, f.safi) == family)
                         || n.peer_llgr_families
                             .iter()
