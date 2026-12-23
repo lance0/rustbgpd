@@ -3170,7 +3170,13 @@ impl PeerManager {
             _ => !next_down,
         };
         let mut carried_latch = false;
-        if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
+        if let Some(held) = &held
+            && let Some(mut latch) = held.latch.clone()
+        {
+            // Configuring a neighbor down cancels its automatic restart.
+            if next_down && !held.config_admin_down {
+                latch.deadline = None;
+            }
             self.max_prefix_latches.insert(key.clone(), latch);
             self.publish_max_prefix_latched_metric(&key, true);
             self.recompute_next_max_prefix_restart_deadline();

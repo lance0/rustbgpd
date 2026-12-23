@@ -3072,6 +3072,37 @@ async fn a_rebind_follows_a_changed_admin_down_and_keeps_an_operator_toggle() {
     assert!(!h.mgr.peers[&swp1_key(2)].enabled, "operator disable kept");
 }
 
+/// Configuring `admin_down` on a latched neighbor cancels its restart, as on
+/// a static neighbor: the latch stays, and only an enable lifts it.
+#[tokio::test(start_paused = true)]
+async fn a_configured_admin_down_cancels_a_carried_max_prefix_restart() {
+    let config = |line: &str| {
+        config_with(&port_stanza(
+            "swp1",
+            &format!("max_prefix_restart_seconds = 60\n{line}"),
+        ))
+    };
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    h.reload(config("")).await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let key = swp1_key(2);
+    let session = h.mgr.peers[&key].session_id();
+    h.mgr
+        .install_max_prefix_latch(key.clone(), session, "max-prefix".into(), Some(60));
+    h.mgr.peers.get_mut(&key).unwrap().enabled = false;
+
+    h.reload(config("description = \"edited\"\n")).await;
+    assert!(
+        h.mgr.max_prefix_latches[&key].deadline.is_some(),
+        "an unrelated edit keeps the countdown"
+    );
+    h.reload(config("admin_down = true\n")).await;
+    assert_eq!(h.mgr.max_prefix_latches[&key].deadline, None);
+    tokio::time::advance(std::time::Duration::from_secs(61)).await;
+    h.mgr.handle_due_max_prefix_restarts().await;
+    assert!(!h.mgr.peers[&key].enabled, "still configured down");
+}
+
 /// A config rebind keeps the endpoint the peer ran on when discovery holds
 /// no binding for it (an expired RA, or an inbound-learned endpoint).
 #[tokio::test]

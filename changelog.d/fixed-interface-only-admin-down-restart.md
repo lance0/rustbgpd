@@ -1,0 +1,5 @@
+### Fixed
+
+- Setting `admin_down` on an interface-only neighbor that a prefix limit has
+  shut down now cancels its `max_prefix_restart_seconds` countdown, as on a
+  static neighbor. Before, the countdown still started the session.
