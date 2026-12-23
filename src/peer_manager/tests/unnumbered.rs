@@ -16,6 +16,7 @@ use crate::ra_discovery::{Command, DiscoveryEvent, Endpoint, LinkEvent, LinkStat
 mod mutation_state;
 
 mod scoped_honor_identity;
+mod transaction_limit;
 
 #[path = "unnumbered_wait_rounds.rs"]
 mod wait_rounds;

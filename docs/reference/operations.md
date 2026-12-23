@@ -556,14 +556,18 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
-Abort and timer rollback restore configuration, not runtime state. A neighbor
-the transaction deleted comes back as the pre-commit snapshot configures it: a
-runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
-max-prefix or session-crash latch it had before the delete are gone, so it
-starts a session. Set `admin_down = true` on a neighbor that must stay down:
-that setting is part of the snapshot and survives the abort. A neighbor the
-transaction only changed keeps its runtime enable or disable, unless the
-change was to `admin_down` itself.
+A neighbor the transaction deleted comes back from an abort or timer rollback
+with the runtime state it had when it was deleted: a runtime
+`rbgp neighbor <addr> disable` or `enable`, a graceful-shutdown drain, and a
+max-prefix or session-crash latch. A disabled or latched neighbor starts no
+session, and a running `max_prefix_restart_seconds` countdown goes on as if the
+neighbor had not been deleted. While the neighbor is deleted, `enable` and
+`disable` report that it does not exist, but `rbgp gshut --all` still sets or
+clears its drain. Confirming the transaction discards this state, and so does a
+restart: the boot revert starts the neighbor as the snapshot configures it, so
+set `admin_down = true` on a neighbor that must stay down across a restart. A
+neighbor the transaction only changed keeps its runtime enable or disable,
+unless the change was to `admin_down` itself.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
@@ -2221,6 +2225,16 @@ Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 preventing the over-limit routes from being retained as stale. By default the
 peer is not automatically re-enabled — use `rbgp neighbor <addr> enable` or the
 gRPC `EnableNeighbor` RPC to restart it.
+
+If a trial limit stopped a neighbor and the save failed, or a confirmed
+transaction was aborted or expired, check the rejection or rollback result
+before enabling it. After restoring the previous settings, rustbgpd requests
+one restart if the reported count fits those settings. A restart request
+does not mean the session is Established. Dynamic neighbors must reconnect
+and interface-only neighbors need a binding. Earlier stops, later operator
+actions and Add-Path violations still require normal recovery. See the
+[reload matrix](reload-matrix.md).
+
 `max_prefix_action` selects a non-teardown response instead. Under `"block"`,
 a net-new prefix that would take a slot beyond a full per-family bound is
 withheld — never installed, never delivered to the RIB — while the session

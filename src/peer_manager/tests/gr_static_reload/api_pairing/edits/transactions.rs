@@ -10,9 +10,12 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod deleted_holds;
 mod disable_timeout;
+mod dynamic_limit;
 mod member_without_range;
 mod range_members;
+mod static_limit;
 mod static_over_member;
 
 /// A daemon with one Established client.
@@ -674,28 +677,25 @@ async fn a_rollback_restores_an_enable_that_preceded_the_edit_in_its_stage() {
     f.rib_task.abort();
 }
 
-/// Aborting a confirmed delete adds the neighbor as the configuration has it:
-/// a runtime disable is gone, `admin_down` is not (operations.md).
+/// Aborting a confirmed delete keeps a configured `admin_down`, and an
+/// operator's enable of the neighbor in spite of it.
 #[tokio::test]
-async fn aborted_delete_returns_the_neighbor_as_configured() {
-    for admin_down in [false, true] {
+async fn aborted_delete_returns_an_admin_down_neighbor() {
+    for enabled in [false, true] {
         let mut initial = static_config(90);
         let (f, _socket) = Box::pin(client(&initial)).await;
         let mut daemon = run(f);
-        Daemon::disable(daemon.peers.clone()).await;
-        Daemon::drain(daemon.peers.clone()).await;
-        if admin_down {
-            initial.neighbors[0].admin_down = Some(true);
-            daemon.commit(&initial).await;
+        initial.neighbors[0].admin_down = Some(true);
+        daemon.commit(&initial).await;
+        if enabled {
+            Daemon::enable(daemon.peers.clone()).await;
         }
-        assert!(!daemon.info().await.enabled);
+        assert_eq!(daemon.info().await.enabled, enabled);
         let deleted = load_test_config(BASE);
         let applied = daemon.apply(&deleted, "deploy", async { true }).await;
         applied.unwrap();
         daemon.abort("deploy").await.unwrap();
-        let info = daemon.info().await;
-        assert_eq!(info.enabled, !admin_down);
-        assert!(!info.graceful_shutdown_advertise_intent);
+        assert_eq!(daemon.info().await.enabled, enabled);
         daemon.stop();
     }
 }

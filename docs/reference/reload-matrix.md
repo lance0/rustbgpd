@@ -395,8 +395,32 @@ An earlier shutdown, an Add-Path violation or a count above the restored
 limit still requires normal recovery. A wider import policy can raise the
 accepted count even when the limit stays the same. Rollback does not
 recount routes under the old policy or restart a neighbor solely because
-the policy changed. This recovery does not apply to configuration
-transactions or commit-confirm rollback.
+the policy changed.
+
+A refused configuration transaction, a commit-confirm abort or a timeout
+can restore a different session. After a successful rollback, rustbgpd
+also requests a restart for a neighbor stopped by the trial limit if the
+reported count fits the restored settings. This includes a change from
+`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+restored range. One that exceeds the trial limit while the rollback is
+already resetting its session can stay stopped until you enable it. An
+interface-only neighbor with no address waits for its next binding. After
+an operator enable or disable during the trial, or a second shutdown, the
+rollback requests no restart.
+
+A neighbor that stays stopped follows the restored
+`max_prefix_restart_seconds`. If the change had canceled its countdown, or
+the neighbor was stopped under a different interval or none, a new countdown
+starts at the rollback. None starts if:
+
+- the timed restart already failed
+- the neighbor was waiting for an explicit enable before the change
+- an operator disabled it
+- a session-crash latch or a dampening capacity block holds it
+- the restored settings set `admin_down`, even if an operator had enabled
+  the neighbor
+
+Confirming the change keeps the trial limit and does not restart the neighbor.
 
 ### Administrative state
 
@@ -436,9 +460,9 @@ transactions or commit-confirm rollback.
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
   of a config-up peer lasts the same way.
-- A runtime toggle does not survive deleting the neighbor. A confirmed
-  transaction that deletes a disabled neighbor and is then aborted, or times
-  out, adds it back enabled unless `admin_down` is set
+- Deleting a neighbor ends its runtime toggle. If the delete is undone, by a
+  refused save, a rejected reload, or an abort or timeout of a confirmed
+  transaction, the neighbor comes back with the toggle
   ([Operations](operations.md#config-diff-dry-run-reload)).
 - A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
   that lands while a transaction is applying is kept if that transaction fails
