@@ -125,7 +125,7 @@ impl Driven {
         }
     }
 
-    async fn finish(mut self) -> (Box<RibManager>, [usize; 3], [usize; 3]) {
+    pub(super) async fn finish(mut self) -> (Box<RibManager>, [usize; 3], [usize; 3]) {
         while self.end.is_none() {
             self.poll().await;
         }

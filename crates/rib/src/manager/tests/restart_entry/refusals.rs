@@ -13,13 +13,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// The backup source also announces the first rows, so their refusals stay.
 const BACKED: u32 = 4;
 
-/// Most refusal entries read in one poll by a departure of `count` rows, of
-/// which every client refused the first `refused`. With `live` the clients
-/// refused as many routes of another source instead, which all stay.
+/// The routes of the other source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stays {
+    /// Backups of the first few refused rows.
+    Few,
+    /// Backups of every refused row.
+    Backups,
+    /// The refused rows. The departing source has others.
+    Refused,
+}
+
+/// Most refusal entries read in one poll by a departure of `count` rows, if
+/// every client refused the first `refused` rows of the table.
 async fn departure_reads(
     receives: Receives,
     grouped: bool,
-    live: bool,
+    stays: Stays,
     clients: u32,
     refused: u32,
     count: u32,
@@ -48,7 +58,11 @@ async fn departure_reads(
         manager.handle_update(up);
         out.push(rx);
     }
-    let (stay, first) = if live { (count, count) } else { (BACKED, 0) };
+    let (stay, first) = match stays {
+        Stays::Few => (BACKED, 0),
+        Stays::Backups => (count, 0),
+        Stays::Refused => (count, count),
+    };
     announce(&mut manager, OTHER, rows(OTHER, stay, 50));
     let leaving = rows(SOURCE, first + count, 100).split_off(first as usize);
     announce(&mut manager, SOURCE, leaving);
@@ -110,28 +124,30 @@ async fn departure_reads(
 #[tokio::test(start_paused = true)]
 async fn a_departure_reads_a_bounded_part_of_the_refusals_in_each_turn() {
     let mut read = Vec::new();
-    for (receives, grouped, live) in [
-        (Receives::Winner, true, false),
-        (Receives::Winner, true, true),
-        (Receives::Winner, false, false),
-        (Receives::AddPath, false, false),
+    for (receives, grouped, stays) in [
+        (Receives::Winner, true, Stays::Few),
+        (Receives::Winner, true, Stays::Refused),
+        (Receives::Winner, true, Stays::Backups),
+        (Receives::Winner, false, Stays::Few),
+        (Receives::AddPath, false, Stays::Few),
     ] {
-        // Clients with a private table: a few times the page size.
-        let limit = if grouped {
+        // Clients with a private table: less than one client's whole set. A
+        // route with a backup costs no client a lookup.
+        let limit = if grouped && stays != Stays::Backups {
             QUIET_PAGE_RECEIVER_KEYS
         } else {
-            5 * PAGE
+            2 * PAGE
         };
         for (clients, refused, count) in [(32, 300, 2048), (32, 4096, 4096)] {
-            let peak = departure_reads(receives, grouped, live, clients, refused, count).await;
+            let peak = departure_reads(receives, grouped, stays, clients, refused, count).await;
             read.push((
-                receives, grouped, live, clients, refused, count, peak, limit,
+                receives, grouped, stays, clients, refused, count, peak, limit,
             ));
         }
     }
     assert!(
         read.iter().all(|(.., peak, limit)| peak <= limit),
-        "(receives, grouped, live, clients, refused, rows, most in one turn, allowed): {read:?}"
+        "(receives, grouped, stays, clients, refused, rows, most in one turn, allowed): {read:?}"
     );
 }
 
@@ -215,6 +231,147 @@ async fn refused_rules_are_read_one_large_client_per_turn_without_the_rules_that
         }),
         "(clients, rules that stay, most read in one turn, rule rows read, turns): {read:?}"
     );
+}
+
+/// A page keeps the refusal of a route that has a backup, here under another
+/// path ID. If the backup leaves too before the departure ends, so does the
+/// refusal.
+#[tokio::test(start_paused = true)]
+async fn a_backup_that_leaves_between_pages_ends_the_refusal() {
+    const ROWS: u32 = 4096;
+    for down in [false, true] {
+        let mut manager = new_manager();
+        let encoder = MockExactExportEncoder::accepting(41);
+        encoder.set_profile(
+            41,
+            (0..ROWS).map(|row| ExactExportKey::Unicast(Prefix::V4(prefix(row)), 0)),
+        );
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer: peer_v4(client(0)),
+            session_id: 1,
+            encoder,
+        });
+        let (out, _out) = mpsc::channel(4096);
+        manager.handle_update(peer_up(client(0), 1, Receives::Winner, out));
+        let backups = rows(OTHER, ROWS, 50).into_iter();
+        let backups = backups.map(|route| Route {
+            path_id: 7,
+            ..route
+        });
+        announce(&mut manager, OTHER, backups.collect());
+        announce(&mut manager, SOURCE, rows(SOURCE, ROWS, 100));
+        let refusals = manager.peer_unexportable[&peer_v4(client(0))].clone();
+        assert_eq!(refusals.len(), ROWS as usize);
+        let read = Arc::new(AtomicUsize::new(0));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let read = Arc::clone(&read);
+            move |stage| {
+                let one = usize::from(stage == "exact_rejection_retirement");
+                read.fetch_add(one, Ordering::Relaxed);
+            }
+        }));
+        let (tx, mut driven) = Driven::new(manager);
+        tx.try_send(RibUpdate::PeerDown {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+        })
+        .unwrap();
+        // The turn that reads refusals ends after that page.
+        while read.load(Ordering::Relaxed) == 0 {
+            driven.poll().await;
+        }
+        assert!(read.load(Ordering::Relaxed) < ROWS as usize);
+        let gone = |row: &u32| down || row.is_multiple_of(2);
+        let leave = if down {
+            RibUpdate::PeerDown {
+                peer: peer_v4(OTHER),
+                session_id: 1,
+            }
+        } else {
+            let mut update = received(OTHER, 1, Vec::new());
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            let rows = (0..ROWS).filter(gone);
+            withdrawn.extend(rows.map(|row| (Prefix::V4(prefix(row)), 7)));
+            update
+        };
+        tx.try_send(leave).unwrap();
+        drop(tx);
+        let (manager, ..) = driven.finish().await;
+        let left = manager.peer_unexportable.get(&peer_v4(client(0)));
+        let kept: HashSet<_> = (0..ROWS)
+            .filter(|row| !gone(row))
+            .map(|row| ExactExportKey::Unicast(Prefix::V4(prefix(row)), 0))
+            .collect();
+        assert!(
+            left.cloned().unwrap_or_default() == kept,
+            "down={down}: {} left, {} expected",
+            left.map_or(0, HashSet::len),
+            kept.len()
+        );
+    }
+}
+
+/// A client behind a full channel that still owes the withdrawals of a page
+/// keeps its refusals until the resync, so it is not sent a withdrawal of a
+/// route it never got.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_owes_a_page_keeps_its_refusals_until_the_resync() {
+    const REFUSED: u32 = 2048;
+    let mut manager = new_manager();
+    let mut out = Vec::new();
+    for index in 0..2 {
+        let encoder = MockExactExportEncoder::accepting(41);
+        let refused = (0..REFUSED).map(|row| ExactExportKey::Unicast(Prefix::V4(prefix(row)), 0));
+        encoder.set_profile(41, refused);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer: peer_v4(client(index)),
+            session_id: 1,
+            encoder,
+        });
+        let (tx, rx) = mpsc::channel(64);
+        let up = peer_up(client(index), 1, Receives::Winner, tx.clone());
+        manager.handle_update(up);
+        out.push((tx, rx));
+    }
+    announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+    let slow = peer_v4(client(0));
+    assert_eq!(manager.peer_unexportable[&slow].len(), REFUSED as usize);
+    let (tx, mut rx) = out.swap_remove(0);
+    while rx.try_recv().is_ok() {}
+    while tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    // No room to record what the client was sent.
+    manager.pending_group_admitted.set_test_daemon_limit(0);
+    let other = vec![make_route(prefix(100_000), OTHER)];
+    announce(&mut manager, OTHER, other);
+    assert!(manager.dirty_peers.contains(&slow));
+    assert!(!manager.pending_group_admitted.contains_key(&slow));
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+    });
+    let work = manager.source_departure.as_ref().expect("paged departure");
+    assert_eq!(work.refusals.looked_up.len(), 2);
+    drain_source_departure(&mut manager);
+    let clean = peer_v4(client(1));
+    assert!(!manager.peer_unexportable.contains_key(&clean));
+    assert_eq!(manager.peer_unexportable[&slow].len(), REFUSED as usize);
+
+    let mut withdrawn = BTreeSet::new();
+    while manager.dirty_peers.contains(&slow) {
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            withdrawn.extend(update.unicast_withdrawals().map(|(prefix, _)| *prefix));
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        withdrawn.extend(update.unicast_withdrawals().map(|(prefix, _)| *prefix));
+    }
+    let sent: BTreeSet<_> = (REFUSED..4096).map(|row| Prefix::V4(prefix(row))).collect();
+    assert!(withdrawn == sent, "{} withdrawn", withdrawn.len());
+    assert!(!manager.peer_unexportable.contains_key(&slow));
 }
 
 /// The pages look up no refusals if a neighbor's many paths make that dearer

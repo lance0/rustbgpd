@@ -7960,24 +7960,6 @@ impl RibManager {
         }
     }
 
-    /// Forget those of `refused` that have no route left.
-    fn forget_dead_rejections(&mut self, refused: Vec<(PeerId, ExactExportKey)>) {
-        let readiness = self.replacement_readiness.clone();
-        let mut checkpoint = || {
-            replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
-        };
-        let mut live = self.resolve_unindexed_export_liveness(refused.iter().map(|(_, key)| key));
-        for (peer, key) in refused {
-            checkpoint();
-            let is_live = *live
-                .entry(key.nlri_identity())
-                .or_insert_with_key(|key| self.exact_export_nlri_is_live(key, &mut checkpoint));
-            if !is_live && !self.peer_owes_proofless_grouped_withdrawal(peer, &key) {
-                self.set_exact_export_rejection(peer, key, false);
-            }
-        }
-    }
-
     /// Resolve liveness for unindexed families (`FlowSpec`, BGP-LS,
     /// RT-Constrain): probe each distinct identity at path id 0 first, then
     /// settle all path-0 misses in one walk per affected family under the

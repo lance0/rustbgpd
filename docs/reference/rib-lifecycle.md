@@ -1791,7 +1791,8 @@ and [cleanup receipt](../perf/peer-teardown-cleanup-readiness-7ff33596-2026-10-1
 
 A client keeps a record of each route it was refused at export. A departure
 that delivers in pages ends the records of the source's routes. For a client
-with more than 1,024 records, each page looks up its own prefixes. The other
+with more than 1,024 records, each page looks up its prefixes that have no
+route left, so a route with a backup costs no lookup. The other
 clients' records are read after the last page, up to about 1,024 per turn.
 A page or batch that read records ends its turn, however fast it was.
 The pages look up nothing while a selection hold is active, when the source

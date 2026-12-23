@@ -942,8 +942,8 @@ impl RibManager {
     }
 
     /// Forget what clients with many refusals were refused of a delivered
-    /// page, if no route is left. Until its delivery a refusal is what
-    /// suppresses a withdrawal the client must not get.
+    /// page's prefixes that have no route left. Until its delivery a refusal
+    /// is what suppresses a withdrawal the client must not get.
     fn forget_page_refusals(&mut self, page: &Page) {
         let Page::Unicast(delivered) = page else {
             return;
@@ -953,30 +953,40 @@ impl RibManager {
             return;
         }
         work.refusals.read = true;
+        let path_id_max = work.refusals.path_id_max;
+        let clients = std::mem::take(&mut work.refusals.looked_up);
         self.with_replacement_readiness(|manager| {
             let readiness = manager.replacement_readiness.clone();
-            let work = manager.source_departure.as_ref().expect("active departure");
-            let mut refused = Vec::new();
-            for &peer in &work.refusals.looked_up {
-                let Some(refusals) = manager.peer_unexportable.get(&peer) else {
-                    continue;
-                };
-                for &prefix in &delivered.prefixes {
-                    for path_id in 0..=work.refusals.path_id_max {
-                        super::replacement_readiness_checkpoint_at(
-                            &readiness,
-                            "exact_rejection_retirement",
-                            false,
-                        );
+            let mut checkpoint = || {
+                super::replacement_readiness_checkpoint_at(
+                    &readiness,
+                    "exact_rejection_retirement",
+                    false,
+                );
+            };
+            let mut gone: Vec<_> = delivered.prefixes.iter().copied().collect();
+            gone.retain(|&prefix| {
+                checkpoint();
+                let route = ExactExportKey::Unicast(prefix, 0);
+                !manager.exact_export_nlri_is_live(&route, &mut checkpoint)
+            });
+            for &peer in &clients {
+                for &prefix in &gone {
+                    for path_id in 0..=path_id_max {
+                        checkpoint();
                         let key = ExactExportKey::Unicast(prefix, path_id);
-                        if refusals.contains(&key) {
-                            refused.push((peer, key));
+                        if (manager.peer_unexportable.get(&peer))
+                            .is_some_and(|refusals| refusals.contains(&key))
+                            && !manager.peer_owes_proofless_grouped_withdrawal(peer, &key)
+                        {
+                            manager.set_exact_export_rejection(peer, key, false);
                         }
                     }
                 }
             }
-            manager.forget_dead_rejections(refused);
         });
+        let work = self.source_departure.as_mut().expect("active departure");
+        work.refusals.looked_up = clients;
     }
 
     /// Prune the refusals of the next clients that no page looked up. Returns
