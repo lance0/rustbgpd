@@ -684,6 +684,23 @@ fn sequential_export_pairing_checks_raw_edits_even_on_different_peers() {
             .iter()
             .any(|reason| reason.contains("inbound prefix limits"))
     );
+    let import = policy.replace(
+        "[policy.definitions.members-in]\ndefault_action = \"permit\"",
+        "[policy.definitions.members-in]\ndefault_action = \"deny\"",
+    );
+    for edit in [
+        (|peer| peer.discard_path_attributes = Some([8].into())) as fn(&mut Neighbor),
+        |peer| peer.accept_origin_validation_state = Some(true),
+        |peer| peer.next_hop_ownership = Some(crate::config::NextHopOwnershipConfig::StrictPeer),
+    ] {
+        let conflict = |toml: &str| {
+            let mut next = rs(toml);
+            edit(&mut next.neighbors[0]);
+            sequential_policy_conflict(&prior, &next)
+        };
+        assert_eq!(conflict(&policy), None, "an export policy edit");
+        assert_eq!(conflict(&import), Some("inbound route checks"));
+    }
     let timer = policy.replace("hold_time = 90", "hold_time = 60");
     assert!(matches!(
         route(&timer),

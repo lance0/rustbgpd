@@ -8356,6 +8356,10 @@ fn group_or_empty<'a>(
 /// steps. Equal final settings can hide an intermediate change (e.g. moving
 /// AS stripping from a group to a member). Compare raw edits across the
 /// entire candidate, without trying to prove two edits affect disjoint peers.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one field-by-field comparison, kept together so a new field has one place"
+)]
 fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str> {
     let diff = diff_policy(&old.policy, &new.policy);
     let mut policy = diff.has_changes();
@@ -8368,7 +8372,7 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
         || diff.datasets_changed
         || !diff.neighbor_sets_changed.is_empty()
         || old.policy.import_chain.iter().any(changed);
-    let mut limits = false;
+    let (mut limits, mut inbound) = (false, false);
     // Neighbor and PeerGroupConfig share these fields in the schema. An
     // absent record has no explicit overrides or policy attachments.
     macro_rules! compare_export {
@@ -8428,6 +8432,14 @@ fn sequential_policy_conflict(old: &Config, new: &Config) -> Option<&'static str
                 || a.max_prefix_action != b.max_prefix_action;
             if imports && limits {
                 return Some("inbound prefix limits");
+            }
+            // The old session would judge its routes by the new policy, but
+            // normalize and check them by its own settings, until its rebuild.
+            inbound |= a.discard_path_attributes != b.discard_path_attributes
+                || a.accept_origin_validation_state != b.accept_origin_validation_state
+                || a.next_hop_ownership != b.next_hop_ownership;
+            if imports && inbound {
+                return Some("inbound route checks");
             }
         }};
     }
