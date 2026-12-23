@@ -617,3 +617,24 @@ async fn a_transaction_arms_no_timer_for_an_operator_disable() {
         );
     }
 }
+
+/// A crash latch, then a breach notice. No timed restart can lift the crash
+/// latch, so the rollback must not announce one.
+#[tokio::test(start_paused = true)]
+async fn a_transaction_announces_no_timer_under_a_crash_latch() {
+    let (mut mgr, receipt, addrs) = many_trial_peers(&Arc::default()).await;
+    let peer = key(addrs[0]);
+    mgr.test_record_session_crashes(&peer, session_crash::SESSION_CRASH_LATCH - 1);
+    mgr.peers.get_mut(&peer).unwrap().max_prefix_restart_seconds = Some(60);
+    let trigger = session_crash::install_crashing_primary(&mut mgr, &peer);
+    session_crash::crash_primary(&mut mgr, trigger).await;
+    assert!(mgr.session_crash_latched(&peer));
+    let id = mgr.peers[&peer].session_id();
+    mgr.handle_session_notification(trial_breach(id, addrs[0]))
+        .await;
+    let message = Box::pin(mgr.finish_limit_trial(receipt, true)).await;
+    assert!(
+        !message.contains("timed restart still scheduled"),
+        "{message}"
+    );
+}

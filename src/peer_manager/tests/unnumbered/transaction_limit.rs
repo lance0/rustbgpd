@@ -92,7 +92,7 @@ enum Binding {
     Late,
 }
 
-async fn revert(old: Config, earlier: bool, binding: Binding) -> (Harness, PeerKey) {
+async fn revert(old: Config, earlier: bool, binding: Binding) -> (Harness, PeerKey, String) {
     let lose_binding = binding == Binding::Lost;
     let mut h = harness(&[], &[("swp1", 7, true)]);
     h.reload(old.clone()).await;
@@ -179,14 +179,14 @@ async fn revert(old: Config, earlier: bool, binding: Binding) -> (Harness, PeerK
         assert_eq!(h.mgr.max_prefix_restart_wake(), deadline);
         assert_eq!(h.mgr.max_prefix_latches[&key].error, "earlier");
     }
-    (h, key)
+    (h, key, message)
 }
 
 #[tokio::test]
 async fn expired_limit_releases_only_the_candidate_incident() {
     for binding in [Binding::Kept, Binding::Lost] {
         for old in [limit(100, "shutdown"), limit(1, "warning")] {
-            let (h, key) = Box::pin(revert(old, false, binding)).await;
+            let (h, key, _) = Box::pin(revert(old, false, binding)).await;
             assert!(h.mgr.peers[&key].enabled);
         }
     }
@@ -199,7 +199,7 @@ async fn earlier_incident_keeps_its_countdown() {
         "max_prefixes = 100\nmax_prefix_restart_seconds = 60\n",
     ));
     for binding in [Binding::Kept, Binding::Lost] {
-        let (h, key) = Box::pin(revert(old.clone(), true, binding)).await;
+        let (h, key, _) = Box::pin(revert(old.clone(), true, binding)).await;
         assert!(!h.mgr.peers[&key].enabled);
     }
 }
@@ -213,11 +213,37 @@ async fn a_timer_the_trial_removed_is_armed_again() {
         "hold_time = 45\nmax_prefixes = 1\nmax_prefix_restart_seconds = 60\n",
     ));
     for binding in [Binding::Kept, Binding::Lost, Binding::Late] {
-        let (mut h, key) = Box::pin(revert(old.clone(), false, binding)).await;
+        let (mut h, key, _) = Box::pin(revert(old.clone(), false, binding)).await;
         assert!(!h.mgr.peers[&key].enabled, "{binding:?}");
         assert!(h.mgr.max_prefix_restart_wake().is_some(), "{binding:?}");
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
         h.mgr.handle_due_max_prefix_restarts().await;
         assert!(h.mgr.peers[&key].enabled, "{binding:?}");
+    }
+}
+
+/// The breach also exceeds the restored limit, so the neighbor stays stopped.
+/// The result names it with or without a binding, and says whether its restored
+/// timer runs.
+#[tokio::test(start_paused = true)]
+async fn a_neighbor_that_stays_stopped_is_reported_without_its_binding() {
+    for binding in [Binding::Kept, Binding::Lost] {
+        for timer in ["", "max_prefix_restart_seconds = 60\n"] {
+            let old = config_with(&port_stanza(
+                "swp1",
+                &format!("hold_time = 45\nmax_prefixes = 1\n{timer}"),
+            ));
+            let (h, key, message) = Box::pin(revert(old, false, binding)).await;
+            assert!(!h.mgr.peers[&key].enabled, "{binding:?}");
+            assert!(
+                message.contains("swp1 stopped by its prefix limit during this change"),
+                "{binding:?}: {message}"
+            );
+            assert_eq!(
+                message.contains("timed restart still scheduled"),
+                !timer.is_empty(),
+                "{binding:?}: {message}"
+            );
+        }
     }
 }
