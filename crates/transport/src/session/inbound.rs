@@ -231,6 +231,21 @@ fn otc_state(attrs: &[PathAttribute]) -> OtcState {
     found
 }
 
+/// RFC 4271 §4.3 and RFC 7911 §5: a replacement keeps its slot, even if
+/// the same IPv4 body also withdraws that exact (prefix, path ID). RFC 4760
+/// §3 leaves overlap involving MP attributes undefined.
+fn remove_reannounced_withdrawals(parsed: &mut ParsedUpdate) {
+    let announced = &parsed.announced;
+    let withdrawn = &mut parsed.withdrawn;
+    if announced.len() == 1 || withdrawn.len() == 1 {
+        withdrawn.retain(|key| !announced.contains(key));
+    } else {
+        // Bound the work for two large lists without reordering either.
+        let keys: std::collections::HashSet<_> = announced.iter().collect();
+        withdrawn.retain(|key| !keys.contains(key));
+    }
+}
+
 /// Announced NLRI of every family one `MP_REACH_NLRI` carries.
 pub(super) fn mp_reach_announced_count(mp: &rustbgpd_wire::MpReachNlri) -> usize {
     mp.announced.len()
@@ -3167,6 +3182,11 @@ impl PeerSession {
             disposition = disposition.max(Some(update_err.disposition));
             validation_payload = Some((update_err.subcode, update_err.data));
         }
+        // Normalize once, after wire diagnostics but before either import or
+        // treat-as-withdraw can count an explicit withdrawal.
+        if has_body_nlri && !parsed.withdrawn.is_empty() {
+            remove_reannounced_withdrawals(&mut parsed);
+        }
         // Apply the strongest RFC 7606 disposition. Attribute-discard needs no
         // action here — the offending attributes were already omitted from
         // `parsed.attributes` and the UPDATE proceeds without them (§2).
@@ -4033,6 +4053,7 @@ impl PeerSession {
         } else {
             Vec::new()
         };
+        let body_withdrawals = withdrawn.len();
         // MP-BGP NLRI from attributes. The MP families read the
         // body-NEXT_HOP-stripped variants from `attr_bundle` (`mp` for
         // FlowSpec / EVPN, `mp_unicast` for unicast) — each is stripped
@@ -4745,19 +4766,25 @@ impl PeerSession {
                     .record_import_explain_cache_evictions(&self.peer_label, evictions);
             }
             if !withdrawn.is_empty() {
-                // RFC 4271 §4.3: a reannouncement wins over a withdrawal
-                // of the same path in this UPDATE, not of a sibling ID.
-                #[cfg(test)]
-                {
-                    self.explain_overlap_builds += 1;
-                }
-                let evaluated: std::collections::HashSet<_> = announced
-                    .iter()
-                    .map(|route| (route.prefix, route.path_id))
-                    .chain(denied_unicast.iter().copied())
-                    .collect();
+                // Only MP NLRI can still overlap. Keep the policy verdict
+                // for those keys without indexing body-only updates again.
+                let evaluated =
+                    (has_mp_reach_attr || withdrawn.len() > body_withdrawals).then(|| {
+                        #[cfg(test)]
+                        {
+                            self.explain_overlap_builds += 1;
+                        }
+                        announced
+                            .iter()
+                            .map(|route| (route.prefix, route.path_id))
+                            .chain(denied_unicast.iter().copied())
+                            .collect::<std::collections::HashSet<_>>()
+                    });
                 for &(prefix, path_id) in &withdrawn {
-                    if !evaluated.contains(&(prefix, path_id)) {
+                    if evaluated
+                        .as_ref()
+                        .is_none_or(|keys| !keys.contains(&(prefix, path_id)))
+                    {
                         self.import_decision_cache
                             .mark_withdrawn(&ImportDecisionKey {
                                 afi: super::prefix_afi(prefix),
