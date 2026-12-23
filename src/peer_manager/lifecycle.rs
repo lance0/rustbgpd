@@ -4760,10 +4760,15 @@ impl PeerManager {
             for held in self.dead_lettered_pending.values_mut() {
                 held.graceful_shutdown = enabled;
             }
+            self.note_trial_graceful_shutdown(enabled);
             if let Some(unnumbered) = self.unnumbered.as_mut() {
-                let neighbors = &self.current_config.neighbors;
+                // A staged deletion keeps its port until the commit, so one
+                // that is undone still needs the toggle.
+                let staged = self.staged_snapshot_prior.as_deref();
                 unnumbered.set_held_graceful_shutdown(enabled, |name| {
-                    neighbors.interface_only_on(name).is_some()
+                    std::iter::once(&self.current_config)
+                        .chain(staged)
+                        .any(|config| config.neighbors.interface_only_on(name).is_some())
                 });
             }
         }

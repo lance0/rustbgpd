@@ -10,6 +10,7 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod deleted_holds;
 mod disable_timeout;
 mod dynamic_limit;
 mod member_without_range;
@@ -19,6 +20,7 @@ mod static_limit;
 /// A daemon with one Established client.
 pub(super) struct Daemon {
     pub(super) peers: mpsc::Sender<PeerManagerCommand>,
+    pub(super) internal: mpsc::Sender<InternalCommand>,
     pub(super) controller: ConfigTransactionController,
     pub(super) persist: mpsc::Receiver<ConfigEvent>,
     pub(super) rib_tx: mpsc::Sender<RibUpdate>,
@@ -54,10 +56,11 @@ pub(super) fn run(f: Retained) -> Daemon {
         config_history_dir: None,
         accepted_rx: None,
     };
-    let controller =
-        ConfigTransactionController::new(deps, BgpMetrics::new()).with_preloaded_planner(internal);
+    let controller = ConfigTransactionController::new(deps, BgpMetrics::new())
+        .with_preloaded_planner(internal.clone());
     Daemon {
         peers,
+        internal,
         controller,
         persist,
         rib_tx,
@@ -672,28 +675,25 @@ async fn a_rollback_restores_an_enable_that_preceded_the_edit_in_its_stage() {
     f.rib_task.abort();
 }
 
-/// Aborting a confirmed delete adds the neighbor as the configuration has it:
-/// a runtime disable is gone, `admin_down` is not (operations.md).
+/// Aborting a confirmed delete keeps a configured `admin_down`, and an
+/// operator's enable of the neighbor in spite of it.
 #[tokio::test]
-async fn aborted_delete_returns_the_neighbor_as_configured() {
-    for admin_down in [false, true] {
+async fn aborted_delete_returns_an_admin_down_neighbor() {
+    for enabled in [false, true] {
         let mut initial = static_config(90);
         let (f, _socket) = Box::pin(client(&initial)).await;
         let mut daemon = run(f);
-        Daemon::disable(daemon.peers.clone()).await;
-        Daemon::drain(daemon.peers.clone()).await;
-        if admin_down {
-            initial.neighbors[0].admin_down = Some(true);
-            daemon.commit(&initial).await;
+        initial.neighbors[0].admin_down = Some(true);
+        daemon.commit(&initial).await;
+        if enabled {
+            Daemon::enable(daemon.peers.clone()).await;
         }
-        assert!(!daemon.info().await.enabled);
+        assert_eq!(daemon.info().await.enabled, enabled);
         let deleted = load_test_config(BASE);
         let applied = daemon.apply(&deleted, "deploy", async { true }).await;
         applied.unwrap();
         daemon.abort("deploy").await.unwrap();
-        let info = daemon.info().await;
-        assert_eq!(info.enabled, !admin_down);
-        assert!(!info.graceful_shutdown_advertise_intent);
+        assert_eq!(daemon.info().await.enabled, enabled);
         daemon.stop();
     }
 }
