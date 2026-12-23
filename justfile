@@ -78,6 +78,10 @@ check-rs-control:
 check-wire:
     bash formal/wire/check.sh
 
+# Prove bounded byte and mask arithmetic on the Rust implementations.
+check-kani:
+    python3 formal/kani/check.py
+
 # Check session control ordering and outbound progress in TLC.
 check-session-fifo:
     bash formal/session-fifo/check.sh

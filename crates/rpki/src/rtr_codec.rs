@@ -726,6 +726,100 @@ fn der_element_len(der: &[u8]) -> Option<usize> {
     content.checked_add(2 + octets)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // One complete PDU. Only the type and length are fixed, not even
+    // the protocol version. Every successful decode consumes the frame.
+    fn frame<const N: usize>(kind: u8) -> Option<RtrPdu> {
+        let mut bytes: [u8; N] = kani::any();
+        bytes[1] = kind;
+        bytes[4..8].copy_from_slice(&(N as u32).to_be_bytes());
+        let (pdu, consumed) = RtrPdu::decode(&bytes).ok()?;
+        assert!(consumed == N);
+        Some(pdu)
+    }
+
+    // All 20-octet IPv4 Prefix PDUs: accepted lengths are ordered and in range.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn rtr_ipv4() {
+        let pdu = frame::<20>(PDU_IPV4_PREFIX);
+        kani::cover!(pdu.is_some(), "accepted IPv4 Prefix");
+        if let Some(pdu) = pdu {
+            let RtrPdu::Ipv4Prefix {
+                prefix_len,
+                max_len,
+                ..
+            } = pdu
+            else {
+                panic!("wrong IPv4 PDU type");
+            };
+            assert!(prefix_len <= max_len && max_len <= 32);
+        }
+    }
+
+    // All 32-octet IPv6 Prefix PDUs: the same contract at width 128.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn rtr_ipv6() {
+        let pdu = frame::<32>(PDU_IPV6_PREFIX);
+        kani::cover!(pdu.is_some(), "accepted IPv6 Prefix");
+        if let Some(pdu) = pdu {
+            let RtrPdu::Ipv6Prefix {
+                prefix_len,
+                max_len,
+                ..
+            } = pdu
+            else {
+                panic!("wrong IPv6 PDU type");
+            };
+            assert!(prefix_len <= max_len && max_len <= 128);
+        }
+    }
+
+    // A complete End of Data uses 24 octets in both supported versions.
+    #[kani::proof]
+    fn rtr_end_of_data() {
+        let pdu = frame::<24>(PDU_END_OF_DATA);
+        kani::cover!(pdu.is_some(), "accepted End of Data");
+        assert!(matches!(pdu, None | Some(RtrPdu::EndOfData { .. })));
+    }
+
+    // A 20-octet ASPA has exactly two provider ASNs when accepted.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn rtr_aspa() {
+        let pdu = frame::<20>(PDU_ASPA);
+        kani::cover!(pdu.is_some(), "accepted ASPA");
+        if let Some(pdu) = pdu {
+            let RtrPdu::Aspa { provider_asns, .. } = pdu else {
+                panic!("wrong ASPA PDU type");
+            };
+            assert!(provider_asns.len() == 2);
+        }
+    }
+
+    // All IPv4/IPv6 addresses and valid lengths (checked by the caller):
+    // the octet walk agrees with masking the low bits of the whole address.
+    #[kani::proof]
+    #[kani::unwind(17)]
+    fn rtr_host_bits() {
+        let v4: u32 = kani::any();
+        let v6: u128 = kani::any();
+        let len4: u8 = kani::any();
+        let len6: u8 = kani::any();
+        kani::assume(len4 <= 32 && len6 <= 128);
+        kani::cover!(len4 == 32 && len6 == 128, "full prefixes");
+        kani::cover!(len4 == 0 && len6 == 0, "default routes");
+        let zero4 = len4 == 32 || v4 & (u32::MAX >> len4) == 0;
+        let zero6 = len6 == 128 || v6 & (u128::MAX >> len6) == 0;
+        assert!(prefix_host_bits_are_zero(&v4.to_be_bytes(), len4) == zero4);
+        assert!(prefix_host_bits_are_zero(&v6.to_be_bytes(), len6) == zero6);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
