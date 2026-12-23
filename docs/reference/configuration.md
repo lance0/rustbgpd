@@ -3245,6 +3245,21 @@ withheld and counted as `"block"`. So `"warning"` warns only for IDs between
 cap and never warns. An operator-set `receive_max = 65535` admits up to
 65,535 paths per prefix.
 
+Changing the action to `"shutdown"` also covers paths from before: the session
+closes if a prefix has more path IDs than `receive_max`, or if
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy) keeps one that
+`"block"` withheld. If kept routes are being evaluated again, that finishes
+first. An open route refresh does not delay it, and accepted paths that the peer
+has yet to send again count. A path that `"block"` withheld counts in an open
+refresh once the peer sends it again.
+
+If the same or a later edit changes the import policy and the peer has to send
+its routes again, the new policy may refuse some of them. A path that `"block"`
+withheld and `retain_pre_policy` keeps is evaluated with the new policy first,
+and closes the session if its prefix still has no room. For paths that
+`"warning"` let in, the session closes only when the peer announces a further
+path ID over the cap.
+
 Selection cost per UPDATE. Each UPDATE that touches an Add-Path key
 re-selects that key, and the RIB actor handles one message at a time. Figures
 come from the `addpath_selection_rescan` bench target (see

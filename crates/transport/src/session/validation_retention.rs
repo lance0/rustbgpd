@@ -1593,10 +1593,10 @@ impl PeerSession {
     /// The peer was asked for the family, for a policy or a dataset. That does
     /// not stand for a table: the session may have yet to be told of the one in
     /// use. A policy that starts to read a table finds the kept routes not
-    /// evaluated with it, once. In an open episode, a path over the path limit
-    /// is still evaluated here, or an outdated result would close the session.
+    /// evaluated with it, once. Under `shutdown`, a path over the path limit is
+    /// still evaluated here, or an outdated result would close the session.
     pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
-        let holding = self.holds_import_limits();
+        let shutdown = self.config.max_prefix_action == MaxPrefixAction::Shutdown;
         let mut inputs = self.import_inputs();
         if let Some(store) = self.validation_retention.as_mut()
             && let Some(judged) = &mut store.judged[family_index(afi)]
@@ -1609,10 +1609,11 @@ impl PeerSession {
                 inputs.aspas.clone_from(&judged.aspas);
             }
             *judged = inputs;
-            if holding && !store.capped[family_index(afi)].is_empty() {
+            if shutdown && !store.capped[family_index(afi)].is_empty() {
                 store.start_walk(afi);
             }
         }
+        self.hold_limits_for_queued_replay();
     }
 
     /// More routes are accepted than a limit allows. Some of them may only
@@ -1673,6 +1674,16 @@ impl PeerSession {
             return;
         };
         store.queue_withheld(free);
+        // The last page of a walk ends it before the routes on it are evaluated.
+        debug_assert!(
+            self.config.max_prefix_action != MaxPrefixAction::Shutdown
+                || !store.walks.iter().any(Option::is_some)
+                || self
+                    .import_allowance
+                    .as_ref()
+                    .is_some_and(|allowance| allowance.held.is_some()),
+            "a walk under \"shutdown\" that does not hold the limits"
+        );
         let (groups, walked) = store.take_chunk(REPLAY_CHUNK);
         let mut prefixes: Vec<_> = groups
             .iter()
