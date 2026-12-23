@@ -235,7 +235,9 @@ logs `FDB entries of a removed or moved EVPN instance could not be removed`
 and leaves them in the kernel. The same happens without the warning if the
 VLAN is off the port at a daemon restart and returns after the 500-second
 cleanup window. Entries that the kernel refuses to delete, or doesn't answer
-about for 5 seconds, are left with the same warning.
+about for 5 seconds, are left with the same warning. If the kernel's reply to
+the write of an entry is lost just before the reload, that entry can stay
+without a warning, and with it the nexthops that it uses.
 
 If only the VLAN changes, the remote MACs are out of the kernel until the
 daemon has read it again and written them to the new VLAN: a few seconds with
@@ -251,12 +253,16 @@ bridge fdb show dev vxlan100 | grep extern_learn
 ```
 
 Check that no other program manages the device. Then remove the `master` line.
-Remove the `self` line only if the MAC has no `master` line in another VLAN:
+Remove the `self` line only if the MAC has no `master` line in another VLAN.
+The commands are the same for an entry with `dst` and one with `nhid`; on a
+shared VXLAN device, add `src_vni <vni>` to the second one:
 
 ```bash
 bridge fdb del <mac> dev vxlan100 master vlan <old-vlan>
-bridge fdb del <mac> dev vxlan100 self dst <vtep>
+bridge fdb del <mac> dev vxlan100 self
 ```
+
+The next daemon start removes nexthops of rustbgpd that no entry uses any more.
 
 ## IMET missing or not withdrawn
 
