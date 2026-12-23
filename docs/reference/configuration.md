@@ -1239,7 +1239,9 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. If a
+rolled-back change puts the countdown back with its original deadline. An
+[interface-only neighbor](#interface-only-neighbors) keeps its countdown when
+such a change binds it again. If a
 commit-confirm transaction had canceled it, the abort or expiry starts a new one
 ([exceptions](reload-matrix.md#inbound-limits-and-import-policy)). Clearing
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
@@ -1748,7 +1750,12 @@ families = ["ipv4_unicast", "ipv6_unicast"]
   configuration loads. An operator disable and a max-prefix shutdown belong
   to the neighbor, not to one learned address: they stay in force across
   carrier loss, interface recreation and a change of address, until the
-  restart hold-down expires or the neighbor is enabled.
+  restart hold-down expires or the neighbor is enabled. A hold-down that
+  expires while no address is bound starts the neighbor at its next address;
+  until then a change of `max_prefix_restart_seconds` or `admin_down` still
+  moves or cancels it. While no address is bound, setting `admin_down` and
+  clearing it again keeps an operator disable, which it would end on a bound
+  neighbor.
 - **One per interface.** Each interface has at most one interface-only
   neighbor, and none if it already has a static link-local neighbor.
 - **BFD.** Single-hop BFD (`bfd = { profile = "..." }`, own or inherited) runs
@@ -3562,7 +3569,7 @@ Refresh.
 **When the kept routes are complete.** A family that is not complete is never
 used in place of the peer: a policy change asks for a route refresh as it does
 without the setting, and a peer that cannot do one refuses the change. There
-are two exceptions:
+are three exceptions:
 
 - A family that lacks only routes a received-prefix limit withheld. All its
   accepted routes are kept, so changes of RPKI or ASPA data still run over
@@ -3574,10 +3581,17 @@ are two exceptions:
   [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
   Changes of RPKI or ASPA data still run over what that setting kept. Policy
   and dataset changes wait until the family is complete.
+- A peer that came back by graceful restart and has yet to send its
+  End-of-RIB. The daemon also holds routes from before the restart, which a new
+  import policy cannot run over. Changes of a dataset or of RPKI or ASPA data
+  run at once over the routes the peer has sent since. If it was already asked
+  to send its routes again for a new policy, it is asked for the data change
+  too. The older routes stay as they are until End-of-RIB or the restart timer.
 
 | Situation | Complete again |
 |---|---|
 | The setting is on when the session starts | From the start |
+| The same, and the peer came back by graceful restart | When its End-of-RIB for the family arrives |
 | Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
 | Turned on for a connected peer without it | After the session resets |
 | The peer's own refresh is running | When it ends |

@@ -502,7 +502,7 @@ struct HeldState {
     enabled: bool,
     /// The configured `admin_down` the retired peer ran under. A rebind
     /// keeps the operator's toggle only while this is unchanged, as
-    /// `lifecycle::config_admin_enable` does for a static neighbor.
+    /// `PeerManager::config_admin_enable` does for a static neighbor.
     config_admin_down: bool,
     /// The `admin_down` last adopted, which can change more than once before
     /// the next endpoint.
@@ -568,15 +568,33 @@ impl UnnumberedRuntime {
 impl HeldState {
     /// Note an adopted `admin_down`. Setting it cancels the neighbor's
     /// automatic restart, for good: clearing it later revives nothing. It also
-    /// ends an operator's enable of an earlier `admin_down`.
-    fn follow_admin_down(&mut self, down: bool) {
+    /// ends an operator's enable of an earlier `admin_down`. With
+    /// `keep_disabled`, clearing it leaves the neighbor disabled.
+    fn follow_admin_down(&mut self, down: bool, keep_disabled: bool) {
         if down && !self.adopted_admin_down {
             self.enabled &= !self.config_admin_down;
             if let Some(latch) = &mut self.latch {
                 latch.deadline = None;
             }
+        } else if !down && self.adopted_admin_down && keep_disabled {
+            (self.enabled, self.config_admin_down) = (false, false);
         }
         self.adopted_admin_down = down;
+    }
+
+    fn latched(&self) -> bool {
+        let crashes = self.crashes.as_ref();
+        self.latch.is_some() || crashes.is_some_and(super::notifications::SessionCrashes::latched)
+    }
+}
+
+/// Whether a neighbor configured `admin_down` or not is enabled at its next
+/// endpoint, apart from the latches it carries there. A changed `admin_down`
+/// takes effect; an unchanged one keeps the operator's toggle.
+fn enabled_at_next_bind(held: Option<&HeldState>, admin_down: bool) -> bool {
+    match held {
+        Some(held) if held.config_admin_down == admin_down => held.enabled,
+        _ => !admin_down,
     }
 }
 
@@ -1111,20 +1129,34 @@ impl PeerManager {
     }
 
     /// The latches unbound neighbors hold for their next binding, each with
-    /// the adopted `admin_down` and restart interval.
+    /// the interface, the adopted `admin_down` and restart interval.
     pub(super) fn held_latches(
         &mut self,
-    ) -> impl Iterator<Item = (&mut super::MaxPrefixLatch, bool, Option<u32>)> {
-        let waiting = self.unnumbered_runtime.trial_deleted.values_mut();
+    ) -> impl Iterator<Item = (&String, &mut super::MaxPrefixLatch, bool, Option<u32>)> {
+        let waiting = self.unnumbered_runtime.trial_deleted.iter_mut();
         (self.unnumbered.iter_mut())
-            .flat_map(|unnumbered| unnumbered.ports.values_mut())
-            .filter_map(|port| port.held.as_mut())
-            .chain(waiting.filter_map(|port| port.held.as_mut()))
-            .filter_map(|held| {
+            .flat_map(|unnumbered| unnumbered.ports.iter_mut())
+            .filter_map(|(name, port)| Some((name, port.held.as_mut()?)))
+            .chain(waiting.filter_map(|(name, port)| Some((name, port.held.as_mut()?))))
+            .filter_map(|(name, held)| {
                 let (admin_down, seconds) =
                     (held.adopted_admin_down, held.max_prefix_restart_seconds);
-                Some((held.latch.as_mut()?, admin_down, seconds))
+                Some((name, held.latch.as_mut()?, admin_down, seconds))
             })
+    }
+
+    /// The neighbors without an endpoint that an operator disabled: neither
+    /// a latch nor `admin_down` alone holds them.
+    pub(super) fn operator_disabled_unbound_ports(&self) -> impl Iterator<Item = &str> {
+        let ports = self.unnumbered.iter().flat_map(|u| u.ports.iter());
+        let ports = ports.map(|(name, port)| (name, &port.held));
+        let waiting = self.unnumbered_runtime.trial_deleted.iter();
+        let waiting = waiting.map(|(name, port)| (name, &port.held));
+        ports.chain(waiting).filter_map(|(name, held)| {
+            let held = held.as_ref()?;
+            let configured_down = held.config_admin_down || held.adopted_admin_down;
+            (!held.enabled && held.latch.is_none() && !configured_down).then_some(name.as_str())
+        })
     }
 
     /// The latch the unbound neighbor on `name` holds for its next binding.
@@ -1207,8 +1239,9 @@ impl PeerManager {
                         NeighborDiscoveryState::AwaitingDiscovery
                     }
                 };
-                let enabled = resolved.admin_down.is_none()
-                    && port.held.as_ref().is_none_or(|held| held.enabled);
+                let held = port.held.as_ref();
+                let enabled = enabled_at_next_bind(held, resolved.admin_down.is_some())
+                    && !held.is_some_and(HeldState::latched);
                 let mut info = super::snapshot::unbound_interface_only_info(
                     name,
                     &resolved,
@@ -1776,7 +1809,7 @@ impl PeerManager {
                 && let Some(deleted) = self.unnumbered_runtime.trial_deleted.get_mut(name)
                 && let Some(mut held) = deleted.held.take()
             {
-                self.follow_restart_policy(&mut held, settings.1.is_some(), settings.2);
+                self.follow_restart_policy(name, &mut held, settings.1.is_some(), settings.2);
                 if let Some(deleted) = self.unnumbered_runtime.trial_deleted.get_mut(name) {
                     deleted.held = Some(held);
                 }
@@ -1890,18 +1923,19 @@ impl PeerManager {
                 }
             }
         } else if let Some(mut held) = self.port_mut(name).held.take() {
-            self.follow_restart_policy(&mut held, admin_down, restart_seconds);
+            self.follow_restart_policy(name, &mut held, admin_down, restart_seconds);
             self.port_mut(name).held = Some(held);
         }
     }
 
     fn follow_restart_policy(
         &mut self,
+        name: &str,
         held: &mut HeldState,
         admin_down: bool,
         restart_seconds: Option<u32>,
     ) {
-        held.follow_admin_down(admin_down);
+        held.follow_admin_down(admin_down, self.undo_keeps_port_disabled(name));
         if held.max_prefix_restart_seconds != restart_seconds {
             if let Some(latch) = &mut held.latch {
                 let generation = self.allocate_max_prefix_latch_generation();
@@ -3360,13 +3394,7 @@ impl PeerManager {
         // keeps the new peer down until its restart deadline or an enable.
         let held = self.port_mut(name).held.take();
         let graceful_shutdown = std::mem::take(&mut self.port_mut(name).graceful_shutdown);
-        // A changed configured admin state takes effect; an unchanged one
-        // keeps the operator's toggle. The max-prefix latch is separate.
-        let next_down = config.admin_down.is_some();
-        let enabled = match &held {
-            Some(held) if held.config_admin_down == next_down => held.enabled,
-            _ => !next_down,
-        };
+        let enabled = enabled_at_next_bind(held.as_ref(), config.admin_down.is_some());
         let mut carried_latch = false;
         if let Some(latch) = held.as_ref().and_then(|held| held.latch.clone()) {
             self.max_prefix_latches.insert(key.clone(), latch);

@@ -81,7 +81,7 @@ impl Daemon {
             .await
     }
 
-    async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
+    pub(super) async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
         let (reply, plan) = oneshot::channel();
         let command = PeerManagerCommand::PlanConfigTransaction {
             candidate_toml: candidate_toml.to_owned(),

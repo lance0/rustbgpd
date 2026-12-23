@@ -300,7 +300,7 @@ The API uses gRPC status codes consistently across services:
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
-| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured |
+| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation |
 
@@ -791,9 +791,10 @@ diagnostics and explicitly unstable. See
 crossed inbound bound, not a straight echo of the `max_prefix_action`
 configuration key. `block` and `warning` mirror the configured value.
 Configured `shutdown` reports `restart` whenever a timed
-`max_prefix_restart_seconds` is configured, and while a peer latched by a
-max-prefix violation still has a hold-down deadline pending; it reports
-`shutdown` otherwise, including once a latch has become indefinite. The
+`max_prefix_restart_seconds` is configured, and `shutdown` otherwise. While a
+max-prefix violation holds the peer down, the field describes that stop
+instead, even if the key was changed since: `restart` while a hold-down
+deadline is pending, `shutdown` once the latch is indefinite. The
 companion `max_prefix_restart_remaining_millis` is present only while a
 hold-down is counting down. The field is a plain string: an empty value is a
 daemon that predates it, and clients must render an unrecognized value as
@@ -2239,6 +2240,17 @@ a view that reaches it while registration runs waits for the complete roster,
 within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
+
+RPCs that change the saved configuration or act on neighbors are refused in
+that window with retryable `UNAVAILABLE`, and nothing is changed or saved.
+Registration installs settings resolved when the daemon started, so an earlier
+change would not reach the configured neighbors. This covers every mutating
+RPC of `NeighborService`, `PolicyService` and `PeerGroupService`,
+`SetFibTable`, `DeleteFibTable`, gNMI `Set`, and applying, confirming,
+aborting or rolling back a config transaction. Route injection, EVPN runtime
+RPCs, `Shutdown`, `TriggerMrtDump`, and config diffs and plans are served
+throughout. A `SIGHUP` that arrives in the window is handled after
+registration. The refusal is audited as `result="handler_unavailable"`.
 
 A continuation token that names a peer does not outlive it. Once the
 neighbor is removed, any continuation whose token names it returns
