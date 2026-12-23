@@ -1000,6 +1000,13 @@ policy bogon-filter {
                 Arc::new(compiled),
             )]);
             assert_eq!(chain.modifies_extended_communities(), expected, "{source}");
+            // Every source here changes extended communities or the kinds
+            // route-server control reads, never both.
+            assert_eq!(
+                chain.modifies_source_control_communities(),
+                !expected,
+                "{source}"
+            );
         }
     }
 

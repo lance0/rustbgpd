@@ -116,8 +116,7 @@ async fn two_pair_inventory(members: usize) -> (u64, u64) {
         .with_max_level(tracing::Level::DEBUG)
         .with_writer(move || writer.try_clone().unwrap())
         .finish();
-    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_support::capture_logs(subscriber);
 
     let size = (members * 2).to_string();
     let fixture = generated_scenario_fixture(&size, &size, &[("GEN_EXPORT_PAIRS", "2")]);
@@ -1108,10 +1107,7 @@ async fn native_batch_rows(overlap: bool) -> Vec<Value> {
         .json()
         .with_writer(move || writer.try_clone().unwrap())
         .finish();
-    // Register both subscribers so another test's first visit to a callsite
-    // cannot cache its thread-local lack of interest for this capture.
-    let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let _guard = crate::test_support::capture_logs(subscriber);
 
     // The changed members' policy reads peer context, so the PM tries its
     // clean cohort and the real RIB hands that cohort back to authority.

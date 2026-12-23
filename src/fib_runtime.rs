@@ -10401,8 +10401,7 @@ metric = 200
             .json()
             .with_writer(move || writer.try_clone().unwrap())
             .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let _guard = crate::test_support::capture_logs(subscriber);
 
         let (steps, mut ops) = mpsc::unbounded_channel();
         let fib = FakeFib {

@@ -847,6 +847,9 @@ _rbgp() {
             rbgp__subcmd__help__subcmd__neighbor,enable)
                 cmd="rbgp__subcmd__help__subcmd__neighbor__subcmd__enable"
                 ;;
+            rbgp__subcmd__help__subcmd__neighbor,prefix-limits)
+                cmd="rbgp__subcmd__help__subcmd__neighbor__subcmd__prefix__subcmd__limits"
+                ;;
             rbgp__subcmd__help__subcmd__neighbor,refresh-in)
                 cmd="rbgp__subcmd__help__subcmd__neighbor__subcmd__refresh__subcmd__in"
                 ;;
@@ -1024,6 +1027,9 @@ _rbgp() {
             rbgp__subcmd__neighbor,help)
                 cmd="rbgp__subcmd__neighbor__subcmd__help"
                 ;;
+            rbgp__subcmd__neighbor,prefix-limits)
+                cmd="rbgp__subcmd__neighbor__subcmd__prefix__subcmd__limits"
+                ;;
             rbgp__subcmd__neighbor,refresh-in)
                 cmd="rbgp__subcmd__neighbor__subcmd__refresh__subcmd__in"
                 ;;
@@ -1050,6 +1056,9 @@ _rbgp() {
                 ;;
             rbgp__subcmd__neighbor__subcmd__help,help)
                 cmd="rbgp__subcmd__neighbor__subcmd__help__subcmd__help"
+                ;;
+            rbgp__subcmd__neighbor__subcmd__help,prefix-limits)
+                cmd="rbgp__subcmd__neighbor__subcmd__help__subcmd__prefix__subcmd__limits"
                 ;;
             rbgp__subcmd__neighbor__subcmd__help,refresh-in)
                 cmd="rbgp__subcmd__neighbor__subcmd__help__subcmd__refresh__subcmd__in"
@@ -8228,7 +8237,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help__subcmd__neighbor)
-            opts="add delete enable disable reset refresh-in refresh-out replay-out"
+            opts="add delete enable disable reset refresh-in refresh-out replay-out prefix-limits"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8354,6 +8363,20 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help__subcmd__neighbor__subcmd__enable)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__help__subcmd__neighbor__subcmd__prefix__subcmd__limits)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -9334,7 +9357,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor)
-            opts="-s -j -h --wide --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out help"
+            opts="-s -j -h --wide --compare --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -9942,7 +9965,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__neighbor__subcmd__help)
-            opts="add delete enable disable reset refresh-in refresh-out replay-out help"
+            opts="add delete enable disable reset refresh-in refresh-out replay-out prefix-limits help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -10025,6 +10048,20 @@ _rbgp() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        rbgp__subcmd__neighbor__subcmd__help__subcmd__prefix__subcmd__limits)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         rbgp__subcmd__neighbor__subcmd__help__subcmd__refresh__subcmd__in)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
@@ -10074,6 +10111,52 @@ _rbgp() {
                 return 0
             fi
             case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__neighbor__subcmd__prefix__subcmd__limits)
+            opts="-s -j -h --clients-yml --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --no-color --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --addr)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -s)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --token-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-ca)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-cert)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-key)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-server-name)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --json-version)
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
+                    return 0
+                    ;;
                 *)
                     COMPREPLY=()
                     ;;

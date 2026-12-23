@@ -845,8 +845,18 @@ impl PeerManager {
             .flatten()
             .map(|prior| PeerKey::new(prior.address, prior.interface.clone()))
             .collect();
+        let mut retention_off = Vec::new();
         for (mut next, mut prior) in resolved.hot {
             let peer = PeerKey::new(next.address, next.interface.clone());
+            // An unwind evaluates the kept routes again, and a session that
+            // dropped them has only Route Refresh to replace them. So
+            // `retain_pre_policy` goes off after the last step that can fail.
+            if !next.retain_pre_policy
+                && (self.peers.get(&peer)).is_some_and(|m| m.transport_config.retain_pre_policy)
+            {
+                next.retain_pre_policy = true;
+                retention_off.push(peer.clone());
+            }
             if let Some(managed) = self.peers.get(&peer).filter(|m| m.is_dynamic) {
                 // The policy step may have pinned a retiring member's datasets.
                 // Neither the knob update nor its undo may undo that pin.
@@ -987,6 +997,32 @@ impl PeerManager {
                     .await;
             }
             applied.added.push(peer);
+        }
+
+        // Nothing after this unwinds the generation, so the kept routes can go.
+        // A failure here is ambiguous, as for any setting a session took.
+        for peer in retention_off {
+            let Some(managed) = self.peers.get(&peer) else {
+                continue;
+            };
+            let mut config = Self::removed_peer_config(&peer, managed);
+            config.retain_pre_policy = false;
+            if let Err(error) = self
+                .hot_update_peer_in_place(
+                    config,
+                    rustbgpd_transport::ImportPolicyInstall::Change,
+                    true,
+                    &mut applied.hot_window,
+                    OperatorReadAdmission::Served,
+                )
+                .await
+            {
+                return ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                    "turn off retain_pre_policy for {peer}: {error}"
+                ));
+            }
+            self.drain_operator_queries(OperatorReadAdmission::Served)
+                .await;
         }
 
         // 7. Post-commit bookkeeping the targeted catalog paths also perform.
@@ -1324,8 +1360,12 @@ impl PeerManager {
         // Boxed: the unwind awaits every restoring primitive, and this future
         // is otherwise inlined at each failure site of the generation.
         match Box::pin(self.unwind_reload_generation(applied)).await {
-            Ok(()) => ReloadGenerationOutcome::FullyCompensated(format!(
+            Ok(reset) if reset.is_empty() => ReloadGenerationOutcome::FullyCompensated(format!(
                 "{error}; prior generation restored"
+            )),
+            Ok(reset) => ReloadGenerationOutcome::FullyCompensated(format!(
+                "{error}; prior generation restored; {}",
+                super::reset_sessions_without_route_refresh(&reset)
             )),
             Err(unwind) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
                 "{error}; restoring the prior generation failed: {unwind}"
@@ -1343,6 +1383,7 @@ impl PeerManager {
 
     /// Restore retained priors in reverse order. Keep both gates if any
     /// restoration failed: a session may still run a candidate chain.
+    /// Returns the sessions that restoring an import policy reset.
     #[expect(
         clippy::too_many_lines,
         reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
@@ -1350,7 +1391,7 @@ impl PeerManager {
     async fn unwind_reload_generation(
         &mut self,
         mut applied: AppliedEffects,
-    ) -> Result<(), String> {
+    ) -> Result<Vec<PeerKey>, String> {
         self.restore_bfd_reload_lookup();
         // Rebuilt peers resolve global transport settings from this snapshot.
         // Restore it before any re-add, including diagnostic retention knobs.
@@ -1434,8 +1475,9 @@ impl PeerManager {
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
             }
         }
-        if let Some(priors) = applied.policy_priors
-            && let Err(error) = self
+        let mut reset = Vec::new();
+        if let Some(priors) = applied.policy_priors {
+            match self
                 .restore_resolved_policy_snapshot(
                     priors,
                     false,
@@ -1445,8 +1487,12 @@ impl PeerManager {
                     ),
                 )
                 .await
-        {
-            failures.push(format!("restore policy chains: {}", error.message));
+            {
+                Ok(restored) => reset = restored.reset_sessions,
+                Err(error) => {
+                    failures.push(format!("restore policy chains: {}", error.message));
+                }
+            }
         }
         if let Some(dependents) = &applied.dataset_dependents
             && let Err(error) = self
@@ -1471,8 +1517,11 @@ impl PeerManager {
             failures.push(format!("restore conditional advertisements: {error}"));
         }
         if failures.is_empty() {
-            Ok(())
+            Ok(reset)
         } else {
+            if !reset.is_empty() {
+                failures.push(super::reset_sessions_without_route_refresh(&reset));
+            }
             Err(failures.join("; "))
         }
     }

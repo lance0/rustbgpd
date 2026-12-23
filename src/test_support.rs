@@ -24,6 +24,21 @@ use crate::fib::FibRouteKey;
 
 const TEST_GRPC_OPERATOR_PRINCIPAL: &str = "rustbgpd://operator/test-only";
 
+/// Install `subscriber` on this thread for a test that reads its log.
+///
+/// While only one subscriber is registered, a log line first reached on
+/// another thread is turned off for every thread if that thread has none.
+/// Registering a second one makes tracing ask all of them.
+pub(crate) fn capture_logs(
+    subscriber: impl tracing::Subscriber + Send + Sync + 'static,
+) -> tracing::subscriber::DefaultGuard {
+    static SECOND: std::sync::LazyLock<tracing::Dispatch> = std::sync::LazyLock::new(|| {
+        tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+    });
+    std::sync::LazyLock::force(&SECOND);
+    tracing::subscriber::set_default(subscriber)
+}
+
 /// With time paused, deliver a burst and then keep the stream busy past
 /// the first event's 200 ms window. Let each send reach the subscriber
 /// before advancing the clock; a trailing-edge timer would fire at 350 ms.

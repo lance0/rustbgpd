@@ -70,6 +70,10 @@ check-aspa:
 check-bestpath:
     bash formal/bestpath/check.sh
 
+# Check the control community proofs in Lean and replay the spec's cases through rustbgpd-rib.
+check-rs-control:
+    bash formal/rs-control/check.sh
+
 # Check the Lean contracts for scalar wire rules and compare rustbgpd-wire with their models.
 check-wire:
     bash formal/wire/check.sh
@@ -137,6 +141,10 @@ check-route-request:
 # Check which injected rows survive a planned restart at each client.
 check-restart-hold:
     bash formal/restart-hold/check.sh
+
+# Check End-of-RIB ordering and progress after a planned restart.
+check-eor-wait:
+    bash formal/eor-wait/check.sh
 
 # Check how one connection to a neighbor takes over from another in TLC.
 check-session-takeover:
