@@ -40,9 +40,9 @@ pub struct OfflineImport {
     import_policy: Option<PolicyChain>,
     metrics: BgpMetrics,
     live: Option<Live>,
-    /// The graceful restart capabilities of a recorded OPEN, for the session
-    /// that its first UPDATE establishes.
-    open: Option<Vec<Capability>>,
+    /// The AS number and graceful restart capabilities of a recorded OPEN, for
+    /// the session that its first UPDATE establishes.
+    open: Option<(u32, Vec<Capability>)>,
     ignored_routes: u64,
     misplaced_routes: u64,
     session_ends: u64,
@@ -241,7 +241,7 @@ impl OfflineImport {
             (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as)
                 || (families.iter()).any(|afi| live.add_path.get(afi) == Some(&!add_path))
         }) {
-            let open = self.open.take();
+            let open = self.take_open(peer_asn).map(|(_, recorded)| recorded);
             self.end_session();
             match self.establish(peer_asn, four_octet_as, open).await {
                 Ok(live) => self.live = Some(live),
@@ -278,6 +278,7 @@ impl OfflineImport {
         if (self.live.as_ref()).is_some_and(|live| live.peer_asn != peer_asn) {
             self.end_session();
         }
+        self.open = self.take_open(peer_asn);
         let held = self.accepted() + self.rejected();
         let outcome = self.process(message).await;
         let removed = held.saturating_sub(self.accepted() + self.rejected());
@@ -311,10 +312,21 @@ impl OfflineImport {
         let mut body = message.get(HEADER_LEN..).unwrap_or_default();
         let len = body.len();
         self.open = OpenMessage::decode(&mut body, len).ok().map(|open| {
-            (open.capabilities.into_iter())
+            let asn = open.four_byte_as();
+            let recorded = (open.capabilities.into_iter())
                 .filter(|capability| matches!(capability, Capability::GracefulRestart { .. }))
-                .collect()
+                .collect();
+            (asn, recorded)
         });
+    }
+
+    /// The recorded OPEN that waits for its session, unless a message of
+    /// another AS follows it. The OPEN's own AS number counts: its record can
+    /// have `AS_TRANS`, or 0 if the recorder learns the number from the OPEN.
+    fn take_open(&mut self, peer_asn: u32) -> Option<(u32, Vec<Capability>)> {
+        self.open.take().filter(|&(asn, _)| {
+            asn == peer_asn || (asn > u32::from(u16::MAX) && peer_asn == u32::from(AS_TRANS))
+        })
     }
 
     /// Run one message through the current session, if there is one.

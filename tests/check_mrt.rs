@@ -157,10 +157,10 @@ fn next_hop(host: u8) -> [u8; 7] {
 }
 
 /// An UPDATE from 10.0.0.`host` announcing 198.51.100.`route`/32.
-fn announce(host: u8, asn: u16, route: u8) -> Vec<u8> {
+fn announce(host: u8, asn: u32, route: u8) -> Vec<u8> {
     let nlri = [32, 198, 51, 100, route];
-    let body = body(&[asn.into()], &next_hop(host), &nlri);
-    record(4, host, asn.into(), &message(2, &body))
+    let body = body(&[asn], &next_hop(host), &nlri);
+    record(4, host, asn, &message(2, &body))
 }
 
 /// 198.51.100.7/32 from the Add-Path member 10.0.0.4, once per path ID.
@@ -191,16 +191,17 @@ fn end_of_rib(host: u8, asn: u32) -> Vec<u8> {
 }
 
 /// The OPEN of a member with enhanced route refresh.
-fn open(host: u8, asn: u16, graceful_restart: bool) -> Vec<u8> {
-    let [high, low] = asn.to_be_bytes();
-    let mut capabilities = vec![1, 4, 0, 1, 0, 1, 2, 0, 70, 0, 65, 4, 0, 0, high, low];
+fn open(host: u8, asn: u32, graceful_restart: bool) -> Vec<u8> {
+    let [high, low] = u16::try_from(asn).unwrap_or(23456).to_be_bytes();
+    let mut capabilities = vec![1, 4, 0, 1, 0, 1, 2, 0, 70, 0, 65, 4];
+    capabilities.extend(asn.to_be_bytes());
     if graceful_restart {
         capabilities.extend([64, 6, 0, 120, 0, 1, 1, 0]);
     }
     let len = u8::try_from(capabilities.len()).unwrap();
     let mut body = vec![4, high, low, 0, 90, 10, 0, 0, host, len + 2, 2, len];
     body.extend(capabilities);
-    record(4, host, asn.into(), &message(1, &body))
+    record(4, host, asn, &message(1, &body))
 }
 
 /// Enhanced route refresh for IPv4 unicast: 1 begins it, 2 ends it.
@@ -421,6 +422,42 @@ fn a_refresh_before_end_of_rib_follows_the_recorded_open() {
         let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
         assert_eq!(counts(&member), (kept, 0), "{graceful_restart} {eor}");
         assert_eq!(member["session_ends"], 1);
+    }
+}
+
+/// An OPEN says nothing about a session with another AS at the same address.
+/// Its own AS number counts, not the one of its record: that can be `AS_TRANS`
+/// for a number over 65535, or 0 before the recorder has read the OPEN.
+#[test]
+fn a_recorded_open_counts_only_for_its_own_as() {
+    const WIDE: u32 = 4_200_000_001;
+    let lab = lab(&MEMBERS.replacen("remote_asn = 65002", "remote_asn = \"external\"", 1));
+    let check = |open: Vec<u8>, marker: Option<u32>, asn| {
+        let mut records = vec![open];
+        records.extend(marker.map(|asn| refresh_marker(2, asn, 1)));
+        records.extend([
+            announce(2, asn, 1),
+            refresh_marker(2, asn, 1),
+            refresh_marker(2, asn, 2),
+        ]);
+        let member = lab.json(&lab.write(&records))["neighbors"][0].clone();
+        (counts(&member).0, member["status"].to_string())
+    };
+    let unknown = (0, "\"partial\"".to_owned());
+    for graceful_restart in [true, false] {
+        let open = || open(2, 65002, graceful_restart);
+        assert_eq!(check(open(), None, 65003), unknown);
+        assert_eq!(check(open(), Some(65003), 65002), unknown);
+        assert_eq!(check(open(), Some(23456), 65002), unknown);
+    }
+    let kept = (1, "\"evaluated\"".to_owned());
+    for recorded in [WIDE, 23456, 0] {
+        let mut open = open(2, WIDE, true);
+        open[12..16].copy_from_slice(&recorded.to_be_bytes());
+        for marker in [None, Some(WIDE), Some(23456)] {
+            let result = check(open.clone(), marker, WIDE);
+            assert_eq!(result, kept, "{recorded} {marker:?}");
+        }
     }
 }
 
