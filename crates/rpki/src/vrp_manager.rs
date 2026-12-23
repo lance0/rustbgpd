@@ -1429,6 +1429,13 @@ mod tests {
         }
     }
 
+    fn aspa(customer_asn: u32, provider_asns: &[u32]) -> AspaRecord {
+        AspaRecord {
+            customer_asn,
+            provider_asns: provider_asns.to_vec(),
+        }
+    }
+
     /// A zero charge on one unlimited budget shared by these tests, so a
     /// table's charges can be merged.
     fn test_charge() -> Reservation {
@@ -3132,6 +3139,49 @@ mod tests {
         let same = f.full(server1(), &[1, 9], 120);
         f.mgr.receive(same).await;
         assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
+
+        // A pending cache's identical full table ends its resync wait,
+        // updates its epoch and deadline, and leaves both tables untouched.
+        f.inject(1);
+        let lost = f.delta(server1(), 3, 1);
+        f.mgr.receive(lost).await;
+        assert_eq!(f.pending(), [server1()]);
+        assert_eq!(f.budget.used(), 4);
+
+        let new_expiry = TokioInstant::now() + Duration::from_secs(500);
+        let identical = EnhancedVrpUpdate::Full {
+            server: server1(),
+            entries: vec![host(1), host(9)],
+            aspa_records: vec![aspa(1, &[64_500])],
+            charge: Reservation::charged(&f.budget, 2, 0),
+            version: 2,
+            session_id: 7,
+            serial: 200,
+            accepted_at: Instant::now(),
+            expires_at: new_expiry,
+        };
+        f.mgr.receive(identical).await;
+        assert_eq!(f.pending(), [] as [SocketAddr; 0]);
+        assert_eq!(
+            *f.resyncs.lock().unwrap(),
+            [(server1(), true), (server1(), false)]
+        );
+        assert!(f.rib_rx.try_recv().is_err() && f.aspa_rx.try_recv().is_err());
+        assert_eq!(f.mgr.server_tables[&server1()].expires_at, Some(new_expiry));
+        assert_eq!(f.budget.used(), 4);
+        let accepted = f
+            .mgr
+            .cache_list()
+            .rows
+            .into_iter()
+            .find(|row| row.server == server1())
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_eq!(
+            (accepted.serial, accepted.vrp_v4_count, accepted.aspa_count),
+            (Some(200), 2, 1)
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -3266,5 +3316,152 @@ mod tests {
             changed.changed_customer_asns,
             Some(FxHashSet::from_iter([65002]))
         );
+    }
+
+    #[tokio::test]
+    async fn multicache_aspa_union_survives_one_cache_leaving() {
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let shared = entry(Ipv4Addr::new(10, 0, 0, 0), 24, 24, 65_001);
+        let only1 = entry(Ipv4Addr::new(10, 1, 0, 0), 24, 24, 65_002);
+        let only2 = entry(Ipv4Addr::new(10, 2, 0, 0), 24, 24, 65_003);
+
+        mgr.apply(VrpUpdate::FullTable {
+            server: server1(),
+            entries: vec![shared.clone(), only1.clone()],
+            aspa_records: vec![aspa(65_010, &[65_020])],
+        })
+        .await;
+        let update = rib_rx.try_recv().unwrap();
+        assert_eq!(
+            &*update.table,
+            &VrpTable::new(vec![shared.clone(), only1.clone()])
+        );
+        let update = aspa_rx.try_recv().unwrap();
+        assert_eq!(update.table.providers(65_010), Some([65_020].as_slice()));
+
+        mgr.apply(VrpUpdate::FullTable {
+            server: server2(),
+            entries: vec![shared.clone(), only2.clone()],
+            aspa_records: vec![aspa(65_010, &[65_030, 65_040]), aspa(65_011, &[65_050])],
+        })
+        .await;
+        let update = rib_rx.try_recv().unwrap();
+        assert_eq!(
+            &*update.table,
+            &VrpTable::new(vec![shared.clone(), only1.clone(), only2.clone()])
+        );
+        let update = aspa_rx.try_recv().unwrap();
+        assert_eq!(
+            update.table.providers(65_010),
+            Some([65_020, 65_030, 65_040].as_slice())
+        );
+        assert_eq!(update.table.providers(65_011), Some([65_050].as_slice()));
+        let row = mgr
+            .cache_list()
+            .rows
+            .into_iter()
+            .find(|row| row.server == server2())
+            .unwrap();
+        assert_eq!(row.accepted.unwrap().aspa_count, 2);
+
+        // Losing server1 removes only its unique VRP and provider.
+        mgr.apply(VrpUpdate::ServerDown { server: server1() }).await;
+        let update = rib_rx.try_recv().unwrap();
+        assert_eq!(update.delta, Some(vec![only1]));
+        assert_eq!(
+            &*update.table,
+            &VrpTable::new(vec![shared.clone(), only2.clone()])
+        );
+        let update = aspa_rx.try_recv().unwrap();
+        assert_eq!(
+            update.changed_customer_asns,
+            Some(FxHashSet::from_iter([65_010]))
+        );
+        assert_eq!(
+            update.table.providers(65_010),
+            Some([65_030, 65_040].as_slice())
+        );
+        assert_eq!(update.table.providers(65_011), Some([65_050].as_slice()));
+
+        // An authoritative empty full table from the last cache removes
+        // its remaining records and names what left.
+        mgr.apply(VrpUpdate::FullTable {
+            server: server2(),
+            entries: vec![],
+            aspa_records: vec![],
+        })
+        .await;
+        let update = rib_rx.try_recv().unwrap();
+        assert!(update.table.is_empty());
+        let mut delta = update.delta.expect("removed entries");
+        delta.sort();
+        let mut removed = vec![shared, only2];
+        removed.sort();
+        assert_eq!(delta, removed);
+        let update = aspa_rx.try_recv().unwrap();
+        assert!(update.table.is_empty());
+        assert_eq!(
+            update.changed_customer_asns,
+            Some(FxHashSet::from_iter([65_010, 65_011]))
+        );
+    }
+
+    #[tokio::test]
+    async fn v1_full_replacement_clears_aspa_without_republishing_vrps() {
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+        let vrp = entry(Ipv4Addr::new(203, 0, 113, 0), 24, 24, 65_001);
+        let full = |version, session_id, serial, aspa_records| EnhancedVrpUpdate::Full {
+            server: server1(),
+            entries: vec![vrp.clone()],
+            aspa_records,
+            charge: test_charge(),
+            version,
+            session_id,
+            serial,
+            accepted_at: Instant::now(),
+            expires_at: far_expiry(),
+        };
+
+        mgr.handle_enhanced_update(full(2, 7, 10, vec![aspa(65_010, &[65_020])]))
+            .await;
+        assert_eq!(
+            &*rib_rx.try_recv().unwrap().table,
+            &VrpTable::new(vec![vrp.clone()])
+        );
+        let update = aspa_rx.try_recv().unwrap();
+        assert_eq!(update.table.providers(65_010), Some([65_020].as_slice()));
+
+        mgr.handle_enhanced_update(full(1, 9, 1, vec![])).await;
+        assert!(
+            rib_rx.try_recv().is_err(),
+            "unchanged VRP table was republished"
+        );
+        let update = aspa_rx.try_recv().unwrap();
+        assert!(update.table.is_empty());
+        assert_eq!(
+            update.changed_customer_asns,
+            Some(FxHashSet::from_iter([65_010]))
+        );
+        let accepted = mgr
+            .cache_list()
+            .rows
+            .into_iter()
+            .find(|row| row.server == server1())
+            .unwrap()
+            .accepted
+            .unwrap();
+        assert_eq!(
+            (
+                accepted.protocol_version,
+                accepted.session_id,
+                accepted.serial
+            ),
+            (Some(1), Some(9), Some(1))
+        );
+        assert_eq!((accepted.vrp_v4_count, accepted.aspa_count), (1, 0));
     }
 }

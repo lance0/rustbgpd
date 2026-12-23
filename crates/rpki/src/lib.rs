@@ -193,7 +193,9 @@ impl ValidationSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustbgpd_wire::{Afi, AsPath, AsPathSegment, AspaValidation, AspaValidationContext, Safi};
+    use rustbgpd_wire::{
+        Afi, AsPath, AsPathSegment, AspaValidation, AspaValidationContext, BgpRole, Safi,
+    };
 
     fn snap_with_table() -> ValidationSnapshot {
         ValidationSnapshot {
@@ -401,6 +403,32 @@ mod tests {
             ),
             None
         );
+        // Trailing empty segments do not hide a non-empty origin segment.
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSequence(vec![65002]),
+                        AsPathSegment::AsSet(vec![65004]),
+                        AsPathSegment::AsSequence(vec![]),
+                    ],
+                }),
+                Some(OWN_AS)
+            ),
+            None
+        );
+        assert_eq!(
+            rpki_origin(
+                Some(&AsPath {
+                    segments: vec![
+                        AsPathSegment::AsSequence(vec![]),
+                        AsPathSegment::AsSequence(vec![65002, 65003]),
+                    ],
+                }),
+                Some(OWN_AS)
+            ),
+            Some(65003)
+        );
     }
 
     #[test]
@@ -424,6 +452,138 @@ mod tests {
         assert_eq!(
             snap.validate_rpki(&uncovered, None),
             RpkiValidation::NotFound
+        );
+    }
+
+    #[test]
+    fn aspa_empty_provider_set_denies_while_absent_record_is_unknown() {
+        use crate::aspa::ProviderAuth;
+
+        let path = AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64_497, 64_496])],
+        };
+        let context = aspa_verify::validation_context(64_497, Some(BgpRole::Provider));
+        let empty = AspaTable::new(vec![AspaRecord {
+            customer_asn: 64_496,
+            provider_asns: vec![],
+        }]);
+        let absent = AspaTable::new(vec![]);
+        assert_eq!(empty.providers(64_496), Some([].as_slice()));
+        assert_eq!(
+            empty.authorized(64_496, 64_497),
+            ProviderAuth::NotProviderPlus
+        );
+        assert_eq!(
+            absent.authorized(64_496, 64_497),
+            ProviderAuth::NoAttestation
+        );
+        assert_eq!(
+            aspa_verify::verify_detailed(&path, &empty, context),
+            AspaVerificationResult {
+                state: AspaValidation::Invalid,
+                invalid_hop: Some(AspaInvalidHop {
+                    customer_asn: 64_496,
+                    provider_asn: 64_497,
+                }),
+            }
+        );
+        assert_eq!(
+            aspa_verify::verify_detailed(&path, &absent, context),
+            AspaVerificationResult {
+                state: AspaValidation::Unknown,
+                invalid_hop: None,
+            }
+        );
+    }
+
+    #[test]
+    fn aspa_compression_removes_only_consecutive_duplicates() {
+        let table = AspaTable::new(vec![
+            AspaRecord {
+                customer_asn: 64_496,
+                provider_asns: vec![64_497],
+            },
+            AspaRecord {
+                customer_asn: 64_497,
+                provider_asns: vec![64_498],
+            },
+        ]);
+        let context = aspa_verify::validation_context(64_498, Some(BgpRole::Provider));
+        let prepended = AsPath {
+            segments: vec![
+                AsPathSegment::AsSequence(vec![64_498, 64_498]),
+                AsPathSegment::AsSequence(vec![64_498, 64_497, 64_497, 64_496]),
+            ],
+        };
+        assert_eq!(
+            aspa_verify::verify_detailed(&prepended, &table, context),
+            AspaVerificationResult {
+                state: AspaValidation::Valid,
+                invalid_hop: None,
+            }
+        );
+        // Non-consecutive repeats are a forwarding loop, not prepending:
+        // compressing them away would hide the unauthorized 64_497 -> 64_496 hop.
+        let looped = AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![
+                64_498, 64_497, 64_496, 64_497, 64_496,
+            ])],
+        };
+        assert_eq!(
+            aspa_verify::verify_detailed(&looped, &table, context),
+            AspaVerificationResult {
+                state: AspaValidation::Invalid,
+                invalid_hop: Some(AspaInvalidHop {
+                    customer_asn: 64_497,
+                    provider_asn: 64_496,
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn aspa_roles_select_direction_and_only_rs_client_exempts_first_as() {
+        let table = AspaTable::new(vec![AspaRecord {
+            customer_asn: 64_496,
+            provider_asns: vec![64_497],
+        }]);
+        let path = AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64_497, 64_496])],
+        };
+        for role in [
+            None,
+            Some(BgpRole::Provider),
+            Some(BgpRole::Peer),
+            Some(BgpRole::RouteServer),
+        ] {
+            let context = AspaValidationContext {
+                neighbor_asn: Some(64_499),
+                local_role: role,
+                first_as_check_exempt: false,
+            };
+            assert_eq!(
+                aspa_verify::verify_detailed(&path, &table, context).state,
+                AspaValidation::Invalid,
+                "role={role:?}"
+            );
+        }
+        let rs_client = AspaValidationContext {
+            neighbor_asn: Some(64_499),
+            local_role: Some(BgpRole::RouteServerClient),
+            first_as_check_exempt: true,
+        };
+        assert_eq!(
+            aspa_verify::verify_detailed(&path, &table, rs_client).state,
+            AspaValidation::Valid
+        );
+        let customer = AspaValidationContext {
+            neighbor_asn: Some(64_499),
+            local_role: Some(BgpRole::Customer),
+            first_as_check_exempt: true,
+        };
+        assert_eq!(
+            aspa_verify::verify_detailed(&path, &table, customer).state,
+            AspaValidation::Invalid
         );
     }
 }
