@@ -7690,12 +7690,12 @@ fn compute_effective_neighbor_impact(
         }
 
         if !reasons.is_empty() {
-            let kind =
-                if (import_moved || export_moved) && !transport_changed && !peer_group_reassigned {
-                    EffectiveNeighborImpactKind::PolicyChain
-                } else {
-                    EffectiveNeighborImpactKind::SessionReshape
-                };
+            let kind = effective_impact_kind(
+                import_moved || export_moved,
+                transport_changed || peer_group_reassigned,
+                &old_resolved,
+                &new_resolved,
+            );
             out.push(EffectiveNeighborImpact {
                 address: old_neighbor.address.clone(),
                 interface: old_neighbor.interface.clone(),
@@ -7712,6 +7712,26 @@ fn compute_effective_neighbor_impact(
 
     out.sort_by(|a, b| a.address.cmp(&b.address));
     out
+}
+
+/// The live-policy executor installs chains only, so any other change needs a
+/// reshape, including the settings the peer manager keeps outside the
+/// transport config.
+fn effective_impact_kind(
+    chains_moved: bool,
+    session_changed: bool,
+    old: &ResolvedNeighbor,
+    new: &ResolvedNeighbor,
+) -> EffectiveNeighborImpactKind {
+    if chains_moved
+        && !session_changed
+        && old.admin_down == new.admin_down
+        && old.max_prefix_restart_seconds == new.max_prefix_restart_seconds
+    {
+        EffectiveNeighborImpactKind::PolicyChain
+    } else {
+        EffectiveNeighborImpactKind::SessionReshape
+    }
 }
 
 /// ADR-0142: interface-only neighbors kept by the candidate whose resolved
@@ -7936,12 +7956,12 @@ fn dynamic_range_effective_impact(
         }
 
         if !reasons.is_empty() {
-            let kind =
-                if (import_moved || export_moved) && !transport_changed && !peer_group_reassigned {
-                    EffectiveNeighborImpactKind::PolicyChain
-                } else {
-                    EffectiveNeighborImpactKind::SessionReshape
-                };
+            let kind = effective_impact_kind(
+                import_moved || export_moved,
+                transport_changed || peer_group_reassigned,
+                &old_resolved,
+                &new_resolved,
+            );
             out.push(EffectiveNeighborImpact::dynamic_range(
                 old_range.prefix.clone(),
                 reasons,
