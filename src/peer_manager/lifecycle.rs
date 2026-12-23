@@ -1379,7 +1379,7 @@ impl PeerManager {
         deadline_at: tokio::time::Instant,
     ) -> (PeerShutdownOutcome, bool) {
         // Several slots can open together. The earlier Stop must enqueue
-        // its shutdown reason before a delete or replacement ends the task.
+        // its shutdown reason before teardown ends the task.
         if let Some(late) = late_stop {
             let _ = tokio::time::timeout_at(deadline_at, late).await;
         }
@@ -3901,12 +3901,12 @@ impl PeerManager {
         reap_metric_series: bool,
         stop: Option<FinalStop>,
     ) -> Result<DetachedPeer, PeerLifecycleError> {
-        let late_stop = self.peers.late_stop_mut(&peer).and_then(Option::take);
-        let (primary, primary_session_id, mut managed) = self
+        let mut managed = self
             .peers
             .remove(&peer)
-            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?
-            .into_parts();
+            .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
+        let late_stop = managed.take_late_stop();
+        let (primary, primary_session_id, mut managed) = managed.into_parts();
         if self.bmp_excluded.remove(&peer) {
             self.publish_bmp_excluded_metric();
         }

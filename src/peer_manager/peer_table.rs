@@ -60,6 +60,11 @@ impl ManagedPeer {
         self.session_id
     }
 
+    /// A retiring primary must admit this Stop before sending Shutdown.
+    pub(super) fn take_late_stop(&mut self) -> Option<JoinHandle<()>> {
+        self.late_stop.take()
+    }
+
     /// Take a peer that is no longer in the table apart, for example to
     /// retire its session and re-insert its state with a new one.
     pub(super) fn into_parts(self) -> (PeerHandle, u64, ManagedPeerState) {

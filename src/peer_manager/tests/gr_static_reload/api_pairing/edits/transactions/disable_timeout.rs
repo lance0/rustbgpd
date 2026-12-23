@@ -597,7 +597,7 @@ async fn last_notification(session: &mut TcpStream) -> Option<u8> {
 /// Shutdown takes one session deadline at most and sends the same Cease,
 /// with or without a stop in line.
 #[tokio::test]
-async fn shutdown_does_not_wait_for_a_late_stop_or_lose_its_cease() {
+async fn shutdown_shares_its_deadline_with_a_late_stop_and_preserves_cease() {
     let mut ceases = Vec::new();
     for (disabled, released) in [
         (None, true),

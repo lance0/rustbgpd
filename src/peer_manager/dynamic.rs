@@ -615,10 +615,10 @@ impl PeerManager {
         let mut reaped = Vec::with_capacity(stale.len());
         let mut shutdowns = Vec::with_capacity(stale.len());
         for peer_key in stale {
-            let late_stop = self.peers.late_stop_mut(&peer_key).and_then(Option::take);
-            let Some(managed) = self.peers.remove(&peer_key) else {
+            let Some(mut managed) = self.peers.remove(&peer_key) else {
                 continue;
             };
+            let late_stop = managed.take_late_stop();
             let (handle, session_id, mut managed) = managed.into_parts();
             // A reconnect of a retained neighbor: the live peer's deletion
             // releases the retained identity too.
