@@ -251,6 +251,57 @@ async fn enabling_mid_session_completes_at_each_familys_end_of_refresh() {
     );
 }
 
+/// RFC 7313 §4 ignores `BoRR` before End-of-RIB from a peer that advertised
+/// Graceful Restart, whatever we advertised. RFC 4724 §4 has that peer send
+/// End-of-RIB; a refresh after it completes the store and removes what the
+/// peer left out.
+#[tokio::test]
+async fn a_refresh_counts_from_end_of_rib_with_graceful_restart_off_here() {
+    async fn marker(f: &mut Fixture, subtype: RouteRefreshSubtype) {
+        buffer_route_refresh(&mut f.session, V4.0, V4.1, subtype);
+        f.session.process_read_buffer().await;
+    }
+    let mut f = retaining(|config| {
+        config.retain_pre_policy = false;
+        config.peer.graceful_restart = false;
+    })
+    .await;
+    let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
+    negotiated
+        .peer_capabilities
+        .push(rustbgpd_wire::Capability::GracefulRestart {
+            restart_state: false,
+            notification: false,
+            restart_time: 120,
+            families: vec![],
+        });
+    install_test_negotiated_session(&mut f.session, negotiated);
+    f.announce(VALID).await;
+    f.announce(OTHER).await;
+    f.session.set_retain_pre_policy(true);
+
+    marker(&mut f, RouteRefreshSubtype::BoRR).await;
+    assert_eq!(f.session.refresh_accounting_stale_count(V4), None);
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Missing);
+
+    f.session
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    marker(&mut f, RouteRefreshSubtype::BoRR).await;
+    assert_eq!(f.session.refresh_accounting_stale_count(V4), Some(2));
+    f.announce(VALID).await;
+    marker(&mut f, RouteRefreshSubtype::EoRR).await;
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+    assert_eq!(f.session.known_prefix_count(), 1, "OTHER was not re-sent");
+}
+
 /// A plain Route Refresh has no end marker: the peer is not asked, and what it
 /// re-sends does not complete the store.
 #[tokio::test]
