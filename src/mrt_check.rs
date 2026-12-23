@@ -298,7 +298,7 @@ fn neighbor(
     );
     transport.cluster_id = config.cluster_id();
     neighbor.add_path = transport.peer.add_path_receive;
-    neighbor.import = OfflineImport::new(transport, policy, metrics.clone(), MAX_ROUTES);
+    neighbor.import = OfflineImport::new(transport, policy, metrics.clone());
     neighbor
 }
 
@@ -323,7 +323,7 @@ impl Neighbor {
         };
         let (incident, reason) = match event {
             RecordedEvent::SessionBoundary => {
-                self.session_ends += u64::from(import.end_session());
+                import.end_session();
                 (self.accepted, self.rejected) = (0, 0);
                 return;
             }
@@ -376,6 +376,7 @@ impl Neighbor {
                 first.updates, first.first_record, first.reason
             ));
         }
+        self.session_ends = import.session_ends();
         if self.session_ends > 0 {
             note(format!(
                 "session ends in the recording: {}; the counts start after the last one",
@@ -449,5 +450,12 @@ mod tests {
         };
         assert!(error.contains("more than 7 routes"), "{error}");
         assert!(error.contains("record fewer neighbors"), "{error}");
+        // Rejected routes count alone too: all seven here.
+        let toml = toml.replacen("\"permit\"", "\"deny\"", 1);
+        let config = Config::load_toml_with_diagnostics(&toml, "test").unwrap();
+        assert!(evaluate(&config, &file, 6).await.is_err());
+        let report = evaluate(&config, &file, 8).await.unwrap();
+        let member = &report.neighbors[0];
+        assert_eq!((member.accepted, member.rejected), (0, 7));
     }
 }

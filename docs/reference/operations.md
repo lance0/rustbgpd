@@ -358,8 +358,9 @@ does not touch `runtime_state_dir`. It takes no other option.
 
 - **Input:** MRT `BGP4MP` and `BGP4MP_ET` records (RFC 6396, and RFC 8050 for
   Add-Path), plain or gzip. Received UPDATEs are evaluated. A received OPEN or
-  NOTIFICATION, or a state change out of Established, ends that neighbor's
-  session and removes its routes. Other records are skipped and counted.
+  NOTIFICATION, a state change out of Established, or another AS number or AS
+  number width for the same address ends that neighbor's session and removes
+  its routes. Other records are skipped and counted.
 - **Matching:** by peer address, against `[[neighbors]]` entries with an
   address. Peers without an entry are listed, not evaluated.
 - **Not evaluated:** RPKI and ASPA state, prefix limits, families other than

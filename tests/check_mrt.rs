@@ -259,6 +259,17 @@ fn later_withdrawals_and_session_ends_remove_routes() {
     }
 }
 
+/// Two recordings joined into one file, the second with another AS.
+#[test]
+fn another_as_for_the_same_address_is_another_session() {
+    let lab = lab(&MEMBERS.replacen("remote_asn = 65002", "remote_asn = \"external\"", 1));
+    let file = lab.write(&[announce(2, 65002, 1), announce(2, 65003, 2)]);
+    let member = lab.json(&file)["neighbors"][0].clone();
+    assert_eq!(counts(&member), (1, 0), "{member:#}");
+    assert_eq!(member["session_ends"], 1);
+    assert_eq!(member["status"], "partial");
+}
+
 #[test]
 fn what_the_check_cannot_decide_is_noted_per_neighbor() {
     let lab = lab(r#"

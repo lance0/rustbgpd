@@ -29,6 +29,21 @@ fn update(attrs: &[&[u8]], host: Option<u8>) -> Vec<u8> {
     .concat()
 }
 
+const LARGEST_ROUTES: u32 = 13_097;
+
+/// The largest extended message, 65,535 octets of accepted /32 routes.
+fn largest_update() -> Vec<u8> {
+    let filler: &[u8] = &[0xc0, 200, 4, 1, 2, 3, 4];
+    let mut message = update(&[ORIGIN, EBGP_PATH, NEXT_HOP, filler], None);
+    for route in 0..LARGEST_ROUTES {
+        message.push(32);
+        message.extend((0xac10_0000 + route).to_be_bytes());
+    }
+    assert_eq!(message.len(), usize::from(u16::MAX));
+    message[16..18].copy_from_slice(&u16::MAX.to_be_bytes());
+    message
+}
+
 fn withdraw(host: u8) -> Vec<u8> {
     let mut message = update(&[], None);
     message[17] = 28;
@@ -110,6 +125,8 @@ fn member_updates() -> Vec<Vec<u8>> {
             Some(8),
         ),
         update(&[ORIGIN, EBGP_PATH, &v6], None),
+        // The messages after this one must still be judged.
+        largest_update(),
         // Later state wins: replaced both ways, and withdrawn both ways.
         good(9),
         filtered(9),
@@ -262,7 +279,7 @@ async fn live(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (Rou
 }
 
 fn harness(config: TransportConfig) -> OfflineImport {
-    OfflineImport::new(config, Some(policy()), BgpMetrics::new(), 1 << 20).unwrap()
+    OfflineImport::new(config, Some(policy()), BgpMetrics::new()).unwrap()
 }
 
 async fn offline(config: TransportConfig, updates: &[Vec<u8>], last: &[u8]) -> (Routes, String) {
@@ -302,7 +319,17 @@ async fn offline_import_judges_every_update_as_a_live_session_does() {
         .await
         .expect("live session finished");
         let (offline, offline_end) = offline(config, &updates, &last).await;
-        assert_eq!(live, offline);
+        let differing: Vec<_> = live
+            .iter()
+            .filter(|(route, verdict)| offline.get(*route) != Some(*verdict))
+            .chain(
+                offline
+                    .iter()
+                    .filter(|(route, _)| !live.contains_key(*route)),
+            )
+            .take(10)
+            .collect();
+        assert!(differing.is_empty(), "{differing:#?}");
         assert!(!live_end.is_empty() && offline_end.contains(&live_end));
         for verdict in live.values() {
             match verdict.split(' ').next().unwrap() {
@@ -313,7 +340,8 @@ async fn offline_import_judges_every_update_as_a_live_session_does() {
             }
         }
     }
-    assert_eq!(accepted, 4, "good, unknown attribute, replaced, reflected");
+    // Good, unknown attribute, replaced, reflected.
+    assert_eq!(accepted, 4 + LARGEST_ROUTES);
     let all: BTreeSet<_> = ImportRejectReason::ALL
         .iter()
         .map(|reason| reason.as_str().to_owned())
@@ -333,8 +361,11 @@ async fn offline_import_keeps_every_rejection_until_the_session_ends() {
         harness.update(65002, true, false, &message).await;
     }
     assert_eq!((harness.accepted(), harness.rejected()), (0, 3000));
-    assert!(harness.end_session());
-    assert!(!harness.end_session());
+    // No count of rejections may evict one: the caller's limit must see all.
+    assert_eq!(harness.reject_capacity(), usize::MAX);
+    harness.end_session();
+    harness.end_session();
+    assert_eq!(harness.session_ends(), 1);
     assert_eq!((harness.accepted(), harness.rejected()), (0, 0));
     let good = update(&[ORIGIN, EBGP_PATH, NEXT_HOP], Some(1));
     harness.update(65002, true, false, &good).await;
@@ -380,5 +411,30 @@ async fn offline_import_reports_what_it_cannot_judge() {
     assert_eq!(harness.ignored_family_updates(), 1);
     // No unicast family at all.
     config.peer.families = vec![(Afi::L2Vpn, Safi::Evpn)];
-    assert!(OfflineImport::new(config, None, BgpMetrics::new(), 1).is_none());
+    assert!(OfflineImport::new(config, None, BgpMetrics::new()).is_none());
+}
+
+/// One address with another AS is another session, as in two recordings
+/// joined into one file: nothing of the first may stay or be reused.
+#[tokio::test]
+async fn offline_import_starts_over_when_the_peer_as_changes() {
+    let good = update(&[ORIGIN, EBGP_PATH, NEXT_HOP], Some(1));
+    let other_path: &[u8] = &[0x40, 2, 6, 2, 1, 0, 0, 0xfd, 0xeb];
+    let other = update(&[ORIGIN, other_path, NEXT_HOP], Some(2));
+
+    let mut fixed = harness(member());
+    fixed.update(65002, true, false, &good).await;
+    assert_eq!(
+        fixed.update(65003, true, false, &other).await,
+        OfflineUpdate::Refused("Bad Peer AS".to_owned())
+    );
+    assert_eq!((fixed.accepted(), fixed.rejected()), (0, 0));
+    assert_eq!(fixed.session_ends(), 1);
+
+    let mut config = member();
+    config.peer.remote_asn_external = true;
+    let mut external = harness(config);
+    external.update(65002, true, false, &good).await;
+    external.update(65003, true, false, &other).await;
+    assert_eq!((external.accepted(), external.rejected()), (1, 0));
 }

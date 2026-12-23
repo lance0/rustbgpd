@@ -41,6 +41,7 @@ pub struct OfflineImport {
     live: Option<Live>,
     ignored_family_updates: u64,
     paths_withheld: bool,
+    session_ends: u64,
     /// What the session handed the RIB, for the comparison with a live one.
     #[cfg(test)]
     pub(super) to_rib: Vec<RibUpdate>,
@@ -51,19 +52,19 @@ struct Live {
     rib_rx: mpsc::Receiver<RibUpdate>,
     // Closing the command channel would look like the peer manager's exit.
     _commands: mpsc::Sender<PeerCommand>,
+    peer_asn: u32,
     four_octet_as: bool,
 }
 
 impl OfflineImport {
     /// `None` when the neighbor has no unicast family to check. Prefix limits
-    /// and state that outlives a session are switched off; `capacity` bounds
-    /// the retained rejections.
+    /// and state that outlives a session are switched off. Every rejection is
+    /// kept: the caller bounds the routes it holds after each UPDATE.
     #[must_use]
     pub fn new(
         mut config: TransportConfig,
         import_policy: Option<PolicyChain>,
         metrics: BgpMetrics,
-        capacity: usize,
     ) -> Option<Self> {
         let families = config.peer.effective_families();
         config.peer.families = families
@@ -88,7 +89,7 @@ impl OfflineImport {
         config.local_revalidation = false;
         config.retain_pre_policy = false;
         config.reject_retention_enabled = true;
-        config.reject_retention_capacity = capacity;
+        config.reject_retention_capacity = usize::MAX;
         Some(Self {
             config,
             import_policy,
@@ -96,6 +97,7 @@ impl OfflineImport {
             live: None,
             ignored_family_updates: 0,
             paths_withheld: false,
+            session_ends: 0,
             #[cfg(test)]
             to_rib: Vec::new(),
         })
@@ -115,9 +117,12 @@ impl OfflineImport {
         add_path: bool,
         message: &[u8],
     ) -> OfflineUpdate {
-        // The AS number width is fixed for a session's lifetime.
-        if (self.live.as_ref()).is_none_or(|live| live.four_octet_as != four_octet_as) {
-            self.live = None;
+        // The peer's AS and the AS number width are fixed for a session's
+        // lifetime. A change means the file holds another session.
+        if (self.live.as_ref())
+            .is_none_or(|live| (live.peer_asn, live.four_octet_as) != (peer_asn, four_octet_as))
+        {
+            self.end_session();
             match self.establish(peer_asn, four_octet_as).await {
                 Ok(live) => self.live = Some(live),
                 Err(reason) => return OfflineUpdate::Refused(reason),
@@ -157,10 +162,15 @@ impl OfflineImport {
         OfflineUpdate::Processed
     }
 
-    /// The recorded session ended: its routes are gone. Returns whether there
-    /// was one.
-    pub fn end_session(&mut self) -> bool {
-        self.live.take().is_some()
+    /// The recorded session ended: its routes are gone.
+    pub fn end_session(&mut self) {
+        self.session_ends += u64::from(self.live.take().is_some());
+    }
+
+    /// Recorded sessions that ended, not counting [`OfflineUpdate::Reset`].
+    #[must_use]
+    pub fn session_ends(&self) -> u64 {
+        self.session_ends
     }
 
     /// Prefixes and path IDs the current session accepted.
@@ -175,6 +185,13 @@ impl OfflineImport {
     #[must_use]
     pub fn rejected(&self) -> usize {
         (self.live.as_ref()).map_or(0, |live| live.session.rejected_routes.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn reject_capacity(&self) -> usize {
+        self.live
+            .as_ref()
+            .map_or(0, |live| live.session.rejected_routes.capacity())
     }
 
     /// The rejections, in family and prefix order.
@@ -266,6 +283,8 @@ impl OfflineImport {
             None,
         ));
         session.fsm = fsm;
+        // Only the run loop reopens a gate the budget has closed.
+        session.ingest_budget = None;
         Box::pin(session.execute_actions(actions)).await;
         // Sending our OPEN raises the limit on a live session.
         session
@@ -275,6 +294,7 @@ impl OfflineImport {
             session,
             rib_rx,
             _commands: commands_tx,
+            peer_asn,
             four_octet_as,
         })
     }
