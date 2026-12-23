@@ -83,6 +83,93 @@ async fn refused_limit_edit_never_rebinds_the_port() {
     }
 }
 
+async fn disable(h: &mut Harness, peer: &PeerKey) {
+    let (reply, result) = oneshot::channel();
+    let command = PeerManagerCommand::DisablePeer {
+        peer: peer.clone(),
+        reason: None,
+        reply,
+    };
+    let _ = Box::pin(h.mgr.dispatch_command(command)).await;
+    result.await.unwrap().unwrap();
+}
+
+async fn begin(h: &mut Harness, next: Config) -> ConfiguredOwnerPublicationReceipt {
+    let begun = h.mgr.configured_owner_publication(Publication::Begin).await;
+    let trial = begun.unwrap();
+    h.mgr.stage_transaction_config(next, Full).await.unwrap();
+    commit_stage(h).await;
+    trial
+}
+
+async fn undo(h: &mut Harness, old: Config, trial: ConfiguredOwnerPublicationReceipt) {
+    let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
+    staged.unwrap();
+    commit_stage(h).await;
+    let _ = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+}
+
+/// An operator disables a bound neighbor, its link goes down, and only then
+/// does the ending session report the breach. No timer enables the neighbor
+/// at its next binding, in a transaction or outside one.
+#[tokio::test(start_paused = true)]
+async fn a_late_notice_starts_no_timer_for_a_disabled_port() {
+    for (transaction, disabled) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        let timed = |limit| {
+            config_with(&port_stanza(
+                "swp1",
+                &format!("max_prefixes = {limit}\nmax_prefix_restart_seconds = 60\n"),
+            ))
+        };
+        h.reload(timed(400)).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let mut trial = None;
+        if transaction {
+            let begun = begin(&mut h, timed(500)).await;
+            publish(&mut h, begun).await;
+            trial = Some(begun);
+        }
+        let peer = swp1_key(2);
+        let id = h.session(&peer);
+        let handle = max_prefix_on_command_peer_handle(
+            peer.address,
+            id,
+            rustbgpd_transport::SessionRole::Primary,
+            MaxPrefixTrigger::Shutdown,
+            h.mgr.session_notify_tx.clone(),
+            Arc::default(),
+        );
+        let _old = h.mgr.peers.replace_handle(&peer, handle, id).unwrap();
+        if disabled {
+            disable(&mut h, &peer).await;
+        }
+        assert!(!h.mgr.max_prefix_latches.contains_key(&peer));
+        h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+        h.reconcile().await;
+        assert!(h.mgr.unnumbered_bound_peer("swp1").is_none());
+        if let Some(trial) = trial {
+            undo(&mut h, timed(400), trial).await;
+        }
+        h.links_changed(snapshot(true, &[("swp1", 7, true)]));
+        h.bind("swp1", Some(endpoint(3, 7))).await;
+        let rebound = swp1_key(3);
+        // A rollback starts an undisabled one at once: the restored limit fits.
+        if let Some(latch) = h.mgr.max_prefix_latches.get(&rebound) {
+            assert_eq!(latch.source_session_id, id);
+            assert!(!h.mgr.peers[&rebound].enabled);
+        } else {
+            assert!(transaction && !disabled, "the notice was handled");
+        }
+        tokio::time::advance(Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        assert_eq!(
+            h.mgr.peers[&rebound].enabled, !disabled,
+            "transaction {transaction}"
+        );
+    }
+}
+
 /// What happens to the binding between the trial's breach and the restore.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Binding {

@@ -2493,6 +2493,7 @@ impl PeerManager {
             mut held,
         } = retirement;
         held.latch = self.max_prefix_latches.remove(&key);
+        let was_enabled = held.enabled;
         // Nothing stays under the retired endpoint's key: a later binding
         // there is a new peer for the same neighbor.
         held.crashes = self.take_session_crashes(&key);
@@ -2507,8 +2508,10 @@ impl PeerManager {
             held.enabled = false;
             self.publish_peer_admin_enabled_metric(&key, false);
             // The retiring session has left `peers`, so its late notice could
-            // not read the accepted duration when it installed this latch.
-            if !had_latch && latch.deadline.is_none() {
+            // not read the accepted duration when it installed this latch. A
+            // neighbor that was already disabled gets no countdown: it would
+            // enable the neighbor.
+            if was_enabled && !had_latch && latch.deadline.is_none() {
                 latch.deadline = held.max_prefix_restart_seconds.map(|seconds| {
                     tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
                 });
