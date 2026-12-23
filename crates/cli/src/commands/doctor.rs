@@ -2761,6 +2761,55 @@ fn rpki_cache_session_checks(
         .collect()
 }
 
+/// Compare retained contributions from one scrape, not the merged table.
+fn rpki_cache_record_checks(configured: &[String], metrics: Option<&str>) -> Vec<Check> {
+    use crate::commands::control::{rpki_cache_flags, rpki_cache_record_totals};
+    // Match RpkiCacheRecordDisagreement. Different validators can use
+    // different trust anchors; this is not the single-cache drop threshold.
+    const DISAGREEMENT_PERCENT: u128 = 10;
+    let Some(metrics) = metrics else {
+        return Vec::new();
+    };
+    let mut checks = Vec::new();
+    let drops = rpki_cache_flags(metrics, "bgp_rpki_cache_record_drop");
+    let totals = rpki_cache_record_totals(metrics);
+    if drops.is_none() || totals.is_none() {
+        checks.push(Check {
+            name: "rpki.cache_records".to_string(),
+            status: CheckStatus::Warn,
+            detail: "malformed RPKI cache record metrics; inspect bgp_rpki_cache_records and bgp_rpki_cache_record_drop".to_string(),
+        });
+    }
+    let drops = drops.unwrap_or_default();
+    let totals = totals.unwrap_or_default();
+    let caches = configured
+        .iter()
+        .filter_map(|cache| Some((cache, cache.parse::<std::net::SocketAddr>().ok()?)));
+    let largest = caches
+        .clone()
+        .filter_map(|(_, addr)| totals.get(&addr))
+        .max();
+    for (cache, addr) in caches {
+        if drops.get(&addr) == Some(&true) {
+            checks.push(Check {
+                name: format!("rpki.cache.{cache}.record_drop"),
+                status: CheckStatus::Warn,
+                detail: "accepted record count fell by more than 2%; check rbgp rpki caches and the validator logs".to_string(),
+            });
+        }
+        if let (Some(&count), Some(&max)) = (totals.get(&addr), largest)
+            && count * 100 < max * (100 - DISAGREEMENT_PERCENT)
+        {
+            checks.push(Check {
+                name: format!("rpki.cache.{cache}.record_disagreement"),
+                status: CheckStatus::Warn,
+                detail: format!("{count} retained records versus {max} in the largest cache; compare trust anchors and validator logs"),
+            });
+        }
+    }
+    checks
+}
+
 /// One `rpki.cache.<addr>.record_limit` warning per configured cache whose
 /// RTR session refused a transfer for exceeding `max_records_per_cache` or
 /// `max_records_total`; the detail names the offending limit. Historical
@@ -5122,6 +5171,11 @@ async fn run_with_deadlines(
                                     &rpki_caches,
                                     inventory.as_ref().map_err(String::as_str),
                                 ) {
+                                    reporter.record(check.name, check.status, check.detail)?;
+                                }
+                                for check in
+                                    rpki_cache_record_checks(&rpki_caches, metrics_text.as_deref())
+                                {
                                     reporter.record(check.name, check.status, check.detail)?;
                                 }
                                 for check in rpki_cache_record_limit_checks(
@@ -9343,6 +9397,54 @@ paths = ["x"]
                 "{reason}: {detail}"
             );
         }
+    }
+
+    #[test]
+    fn rpki_cache_record_checks_distinguish_a_drop_from_disagreement() {
+        let caches = [
+            "[2001:0db8::1]:3323".to_string(),
+            "192.0.2.2:3323".to_string(),
+        ];
+        let sample = |addr, ipv4, low| {
+            format!(
+                "bgp_rpki_cache_record_drop{{cache=\"{addr}\"}} {low}\n\
+             bgp_rpki_cache_records{{cache=\"{addr}\",kind=\"ipv4\"}} {ipv4}\n\
+             bgp_rpki_cache_records{{kind=\"ipv6\",cache=\"{addr}\"}} 8\n\
+             bgp_rpki_cache_records{{cache=\"{addr}\",kind=\"aspa\"}} 2\n"
+            )
+        };
+        let a = "[2001:db8::1]:3323";
+        let b = "192.0.2.2:3323";
+        let low = sample(a, 10, 1);
+        let other = sample(b, 20, 0);
+        let checks = rpki_cache_record_checks(&caches, Some(&format!("{low}{other}")));
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "rpki.cache.[2001:0db8::1]:3323.record_drop");
+        assert_eq!(
+            checks[1].name,
+            "rpki.cache.[2001:0db8::1]:3323.record_disagreement"
+        );
+        assert!(checks[1].detail.contains("20 retained records versus 30"));
+        assert!(checks.iter().all(|c| c.status == CheckStatus::Warn));
+        assert_eq!(rpki_cache_record_checks(&caches[..1], Some(&low)).len(), 1);
+        for n in [17, 20] {
+            let recovered = format!(
+                "{}{other}{}",
+                sample(a, n, 0),
+                sample("192.0.2.3:3323", 100, 1)
+            );
+            assert!(rpki_cache_record_checks(&caches, Some(&recovered)).is_empty());
+        }
+        let unequal = format!("{}{other}", sample(a, 16, 0));
+        let checks = rpki_cache_record_checks(&caches, Some(&unequal));
+        assert_eq!(checks.len(), 1);
+        assert!(checks[0].name.ends_with(".record_disagreement"));
+        let partial = "bgp_rpki_cache_records{cache=\"192.0.2.2:3323\",kind=\"ipv4\"} 0";
+        assert_eq!(
+            rpki_cache_record_checks(&caches, Some(partial))[0].name,
+            "rpki.cache_records"
+        );
+        assert!(rpki_cache_record_checks(&caches, Some("")).is_empty());
     }
 
     #[test]

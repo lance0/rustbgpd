@@ -8434,6 +8434,19 @@ mod tests {
 
     struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<CapturedFields>>>);
 
+    impl LogCapture {
+        fn scoped(self) -> tracing::dispatcher::DefaultGuard {
+            // With only one subscriber, a sibling test without one can disable
+            // a new callsite for every thread. Make tracing consult both.
+            static SECOND: std::sync::LazyLock<tracing::Dispatch> =
+                std::sync::LazyLock::new(|| {
+                    tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default())
+                });
+            std::sync::LazyLock::force(&SECOND);
+            tracing::subscriber::set_default(self)
+        }
+    }
+
     impl tracing::Subscriber for LogCapture {
         fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
             true
@@ -8471,6 +8484,21 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn log_capture_keeps_a_warning_first_reached_on_another_thread() {
+        fn report(text: &str) {
+            tracing::warn!(text, "RTR error report received");
+        }
+        let captured = std::sync::Arc::default();
+        let _guard = LogCapture(std::sync::Arc::clone(&captured)).scoped();
+        std::thread::spawn(|| report("other cache")).join().unwrap();
+        report("cache shutdown");
+        assert_eq!(
+            log_fields(&captured.lock().unwrap(), "text"),
+            ["cache shutdown"]
+        );
+    }
+
     /// Run one real `RtrClient` session through `connect_and_run` with a mock
     /// cache that sends an Error Report, once on the fetch path and once after
     /// an established epoch on the idle path.
@@ -8480,8 +8508,7 @@ mod tests {
         let (vrp_tx, vrp_rx) = updates(8);
         let mut client = zero_retry_client(addr, vrp_tx);
         let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let _guard = tracing::subscriber::set_default(LogCapture(std::sync::Arc::clone(&captured)));
-        tracing::callsite::rebuild_interest_cache();
+        let _guard = LogCapture(std::sync::Arc::clone(&captured)).scoped();
         let report_text = text.to_string();
         let server = tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
