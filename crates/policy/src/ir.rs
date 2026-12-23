@@ -1811,7 +1811,7 @@ fn guard_truth(
                 0
             }) | (states & TRUTH_FAULT)
         }
-        MatchExpr::ValueCmp(_) => TRUTH_FALSE | TRUTH_TRUE | TRUTH_FAULT,
+        // A missing operand makes a condition false, never a fault.
         _ => TRUTH_FALSE | TRUTH_TRUE,
     }
 }
@@ -2069,7 +2069,7 @@ mod validation_posture_tests {
             disposition(vec![wrong], ValidationDimension::Rpki),
             ValidationDisposition::Unenforced
         );
-        let fault = MatchExpr::ValueCmp(Box::new(ValueCmpNode {
+        let computed = MatchExpr::ValueCmp(Box::new(ValueCmpNode {
             op: ValueCmpOp::Eq,
             lhs: ValueExpr::Field(ValueField::OriginAs),
             rhs: ValueExpr::Const(1),
@@ -2078,7 +2078,7 @@ mod validation_posture_tests {
             vec![(
                 MatchExpr::Or(vec![
                     MatchExpr::RpkiIs(RpkiValidation::Invalid),
-                    fault.clone(),
+                    computed.clone(),
                 ]),
                 TermAction::Deny,
             )],
@@ -2092,7 +2092,7 @@ mod validation_posture_tests {
             vec![(
                 MatchExpr::Not(Box::new(MatchExpr::And(vec![
                     MatchExpr::RpkiIs(RpkiValidation::Valid),
-                    fault,
+                    computed,
                 ]))),
                 TermAction::Deny,
             )],

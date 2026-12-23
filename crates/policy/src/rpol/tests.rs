@@ -9997,12 +9997,10 @@ fn nested_if_conjoins_the_enclosing_path() {
     );
 }
 
-/// A branch guard evaluates only where the source reaches it. An inner
-/// guard that would fail closed (an absent origin AS in checked
-/// arithmetic) denies only when its enclosing guard holds, even when
-/// that enclosing guard is the costlier set probe.
+/// A comparison on a missing origin AS is false in a nested guard and in
+/// an `else if` guard alike, so neither branch decides the route.
 #[test]
-fn nested_guard_evaluates_only_under_its_enclosing_guard() {
+fn branch_guard_on_a_missing_operand_is_false() {
     let chain = compile_ok(
         "prefix-set ours { 10.0.0.0/8 le 32 }
          policy p {
@@ -10019,8 +10017,8 @@ fn nested_guard_evaluates_only_under_its_enclosing_guard() {
     let mut outside = med_lp_ctx(None, None);
     outside.prefix = Some(v4(192, 0, 2, 0, 24));
     let inside = med_lp_ctx(None, None);
-    // Outside the set, the else-if guard is reached and fails closed;
-    // inside it, the nested guard is.
+    // Outside the set the else-if guard is reached; inside it, the nested
+    // guard is.
     for ctx in [&outside, &inside] {
         let result = chain.evaluate(ctx);
         assert_eq!(result.action, PolicyAction::Deny);
@@ -10035,12 +10033,9 @@ fn nested_guard_evaluates_only_under_its_enclosing_guard() {
              }
          }",
     );
-    let result = chain.evaluate(&outside);
-    assert_eq!(
-        result.action,
-        PolicyAction::Permit,
-        "outside the set the nested guard never evaluates, so no eval error denies"
-    );
+    for ctx in [&outside, &inside] {
+        assert_eq!(chain.evaluate(ctx).action, PolicyAction::Permit);
+    }
 }
 
 fn nested_ifs(depth: usize) -> String {
@@ -16542,5 +16537,71 @@ fn an_empty_branch_keeps_its_else_from_running() {
     for (local_pref, expected) in [(200, PolicyAction::Permit), (199, PolicyAction::Deny)] {
         let ctx = med_lp_ctx(None, Some(local_pref));
         assert_eq!(chain.evaluate(&ctx).action, expected, "{local_pref}");
+    }
+}
+
+/// A computed comparison with a missing operand is false, so one ahead of
+/// the invalid check leaves an invalid route either rejected early or
+/// rejected by the check. One that can accept the route, or an action that
+/// can fail, keeps the posture unknown.
+#[test]
+fn posture_sees_past_a_computed_comparison() {
+    use crate::ir::{ValidationDimension, ValidationDisposition};
+
+    for (state, dimension) in [
+        ("route.rpki", ValidationDimension::Rpki),
+        ("route.aspa", ValidationDimension::Aspa),
+    ] {
+        let posture = |terms: &str| {
+            compile_ok(&format!("policy p {{ {terms} term rest {{ accept }} }}"))
+                .invalid_validation_disposition(dimension, &mut 0, 100_000)
+        };
+        let check = format!("term check {{ if {state} == invalid {{ reject }} }}");
+        for computed in [
+            "route.communities.len >= 100",
+            "route.origin-as >= 64512",
+            "route.med + 1 >= 10",
+        ] {
+            for guard in [
+                computed.to_string(),
+                format!("!({computed})"),
+                format!("{computed} && route.local-pref >= 200"),
+                format!("{computed} || route.local-pref >= 200"),
+            ] {
+                assert_eq!(
+                    posture(&format!("term first {{ if {guard} {{ reject }} }} {check}")),
+                    ValidationDisposition::Enforced,
+                    "{state}: reject if {guard}"
+                );
+                assert_eq!(
+                    posture(&format!("term first {{ if {guard} {{ accept }} }} {check}")),
+                    ValidationDisposition::Unknown,
+                    "{state}: accept if {guard}"
+                );
+            }
+            for (guard, expected) in [
+                (
+                    format!("{computed} || {state} == invalid"),
+                    ValidationDisposition::Enforced,
+                ),
+                (
+                    format!("{computed} && {state} == invalid"),
+                    ValidationDisposition::Unknown,
+                ),
+            ] {
+                assert_eq!(
+                    posture(&format!("term check {{ if {guard} {{ reject }} }}")),
+                    expected,
+                    "{state}: only check is {guard}"
+                );
+            }
+            assert_eq!(
+                posture(&format!(
+                    "term first {{ if {computed} {{ set med route.origin-as }} }} {check}"
+                )),
+                ValidationDisposition::Unknown,
+                "{state}: action can fail behind {computed}"
+            );
+        }
     }
 }
