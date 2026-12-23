@@ -3786,13 +3786,14 @@ fn install_panic_hook(directory: Arc<PinnedRuntimeStateDirectory>) {
                 &thread,
             )
         });
-        // Taken here, where the panicking frames are; empty unless enabled.
-        let backtrace = std::backtrace::Backtrace::capture();
-        let backtrace = if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
-            format!("stack backtrace:\n{backtrace}")
-        } else {
-            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
-                .to_string()
+        // `RUST_BACKTRACE` alone decides, as in the default hook.
+        // `Backtrace::capture` would let `RUST_LIB_BACKTRACE` override it.
+        let backtrace = || std::backtrace::Backtrace::force_capture();
+        let backtrace = match std::env::var_os("RUST_BACKTRACE") {
+            Some(style) if style == "full" => format!("stack backtrace:\n{:#}", backtrace()),
+            Some(style) if style != "0" => format!("stack backtrace:\n{}", backtrace()),
+            _ => "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+                .to_string(),
         };
         write_stderr(format!("\nthread '{thread}' {info}\n{backtrace}"));
         // Wait only briefly: the messages matter if this panic ends the
@@ -12784,17 +12785,23 @@ mod tests {
     const LAST_LINES_CHILD: &str = "RUSTBGPD_TEST_LAST_LINES_CHILD";
 
     /// The last log lines reach a healthy reader before `exit_after_logs`
-    /// ends the process and before a panic unwinds out of `main`. The process
-    /// must own stdout and end, so each case runs in a child.
+    /// ends the process and before a panic unwinds out of `main`, and the
+    /// panic message reaches stderr with the backtrace `RUST_BACKTRACE` asks
+    /// for. The process must own stdout and end, so each case runs in a child.
     #[test]
     fn the_last_log_lines_precede_an_exit_and_a_panic() {
         use std::io::{BufRead as _, Read as _};
+        use std::os::unix::fs::PermissionsExt as _;
 
         // More than a pipe holds.
         const LINES: usize = 5_000;
         const LAST_LINES_LOGGED: &str = "every line is logged";
         if let Ok(end) = std::env::var(LAST_LINES_CHILD) {
             init_logging(&[], true).unwrap();
+            let state = std::env::current_dir().unwrap();
+            install_panic_hook(Arc::new(
+                PinnedRuntimeStateDirectory::prepare(&state).unwrap(),
+            ));
             let panicked = std::panic::catch_unwind(|| {
                 let _flush_logs = FlushLogsOnDrop;
                 for line in 0..LINES {
@@ -12811,6 +12818,9 @@ mod tests {
             process::exit(101);
         }
         for (end, code) in [("exit", 7), ("panic", 101)] {
+            let state = tempfile::tempdir().unwrap();
+            // The daemon refuses a directory that others can write to.
+            std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -12818,14 +12828,19 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(LAST_LINES_CHILD, end)
+                .env("RUST_BACKTRACE", "full")
+                .env("RUST_LIB_BACKTRACE", "0")
                 .env_remove("RUST_LOG")
+                .current_dir(state.path())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
             // Read nothing until the child is about to end, so most lines are
             // still queued and only the wait at the exit can save them.
-            let logged = std::io::BufReader::new(child.stderr.take().unwrap())
+            let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+            let logged = stderr
+                .by_ref()
                 .lines()
                 .any(|line| line.unwrap() == LAST_LINES_LOGGED);
             let mut stdout = String::new();
@@ -12836,6 +12851,12 @@ mod tests {
             assert_eq!(stdout.matches("\"last lines\"").count(), LINES, "{end}");
             let last = format!("\"line\":{}", LINES - 1);
             assert!(stdout.lines().last().unwrap().contains(&last), "{end}");
+            let mut panic = String::new();
+            stderr.read_to_string(&mut panic).unwrap();
+            let backtrace = panic.split_once("the injected panic\nstack backtrace:\n");
+            // Only the full format has addresses.
+            let full = backtrace.is_some_and(|(_, frames)| frames.contains(" 0x"));
+            assert_eq!(full, end == "panic", "{panic}");
         }
     }
 
