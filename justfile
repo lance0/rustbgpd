@@ -114,6 +114,10 @@ check-fib-ownership:
 check-neighbor-run-state:
     bash formal/neighbor-run-state/check.sh
 
+# Check prefix-limit stops and countdowns through a config transaction in TLC.
+check-transaction-limits:
+    bash formal/neighbor-run-state/check-transaction-limits.sh
+
 # Check config transactions and commit-confirm recovery across crashes in TLC.
 check-config-transaction:
     bash formal/config-transaction/check.sh
