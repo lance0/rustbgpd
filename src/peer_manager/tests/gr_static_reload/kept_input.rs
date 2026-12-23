@@ -128,14 +128,16 @@ async fn the_same_reload_without_the_setting_is_refused() {
 
 /// The peer sent two routes that policy refuses, and a dataset change permits
 /// both. A limit leaves room for one, which must not fail the reload: the peer
-/// cannot send the other again.
+/// cannot send the other again. Nor does the change wait for the End-of-RIB of
+/// a peer that came back by graceful restart.
 #[tokio::test]
 async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
     use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Origin, PathAttribute};
     // Only what an accepted-prefix limit withholds is kept.
-    for (limit, listed) in [
-        ("max_prefixes_ipv4_unicast", 2),
-        ("max_prefixes_received_ipv4_unicast", 1),
+    for (limit, listed, restarted) in [
+        ("max_prefixes_ipv4_unicast", 2, false),
+        ("max_prefixes_ipv4_unicast", 2, true),
+        ("max_prefixes_received_ipv4_unicast", 1, false),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -170,7 +172,13 @@ async fn a_dataset_reload_past_a_blocking_limit_is_applied() {
             let config = PeerManager::peer_manager_config_from_resolved(resolved, false);
             mgr.add_peer(config, false).await.unwrap();
         }
-        let (mut source, _) = establish_source_with(&mut mgr, graceful_open(SOURCE_ASN)).await;
+        let mut open = graceful_open(SOURCE_ASN);
+        for capability in &mut open.capabilities {
+            if let Capability::GracefulRestart { restart_state, .. } = capability {
+                *restart_state = restarted;
+            }
+        }
+        let (mut source, _) = establish_source_with(&mut mgr, open).await;
         let session = mgr.peers[&key(SOURCE)].session_id();
         let routes = [100, 101].map(|subnet| Ipv4NlriEntry {
             path_id: 0,
