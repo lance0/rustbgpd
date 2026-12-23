@@ -232,6 +232,11 @@ bearer-token request failed authentication before tier details were disclosed.
 Tier-mode denials use `result="principal_unmapped"` when the authenticated
 principal has no role entry and `result="role_tier_denied"` when the principal's
 role is below the method tier.
+
+For dispatched calls, [gRPC metrics by method](operations.md#grpc-calls-by-method)
+track time to response headers and the number of calls in flight. A streaming
+RPC stays in flight after headers, until the response body ends or is dropped.
+
 Credential-bearing request summaries are masked before entering `grpc_authz`
 logs; `DiffRuntimeConfigRequest.candidate_toml`,
 `PlanConfigTransactionRequest.candidate_toml`, and
