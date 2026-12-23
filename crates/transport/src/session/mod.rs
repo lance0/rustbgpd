@@ -1029,20 +1029,27 @@ impl PathReceiveAdmission {
         session: &PeerSession,
         prefix: Prefix,
         path_id: u32,
-        retaining: bool,
+        accepted: bool,
     ) -> bool {
+        let retaining = accepted || session.tracks_received(prefix);
         if !retaining || !session.receives_add_path_for_prefix(prefix) {
             return true;
         }
         let identity = (prefix, path_id);
-        if session.known_paths.contains(&identity)
-            || session.rejected_paths.contains(&identity)
-            || self.reserved.contains(&identity)
-        {
+        if session.known_paths.contains(&identity) || self.reserved.contains(&identity) {
             return true;
         }
-        let count =
-            session.counted_paths(prefix) + self.reserved_counts.get(&prefix).copied().unwrap_or(0);
+        let mut count = session.counted_paths(prefix);
+        if session.rejected_paths.contains(&identity) {
+            // Counted already. Routes kept from before a received-prefix limit
+            // can be more than the path limit, which then holds for those that
+            // import policy accepts.
+            if !accepted || count <= usize::from(session.path_cap()) {
+                return true;
+            }
+            count = session.accepted_paths(prefix);
+        }
+        count += self.reserved_counts.get(&prefix).copied().unwrap_or(0);
         if let Some(action) = session.path_cap_action(count) {
             self.exceeded.push(ExceededPath {
                 family: (prefix_afi(prefix), Safi::Unicast),
@@ -1497,6 +1504,13 @@ impl PeerSession {
                 || self.counted_paths(prefix) + announced <= bound
         };
         (!prefixes.all(fits)).then(PathReceiveAdmission::default)
+    }
+
+    fn accepted_paths(&self, prefix: Prefix) -> usize {
+        self.known_prefix_refcounts
+            .get(&prefix)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Paths of `prefix` that take up its Add-Path receive limit.
@@ -2101,10 +2115,21 @@ impl PeerSession {
         }
     }
 
-    /// The action changed to `"shutdown"`, without another import policy. That
-    /// also covers the paths over the path limit that the one before let in or
-    /// kept waiting, once a replay in progress is done.
-    async fn enforce_path_limit_now(&mut self) {
+    /// The action changed to `"shutdown"`, or kept routes count as received now.
+    /// That also covers the paths over the path limit that were let in or kept
+    /// waiting before, once a replay in progress is done. An import policy that
+    /// came along can still refuse some, which helps only where refused paths
+    /// do not count.
+    async fn enforce_path_limit_now(&mut self, with_policy: bool) {
+        if with_policy {
+            let excess = self.path_limit_excess(|family| match family {
+                (Afi::Ipv4, Safi::Unicast) => self.config.max_prefixes_received_ipv4.is_none(),
+                (Afi::Ipv6, Safi::Unicast) => self.config.max_prefixes_received_ipv6.is_none(),
+                _ => true,
+            });
+            self.shutdown_over_path_limit(excess).await;
+            return;
+        }
         if self.over_path_limit(false).is_none() {
             return;
         }
@@ -2116,8 +2141,13 @@ impl PeerSession {
     }
 
     async fn enforce_path_limit(&mut self, awaits_peer: bool) {
+        let excess = self.over_path_limit(awaits_peer);
+        self.shutdown_over_path_limit(excess).await;
+    }
+
+    async fn shutdown_over_path_limit(&mut self, excess: Option<(usize, (Afi, Safi))>) {
         if let (bound, MaxPrefixAction::Shutdown) = self.path_receive_limit()
-            && let Some((count, family)) = self.over_path_limit(awaits_peer)
+            && let Some((count, family)) = excess
         {
             self.shutdown_for_prefix_violation(MaxPrefixViolation {
                 count,
@@ -2131,9 +2161,16 @@ impl PeerSession {
     }
 
     /// Paths and family of a prefix over the path limit: it has too many, or
-    /// is full while a further one is kept.
+    /// is full while a further one is kept. `awaits_peer` leaves out families
+    /// the peer has yet to send again for a new import policy.
     fn over_path_limit(&self, awaits_peer: bool) -> Option<(usize, (Afi, Safi))> {
-        self.path_limit_excess(awaits_peer).or_else(|| {
+        self.path_limit_excess(|family| {
+            awaits_peer
+                && self
+                    .gr_retained_connection
+                    .import_replay_owed(|owed| owed == family)
+        })
+        .or_else(|| {
             let afi = self.capped_family()?;
             let count = usize::from(self.path_receive_limit().0) + 1;
             Some((count, (afi, Safi::Unicast)))
@@ -2433,19 +2470,7 @@ impl PeerSession {
                 rustbgpd_wire::family_label(path.family.0, path.family.1).unwrap_or("unknown");
             self.metrics
                 .record_add_path_receive_limit_attempt(&self.peer_label, family, action);
-            if !self.path_receive_limit_logged[index] {
-                self.path_receive_limit_logged[index] = true;
-                warn!(
-                    peer = %self.peer_label,
-                    family,
-                    key = %path.key,
-                    path_id = path.path_id,
-                    count = path.count,
-                    bound,
-                    action,
-                    "Add-Path receive limit exceeded"
-                );
-            }
+            self.log_path_receive_limit(index, &path.key, path.path_id, path.count, action);
             first.get_or_insert((path.count, path.family));
         }
         let Some((count, family)) = first else {
@@ -2462,6 +2487,46 @@ impl PeerSession {
             path_limit: true,
         })
         .await
+    }
+
+    /// Counting a kept path can take its prefix over the path limit.
+    fn log_counted_excess(&mut self, prefix: Prefix, path_id: u32) {
+        let (bound, action) = self.path_receive_limit();
+        let count = self.counted_paths(prefix);
+        let family = (prefix_afi(prefix), Safi::Unicast);
+        if count > usize::from(bound)
+            && let Some(index) = PATH_CAP_FAMILIES.iter().position(|&known| known == family)
+        {
+            let key = PathCapKey::Prefix(prefix);
+            self.log_path_receive_limit(index, &key, path_id, count, action.as_str());
+        }
+    }
+
+    /// Log a prefix over the path limit, once per family and session. A session
+    /// without one is not searched for them (`path_limit_excess`).
+    fn log_path_receive_limit(
+        &mut self,
+        index: usize,
+        key: &PathCapKey,
+        path_id: u32,
+        count: usize,
+        action: &str,
+    ) {
+        if std::mem::replace(&mut self.path_receive_limit_logged[index], true) {
+            return;
+        }
+        let (bound, _) = self.path_receive_limit();
+        let (afi, safi) = PATH_CAP_FAMILIES[index];
+        warn!(
+            peer = %self.peer_label,
+            family = rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
+            %key,
+            path_id,
+            count,
+            bound,
+            action,
+            "Add-Path receive limit exceeded"
+        );
     }
 
     fn receives_add_path_for_family(&self, family: (Afi, Safi)) -> bool {
@@ -2616,6 +2681,11 @@ impl PeerSession {
             return false;
         }
         self.refresh_accounting_replay_rejected(prefix, path_id);
+        self.count_rejected_path(prefix, path_id);
+        true
+    }
+
+    fn count_rejected_path(&mut self, prefix: Prefix, path_id: u32) {
         if !self.receives_add_path_for_prefix(prefix) {
             if self.rejected_plain_prefixes.insert(prefix) {
                 self.count_rejected_only(prefix, true);
@@ -2627,7 +2697,6 @@ impl PeerSession {
                 self.count_rejected_only(prefix, true);
             }
         }
-        true
     }
 
     /// Retire one rejected unicast identity: the peer withdrew it, this
@@ -2687,6 +2756,9 @@ impl PeerSession {
             Afi::Ipv4 => self.rejected_only_v4 = 0,
             _ => self.rejected_only_v6 = 0,
         }
+        // An open refresh has none to end either. A limit added before its end
+        // starts from the kept routes.
+        self.refresh_accounting_forget_rejected(afi);
     }
 
     fn remember_known_path(&mut self, prefix: Prefix, path_id: u32) -> bool {

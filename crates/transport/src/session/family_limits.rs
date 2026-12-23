@@ -273,9 +273,11 @@ impl PeerSession {
 
     /// Paths and family of a key that holds more path IDs than the path limit,
     /// let in while the action was `"warning"`. Each of those was logged, so a
-    /// session without one is not walked. `awaits_peer` leaves out families
-    /// the peer has yet to send again for a new import policy.
-    pub(super) fn path_limit_excess(&self, awaits_peer: bool) -> Option<(usize, (Afi, Safi))> {
+    /// session without one is not walked, nor are the families that `skip` names.
+    pub(super) fn path_limit_excess(
+        &self,
+        skip: impl Fn((Afi, Safi)) -> bool,
+    ) -> Option<(usize, (Afi, Safi))> {
         if !self.path_receive_limit_logged.contains(&true) {
             return None;
         }
@@ -300,13 +302,10 @@ impl PeerSession {
             .paths
             .iter()
             .map(|(&prefix, &paths)| (paths, (prefix_afi(prefix), Safi::LabeledUnicast)));
-        unicast.chain(vpn).chain(labeled).find(|&(paths, family)| {
-            paths > bound
-                && !(awaits_peer
-                    && self
-                        .gr_retained_connection
-                        .import_replay_owed(|owed| owed == family))
-        })
+        unicast
+            .chain(vpn)
+            .chain(labeled)
+            .find(|&(paths, family)| paths > bound && !skip(family))
     }
 
     /// Withhold net-new VPN Add-Path IDs past the per-key receive cap

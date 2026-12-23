@@ -1149,7 +1149,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes`         | u32      | no       | --      | Maximum prefixes accepted from the peer, all families together. Crossing it applies `max_prefix_action`: `shutdown` (default) tears the session down with Cease/1 and latches it off until explicit enable, unless `max_prefix_restart_seconds` is set; `warning` logs and keeps accepting. `block` applies only to the per-family bounds and is rejected while this is set |
 | `max_prefixes_ipv4_unicast`    | u32      | no       | --      | Maximum unique IPv4-unicast prefixes accepted (after import policy) before `max_prefix_action` applies; under the default `shutdown`, a latched teardown. Without Notification GR, Cease/1 carries RFC 4486 AFI/SAFI/bound data; with the N-bit, RFC 8538 Cease/9 encapsulates that complete Cease/1. Enforced independently of `max_prefixes` — each configured bound applies to its own count, the aggregate stays a global backstop (ADR-0108) |
 | `max_prefixes_ipv6_unicast`    | u32      | no       | --      | IPv6-unicast sibling of `max_prefixes_ipv4_unicast` (ADR-0108) |
-| `max_prefixes_received_ipv4_unicast` | u32 | no      | --      | Maximum unique IPv4-unicast prefixes the peer may announce, counted **before** import policy: every prefix the peer currently announces counts once whether policy accepts or rejects it, Add-Path identities share one slot, and an explicit withdrawal or an enhanced-route-refresh sweep releases it. Same latched Cease/1 teardown, RFC 4486 data, Notification GR encapsulation, and `max_prefix_restart_seconds` contract as `max_prefixes_ipv4_unicast`, enforced independently of it. Rejected identities are tracked only while this bound is set; enabling it on an Established session requests a route refresh so the peer's existing rejections are recounted. Inherits from the peer group when omitted; a neighbor value overrides the group value (ADR-0108 amendment) |
+| `max_prefixes_received_ipv4_unicast` | u32 | no      | --      | Maximum unique IPv4-unicast prefixes the peer may announce, counted **before** import policy: every prefix the peer currently announces counts once whether policy accepts or rejects it, Add-Path identities share one slot, and an explicit withdrawal or an enhanced-route-refresh sweep releases it. Same latched Cease/1 teardown, RFC 4486 data, Notification GR encapsulation, and `max_prefix_restart_seconds` contract as `max_prefixes_ipv4_unicast`, enforced independently of it. Rejected identities are tracked only while this bound is set; enabling it on an Established session requests a route refresh so the peer's existing rejections are recounted; rejected routes kept by `retain_pre_policy` or `[rpki] local_revalidation` count at once, so with `"shutdown"` a bound below that count closes the session at the change. Inherits from the peer group when omitted; a neighbor value overrides the group value (ADR-0108 amendment) |
 | `max_prefixes_received_ipv6_unicast` | u32 | no      | --      | IPv6-unicast sibling of `max_prefixes_received_ipv4_unicast`; inherits from the peer group when omitted and may be overridden per neighbor |
 | `max_prefixes_l3vpn_ipv4_unicast` | u32 | no | -- | Maximum unique accepted VPN-IPv4 routes (RD + prefix) from the peer, counted after import policy like `max_prefixes_ipv4_unicast`: Add-Path paths of one route share a slot, withdrawals and enhanced-route-refresh sweeps release it, and a session reset clears it. Applies `max_prefix_action`: `shutdown` sends Cease/1 with RFC 4486 AFI/SAFI/bound data (RFC 8538 Cease/9 encapsulation under Notification GR) and latches the peer; `block` withholds net-new routes of this family only; `warning` reports. Enforced independently of `max_prefixes` and every other family bound, so a leak in one family never consumes another family's budget. Inherits from the peer group when omitted; a neighbor value overrides it |
 | `max_prefixes_l3vpn_ipv6_unicast` | u32 | no | -- | VPN-IPv6 (AFI 2/SAFI 128) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
@@ -1239,7 +1239,9 @@ an already-indefinite latch, or editing it after a `Start` delivery failure
 consumed its one chance, does not retroactively arm another attempt. A change
 that replaces the session (a runtime neighbor change or a reload) cancels an
 armed countdown and leaves the peer latched until an explicit enable; a
-rolled-back change puts the countdown back with its original deadline. If a
+rolled-back change puts the countdown back with its original deadline. An
+[interface-only neighbor](#interface-only-neighbors) keeps its countdown when
+such a change binds it again. If a
 commit-confirm transaction had canceled it, the abort or expiry starts a new one
 ([exceptions](reload-matrix.md#inbound-limits-and-import-policy)). Clearing
 [`admin_down`](#administrative-down-admin_down) does not release the latch.
@@ -1751,7 +1753,12 @@ families = ["ipv4_unicast", "ipv6_unicast"]
   configuration loads. An operator disable and a max-prefix shutdown belong
   to the neighbor, not to one learned address: they stay in force across
   carrier loss, interface recreation and a change of address, until the
-  restart hold-down expires or the neighbor is enabled.
+  restart hold-down expires or the neighbor is enabled. A hold-down that
+  expires while no address is bound starts the neighbor at its next address;
+  until then a change of `max_prefix_restart_seconds` or `admin_down` still
+  moves or cancels it. While no address is bound, setting `admin_down` and
+  clearing it again keeps an operator disable, which it would end on a bound
+  neighbor.
 - **One per interface.** Each interface has at most one interface-only
   neighbor, and none if it already has a static link-local neighbor.
 - **BFD.** Single-hop BFD (`bfd = { profile = "..." }`, own or inherited) runs
@@ -2564,6 +2571,16 @@ Dynamic peers:
   [`[global]`](#global))
 - count against `global.dynamic_neighbor_limit`, including idle peers kept
   for graceful restart retention
+- give way to a static neighbor at the same address. When a reload or a config
+  transaction adds one, or a rollback puts one back, the dynamic session ends,
+  its routes go, and the static neighbor starts with its own settings. A runtime
+  graceful-shutdown drain on the dynamic peer carries over. It belongs to that
+  session, so undoing the change does not drain the router's next dynamic peer.
+  A dynamic peer that an operator disabled gives way only to a rollback, and the
+  static neighbor is then disabled too. A new static neighbor there is refused:
+  enable the dynamic peer first.
+  `AddNeighbor` refuses the address with `ALREADY_EXISTS` while the dynamic peer
+  is connected
 
 | Field         | Type   | Required | Default | Description |
 |---------------|--------|----------|---------|-------------|
@@ -3268,7 +3285,8 @@ its routes again, the new policy may refuse some of them. A path that `"block"`
 withheld and `retain_pre_policy` keeps is evaluated with the new policy first,
 and closes the session if its prefix still has no room. For paths that
 `"warning"` let in, the session closes only when the peer announces a further
-path ID over the cap.
+path ID over the cap. With a received-prefix limit, refused paths count too, so
+a new policy does not delay the close.
 
 Selection cost per UPDATE. Each UPDATE that touches an Add-Path key
 re-selects that key, and the RIB actor handles one message at a time. Figures
@@ -3554,7 +3572,7 @@ Refresh.
 **When the kept routes are complete.** A family that is not complete is never
 used in place of the peer: a policy change asks for a route refresh as it does
 without the setting, and a peer that cannot do one refuses the change. There
-are two exceptions:
+are three exceptions:
 
 - A family that lacks only routes a received-prefix limit withheld. All its
   accepted routes are kept, so changes of RPKI or ASPA data still run over
@@ -3566,10 +3584,17 @@ are two exceptions:
   [`[rpki] local_revalidation`](#local-re-evaluation-rfc-9324) already covers.
   Changes of RPKI or ASPA data still run over what that setting kept. Policy
   and dataset changes wait until the family is complete.
+- A peer that came back by graceful restart and has yet to send its
+  End-of-RIB. The daemon also holds routes from before the restart, which a new
+  import policy cannot run over. Changes of a dataset or of RPKI or ASPA data
+  run at once over the routes the peer has sent since. If it was already asked
+  to send its routes again for a new policy, it is asked for the data change
+  too. The older routes stay as they are until End-of-RIB or the restart timer.
 
 | Situation | Complete again |
 |---|---|
 | The setting is on when the session starts | From the start |
+| The same, and the peer came back by graceful restart | When its End-of-RIB for the family arrives |
 | Turned on for a connected peer with enhanced route refresh (RFC 7313) | When the route refresh that the daemon requests by itself has ended |
 | Turned on for a connected peer without it | After the session resets |
 | The peer's own refresh is running | When it ends |
@@ -3587,8 +3612,18 @@ family stays complete. When a prefix leaves or the limit goes up, the session
 evaluates as many withheld prefixes again as there is room for, without asking
 the peer. A path beyond `add_path.receive_max` is kept in the same way, and
 evaluated again when its prefix has room. The received-prefix limit bounds the
-kept routes too, so a route it withholds is not kept. With that limit, rejected
-paths also count toward `receive_max`, and a path beyond it is not kept either.
+kept routes too, so a new route it withholds is not kept. With that limit,
+rejected paths also count toward `receive_max`, and a new path beyond it is not
+kept either. Routes kept from before the limit was added or lowered stay, also
+if they are more than it allows. They count as received, and new prefixes are
+withheld until the count is below the limit. If a prefix has more kept paths
+than `receive_max` then, that many of them can be accepted, and it gets no new
+path until enough have left. A reload that adds such a limit and is rolled back
+therefore loses none of them, only routes the peer sent for the first time in
+between. With `"shutdown"`, adding a received-prefix limit below the count
+closes the session at the change, with or without Route Refresh. So does a
+prefix with more kept paths than `receive_max`. An import policy changed by the
+same edit does not help, as refused paths count too.
 
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
@@ -3621,8 +3656,12 @@ withheld routes count like accepted ones. A family keeps at most as many routes
 as its received-prefix limit, or 2,097,152 without one (about 420 MiB). With
 Add-Path receive the bound counts paths: it is the received-prefix limit times
 `add_path.receive_max`, or without a `receive_max` the larger of the
-received-prefix limit and 2,097,152. A new route above the bound drops all kept
-routes of the family, a warning is logged and the session goes on without them.
+received-prefix limit and 2,097,152. Routes kept from before that limit was
+added or lowered can be more; they stay. Under `max_prefix_action = "block"` the
+limits withhold new routes beyond the bound; only a family with 2,097,152 kept
+routes or more can still exceed it. Otherwise a new route above the bound drops
+all kept routes of the family, a warning is logged and the session goes on
+without them.
 If a re-evaluation of them had not finished, the daemon requests a route
 refresh instead, and resets the session of a peer that cannot do one: its
 remaining routes would otherwise stay as the previous policy left them.
@@ -4405,15 +4444,18 @@ local_revalidation = true
 |-------|------|:--------:|:-------:|-------------|
 | `local_revalidation` | bool | no | `false` | Re-evaluate VRP and ASPA changes from locally retained input instead of asking peers for inbound Route Refresh |
 
-With `local_revalidation = true`, every session whose import policy matches
-RPKI or ASPA state keeps the pre-policy IPv4/IPv6 unicast input it received:
-each accepted route, and each rejected route that a different validation
-outcome would have admitted. A reject that holds for every validation outcome
-(a bogon, an IRR mismatch) is not kept. A changed VRP snapshot re-runs import
-policy for the retained routes covered by the changed VRPs; a changed ASPA
-snapshot does the same for routes whose `AS_PATH` contains a changed customer
-ASN. Newly admitted routes enter the RIB and newly rejected ones are withdrawn
-through the ordinary inbound path, and no ROUTE-REFRESH is sent.
+With `local_revalidation = true`, every session whose import policy matches RPKI
+or ASPA state keeps the pre-policy IPv4/IPv6 unicast input it received: each
+accepted route, and each rejected route that a different validation outcome
+would have admitted. A reject that holds for every validation outcome (a bogon,
+an IRR mismatch) is not kept. The kept rejected routes count as received as soon
+as a received-prefix limit is added, as described for
+[`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy). A changed VRP
+snapshot re-runs import policy for the retained routes covered by the changed
+VRPs; a changed ASPA snapshot does the same for routes whose `AS_PATH` contains
+a changed customer ASN. Newly admitted routes enter the RIB and newly rejected
+ones are withdrawn through the ordinary inbound path, and no ROUTE-REFRESH is
+sent.
 
 Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
 as they do under

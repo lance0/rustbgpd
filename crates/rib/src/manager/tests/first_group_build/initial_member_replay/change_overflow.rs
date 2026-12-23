@@ -801,6 +801,127 @@ async fn outbound_prefix_limit_mid_replay_drains_singly_and_resumes_batching() {
     assert!(!manager.initial_member_replay_has_ordered_change(peer));
 }
 
+/// Drain a grouped member's held first table and every follow-up change,
+/// limit recovery or resync, folding the envelopes into its inventory.
+fn settle_paged(
+    manager: &mut RibManager,
+    peer: PeerId,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    state: &mut Inventory,
+) -> usize {
+    let mut markers = 0;
+    for _ in 0..20_000 {
+        while let Ok(update) = rx.try_recv() {
+            let update = delivered(update);
+            for &(withdrawn, _) in update.unicast_withdrawals() {
+                assert!(
+                    state.remove(&withdrawn).is_some(),
+                    "withdrew unsent route {withdrawn}"
+                );
+            }
+            for row in update.announce.iter() {
+                state.insert(row.prefix, (row.peer, row.local_pref()));
+            }
+            markers += usize::from(update.end_of_rib.contains(&FAMILY));
+        }
+        let pending = !manager.pending_initial_registrations.is_empty()
+            || manager.first_group_build.is_some()
+            || manager.is_initial_member_replay(peer)
+            || manager.outbound_limit_recovery_pending()
+            || !manager.dirty_peers.is_empty()
+            || manager.resync_tick_pending();
+        if !pending {
+            return markers;
+        }
+        if manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        manager.wake_initial_member_replay();
+        manager.service_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        if manager.outbound_limit_recovery_pending() {
+            manager.drain_outbound_limit_recovery();
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+    panic!("paged replay did not settle");
+}
+
+// A limit that fills the first page leaves later pages withheld while
+// withdrawals still remove admitted prefixes and better paths replace them.
+// The member's final table, listing and usage agree on the capped set.
+#[test]
+fn paged_member_limit_applies_withdrawals_and_replacements() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let (mut manager, _tx, mut expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 64, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let mut state: Inventory = first
+        .announce
+        .iter()
+        .map(|row| (row.prefix, (row.peer, row.local_pref())))
+        .collect();
+    let cap = u32::try_from(first.announce.len()).unwrap();
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(peer, Some(cap), None)], &[]),
+    )
+    .expect("the first page fits the limit");
+    apply(&mut manager, 1, true).expect("the limit applies mid-replay");
+    let advertised: Vec<Prefix> = first.announce.iter().map(|row| row.prefix).collect();
+    let withheld = *expected
+        .keys()
+        .find(|prefix| !advertised.contains(prefix))
+        .expect("a later page is withheld");
+    let (withdrawn, upgraded, worsened) = (advertised[0], advertised[1], advertised[2]);
+    expected.remove(&withdrawn);
+    expected.remove(&withheld);
+    expected.insert(upgraded, (peer_v4(OTHER), 200));
+    publish_routes(&mut manager, SOURCE, Vec::new(), vec![withdrawn, withheld]);
+    publish_routes(
+        &mut manager,
+        OTHER,
+        vec![route(upgraded, OTHER, 200), route(worsened, OTHER, 50)],
+        Vec::new(),
+    );
+    drop(first);
+    assert_eq!(settle_paged(&mut manager, peer, &mut rx, &mut state), 1);
+    assert_eq!(state.len(), usize::try_from(cap).unwrap());
+    for (prefix, row) in &state {
+        assert_eq!(expected.get(prefix), Some(row), "{prefix}");
+    }
+    assert!(!state.contains_key(&withdrawn));
+    assert!(!state.contains_key(&withheld));
+    assert_eq!(state.get(&upgraded), Some(&(peer_v4(OTHER), 200)));
+    assert_eq!(state.get(&worsened), Some(&(peer_v4(SOURCE), 100)));
+    let row = manager
+        .outbound_prefix_limit_rows(peer)
+        .into_iter()
+        .find(|row| row.family == "ipv4_unicast")
+        .expect("the limited member reports its IPv4 row");
+    assert_eq!((row.usage, row.limit), (u64::from(cap), Some(cap)));
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_query_routes_page_versioned(
+        RouteQueryScope::Advertised { peer },
+        None,
+        None,
+        None,
+        10_000,
+        reply,
+    );
+    let page = response.try_recv().unwrap().unwrap();
+    assert!(!page.has_more);
+    let listed: BTreeMap<Prefix, (PeerId, u32)> = page
+        .routes
+        .iter()
+        .map(|route| (route.prefix, (route.peer, route.local_pref())))
+        .collect();
+    assert_eq!(listed, state);
+}
+
 // Because a batched turn empties 1,024 queued withdrawals in one turn, three
 // subsequent versions of another key fit in the ordered log and emit in order
 // (where single-entry draining would have coalesced the later versions into

@@ -537,6 +537,13 @@ daemon to boot-revert. Session churn is not one of the causes: abort and timer
 rollback restore the recorded pre-commit snapshot without checking a runtime
 snapshot token, so peers flapping, dynamic peers arriving or expiring, or an
 operator disabling a neighbor inside the window cannot make the rollback fail.
+A dynamic peer connected at the address of a static neighbor that the rollback
+puts back is disconnected, its routes go, and the static neighbor takes over,
+disabled or drained if the operator had set that on the dynamic peer. Such a
+disable also ends a restart countdown saved when the neighbor was deleted.
+If the rollback replaces a disabled dynamic peer and then fails on another
+neighbor, its router can reconnect enabled until you retry the abort; the retry
+puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and resets each Established session whose
@@ -553,14 +560,23 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
-Abort and timer rollback restore configuration, not runtime state. A neighbor
-the transaction deleted comes back as the pre-commit snapshot configures it: a
-runtime `rbgp neighbor <addr> disable`, a graceful-shutdown drain and a
-max-prefix or session-crash latch it had before the delete are gone, so it
-starts a session. Set `admin_down = true` on a neighbor that must stay down:
-that setting is part of the snapshot and survives the abort. A neighbor the
-transaction only changed keeps its runtime enable or disable, unless the
-change was to `admin_down` itself.
+A neighbor the transaction deleted comes back from an abort or timer rollback
+with the runtime state it had when it was deleted: a runtime
+`rbgp neighbor <addr> disable` or `enable`, a graceful-shutdown drain, and a
+max-prefix or session-crash latch. A disabled or latched neighbor starts no
+session, and a running `max_prefix_restart_seconds` countdown goes on as if the
+neighbor had not been deleted. While the neighbor is deleted, `enable` and
+`disable` report that it does not exist, but `rbgp gshut --all` still sets or
+clears its drain. Confirming the transaction discards this state, and so does a
+restart: the boot revert starts the neighbor as the snapshot configures it, so
+set `admin_down = true` on a neighbor that must stay down across a restart.
+
+A neighbor the transaction only changed keeps its runtime enable or disable. If
+the change was to `admin_down` itself, the abort or timer rollback restores that
+setting: a neighbor restored to `admin_down = true` is disabled, even if an
+operator had enabled it, and one whose `admin_down` is taken back is enabled
+again, unless an operator had disabled it before the transaction or did so
+since.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
@@ -791,8 +807,10 @@ whenever they are present, even unchanged. External-input no-ops still return
 remains safe and committable because it stages only the FIB table set.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
-example `hold_time`, `max_prefixes`, policy-chain refs, or ORF receive), run
-`config plan`, then apply with the returned token. The transaction stages the
+example `hold_time`, `max_prefixes`, or ORF receive), run
+`config plan`, then apply with the returned token. A change of a neighbor's own
+import or export chain is refused in a transaction: use SIGHUP, or change the
+policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched; it then reconfigures that peer using the
 same delete/re-add semantics as SIGHUP and rolls back if apply or publication
@@ -816,7 +834,9 @@ Peer-group/session reshape transactions can also rebuild affected sessions
 static neighbors are reconfigured in place with captured prior peer configs and
 rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
-re-accept under the committed config on reconnect (ADR-0086). Mixed-family
+re-accept under the committed config on reconnect (ADR-0086). Until a
+transaction is published, the daemon drops connections that would create a new
+dynamic peer; the peer connects again later. Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
 effective impact, and unsupported sections are rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor

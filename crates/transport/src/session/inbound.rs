@@ -2638,9 +2638,8 @@ impl PeerSession {
         let mut path_admission =
             self.path_receive_admission(rejected_unicast.iter().map(|&(prefix, _)| prefix));
         if let Some(admission) = path_admission.as_mut() {
-            rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
         }
         let withheld =
             self.withdraw_rejected_unicast(&mut loop_withdrawn, rejected_unicast.iter().copied());
@@ -4828,15 +4827,12 @@ impl PeerSession {
                 .chain(announced.iter().map(|route| route.prefix)),
         );
         if let Some(admission) = path_admission.as_mut() {
-            otc_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            ownership_rejected_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
-            denied_unicast.retain(|&(prefix, path_id)| {
-                admission.permits(self, prefix, path_id, self.tracks_received(prefix))
-            });
+            otc_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            ownership_rejected_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
+            denied_unicast
+                .retain(|&(prefix, path_id)| admission.permits(self, prefix, path_id, false));
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
             rejected_retained
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
@@ -4974,7 +4970,7 @@ impl PeerSession {
                     super::PathCapKey::Prefix(prefix) => Some((prefix, path.path_id)),
                     super::PathCapKey::Vpn(_) => None,
                 })
-                .filter(|&(prefix, _)| self.keeps_capped(prefix))
+                .filter(|&key| self.keeps_capped(key))
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
@@ -5134,7 +5130,7 @@ impl PeerSession {
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
         if !exceeded_paths.is_empty() && self.capped_during_replay() {
             exceeded_paths.retain(|path| match path.key {
-                super::PathCapKey::Prefix(prefix) => !self.keeps_capped(prefix),
+                super::PathCapKey::Prefix(prefix) => !self.keeps_capped((prefix, path.path_id)),
                 super::PathCapKey::Vpn(_) => true,
             });
         }

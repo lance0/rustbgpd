@@ -2498,3 +2498,123 @@ async fn a_second_edit_during_the_walk_is_corrected_at_once_and_then_settles() {
     while m.advance_validation_walk() {}
     assert_eq!(m.next_conditional_advertisement_deadline(), None);
 }
+
+fn refresh(manager: &mut RibManager) {
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer: ip(TARGET),
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        queued: Arc::default(),
+    });
+}
+
+fn settle_refresh(manager: &mut RibManager) {
+    for _ in 0..8 {
+        resync(manager);
+        if !manager.deferred_refresh_pending() {
+            return;
+        }
+        manager.retry_deferred_refreshes(std::time::Instant::now());
+    }
+    assert!(!manager.deferred_refresh_pending());
+}
+
+/// A local route can be the watched condition or the controlled prefix. The
+/// gate re-evaluates it across export-policy edits, refreshes and deletion.
+#[tokio::test(start_paused = true)]
+async fn local_watch_and_controlled_routes_follow_the_gate() {
+    for when in [
+        ConditionalAdvertiseIf::Present,
+        ConditionalAdvertiseIf::Absent,
+    ] {
+        let mut set = definition(prefix_predicate(), when);
+        set.condition_policy = Some(tagged_predicate());
+        let mut manager = manager_with(install_set(set, &[TARGET]));
+        let mut rx = peer_up_with_policy(
+            &mut manager,
+            TARGET,
+            Shape::default(),
+            Some(deny_prefixes_chain(&[v4(condition())])),
+        );
+        inject_local(&mut manager, local_route(v4(controlled()), 120));
+        elapse(&mut manager, SETTLE).await;
+        assert_eq!(
+            has(&manager, TARGET, controlled()),
+            when == ConditionalAdvertiseIf::Absent,
+            "{when:?} initial"
+        );
+        let _ = drain(&mut rx);
+
+        let mut watched = local_route(v4(condition()), 50);
+        AttrSet::edit(&mut watched.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![TAG]));
+        });
+        inject_local(&mut manager, watched);
+        elapse(&mut manager, SETTLE).await;
+        assert_eq!(
+            has(&manager, TARGET, controlled()),
+            when == ConditionalAdvertiseIf::Present,
+            "{when:?} watched"
+        );
+        let _ = drain(&mut rx);
+
+        inject_local(&mut manager, local_route(v4(controlled()), 210));
+        resync(&mut manager);
+        assert_eq!(
+            has(&manager, TARGET, controlled()),
+            when == ConditionalAdvertiseIf::Present,
+            "{when:?} update"
+        );
+        let _ = drain(&mut rx);
+
+        refresh(&mut manager);
+        settle_refresh(&mut manager);
+        let refreshed = drain(&mut rx);
+        assert_eq!(
+            refreshed.announced.contains(&(v4(controlled()), 0)),
+            when == ConditionalAdvertiseIf::Present,
+            "{when:?} refresh"
+        );
+
+        manager
+            .replace_peer_export_policy_synchronously(
+                ip(TARGET),
+                Some(deny_prefixes_chain(&[v4(controlled())])),
+            )
+            .unwrap();
+        resync(&mut manager);
+        assert!(!has(&manager, TARGET, controlled()), "{when:?} denied");
+        let _ = drain(&mut rx);
+
+        manager
+            .replace_peer_export_policy_synchronously(
+                ip(TARGET),
+                Some(deny_prefixes_chain(&[v4(condition())])),
+            )
+            .unwrap();
+        resync(&mut manager);
+        assert_eq!(
+            has(&manager, TARGET, controlled()),
+            when == ConditionalAdvertiseIf::Present,
+            "{when:?} restored"
+        );
+        let _ = drain(&mut rx);
+
+        withdraw_local(&mut manager, v4(condition()));
+        elapse(&mut manager, SETTLE).await;
+        assert_eq!(
+            has(&manager, TARGET, controlled()),
+            when == ConditionalAdvertiseIf::Absent,
+            "{when:?} watch removed"
+        );
+        let _ = drain(&mut rx);
+
+        withdraw_local(&mut manager, v4(controlled()));
+        resync(&mut manager);
+        assert!(
+            !has(&manager, TARGET, controlled()),
+            "{when:?} controlled removed"
+        );
+    }
+}

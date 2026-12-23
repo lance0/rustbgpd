@@ -401,7 +401,8 @@ A refused configuration transaction, a commit-confirm abort or a timeout
 can restore a different session. After a successful rollback, rustbgpd
 also requests a restart for a neighbor stopped by the trial limit if the
 reported count fits the restored settings. This includes a change from
-`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+`warning` to `shutdown`. Every count fits a restored `warning` or `block`
+action, which stops no session. A dynamic neighbor must reconnect under the
 restored range. One that exceeds the trial limit while the rollback is
 already resetting its session can stay stopped until you enable it. An
 interface-only neighbor with no address waits for its next binding. After
@@ -419,7 +420,8 @@ starts at the rollback. None starts if:
 - a session-crash latch or a dampening capacity block holds it
 - the restored settings set `admin_down`, even if an operator had enabled
   the neighbor. This also cancels a countdown that started during the change,
-  unless the stopped session was already running before it
+  unless the stopped session was already running before it or the rollback
+  does not change the neighbor's settings
 
 Confirming the change keeps the trial limit and does not restart the neighbor.
 
@@ -462,17 +464,23 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   command. A max-prefix latch also ends when its `max_prefix_restart_seconds`
   countdown runs, if the countdown is still armed; setting `admin_down` on a
   latched peer cancels it. Crashes below the latch threshold stay recorded.
+- An aborted or expired configuration transaction that had set `admin_down`
+  enables the neighbor again only if no operator disabled it, before the
+  transaction or during it.
 - While the resolved value is unchanged, a reload keeps the runtime toggle. A
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
   of a config-up peer lasts the same way.
-- A runtime toggle does not survive deleting the neighbor. A confirmed
-  transaction that deletes a disabled neighbor and is then aborted, or times
-  out, adds it back enabled unless `admin_down` is set
+- Deleting a neighbor ends its runtime toggle. If the delete is undone, by a
+  refused save, a rejected reload, or an abort or timeout of a confirmed
+  transaction, the neighbor comes back with the toggle
   ([Operations](operations.md#config-diff-dry-run-reload)).
 - A runtime `enable`, `disable`, or start or end of a graceful-shutdown drain
   that lands while a transaction is applying is kept if that transaction fails
-  and rolls its neighbor changes back.
+  and rolls its neighbor changes back. A neighbor that only the failed
+  transaction added goes away with what was set on it, also where it had
+  replaced a connected dynamic peer: that router reconnects through its range,
+  enabled and not draining.
 
 | Field | Class | Notes |
 |---|---|---|
@@ -493,7 +501,7 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
 | `max_prefixes` | live | Threshold re-evaluated on every received UPDATE. Lowering it below the current count does not enforce on apply; the next received UPDATE trips it. |
 | `max_prefixes_ipv4_unicast` | live | Per-family IPv4-unicast inbound cap (ADR-0108), enforced independently of the aggregate `max_prefixes`. Hot-applied in place: lowering below the family's current count enforces immediately, without waiting for the next received UPDATE. |
 | `max_prefixes_ipv6_unicast` | live | IPv6-unicast sibling of `max_prefixes_ipv4_unicast` (ADR-0108). |
-| `max_prefixes_received_ipv4_unicast` | live | Pre-policy IPv4-unicast received-prefix cap (ADR-0108 amendment), enforced independently of the accepted-route caps. Lowering below the announced count enforces immediately. Adding the cap to an Established session starts tracking rejected identities and requests a plain route refresh for the family so already-rejected announcements are recounted; without negotiated route refresh the count is exact only for announcements after the change (logged). Removing the cap drops the tracked rejected identities and the `*_received` metric scope. |
+| `max_prefixes_received_ipv4_unicast` | live | Pre-policy IPv4-unicast received-prefix cap (ADR-0108 amendment), enforced independently of the accepted-route caps. Lowering below the announced count enforces immediately. Adding the cap to an Established session starts tracking rejected identities and requests a plain route refresh for the family so already-rejected announcements are recounted; the rejected routes that `retain_pre_policy` or `[rpki] local_revalidation` keeps count at once (the latter keeps only those another validation outcome would admit; if the edit also changes the import policy, those the new policy still keeps). With `max_prefix_action = "shutdown"`, a cap below that count closes the session at the change, with or without route refresh. For other rejected routes and without negotiated route refresh, the count is exact only for announcements after the change (logged). Removing the cap drops the tracked rejected identities and the `*_received` metric scope. |
 | `max_prefixes_received_ipv6_unicast` | live | IPv6-unicast sibling of `max_prefixes_received_ipv4_unicast`. |
 | `max_prefixes_l3vpn_ipv4_unicast` | live | Per-family VPN-IPv4 inbound cap, enforced independently of the aggregate and every other family. Hot-applied in place: lowering below the family's current count enforces immediately under `shutdown`; removing the cap drops its metric scope. |
 | `max_prefixes_l3vpn_ipv6_unicast` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
@@ -730,7 +738,11 @@ inbound prefix limits, local GR helper timers, and export next-hop/private-AS
 knobs. SIGHUP captures each member's live prior for generation compensation;
 a lost acknowledgement or uncertain restoration fences the reload. Inheritance
 uses the group that accepted the dynamic member, and preserves its session
-identity, interface, learned ASN and administrative state.
+identity, interface, learned ASN and administrative state. A member that is
+held down takes such a SIGHUP edit too: it reports the new settings, but the
+hold time of its last session until it reconnects. While that hold time
+differs from the group's, the import policy and any prefix limits changed with
+it wait for the reconnect.
 
 If the group changes settings that require a new session, an accepted dynamic
 member keeps its running import and export policies and their dataset contents

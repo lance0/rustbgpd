@@ -10,15 +10,18 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::proto;
 use rustbgpd_api::server::ConfigTransactionApplyError;
 
+mod deleted_holds;
 mod disable_timeout;
 mod dynamic_limit;
 mod member_without_range;
 mod range_members;
 mod static_limit;
+mod static_over_member;
 
 /// A daemon with one Established client.
 pub(super) struct Daemon {
     pub(super) peers: mpsc::Sender<PeerManagerCommand>,
+    pub(super) internal: mpsc::Sender<InternalCommand>,
     pub(super) controller: ConfigTransactionController,
     pub(super) persist: mpsc::Receiver<ConfigEvent>,
     pub(super) rib_tx: mpsc::Sender<RibUpdate>,
@@ -54,10 +57,11 @@ pub(super) fn run(f: Retained) -> Daemon {
         config_history_dir: None,
         accepted_rx: None,
     };
-    let controller =
-        ConfigTransactionController::new(deps, BgpMetrics::new()).with_preloaded_planner(internal);
+    let controller = ConfigTransactionController::new(deps, BgpMetrics::new())
+        .with_preloaded_planner(internal.clone());
     Daemon {
         peers,
+        internal,
         controller,
         persist,
         rib_tx,
@@ -77,7 +81,7 @@ impl Daemon {
             .await
     }
 
-    async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
+    pub(super) async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
         let (reply, plan) = oneshot::channel();
         let command = PeerManagerCommand::PlanConfigTransaction {
             candidate_toml: candidate_toml.to_owned(),
@@ -247,7 +251,10 @@ pub(super) async fn persist(
         panic!("a transaction stages its candidate file");
     };
     staged.send(Ok(())).unwrap();
-    let reply = commit.await.expect("the transaction publishes its file");
+    // A transaction that fails before it publishes its file says why itself.
+    let Ok(reply) = commit.await else {
+        return;
+    };
     let _ = reply.send(if before_publish.await {
         ConfigPersistCommitOutcome::PublishedDurable
     } else {
@@ -488,6 +495,73 @@ async fn every_edit_can_be_aborted_beside_a_member_of_a_removed_range() {
     Box::pin(abort_every_edit(None)).await;
 }
 
+/// An abort restores the gate, not the routes it saw before the trial.
+#[tokio::test]
+async fn an_aborted_gate_edit_observes_a_route_injected_during_the_trial() {
+    let mut config = gated_group_with(&format!(
+        "[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\npeer_group = \"edge\""
+    ));
+    let (f, _socket) = Box::pin(client(&config)).await;
+    let mut daemon = run(f);
+    daemon.rib_tx.send(from_observer(target())).await.unwrap();
+    config
+        .policy
+        .conditional_advertisements
+        .get_mut("backup")
+        .unwrap()
+        .advertise_if = crate::config::ConditionalAdvertiseIf::Absent;
+    let result = daemon
+        .apply(&config, "trial", async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    // The session is established. Let the RIB's resync tick run on
+    // virtual time when the watched prefix appears or disappears.
+    tokio::time::pause();
+    daemon.sends(1, &"the condition is absent").await;
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(172, 20, 0, 0), 16));
+    let route = route_from_peer(
+        prefix,
+        "10.0.0.4".parse().unwrap(),
+        rustbgpd_rib::RouteOrigin::Local,
+        0,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    );
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::InjectRoute { route, reply })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the trial suppresses both routes").await;
+    daemon.abort("trial").await.unwrap();
+    daemon
+        .sends(2, &"the restored gate sees the local route")
+        .await;
+
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::WithdrawInjected {
+            prefix,
+            path_id: 0,
+            allow_missing: false,
+            owner: String::new(),
+            override_owner: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the condition disappeared").await;
+    daemon.stop();
+}
+
 fn static_config(hold_time: u16) -> Config {
     load_test_config(&format!(
         r#"{BASE}
@@ -672,28 +746,25 @@ async fn a_rollback_restores_an_enable_that_preceded_the_edit_in_its_stage() {
     f.rib_task.abort();
 }
 
-/// Aborting a confirmed delete adds the neighbor as the configuration has it:
-/// a runtime disable is gone, `admin_down` is not (operations.md).
+/// Aborting a confirmed delete keeps a configured `admin_down`, and an
+/// operator's enable of the neighbor in spite of it.
 #[tokio::test]
-async fn aborted_delete_returns_the_neighbor_as_configured() {
-    for admin_down in [false, true] {
+async fn aborted_delete_returns_an_admin_down_neighbor() {
+    for enabled in [false, true] {
         let mut initial = static_config(90);
         let (f, _socket) = Box::pin(client(&initial)).await;
         let mut daemon = run(f);
-        Daemon::disable(daemon.peers.clone()).await;
-        Daemon::drain(daemon.peers.clone()).await;
-        if admin_down {
-            initial.neighbors[0].admin_down = Some(true);
-            daemon.commit(&initial).await;
+        initial.neighbors[0].admin_down = Some(true);
+        daemon.commit(&initial).await;
+        if enabled {
+            Daemon::enable(daemon.peers.clone()).await;
         }
-        assert!(!daemon.info().await.enabled);
+        assert_eq!(daemon.info().await.enabled, enabled);
         let deleted = load_test_config(BASE);
         let applied = daemon.apply(&deleted, "deploy", async { true }).await;
         applied.unwrap();
         daemon.abort("deploy").await.unwrap();
-        let info = daemon.info().await;
-        assert_eq!(info.enabled, !admin_down);
-        assert!(!info.graceful_shutdown_advertise_intent);
+        assert_eq!(daemon.info().await.enabled, enabled);
         daemon.stop();
     }
 }

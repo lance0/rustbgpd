@@ -3,16 +3,18 @@
 - Set `retain_pre_policy = true` on a neighbor or peer group to keep the IPv4
   and IPv6 unicast routes it sends as they were before import policy. While
   the kept routes are complete, an import policy or dataset change runs over
-  them without a ROUTE-REFRESH, also for a peer that does not support one;
-  `rbgp rib received PEER --pre-policy` lists them, and
+  them without a ROUTE-REFRESH, also for a peer that does not support one.
+  A dataset, RPKI or ASPA change does so even while a peer that came back by
+  graceful restart has yet to send its End-of-RIB.
+  `rbgp rib received PEER --pre-policy` lists the kept routes, and
   `rbgp policy compare --direction import` compares an import policy before
   it is applied. The setting is off by default, outside the v1 inventory and
   applied without a session reset. Under `max_prefix_action = "block"`, a route
   an accepted-prefix or path limit withholds is kept too, and accepted once
   there is room. Under `"shutdown"`, these limits allow for the previously
   accepted routes until the kept routes have been evaluated again, for at most
-  five minutes. With a received-prefix limit, the routes that it or the path
-  limit withholds are not kept.
+  five minutes. With a received-prefix limit, new routes that it or the path
+  limit withholds are not kept; routes kept from before the limit stay.
   The import policy of a peer without Route Refresh can change all the same;
   such routes stay missing until the limit is raised and the peer announces
   them again or its session resets. A kept route costs about 210 bytes besides

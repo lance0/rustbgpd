@@ -1,0 +1,542 @@
+//! A static neighbor and a live dynamic member at one address. The static
+//! neighbor owns the address, so adding it, or adding it back, ends the
+//! member's session: a connected router never refuses the change.
+use super::super::walk::Client;
+use super::*;
+use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+use crate::peer_manager::generation::ReloadGenerationOutcome;
+
+#[derive(Clone, Copy, Debug)]
+enum Undo {
+    Abort,
+    Expiry,
+    RefusedSave,
+}
+
+/// A range that covers `SOURCE`.
+const RANGE: &str = r#"
+[peer_groups.edge]
+families = ["ipv4_unicast", "ipv6_unicast"]
+[[dynamic_neighbors]]
+prefix = "127.0.0.0/24"
+remote_asn = 65002
+peer_group = "edge"
+"#;
+
+fn range() -> Config {
+    load_test_config(&format!("{BASE}{RANGE}"))
+}
+
+/// The range with static neighbor `SOURCE`, and `more` in its table.
+fn range_and_static(more: &str) -> Config {
+    load_test_config(&format!(
+        "{BASE}{RANGE}[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\n\
+         families = [\"ipv4_unicast\", \"ipv6_unicast\"]\n{more}"
+    ))
+}
+
+/// `config` with an unrelated neighbor.
+fn with_other(mut config: Config) -> Config {
+    let other = load_test_config(&format!(
+        "{BASE}\n[[neighbors]]\naddress = \"127.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    config.neighbors.push(other.neighbors[0].clone());
+    config
+}
+
+/// The members that count against `dynamic_neighbor_limit`.
+fn slots_used(metrics: &BgpMetrics) -> String {
+    let families = metrics.registry().gather();
+    let slots = families
+        .iter()
+        .find(|family| family.name() == "bgp_dynamic_neighbor_slots_used")
+        .unwrap();
+    slots.get_metric()[0].get_gauge().get_value().to_string()
+}
+
+/// The router connects, as a member or not, and announces a route.
+async fn router(
+    peers: &mpsc::Sender<PeerManagerCommand>,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+) -> Client {
+    let mut router = Client::connect(peers).await.expect("the router connects");
+    assert!(router.send(&peer_update([203, 0, 113, 0], None)).await);
+    await_loc_rib_count(rib_tx, 1).await;
+    router
+}
+
+/// Wait until the pending transaction has been rolled back.
+async fn expire(daemon: &mut Daemon) {
+    let revert = persist(&mut daemon.persist, async { true });
+    let revert = tokio::time::timeout(Duration::from_secs(10), revert).await;
+    revert.expect("the timeout rolls the transaction back");
+    let status = daemon.controller.status_fn();
+    for _ in 0..200 {
+        let request = proto::GetConfigTransactionStatusRequest::default();
+        let state = status(request).await.unwrap().confirmation.unwrap();
+        if state.status() == proto::ConfigTransactionConfirmationStatus::AutoReverted {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the transaction was not rolled back");
+}
+
+/// Apply `next`, run `during` while it can still be undone, then undo it.
+async fn undone<T>(
+    daemon: &mut Daemon,
+    next: &Config,
+    undo: Undo,
+    during: impl Future<Output = T>,
+) -> T {
+    match undo {
+        Undo::Abort | Undo::Expiry => {
+            let timeout = if matches!(undo, Undo::Expiry) { 3 } else { 60 };
+            let applied = daemon.apply_for(next, "undo", timeout, async { true });
+            applied.await.unwrap();
+            let seen = during.await;
+            if matches!(undo, Undo::Expiry) {
+                Box::pin(expire(daemon)).await;
+            } else {
+                Box::pin(daemon.abort("undo")).await.unwrap();
+            }
+            seen
+        }
+        Undo::RefusedSave => {
+            let mut seen = None;
+            let refused = async {
+                seen = Some(during.await);
+                false
+            };
+            let error = daemon.apply(next, "", refused).await.unwrap_err();
+            assert!(
+                matches!(&error, ConfigTransactionApplyError::FullyCompensated(_)),
+                "{error:?}"
+            );
+            seen.unwrap()
+        }
+    }
+}
+
+/// A transaction deletes the static neighbor. Its router comes back as a
+/// member of the range, and the operator can disable or drain it there. The
+/// rollback puts the static neighbor back, with what the operator set.
+async fn restored_over_a_member(undo: Undo) {
+    let deleted = range();
+    for (disabled, drained) in [(false, false), (true, false), (false, true)] {
+        let context = format!("disabled={disabled} drained={drained}");
+        let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+        let metrics = f.mgr.metrics.clone();
+        let mut daemon = run(f);
+        let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
+        let member = async {
+            drop(socket);
+            let member = router(&peers, &rib_tx).await;
+            assert_eq!(slots_used(&metrics), "1", "{context}");
+            if disabled {
+                Daemon::disable(peers.clone()).await;
+            }
+            if drained {
+                Daemon::drain(peers.clone()).await;
+            }
+            member
+        };
+        let mut member = Box::pin(undone(&mut daemon, &deleted, undo, member)).await;
+
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic, "{context}");
+        assert_eq!(info.enabled, !disabled, "{context}");
+        assert_eq!(info.graceful_shutdown_advertise_intent, drained);
+        assert_eq!(slots_used(&metrics), "0", "{context}");
+        assert!(
+            member.table().await.is_none(),
+            "{context}: its session ends"
+        );
+        await_loc_rib_count(&rib_tx, 0).await;
+        if !disabled {
+            let _router = router(&peers, &rib_tx).await;
+            assert!(!daemon.info().await.is_dynamic, "{context}");
+        }
+        daemon.stop();
+    }
+}
+
+#[tokio::test]
+async fn an_abort_restores_a_neighbor_over_a_live_member() {
+    Box::pin(restored_over_a_member(Undo::Abort)).await;
+}
+
+#[tokio::test]
+async fn a_timeout_restores_a_neighbor_over_a_live_member() {
+    Box::pin(restored_over_a_member(Undo::Expiry)).await;
+}
+
+/// Control: a refused save never finds a member there. While a transaction
+/// applies, a range accepts nobody.
+#[tokio::test]
+async fn a_refused_save_restores_a_neighbor_whose_router_was_turned_away() {
+    let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    let turned_away = async {
+        drop(socket);
+        Client::connect(&peers).await.is_none()
+    };
+    let undone = undone(&mut daemon, &range(), Undo::RefusedSave, turned_away).await;
+    assert!(undone);
+    let _router = Client::connect(&peers).await.expect("the neighbor is back");
+    assert!(!daemon.info().await.is_dynamic);
+    daemon.stop();
+}
+
+/// A transaction adds a static neighbor at the address of a live member. The
+/// neighbor replaces the member, and undoing it lets the router back in as a
+/// member.
+async fn added_over_a_member_and_undone(undo: Undo) {
+    let (f, _socket) = Box::pin(range_client(range())).await;
+    let metrics = f.mgr.metrics.clone();
+    let mut daemon = run(f);
+    let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
+    let connected = async {
+        assert_eq!(slots_used(&metrics), "0");
+        router(&peers, &rib_tx).await
+    };
+    let next = range_and_static("");
+    let mut client = Box::pin(undone(&mut daemon, &next, undo, connected)).await;
+    assert!(client.table().await.is_none(), "its session ends");
+    await_loc_rib_count(&rib_tx, 0).await;
+    let _member = router(&peers, &rib_tx).await;
+    assert!(daemon.info().await.is_dynamic);
+    assert_eq!(slots_used(&metrics), "1");
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn an_abort_takes_back_a_neighbor_added_over_a_live_member() {
+    Box::pin(added_over_a_member_and_undone(Undo::Abort)).await;
+}
+
+#[tokio::test]
+async fn a_timeout_takes_back_a_neighbor_added_over_a_live_member() {
+    Box::pin(added_over_a_member_and_undone(Undo::Expiry)).await;
+}
+
+#[tokio::test]
+async fn a_refused_save_takes_back_a_neighbor_added_over_a_live_member() {
+    Box::pin(added_over_a_member_and_undone(Undo::RefusedSave)).await;
+}
+
+/// A reload adds the neighbor, as one generation or peer by peer.
+async fn reload_adds_over_a_member(batched: bool) {
+    let (mut f, mut socket) = Box::pin(range_client(range())).await;
+    send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+    await_loc_rib_count(&f.rib_tx, 1).await;
+    let next = range_and_static("");
+    if batched {
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        let datasets = PreparedDatasetGeneration::default();
+        let outcome = Box::pin(f.mgr.apply_reload_generation(next, actions, datasets)).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "{outcome:?}"
+        );
+    } else {
+        let resolved = next.resolve_neighbor(&next.neighbors[0]).unwrap();
+        let added = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        f.mgr.replace_current_config(next);
+        let outcome = Box::pin(f.mgr.reconcile_peers(vec![added], vec![], vec![])).await;
+        assert!(outcome.failures.is_empty(), "{outcome:?}");
+    }
+    assert!(!f.mgr.peers[&key(SOURCE)].is_dynamic);
+    assert_eq!(f.mgr.dynamic_peer_count, 0);
+    await_loc_rib_count(&f.rib_tx, 0).await;
+    f.rib_task.abort();
+}
+
+#[tokio::test]
+async fn a_batched_reload_adds_a_neighbor_over_a_live_member() {
+    Box::pin(reload_adds_over_a_member(true)).await;
+}
+
+#[tokio::test]
+async fn a_sequential_reload_adds_a_neighbor_over_a_live_member() {
+    Box::pin(reload_adds_over_a_member(false)).await;
+}
+
+/// The reload is undone because the neighbor itself, or one after it, fails to
+/// start. The address goes back to the range.
+#[tokio::test]
+async fn a_rejected_reload_over_a_live_member_leaves_the_address_to_the_range() {
+    for own_start in [true, false] {
+        let (mut f, _socket) = Box::pin(range_client(range())).await;
+        let next = if own_start {
+            range_and_static("")
+        } else {
+            range_and_static(
+                "admin_down = true\n[[neighbors]]\naddress = \"127.0.0.50\"\nremote_asn = 65050\n",
+            )
+        };
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        f.mgr.fail_next_peer_start = true;
+        let datasets = PreparedDatasetGeneration::default();
+        let outcome = Box::pin(f.mgr.apply_reload_generation(next, actions, datasets)).await;
+        let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+            panic!("{outcome:?}");
+        };
+        let failed = if own_start {
+            "add 127.0.0.7:"
+        } else {
+            "add 127.0.0.50:"
+        };
+        assert!(error.error.contains(failed), "{error:?}");
+        assert!(f.mgr.peers.is_empty(), "own_start={own_start}");
+        assert_eq!(f.mgr.dynamic_peer_count, 0, "own_start={own_start}");
+        let _member = Box::pin(establish_source_with(&mut f.mgr, dual_stack_open())).await;
+        assert!(f.mgr.peers[&key(SOURCE)].is_dynamic);
+        assert_eq!(f.mgr.dynamic_peer_count, 1, "own_start={own_start}");
+        f.rib_task.abort();
+    }
+}
+
+/// The neighbor was held when it was deleted. A member that ran at its address
+/// in between does not lift that.
+#[tokio::test]
+async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
+    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
+    use rustbgpd_api::peer_types::AdminDownReason;
+    for (reason, undo) in [
+        (AdminDownReason::Operator, Undo::Abort),
+        (AdminDownReason::Operator, Undo::Expiry),
+        (AdminDownReason::MaxPrefixLatched, Undo::Abort),
+        (AdminDownReason::MaxPrefixLatched, Undo::Expiry),
+        (AdminDownReason::SessionCrashLatched, Undo::Abort),
+        (AdminDownReason::SessionCrashLatched, Undo::Expiry),
+    ] {
+        let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
+        let (mut f, mut socket) = Box::pin(client(&before)).await;
+        let peer = key(SOURCE);
+        match reason {
+            AdminDownReason::Operator => f.mgr.disable_peer(peer.clone(), None).await.unwrap(),
+            AdminDownReason::MaxPrefixLatched => {
+                send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
+                while !f.mgr.max_prefix_latches.contains_key(&peer) {
+                    let notice = f.mgr.session_notify_rx.recv().await.unwrap();
+                    f.mgr.handle_session_notification(notice).await;
+                }
+            }
+            _ => f
+                .mgr
+                .test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
+        }
+        f.mgr.set_graceful_shutdown(Some(peer), true).await.unwrap();
+        let mut daemon = run(f);
+        let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
+        let member = async {
+            drop(socket);
+            router(&peers, &rib_tx).await
+        };
+        let _member = Box::pin(undone(&mut daemon, &range(), undo, member)).await;
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic, "{undo:?} {reason:?}");
+        assert_eq!(
+            (info.enabled, info.admin_down_reason),
+            (false, Some(reason)),
+            "{undo:?}"
+        );
+        assert!(
+            info.graceful_shutdown_advertise_intent,
+            "{undo:?} {reason:?}"
+        );
+        assert_eq!(
+            info.max_prefix_restart_remaining_millis.is_some(),
+            reason == AdminDownReason::MaxPrefixLatched,
+            "{undo:?}"
+        );
+        await_loc_rib_count(&rib_tx, 0).await;
+        daemon.stop();
+    }
+}
+
+/// `SOURCE` as a member of a range whose group allows one route and restarts
+/// ten minutes after more.
+fn limited(mut config: Config) -> Config {
+    let group = config.peer_groups.get_mut("edge").unwrap();
+    group.max_prefixes = Some(1);
+    group.max_prefix_restart_seconds = std::num::NonZeroU32::new(600);
+    config
+}
+
+/// The member goes over its prefix limit.
+async fn exceed(peers: &mpsc::Sender<PeerManagerCommand>, router: &mut Client) {
+    for octet in [1, 2] {
+        router.send(&peer_update([10, octet, 0, 0], None)).await;
+    }
+    super::static_limit::latched(peers).await;
+}
+
+/// Undoing a new neighbor could not bring back the member it replaced. A
+/// member that an operator disabled, stopped by a limit as well or not, stays,
+/// and the change is refused.
+#[tokio::test]
+async fn a_new_neighbor_does_not_replace_a_disabled_member() {
+    for latched in [false, true] {
+        let refused = |error: &str| {
+            assert!(
+                error.contains("127.0.0.7") && error.contains("enable it first"),
+                "latched={latched}: {error}"
+            );
+        };
+        let (mut f, mut socket) = Box::pin(range_client(limited(range()))).await;
+        let peer = key(SOURCE);
+        if latched {
+            for octet in [1, 2] {
+                send_bgp_message(&mut socket, &peer_update([10, octet, 0, 0], None)).await;
+            }
+            while !f.mgr.max_prefix_latches.contains_key(&peer) {
+                let notice = f.mgr.session_notify_rx.recv().await.unwrap();
+                f.mgr.handle_session_notification(notice).await;
+            }
+        }
+        f.mgr.disable_peer(peer.clone(), None).await.unwrap();
+
+        let next = limited(range_and_static(""));
+        let actions = plan_reload_peer_actions(&f.mgr.current_config, &next).unwrap();
+        let datasets = PreparedDatasetGeneration::default();
+        let reload = f
+            .mgr
+            .apply_reload_generation(next.clone(), actions, datasets);
+        let ReloadGenerationOutcome::RejectedNoEffect(error) = Box::pin(reload).await else {
+            panic!("the reload replaces the member");
+        };
+        refused(&error);
+        let resolved = next.resolve_neighbor(&next.neighbors[0]).unwrap();
+        let added = PeerManager::peer_manager_config_from_resolved(resolved, false);
+        let outcome = Box::pin(f.mgr.reconcile_peers(vec![added], vec![], vec![])).await;
+        refused(&outcome.failures[0].error);
+
+        let mut daemon = run(f);
+        // The plan says so, with another new neighbor or without one.
+        for next in [&next, &with_other(next.clone())] {
+            let plan = daemon.plan(next).await;
+            assert_eq!(plan.status, RuntimeConfigTransactionStatus::Rejected);
+            refused(&plan.unsupported_sections.join("\n"));
+            let applied = daemon.apply(next, "add", async { true }).await;
+            let rejected = proto::ConfigTransactionPlanStatus::Rejected;
+            assert_eq!(applied.unwrap().status(), rejected);
+        }
+        let info = daemon.info().await;
+        assert!(info.is_dynamic && !info.enabled, "latched={latched}");
+        assert!(Client::connect(&daemon.peers).await.is_none());
+
+        Daemon::enable(daemon.peers.clone()).await;
+        daemon.commit(&next).await;
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled, "latched={latched}");
+        daemon.stop();
+    }
+}
+
+/// A limit that stopped only the member does not hold a new neighbor.
+#[tokio::test]
+async fn a_new_neighbor_replaces_a_member_stopped_by_its_limit() {
+    let (f, socket) = Box::pin(range_client(limited(range()))).await;
+    let mut daemon = run(f);
+    let peers = daemon.peers.clone();
+    drop(socket);
+    let mut router = Client::connect(&peers).await.unwrap();
+    exceed(&peers, &mut router).await;
+    daemon.commit(&limited(range_and_static(""))).await;
+    let info = daemon.info().await;
+    assert!(!info.is_dynamic && info.enabled);
+    assert!(Client::connect(&peers).await.is_some());
+    daemon.stop();
+}
+
+/// The operator disables the member that runs at the deleted neighbor's
+/// address, which a limit may have stopped first. The disable holds for the
+/// restored neighbor. A countdown saved with it does not end it.
+#[tokio::test]
+async fn a_disable_of_the_member_holds_for_the_restored_neighbor() {
+    for undo in [Undo::Abort, Undo::Expiry] {
+        // Which of the two its limit stopped, if any.
+        for (stopped, disabled) in [
+            ("none", true),
+            ("neighbor", false),
+            ("neighbor", true),
+            ("member", false),
+            ("member", true),
+        ] {
+            let context = format!("{undo:?}, stopped {stopped}, disabled {disabled}");
+            let before = limited(range_and_static("peer_group = \"edge\"\n"));
+            let (f, mut socket) = Box::pin(client(&before)).await;
+            let mut daemon = run(f);
+            let peers = daemon.peers.clone();
+            if stopped == "neighbor" {
+                for octet in [1, 2] {
+                    send_bgp_message(&mut socket, &peer_update([10, octet, 0, 0], None)).await;
+                }
+                super::static_limit::latched(&peers).await;
+            }
+            let member = async {
+                drop(socket);
+                let mut member = Client::connect(&peers).await.expect("the router connects");
+                if stopped == "member" {
+                    exceed(&peers, &mut member).await;
+                }
+                if disabled {
+                    Daemon::disable(peers.clone()).await;
+                }
+                member
+            };
+            let next = limited(range());
+            let _member = Box::pin(undone(&mut daemon, &next, undo, member)).await;
+            let info = daemon.info().await;
+            assert!(!info.is_dynamic, "{context}");
+            let held = disabled || stopped == "neighbor";
+            assert_eq!(info.enabled, !held, "{context}");
+            assert_eq!(
+                info.max_prefix_restart_remaining_millis.is_some(),
+                stopped == "neighbor" && !disabled,
+                "{context}"
+            );
+            if held {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(601)).await;
+                for _ in 0..200 {
+                    tokio::task::yield_now().await;
+                }
+                let info = daemon.info().await;
+                assert_eq!(info.enabled, !disabled, "{context}");
+                tokio::time::resume();
+            }
+            daemon.stop();
+        }
+    }
+}
+
+/// The first change of a transaction is a neighbor that does not start. If it
+/// had replaced a connected member, that session is gone, and the failure says
+/// that something visible happened.
+#[tokio::test]
+async fn a_failed_first_add_reports_the_member_it_replaced() {
+    for replaces in [true, false] {
+        let (mut f, _socket) = Box::pin(range_client(range())).await;
+        f.mgr.fail_next_peer_start = true;
+        let mut daemon = run(f);
+        let next = if replaces {
+            range_and_static("")
+        } else {
+            with_other(range())
+        };
+        let error = daemon.apply(&next, "", async { true }).await.unwrap_err();
+        let marked = matches!(&error, ConfigTransactionApplyError::FullyCompensated(_));
+        assert_eq!(marked, replaces, "{error:?}");
+        assert!(error.to_string().contains("failed to start"), "{error}");
+        if replaces {
+            let member = Client::connect(&daemon.peers).await;
+            assert!(member.is_some(), "the address is the range's again");
+        }
+        assert!(daemon.info().await.is_dynamic);
+        daemon.stop();
+    }
+}

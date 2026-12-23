@@ -300,7 +300,7 @@ The API uses gRPC status codes consistently across services:
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
-| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured |
+| `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
 | `INTERNAL` | An internal daemon actor, metrics encoder, or RIB boundary failed unexpectedly after the request passed validation |
 
@@ -318,7 +318,8 @@ candidate is discarded, so the runtime and TOML remain at their prior state.
 The marker is a retry warning: repeating the request can repeat those transient
 runtime changes even though the reported attempt left no final-state change.
 For a config transaction, those changes are a static neighbor added, deleted
-(its peer receives a Cease) or replaced and then restored, a peer-group
+(its peer receives a Cease) or replaced and then restored, a dynamic peer
+disconnected for a static neighbor that then failed to start, a peer-group
 reshape whose replaced sessions were restored, live policy chains re-evaluated
 and then restored, conditional advertisements installed and then restored, or
 `[[fib_tables]]` written to the kernel and then replaced back. A transaction
@@ -790,9 +791,10 @@ diagnostics and explicitly unstable. See
 crossed inbound bound, not a straight echo of the `max_prefix_action`
 configuration key. `block` and `warning` mirror the configured value.
 Configured `shutdown` reports `restart` whenever a timed
-`max_prefix_restart_seconds` is configured, and while a peer latched by a
-max-prefix violation still has a hold-down deadline pending; it reports
-`shutdown` otherwise, including once a latch has become indefinite. The
+`max_prefix_restart_seconds` is configured, and `shutdown` otherwise. While a
+max-prefix violation holds the peer down, the field describes that stop
+instead, even if the key was changed since: `restart` while a hold-down
+deadline is pending, `shutdown` once the latch is indefinite. The
 companion `max_prefix_restart_remaining_millis` is present only while a
 hold-down is counting down. The field is a plain string: an empty value is a
 daemon that predates it, and clients must render an unrecognized value as
@@ -965,7 +967,8 @@ state-changing apply future or restores the token.
   `effective neighbor inheritance impact`. An MD5 or GTSM change that the
   running listener must follow, including a static neighbor added or removed
   with either, reports `listener MD5/GTSM authentication (apply
-  via SIGHUP reload)`.
+  via SIGHUP reload)`. A static neighbor added at the address of a dynamic peer
+  that an operator disabled reports that peer; enable it first.
 - `restart_required_sections`: sections that still require daemon restart.
   For `[global]`, `[rpki]`, `[bmp]` and `[mrt]`, the section token is
   followed by the qualified names of changed fields. Values and redaction
@@ -2237,6 +2240,17 @@ a view that reaches it while registration runs waits for the complete roster,
 within its read deadline, and `GetPolicyStats` sees every configured neighbor
 at once when registration ends. `/readyz` and systemd `READY=1` are reported
 only after the roster is installed.
+
+RPCs that change the saved configuration or act on neighbors are refused in
+that window with retryable `UNAVAILABLE`, and nothing is changed or saved.
+Registration installs settings resolved when the daemon started, so an earlier
+change would not reach the configured neighbors. This covers every mutating
+RPC of `NeighborService`, `PolicyService` and `PeerGroupService`,
+`SetFibTable`, `DeleteFibTable`, gNMI `Set`, and applying, confirming,
+aborting or rolling back a config transaction. Route injection, EVPN runtime
+RPCs, `Shutdown`, `TriggerMrtDump`, and config diffs and plans are served
+throughout. A `SIGHUP` that arrives in the window is handled after
+registration. The refusal is audited as `result="handler_unavailable"`.
 
 A continuation token that names a peer does not outlive it. Once the
 neighbor is removed, any continuation whose token names it returns
@@ -3890,6 +3904,32 @@ For example, 64 watches and 64 gNMI `POLL` subscriptions leave no room for
 ordinary calls. A new call can wait for a free stream or hit its deadline
 before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
 separate connection for ordinary calls if you keep many streams open.
+
+On TCP listeners the daemon sends an HTTP/2 PING on a connection that has sent
+no request data for 30 seconds. If the client does not answer within 20
+seconds, the daemon ends every RPC on that connection and releases its
+`WatchEvents` and gNMI `Subscribe` slots. A client that vanishes without
+closing its connection therefore frees its slots within about 50 seconds. The
+gRPC library answers PINGs itself, so they do not end a stream that has no
+events or whose application reads slowly. A client that is suspended or cut
+off for longer loses its streams and must reconnect. So does one behind a link
+so slow that queued response data delays the PING or its answer past the 20
+seconds. Unix socket listeners send no PINGs: the kernel closes the socket when
+the client exits, and a suspended client keeps its streams.
+
+A PING checks only the nearest HTTP/2 hop. Behind a proxy that answers PINGs
+itself, a watch keeps its slot until the proxy ends the stream. If a client of
+your own sends PINGs, check what the servers on its path accept: a gRPC server
+with default settings closes a connection that sends them more often than every
+5 minutes, with `too_many_pings`. The daemon has no such limit.
+
+Over TCP, `rbgp` also sends a PING when it has received nothing for 30 seconds
+while an RPC is open, and gives up if no answer arrives within 20 seconds. It
+then exits with "connection to the daemon lost", as for any broken connection.
+For a change, the error says that the outcome is unknown. `rbgp` cannot answer
+PINGs while its own output is blocked, for example in a paused pager, so the
+daemon ends an `rbgp watch` over TCP that stays blocked for about 50 seconds.
+Write to a file, or use the Unix socket, if the reader can pause that long.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are

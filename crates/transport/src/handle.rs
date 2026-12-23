@@ -1534,6 +1534,10 @@ pub struct NegotiatedSessionState {
     /// received: the peer supports Route Refresh, or `retain_pre_policy` keeps
     /// all of them.
     pub import_replay_available: bool,
+    /// The same for new data under the same chain: a dataset, or RPKI or ASPA
+    /// tables. That can also run over the kept routes of a peer that has yet
+    /// to send its End-of-RIB after a graceful restart.
+    pub import_data_replay_available: bool,
     /// Whether the peer advertised Enhanced Route Refresh (RFC 7313).
     pub peer_enhanced_route_refresh: bool,
     /// Whether the peer advertised Extended Messages (RFC 8654).
