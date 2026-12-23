@@ -3,7 +3,7 @@
 //! nothing learned under the second may survive its rollback as stale.
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
-use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::generation::{CompensatedGeneration, ReloadGenerationOutcome};
 use rustbgpd_transport::PeerCommandError;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -169,7 +169,7 @@ async fn rollback(llgr: bool, failure: Failure) {
         "hot update"
     };
     assert!(
-        matches!(result, ReloadGenerationOutcome::FullyCompensated(ref why) if why.contains(reason)),
+        matches!(result, ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error: ref why, .. }) if why.contains(reason)),
         "{result:?}"
     );
     assert_eq!(mgr.peers[&key(SOURCE)].import_policy, old);

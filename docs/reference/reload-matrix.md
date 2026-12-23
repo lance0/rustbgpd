@@ -443,12 +443,17 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   waiting for room in the session's command queue. The reload can finish
   as `complete` while the session is still up. The peer is disabled, and
   the stop stays ahead of any later enable. If the stop is still waiting
-  when the reload settles, `rbgp reload` and
+  when the peer changes finish, `rbgp reload` and
   `rbgp config last-reload` list the peer under unapplied operations as
-  `neighbors.stop <peer>`. The log warns when a stop has to wait, and
-  `rbgp doctor` warns while the session is up. The receipt
-  is not updated when the session stops later; `rbgp neighbor <addr>` shows
-  that.
+  `neighbors.stop <peer>`. The rest of the reload can take longer, for
+  example to restore the RIB after a rejection. A session that stops or is
+  replaced in that time can still be listed. A rejected reload lists it too,
+  when it had enabled the neighbor before a later step failed: the neighbor
+  is disabled again, and its session may start before it takes the stop. The
+  log warns when a stop has to wait, and `rbgp doctor` warns while the
+  session is up.
+  The receipt is not updated when the session stops later;
+  `rbgp neighbor <addr>` shows that.
 - Clearing `admin_down` does not acknowledge a max-prefix latch, a
   session-crash latch or a dampening capacity block, whether the reload
   applies in place or rebuilds the session. The cleared key is recorded, but
