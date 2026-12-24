@@ -1699,6 +1699,7 @@ fn a_full_writer_drains_ahead_of_the_marker_under_steady_changes() {
         if let Ok(update) = rx.try_recv() {
             taken += 1;
             if !update.end_of_rib.is_empty() {
+                assert!(paged, "End-of-RIB ahead of the first page");
                 assert!(!manager.is_initial_member_replay(peer));
                 return;
             }

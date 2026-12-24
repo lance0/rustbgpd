@@ -1825,6 +1825,7 @@ fn a_row_sent_between_the_unlock_and_its_resync_is_withdrawn() {
 /// reported again.
 #[test]
 fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    use super::super::outbound_owing::OwedFamily;
     use super::orr::{ORR_FEED, feed_update};
     use crate::orr::fixtures::{A, X, square_topology};
 
@@ -1833,17 +1834,27 @@ fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
     register_test_peer(&mut manager, peer_v4(ORR_FEED), 0);
     manager.handle_update(feed_update(square_topology(ORR_FEED), vec![]));
     let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    // The first page records a denial of the family that is not unlocked.
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let first = Ipv4Prefix::new(Ipv4Addr::new(11, 0, 0, 0), 24);
+    let route = make_route(first, Ipv4Addr::new(10, 0, 0, 1));
+    manager.handle_update(test_routes_received(source, vec![route]));
+    drain_route_chunks(&mut manager);
     let denied = ipv6_route(0).prefix;
-    let policy = Some(deny_prefixes_chain(&[denied]));
+    let policy = Some(deny_prefixes_chain(&[Prefix::V4(first), denied]));
     let mut client = Slots::join_with(manager, 2, &[], Some(vantage), &[], policy);
     let peer = client.peer;
     client.manager.resync_dirty_peers_bounded();
     assert_eq!(client.output.len(), 2, "no room for the unlock's resync");
+    let denials = |manager: &RibManager| {
+        let denied = records(manager, peer, &[]).denied.into_iter();
+        denied.map(|row| row.0).collect::<Vec<_>>()
+    };
+    assert_eq!(denials(&client.manager), [Prefix::V4(first)]);
     client.unlock_ipv6();
     client.ipv6 = 0;
     client.read();
     client.ipv6 = 1;
-    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
     let events = |manager: &RibManager| {
         let events = manager.route_event_history.iter();
         events
@@ -1858,7 +1869,7 @@ fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
     manager.handle_update(test_routes_received(source, routes));
     drain_route_chunks(manager);
     assert_eq!(client.output.len(), 1, "the change goes out");
-    assert_eq!(records(manager, peer, &[]).denied.len(), 1);
+    assert_eq!(denials(manager), [Prefix::V4(first), denied]);
     assert_eq!(events(manager), 1);
     let mut update = test_routes_received(source, Vec::new());
     let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
@@ -1868,9 +1879,14 @@ fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
     manager.handle_update(update);
     drain_route_chunks(manager);
     assert!(manager.loc_rib.first_table_open(peer));
+    // The restart owes the row and the denial of IPv6 by key, not the denial
+    // of IPv4: the pages go over that family again.
+    assert!(manager.restart_first_table(peer, false));
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV4_UNICAST), 0);
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV6_UNICAST), 2);
     client.finish(3, |_, _| {});
     let manager = &mut client.manager;
-    assert!(records(manager, peer, &[]).denied.is_empty());
+    assert_eq!(denials(manager), [Prefix::V4(first)]);
     manager.handle_update(test_routes_received(source, vec![ipv6_route(0)]));
     drain_route_chunks(manager);
     assert_eq!(events(manager), 2, "the second denial is reported");
