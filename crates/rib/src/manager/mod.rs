@@ -7555,7 +7555,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
-                    self.eor_source_synced(peer, (afi, safi));
+                    self.eor_source_synced(peer, (afi, safi), false);
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7621,7 +7621,7 @@ impl RibManager {
                         if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
                             self.rtc_membership_complete(peer);
                         }
-                        self.eor_source_synced(peer, (afi, safi));
+                        self.eor_source_synced(peer, (afi, safi), true);
                     }
                 }
             }

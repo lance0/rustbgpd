@@ -3002,9 +3002,10 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   the same rule applies as for selection: no wait if the family was not
   negotiated, rustbgpd did not advertise GR for it, or the neighbor sent
   no GR capability or set Restart State. A helper-only neighbor still owes
-  End-of-RIB. After a collision, the older session may have sent it already,
-  so rustbgpd waits only for a family it can refresh with Enhanced Route
-  Refresh (RFC 7313).
+  End-of-RIB. After a collision, the older session may have sent it already
+  and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
+  family it can refresh with Enhanced Route Refresh (RFC 7313), until that
+  refresh ends.
 - **Changed during the wait.** The neighbors and families to wait for are
   fixed at startup. A reload that removes a family from a neighbor ends the
   wait for that family only once the neighbor returns with the new families;

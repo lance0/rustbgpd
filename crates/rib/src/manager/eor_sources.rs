@@ -35,8 +35,19 @@ pub(super) const EOR_SOURCE_RETURN_LIMIT: Duration = Duration::from_secs(30);
 /// Neighbors named in the log line at a limit.
 const NAMED_SOURCES: usize = 16;
 
-/// One family's awaited neighbors, and whether each has a session.
-type Sources = HashMap<EorGraceTarget, bool>;
+/// What an awaited neighbor has still to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Awaited {
+    /// Return: it has no session.
+    Session,
+    /// Finish its table: with End-of-RIB, or with a refresh.
+    Table,
+    /// Finish the refresh asked of a collision survivor.
+    Refresh,
+}
+
+/// One family's awaited neighbors.
+type Sources = HashMap<EorGraceTarget, Awaited>;
 
 /// The wait, dropped once no family has a neighbor left in it.
 #[derive(Debug)]
@@ -92,7 +103,7 @@ impl RibManager {
             for family in source.families {
                 if family != crate::route::RtcRibRouteKey::afi_safi() {
                     let sources = waiting.entry(family).or_default();
-                    sources.insert(source.peer.clone(), false);
+                    sources.insert(source.peer.clone(), Awaited::Session);
                 }
             }
         }
@@ -154,17 +165,17 @@ impl RibManager {
                 .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
     }
 
-    /// Update `peer` in each family it is awaited in: `next` returns whether
-    /// it has a session, or `None` to stop waiting for it.
+    /// Update `peer` in each family it is awaited in: `next` returns what it
+    /// has still to do, or `None` to stop waiting for it.
     fn change_eor_source(
         &mut self,
         peer: PeerId,
-        next: impl Fn((Afi, Safi), &EorGraceTarget, bool) -> Option<bool>,
+        next: impl Fn((Afi, Safi), &EorGraceTarget, Awaited) -> Option<Awaited>,
     ) {
         self.change_eor_sources(|family, sources| {
             if let Some(target) = target_of(sources, peer) {
                 match next(family, &target, sources[&target]) {
-                    Some(up) => sources.insert(target, up),
+                    Some(awaited) => sources.insert(target, awaited),
                     None => sources.remove(&target),
                 };
             }
@@ -173,8 +184,9 @@ impl RibManager {
 
     /// `peer` has a session: wait for its End-of-RIB, or stop waiting where
     /// none is owed (Restart State, no GR exchange or not negotiated).
-    /// A collision survivor's End-of-RIB may be gone already, so it must be
-    /// able to answer the refresh it is asked for. Without the staged OPEN
+    /// A collision survivor lost the routes it had sent, and its End-of-RIB may
+    /// be gone already, so it must be able to answer the refresh it is asked
+    /// for, and only that refresh ends the wait. Without the staged OPEN
     /// the neighbor still counts as missing.
     pub(super) fn eor_source_up(
         &mut self,
@@ -186,8 +198,13 @@ impl RibManager {
         self.change_eor_source(peer, |family, _, _| {
             let refreshes =
                 open.peer_enhanced_refresh && crate::route::requests_route_refresh(family);
+            let awaited = if failback {
+                Awaited::Refresh
+            } else {
+                Awaited::Table
+            };
             (!open.peer_restart_state && eor_families.contains(&family) && (!failback || refreshes))
-                .then_some(true)
+                .then_some(awaited)
         });
     }
 
@@ -201,21 +218,23 @@ impl RibManager {
         let awaited = wait.waiting.values().filter(|_| !before_limit);
         let names = awaited.filter_map(|sources| Some(target_of(sources, peer)?.to_string()));
         let given_up = names.collect();
-        self.change_eor_source(peer, |_, _, _| before_limit.then_some(false));
+        self.change_eor_source(peer, |_, _, _| before_limit.then_some(Awaited::Session));
         warn_given_up(given_up);
     }
 
     /// `peer`'s current session has sent its whole `synced` table: its
-    /// End-of-RIB, or the end of an enhanced refresh.
-    pub(super) fn eor_source_synced(&mut self, peer: PeerId, synced: (Afi, Safi)) {
-        self.change_eor_source(peer, |family, _, up| (family != synced).then_some(up));
+    /// End-of-RIB, or the end of an enhanced `refresh`.
+    pub(super) fn eor_source_synced(&mut self, peer: PeerId, synced: (Afi, Safi), refresh: bool) {
+        self.change_eor_source(peer, |family, _, awaited| {
+            (family != synced || (awaited == Awaited::Refresh && !refresh)).then_some(awaited)
+        });
     }
 
     /// Configuration removed `peer`. An interface-only neighbor that only
     /// lost its endpoint (`keep_series`) stays awaited.
     pub(super) fn eor_source_deleted(&mut self, peer: PeerId, keep_series: bool) {
-        self.change_eor_source(peer, |_, target, up| {
-            (keep_series && matches!(target, EorGraceTarget::Interface(_))).then_some(up)
+        self.change_eor_source(peer, |_, target, awaited| {
+            (keep_series && matches!(target, EorGraceTarget::Interface(_))).then_some(awaited)
         });
     }
 
@@ -246,8 +265,8 @@ impl RibManager {
         wait.return_by = None;
         let mut names = BTreeSet::new();
         self.change_eor_sources(|_, sources| {
-            sources.retain(|target, up| {
-                let keep = *up && !marker_over;
+            sources.retain(|target, awaited| {
+                let keep = *awaited != Awaited::Session && !marker_over;
                 if !keep {
                     names.insert(target.to_string());
                 }
