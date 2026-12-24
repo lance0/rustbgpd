@@ -48,8 +48,10 @@ Renew(x) == [x EXCEPT !.s = [Fresh EXCEPT !.low = x.s.low], !.b.retry = "none",
 \* BFD, as the manager sees it.
 
 \* set_bfd_peer_disabled. A reload suspends publication; its end settles it.
+\* Until then a disable keeps the retry, which its undo still owes the session.
 SetBfd(x, off) ==
-    LET y == IF off THEN [x EXCEPT !.b.retry = "none"] ELSE x IN
+    LET y == IF off /\ ~(Reloading(x) /\ Rule("undo-keeps-bfd-retry"))
+             THEN [x EXCEPT !.b.retry = "none"] ELSE x IN
     IF mode = "none" \/ Reloading(x) THEN y
     ELSE IF off THEN [y EXCEPT !.b.off = TRUE, !.b.up = FALSE, !.b.msg = "none", !.b.hold = "none"]
     \* Enabling starts a new BFD session, which begins Down.
@@ -112,6 +114,13 @@ StartEnabled(x, acknowledge) ==
         z == IF acknowledge THEN [y EXCEPT !.n.latch = "none", !.n.crashes = 0] ELSE y
         w == SetBfd([z EXCEPT !.n.enabled = TRUE], FALSE)
     IN IF Withhold(x) THEN Mark(w, "recheck") ELSE w
+
+\* A rollback instead takes back the stop of the change it undoes, if the
+\* session has not taken it. No Start follows: the session never stopped. BFD's
+\* retry is still there, and Mark notes a Start that was not sent.
+Retract(x) ==
+    LET y == SetBfd([x EXCEPT !.s.late = FALSE, !.n.enabled = TRUE], FALSE)
+    IN IF Withhold(x) THEN Mark(y, "recheck") ELSE y
 
 \* add_peer_with_scope_admission. An incident on record keeps it disabled.
 Add(x, asked) ==
@@ -250,7 +259,7 @@ BfdNotice ==   \* handle_bfd_state_change
 
 BfdRetry ==   \* retry_bfd_commands
     /\ b.retry # "none" /\ ~Full(St)
-    /\ IF Reloading(St) THEN b.retry # "Start" /\ b.msg # "up" ELSE b.msg = "none"
+    /\ IF Reloading(St) THEN n.enabled /\ b.retry # "Start" /\ b.msg # "up" ELSE b.msg = "none"
     /\ LET x == [St EXCEPT !.b.retry = "none"]
        IN Set(IF ~n.enabled \/ ~Alive(St) THEN x
               ELSE IF b.retry = "Start" THEN [Push(x, "Start") EXCEPT !.b.hold = "none"]
@@ -380,11 +389,12 @@ UndoHot ==
     /\ LET x == Record(St, r.admin, r.every)
            stops == ~r.enabled /\ n.enabled
            starts == r.enabled /\ ~n.enabled /\ ~Held(St)
-           y == IF stops THEN Disable(x) ELSE IF starts THEN StartEnabled(x, FALSE)
+           y == IF stops THEN Disable(x)
+                ELSE IF starts THEN IF s.late THEN Retract(x) ELSE StartEnabled(x, FALSE)
                 ELSE IF ~r.enabled /\ Rule("disabled-has-no-countdown") THEN Disarm(x) ELSE x
            kept == Rule("restore-countdown") /\ r.saved # "none" /\ y.n.latch # "none"
        IN /\ stops => Alive(St)
-          /\ starts => CanStart(St)
+          /\ starts => s.late \/ CanStart(St)
           /\ Set(Undid(IF kept THEN [y EXCEPT !.n.latch = r.saved] ELSE y, "main"))
 
 UndoReplace ==
@@ -400,10 +410,11 @@ UndoRemove ==
 
 UndoAdd == Back("add") /\ Set(Undid([Detach(St) EXCEPT !.n.latch = "none", !.n.crashes = 0], "main"))
 
-Abort ==   \* abort_bfd_reload
+Abort ==   \* abort_bfd_reload. A recheck outlasts the hold from before the reload.
     /\ r.pc = "undo" /\ r.done = {}
     /\ LET owes == b.hold # "none" /\ r.hold = "none" /\ mode # "strict"
-           hold == IF r.hold # "none" THEN r.hold ELSE IF owes THEN "initial" ELSE b.hold
+           rechecks == b.hold = "recheck" /\ Rule("undo-keeps-recheck")
+           hold == IF r.hold # "none" /\ ~rechecks THEN r.hold ELSE IF owes THEN "initial" ELSE b.hold
            x == Publish([St EXCEPT !.b.hold = hold])
        IN Set(IF owes THEN Release(x) ELSE x)
 

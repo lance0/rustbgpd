@@ -2773,13 +2773,6 @@ fn validate_evpn_core_isolation(config: &Config) -> Result<(), ConfigError> {
         return Ok(());
     };
     let invalid = |reason: String| ConfigError::InvalidEvpnCoreIsolation { reason };
-    if !cfg!(target_os = "linux") {
-        return Err(invalid(
-            "the core-isolation hold drives Linux link admin state; it needs the EVPN \
-             dataplane on Linux"
-                .to_string(),
-        ));
-    }
     let bound: Vec<(&str, &str)> = config
         .ethernet_segments
         .iter()

@@ -965,3 +965,41 @@ async fn an_untouched_countdown_survives_a_replaced_session() {
         );
     }
 }
+
+/// Whether the neighbor was `admin_down` before the first, confirmed
+/// transaction makes no difference to a stop that came after it.
+#[tokio::test]
+async fn a_stop_after_cleared_admin_down_keeps_its_timer() {
+    let mut armed = Vec::new();
+    for was_down in [false, true] {
+        let up = with_timer(limited(1, "shutdown"), 600);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        if was_down {
+            let mut before = up.clone();
+            before.neighbors[0].admin_down = Some(true);
+            daemon.commit(&before).await;
+        }
+        let first = with_hold_time(up.clone(), 45);
+        daemon.apply(&first, "trial", async { true }).await.unwrap();
+        Box::pin(breach(&daemon.peers)).await;
+        daemon
+            .controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "trial".into(),
+            })
+            .await
+            .unwrap();
+        let running = daemon.info().await.max_prefix_restart_remaining_millis;
+        let second = with_hold_time(up.clone(), 30);
+        daemon
+            .apply(&second, "limit", async { true })
+            .await
+            .unwrap();
+        let after = Box::pin(abort_keeps_the_stop(&mut daemon)).await;
+        armed.push((was_down, running.is_some(), after.is_some()));
+        daemon.stop();
+    }
+    assert_eq!(armed, [(false, true, true), (true, true, true)]);
+}

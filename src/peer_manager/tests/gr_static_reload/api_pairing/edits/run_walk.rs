@@ -1610,3 +1610,54 @@ fn an_operator_disable_outlasts_admin_down_only_without_an_address() {
         assert_eq!(walk(&steps, false, SETTLE), Ok(()), "{name}, lost {lost}");
     }
 }
+
+/// A transaction clears `admin_down`, and its limit then stops the neighbor.
+/// Once confirmed, that stop keeps its countdown when a later transaction is
+/// aborted. Aborting the first one sets `admin_down` again.
+#[test]
+fn a_stop_after_cleared_admin_down_is_owed_its_restart() {
+    let change = |kind, edits, confirm| {
+        Step::Change(Change {
+            kind,
+            edits,
+            fails: None,
+            confirm,
+            busy: None,
+            during: None,
+            unsaved: Vec::new(),
+        })
+    };
+    for (name, lost) in [("a", false), (PORT, false), (PORT, true)] {
+        for operator in [None, Some(Event::Disable)] {
+            let down = [
+                Field::Limit(Some(1)),
+                Field::Restart(Some(40)),
+                Field::Down(true),
+            ];
+            let down = down.map(|field| (name, field)).to_vec();
+            let mut first = vec![change(Kind::Reload, down, false)];
+            first.extend(operator.map(|event| Step::Event((name, event))));
+            first.extend(lost.then_some(Step::Event((name, Event::Lose))));
+            let up = vec![(name, Field::Down(false))];
+            first.push(change(Kind::Transaction, up, true));
+            first.extend(lost.then_some(Step::Event((name, Event::Find))));
+            first.push(Step::Event((name, Event::Connect(3))));
+
+            let mut aborted = first.clone();
+            aborted.extend([Step::End(End::Abort, None), Step::Pass(41)]);
+            assert_eq!(walk(&aborted, true, SETTLE), Ok(()), "{aborted:?}");
+
+            // The first replaces the session, the second cancels the countdown.
+            for field in [Field::Hold(60_000), Field::Restart(None)] {
+                let mut later = first.clone();
+                later.extend([
+                    Step::End(End::Confirm, None),
+                    change(Kind::Transaction, vec![(name, field)], true),
+                    Step::End(End::Abort, None),
+                    Step::Pass(41),
+                ]);
+                assert_eq!(walk(&later, true, SETTLE), Ok(()), "{later:?}");
+            }
+        }
+    }
+}

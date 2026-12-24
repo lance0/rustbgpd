@@ -80,7 +80,7 @@ Functions are in `crates/evpn-linux/src/reconcile.rs` unless noted.
 | `ForgetRefusal` | `prune_missing_bridge_port_permanent_failures`, `forget_refusals_of_other_port_states` |
 | `Op`, `Rewrite` | `bum_filter.rs`: `diff_flag_plans`; `bum_ports_to_rewrite`; `ac_gate.rs`: `restore_ops`; the filters for incomplete lists in `reconcile_pass` |
 | `Record` | `reconcile_pass`: `last_bum_ports` |
-| `SlowRetry` | `reconcile_pass`: `last_port_refusal_retry` |
+| `SlowRetry` | `reconcile_pass`: `last_refusal_retry` |
 | `Write`, `Outcome` | `apply_plan`, `port_may_have_left_its_bridge` |
 | `Reply`, `Apply` | Linux, and `linux/bum_filter.rs`, `linux/ac_gate.rs` |
 | `FloodBaseline`, `WholeBaseline` | `reconcile_pass`: the updates of `last_bum_plan` and `last_ac_gate_managed` after `apply_plan`; `apply_plan` itself for a lost reply |
