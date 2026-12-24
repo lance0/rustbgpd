@@ -392,5 +392,6 @@ fn a_release_without_record_room_still_withdraws_a_paged_route() {
 }
 
 mod injected;
+mod live_work;
 mod one_sender;
 mod random;

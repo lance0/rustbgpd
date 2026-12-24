@@ -885,12 +885,23 @@ impl RibManager {
     }
 
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
+        self.input_retirement_refusal(rib, false)
+    }
+
+    fn input_retirement_refusal(
+        &self,
+        rib: &AdjRibIn,
+        teardown: bool,
+    ) -> Option<PacedFallbackCause> {
         if self.source_departure.is_some() {
             Some(PacedFallbackCause::SlotBusy)
-        } else if self
-            .selection_deferral
-            .as_ref()
-            .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+        } else if let Some(state) = &self.selection_deferral
+            && state.may_hold()
+            && !(teardown
+                && state.sole_waiting_family().is_some_and(|family| {
+                    self.live_family_beside_empty_hold(family).is_some()
+                        && rib.unicast_lens()[usize::from(family.0 == Afi::Ipv6)] == 0
+                }))
         {
             Some(PacedFallbackCause::SelectionRelease)
         } else if !rib.only_unicast_retirement()
@@ -954,14 +965,15 @@ impl RibManager {
             crate::manager::helpers::FLOWSPEC_FAMILIES,
             flowspec,
         );
-        // A selection hold or a non-unicast table needs the atomic teardown.
+        // A teardown confined to the released family can leave a sibling
+        // waiting. Reset and retention still need the atomic selection view.
         // So do conditional advertisement and FlowSpec validation: they read
         // several prefixes together, and a page-by-page view can show them a
         // state that never existed as a whole.
         let input_refused = if pace_departure
             && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
         {
-            let cause = self.detached_input_refusal(&rib);
+            let cause = self.input_retirement_refusal(&rib, true);
             if let Some(cause) = cause {
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
                 true
@@ -2438,6 +2450,16 @@ impl RibManager {
             && record.suspended_policy_duties.is_none()
         {
             record.held_policy_page = [None; 2];
+        }
+        // A retained record that lacks what the last reload changed would hide
+        // denials from the next session's events. That one starts a new record.
+        if self.denial_record_pending(peer) {
+            if let Some(tables) = private.as_deref_mut()
+                && let Some(record) = self.policy_filtered_routes.remove(&peer)
+            {
+                tables.add_denials(record);
+            }
+            self.clear_policy_filtered_routes_for_peer(peer);
         }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
         // Ordinary and GR session ends can detach the registered receiver.

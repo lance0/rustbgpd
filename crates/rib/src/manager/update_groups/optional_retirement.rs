@@ -5,7 +5,7 @@ use crate::adj_rib_out::BucketCursor;
 use super::policy_transition::retire_inventory_vec;
 use super::{
     AddrMap, BatchedMemberSupplement, BatchedTransitionCounters, FastMap, GroupRibOut,
-    NextHopAction, PeerId, PolicyLabel, PolicyRows, Prefix, Route, ShardedMap,
+    NextHopAction, PeerId, PolicyLabel, PolicyRows, Prefix, Route, RuleClasses, ShardedMap,
 };
 
 /// An optional preparation can be discarded before ever gaining a member.
@@ -96,6 +96,7 @@ impl GroupRibOut {
 pub(in crate::manager) struct RejectedBatchedInventory {
     announce: Vec<Route>,
     next_hop: Vec<Option<NextHopAction>>,
+    classes: RuleClasses,
     supplements: Option<AddrMap<PeerId, BatchedMemberSupplement>>,
     permit_totals: Option<FastMap<Option<PolicyLabel>, u64>>,
     permit_by_source: Option<AddrMap<PeerId, FastMap<Option<PolicyLabel>, u64>>>,
@@ -110,6 +111,7 @@ impl RejectedBatchedInventory {
     pub(super) fn new(
         announce: Vec<Route>,
         next_hop: Vec<Option<NextHopAction>>,
+        classes: RuleClasses,
         supplements: AddrMap<PeerId, BatchedMemberSupplement>,
         counters: BatchedTransitionCounters,
     ) -> Self {
@@ -119,6 +121,7 @@ impl RejectedBatchedInventory {
         Self {
             announce,
             next_hop,
+            classes,
             // These fresh maps have only inserted rows. Keep their allocation
             // ownership explicitly until release; logical capacity can shrink
             // as removals leave tombstones.
@@ -133,6 +136,7 @@ impl RejectedBatchedInventory {
     pub(in crate::manager) fn has_work(&self) -> bool {
         !self.announce.is_empty()
             || !self.next_hop.is_empty()
+            || !self.classes.is_empty()
             || self.supplements.is_some()
             || self.permit_totals.is_some()
             || self.permit_by_source.is_some()
@@ -141,6 +145,7 @@ impl RejectedBatchedInventory {
     fn retire_vectors(&mut self, budget: &mut usize) -> bool {
         retire_inventory_vec(&mut self.announce, budget)
             && retire_inventory_vec(&mut self.next_hop, budget)
+            && self.classes.retire_page(budget)
     }
 
     // The retiring table supplies the keys. Avoid a hash iterator that could
@@ -184,7 +189,13 @@ impl RejectedBatchedInventory {
             return false;
         }
         debug_assert!(self.permit_by_source.as_ref().is_none_or(AddrMap::is_empty));
-        debug_assert!(self.supplements.as_ref().is_none_or(AddrMap::is_empty));
+        // A stopped comparison keeps the corrections of a source that left,
+        // so the table has no row that leads to them.
+        if let Some(supplements) = &mut self.supplements
+            && !retire_supplements(supplements, budget)
+        {
+            return false;
+        }
         release_empty_map(&mut self.permit_totals, budget)
             && release_empty_map(&mut self.permit_by_source, budget)
             && release_empty_map(&mut self.supplements, budget)
@@ -207,6 +218,24 @@ impl RejectedBatchedInventory {
         }
         true
     }
+}
+
+/// Release private corrections under a shared budget, whatever source they
+/// belong to. `false` leaves the rest.
+pub(super) fn retire_supplements(
+    supplements: &mut AddrMap<PeerId, BatchedMemberSupplement>,
+    budget: &mut usize,
+) -> bool {
+    while let Some(&source) = supplements.keys().next() {
+        let supplement = supplements.get_mut(&source).expect("just read");
+        if !retire_inventory_vec(&mut supplement.announce, budget) || *budget == 0 {
+            return false;
+        }
+        // Withdrawal keys are Copy; only their allocation remains.
+        *budget -= 1;
+        supplements.remove(&source);
+    }
+    true
 }
 
 fn release_empty_map<T>(map: &mut Option<T>, budget: &mut usize) -> bool {
@@ -263,6 +292,12 @@ impl OptionalGroupRetirement {
     #[cfg(test)]
     pub(in crate::manager) fn refused_inventory_rows_remaining(&self) -> Option<usize> {
         self.rejected.as_ref().map(|scratch| scratch.announce.len())
+    }
+
+    #[cfg(test)]
+    pub(in crate::manager) fn refused_rules_remaining(&self) -> usize {
+        let scratch = self.rejected.as_ref();
+        scratch.map_or(0, |scratch| scratch.classes.len())
     }
 
     pub(in crate::manager) fn export_policy(&self) -> Option<&rustbgpd_policy::PolicyChain> {
@@ -408,7 +443,7 @@ impl OptionalGroupRetirement {
         if !denials_retired {
             return false;
         }
-        self.group.single_best_denials.labels.clear();
+        self.group.denial_counts.labels.clear();
         let otc_retired = match &mut self.group.otc_blocked {
             OtcBlocked::Optional(map) => self.otc.drain(map, budget, |_| checkpoint()),
             OtcBlocked::Ordinary(map) => {

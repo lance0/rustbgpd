@@ -1218,6 +1218,9 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// the ADR-0126 lane substitution toward each winner's source
     /// (announce) and the displaced/retired own-sourced slot (withdraw).
     pub(in crate::manager) supplements: AddrMap<PeerId, BatchedMemberSupplement>,
+    /// Every prefix that either table denies a path of, in no order. The
+    /// members' own records can differ from the destination only there.
+    pub(in crate::manager) denied: Vec<Prefix>,
     pub(super) counters: BatchedTransitionCounters,
 }
 
@@ -1270,14 +1273,6 @@ pub(super) struct BatchedTransitionCounters {
     pub(super) lane_by_winner_source: AddrMap<PeerId, FastMap<Option<PolicyLabel>, u64>>,
     pub(super) deny_totals: FastMap<Option<PolicyLabel>, u64>,
     pub(super) deny_by_source: AddrMap<PeerId, FastMap<Option<PolicyLabel>, u64>>,
-}
-
-impl BatchedTransitionInventory {
-    /// Every path the destination denies, each a row of a member's record.
-    pub(in crate::manager) fn denied_paths(&self) -> usize {
-        let denied: u64 = self.counters.deny_totals.values().sum();
-        usize::try_from(denied).unwrap_or(usize::MAX)
-    }
 }
 
 impl BatchedTransitionCounters {

@@ -89,7 +89,7 @@ impl GroupRibOut {
             }
         };
         if retired {
-            self.single_best_denials.labels.clear();
+            self.denial_counts.labels.clear();
         }
         retired
     }

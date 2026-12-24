@@ -39,7 +39,7 @@ impl GroupDenials {
         None
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(in crate::manager) fn len(&self) -> usize {
         match self {
             Self::Empty => 0,
             Self::One(..) => 1,
@@ -54,7 +54,7 @@ impl GroupDenials {
         }
     }
 
-    pub(super) fn get(&self, key: &Identity) -> Option<&Label> {
+    pub(in crate::manager) fn get(&self, key: &Identity) -> Option<&Label> {
         match self {
             Self::Empty => None,
             Self::One(k, label) => (key == k).then_some(label),
@@ -124,12 +124,12 @@ impl ExactSizeIterator for RetiringDenials {}
 /// Initial replay counts the group's current denials at enrollment, before
 /// a live change can replace a denial whose prefix has not been replayed.
 #[derive(Default)]
-pub(super) struct SingleBestDenials {
+pub(super) struct DenialCounts {
     // By family (whether IPv6) and label.
     pub(super) labels: BTreeMap<(bool, Label), (u64, BTreeMap<PeerId, u64>)>,
 }
 
-impl SingleBestDenials {
+impl DenialCounts {
     /// The denials that `peer` counts, without the families that a selection
     /// hold keeps back: the release evaluates and counts those.
     pub(super) fn extend_counter_rows(

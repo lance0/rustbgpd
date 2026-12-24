@@ -580,16 +580,31 @@ MoveTogether(who, from, to) ==
 \* only the rows that reach it in a new form. Clients that write routes alike
 \* share one comparison, but each leaves out its own routes.
 Needs(c, old, m) == {p \in Keys(View(c, m.ann)) : Wire(c, old[p]) # Wire(c, m.ann[p])}
+\* During a hold it needs a held family without routes, as pages do, also in both
+\* tables. A record may be there then, but a clean move does not write to it: it
+\* must have the whole table, and the prefixes stay the same.
+Clean(c, from, m) ==
+    LET k == s.cl[c]
+    IN /\ ~InUse(c) /\ [k EXCEPT !.proof = NoProof, !.eor = @ \ s.held] = Fresh(from)
+       /\ \/ k.proof = NoProof
+          \/ s.held = {} /\ s.late # {}
+          \/ /\ s.held # {} /\ k.proof = Proof(Keys(View(c, s.tab[from])))
+             /\ Rule("recorded-prefixes-stay") => m.wd = {} /\ Keys(m.ann) \subseteq Keys(s.tab[from])
 Prepare(who, from, to) ==
-    /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on /\ s.held = {}
-    /\ \A c \in who : ~InUse(c) /\ [s.cl[c] EXCEPT !.proof = IF s.late = {} THEN @ ELSE NoProof] = Fresh(from)
+    /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on
+    /\ \/ s.held = {}
+       \/ /\ s.late = {} /\ s.held # Prefixes
+          /\ Rule("clean-beside-empty") =>
+                /\ Pages(s) /\ \A p \in s.held : s.best[p] = No
+                /\ (Keys(s.tab[from]) \cup Keys(Table(s, to))) \cap s.held = {}
+    /\ \A c \in who : Clean(c, from, Diff(s.tab[from], Table(s, to)))
     /\ LET m == Diff(s.tab[from], Table(s, to))
            first == CHOOSE c \in who : TRUE
        IN s' = [s EXCEPT !.move = [on |-> TRUE, who |-> who, from |-> from, to |-> to,
             m |-> m, rows |-> Table(s, to),
             needs |-> [c \in Clients |-> IF c \notin who THEN {}
                         ELSE Needs(IF Rule("own-comparison") THEN c ELSE first, s.tab[from], m)]]]
-    /\ Seen("Prepare")
+    /\ Seen(IF s.held = {} THEN "Prepare" ELSE "PrepareInHold")
 
 \* The two groups then get the changes that they waited for.
 Resume(S, lose) == [Pass(S, S.best, {S.move.from, S.move.to}, lose) EXCEPT !.move = NoMove]
