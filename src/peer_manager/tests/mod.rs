@@ -2201,6 +2201,7 @@ fn spawn_rfc8212_rib_stub(
 
 mod admin_down;
 mod bfd;
+mod bfd_walk;
 mod bmp_periodic;
 mod candidate_sources;
 mod cohort_budgets;

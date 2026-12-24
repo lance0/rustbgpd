@@ -1661,3 +1661,81 @@ fn a_stop_after_cleared_admin_down_is_owed_its_restart() {
         }
     }
 }
+
+/// A static session adopts the restored limit before publication. A port
+/// keeps the trial limit until the new binding can be committed.
+async fn refused_abort_limit(name: &'static str) {
+    let mut walk = Box::pin(Walk::new(false, Arc::default(), SETTLE)).await;
+    let info = async |walk: &Walk| {
+        let (reply, infos) = oneshot::channel();
+        walk.daemon
+            .peers
+            .send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        let address = walk.key(name).address;
+        let infos = infos.await.unwrap();
+        infos
+            .into_iter()
+            .find(|i| i.address == address || (name == PORT && i.interface_only.is_some()))
+            .unwrap()
+    };
+    let limit = |i: &rustbgpd_api::peer_types::PeerInfo| {
+        i.inbound_prefix_limits
+            .iter()
+            .find(|r| r.family == "ipv4_unicast")
+            .map(|r| r.limit)
+    };
+    let raise = Change {
+        kind: Kind::Transaction,
+        edits: vec![(name, Field::Limit(Some(3)))],
+        fails: None,
+        confirm: true,
+        busy: None,
+        during: None,
+        unsaved: Vec::new(),
+    };
+    walk.change(&raise).await.unwrap();
+    assert_eq!(limit(&info(&walk).await), Some(3));
+    let request = proto::AbortConfigTransactionRequest {
+        confirm_id: "walk".to_owned(),
+    };
+    let abort = tokio::spawn(walk.daemon.controller.clone().abort(request));
+    let Some(ConfigEvent::ConfigTransactionCommitted {
+        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ..
+    }) = walk.daemon.persist.recv().await
+    else {
+        panic!("a rollback stages the prior file");
+    };
+    let _ = staged.send(Ok(()));
+    let publish = commit.await.unwrap();
+    let staged_limit = limit(&info(&walk).await);
+    assert_eq!(staged_limit, Some(if name == PORT { 3 } else { 2 }));
+    if name != PORT {
+        walk.start((name, Event::Connect(3)));
+        loop {
+            if info(&walk).await.admin_down_reason == Some(AdminDownReason::MaxPrefixLatched) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    let _ = publish.send(ConfigPersistCommitOutcome::NotPublished("refused".into()));
+    abort.await.unwrap().unwrap_err();
+    let end = info(&walk).await;
+    assert_eq!(limit(&end), Some(3));
+    assert!(end.enabled, "{name}: {:?}", end.admin_down_reason);
+    walk.daemon.rib_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_abort_restores_the_limit_on_static_and_interface_neighbors() {
+    for name in ["a", PORT] {
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        // Keep the paused clock from advancing the confirmation timeout.
+        tokio::task::spawn_blocking(move || ended.recv_timeout(Duration::from_secs(40)));
+        Box::pin(refused_abort_limit(name)).await;
+        drop(done);
+    }
+}

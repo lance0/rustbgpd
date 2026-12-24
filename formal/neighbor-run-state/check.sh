@@ -65,10 +65,13 @@ start accept RunState two-slots 's/"none"/"none", "relaxed"/'
 start accept RunState strict-bfd "$one;"'s/"none"/"strict"/' \
     Take LateStop Connect Drop Breach Crash BreachNotice CrashNotice \
     Enable DisableByOperator Delete ReAdd Timer \
-    BfdUp BfdDown BfdFail BfdRevoke BfdNotice BfdRetry \
+    BfdUp BfdDown BfdFail BfdRevoke BfdReport BfdNotice BfdLossInReload BfdRetry \
     Begin ApplyLimit ApplyHot ApplyReplace ApplyRemove ApplyAdd Commit \
     Fail UndoLimit UndoHot UndoReplace UndoRemove UndoAdd Abort Settle Finish
 start accept Restarts countdown-ends ''
+# Strict mode changes, and sessions are replaced outside a reload too.
+start accept RunState bfd-replaced "$one;"'s/CrashLimit = 2/CrashLimit = 1/;s/Kinds = .*/Kinds = {"strict", "rebuild", "hot"}/;s/"none"/"relaxed", "strict"/' \
+    Rebuild BfdRevoke BfdReport BfdLossInReload BfdRetry ApplyHot Commit UndoHot Abort
 # Import rollback walk: one slot keeps the held-exit checks short.
 start accept RunState walk-import "$one;"'s/Kinds = .*/Kinds = {"import"}/;s/"none"/"none", "relaxed"/' \
     ReAdd Take Connect Crash CrashNotice Begin ApplyImport HoldExit \
@@ -89,15 +92,34 @@ drop restart-after-undo Undone hot
 drop restore-countdown Undone hot
 drop no-restart-after-disable OneAttempt
 drop crash-latch-ends-countdown Enabled
-drop recheck-replaces-start Gated '' strict
 drop undo-keeps-bfd-retry Gated hot strict
-drop undo-keeps-recheck Gated hot strict
 drop disabled-has-no-countdown OneAttempt hot
 drop disabled-has-no-countdown OneAttempt replace
 drop hold-owned-exit ExitHeld import
 drop return-held-exit ExitReturned import
 drop return-held-once ExitReturned import
 drop original-attests-undo ImportOriginal import
+
+# bfd RULE PROPERTY [KINDS [MODEL-EDIT]]: the same for a rule about BFD when a
+# session is replaced or enabled, or strict mode changes.
+bfd() {
+    local kinds=${3-}
+    start reject "without-$1-${kinds//[!a-z]/}-$2" "$2" \
+        "$one;s/Kinds = .*/Kinds = {$kinds}/;s/\"none\"/\"relaxed\", \"strict\"/;s/Dropped = {}/Dropped = {\"$1\"}/" "${4-}"
+}
+bfd replacement-keeps-bfd Failed '"rebuild"'
+bfd failure-holds-replacement Failed '"rebuild"'
+bfd failed-replacement-ends-bfd Failed '"rebuild"'
+bfd undo-releases-start Failed '"strict", "hot"'
+bfd permit-ends-failure Failed
+# The replacement takes over that failure even if no report cancels the Start.
+bfd permit-ends-failure Failed '"rebuild"' 's/"failure" -> CancelStart(y)/"failure" -> y/'
+bfd start-ends-hold Failed '"rebuild"'
+bfd enable-overrides-failure Failed
+bfd enable-ends-hold Failed
+bfd enable-cancels-stop Runs
+bfd waiting-start-is-recheck Failed
+bfd waiting-start-is-recheck Gated
 
 # fault NAME PROPERTY MODEL-EDIT [CFG-EDIT]
 fault() { start reject "$1" "$2" "$one;${4-s/Kinds = .*/Kinds = {\}/}" "$3"; }
