@@ -10,11 +10,6 @@ Run `just check-route-request` from the repository root. This optional local
 check needs Bash, Java and GNU coreutils. The [runner](../tlc.sh) checks the
 pinned TLA+ tools 1.7.4 jar before use. Set `TLA2TOOLS_JAR` to use a local copy.
 
-The rules come from RFC 5291 §6 (outbound filters), RFC 4684 §6 (Route Target
-membership), RFC 7313 §4 (refresh markers) and RFC 4724 §4 (End-of-RIB). The
-[RFC notes](../../docs/reference/rfc-notes.md#rfc-5291--rfc-5292--outbound-route-filtering-address-prefix-orf)
-explain the order of an outbound filter and End-of-RIB.
-
 ## What the receiver sees
 
 The [model](RouteRequest.tla) has two eligible keys and one that export
@@ -58,6 +53,16 @@ successful table and marker admission. The receiver must then have its
 initial End-of-RIB without another peer event, even if it never sends its
 membership, filter or refresh. This assumes timer service, release of local
 holds and a reader that resumes. It does not prove scheduling fairness.
+
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `Closed` | RFC 5291 §6 for an outbound filter, RFC 4684 §6 for Route Target membership |
+| `Exact`, `Withdrawn` | RFC 4271 §9.1.3, RFC 5291 §6 and RFC 4684 §6. That a `DEFER` filter applies to later changes at once: our own documentation only, [receive-side Prefix ORF](../../docs/reference/configuration.md#receive-side-prefix-orf-rfc-52915292) |
+| `Ordered` | RFC 4724 §4.2 for the table before End-of-RIB, RFC 7313 §4 for End-of-RIB before a refresh answer. That End-of-RIB to a helper waits for its outbound filter: our own [RFC notes](../../docs/reference/rfc-notes.md#rfc-5291--rfc-5292--outbound-route-filtering-address-prefix-orf) only, which derive it from RFC 4724 §4.2 |
+| `SeparateAnswer` | RFC 7313 §4: no BoRR before End-of-RIB. FRR 10.7.1 also keeps such a request and answers it after End-of-RIB |
+| `Completes` | RFC 4684 §6 for the limit of 60 seconds on Route Target membership. The same limit for an outbound filter: our own RFC notes only |
 
 ## Negative controls
 

@@ -22,9 +22,16 @@ TLC exports 148 distinct single-session edges: eight phase/timer combinations ×
 
 The recipe mutates temporary model copies to reproduce [the pre-0.15.0 retry timer left armed in Idle](../../crates/fsm/CHANGELOG.md), premature establishment on UPDATE, missing OPEN, initial KEEPALIVE or TCP close, skipped promotion, early KEEPALIVE, retaining both connections and missing either collision trigger. Each run must report the expected invariant and exit with TLC status 12. A timeout fails even after the diagnostic appears.
 
-## Difference from RFC 4271
+## Where the rules come from
 
-The model follows the crate on TCP failure (Event 18). In Connect and Active, Rust restarts ConnectRetry and enters or stays in Active. [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2) specifies Idle in both cases when DelayOpen is inactive. It stops ConnectRetry in Connect but restarts it in Active. The model omits DelayOpen and passive-start events. It covers accepting TCP connections after a normal start.
+| Rule | Source |
+|---|---|
+| Phases, timers and messages of one session (`Handshake`, `Released`, `Resources`) | [RFC 4271 §8.2.2](https://www.rfc-editor.org/rfc/rfc4271#section-8.2.2), with one difference below |
+| Which of two connections stays (`OneWinner`) | RFC 4271 §6.8 |
+| A primary in OpenSent takes part in a collision | RFC 4271 §6.8 allows it if the BGP Identifier is known by other means. Taking it from the OPEN of the other connection, as FRR 10.7.1 does, is our own reading: [RFC notes](../../docs/reference/rfc-notes.md#68--bgp-identifier-collision) |
+| The candidate holds back its KEEPALIVE (`CandidateHeld`) | Our own documentation only: the same RFC notes |
+
+The model follows the crate on TCP failure (Event 18). In Connect and Active, Rust restarts ConnectRetry and enters or stays in Active. RFC 4271 §8.2.2 specifies Idle in both cases when DelayOpen is inactive. It stops ConnectRetry in Connect but restarts it in Active. The model omits DelayOpen and passive-start events. It covers accepting TCP connections after a normal start.
 
 ## Action map
 
