@@ -254,7 +254,7 @@ async fn observe(
     tx.send(RibUpdate::QueryNeighborRibSnapshots {
         peers: ADDRESSES.map(PeerId::from_ipv4).to_vec(),
         comparison: None,
-        include_retained: false,
+        include_retained: rustbgpd_rib::RetainedRows::None,
         reply,
     })
     .await

@@ -794,6 +794,13 @@ impl RibPeerSlot {
         }
     }
 
+    /// Whether `other` is a clone of this slot.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.cell, &other.cell)
+    }
+
     /// The handle, once assigned or allocated.
     #[must_use]
     pub fn get(&self) -> Option<rustbgpd_rib::PeerId> {

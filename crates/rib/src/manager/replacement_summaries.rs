@@ -7,7 +7,7 @@ use super::update_groups::admitted_recovery::AdmittedRecovery;
 use super::update_groups::{GroupKey, GroupMembership, GroupRibOut, compare_update_groups};
 use super::{QUERY_BUDGET_PER_CHUNK, RibManager};
 use crate::PeerId;
-use crate::update::{NeighborRibSnapshot, RibSummaryQuery};
+use crate::update::{NeighborRibSnapshot, RetainedRows, RibSummaryQuery};
 use std::collections::{HashMap, HashSet};
 use std::task::{Context, Poll};
 use tokio::sync::mpsc;
@@ -75,7 +75,7 @@ impl ReplacementSummaries {
             reply,
         } = query;
         !reply.is_closed()
-            && (*include_retained
+            && (*include_retained != RetainedRows::None
                 || peers
                     .iter()
                     .any(|peer| !self.view.neighbors.contains_key(peer))
@@ -104,7 +104,7 @@ impl SummaryProjection {
             return;
         }
         let mut retained = std::collections::BTreeSet::new();
-        if include_retained {
+        if include_retained != RetainedRows::None {
             retained = live.expect("live retained roster").gr_retention_peers();
             retained.extend(
                 self.neighbors
@@ -118,6 +118,7 @@ impl SummaryProjection {
             reply,
             peers,
             comparison,
+            include_retained,
             retained,
             |peer| {
                 self.neighbors.get(&peer).cloned().unwrap_or_else(|| {
@@ -530,7 +531,7 @@ mod tests {
                 peers: Vec::new(),
                 comparison: None,
                 reply,
-                include_retained: false,
+                include_retained: RetainedRows::None,
             })
             .unwrap();
             response
@@ -622,7 +623,7 @@ mod tests {
                     peers: vec![unknown, waiter, unknown],
                     comparison: Some((unknown, waiter)),
                     reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
                 let (canceled_reply, canceled_response) = oneshot::channel();
@@ -631,7 +632,7 @@ mod tests {
                     peers: vec![unknown],
                     comparison: None,
                     reply: canceled_reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
                 manager.with_replacement_summary_reads("apply", |manager| {
@@ -651,7 +652,7 @@ mod tests {
             peers: Vec::new(),
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: RetainedRows::None,
         })
         .unwrap();
         manager.drain_summary_queries();
@@ -683,8 +684,8 @@ mod tests {
                 .unwrap();
                 response
             };
-            let first = queue(true);
-            let mut next = queue(false);
+            let first = queue(RetainedRows::All);
+            let mut next = queue(RetainedRows::None);
             let context = manager.replacement_readiness.as_ref().unwrap();
             super::super::service_replacement_readiness(context, false);
             assert!(matches!(
@@ -786,7 +787,7 @@ mod tests {
                     peers: Vec::new(),
                     comparison: None,
                     reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
             context.state.lock().unwrap().last_service -= budget;
@@ -855,7 +856,7 @@ mod tests {
                             peers: Vec::new(),
                             comparison: None,
                             reply,
-                            include_retained: false,
+                            include_retained: RetainedRows::None,
                         })
                         .unwrap();
                     snapshots.push(response);
@@ -926,7 +927,7 @@ mod tests {
                     peers: Vec::new(),
                     comparison: None,
                     reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
             (count, snapshot)
@@ -1022,7 +1023,7 @@ mod tests {
                     peers: Vec::new(),
                     comparison: None,
                     reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
             response
@@ -1199,7 +1200,7 @@ mod tests {
                     peers: Vec::new(),
                     comparison: None,
                     reply,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                 })
                 .unwrap();
                 replies.push(response);

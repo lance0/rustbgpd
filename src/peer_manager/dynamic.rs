@@ -722,15 +722,26 @@ impl PeerManager {
         self.dead_lettered_pending.insert(peer_addr, entry);
     }
 
+    /// Remove the intent saved for the dynamic neighbor at `peer_addr`. It also
+    /// ends when a static neighbor that had the address since is deleted, but
+    /// not when the add of that neighbor is undone.
+    pub(super) fn take_dead_lettered_pending(
+        &mut self,
+        peer_addr: IpAddr,
+    ) -> Option<DeadLetteredPending> {
+        let saved = self.dead_lettered_pending.remove(&peer_addr)?;
+        self.dead_lettered_pending_order
+            .retain(|candidate| *candidate != peer_addr);
+        Some(saved)
+    }
+
     /// Drain any dead-lettered hot-apply / Route Refresh intent for a
     /// freshly accepted dynamic peer at this address and apply it to the
     /// new `ManagedPeer`. No-op if no entry exists.
     pub(super) fn restore_dead_lettered_pending(&mut self, peer_addr: IpAddr) {
-        let Some(prev) = self.dead_lettered_pending.remove(&peer_addr) else {
+        let Some(prev) = self.take_dead_lettered_pending(peer_addr) else {
             return;
         };
-        self.dead_lettered_pending_order
-            .retain(|candidate| *candidate != peer_addr);
         let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
             return;
         };

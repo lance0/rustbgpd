@@ -965,9 +965,10 @@ impl PeerManager {
                 .detach_peer_for_delete(peer.clone(), false, None, true, None, None)
                 .await
             {
-                Ok(peer) => {
-                    detached.push(peer);
+                Ok(detach) => {
+                    detached.push(detach);
                     runtime_state.push(state);
+                    self.take_dead_lettered_pending(peer.address);
                 }
                 Err(error) => {
                     remove_failure = Some(format!("remove {peer}: {error}"));
@@ -1418,6 +1419,18 @@ impl PeerManager {
                 "{error}; restoring the prior generation failed: {unwind}"
             )),
         }
+    }
+
+    /// Undo a reload that added only `peer`.
+    #[cfg(test)]
+    pub(super) async fn unwind_added_neighbor(&mut self, peer: PeerKey) {
+        let applied = AppliedEffects {
+            added: vec![peer],
+            ..Default::default()
+        };
+        Box::pin(self.unwind_reload_generation(applied))
+            .await
+            .unwrap();
     }
 
     fn unwind_read_admission(failures: &[String], reason: &'static str) -> OperatorReadAdmission {

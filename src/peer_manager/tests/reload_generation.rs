@@ -488,11 +488,13 @@ impl GenerationHarness {
                 managed.rfc8212_external,
             )
             .unwrap();
-        managed.transport_config = resolved.transport_config;
         managed.import_policy = resolved.import_policy;
         managed.export_policy = resolved.export_policy;
-        managed.max_prefixes = managed.transport_config.max_prefixes;
+        managed.max_prefixes = resolved.transport_config.max_prefixes;
         managed.max_prefix_restart_seconds = resolved.max_prefix_restart_seconds;
+        self.mgr
+            .peers
+            .set_transport_config(&peer, resolved.transport_config);
         peer
     }
 

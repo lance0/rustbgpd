@@ -395,7 +395,7 @@ async fn held_writer_head_preserves_gr_expiry_cutoff_for_queued_refresh() {
         .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![source],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         })
         .unwrap();

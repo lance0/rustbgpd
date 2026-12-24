@@ -25,9 +25,9 @@ use crate::update::{
     ExplainBestPath, ExportDestination, FibInstallCandidatesPage, ImportRollbackTeardown,
     LocalRouteExports, MrtPeerEntry, MrtSnapshotChunk, MrtSnapshotCursor, MrtSnapshotData,
     MrtSnapshotPeer, MrtSnapshotPhase, NeighborRibSnapshot, NeighborRibSnapshotResponse,
-    PeerRouteExport, RibRowFilter, RouteExportCursor, RouteExportDisposition, RouteExportPage,
-    RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion,
-    RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
+    PeerRouteExport, RetainedRows, RibRowFilter, RouteExportCursor, RouteExportDisposition,
+    RouteExportPage, RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError,
+    RoutePageVersion, RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
     VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query,
     prefix_route_query, prefix_route_query_plan, route_query_key,
 };
@@ -316,6 +316,7 @@ pub(super) mod mrt_chunks_built {
 fn materialize_neighbor_rib_snapshot(
     peers: Vec<PeerId>,
     comparison: Option<(PeerId, PeerId)>,
+    include_retained: RetainedRows,
     retained_candidates: BTreeSet<PeerId>,
     mut is_canceled: impl FnMut() -> bool,
     mut build_row: impl FnMut(PeerId) -> NeighborRibSnapshot,
@@ -338,7 +339,12 @@ fn materialize_neighbor_rib_snapshot(
         if is_canceled() {
             return None;
         }
-        if requested.contains(&peer) {
+        let asked = match include_retained {
+            RetainedRows::None => false,
+            RetainedRows::All => true,
+            RetainedRows::At(address) => peer.addr() == address,
+        };
+        if !asked || requested.contains(&peer) || peer.is_superseded() {
             continue;
         }
         let row = build_row(peer);
@@ -361,13 +367,16 @@ fn materialize_neighbor_rib_snapshot(
 }
 
 /// Answer one aggregate neighbor snapshot. `retained_candidates` are the
-/// peers that may hold GR/LLGR retention (empty unless the request set
-/// `include_retained`); those it names that the request did not are
-/// returned as `retained` rows when they still retain something.
+/// peers that may hold GR/LLGR retention, live or in a frozen view (empty
+/// for [`RetainedRows::None`]). Those that `include_retained` asks for, that
+/// the request does not name and that still retain something are returned as
+/// `retained` rows. Either source can hold an identity whose address another
+/// one has taken; it is left out here, once for both.
 pub(super) fn send_neighbor_rib_snapshot(
     reply: tokio::sync::oneshot::Sender<NeighborRibSnapshotResponse>,
     peers: Vec<PeerId>,
     comparison: Option<(PeerId, PeerId)>,
+    include_retained: RetainedRows,
     retained_candidates: BTreeSet<PeerId>,
     build_row: impl FnMut(PeerId) -> NeighborRibSnapshot,
     build_comparison: impl FnOnce(PeerId, PeerId) -> UpdateGroupPeerComparison,
@@ -375,6 +384,7 @@ pub(super) fn send_neighbor_rib_snapshot(
     let Some(snapshot) = materialize_neighbor_rib_snapshot(
         peers,
         comparison,
+        include_retained,
         retained_candidates,
         || reply.is_closed(),
         build_row,
@@ -5205,19 +5215,19 @@ impl RibManager {
         &self,
         peers: Vec<PeerId>,
         comparison: Option<(PeerId, PeerId)>,
-        include_retained: bool,
+        include_retained: RetainedRows,
         reply: tokio::sync::oneshot::Sender<NeighborRibSnapshotResponse>,
     ) {
-        let retained_candidates = if include_retained {
-            self.gr_retention_peers()
-        } else {
-            BTreeSet::new()
+        let retained_candidates = match include_retained {
+            RetainedRows::None => BTreeSet::new(),
+            RetainedRows::All | RetainedRows::At(_) => self.gr_retention_peers(),
         };
         let mut counts = super::selection_deferral::WaiterCounts::new();
         send_neighbor_rib_snapshot(
             reply,
             peers,
             comparison,
+            include_retained,
             retained_candidates,
             |peer| self.neighbor_rib_snapshot_with_proof(peer, None, &mut counts),
             |primary, comparison| self.update_group_comparison(primary, comparison),
@@ -5238,6 +5248,8 @@ impl RibManager {
         initial_proof: Option<bool>,
         counts: &mut super::selection_deferral::WaiterCounts,
     ) -> NeighborRibSnapshot {
+        #[cfg(test)]
+        super::grouped_move_work::count("neighbor rows built", 1);
         NeighborRibSnapshot {
             peer,
             advertised_count: self.actual_unicast_advertised_count(peer),
@@ -6088,6 +6100,7 @@ mod cancellation_tests {
             reply,
             vec![PeerId::from_addr("192.0.2.1".parse().unwrap())],
             None,
+            RetainedRows::None,
             BTreeSet::new(),
             |_| panic!("canceled query materialized"),
             |_, _| panic!("canceled query compared"),
@@ -6121,6 +6134,7 @@ mod cancellation_tests {
         let response = materialize_neighbor_rib_snapshot(
             peers.clone(),
             Some((peers[0], peers[1])),
+            RetainedRows::None,
             BTreeSet::new(),
             {
                 let canceled = Rc::clone(&canceled);
@@ -6170,6 +6184,7 @@ mod cancellation_tests {
                 PeerId::from_addr("192.0.2.1".parse().unwrap()),
                 PeerId::from_addr("192.0.2.2".parse().unwrap()),
             )),
+            RetainedRows::None,
             BTreeSet::new(),
             || canceled.get(),
             |peer| {
@@ -6207,6 +6222,7 @@ mod cancellation_tests {
                 PeerId::from_addr("192.0.2.1".parse().unwrap()),
                 PeerId::from_addr("192.0.2.2".parse().unwrap()),
             )),
+            RetainedRows::None,
             BTreeSet::new(),
             || canceled.get(),
             |_| unreachable!("no rows requested"),

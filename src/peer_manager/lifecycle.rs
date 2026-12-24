@@ -2421,7 +2421,21 @@ impl PeerManager {
                  for md5_password/ttl_security, or restart for tcp_mss"
             )));
         }
-        self.delete_peer(peer, sync_config_snapshot).await
+        // A transaction deletes what it added when it fails or is undone. The
+        // mark of the neighbor there before then stays, as everything else.
+        let undone = self.undoing_trial().is_some()
+            || self.staged_snapshot_prior.as_ref().is_some_and(|prior| {
+                !prior.neighbors.iter().any(|neighbor| {
+                    neighbor.address.parse() == Ok(peer.address)
+                        && neighbor.interface == peer.interface
+                })
+            });
+        let address = peer.address;
+        let deleted = self.delete_peer(peer, sync_config_snapshot).await?;
+        if !undone {
+            self.take_dead_lettered_pending(address);
+        }
+        Ok(deleted)
     }
 
     pub(super) async fn delete_peer(

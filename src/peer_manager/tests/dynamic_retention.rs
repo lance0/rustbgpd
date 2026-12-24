@@ -1866,6 +1866,11 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
         .rib_peer
         .resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
     assert_ne!(own, peer, "the winner has its own handle");
+    assert_eq!(
+        mgr.import_roster().load().rib_peer(MEMBER, None),
+        own,
+        "reads of the neighbor use the winner's handle"
+    );
     assert_eq!(live.neighbor_counters.flaps(), 0, "it counts afresh");
     assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 0);
     assert!(mgr.retained_dynamic.is_empty());

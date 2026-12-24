@@ -315,6 +315,17 @@ impl PeerTable {
         }
     }
 
+    /// Replace a peer's transport config, RIB identity included.
+    #[cfg(test)]
+    pub(super) fn set_transport_config(
+        &mut self,
+        key: &PeerKey,
+        config: rustbgpd_transport::TransportConfig,
+    ) {
+        self.get_mut(key).unwrap().transport_config = config;
+        self.publish();
+    }
+
     /// The single publication point: rebuild the roster from the table, or
     /// mark it stale inside a batch.
     fn publish(&mut self) {
@@ -374,6 +385,10 @@ impl PeerTable {
                 row.publication
                     .same_channel(&peer.handle.import_policy_counters()),
                 "{key:?} publication is the current session's"
+            );
+            assert!(
+                row.rib_peer.is_same(&peer.state.transport_config.rib_peer),
+                "{key:?} RIB identity is the current session's"
             );
         }
         assert!(
