@@ -5292,3 +5292,62 @@ async fn a_return_to_block_reports_the_route_it_still_withholds() {
         assert!(!blocks(&f), "{case}: nothing is left");
     }
 }
+
+/// The limit goes while more routes are withheld than one turn evaluates. That
+/// ends the episode: none starts again until the last one is evaluated, and a
+/// peer that has to send others again is asked once.
+#[tokio::test]
+async fn removing_a_blocking_limit_ends_its_episode_once() {
+    for received in [Some(9_000), None] {
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+        negotiate(&mut f.session, false, false);
+        if received.is_some() {
+            set_limits(&mut f.session, |c| c.max_prefixes_received_ipv4 = received).await;
+            assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+        }
+        for index in 0..9_001_u16 {
+            let [high, low] = index.to_be_bytes();
+            f.announce([10, high, low, 0]).await;
+        }
+        let blocked = |f: &Fixture| {
+            let families = f.session.metrics.registry().gather();
+            let of_v4 = families
+                .iter()
+                .filter(|family| family.name() == "bgp_max_prefix_blocked_total")
+                .flat_map(prometheus::proto::MetricFamily::get_metric)
+                .filter(|metric| {
+                    let labels = metric.get_label();
+                    labels.iter().any(|label| label.value() == "ipv4_unicast")
+                        && labels.iter().any(|label| label.value() == "accepted")
+                });
+            of_v4
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>()
+        };
+        assert!((blocked(&f) - 1.0).abs() < 0.1, "received {received:?}");
+        set_limits(&mut f.session, |c| c.max_prefixes_ipv4 = None).await;
+        let mut requests = 0;
+        loop {
+            f.session.settle_import_replay().await;
+            let more = f.session.begin_retention_turn().0;
+            f.session.advance_retention(true).await;
+            let read = read_single_bgp_message(&mut f.server);
+            if let Ok(message) = tokio::time::timeout(Duration::from_millis(100), read).await {
+                assert!(matches!(message, Message::RouteRefresh(_)));
+                requests += 1;
+            }
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(
+            requests,
+            i32::from(received.is_some()),
+            "received {received:?}"
+        );
+        assert!(
+            (blocked(&f) - 1.0).abs() < 0.1,
+            "received {received:?}: started again"
+        );
+    }
+}
