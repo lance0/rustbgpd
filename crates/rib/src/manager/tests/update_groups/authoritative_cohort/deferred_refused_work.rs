@@ -157,7 +157,8 @@ fn restore_hands_back_a_held_refused_member_without_a_shared_send() {
     }
 }
 
-/// Absence without a refusal is not an admission failure.
+/// A shared move in a hold records what a clean member was sent, if nothing
+/// did before. A member whose record was refused goes back.
 #[test]
 fn cohort_diverts_only_held_members_with_a_refused_proof() {
     let old_policy = community_chain(0xFDE8_0103);
@@ -175,6 +176,7 @@ fn cohort_diverts_only_held_members_with_a_refused_proof() {
 
     assert_eq!(rows, 0, "the proved and absent movers stay shared");
     assert_eq!(deferred, vec![refused]);
+    assert!(manager.initial_group_admitted(absent).is_some());
     assert_eq!(causes, [1.0, 0.0, 0.0, 0.0]);
 }
 

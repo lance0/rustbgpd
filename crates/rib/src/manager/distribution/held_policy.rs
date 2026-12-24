@@ -1,25 +1,29 @@
 //! Member-local repair for a policy move which committed during unicast selection deferral.
 //! The live registration owns two cursors; the existing charged key list is the only proof.
 use super::{
-    Afi, ExactExportKey, FastSet, LOCAL_PEER, OnReservationRefusal, OutboundCommitBatch,
-    OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
+    Afi, Arc, ExactExportKey, FastMap, FastSet, LOCAL_PEER, OnReservationRefusal,
+    OutboundCommitBatch, OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
     UnicastDistributionResult, prefix_family, rs_control,
 };
-use crate::adj_rib_out::{LocalExportSource, is_unicast_host};
+use crate::adj_rib_out::{AdjRibOut, LocalExportSource, is_unicast_host};
 use crate::manager::update_groups::{
-    BatchedMemberSupplement, BatchedTransitionInventory, GroupRibOut, admitted_recovery::Key,
+    BatchedMemberSupplement, BatchedTransitionInventory, GroupRibOut,
+    admitted_recovery::{Key, PoolKeys, SnapshotHandle},
 };
 use crate::update::{RouteQueryKey, route_query_key};
+use rustbgpd_wire::Ipv4Prefix;
+use std::net::Ipv4Addr;
 
 /// The injected route behind a row the group sends `peer`, if there is one.
 fn announced_local_source(
     group: &GroupRibOut,
     peer: PeerId,
-    row: &crate::route::Route,
+    source: PeerId,
+    (prefix, path_id): (Prefix, u32),
     rs: Option<(u32, u32)>,
 ) -> Option<LocalExportSource> {
-    (row.peer == LOCAL_PEER)
-        .then(|| group.adv_entry_for(peer, &row.prefix, row.path_id, rs))
+    (source == LOCAL_PEER)
+        .then(|| group.adv_entry_for(peer, &prefix, path_id, rs))
         .flatten()
         .and_then(|entry| entry.local_source)
 }
@@ -82,7 +86,7 @@ impl RibManager {
         self.held_policy_needs_old(peer) && self.group_recovery_fallback(peer).is_some()
     }
 
-    pub(super) fn held_policy_mask(&self, peer: PeerId) -> usize {
+    pub(in crate::manager) fn held_policy_mask(&self, peer: PeerId) -> usize {
         if !self.selection_deferred_any() && !self.held_policy_queue_active() {
             return 0;
         }
@@ -95,6 +99,109 @@ impl RibManager {
                         .is_some_and(HeldPolicyPage::holds_policy),
             ) << i)
         })
+    }
+
+    /// Record what these clean members were sent, as a hold's start does for
+    /// a member it finds connected. Each registered inside the hold with no
+    /// row to omit; the move they are about to make does omit rows.
+    pub(super) fn record_before_held_move(&mut self, peers: &[PeerId]) {
+        let mut group_hosts = FastMap::default();
+        for peer in self.capture_group_admitted_keys_batch(peers) {
+            self.replacement_checkpoint(false);
+            // The record is the group's view of a clean member. Take its
+            // counts from there rather than from a walk of the record.
+            let lens = self.grouped_advertised_unicast_lens(peer);
+            let hosts = self.refused_group_hosts(peer, &mut group_hosts);
+            if let (Some([v4, v6]), Some([hosts4, hosts6])) = (lens, hosts) {
+                self.set_initial_group_admitted_counts(
+                    peer,
+                    [v4, v6, 0, 0, v4, v6, hosts4, hosts6],
+                );
+            }
+            self.retain_record_for_held_families(peer);
+            #[cfg(test)]
+            self.assert_admitted_counts_match_record(peer);
+        }
+    }
+
+    /// A grouped unicast row has path ID zero, so it is a prefix of its own.
+    #[cfg(test)]
+    fn assert_admitted_counts_match_record(&self, peer: PeerId) {
+        let mut counts = [0; 8];
+        for key in self.pending_group_admitted.get(&peer).unwrap().iter() {
+            let ExactExportKey::Unicast(prefix, 0) = key else {
+                panic!("{peer} has {key:?}");
+            };
+            let slot = usize::from(matches!(prefix, Prefix::V6(_)));
+            counts[slot] += 1;
+            counts[4 + slot] += 1;
+            counts[6 + slot] += usize::from(is_unicast_host(&prefix));
+        }
+        assert_eq!(self.initial_group_admitted_counts(peer), Some(counts));
+    }
+
+    /// [`Self::held_policy_mask`] of a member whose sent routes are not
+    /// recorded. A refused record sends the member back on its own.
+    pub(super) fn unrecorded_hold_mask(&self, peer: PeerId) -> usize {
+        if self.initial_group_admitted(peer).is_some()
+            || self.admission_proof_refusal(peer).is_some()
+        {
+            return 0;
+        }
+        self.held_policy_mask(peer)
+    }
+
+    /// The unicast families of `mask` for which a move into `destination` can
+    /// announce a route that a hold keeps back: its table, or the Loc-RIB a
+    /// new table is built from, has one. A shared move can only hold it back
+    /// for a member whose sent routes are recorded. One that registered inside
+    /// the hold with nothing to omit has no such record.
+    pub(super) fn held_policy_exposed(&self, destination: usize, mask: usize) -> usize {
+        if mask == 0 || !self.selection_deferred_any() {
+            return 0;
+        }
+        let loc_rib = self.loc_rib.family_lens().unicast;
+        let destination = self.group_ribs.get(&destination);
+        let table = destination.map(|group| &group.table);
+        // `apply_batched_group_transition` uses the table of a group that has
+        // members as it is. Only published tables get members, and a hold
+        // stages none of its routes. Any other table can still be built from
+        // the Loc-RIB, which can have routes from before the hold.
+        let reused = destination.is_some_and(|group| !group.members.is_empty());
+        [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .enumerate()
+            .filter(|&(index, afi)| {
+                let family = (afi, Safi::Unicast);
+                mask & (1 << index) != 0
+                    && self.selection_deferred(family)
+                    && (table.is_some_and(|table| {
+                        table
+                            .iter_ordered_family_from(None, Some(afi))
+                            .take_while(|row| prefix_family(&row.prefix) == family)
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .any(|row| {
+                                row.peer != LOCAL_PEER
+                                    || !table
+                                        .local_export_source(&row.prefix, row.path_id)
+                                        .is_some_and(|source| source.deferral_exempt)
+                            })
+                    }) || (!reused
+                        && loc_rib[index] != 0
+                        && self
+                            .loc_rib
+                            .iter()
+                            .inspect(|_| {
+                                self.replacement_checkpoint(false);
+                                #[cfg(test)]
+                                super::super::slice_timing::record_work("held_policy_exposed", 1);
+                            })
+                            .any(|row| {
+                                prefix_family(&row.prefix) == family
+                                    && !crate::manager::helpers::unicast_deferral_exempt(row)
+                            })))
+            })
+            .fold(0, |mask, (index, _)| mask | (1 << index))
     }
 
     pub(super) fn enroll_held_policy_move(&mut self, peer: PeerId, mask: usize) {
@@ -135,6 +242,40 @@ impl RibManager {
         view.announce = routes.into();
         view.next_hop_override = actions.into();
         view
+    }
+
+    /// Without room to record what a first move adds, `peer` keeps no record.
+    /// Note the withdrawals its hold keeps back, for its next resync. False
+    /// if they are more than a page: then it needs its record.
+    pub(super) fn owe_held_withdrawals(
+        &mut self,
+        peer: PeerId,
+        inventory: &BatchedTransitionInventory,
+    ) -> bool {
+        let Some(proof) = self.initial_group_admitted(peer) else {
+            return false;
+        };
+        let own = inventory.supplements.get(&peer);
+        let owed: Vec<(Prefix, u32)> = inventory
+            .withdraw
+            .iter()
+            .chain(own.into_iter().flat_map(|own| &own.withdraw))
+            .filter(|&&(prefix, id)| {
+                self.replacement_checkpoint(false);
+                proof.contains(&ExactExportKey::Unicast(prefix, id))
+                    && self.frozen_unicast_withdraw(peer, &prefix, id)
+            })
+            .take(crate::loc_rib::REGISTRATION_PAGE_SIZE + 1)
+            .copied()
+            .collect();
+        if owed.len() > crate::loc_rib::REGISTRATION_PAGE_SIZE {
+            return false;
+        }
+        if !owed.is_empty() {
+            let extras = self.pending_extra_withdraws.entry(peer).or_default();
+            extras.unicast.extend(owed);
+        }
+        true
     }
 
     pub(super) fn held_policy_member_payload(
@@ -243,25 +384,70 @@ impl RibManager {
         before != batch.unicast.announce.len() + batch.unicast_withdrawals().len()
     }
 
-    pub(super) fn reserve_held_policy_handoffs<'a>(
-        &mut self,
+    /// Up to `limit` of the keys these envelopes add to `peer`'s record. `view`
+    /// is the payload members of one hold mask share. It is resolved once for
+    /// each pool of records in `pools`, so a member costs no step per row it
+    /// already has.
+    pub(super) fn held_policy_new_keys<'a>(
+        &self,
         peer: PeerId,
         updates: impl Iterator<Item = &'a OutboundRouteUpdate>,
+        view: &BatchedTransitionInventory,
+        members: &[PeerId],
+        pools: &mut FastMap<SnapshotHandle, PoolKeys>,
+        limit: usize,
+    ) -> Vec<Key> {
+        let proof = self
+            .initial_group_admitted(peer)
+            .expect("held policy member has a complete proof");
+        let key = |row: &crate::route::Route| {
+            self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::super::slice_timing::record_work("held_policy_announced_rows", 1);
+            Key::Unicast(row.prefix, row.path_id)
+        };
+        let mut new = Vec::new();
+        for update in updates {
+            let limit = limit - new.len();
+            let shared = Arc::ptr_eq(&update.announce, &view.announce)
+                && update.announce_source_exclusion == Some(peer);
+            if shared && let Some(handle) = self.pending_group_admitted.record_pool(peer) {
+                let announced = pools.entry(handle).or_insert_with(|| {
+                    let sources: FastSet<PeerId> = members.iter().copied().collect();
+                    self.pending_group_admitted.pool_keys(
+                        handle,
+                        view.announce.iter().map(|row| (key(row), row.peer)),
+                        |source| sources.contains(source),
+                        &mut |_| {},
+                    )
+                });
+                new.extend(proof.missing(peer, announced, limit, &mut |force| {
+                    self.replacement_checkpoint(force);
+                }));
+                continue;
+            }
+            new.extend(
+                update
+                    .announce
+                    .iter()
+                    .filter(|row| update.announce_source_exclusion != Some(row.peer))
+                    .map(key)
+                    .filter(|&key| !proof.contains(&key.into()))
+                    .take(limit),
+            );
+        }
+        new
+    }
+
+    pub(super) fn reserve_held_policy_handoffs(
+        &mut self,
+        peer: PeerId,
+        new: &[Key],
     ) -> Result<bool, super::super::update_groups::admitted_recovery::Failure> {
-        let additions = updates.flat_map(|u| {
-            u.announce
-                .iter()
-                .filter(move |r| u.announce_source_exclusion != Some(r.peer))
-                .map(|r| {
-                    #[cfg(test)]
-                    super::super::slice_timing::record_work("held_policy_reserve_candidates", 1);
-                    Key::Unicast(r.prefix, r.path_id)
-                })
-        });
         self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
             ledger.reserve_admitted_with_checkpoint(
                 peer,
-                additions,
+                new.iter().copied(),
                 OnReservationRefusal::StopBeforeSend,
                 &mut |force| super::super::checkpoint_with_summary_reader(ready, None, force, live),
             )
@@ -273,6 +459,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         updates: impl Clone + Iterator<Item = &'a OutboundRouteUpdate>,
+        new: &[Key],
         refusal: Option<super::super::update_groups::admitted_recovery::Failure>,
     ) {
         let mut counts = self.initial_group_admitted_counts(peer);
@@ -302,26 +489,23 @@ impl RibManager {
                         }
                     }
                 }
-                for row in u
-                    .announce
-                    .iter()
-                    .filter(|r| u.announce_source_exclusion != Some(r.peer))
-                {
-                    self.replacement_checkpoint(false);
-                    #[cfg(test)]
-                    super::super::slice_timing::record_work("held_policy_count_candidates", 1);
-                    if !proof.contains(&ExactExportKey::Unicast(row.prefix, row.path_id)) {
-                        let afi = usize::from(matches!(row.prefix, Prefix::V6(_)));
-                        counts[afi] += 1;
-                        counts[4 + afi] += usize::from(
-                            proof.unicast_prefix_paths(row.prefix, &mut |_| {
-                                self.replacement_checkpoint(false);
-                            }) == 0,
-                        );
-                        if is_unicast_host(&row.prefix) && counts[6 + afi] != usize::MAX {
-                            counts[6 + afi] += 1;
-                        }
-                    }
+            }
+            for key in new {
+                self.replacement_checkpoint(false);
+                #[cfg(test)]
+                super::super::slice_timing::record_work("held_policy_count_candidates", 1);
+                let &Key::Unicast(prefix, _) = key else {
+                    continue;
+                };
+                let afi = usize::from(matches!(prefix, Prefix::V6(_)));
+                counts[afi] += 1;
+                counts[4 + afi] += usize::from(
+                    proof.unicast_prefix_paths(prefix, &mut |_| {
+                        self.replacement_checkpoint(false);
+                    }) == 0,
+                );
+                if is_unicast_host(&prefix) && counts[6 + afi] != usize::MAX {
+                    counts[6 + afi] += 1;
                 }
             }
         }
@@ -334,16 +518,8 @@ impl RibManager {
                 ledger.abandon_refused_policy_move(peer, error, &mut checkpoint);
                 return Err(error);
             }
+            // No envelope withdraws a key that another one announces.
             for u in updates {
-                let ann = u
-                    .announce
-                    .iter()
-                    .filter(|r| u.announce_source_exclusion != Some(r.peer))
-                    .map(|r| {
-                        #[cfg(test)]
-                        super::super::slice_timing::record_work("held_policy_apply_candidates", 1);
-                        Key::Unicast(r.prefix, r.path_id)
-                    });
                 let wd = u.withdraw.iter().map(|&(p, id)| {
                     #[cfg(test)]
                     super::super::slice_timing::record_work(
@@ -352,8 +528,19 @@ impl RibManager {
                     );
                     Key::Unicast(p, id)
                 });
-                ledger.apply_reserved_admitted_with_checkpoint(peer, ann, wd, &mut checkpoint)?;
+                ledger.apply_reserved_admitted_with_checkpoint(
+                    peer,
+                    std::iter::empty(),
+                    wd,
+                    &mut checkpoint,
+                )?;
             }
+            ledger.apply_reserved_admitted_with_checkpoint(
+                peer,
+                new.iter().copied(),
+                std::iter::empty(),
+                &mut checkpoint,
+            )?;
             Ok(())
         });
         if let Err(error) = applied {
@@ -365,73 +552,87 @@ impl RibManager {
         self.refresh_group_recovery_gauges();
     }
 
+    /// Keep the local provenance of `peer`'s rows as these envelopes change
+    /// them. `view` is the payload members of one hold mask share and
+    /// `sources` its rows by key, indexed for the first member that needs them.
     pub(super) fn install_held_policy_sources<'a>(
         &mut self,
         peer: PeerId,
-        updates: impl Clone + Iterator<Item = &'a OutboundRouteUpdate>,
+        updates: impl Iterator<Item = &'a OutboundRouteUpdate>,
+        view: &BatchedTransitionInventory,
+        sources: &mut Option<FastMap<(Prefix, u32), PeerId>>,
     ) {
-        if let Some(gid) = self.grouped_member_of(peer) {
-            // The permit guarantees enqueue, not receipt. If the channel
-            // dies first, the GR helper can still hold a withdrawn exemption.
-            // An earlier policy change can have denied the exemption without
-            // touching the client's own record, so the row announced now can
-            // be any other route, an ordinary injected one included.
-            let rs = self.rs_control_context(peer);
-            let group = &self.group_ribs[&gid];
-            let displaced: Vec<(Prefix, u32)> = match self.adj_ribs_out.get(&peer) {
-                Some(rib) if rib.has_local_export_sources() && self.helper_stale_may_hold(peer) => {
-                    updates
-                        .clone()
-                        .flat_map(|u| {
-                            u.withdraw.iter().copied().chain(
-                                u.announce
-                                    .iter()
-                                    .filter(|r| {
-                                        u.announce_source_exclusion != Some(r.peer)
-                                            && !announced_local_source(group, peer, r, rs)
-                                                .is_some_and(|s| s.deferral_exempt)
-                                    })
-                                    .map(|r| (r.prefix, r.path_id)),
-                            )
-                        })
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .filter(|key| {
-                            rib.local_export_source(&key.0, key.1)
-                                .is_some_and(|source| source.deferral_exempt)
-                        })
-                        .collect()
+        let Some(gid) = self.grouped_member_of(peer) else {
+            return;
+        };
+        let rs = self.rs_control_context(peer);
+        let group = &self.group_ribs[&gid];
+        let rib = self.adj_ribs_out.get(&peer);
+        let checkpoint = || self.replacement_checkpoint(false);
+        let mut withdrawn: Vec<(Prefix, u32)> = Vec::new();
+        let mut announced: Vec<((Prefix, u32), Option<LocalExportSource>)> = Vec::new();
+        for update in updates {
+            withdrawn.extend(&update.withdraw);
+            let mut add = |key: (Prefix, u32), source: PeerId| {
+                checkpoint();
+                if update.announce_source_exclusion != Some(source) {
+                    let local = announced_local_source(group, peer, source, key, rs);
+                    announced.push((key, local));
                 }
-                _ => Vec::new(),
             };
-            if !displaced.is_empty() {
-                self.record_hold_exempt_withdrawn(
-                    crate::manager::HoldWithdrawOwner::Peer(peer),
-                    displaced,
-                    "family_commit",
-                );
-            }
-            let rs = self.rs_control_context(peer);
-            let group = &self.group_ribs[&gid];
-            if let Some(rib) = self.adj_ribs_out.get_mut(&peer) {
-                if !rib.has_local_export_sources()
-                    && !group.table.has_local_export_sources()
-                    && group.runner_up_count() == 0
+            if Arc::ptr_eq(&update.announce, &view.announce) {
+                // Only a row injected now, or before, has provenance.
+                for key in rib
+                    .into_iter()
+                    .flat_map(AdjRibOut::local_export_sources)
+                    .chain(group.table.local_export_sources())
+                    .map(|(&key, _)| key)
                 {
-                    return;
-                }
-                for update in updates {
-                    for &key in &update.withdraw {
-                        rib.set_local_export_source(key, None);
-                    }
-                    for r in update
-                        .announce
-                        .iter()
-                        .filter(|r| Some(r.peer) != update.announce_source_exclusion)
-                    {
-                        let source = announced_local_source(group, peer, r, rs);
-                        rib.set_local_export_source((r.prefix, r.path_id), source);
+                    let sources =
+                        sources.get_or_insert_with(|| self.announced_sources(&view.announce));
+                    if let Some(&source) = sources.get(&key) {
+                        add(key, source);
                     }
                 }
+            } else {
+                for row in update.announce.iter() {
+                    add((row.prefix, row.path_id), row.peer);
+                }
+            }
+        }
+        // The permit guarantees enqueue, not receipt. If the channel
+        // dies first, the GR helper can still hold a withdrawn exemption.
+        // An earlier policy change can have denied the exemption without
+        // touching the client's own record, so the row announced now can
+        // be any other route, an ordinary injected one included.
+        let displaced: Vec<(Prefix, u32)> = match rib {
+            Some(rib) if self.helper_stale_may_hold(peer) => announced
+                .iter()
+                .filter(|(_, local)| !local.is_some_and(|source| source.deferral_exempt))
+                .map(|(key, _)| key)
+                .chain(&withdrawn)
+                .inspect(|_| checkpoint())
+                .filter(|key| {
+                    rib.local_export_source(&key.0, key.1)
+                        .is_some_and(|source| source.deferral_exempt)
+                })
+                .copied()
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !displaced.is_empty() {
+            self.record_hold_exempt_withdrawn(
+                crate::manager::HoldWithdrawOwner::Peer(peer),
+                displaced,
+                "family_commit",
+            );
+        }
+        if let Some(rib) = self.adj_ribs_out.get_mut(&peer) {
+            for key in withdrawn {
+                rib.set_local_export_source(key, None);
+            }
+            for (key, local) in announced {
+                rib.set_local_export_source(key, local);
             }
         }
     }
@@ -479,8 +680,19 @@ impl RibManager {
         let mut prior = FastSet::default();
         let next = match page {
             HeldPolicyPage::Old(after) => {
-                let (keys, next, _) =
-                    proof.sweep_unicast(after, crate::loc_rib::REGISTRATION_PAGE_SIZE);
+                // The record is in key order, IPv4 before IPv6: visit only
+                // this family's part of it.
+                let before_family = (afi == Afi::Ipv6).then(|| {
+                    let last = Ipv4Prefix::new(Ipv4Addr::BROADCAST, 32);
+                    Key::Unicast(Prefix::V4(last), u32::MAX)
+                });
+                let (keys, next, _) = proof.sweep_unicast(
+                    after.or(before_family),
+                    crate::loc_rib::REGISTRATION_PAGE_SIZE,
+                );
+                let next = next.filter(
+                    |key| matches!(key, Key::Unicast(prefix, _) if prefix_family(prefix) == family),
+                );
                 let encoder = self.peer_export_encoders.get(&peer).map(|e| e.snapshot());
                 for key in keys {
                     self.replacement_checkpoint(false);

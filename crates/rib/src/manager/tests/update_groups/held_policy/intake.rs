@@ -5,8 +5,7 @@ use super::*;
 // payload must arrive during this call, not after IPv4 selection resumes.
 #[test]
 fn ample_credit_immediate_writer_tracks_all_new_free_family_identities() {
-    let visits = intake(2, 1025, 0, false);
-    assert!(visits.into_iter().all(|n| n == 2 * 1025));
+    assert_eq!(intake(2, 1025, 0, false), [1025, 2 * 1025]);
 }
 
 #[test]
@@ -17,11 +16,10 @@ fn synchronous_evidence_work_tracks_admissions_not_table_or_refused_writers() {
         let more = intake(receivers, 8, 256, false);
         let full = intake(receivers, 4, 256, true);
         assert_eq!(base, doubled);
-        for ((base, more), full) in base.into_iter().zip(more).zip(full) {
-            assert_eq!(base, receivers * 4);
-            assert_eq!(more, base * 2);
-            assert_eq!(full, (receivers - 1) * 4);
-        }
+        // The announced rows are read once for all, the new ones for each.
+        assert_eq!(base, [4, receivers * 4]);
+        assert_eq!(more, [8, receivers * 8]);
+        assert_eq!(full, [4, (receivers - 1) * 4]);
     }
 }
 
@@ -29,7 +27,7 @@ fn synchronous_evidence_work_tracks_admissions_not_table_or_refused_writers() {
     clippy::too_many_lines,
     reason = "one actor dispatch is measured against the same clients' observed initial and final tables"
 )]
-fn intake(receivers: usize, new_rows: usize, stable_rows: usize, blocked: bool) -> [usize; 3] {
+fn intake(receivers: usize, new_rows: usize, stable_rows: usize, blocked: bool) -> [usize; 2] {
     use crate::manager::slice_timing::group_work;
     use std::net::Ipv6Addr;
     let base = u128::from("2001:db8:7700::".parse::<Ipv6Addr>().unwrap());
@@ -205,17 +203,11 @@ fn intake(receivers: usize, new_rows: usize, stable_rows: usize, blocked: bool) 
     assert_eq!(dif("held_policy_count_withdrawals"), removals);
     assert_eq!(dif("held_policy_apply_withdrawal_visits"), 3 * removals);
     eprintln!(
-        "immediate free intake members={receivers} accepted={new_rows} stable={stable_rows} blocked={blocked} daemon_bytes_before={before_credit} after={} peak={} reserve={} count={} apply={}",
+        "immediate free intake members={receivers} accepted={new_rows} stable={stable_rows} blocked={blocked} daemon_bytes_before={before_credit} after={} peak={} announced={} count={}",
         m.pending_group_admitted.bytes(),
         m.pending_group_admitted.peak_bytes(),
-        dif("held_policy_reserve_candidates"),
-        dif("held_policy_count_candidates"),
-        dif("held_policy_apply_candidates")
+        dif("held_policy_announced_rows"),
+        dif("held_policy_count_candidates")
     );
-    [
-        "held_policy_reserve_candidates",
-        "held_policy_count_candidates",
-        "held_policy_apply_candidates",
-    ]
-    .map(dif)
+    ["held_policy_announced_rows", "held_policy_count_candidates"].map(dif)
 }
