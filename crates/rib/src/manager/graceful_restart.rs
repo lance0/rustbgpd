@@ -1880,14 +1880,10 @@ impl RibManager {
         // retention stays bounded by the FIRST promotion's deadline.
         let now = tokio::time::Instant::now();
         for &(afi, safi) in &llgr_families {
-            let peer_family_stale = llgr_config
-                .peer_llgr_families
-                .iter()
-                .filter(|f| (f.afi, f.safi) == (afi, safi))
-                .map(|f| f.stale_time)
-                .min()
-                .unwrap_or(llgr_config.local_llgr_stale_time);
-            let effective = peer_family_stale.min(llgr_config.local_llgr_stale_time);
+            let local = llgr_config.local_llgr_stale_time;
+            let effective =
+                crate::update::peer_stale_time(&llgr_config.peer_llgr_families, (afi, safi))
+                    .map_or(local, |peer| peer.min(local));
             if !self.llgr_stale_deadlines.contains_key(&(peer, afi, safi)) {
                 self.llgr_stale_deadlines.insert(
                     (peer, afi, safi),

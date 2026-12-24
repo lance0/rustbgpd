@@ -58,9 +58,7 @@ impl LlgrPeerConfig {
     pub(super) fn promoted_families(&self, families: &[(Afi, Safi)]) -> Vec<(Afi, Safi)> {
         let mut promoted = families.to_vec();
         promoted.retain(|&family| {
-            self.peer_llgr_families
-                .iter()
-                .any(|entry| (entry.afi, entry.safi) == family && entry.stale_time > 0)
+            crate::update::peer_stale_time(&self.peer_llgr_families, family) > Some(0)
         });
         promoted
     }

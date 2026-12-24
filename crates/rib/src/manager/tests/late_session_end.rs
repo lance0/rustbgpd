@@ -2613,3 +2613,52 @@ async fn a_deleted_familys_stale_route_does_not_cap_the_next_wait() {
     assert_eq!(retention(&m).0, 1);
     assert_eq!(wait(&mut m), restart);
 }
+
+/// The peer lists IPv4 twice for LLGR. The shorter Long-Lived Stale Time
+/// counts, so with a zero one the family has no LLGR: the second drop deletes
+/// route 1, and route 2 ends with the GR phase.
+/// Mutation-red: any positive entry keeps route 1 and promotes route 2.
+#[tokio::test(start_paused = true)]
+async fn the_shortest_of_a_familys_stale_times_decides_retention() {
+    for times in [[0, 3600], [3600, 0]] {
+        for end_first in [true, false] {
+            let case = format!("{times:?}, end_first={end_first}");
+            let listed = || {
+                times.map(|stale_time| rustbgpd_wire::LlgrFamily {
+                    stale_time,
+                    ..llgr_both()[0]
+                })
+            };
+            let open = |id| reconnect_context(id, vec![DUAL_STACK[0]], listed().to_vec());
+            let end = |id| {
+                let mut end = llgr_restart_end(id);
+                if let RibUpdate::PeerGracefulRestart {
+                    peer_llgr_families, ..
+                } = &mut end
+                {
+                    *peer_llgr_families = listed().to_vec();
+                }
+                end
+            };
+            let mut m = test_manager();
+            peer_up(&mut m, 1);
+            announce(&mut m, 1, 1);
+            m.handle_update(end(1));
+            m.handle_update(open(2));
+            peer_up_superseding(&mut m, 2, Some(1));
+            announce(&mut m, 2, 2);
+            replace_session(&mut m, end(2), open(3), 2, end_first);
+            assert_eq!(held(&m, 1), None, "{case}");
+            assert_eq!(held(&m, 2), Some((true, false, true)), "{case}");
+            m.sweep_gr_stale(peer());
+            assert_eq!(held(&m, 2), None, "{case}");
+            assert_eq!(m.next_llgr_deadline(), None, "{case}");
+        }
+        let listed = times.map(|stale_time| rustbgpd_wire::LlgrFamily {
+            stale_time,
+            ..llgr_both()[0]
+        });
+        let phases = crate::update::retention_phases(0, vec![], &listed, 3600);
+        assert_eq!(phases, (vec![], vec![]), "{times:?} without a GR phase");
+    }
+}

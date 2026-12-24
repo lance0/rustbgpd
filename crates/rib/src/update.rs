@@ -3351,12 +3351,26 @@ pub fn retention_phases(
     if local_llgr_stale_time > 0 {
         for listed in llgr_families {
             let family = (listed.afi, listed.safi);
-            if listed.stale_time > 0 && !gr.contains(&family) && !llgr.contains(&family) {
+            if !gr.contains(&family) && !llgr.contains(&family) {
                 llgr.push(family);
             }
         }
+        llgr.retain(|&family| peer_stale_time(llgr_families, family) > Some(0));
     }
     (gr, llgr)
+}
+
+/// The Long-Lived Stale Time a peer gave `family`, or `None` if it did not
+/// list it. A peer can list a family more than once: the shortest time counts.
+pub(crate) fn peer_stale_time(
+    llgr_families: &[rustbgpd_wire::LlgrFamily],
+    family: (Afi, Safi),
+) -> Option<u32> {
+    llgr_families
+        .iter()
+        .filter(|listed| (listed.afi, listed.safi) == family)
+        .map(|listed| listed.stale_time)
+        .min()
 }
 
 /// Messages sent from peer sessions to the RIB manager.
