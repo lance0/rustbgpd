@@ -1497,38 +1497,27 @@ impl LocRib {
         key: FlowSpecKey,
         candidates: impl Iterator<Item = &'a FlowSpecRoute>,
     ) -> bool {
-        let best = candidates.min_by(|a, b| flowspec_tiebreak(a, b)).cloned();
-        match best {
-            Some(new_best) => {
-                // Same-peer attribute churn must count as change: a FlowSpec
-                // action lives in the extended communities (rate-limit,
-                // redirect, ...), so a peer updating only the action keeps
-                // `peer`/`path_id` identical. Comparing those two alone
-                // would silently swallow the new action. Mirrors the
-                // `recompute_evpn` payload comparison below.
-                let changed = self.flowspec_routes.get(&key).is_none_or(|old| {
-                    old.peer != new_best.peer
-                        || old.path_id != new_best.path_id
-                        || old.is_stale != new_best.is_stale
-                        || old.is_llgr_stale != new_best.is_llgr_stale
-                        || old.peer_router_id != new_best.peer_router_id
-                        || old.attributes != new_best.attributes
-                });
-                if changed {
-                    let (v6, vpn) = (key.afi == Afi::Ipv6, key.rd.is_some());
-                    let added = self.flowspec_routes.insert(key, new_best).is_none();
-                    track(&mut self.second_family.flowspec, v6 && !vpn, added, false);
-                    track(
-                        &mut self.second_family.flowspec_vpn[usize::from(v6)],
-                        vpn,
-                        added,
-                        false,
-                    );
-                }
-                changed
-            }
-            None => self.remove_flowspec(&key),
+        let Some(best) = candidates.min_by(|a, b| flowspec_tiebreak(a, b)) else {
+            return self.remove_flowspec(&key);
+        };
+        // Keep ordinary GR status visible without sending the same rule
+        // again. A change to the action in extended communities still counts.
+        if let Some(old) = self.flowspec_routes.get_mut(&key)
+            && old.same_advertisement(best)
+        {
+            old.is_stale = best.is_stale;
+            return false;
         }
+        let (v6, vpn) = (key.afi == Afi::Ipv6, key.rd.is_some());
+        let added = self.flowspec_routes.insert(key, best.clone()).is_none();
+        track(&mut self.second_family.flowspec, v6 && !vpn, added, false);
+        track(
+            &mut self.second_family.flowspec_vpn[usize::from(v6)],
+            vpn,
+            added,
+            false,
+        );
+        true
     }
 
     /// Look up the best `FlowSpec` route for a rule.
