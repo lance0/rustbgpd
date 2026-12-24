@@ -483,6 +483,55 @@ fn max(a: u32, b: u32) -> u32 {
     if a >= b { a } else { b }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // All local and remote u32 intervals and every nonzero peer multiplier.
+    // Only our local requirement may take detection past five minutes.
+    #[kani::proof]
+    fn bfd_detect_time() {
+        let required_min_rx_interval_us: u32 = kani::any();
+        let remote_desired_min_tx_us: u32 = kani::any();
+        let remote_detect_mult: u8 = kani::any();
+        kani::assume(remote_detect_mult >= 1);
+        let remote_seen: bool = kani::any();
+
+        let session = Session {
+            cfg: SessionConfig {
+                local_discriminator: 1,
+                desired_min_tx_interval_us: 0,
+                required_min_rx_interval_us,
+                detect_mult: 1,
+            },
+            state: SessionState::Down,
+            local_diag: Diagnostic::None,
+            remote_discriminator: 0,
+            remote_min_rx_us: 0,
+            remote_desired_min_tx_us,
+            remote_detect_mult,
+            remote_seen,
+            poll_in_progress: false,
+            current_tx_interval_us: None,
+            remote_admin_down: false,
+        };
+
+        let detect = session.detect_time_us();
+        assert!(detect.is_some() == remote_seen);
+        kani::cover!(detect.is_none(), "no packet yet");
+        if let Some(us) = detect {
+            let local =
+                u64::from(remote_detect_mult) * u64::from(required_min_rx_interval_us.max(1));
+            kani::cover!(
+                us == 300_000_000 && local < 300_000_000,
+                "peer reaches the cap"
+            );
+            kani::cover!(us == u32::MAX, "local floor saturates");
+            assert!(us != 0 && u64::from(us) <= local.max(300_000_000));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
