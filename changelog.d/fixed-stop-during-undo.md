@@ -4,6 +4,6 @@
   confirmed config transaction and had already written the running config,
   because the accepted config named a file that was gone. The next start now
   recognizes the config file that the undo wrote. **Operator-visible:** an
-  older release refuses a commit-confirm journal that records such an undo, so
-  start this release once before a downgrade. See
+  older release cannot read a commit-confirm journal that records such an undo.
+  Follow the upgrade note about going back to v0.89.1. See
   [commit-confirm recovery](../docs/reference/operations.md#config-diff-dry-run-reload).
