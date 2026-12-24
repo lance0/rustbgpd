@@ -313,6 +313,7 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         work("cohort_scan_pages"),
         work("cohort_scan_cuts"),
         work("initial_replay_reconciles"),
+        work("initial_replay_catch_ups"),
     ];
     for seed in 0..SEEDS {
         let mut world = World::start(seed);
@@ -366,9 +367,10 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         work("cohort_scan_pages"),
         work("cohort_scan_cuts"),
         work("initial_replay_reconciles"),
+        work("initial_replay_catch_ups"),
     ];
     eprintln!(
-        "{compared} tables compared; buckets, shared rows, pages, cuts, restarts: {start:?} to {end:?}"
+        "{compared} tables compared; buckets, shared rows, pages, cuts, restarts, catch-ups: {start:?} to {end:?}"
     );
     assert!(start.iter().zip(&end).all(|(start, end)| start < end));
 }

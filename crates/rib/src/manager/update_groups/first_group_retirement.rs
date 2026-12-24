@@ -81,7 +81,7 @@ impl GroupRibOut {
         );
         match &mut self.policy_filtered {
             PolicyRows::Ordered(map) => PolicyRows::retire_ordered(map, &mut budget, |denials| {
-                self.single_best_denials.retire_prefix(denials, &mut || {});
+                self.denial_counts.retire_prefix(denials, &mut || {});
             }),
             PolicyRows::Sharded(map) => {
                 debug_assert!(map.is_empty());
