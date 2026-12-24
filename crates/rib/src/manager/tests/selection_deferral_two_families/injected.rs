@@ -764,7 +764,10 @@ async fn most_work_in_one_turn(clients: u8, early: u16) -> [(usize, usize); 2] {
         before.push(up);
         _old = Some(rx);
     }
-    let manager = live_beside_injected(rx, before, early.into());
+    let mut manager = live_beside_injected(rx, before, early.into());
+    // One message in each turn. Otherwise a turn takes messages for 25 ms, and
+    // the count depends on the speed of the build.
+    manager.flush_poll_budget = Duration::ZERO;
     let mut readers = Vec::new();
     for n in 0..clients {
         let (up, rx) = client_up(Ipv4Addr::new(192, 0, 2, 10 + n), &[V4, V6]);
@@ -806,9 +809,9 @@ async fn most_work_in_one_turn(clients: u8, early: u16) -> [(usize, usize); 2] {
     most
 }
 
-/// On a busy machine a turn ends earlier and does less, so the limits are fixed
-/// numbers. The most is 247,158 for the release and 30,120 for the joins with up
-/// to 3,000 early routes.
+/// The most is 247,158 for the release. For the joins, it is 30,120 with up to
+/// 3,000 early routes, in the first client's join, which builds the table of the
+/// group. A later one takes about 5,000 to check the counts, and a page 14,000.
 #[tokio::test(start_paused = true)]
 async fn clients_joining_beside_a_held_family_add_no_work_to_a_turn() {
     // With 30,000, most pages only skip routes that wait.
