@@ -237,12 +237,13 @@ fn every_row_is_compared_once_in_its_page() {
 
 /// No page hashes again what the pages before it collected: not the control
 /// rules, one for every route here and more that input brings during the
-/// build, and not the routes to withdraw, which a denial of all of them makes
-/// of the whole old table. This bounds the hashes, not the entries that a page
-/// moves when the rule index grows: it moves all of them.
+/// build, and not the routes to withdraw or those with a denied path, which a
+/// denial of all of them makes of the whole table. Those sets split once, and
+/// then a page grows one part of each. For the rules, this bounds the hashes,
+/// not the entries that a page moves when their index grows: it moves all.
 #[test]
 fn no_page_hashes_again_what_the_others_collected() {
-    const ROWS: u16 = 13 * 1024;
+    const ROWS: u16 = 30 * 1024;
     let send = |exchange: &mut Exchange, rows: std::ops::Range<u16>| {
         let routes = rows.map(|i| {
             let mut route = path(i, 3, 0);
@@ -257,8 +258,13 @@ fn no_page_hashes_again_what_the_others_collected() {
         exchange.read();
     };
     let deny_all = denying(NEW, |entry| entry.match_local_pref_ge = Some(1));
-    for policy in [community_chain(NEW), deny_all] {
-        let mut exchange = Exchange::with_clients(&community_chain(OLD), &[1, 2], PER_CLIENT_BEST);
+    let denied_before = denying(OLD, |entry| entry.match_local_pref_ge = Some(1));
+    for (old, policy, denies) in [
+        (community_chain(OLD), community_chain(NEW), false),
+        (community_chain(OLD), deny_all.clone(), true),
+        (denied_before, deny_all, true),
+    ] {
+        let mut exchange = Exchange::with_clients(&old, &[1, 2], PER_CLIENT_BEST);
         for start in (0..ROWS).step_by(1024) {
             send(&mut exchange, start..start + 1024);
         }
@@ -275,6 +281,7 @@ fn no_page_hashes_again_what_the_others_collected() {
             [rules, crate::test_support::REHASHED_KEYS.get()]
         };
         let mut rows = ROWS;
+        let mut pages = 0;
         while exchange.manager.first_group_build.is_some() {
             let before = hashed();
             exchange.manager.advance_first_group_build();
@@ -284,6 +291,15 @@ fn no_page_hashes_again_what_the_others_collected() {
             let after = hashed();
             // A page stages its rows, and compares a page of changed ones.
             assert!(after[0] - before[0] <= 2 * 1024, "{before:?} {after:?}");
+            // Without rows in the new table, only its denials and these sets
+            // grow, by 512 a page. All have split after page 32. One that did
+            // not would move 28,672 entries later.
+            pages += 1;
+            let moved = after[1] - before[1];
+            assert!(
+                !denies || pages <= 32 || moved <= 16 * 1024,
+                "page {pages}: {moved}"
+            );
             if rows < ROWS + 4 * 768 {
                 send(&mut exchange, rows..rows + 768);
                 rows += 768;

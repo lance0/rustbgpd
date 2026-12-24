@@ -9993,6 +9993,10 @@ impl RibManager {
                 continue;
             }
             let maintenance_progress = if first_group_turn {
+                // No reload waits now. The pages of a wait that begins later
+                // do not make up for the time before it.
+                awaited_since = None;
+                awaited_pages = std::time::Duration::ZERO;
                 false
             } else {
                 let released_read = self.serve_released_read();

@@ -897,3 +897,72 @@ async fn a_due_timer_does_not_stop_a_waiting_reload() {
         crate::loc_rib::TEST_PAGE_ROWS.set(1024);
     }
 }
+
+/// A second reload begins to wait as soon as the first one is committed, all
+/// in one turn. Its pages do not make up for the time that this took, or input
+/// would get no turn during its wait.
+#[tokio::test]
+async fn a_second_wait_does_not_make_up_for_the_commit_before_it() {
+    use std::cell::Cell;
+    thread_local! {
+        /// Counts from the first wait on: wait, commit, wait, done.
+        static PHASE: Cell<u8> = const { Cell::new(0) };
+        static TAKEN: Cell<usize> = const { Cell::new(0) };
+    }
+    PHASE.set(0);
+    TAKEN.set(0);
+    crate::loc_rib::TEST_PAGE_ROWS.set(64);
+    let (exchange, _) = moved(8, ROWS);
+    let Exchange {
+        mut manager,
+        primary,
+        members,
+        mut feeds,
+        mut wire,
+    } = exchange;
+    manager.first_group_build_min_routes = usize::MAX;
+    manager.actor_turn_check = Some(|manager| {
+        let waits = manager.held_for_denial_records().is_some();
+        if waits != (PHASE.get() % 2 == 1) && PHASE.get() < 4 {
+            PHASE.set(PHASE.get() + 1);
+            if PHASE.get() == 2 {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+        }
+        if PHASE.get() == 1 {
+            // The first wait ends while its pages catch up.
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    manager.test_primary_update_hook = Some(Arc::new(|update| {
+        let routes = matches!(update, RibUpdate::RoutesReceived { .. });
+        TAKEN.set(TAKEN.get() + usize::from(routes && PHASE.get() == 3));
+    }));
+    let second = denying(OLD + 7, |entry| entry.match_local_pref_le = Some(100));
+    let (command, _second) = reload_command(&members, &second);
+    primary.try_send(command).unwrap();
+    let (command, _third) = reload_command(&members, &community_chain(OLD + 8));
+    primary.try_send(command).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut med = 0;
+    for _ in 0..50_000 {
+        while primary.max_capacity() - primary.capacity() < 2 {
+            med += 1;
+            primary.try_send(announced(4, 0..1, med)).unwrap();
+        }
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(actor.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        for (rx, wire) in feeds.iter_mut().zip(&mut wire) {
+            read_feed(rx, wire);
+        }
+        if PHASE.get() == 4 {
+            break;
+        }
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+    assert_eq!(PHASE.get(), 4, "both reloads waited");
+    assert!(TAKEN.get() > 0, "no input during the second wait");
+}
