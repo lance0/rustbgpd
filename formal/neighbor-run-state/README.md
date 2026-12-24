@@ -202,8 +202,6 @@ After a failed undo that had replaced the neighbor:
 
 An enable after the undo has restored `admin_down` is a new command over that key, not one that the undo takes back. It stays if the undo succeeds, and a stop after it has a normal countdown.
 
-**One known fault.** An interface-only neighbor loses that last countdown. `settle_restored_timers` ends every countdown since the trial began on a port restored to `admin_down`, also that of a session since the undo. It takes an enable, a new session and a breach between the save and the end of the undo, and leaves the neighbor waiting for another enable. The model follows the code here (`PortDown`).
-
 Stopping the daemon at any point of a trial or of its undo ends the trial. The next start restores the earlier settings, without the latches, countdowns and operator commands of the old process. The [transaction model](../config-transaction/README.md) covers how it finds them.
 
 ### Can a transaction keep pushing the deadline back?
@@ -222,7 +220,7 @@ The static transaction replaces the session, which can run before the save succe
 
 ### Transaction defects
 
-The recipe checks all eight invariants over 1,030,004 distinct states. It requires every action to run and each of the 52 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all eight invariants over 1,160,432 distinct states. It requires every action to run and each of the 55 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -258,6 +256,7 @@ These break an undo that fails, or the trial after it. The number is the rule ab
 | `staged-enable`, `staged-disable`: the command is lost | 2 | `Failed` |
 | `stale`: an enable during the undo brings back the deadline of the stop that it ended | 2 | `Failed` |
 | `timer-ran`: the neighbor stops again, although its timer had started it | 3 | `Failed` |
+| `forget-crash`, `forget-capacity`: the neighbor runs although a crash latch or a capacity block holds it | 4 | `Failed` |
 | `leave-new-stop`: a stop that the trial's limit allows stays | 5 | `Failed` |
 | `lift-over-limit`: a stop that the trial's limit does not allow is lifted | 5 | `Failed` |
 | `trial-interval`, `settle-new`: a stop keeps the restored interval, or gets none | 5 | `Failed` |
@@ -266,6 +265,7 @@ These break an undo that fails, or the trial after it. The number is the rule ab
 | `forget-earlier`: the trial's own stop is forgotten, and a retry leaves it | 8 | `Undone` |
 | `overtake`: the deadline starts a second undo while an abort has replaced the neighbor | 8 | `Failed` |
 | `revert-twice`: the deadline tries again by itself | 8 | `OneRevert` |
+| `enabled-port`: a port enabled over the restored `admin_down` loses the countdown of a later stop, as shipped before the fix | | `OneAttempt` |
 | `run-while-saving`: a countdown keeps running over a restored `admin_down` | | `OneAttempt` |
 | `bind-staged`: a new binding takes settings that are not saved | | `Failed` |
 | `boot-revert`: a start keeps the unconfirmed settings | | `Undone` |

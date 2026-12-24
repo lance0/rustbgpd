@@ -97,6 +97,9 @@ for seed in stale staged-enable staged-disable timer-ran carry-back trial-interv
 done
 drop forget-lifted Undone
 drop boot-revert Undone
+drop enabled-port OneAttempt
+fault forget-crash Failed 's/{"crash", "capacity"},$/{"capacity"},/'
+fault forget-capacity Failed 's/{"crash", "capacity"},$/{"crash"},/'
 fault keep-undone-state Failed 's/OTHER -> undo.was/OTHER -> n.enabled/'
 fault leave-new-stop Failed 's/~MayLift ->/TRUE ->/'
 fault lift-excluded Failed 's/incident.exclude = "none" \/\\ incident.count # 0/incident.count # 0/'

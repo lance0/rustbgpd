@@ -202,12 +202,8 @@ TakeBack ==
         !.left = CASE prior.down -> Off
                    [] carried # Off -> carried
                    [] OTHER -> IF Rule("refused-retime") THEN Retime(@, candidate.every, prior.every) ELSE @]
-\* Settling a port restored to admin_down ends every countdown since the trial
-\* began, even that of a stop after an operator enabled it again. README.md
-\* lists this as a fault.
-PortDown == pc = "adopted" /\ prior.down
 SettleTimer(x) ==
-    IF PortDown THEN [x EXCEPT !.left = Off]
+    IF pc = "adopted" /\ prior.down /\ ~Rule("enabled-port") THEN [x EXCEPT !.left = Off]
     ELSE IF ~x.latch \/ prior.down \/ ~x.owed
        \/ (x.place = "held" /\ ~Rule("held-timer"))
        \/ (incident.exclude = "operator" /\ candidate.every = 0 /\ ~Rule("later-stop"))
@@ -242,7 +238,7 @@ Adopt ==
 
 \* Expected deadline from the history of this stop, independent of owed.
 Expected ==
-    CASE pc # "refused" /\ g.expected # Off /\ ~PortDown -> g.expected
+    CASE pc # "refused" /\ g.expected # Off -> g.expected
       [] prior.down \/ prior.every = 0 \/ g.uses > 0 -> Off
       [] g.last = "earlier" /\ g.original = Off -> Off
       [] g.last \notin {"limit", "earlier"} -> Off
