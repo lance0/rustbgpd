@@ -36,6 +36,8 @@ When a session ends that gave a family a zero Restart Time (or left it out of GR
 
 `ConsecutiveRestart` joins three rules. RFC 4724 §4.2: after consecutive restarts, "a route (from the peer) previously marked as stale MUST be deleted". [RFC 8538](https://www.rfc-editor.org/rfc/rfc8538) §4.1 lifts that with the N bit. RFC 9494 §4.2 lifts it with LLGR: "the previously marked stale routes MUST NOT be deleted before the timer for the Long-Lived Stale Time expires". When a replacement arrives before the old session's end, that end is unknown, so the model and the code do not apply N there.
 
+The long-lived timer follows RFC 9494 §4.2: a running one is never started again. One rule is rustbgpd's own. If a connected peer sends no End-of-RIB before the GR timer ends, its unrefreshed paths in a family with a positive LLST become LLGR-stale. RFC 9494 §4.2 applies the RFC 4724 procedures after a reconnect. There such a timer is optional and ends the retention, so the paths would be deleted. The [configuration reference](../../docs/reference/configuration.md) describes the effect.
+
 ## Seeded bugs
 
 The recipe edits temporary copies of the model and checks only the named invariant on each. Each edit must report that invariant and exit with TLC status 12.

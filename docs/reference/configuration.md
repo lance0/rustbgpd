@@ -2130,6 +2130,12 @@ until BFD reports `Up` or remote `AdminDown`.
 In non-strict mode, `rbgp neighbor PEER enable` also allows incoming and
 outgoing connections until the next BFD failure (`Up` followed by `Down`).
 
+A BFD failure also removes the routes that Graceful Restart or LLGR keeps for
+a static neighbor. If its BFD runs in the restarting process and times out, the
+restart is not graceful for those routes. Leave BFD off for a neighbor where
+keeping routes matters more than fast failure detection. The
+[RFC notes](rfc-notes.md#rfc-9384--bfd-down-cease-subcode) give the reason.
+
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
 
@@ -3214,6 +3220,13 @@ effective stale time keeps the routes that the peer has not sent again. The
 first `gr_stale_routes_time` deadline and a running long-lived timer stay as
 they are, so repeated drops extend neither. Without LLGR, the second drop
 removes those routes unless both sides support Notification GR (RFC 8538).
+
+Promotion also applies to a neighbor that is connected again. If it sends no
+End-of-RIB before `gr_stale_routes_time` ends, a family with LLGR does not lose
+the routes that the neighbor has not sent again. They become LLGR-stale and
+can stay for up to the effective LLGR stale time longer, until End-of-RIB or
+that timer removes them. Without LLGR they are removed when
+`gr_stale_routes_time` ends.
 
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
 If that timer expires during replay, rustbgpd removes unrefreshed routes.
@@ -6802,6 +6815,14 @@ If a read of the kernel's lists is incomplete, a port whose action it does
 not settle keeps its flags. Such a read never ends an earlier failure of the
 instance. If it does not show a port's flags, the last known ones count: a wrong
 flag, or one that the daemon has not managed to set, is still reported.
+
+### VNIs in the default election
+
+`default-modulo` uses the VNI as the Ethernet Tag of the
+[RFC 7432 §8.5](https://www.rfc-editor.org/rfc/rfc7432#section-8.5) election.
+RFC 8365 §8.1.5 permits that if the VNIs are configured consistently on all PEs
+of the segment. A PE that uses the VLAN ID instead can elect another forwarder
+for the same traffic.
 
 ### FRR all-active ES peers
 

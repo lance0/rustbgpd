@@ -1499,8 +1499,8 @@ retention. Routes for negotiated families NOT in the peer's GR capability
 are withdrawn immediately.
 
 **Stale route demotion:** `Route.is_stale` flag. Best-path step 0 (before
-LOCAL_PREF) prefers non-stale over stale. This is more aggressive than the
-RFC suggestion (step 7 or later) but matches GoBGP and FRR behavior.
+LOCAL_PREF) prefers non-stale over stale. RFC 4724 defines no such step; see
+[Stale Demotion Placement](#stale-demotion-placement).
 
 **Two-phase timer:**
 1. Initial timer = `restart_time` (peer's advertised value). This is the
@@ -1635,11 +1635,16 @@ for the temporary-winner and helper stale-path tradeoffs.
 
 ### Stale Demotion Placement
 
-RFC 4724 suggests demotion "in its decision process" without specifying
-where. rustbgpd places it at step 0 (before LOCAL_PREF), meaning a stale
-route always loses to any non-stale alternative regardless of other
-attributes. This matches GoBGP and FRR and is the safest behavior for a
-receiving speaker.
+rustbgpd ranks an ordinary GR-stale route below every fresh one at step 0,
+before LOCAL_PREF, whatever their other attributes. This is its own choice.
+RFC 4724 defines no route-selection step for stale routes, and RFC 9494 §4.2
+observes that "while the procedures of GR are in effect, route preference
+would not be affected". In RFC 9494 only the LLGR phase makes a route least
+preferred.
+
+Other implementations differ. FRR ranks an ordinary stale path last only at the
+final neighbor-address step. BIRD and GoBGP demote only LLGR-stale routes.
+OpenBGPD does not demote stale routes.
 
 ### RFC 9494 §4.3/§4.4 — `LLGR_STALE` Routes Are Least Preferred
 
@@ -2553,6 +2558,18 @@ or finite.
   declared dead must not leave the peer holding our routes as stale. The
   encapsulated tuple is not an administrative one, so no shutdown
   communication is read out of it either.
+- **A BFD failure ends route retention.** For a static neighbor, rustbgpd also
+  removes routes that Graceful Restart or LLGR already keeps from its previous
+  session. RFC 5882 §4.3.2 says that "it would be best to avoid aborting any
+  Graceful Restart taking place, if possible" when BFD shares fate with the
+  control plane on either system, that is, when either side clears the C bit.
+  rustbgpd always clears it and does not use the received one, yet ends
+  retention on purpose: the failed path may be the one those routes point to.
+  RFC 4724 §4.2 permits that: a speaker that determines, for example through
+  BFD, that its peer's forwarding state is not viable "MAY delete all the
+  stale routes from the peer that it is retaining".
+  The cost is that a neighbor whose BFD stops with its BGP process loses its
+  routes during the restart. A remote AdminDown does not count as a failure.
 - **Operator impact:** automation that classified BFD-driven teardowns by
   Cease subcode 2 must re-classify. From v0.67.0 the observed subcode is 10,
   or 9 wrapping it when Notification GR was negotiated.
@@ -2867,7 +2884,11 @@ or finite.
   non-default algorithm runs only when every Type 4 route in the
   segment advertises it; if even a single Type 4 advertisement is
   received without the locally configured DF Alg, the RFC 7432 default
-  `DefaultModulo` MUST be used — the algorithm id is not a tiebreak). New
+  `DefaultModulo` MUST be used — the algorithm id is not a tiebreak).
+  RFC 8584 §2.2 says "DF Alg and capability" there. rustbgpd compares only the
+  algorithm: of the received capability bits it reads Don't Preempt and
+  ignores the others, so a peer with the same algorithm and other
+  capabilities does not cause the fallback. New
   `crates/evpn/src/origination_es.rs` ships three deterministic
   Type 1/4 originators: `LocalEsOriginator` (Type 4 ES),
   `LocalEadPerEsOriginator` (Type 1 EAD-per-ES with MAX_ET
