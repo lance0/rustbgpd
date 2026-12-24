@@ -13,6 +13,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 if sys.version_info < (3, 11):
@@ -638,6 +639,7 @@ RPC_RE = re.compile(
 SERVICE_RE = re.compile(r"^service\s+(\w+)\s*\{(.*?)^\}", re.MULTILINE | re.DOTALL)
 
 
+@lru_cache(maxsize=None)
 def parse_services(proto: str) -> dict[str, list[tuple[str, str, str, bool, bool]]]:
     services: dict[str, list[tuple[str, str, str, bool, bool]]] = {}
     for service_match in SERVICE_RE.finditer(proto):
@@ -656,11 +658,13 @@ def parse_services(proto: str) -> dict[str, list[tuple[str, str, str, bool, bool
     return services
 
 
+@lru_cache(maxsize=None)
 def strip_proto_comments(proto: str) -> str:
     proto = re.sub(r"/\*.*?\*/", "", proto, flags=re.DOTALL)
     return re.sub(r"//[^\n]*", "", proto)
 
 
+@lru_cache(maxsize=None)
 def parse_proto_definitions(proto: str) -> dict[str, str]:
     """Return normalized top-level message/enum declarations by name."""
     definitions: dict[str, str] = {}
@@ -683,6 +687,15 @@ def parse_proto_definitions(proto: str) -> dict[str, str]:
 def message_graph_digest(
     rows: list[tuple[str, str, str, bool, bool]], definitions: dict[str, str]
 ) -> str:
+    return _message_graph_digest(tuple(rows), tuple(sorted(definitions.items())))
+
+
+@lru_cache(maxsize=None)
+def _message_graph_digest(
+    rows: tuple[tuple[str, str, str, bool, bool], ...],
+    definitions_key: tuple[tuple[str, str], ...],
+) -> str:
+    definitions = dict(definitions_key)
     pending = [type_name.rsplit(".", 1)[-1] for row in rows for type_name in row[1:3]]
     selected: set[str] = set()
     while pending:
@@ -690,9 +703,9 @@ def message_graph_digest(
         if name in selected or name not in definitions:
             continue
         selected.add(name)
-        body = definitions[name]
+        words = set(re.findall(r"\w+", definitions[name]))
         for candidate in definitions:
-            if candidate not in selected and re.search(rf"\b{re.escape(candidate)}\b", body):
+            if candidate not in selected and candidate in words:
                 pending.append(candidate)
     canonical = "\n".join(f"{name}:{definitions[name]}" for name in sorted(selected))
     return hashlib.sha256(canonical.encode()).hexdigest()
@@ -903,6 +916,7 @@ def check_grpc(inventory: dict) -> None:
 METRIC_TYPES = {"Counter": "counter", "Gauge": "gauge", "Histogram": "histogram"}
 
 
+@lru_cache(maxsize=None)
 def metric_definition(source: str, name: str) -> tuple[str, list[str]] | None:
     """Return (type, label names) for one `XxxVec::new(Opts::new("name", ...), &[...])`."""
     matches = list(
@@ -950,11 +964,15 @@ def production_rust_sources(root: Path) -> dict[str, str]:
             if declaration and cfg_is_test_only(predicate):
                 name = declaration.group(1)
                 gated.update({directory / f"{name}.rs", directory / name})
-    return {
-        str(path.relative_to(root)): strip_cfg_test_items(text)
-        for path, text in files.items()
-        if not any(path == gate or gate in path.parents for gate in gated)
-    }
+    gated_parts = {tuple(gate.relative_to(root).parts) for gate in gated}
+    result: dict[str, str] = {}
+    for path, text in files.items():
+        relative = path.relative_to(root)
+        parts = relative.parts
+        if any(parts[:length] in gated_parts for length in range(1, len(parts) + 1)):
+            continue
+        result[str(relative)] = strip_cfg_test_items(text)
+    return result
 
 
 MOD_DECLARATION_RE = re.compile(
@@ -995,36 +1013,47 @@ ITEM_KEYWORD_RE = re.compile(
 )
 
 
+ITEM_DELIMITER_RE = re.compile(r"[()\[\]{};,]")
+ELSE_RE = re.compile(r"\s*else\b")
+
+
 def item_extent(text: str, start: int) -> int:
     """End of the item, statement, field or block that begins at `start`."""
     keyword = ITEM_KEYWORD_RE.match(text, start)
-    depth, cursor = 0, start
-    while cursor < len(text):
-        char = text[cursor]
+    depth = 0
+    delimiters = ITEM_DELIMITER_RE.finditer(text, start)
+    for delimiter in delimiters:
+        char = delimiter.group()
         if char in "([":
             depth += 1
         elif char in ")]":
             depth -= 1
         elif depth == 0:
             if char == ";" or (char == "," and keyword is None):
-                return cursor + 1
+                return delimiter.end()
             if char == "}":
-                return cursor
+                return delimiter.start()
             if char == "{":
                 braces = 1
-                cursor += 1
-                while cursor < len(text) and braces:
-                    braces += {"{": 1, "}": -1}.get(text[cursor], 0)
-                    cursor += 1
-                # A gated `if` statement also owns its `else`/`else if` branches.
-                if keyword is None and (branch := re.compile(r"\s*else\b").match(text, cursor)):
-                    cursor = branch.end()
-                    continue
-                return cursor
-        cursor += 1
-    return cursor
+                for inner in delimiters:
+                    inner_char = inner.group()
+                    if inner_char == "{":
+                        braces += 1
+                    elif inner_char == "}":
+                        braces -= 1
+                        if braces == 0:
+                            cursor = inner.end()
+                            # A gated `if` statement also owns its `else`/`else if` branches.
+                            if keyword is None and (branch := ELSE_RE.match(text, cursor)):
+                                cursor = branch.end()
+                                break
+                            return cursor
+                else:
+                    return len(text)
+    return len(text)
 
 
+@lru_cache(maxsize=None)
 def strip_cfg_test_items(text: str) -> str:
     """Drop every attribute-gated item whose cfg predicate is test-only."""
     position = 0
@@ -1062,21 +1091,36 @@ def call_arguments(text: str, start: int) -> list[str] | None:
     return None
 
 
+@lru_cache(maxsize=None)
+def _function_open_ends(text: str) -> dict[str, tuple[int, ...]]:
+    found: dict[str, list[int]] = {}
+    for match in re.finditer(r"(?=\bfn\s+(\w+)\s*\([^)]*\)[^{]*\{())", text):
+        found.setdefault(match.group(1), []).append(match.end(2))
+    return {name: tuple(ends) for name, ends in found.items()}
+
+
+@lru_cache(maxsize=None)
+def _label_function_values_for(text: str, function: str) -> frozenset[str]:
+    values: set[str] = set()
+    for open_end in _function_open_ends(text).get(function, ()):
+        depth, end = 1, open_end
+        while end < len(text) and depth:
+            depth += {"{": 1, "}": -1}.get(text[end], 0)
+            end += 1
+        body = text[open_end:end]
+        values.update(re.findall(r"=>\s*\"([^\"]+)\"", body))
+        # A label function that delegates to the wire table returns the
+        # canonical configuration family labels.
+        if re.search(r"\brustbgpd_wire::family_label\s*\(", body):
+            values.update(canonical_family_labels())
+    return frozenset(values)
+
+
 def label_function_values(sources: dict[str, str], function: str) -> set[str]:
     """String literals a label function returns from its match arms."""
     values: set[str] = set()
     for text in sources.values():
-        for match in re.finditer(rf"\bfn\s+{re.escape(function)}\s*\([^)]*\)[^{{]*\{{", text):
-            depth, end = 1, match.end()
-            while end < len(text) and depth:
-                depth += {"{": 1, "}": -1}.get(text[end], 0)
-                end += 1
-            body = text[match.end() : end]
-            values.update(re.findall(r"=>\s*\"([^\"]+)\"", body))
-            # A label function that delegates to the wire table returns the
-            # canonical configuration family labels.
-            if re.search(r"\brustbgpd_wire::family_label\s*\(", body):
-                values.update(canonical_family_labels())
+        values.update(_label_function_values_for(text, function))
     return values
 
 
@@ -1109,10 +1153,8 @@ def emitted_label_values(
     # have exactly one binding in the setter (its parameter, its `for` header, or
     # one `let name = helper(..);`); any other `let` or assignment of it, and
     # any shape not matched here, fails closed as no evidence.
-    for use in re.finditer(pattern, metric_source):
-        functions = list(
-            re.finditer(r"\bfn\s+(\w+)\s*\(([^)]*)\)", metric_source[: use.start()])
-        )
+    for use in _cached_matches(metric_source, pattern):
+        functions = list(_function_matches_before(metric_source, use.start()))
         if not functions:
             continue
         setter = functions[-1]
@@ -1177,20 +1219,13 @@ def emitted_label_values(
             continue
         seen.add(item)
         setter, index, method, defined_in, via = item
-        # A method is called as `.name(`; a free function by a bare or path name,
-        # which must resolve to the module that defines it.
-        call_pattern = (
-            rf"\.\s*{re.escape(setter)}\s*\("
-            if method
-            else rf"(?<!fn )(?<![\w.:])((?:\w+::)*){re.escape(setter)}\s*\("
-        )
         for path, text in sources.items():
-            for call in re.finditer(call_pattern, text):
-                if not method and not calls_function(
-                    path, text, call.group(1), setter, defined_in
-                ):
+            for is_method, call_start, call_end, prefix in _source_calls(text).get(setter, ()):
+                if is_method != method:
                     continue
-                arguments = call_arguments(text, call.end())
+                if not method and not calls_function(path, text, prefix, setter, defined_in):
+                    continue
+                arguments = call_arguments(text, call_end)
                 if arguments is None or len(arguments) <= index:
                     continue
                 argument = arguments[index]
@@ -1199,7 +1234,7 @@ def emitted_label_values(
                     if variant:
                         values.update(variant_label_values(sources, *variant.groups(), via))
                     elif re.fullmatch(r"\w+", argument):
-                        through = enclosing_parameter(text, call.start(), argument)
+                        through = enclosing_parameter(text, call_start, argument)
                         if through:
                             pending.append((*through, None if through[2] else path, via))
                     continue
@@ -1216,17 +1251,79 @@ def emitted_label_values(
                     continue
                 direct = re.fullmatch(r"(\w+)\(.*\)", argument, flags=re.DOTALL)
                 bound = re.search(
-                    rf"\blet\s+{re.escape(argument)}\s*=\s*(\w+)\(", text[: call.start()]
+                    rf"\blet\s+{re.escape(argument)}\s*=\s*(\w+)\(", text[:call_start]
                 ) if re.fullmatch(r"\w+", argument) else None
                 function = (direct or bound).group(1) if (direct or bound) else None
                 if function:
                     values.update(label_function_values(sources, function))
                 elif re.fullmatch(r"\w+", argument):
                     # A wrapper passing its own parameter through: follow its callers.
-                    through = enclosing_parameter(text, call.start(), argument)
+                    through = enclosing_parameter(text, call_start, argument)
                     if through:
                         pending.append((*through, None if through[2] else path, None))
     return values
+
+
+@lru_cache(maxsize=None)
+def _enum_declarations(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for match in re.finditer(r"\benum\s+(\w+)\b", text):
+        counts[match.group(1)] = counts.get(match.group(1), 0) + 1
+    return counts
+
+
+@lru_cache(maxsize=None)
+def _variant_from_home(home: str, enum: str, variant: str, method: str) -> frozenset[str]:
+    impls = list(re.finditer(rf"\bimpl\s+{re.escape(enum)}\s*(?=\{{)", home))
+    if len(impls) != 1:
+        return frozenset()
+    block = function_body(home, impls[0])
+    pattern = rf"\bfn\s+{re.escape(method)}\s*\(\s*&?\s*self\s*\)\s*->\s*&'static\s+str(?=\s*\{{)"
+    methods = list(re.finditer(pattern, block))
+    if len(methods) != 1:
+        return frozenset()
+    whole = re.fullmatch(r"\s*match\s+self\s*\{(.*)\}\s*", function_body(block, methods[0]), re.DOTALL)
+    if whole is None:
+        return frozenset()
+    path = rf"(?:Self|{re.escape(enum)})::(\w+)"
+    arms = []
+    for arm in filter(None, split_top_level(whole.group(1), ",")):
+        pattern, _, result = arm.partition("=>")
+        variants = [part.strip() for part in pattern.split("|")]
+        if not result or not all(re.fullmatch(path, part) for part in variants):
+            return frozenset()
+        if any(re.fullmatch(path, part).group(1) == variant for part in variants):
+            arms.append(result.strip())
+    if len(arms) != 1:
+        return frozenset()
+    literal = re.fullmatch(r"\"([^\"]+)\"", arms[0])
+    return frozenset({literal.group(1)}) if literal else frozenset()
+
+
+@lru_cache(maxsize=None)
+def _cached_matches(text: str, pattern: str) -> tuple[re.Match[str], ...]:
+    return tuple(re.finditer(pattern, text))
+
+
+@lru_cache(maxsize=None)
+def _source_calls(text: str) -> dict[str, tuple[tuple[bool, int, int, str], ...]]:
+    calls: dict[str, list[tuple[bool, int, int, str]]] = {}
+    for match in re.finditer(
+        r"(?<!fn )(?<![\w.:])((?:\w+::)*)(\w+)\s*\(|\.\s*(\w+)\s*\(", text
+    ):
+        if match.group(3) is not None:
+            name = match.group(3)
+            entry = (True, match.start(), match.end(), "")
+        else:
+            name = match.group(2)
+            entry = (False, match.start(), match.end(), match.group(1))
+        calls.setdefault(name, []).append(entry)
+    return {name: tuple(entries) for name, entries in calls.items()}
+
+
+@lru_cache(maxsize=None)
+def _function_matches_before(text: str, position: int) -> tuple[re.Match[str], ...]:
+    return tuple(re.finditer(r"\bfn\s+(\w+)\s*\(([^)]*)\)", text[:position]))
 
 
 def variant_label_values(sources: dict[str, str], enum: str, variant: str, method: str) -> set[str]:
@@ -1240,50 +1337,33 @@ def variant_label_values(sources: dict[str, str], enum: str, variant: str, metho
     a string literal. A guard, wildcard or binding arm could make the named
     arm unreachable, so any other shape is no evidence.
     """
-    homes = [
-        text for text in sources.values()
-        for _ in re.finditer(rf"\benum\s+{re.escape(enum)}\b", text)
-    ]
+    homes = []
+    for text in sources.values():
+        count = _enum_declarations(text).get(enum, 0)
+        if count:
+            homes.extend([text] * count)
     if len(homes) != 1:
         return set()
-    impls = list(re.finditer(rf"\bimpl\s+{re.escape(enum)}\s*(?=\{{)", homes[0]))
-    if len(impls) != 1:
-        return set()
-    block = function_body(homes[0], impls[0])
-    pattern = rf"\bfn\s+{re.escape(method)}\s*\(\s*&?\s*self\s*\)\s*->\s*&'static\s+str(?=\s*\{{)"
-    methods = list(re.finditer(pattern, block))
-    if len(methods) != 1:
-        return set()
-    whole = re.fullmatch(r"\s*match\s+self\s*\{(.*)\}\s*", function_body(block, methods[0]), re.DOTALL)
-    if whole is None:
-        return set()
-    path = rf"(?:Self|{re.escape(enum)})::(\w+)"
-    arms = []
-    for arm in filter(None, split_top_level(whole.group(1), ",")):
-        pattern, _, result = arm.partition("=>")
-        variants = [part.strip() for part in pattern.split("|")]
-        if not result or not all(re.fullmatch(path, part) for part in variants):
-            return set()
-        if any(re.fullmatch(path, part).group(1) == variant for part in variants):
-            arms.append(result.strip())
-    if len(arms) != 1:
-        return set()
-    literal = re.fullmatch(r"\"([^\"]+)\"", arms[0])
-    return {literal.group(1)} if literal else set()
+    return set(_variant_from_home(homes[0], enum, variant, method))
 
 
 # A module-local path for the metric source itself, used to resolve its own constants.
 METRIC_PATH = "src/metrics.rs"
 
 
-def function_body(text: str, definition: re.Match) -> str:
-    """The `{ ... }` body of the function whose signature `definition` starts."""
-    start = text.find("{", definition.end())
+@lru_cache(maxsize=None)
+def _function_body_from(text: str, definition_end: int) -> str:
+    start = text.find("{", definition_end)
     depth, end = 1, start + 1
     while start >= 0 and end < len(text) and depth:
         depth += {"{": 1, "}": -1}.get(text[end], 0)
         end += 1
     return text[start + 1 : end - 1] if start >= 0 else ""
+
+
+def function_body(text: str, definition: re.Match) -> str:
+    """The `{ ... }` body of the function whose signature `definition` starts."""
+    return _function_body_from(text, definition.end())
 
 
 def rebinds(text: str, name: str) -> bool:
@@ -1317,6 +1397,7 @@ def split_top_level(text: str, separator: str) -> list[str]:
     return [*parts, text[cursor:].strip()]
 
 
+@lru_cache(maxsize=None)
 def pass_through_elements(source: str, helper: str, arguments: str) -> list[str]:
     """A label helper's returned array, rewritten in terms of one call's arguments.
 
@@ -1369,17 +1450,16 @@ def label_method_values(sources: dict[str, str], path: str, method: str, depth: 
     origin = rust_module(path)
     if origin is None or depth > 4:
         return set()
-    pattern = rf"\bfn\s+{re.escape(method)}\s*\(\s*&?\s*self\s*\)\s*->\s*&'static\s+str(?=\s*\{{)"
     found = [
-        (candidate, match)
+        (candidate, body)
         for candidate, text in sources.items()
         if (rust_module(candidate) or ("",))[0] == origin[0]
-        for match in re.finditer(pattern, text)
+        for body in _label_method_bodies(text, method)
     ]
     if len(found) != 1:
         return set()
-    candidate, match = found[0]
-    whole = re.fullmatch(r"\s*match\s+self\s*\{(.*)\}\s*", function_body(sources[candidate], match), re.DOTALL)
+    candidate, body = found[0]
+    whole = re.fullmatch(r"\s*match\s+self\s*\{(.*)\}\s*", body, re.DOTALL)
     if whole is None:
         return set()
     values: set[str] = set()
@@ -1398,6 +1478,13 @@ def label_method_values(sources: dict[str, str], path: str, method: str, depth: 
     return values
 
 
+@lru_cache(maxsize=None)
+def _label_method_bodies(text: str, method: str) -> tuple[str, ...]:
+    pattern = rf"\bfn\s+{re.escape(method)}\s*\(\s*&?\s*self\s*\)\s*->\s*&'static\s+str(?=\s*\{{)"
+    return tuple(_function_body_from(text, match.end()) for match in re.finditer(pattern, text))
+
+
+@lru_cache(maxsize=None)
 def rust_module(path: str) -> tuple[str, tuple[str, ...]] | None:
     """(source root, module path) of a Rust file under a `src` directory."""
     parts = Path(path).parts
@@ -1410,6 +1497,7 @@ def rust_module(path: str) -> tuple[str, tuple[str, ...]] | None:
     return "/".join(parts[: root + 1]), tuple(module)
 
 
+@lru_cache(maxsize=None)
 def use_imports(text: str) -> dict[str, list[str]]:
     """Names a file's `use` declarations bring into scope, mapped to their paths."""
     imports: dict[str, list[str]] = {}
@@ -1504,16 +1592,25 @@ def const_label_values(sources: dict[str, str], path: str, text: str, argument: 
         module = resolve_module(path, text, imported[:-1]) if imported else None
     if module is None:
         return set()
-    pattern = rf"\bconst\s+{name}\s*:[^=]*=\s*(\[[^\]]*\]|\"[^\"]*\")\s*;"
     found = [
-        match.group(1)
+        value
         for candidate, body in sources.items()
         if rust_module(candidate) == module
-        for match in re.finditer(pattern, body)
+        for value in _const_declarations(body).get(name, ())
     ]
     if len(found) != 1:
         return set()
     return set(re.findall(r"\"([^\"]+)\"", found[0]))
+
+
+@lru_cache(maxsize=None)
+def _const_declarations(text: str) -> dict[str, tuple[str, ...]]:
+    found: dict[str, list[str]] = {}
+    for match in re.finditer(
+        r"(?=\bconst\s+(\w+)\s*:[^=]*=\s*(\[[^\]]*\]|\"[^\"]*\")\s*;())", text
+    ):
+        found.setdefault(match.group(1), []).append(match.group(2))
+    return {name: tuple(values) for name, values in found.items()}
 
 
 def enclosing_parameter(text: str, position: int, identifier: str) -> tuple[str, int, bool] | None:
@@ -1680,6 +1777,7 @@ def workspace_release() -> tuple[str, tuple[int, int, int]]:
     return f"v{raw}", version
 
 
+@lru_cache(maxsize=None)
 def require_git_tag(tag: str) -> None:
     result = subprocess.run(
         ["git", "cat-file", "-e", f"refs/tags/{tag}^{{commit}}"],
@@ -1691,6 +1789,7 @@ def require_git_tag(tag: str) -> None:
         fail(f"required release tag {tag!r} is unavailable; fetch tags before validating")
 
 
+@lru_cache(maxsize=None)
 def tagged_file(tag: str, path: str) -> bytes | None:
     result = subprocess.run(
         ["git", "show", f"refs/tags/{tag}:{path}"],
@@ -2186,6 +2285,7 @@ def check_json_shape(shape: dict, label: str) -> None:
         fail(f"{label} fields are both required and optional: {overlap}")
 
 
+@lru_cache(maxsize=None)
 def strip_rust_comments(source: str) -> str:
     source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
     return re.sub(r"//[^\n]*", "", source)
@@ -2565,6 +2665,7 @@ def check_named_rust_test_region_selftests() -> None:
         )
 
 
+@lru_cache(maxsize=None)
 def canonical_family_labels() -> set[str]:
     """The configuration family labels, read from the wire crate's table."""
     try:
