@@ -16,18 +16,20 @@ Local == "local"
 Keys(f) == (Sources \cup {Local}) \X {f}
 From(p) == {p} \X Families
 Up(m) == m \notin {"down", "disabled", "deleted", "edited"}
-Helper(m) == m \in {"gr", "partial", "helper", "survivor", "added", "dynamic"}
+Helper(m) == m \in {"gr", "iponly", "lists-ip", "helper", "survivor", "added", "dynamic"}
 Negotiated(m) == IF ~Up(m) \/ m = "other" THEN {}
-                 ELSE IF m = "partial" THEN {"ip"} ELSE Families
+                 ELSE IF m = "iponly" THEN {"ip"} ELSE Families
 \* RFC 4724 4.1 and 4.2: a peer that exchanged GR with us and is not itself
-\* restarting (R=1) sends End-of-RIB for every negotiated family. "helper"
-\* stands for any OPEN whose own GR list omits the family, usually an empty
-\* list. The list covers what we retain on ITS restart, not what it sends.
-Owes(m) == IF m \in {"gr", "partial", "helper", "survivor"} THEN Negotiated(m) ELSE {}
-\* What the daemon waits for: exactly that. "listed" is the rule it had
-\* before, by which a list without the family ruled the source out. In the
-\* "survivor" control its own End-of-RIB, sent at once, ends the wait.
+\* restarting (R=1) sends End-of-RIB for every negotiated family. Its own GR
+\* list covers what we retain on ITS restart, not what it sends: "helper"
+\* lists nothing and "lists-ip" leaves a negotiated family out.
+Owes(m) == IF m \in {"gr", "iponly", "lists-ip", "helper", "survivor"}
+           THEN Negotiated(m) ELSE {}
+\* What the daemon waits for: exactly that. "listed" and "partly" are the two
+\* halves of the rule it had before, by which an empty list, or one without
+\* the family, ruled the source out. In the "survivor" control its own End-of-RIB, sent at once, ends the wait.
 Expected(m) == IF <<Omit, m>> \in {<<"listed", "helper">>, <<"survivor", "survivor">>} THEN {}
+               ELSE IF Omit = "partly" /\ m = "lists-ip" THEN {"ip"}
                ELSE IF Omit = "cycle" /\ m = "restart" THEN Negotiated(m) ELSE Owes(m)
 Awaited == {k \in waiting : Up(mode[k[1]]) => k[2] \in Expected(mode[k[1]])}
 SourceHold(m, pending) == pending /\ Omit # "old" /\
@@ -72,11 +74,11 @@ Init == /\ IF Run = "refresh" THEN RefreshStart ELSE Start
 \* `waiting` keeps every table still owed, so that RoutesFirst sees one the
 \* daemon does not wait for; Awaited is the part it does.
 Opens(p) == CASE mode[p] = "deleted" -> {"added", "dynamic"}
-              [] mode[p] = "edited" -> {"partial"}
+              [] mode[p] = "edited" -> {"iponly"}
               [] mode[p] \notin {"down", "disabled"} -> {}
               [] p = "c" -> {"helper"}
               [] OTHER -> {"gr", "plain", "restart", "other", "helper"}
-                          \cup (IF Run = "families" THEN {"partial"} ELSE {})
+                          \cup (IF Run = "families" THEN {"iponly", "lists-ip"} ELSE {})
 Open(p, m) ==
     /\ mode' = [mode EXCEPT ![p] = m]
     /\ waiting' = waiting \ (From(p) \ ({p} \X Owes(m)))

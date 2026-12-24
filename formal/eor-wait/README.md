@@ -22,9 +22,11 @@ Removing a family from a missing neighbor keeps the same neighbor identity
 and does not shorten the wait. Its next OPEN can rule the family out. A return
 with Restart State set, without GR or without negotiating the family rules
 the source out. The families in its own GR capability do not matter: they say
-which routes we keep when *it* restarts, not which tables it sends. A
-helper-only source lists none, owes End-of-RIB for every negotiated family
-(RFC 4724 §4.2) and holds back both selection and our marker. A current
+which routes we keep when *it* restarts, not which tables it sends. RFC 4724
+§4.1 exempts only Restart State and a missing GR capability. A source that
+lists nothing (`helper`) or leaves a negotiated family out (`lists-ip`) thus
+still owes End-of-RIB for every negotiated family and holds back both
+selection and our marker, in the daemon as in the model. A current
 session's End-of-RIB finishes that family's wait for the source. Neither
 exclusion nor completion is undone by a flap.
 
@@ -94,18 +96,42 @@ writer at a time: no receiver can read another receiver's outbound markers.
 `waiting` keeps every table still owed under RFC 4724, whether or not the
 daemon waits for it (`Awaited`). `RoutesFirst` can therefore see a table that
 the daemon ignores. An earlier version of this model took both from one rule,
-in which an empty list ruled the source out, and could not find that fault.
+in which the list ruled the source out, and could not find that fault.
 
 The controls remove the source hold (the behavior before the wait existed),
-rule a source out by its GR family list (`listed`: the helper-only source's
-table then follows our marker), let a survivor's own End-of-RIB end the wait
-(`survivor`), cut off a slow sender at 30 seconds, skip data, repeat a
-marker, ignore the restart deadline, wait on a restarting peer in each
-direction, and lose each kind of carried deletion. Two more prune a family
-at reload and make every dirty peer wait for resync before answering a
-refresh, even when only its sibling family is held. Each must violate its
-named invariant with TLC exit 12. A timeout or a different error fails the
-check.
+rule a source out by an empty GR family list (`listed`) or for a family its
+list leaves out (`partly`), so that its table follows our marker, let a
+survivor's own End-of-RIB end the wait (`survivor`), cut off a slow sender
+at 30 seconds, skip data, repeat a marker, ignore the restart deadline, wait
+on a restarting peer in each direction, and lose each kind of carried
+deletion. Two more prune a family at reload and make every dirty peer wait
+for resync before answering a refresh, even when only its sibling family is
+held. Each must violate its named invariant with TLC exit 12. A timeout or a
+different error fails the check.
+
+## What this model assumes about others
+
+The model gives no evidence for these. If one is false, routes can be lost
+although every check passes.
+
+- **A helper keeps our stale routes for as long as we withhold End-of-RIB.**
+  RFC 4724 §4.2 lets it stop at its own timer: 360 seconds by default in FRR
+  10.7.1, 300 documented for Junos. Evidence: a lab run with FRR 10.7.1 and a
+  30-second window. Longer windows, including the default 120 seconds, and
+  other helpers: none.
+- **30 seconds is long enough for a missing source to return.** Evidence:
+  none. In a lab run where the clients returned one per second, those that
+  came after our End-of-RIB had lost routes.
+- **Stale routes survive our reconnect.** RFC 4724 §4.2 has the helper drop
+  a family at once if our OPEN does not set its Forwarding State bit, and we
+  clear that bit for families with a kernel installer
+  (`apply_local_gr_restart_state`). For those the wait saves nothing.
+  Evidence for the other families: the same FRR run.
+- **A source worth waiting for sends a GR capability.** One without it is not
+  waited for (`plain`), so its routes can follow our End-of-RIB and be
+  missing at helpers until then. GoBGP sends none by default; OpenBGPD's
+  manual documents it as on by default. Evidence that such sources return
+  early enough: none.
 
 ## Correspondence and limits
 

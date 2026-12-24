@@ -17,6 +17,7 @@ control() {
 control roster old RoutesFirst
 control roster listed RoutesFirst
 control overlap listed RoutesFirst
+control families partly RoutesFirst
 control roster survivor RoutesFirst
 control roster cutoff RoutesFirst
 control families data RoutesFirst
