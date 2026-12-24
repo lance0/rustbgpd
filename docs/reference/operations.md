@@ -2513,6 +2513,10 @@ result is `status`, and `note` gives the reason in words:
 | `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
 | `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
 
+The state of the session comes first. A neighbor without a limit shows
+`no_limit` only once its session has been up for 5 minutes. Until then it shows
+`just_established`, `session_down` or `unavailable`.
+
 The daemon reports the limit in force, not where it was set. A limit inherited
 from a peer group or taken from arouteserver's general limit is judged like any
 other.

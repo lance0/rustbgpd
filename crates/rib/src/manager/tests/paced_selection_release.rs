@@ -3104,3 +3104,141 @@ async fn rearm_after_partial_stage_still_delivers_retired_and_staged_routes() {
         assert_eq!(manager.group_ribs[&gid].table.len(), expected.len());
     }
 }
+
+#[derive(Clone, Copy, Debug)]
+enum Client {
+    SingleBest,
+    PerClientBest,
+    /// Also negotiates IPv6, which stays held throughout.
+    HeldSibling,
+}
+
+/// Startup release to `groups` clients that each have their own export
+/// policy, plus one writer that stops reading. A summary read is always
+/// queued. Returns the reads answered before the last batch, the most actor
+/// turns any read waited and the turns of the whole release.
+async fn summary_reads_during_release(
+    batches: u32,
+    groups: u8,
+    client: Client,
+) -> (usize, usize, usize) {
+    let routes = batches * 1_024;
+    let (tx, rx) = mpsc::channel(16);
+    let (summary_tx, summary_rx) = mpsc::channel(1);
+    let families = match client {
+        Client::HeldSibling => vec![FAMILY, (Afi::Ipv6, Safi::Unicast)],
+        _ => vec![FAMILY],
+    };
+    // One source for each family; only the IPv4 one sends End-of-RIB.
+    let waiters: Vec<_> = [SOURCE, Ipv4Addr::new(192, 0, 2, 3)]
+        .map(peer_v4)
+        .into_iter()
+        .zip(families.iter().copied())
+        .collect();
+    let mut manager = held_families(rx, &waiters).with_summary_queries(summary_rx);
+    for &(source, family) in &waiters {
+        for update in receive_only_waiter(source, 1, &[family]) {
+            manager.handle_update(update);
+        }
+    }
+    let table: Vec<_> = (0..routes).map(|n| make_indexed_route(n, SOURCE)).collect();
+    let mut clients: Vec<_> = (0..=groups)
+        .map(|n| {
+            let peer = peer_v4(Ipv4Addr::new(198, 51, 100, n + 1));
+            let reads = n < groups;
+            let (out, rows) = mpsc::channel(if reads { 64 } else { 1 });
+            let mut registration = registration_with_sender(peer, 2, out);
+            let RibUpdate::PeerUp {
+                sendable_families,
+                export_policy,
+                per_client_best,
+                ..
+            } = &mut registration
+            else {
+                unreachable!()
+            };
+            sendable_families.clone_from(&families);
+            *per_client_best = matches!(client, Client::PerClientBest);
+            // Each denied row also proves that the count leaves refusals out.
+            *export_policy = Some(deny_prefixes_chain(&[table[usize::from(n)].prefix]));
+            manager.handle_update(registration);
+            assert!(manager.grouped_member_of(peer).is_some());
+            (peer, reads, rows, BTreeSet::new())
+        })
+        .collect();
+    manager.handle_update(update(table, vec![]));
+    drain_route_chunks(&mut manager);
+    tx.try_send(source_end_of_rib()).unwrap();
+
+    let last = usize::try_from(routes - 1).unwrap();
+    let peers: Vec<_> = clients.iter().map(|client| client.0).collect();
+    let mut actor = Box::pin(manager.run());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    let (mut during, mut longest, mut total) = (0, 0, 0);
+    loop {
+        let (reply, mut answer) = oneshot::channel();
+        summary_tx
+            .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+                peers: peers.clone(),
+                comparison: None,
+                include_retained: false,
+                reply,
+            })
+            .unwrap();
+        let mut turns = 0;
+        let snapshots = loop {
+            assert!(actor.as_mut().poll(&mut cx).is_pending());
+            // Rows beside a held family arrive on resync ticks.
+            tokio::time::advance(Duration::from_millis(1)).await;
+            turns += 1;
+            assert!(total + turns < 20_000, "{client:?}: the release never ends");
+            for (_, reads, rows, held) in &mut clients {
+                while *reads && let Ok(envelope) = rows.try_recv() {
+                    apply(held, &envelope);
+                }
+            }
+            if let Ok(answer) = answer.try_recv() {
+                break answer.snapshots;
+            }
+        };
+        longest = longest.max(turns);
+        total += turns;
+        for (row, (peer, reads, _, held)) in snapshots.iter().zip(&clients) {
+            assert_eq!(row.peer, *peer);
+            if *reads {
+                assert_eq!(
+                    row.advertised_count,
+                    held.len(),
+                    "{peer} after {turns} turns"
+                );
+                assert!(!row.outbound_resync.advertised_count_pending);
+            } else if during > 0 && row.advertised_count > 1_024 {
+                // The full writer got one batch; the rest is owed and says so.
+                assert!(row.outbound_resync.advertised_count_pending);
+            }
+        }
+        if snapshots[0].advertised_count == last {
+            return (during, longest, total);
+        }
+        during += usize::from(snapshots[0].advertised_count > 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn neighbor_summaries_are_answered_between_release_batches() {
+    for client in [
+        Client::SingleBest,
+        Client::PerClientBest,
+        Client::HeldSibling,
+    ] {
+        let short = summary_reads_during_release(3, 4, client).await;
+        let long = summary_reads_during_release(9, 4, client).await;
+        assert!(
+            short.0 >= 2 && long.0 >= 8,
+            "{client:?}: {short:?} {long:?}"
+        );
+        // A read waits for at most one batch, not for the release.
+        assert_eq!(short.1, long.1, "{client:?}");
+        assert!(long.1 * 8 < long.2, "{client:?}: {long:?}");
+    }
+}
