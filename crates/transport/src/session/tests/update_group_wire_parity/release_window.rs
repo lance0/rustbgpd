@@ -40,19 +40,7 @@ async fn setup(run: &mut Run, waiter: PeerId) {
     connect(run, 1).await;
     run.routes(C, vec![tagged(OLD)], vec![]).await;
     run.settle().await;
-    run.send(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    })
-    .await;
-    register_test_source(&run.rib_tx, waiter, 1).await;
+    run.register_waiter(waiter, FAMILY).await;
     run.routes(C, vec![tagged(HELD)], vec![]).await;
     run.settle().await;
     for n in 2..=MEMBERS {

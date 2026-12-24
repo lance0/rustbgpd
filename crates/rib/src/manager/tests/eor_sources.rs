@@ -281,6 +281,7 @@ async fn returning_source_reaches_the_helper_before_end_of_rib() {
                 for message in helper.take().unwrap() {
                     tx.send(message).await.unwrap();
                 }
+                tx.send(end_of_rib(HELPER, 1, V4)).await.unwrap();
             } else {
                 tokio::time::advance(Duration::from_secs(5)).await;
                 for message in returned.take().unwrap() {
@@ -355,9 +356,10 @@ async fn source_that_flaps_after_the_limit_is_not_waited_for() {
     }
 }
 
-/// None of these sessions owes a table that ends in End-of-RIB.
+/// Only negotiation, not the peer's list of retained families, tells us
+/// which tables a helper will send.
 #[tokio::test(start_paused = true)]
-async fn source_back_without_a_usable_restart_is_not_waited_for() {
+async fn startup_waits_for_negotiated_tables_not_peer_restart_families() {
     let both = open(&[V4, V6]);
     let without = |gr| Open { gr, ..both.clone() };
     let restarting = Open {
@@ -366,7 +368,9 @@ async fn source_back_without_a_usable_restart_is_not_waited_for() {
     };
     for (case, answer, released) in [
         ("no capability", without(None), vec![V4, V6]),
-        ("without IPv4", without(Some(vec![V6])), vec![V4]),
+        ("IPv4 not negotiated", open(&[V6]), vec![V4]),
+        ("IPv4 absent from GR", without(Some(vec![V6])), vec![]),
+        ("helper only", without(Some(vec![])), vec![]),
         ("Restart State", restarting, vec![V4, V6]),
         ("both families", both.clone(), vec![]),
     ] {
@@ -374,13 +378,77 @@ async fn source_back_without_a_usable_restart_is_not_waited_for() {
         let mut helper = up(&mut manager, HELPER, 1, both.clone());
         assert_eq!(eors(&mut manager, &mut helper), [], "{case}");
         let _x = up(&mut manager, X, 1, answer);
+        for family in [V4, V6] {
+            let waits = !released.contains(&family);
+            assert_eq!(
+                manager.selection_deferred(family),
+                waits,
+                "{case} {family:?}"
+            );
+            assert_eq!(
+                manager.eor_sources_awaited(Some(family)),
+                waits,
+                "{case} {family:?}"
+            );
+        }
         let sent = eors(&mut manager, &mut helper);
         assert_eq!(sent.len(), released.len(), "{case}");
         assert!(
             released.iter().all(|family| sent.contains(family)),
             "{case}"
         );
+        for family in [V4, V6] {
+            if !released.contains(&family) {
+                manager.handle_update(end_of_rib(X, 1, family));
+                drain_unicast_release(&mut manager);
+                assert_eq!(eors(&mut manager, &mut helper), [family], "{case}");
+            }
+        }
     }
+}
+
+/// The missing local next hop stops export to X, not import from X.
+#[tokio::test(start_paused = true)]
+async fn withheld_family_waits_for_the_current_helper_only_session() {
+    let mut manager = planned(vec![source(X, &[V6])]);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V6]));
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer: X,
+        session_id: 2,
+        families: vec![(V6, crate::update::ExactExportErrorCode::MissingIpv6NextHop)],
+    });
+    let _x = up(&mut manager, X, 2, helper_only());
+    manager.handle_update(end_of_rib(X, 1, V6));
+    manager.handle_update(end_of_rib(X, 2, V4));
+    assert!(manager.selection_deferred(V6));
+    assert!(manager.eor_sources_awaited(Some(V6)));
+    assert_eq!(eors(&mut manager, &mut helper), []);
+    manager.handle_update(end_of_rib(X, 2, V6));
+    drain_unicast_release(&mut manager);
+    assert_eq!(eors(&mut manager, &mut helper), [V6]);
+}
+
+/// A helper-only source can still be sending its initial routes. Its first
+/// announcement must not win selection and trigger an incomplete dump.
+#[tokio::test(start_paused = true)]
+async fn helper_only_table_is_selected_before_our_marker_not_before_its_own() {
+    let mut manager = planned(vec![source(X, &[V4])]);
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    let _x = up(&mut manager, X, 1, helper_only());
+    let mut table = Table::stale(&[7, 8]);
+    feed(&mut manager, X, 1, &[7], &[]);
+    tick(&mut manager);
+    assert!(manager.loc_rib.get(&prefix(7)).is_none());
+    assert_eq!(table.read(&mut helper, &[7, 8]), 0);
+    feed(&mut manager, X, 1, &[8], &[]);
+    manager.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut manager);
+    tick(&mut manager);
+    assert_eq!(table.read(&mut helper, &[7, 8]), 1);
+    assert_eq!(
+        table.0,
+        BTreeMap::from([(prefix(7), false), (prefix(8), false)])
+    );
 }
 
 /// Deleted while away or back: a deleted neighbor resends nothing.
@@ -474,6 +542,48 @@ async fn slow_table_is_waited_for_until_the_marker_deadline() {
     assert!(!manager.eor_sources_awaited(None));
     manager.expire_selection_deferral();
     assert_eq!(eors(&mut manager, &mut helper), [V4]);
+}
+
+/// Exercise the running actor's timers: a helper that connects just before
+/// the return limit gets only the remainder of the original marker window.
+#[tokio::test(start_paused = true)]
+async fn silent_helper_only_source_cannot_extend_the_marker_deadline() {
+    let (tx, rx) = mpsc::channel(32);
+    let start = Instant::now();
+    let mut manager = install(
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()),
+        vec![source(X, &[V4])],
+    );
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    after(&mut manager, LIMIT.checked_sub(MS).unwrap()).await;
+    let _x = up(&mut manager, X, 1, helper_only());
+    after(&mut manager, MARKER.checked_sub(LIMIT).unwrap()).await;
+    assert!(manager.selection_deferred(V4));
+    assert_eq!(manager.next_eor_source_deadline(), Some(start + MARKER));
+    assert_eq!(
+        manager.next_selection_deferral_deadline(),
+        Some(start + MARKER)
+    );
+    assert_eq!(eors(&mut manager, &mut helper), []);
+
+    let actor = tokio::spawn(manager.run());
+    sync(&tx).await;
+    tokio::time::advance(MS).await;
+    sync(&tx).await;
+    let (reply, state) = oneshot::channel();
+    tx.send(RibUpdate::QueryPeerOutboundState { peer: X, reply })
+        .await
+        .unwrap();
+    let state = state.await.unwrap();
+    assert_eq!(state.selection_deferral[0].release_reason, "timer");
+    assert_eq!(start.elapsed(), MARKER);
+    // The hold is over; the actor services released markers in pages.
+    tokio::time::advance(crate::manager::DIRTY_RESYNC_BACKLOG_INTERVAL).await;
+    sync(&tx).await;
+    sync(&tx).await;
+    assert_eq!(queued_eors(&mut helper), [V4]);
+    drop(tx);
+    actor.await.unwrap();
 }
 
 /// Shutting down inside the wait must not send the End-of-RIB it holds: the
@@ -684,11 +794,12 @@ async fn collision_survivor_is_waited_for_until_its_refresh_ends() {
         let mut manager = planned(vec![source(X, &[V4])]);
         let answer = Open {
             enhanced_refresh,
-            ..open(&[V4])
+            ..helper_only()
         };
-        let _first = up(&mut manager, X, 1, answer.clone());
-        let _second = up(&mut manager, X, 2, answer);
+        let _first = up(&mut manager, X, 1, answer);
+        let _second = up(&mut manager, X, 2, open(&[V4]));
         down(&mut manager, X, 2);
+        assert_eq!(manager.selection_convergence_held(V4), enhanced_refresh);
         assert_eq!(
             manager.eor_sources_awaited(Some(V4)),
             enhanced_refresh,
@@ -714,6 +825,7 @@ async fn collision_survivor_is_waited_for_until_its_refresh_ends() {
         });
         manager.handle_update(end());
         assert!(!manager.eor_sources_awaited(None));
+        assert!(!manager.selection_convergence_held(V4));
     }
 }
 
@@ -1152,8 +1264,11 @@ struct Rules([BTreeMap<PeerId, bool>; 3]);
 impl Rules {
     fn arrives(&mut self, peer: PeerId, open: &Open, survivor: bool) {
         for (family, waiting) in MODEL_FAMILIES.iter().zip(&mut self.0) {
-            let lists = open.gr.as_ref().is_some_and(|gr| gr.contains(family));
-            if open.restarting || !lists || (survivor && !open.enhanced_refresh) {
+            if open.restarting
+                || open.gr.is_none()
+                || !open.families.contains(family)
+                || (survivor && !open.enhanced_refresh)
+            {
                 waiting.remove(&peer);
             } else if let Some(up) = waiting.get_mut(&peer) {
                 *up = true;
