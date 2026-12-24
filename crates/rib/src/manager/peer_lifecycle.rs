@@ -3259,7 +3259,9 @@ impl RibManager {
             // RFC 5291 §6: the new session opens its family gates via refresh.
             self.peer_orf_pending
                 .insert(peer, negotiated_orf_recv.into_iter().collect());
-            if self.peer_may_hold_stale.contains(&peer) {
+            if self.peer_may_hold_stale.contains(&peer)
+                || self.planned_restart_helper_holds_stale(peer)
+            {
                 self.orf_eor_hold
                     .insert(peer, tokio::time::Instant::now() + super::ORF_EOR_HOLD_CAP);
             }

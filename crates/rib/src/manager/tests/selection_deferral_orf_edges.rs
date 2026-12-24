@@ -1115,8 +1115,51 @@ fn deferred_orf_update_keeps_the_initial_gate_through_selection_release() {
 /// the table-first predicate on an armed cap defers IPv6 too.
 #[test]
 fn unflagged_cap_does_not_defer_another_gated_family() {
-    let (manager, _source_rx, mut target_rx) = setup(&[V4, V6], 64, false);
+    let source = peer_v4(SOURCE_ADDR);
     let target = peer_v4(TARGET_ADDR);
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_secs(60),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: source.into(),
+                families: vec![V4],
+            }],
+        });
+    let _source_rx = connect(&mut manager, source, SOURCE_SESSION, false, &[], 64);
+    receive(&mut manager, &[ordinary_v4(), ordinary_v6(0x100)]);
+
+    // No GR capability on `target`: genuinely no stale retention, even inside a planned restart.
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: target,
+        session_id: TARGET_SESSION,
+        peer_restart_state: false,
+        peer_gr_helper: false,
+        peer_restart_time: 0,
+        peer_gr_families: vec![],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    let (outbound_tx, mut target_rx) = mpsc::channel(64);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: TARGET_SESSION,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: None,
+        sendable_families: vec![V4, V6],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![V4, V6],
+        negotiated_llgr_families: vec![],
+    });
     assert!(!manager.peer_may_hold_stale.contains(&target));
     assert!(
         manager.orf_eor_hold.contains_key(&target),

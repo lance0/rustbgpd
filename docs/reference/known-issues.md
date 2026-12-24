@@ -356,7 +356,8 @@ resolved.
   These holds on End-of-RIB end at the latest of selection release, the end
   of the wait for returning neighbors and the end of the grace window. A
   further hold can outlast them:
-  when the new session negotiated Outbound Route Filtering (RFC 5291) for
+  when the first session after our planned restart or a reconnected session
+  negotiated Outbound Route Filtering (RFC 5291) for
   the family, its initial End-of-RIB also waits for the table that the
   peer's first ROUTE-REFRESH unlocks, for up to 60 seconds after the
   session comes up. A session that reconnects at t=10 s, with selection
@@ -414,6 +415,16 @@ resolved.
   because FRR drops them when the session goes down.
 
 ## Resolved
+
+- **A Graceful Restart helper using Outbound Route Filtering could receive an
+  empty End-of-RIB on its first session after a planned restart (affected:
+  v0.90.0 and older).** When another neighbor finished first and released
+  selection deferral, an ORF helper connecting next on its first post-restart
+  session did not receive the 60-second ORF End-of-RIB hold and could get an
+  empty End-of-RIB before its `ROUTE-REFRESH`, causing it to drop stale
+  routes early. First sessions from Graceful Restart helpers during the
+  planned-restart window now get the same 60-second ORF hold as reconnected
+  helpers.
 
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this

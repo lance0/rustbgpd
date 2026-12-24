@@ -153,16 +153,21 @@ impl RibManager {
             .is_some_and(|wait| family.is_none_or(|family| wait.waiting.contains_key(&family)))
     }
 
+    /// Whether `peer`'s current session is a Graceful Restart helper that holds
+    /// our previous session's routes stale until our End-of-RIB (and is not
+    /// itself restarting under RFC 4724 §4.1).
+    pub(super) fn peer_holds_stale_for_eor(&self, peer: PeerId) -> bool {
+        self.live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last()?.gr_context.as_ref())
+            .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
+    }
+
     /// Whether the wait holds `family`'s End-of-RIB toward `peer`: only a
     /// helper keeps stale routes, and one with Restart State set needs our
     /// End-of-RIB for its own route selection (RFC 4724 §4.1).
     pub(super) fn eor_sources_held(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
-        self.eor_sources_awaited(Some(family))
-            && self
-                .live_sessions
-                .get(&peer)
-                .and_then(|sessions| sessions.last()?.gr_context.as_ref())
-                .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
+        self.eor_sources_awaited(Some(family)) && self.peer_holds_stale_for_eor(peer)
     }
 
     /// Update `peer` in each family it is awaited in: `next` returns what it
