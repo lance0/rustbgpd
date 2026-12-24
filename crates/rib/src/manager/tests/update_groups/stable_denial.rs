@@ -1166,3 +1166,101 @@ fn check_full_writer(old: &PolicyChain, new: &PolicyChain) {
     assert_eq!(event, manager.next_route_event_id);
     drop(held);
 }
+
+/// Four members on `policy`; row 4 is denied to all of them. The third member
+/// restarts gracefully, and row 4 leaves before the member is back.
+fn denied_row_leaves_during_a_restart(
+    policy: &PolicyChain,
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+) {
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(policy, 4, 12, None, None);
+    tagged_row(&mut manager, 4, vec![DENY]);
+    let peer = peers[2];
+    let rows = |manager: &RibManager| {
+        let denied = rejected_identities(manager, peer);
+        denied.iter().map(|key| key.prefix).collect::<HashSet<_>>()
+    };
+    let kept = rows(&manager);
+    assert!(kept.contains(&Prefix::V4(row(4))), "{kept:?}");
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer,
+        session_id: 0,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: ipv4_sendable(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    churn_fixture_source(&mut manager, vec![], vec![Prefix::V4(row(4))]);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 1,
+        encoder: Arc::new(CohortExactEncoder {
+            owner: 3,
+            profile: 42,
+            max_len: 65_535,
+            generation: AtomicUsize::new(0),
+            advance_generation: false,
+            probes: Arc::default(),
+            reuses: Arc::default(),
+        }),
+    });
+    let (outbound_tx, outbound_rx) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 1,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx,
+        export_policy: Some(policy.clone()),
+        sendable_families: ipv4_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    writers[2] = outbound_rx;
+    discard(&mut writers);
+    assert_eq!(rows(&manager), &kept - &HashSet::from([Prefix::V4(row(4))]));
+    (manager, peers, writers)
+}
+
+/// The restarted member's denials are those of its new session only, so the
+/// next policy move of its group has nothing to refuse.
+#[test]
+fn a_denied_row_gone_during_a_restart_leaves_the_next_policy_move_clean() {
+    let (old, new) = (policy(OLD, 200, "export"), policy(NEW, 200, "export"));
+    let (mut manager, peers, _writers) = denied_row_leaves_during_a_restart(&old);
+    prepare_table(&mut manager, peers[0], &new);
+    assert_eq!(transition(&mut manager, &peers, &new), Ok(()));
+}
+
+#[test]
+fn a_denied_row_that_returns_after_a_restart_is_reported_again() {
+    let policy = policy(OLD, 200, "export");
+    let (mut manager, peers, _writers) = denied_row_leaves_during_a_restart(&policy);
+    let mut events = manager.route_events_tx.subscribe();
+    tagged_row(&mut manager, 4, vec![DENY]);
+    let mut denied = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        if event.event_type == RouteEventType::PolicyFiltered {
+            denied.push((event.prefix, event.target_peer));
+        }
+    }
+    denied.sort_unstable();
+    let expected = peers
+        .iter()
+        .map(|peer| (Prefix::V4(row(4)), Some(peer.addr())));
+    assert_eq!(denied, expected.collect::<Vec<_>>());
+}

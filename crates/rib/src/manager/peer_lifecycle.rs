@@ -786,10 +786,6 @@ impl RibManager {
             pace_departure,
         );
         if pace_departure {
-            // Reselection may have evaluated this target again before deregistration.
-            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
-                private.add_denials(history);
-            }
             self.attach_private_departure(peer, private, had_input);
             if had_input
                 && self
@@ -2569,6 +2565,16 @@ impl RibManager {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);
                 }
             });
+        }
+        // A route denied to the ended session can leave before the next one.
+        // Its denial would then stay for good, hide the next one, and refuse
+        // every clean policy move of the peer's group.
+        if let Some(tables) = private.as_deref_mut() {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                tables.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
         }
         self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);
