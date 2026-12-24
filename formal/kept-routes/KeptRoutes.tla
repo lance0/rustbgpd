@@ -312,10 +312,12 @@ OverflowAll(x) ==
     IN IF Pending(x) THEN Owe(y, Families) ELSE y
 
 \* update_validation_retention: insert one evaluated route, or omit it. The
-\* first route of a family sets the data its routes were judged with.
+\* first route of a family sets the data its routes were judged with. Ended
+\* routes that wait for the sweep do not count.
 Keep(x, k, r, v) ==
     LET f == Fams[k]
-        first == \A j \in Of(f) : x.kept[j].m = "gone"
+        first == IF Fault = "swept-first" THEN \A j \in Of(f) : x.kept[j].m = "gone"
+                 ELSE Held(x, f) = {}
         y == [x EXCEPT !.kept[k] = Empty,
                 !.jud[f] = IF first THEN "now" ELSE @,
                 !.wait = IF first THEN @ \ {f} ELSE @]
@@ -332,17 +334,16 @@ Keep(x, k, r, v) ==
 \* denied_verdict
 Denied(x, r) == IF (~All(x) \/ Local) /\ r \in {"a", "c"} /\ Uses(x) /\ Allowed(x, r) THEN "dval" ELSE "den"
 
-\* start_walk, restart_walks, walk_all
+\* start_walk, restart_walks, walk_all. A family without a kept route is done.
 Walk(x, f) == [x EXCEPT !.pend = Without(x, f), !.off = @ \ OffOf(f),
-                 !.walk[f] = IF @.at = 0 \/ Fault = "starve" THEN Start
+                 !.walk[f] = IF Held(x, f) = {} THEN @
+                             ELSE IF @.at = 0 \/ Fault = "starve" THEN Start
                              ELSE [@ EXCEPT !.again = @ \/ x.walk[f].at # 1]]
 Restart(x) == [x EXCEPT !.walk = [f \in Families |->
                  IF @[f].at = 0 \/ Fault = "no-restart" THEN @[f] ELSE Start]]
 WalkAll(x) ==
-    LET y == [x EXCEPT !.scan = NoScan]
-        busy(f) == \E k \in Of(f) : x.kept[k].m # "gone"
-        one == IF busy(1) THEN Walk(y, 1) ELSE y
-    IN IF 2 \in Families /\ busy(2) THEN Walk(one, 2) ELSE one
+    LET one == Walk([x EXCEPT !.scan = NoScan], 1)
+    IN IF 2 \in Families THEN Walk(one, 2) ELSE one
 
 -----------------------------------------------------------------------------
 \* Limits, session/mod.rs. The allowance `al` (ImportAllowance) has one
@@ -375,11 +376,17 @@ HoldQueued(x) == IF Pending(x) THEN Hold(x) ELSE x
 \* request for it.
 Unjudged(x) == {f \in Families : /\ x.jud[f] # "now" \/ f \in x.wait
                                  /\ Fault # "told-first"
-                                 /\ \E k \in Of(f) : x.kept[k].m # "gone"}
+                                 /\ Held(x, f) # {}}
 Waits(x) == CoversData(x) /\ (Unjudged(x) # {} \/ (~Holds(x) /\ Pending(x)))
 Told(x, fams, data) == IF ~Limit THEN x
     ELSE [x EXCEPT !.wait = @ \ fams,
                    !.jud = [f \in Families |-> IF f \in fams THEN data ELSE @[f]]]
+\* evaluate_with_tables_in_use: if a limit can close the session, the kept
+\* routes are evaluated with the newest data once the peer is asked for them,
+\* and when the end of a refresh makes the store complete.
+Unseen(x, f) == /\ Limit /\ x.act = "stop" /\ x.jud[f] # "now" /\ CoversData(x)
+               /\ (Shape.agg \/ f = 1 \/ Shape.paths < 9)
+InUse(x, f) == IF Unseen(x, f) THEN HoldQueued(Told(Walk(x, f), {f}, "now")) ELSE x
 HoldForReplay(x) ==
     LET fams == Unjudged(x)
         one == IF 1 \in fams THEN Walk(x, 1) ELSE x
@@ -442,6 +449,9 @@ SettleReplay(x) ==
 \* A policy that starts to read the data is not done until the kept routes were
 \* evaluated with them here. A request to the peer does not do that.
 Started(x) == Shape.reads # {1, 2} /\ Unjudged(x) # {}
+\* Nor is a change of data that the store could not take. It counts until a
+\* refresh makes the store complete.
+Open(x) == ~CoversData(x) /\ \E f \in Unjudged(x) : x.jud[f] # "now"
 \* `late`, `age` and `chg` only serve the checks: the deadline of the replay
 \* has passed, the ticks for which more was accepted than the limit, and
 \* whether anything changed since all was done.
@@ -449,7 +459,7 @@ Settle(x) ==
     LET y == IF x.up /\ x.stop = None THEN SettleReplay(x) ELSE x
         z == IF y.stop = None THEN SettleStore(y) ELSE y
     IN [z EXCEPT !.late = @ /\ Work(z), !.stay = @ \cap Stale(z),
-                 !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle \/ Started(z)),
+                 !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle \/ Started(z) \/ Open(z)),
                  !.age = IF z.act = "stop" /\ Used(z) > z.cap THEN @ ELSE 0]
 
 \* await_replay_request: a change that may be left to the peer.
@@ -519,7 +529,7 @@ Forget(x, k) == Enforce(Offer([x EXCEPT !.adj[k] = None, !.owe = @ \ {k}, !.rib[
                                  !.kept[k] = Empty, !.rec = @ \ {k}], Pfx(k)), TRUE, TRUE)
 
 -----------------------------------------------------------------------------
-\* Re-evaluation: scan_page, enqueue.
+\* Re-evaluation: scan_page, enqueue. A lookup passes ended routes by.
 Look(x) ==
     IF ~Looking(x) \/ (Len(x.pend) > 1 /\ Fault # "long-queue") THEN x
     ELSE LET f == Min(x.scan.fams)
@@ -527,7 +537,8 @@ Look(x) ==
              k == Min(left)
          IN IF left = {} THEN [x EXCEPT !.scan = [fams |-> @.fams \ {f}, at |-> 1]]
             ELSE [x EXCEPT !.scan.at = k + 1,
-                    !.pend = IF \E i \in DOMAIN @ : @[i] = k THEN @ ELSE Append(@, k)]
+                    !.pend = IF x.kept[k].m = "dead" \/ \E i \in DOMAIN @ : @[i] = k
+                             THEN @ ELSE Append(@, k)]
 Enqueue(x, due) == IF due.full \/ Looking(x) THEN WalkAll(x)
                    ELSE Look([x EXCEPT !.scan = [fams |-> due.fams, at |-> 1]])
 
@@ -606,8 +617,10 @@ End(x, f, late) ==
                            ELSE IF late /\ All(x) THEN "partial"
                            ELSE IF @ = "refill" THEN "complete" ELSE @]
             w == IF f \in x.swin THEN z ELSE y
-    IN Reconcile(IF Fault = "window-room" THEN w
+        v == Reconcile(IF Fault = "window-room" THEN w
                  ELSE OfferAll(w, {Pfx(k) : k \in {j \in Of(f) : x.rib[j].m = "old"}}))
+        one == InUse(v, 1)
+    IN IF Fault = "late-data" THEN v ELSE IF 2 \in Families THEN InUse(one, 2) ELSE one
 Admitted(x) ==
     LET y == [x EXCEPT !.held = <<>>]
     IN IF x.held = <<>> THEN x
@@ -734,11 +747,12 @@ Tell(x, fly) ==
         here == Shape.reval /\ CoversData(x)
         y == [x EXCEPT !.fly = NoFly, !.chg = Limit]
         told == Told(y, Families, data)
-        \* judge_table: a partial change says nothing about an older request.
-        z == IF Fault = "stale-table" THEN IF here THEN y ELSE Unjudge(y)
-             ELSE IF Fault = "early-table" \/ (here /\ fly.full) THEN told
-             ELSE IF here THEN [told EXCEPT !.wait = y.wait]
-             ELSE Unjudge(told)
+        \* judge_table: a partial change says nothing about an older request,
+        \* and nothing at all if it does not lead to the data in use.
+        z == IF Fault = "early-table" \/ (here /\ fly.full) THEN told
+             ELSE IF ~here THEN Unjudge(y)
+             ELSE IF Fault = "stale-table" \/ data = "old" THEN y
+             ELSE [told EXCEPT !.wait = y.wait]
     IN IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
        ELSE [z EXCEPT !.mgr = Manage("data", 0)]
 Request ==
@@ -747,12 +761,16 @@ Request ==
            x == [s EXCEPT !.mgr.todo = Tail(@)]
            told == Told(x, {f}, "now")
            \* A request stands for the policy and the datasets, not for the
-           \* validation data: the session may have yet to be told of those.
+           \* validation data: the session may have yet to be told of those,
+           \* and evaluates the kept routes itself if a limit can close it.
            asked == Ask(Recap(x, f), {f})
            ask == IF Fault = "ask-table" \/ (Fault = "forget-table" /\ f \in x.wait)
-                  THEN Told(asked, {f}, "now") ELSE [asked EXCEPT !.wait = @ \ {f}]
+                  THEN Told(asked, {f}, "now")
+                  ELSE IF Unseen(x, f) THEN InUse(Ask(x, {f}), f)
+                  ELSE IF Fault = "keep-dataset" /\ x.mgr.op = "data" THEN asked
+                  ELSE [asked EXCEPT !.wait = @ \ {f}]
            walk == [Walk(told, f) EXCEPT !.chg = Limit,
-                                         !.debt[f] = IF @ = "no" THEN "no" ELSE "local"]
+                          !.debt[f] = IF @ = "no" \/ Held(x, f) = {} THEN "no" ELSE "local"]
            y == IF Covers(s, f) THEN HoldQueued(walk)
                 ELSE IF Refresh # None THEN ask
                 ELSE [x EXCEPT !.mgr.bad = @ \cup {f},
@@ -788,7 +806,6 @@ Contents ==
     /\ LET x == [Use(s, "ds") EXCEPT !.ds = ~@]
            y == [x EXCEPT !.mgr = Manage("data", 0), !.chg = Limit]
        IN s' = IF ~s.up THEN x
-               ELSE IF Fault = "keep-dataset" THEN Told(y, Families, "old")
                ELSE [y EXCEPT !.wait = IF Limit THEN Families ELSE @]
 
 \* set_retain_pre_policy and set_rule. Turned on for a live session, only a
