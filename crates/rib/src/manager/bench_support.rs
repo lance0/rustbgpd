@@ -23,9 +23,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::{PeerUpRegistration, RibManager};
 use crate::route::Route;
 use crate::update::{
-    BestRoutesPage, DataplanePageError, ExactExportEncoder, FibInstallCandidatesPage,
-    OutboundRouteUpdate, PeerExportPolicyReplacement, RibUpdate, RoutePage, RouteQueryKey,
-    RouteQueryScope,
+    BestRoutesPage, DataplanePageError, ExactExportEncoder, ExactExportErrorCode,
+    FibInstallCandidatesPage, OutboundRouteUpdate, PeerExportPolicyReplacement, RibUpdate,
+    RoutePage, RouteQueryKey, RouteQueryScope,
 };
 
 /// Boundaries of one ordinary distribution pass selected by its changed prefix,
@@ -2044,8 +2044,21 @@ impl RibManager {
             !sendable_families.is_empty(),
             "selection-deferral fixture needs sendable families"
         );
-        let mut receivers = Vec::with_capacity(n_peers);
-        for index in 0..n_peers {
+        // An OPEN exchange cannot give a session a Graceful Restart family that
+        // it did not negotiate, so these sessions do not wait in the others. If
+        // there are any, one more session negotiates all gates and exports
+        // nothing. It registers first: a gate ends when its sessions are done.
+        let source = gate_families
+            .iter()
+            .any(|family| !sendable_families.contains(family))
+            .then_some(n_peers);
+        let mut receivers = Vec::with_capacity(n_peers + 1);
+        for index in source.into_iter().chain(0..n_peers) {
+            let (sendable, withheld) = if source == Some(index) {
+                (&[][..], gate_families)
+            } else {
+                (sendable_families, &[][..])
+            };
             let peer = Self::bench_peer_address(index);
             let session_id = u64::try_from(index)
                 .expect("bench peer index fits u64")
@@ -2058,11 +2071,25 @@ impl RibManager {
                 peer_restart_state: false,
                 peer_gr_helper: true,
                 peer_restart_time: 120,
-                peer_gr_families: gate_families.to_vec(),
+                peer_gr_families: gate_families
+                    .iter()
+                    .filter(|family| sendable.contains(family) || withheld.contains(family))
+                    .copied()
+                    .collect(),
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),
                 local_llgr_stale_time: 0,
             });
+            if !withheld.is_empty() {
+                self.handle_update(RibUpdate::SetPeerWithheldFamilies {
+                    peer,
+                    session_id,
+                    families: withheld
+                        .iter()
+                        .map(|&family| (family, ExactExportErrorCode::Encoding))
+                        .collect(),
+                });
+            }
             let (outbound_tx, mut outbound_rx) = mpsc::channel(channel_capacity);
             self.pending_peer_export_encoders
                 .insert((peer, session_id), make_exact_export_encoder(peer_asn));
@@ -2075,7 +2102,7 @@ impl RibManager {
                     peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
                     outbound_tx,
                     export_policy: None,
-                    sendable_families: sendable_families.to_vec(),
+                    sendable_families: sendable.to_vec(),
                     is_ebgp: true,
                     route_reflector_client: false,
                     orr_vantage: None,
@@ -2089,6 +2116,8 @@ impl RibManager {
             while outbound_rx.try_recv().is_ok() {}
             receivers.push(outbound_rx);
         }
+        // The sessions under test come first.
+        receivers.rotate_left(usize::from(source.is_some()));
         receivers
     }
 

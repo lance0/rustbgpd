@@ -679,7 +679,7 @@ async fn end_of_rib_that_passes_a_session_end_does_not_cut_the_wait_for_its_sour
                 now + Duration::from_secs(90),
             );
             if ending_is_done {
-                manager.eor_source_synced(client, V4);
+                manager.eor_source_synced(client, V4, false);
             }
             let _policy_reply = clear_policy(&mut manager, client);
             primary.try_send(down(client)).unwrap();

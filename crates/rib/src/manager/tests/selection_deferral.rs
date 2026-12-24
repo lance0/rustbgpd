@@ -358,7 +358,7 @@ fn departing_waiter_releases_grouped_routes_while_flowspec_delivery_is_pending()
         let (_, rx) = mpsc::channel(8);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
             .with_selection_deferral(config(Duration::from_mins(1), &[waiter]));
-        manager.handle_update(gr_context(waiter, 1, false, vec![FAMILY]));
+        manager.handle_update(gr_context(waiter, 1, false, Some(vec![FAMILY])));
         let (tx, _rx) = mpsc::channel(32);
         let families = vec![FAMILY, (Afi::Ipv4, Safi::FlowSpec)];
         manager.handle_update(peer_up_with_families(waiter, 1, tx, families));
@@ -574,7 +574,7 @@ async fn stage_gr_context_with(
         peer,
         session_id,
         peer_restart_state,
-        peer_gr_families,
+        Some(peer_gr_families),
     ))
     .await
     .unwrap();
@@ -584,15 +584,15 @@ fn gr_context(
     peer: PeerId,
     session_id: u64,
     peer_restart_state: bool,
-    peer_gr_families: Vec<(Afi, Safi)>,
+    peer_gr_families: Option<Vec<(Afi, Safi)>>,
 ) -> RibUpdate {
     RibUpdate::SetPeerGracefulRestartContext {
         peer,
         session_id,
         peer_restart_state,
-        peer_gr_helper: true,
+        peer_gr_helper: peer_gr_families.is_some(),
         peer_restart_time: 120,
-        peer_gr_families,
+        peer_gr_families: peer_gr_families.unwrap_or_default(),
         peer_enhanced_refresh: true,
         peer_llgr_families: Vec::new(),
         local_llgr_stale_time: 0,
@@ -895,14 +895,18 @@ async fn frozen_roster_rearms_satisfied_peer_on_session_replacement() {
 
 #[tokio::test]
 async fn restart_state_and_non_gr_sessions_are_excluded_without_waiting_for_eor() {
-    for (restart, families) in [(true, vec![FAMILY]), (false, Vec::new())] {
+    for (restart, families) in [
+        (true, Some(vec![FAMILY])),
+        (true, Some(vec![])),
+        (false, None),
+    ] {
         let a = peer(1);
         let (tx, rx) = mpsc::channel(16);
         let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
             .with_selection_deferral(config(Duration::from_mins(1), &[a]));
         let handle = tokio::spawn(manager.run());
         let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
-        stage_gr_context_with(&tx, a, 11, restart, families).await;
+        tx.send(gr_context(a, 11, restart, families)).await.unwrap();
         tx.send(peer_up(a, 11, outbound_tx)).await.unwrap();
         let state = query_state(&tx, a).await;
         assert!(!state.selection_deferral[0].active);

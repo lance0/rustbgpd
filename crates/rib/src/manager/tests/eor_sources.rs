@@ -281,6 +281,7 @@ async fn returning_source_reaches_the_helper_before_end_of_rib() {
                 for message in helper.take().unwrap() {
                     tx.send(message).await.unwrap();
                 }
+                tx.send(end_of_rib(HELPER, 1, V4)).await.unwrap();
             } else {
                 tokio::time::advance(Duration::from_secs(5)).await;
                 for message in returned.take().unwrap() {
@@ -355,9 +356,10 @@ async fn source_that_flaps_after_the_limit_is_not_waited_for() {
     }
 }
 
-/// None of these sessions owes a table that ends in End-of-RIB.
+/// Only negotiation, not the peer's list of retained families, tells us
+/// which tables a helper will send.
 #[tokio::test(start_paused = true)]
-async fn source_back_without_a_usable_restart_is_not_waited_for() {
+async fn startup_waits_for_negotiated_tables_not_peer_restart_families() {
     let both = open(&[V4, V6]);
     let without = |gr| Open { gr, ..both.clone() };
     let restarting = Open {
@@ -366,7 +368,9 @@ async fn source_back_without_a_usable_restart_is_not_waited_for() {
     };
     for (case, answer, released) in [
         ("no capability", without(None), vec![V4, V6]),
-        ("without IPv4", without(Some(vec![V6])), vec![V4]),
+        ("IPv4 not negotiated", open(&[V6]), vec![V4]),
+        ("IPv4 absent from GR", without(Some(vec![V6])), vec![]),
+        ("helper only", without(Some(vec![])), vec![]),
         ("Restart State", restarting, vec![V4, V6]),
         ("both families", both.clone(), vec![]),
     ] {
@@ -374,13 +378,77 @@ async fn source_back_without_a_usable_restart_is_not_waited_for() {
         let mut helper = up(&mut manager, HELPER, 1, both.clone());
         assert_eq!(eors(&mut manager, &mut helper), [], "{case}");
         let _x = up(&mut manager, X, 1, answer);
+        for family in [V4, V6] {
+            let waits = !released.contains(&family);
+            assert_eq!(
+                manager.selection_deferred(family),
+                waits,
+                "{case} {family:?}"
+            );
+            assert_eq!(
+                manager.eor_sources_awaited(Some(family)),
+                waits,
+                "{case} {family:?}"
+            );
+        }
         let sent = eors(&mut manager, &mut helper);
         assert_eq!(sent.len(), released.len(), "{case}");
         assert!(
             released.iter().all(|family| sent.contains(family)),
             "{case}"
         );
+        for family in [V4, V6] {
+            if !released.contains(&family) {
+                manager.handle_update(end_of_rib(X, 1, family));
+                drain_unicast_release(&mut manager);
+                assert_eq!(eors(&mut manager, &mut helper), [family], "{case}");
+            }
+        }
     }
+}
+
+/// The missing local next hop stops export to X, not import from X.
+#[tokio::test(start_paused = true)]
+async fn withheld_family_waits_for_the_current_helper_only_session() {
+    let mut manager = planned(vec![source(X, &[V6])]);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V6]));
+    manager.handle_update(RibUpdate::SetPeerWithheldFamilies {
+        peer: X,
+        session_id: 2,
+        families: vec![(V6, crate::update::ExactExportErrorCode::MissingIpv6NextHop)],
+    });
+    let _x = up(&mut manager, X, 2, helper_only());
+    manager.handle_update(end_of_rib(X, 1, V6));
+    manager.handle_update(end_of_rib(X, 2, V4));
+    assert!(manager.selection_deferred(V6));
+    assert!(manager.eor_sources_awaited(Some(V6)));
+    assert_eq!(eors(&mut manager, &mut helper), []);
+    manager.handle_update(end_of_rib(X, 2, V6));
+    drain_unicast_release(&mut manager);
+    assert_eq!(eors(&mut manager, &mut helper), [V6]);
+}
+
+/// A helper-only source can still be sending its initial routes. Its first
+/// announcement must not win selection and trigger an incomplete dump.
+#[tokio::test(start_paused = true)]
+async fn helper_only_table_is_selected_before_our_marker_not_before_its_own() {
+    let mut manager = planned(vec![source(X, &[V4])]);
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    let _x = up(&mut manager, X, 1, helper_only());
+    let mut table = Table::stale(&[7, 8]);
+    feed(&mut manager, X, 1, &[7], &[]);
+    tick(&mut manager);
+    assert!(manager.loc_rib.get(&prefix(7)).is_none());
+    assert_eq!(table.read(&mut helper, &[7, 8]), 0);
+    feed(&mut manager, X, 1, &[8], &[]);
+    manager.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut manager);
+    tick(&mut manager);
+    assert_eq!(table.read(&mut helper, &[7, 8]), 1);
+    assert_eq!(
+        table.0,
+        BTreeMap::from([(prefix(7), false), (prefix(8), false)])
+    );
 }
 
 /// Deleted while away or back: a deleted neighbor resends nothing.
@@ -474,6 +542,48 @@ async fn slow_table_is_waited_for_until_the_marker_deadline() {
     assert!(!manager.eor_sources_awaited(None));
     manager.expire_selection_deferral();
     assert_eq!(eors(&mut manager, &mut helper), [V4]);
+}
+
+/// Exercise the running actor's timers: a helper that connects just before
+/// the return limit gets only the remainder of the original marker window.
+#[tokio::test(start_paused = true)]
+async fn silent_helper_only_source_cannot_extend_the_marker_deadline() {
+    let (tx, rx) = mpsc::channel(32);
+    let start = Instant::now();
+    let mut manager = install(
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()),
+        vec![source(X, &[V4])],
+    );
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    after(&mut manager, LIMIT.checked_sub(MS).unwrap()).await;
+    let _x = up(&mut manager, X, 1, helper_only());
+    after(&mut manager, MARKER.checked_sub(LIMIT).unwrap()).await;
+    assert!(manager.selection_deferred(V4));
+    assert_eq!(manager.next_eor_source_deadline(), Some(start + MARKER));
+    assert_eq!(
+        manager.next_selection_deferral_deadline(),
+        Some(start + MARKER)
+    );
+    assert_eq!(eors(&mut manager, &mut helper), []);
+
+    let actor = tokio::spawn(manager.run());
+    sync(&tx).await;
+    tokio::time::advance(MS).await;
+    sync(&tx).await;
+    let (reply, state) = oneshot::channel();
+    tx.send(RibUpdate::QueryPeerOutboundState { peer: X, reply })
+        .await
+        .unwrap();
+    let state = state.await.unwrap();
+    assert_eq!(state.selection_deferral[0].release_reason, "timer");
+    assert_eq!(start.elapsed(), MARKER);
+    // The hold is over; the actor services released markers in pages.
+    tokio::time::advance(crate::manager::DIRTY_RESYNC_BACKLOG_INTERVAL).await;
+    sync(&tx).await;
+    sync(&tx).await;
+    assert_eq!(queued_eors(&mut helper), [V4]);
+    drop(tx);
+    actor.await.unwrap();
 }
 
 /// Shutting down inside the wait must not send the End-of-RIB it holds: the
@@ -684,11 +794,12 @@ async fn collision_survivor_is_waited_for_until_its_refresh_ends() {
         let mut manager = planned(vec![source(X, &[V4])]);
         let answer = Open {
             enhanced_refresh,
-            ..open(&[V4])
+            ..helper_only()
         };
-        let _first = up(&mut manager, X, 1, answer.clone());
-        let _second = up(&mut manager, X, 2, answer);
+        let _first = up(&mut manager, X, 1, answer);
+        let _second = up(&mut manager, X, 2, open(&[V4]));
         down(&mut manager, X, 2);
+        assert_eq!(manager.selection_convergence_held(V4), enhanced_refresh);
         assert_eq!(
             manager.eor_sources_awaited(Some(V4)),
             enhanced_refresh,
@@ -714,6 +825,201 @@ async fn collision_survivor_is_waited_for_until_its_refresh_ends() {
         });
         manager.handle_update(end());
         assert!(!manager.eor_sources_awaited(None));
+        assert!(!manager.selection_convergence_held(V4));
+    }
+}
+
+/// A whole enhanced refresh that adds nothing.
+fn refresh(manager: &mut RibManager, peer: PeerId, session_id: u64, family: (Afi, Safi)) {
+    let (afi, safi) = family;
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id,
+        afi,
+        safi,
+    });
+    manager.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id,
+        afi,
+        safi,
+    });
+}
+
+/// The End-of-RIB a survivor still owed when it took over ends a table whose
+/// first part we dropped with the session that replaced it. RFC 7313 has the
+/// peer send it ahead of the refresh, so only the refresh brings the rest.
+#[tokio::test(start_paused = true)]
+async fn collision_survivors_own_end_of_rib_does_not_replace_its_refresh() {
+    for answer in [open(&[V4]), helper_only()] {
+        let (mut manager, mut helper, _first) = survivor(&answer, false);
+        let mut table = Table::stale(&[7, 8]);
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[8]), 0);
+        feed(&mut manager, X, 1, &[8], &[]);
+        manager.handle_update(end_of_rib(X, 1, V4));
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[8]), 0, "route 7 is not back");
+        let (peer, session_id, (afi, safi)) = (X, 1, V4);
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer,
+            session_id,
+            afi,
+            safi,
+        });
+        feed(&mut manager, X, 1, &[7, 8], &[]);
+        manager.handle_update(RibUpdate::EndRouteRefresh {
+            peer,
+            session_id,
+            afi,
+            safi,
+        });
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[7, 8]), 1);
+    }
+}
+
+/// A wait whose selection hold is over, and X back on its first session after
+/// a second one replaced it: we dropped the route 7 it had sent.
+fn survivor(answer: &Open, refuse: bool) -> (RibManager, Output, Output) {
+    let mut manager = planned(vec![source(X, &[V4]), source(OTHER, &[V4])]);
+    let helper = up(&mut manager, HELPER, 1, helper_only());
+    let _other = up(&mut manager, OTHER, 1, open(&[V4]));
+    manager.handle_update(end_of_rib(OTHER, 1, V4));
+    drain_unicast_release(&mut manager);
+    let first = up(&mut manager, X, 1, answer.clone());
+    feed(&mut manager, X, 1, &[7], &[]);
+    if refuse {
+        let writer = manager.outbound_peers[&X].clone();
+        while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    }
+    let _second = up(&mut manager, X, 2, answer.clone());
+    down(&mut manager, X, 2);
+    assert_eq!(manager.pending_inbound_refresh.contains_key(&X), refuse);
+    (manager, helper, first)
+}
+
+/// A refresh that cannot be asked for or is never answered holds our
+/// End-of-RIB until the marker deadline, past the return limit. Without
+/// enhanced refresh the survivor is not waited for at all.
+#[tokio::test(start_paused = true)]
+async fn unanswered_survivor_refresh_ends_at_the_deadline() {
+    for refuse in [false, true] {
+        let (mut manager, mut helper, _first) = survivor(&helper_only(), refuse);
+        manager.handle_update(end_of_rib(X, 1, V4));
+        assert_eq!(eors(&mut manager, &mut helper), [], "refused {refuse}");
+        after(&mut manager, LIMIT).await;
+        assert_eq!(eors(&mut manager, &mut helper), [], "refused {refuse}");
+        after(&mut manager, MARKER).await;
+        assert_eq!(eors(&mut manager, &mut helper), [V4], "refused {refuse}");
+    }
+    let answer = Open {
+        enhanced_refresh: false,
+        ..helper_only()
+    };
+    let (mut manager, mut helper, _first) = survivor(&answer, false);
+    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+}
+
+/// A survivor that drops during its refresh is missing again: until the
+/// return limit, or until the End-of-RIB of its next session.
+#[tokio::test(start_paused = true)]
+async fn survivor_that_drops_during_its_refresh_is_missing_again() {
+    for returns in [true, false] {
+        let (mut manager, mut helper, _first) = survivor(&helper_only(), false);
+        let mut table = Table::stale(&[7, 8]);
+        let (peer, session_id, (afi, safi)) = (X, 1, V4);
+        manager.handle_update(RibUpdate::BeginRouteRefresh {
+            peer,
+            session_id,
+            afi,
+            safi,
+        });
+        feed(&mut manager, X, 1, &[7], &[]);
+        down(&mut manager, X, 1);
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[8]), 0);
+        if returns {
+            let _next = up(&mut manager, X, 3, helper_only());
+            feed(&mut manager, X, 3, &[7, 8], &[]);
+            tick(&mut manager);
+            assert_eq!(table.read(&mut helper, &[7, 8]), 0);
+            manager.handle_update(end_of_rib(X, 3, V4));
+            tick(&mut manager);
+            assert_eq!(table.read(&mut helper, &[7, 8]), 1);
+        } else {
+            after(&mut manager, LIMIT).await;
+            assert_eq!(eors(&mut manager, &mut helper), [V4]);
+        }
+    }
+}
+
+/// A second collision drops what the refresh had restored, so its end no
+/// longer counts. The survivor owes another refresh.
+#[tokio::test(start_paused = true)]
+async fn second_collision_starts_the_survivors_refresh_over() {
+    let (mut manager, mut helper, _first) = survivor(&helper_only(), false);
+    let mut table = Table::stale(&[7, 8]);
+    let (peer, session_id, (afi, safi)) = (X, 1, V4);
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id,
+        afi,
+        safi,
+    });
+    feed(&mut manager, X, 1, &[7], &[]);
+    let _third = up(&mut manager, X, 3, helper_only());
+    down(&mut manager, X, 3);
+    feed(&mut manager, X, 1, &[8], &[]);
+    manager.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id,
+        afi,
+        safi,
+    });
+    manager.handle_update(end_of_rib(X, 1, V4));
+    tick(&mut manager);
+    assert_eq!(table.read(&mut helper, &[8]), 0, "route 7 is not back");
+    feed(&mut manager, X, 1, &[7], &[]);
+    refresh(&mut manager, X, 1, V4);
+    tick(&mut manager);
+    assert_eq!(table.read(&mut helper, &[]), 1);
+}
+
+/// The first neighbor to return ends the selection hold if it owes no
+/// End-of-RIB, and the table of one that returns later is selected as it
+/// arrives. Our End-of-RIB still waits for that table.
+#[tokio::test(start_paused = true)]
+async fn an_excluded_first_neighbor_ends_the_selection_hold_not_the_wait() {
+    let absent = Open {
+        gr: None,
+        ..open(&[V4])
+    };
+    let restarting = Open {
+        restarting: true,
+        ..open(&[V4])
+    };
+    for (first, answer) in [
+        (absent.clone(), open(&[V4])),
+        (restarting.clone(), open(&[V4])),
+        (absent, helper_only()),
+        (restarting, helper_only()),
+    ] {
+        let mut manager = planned(vec![source(X, &[V4]), source(OTHER, &[V4])]);
+        let mut helper = up(&mut manager, HELPER, 1, helper_only());
+        let mut table = Table::stale(&[7, 8]);
+        let _other = up(&mut manager, OTHER, 1, first);
+        drain_unicast_release(&mut manager);
+        let _x = up(&mut manager, X, 1, answer);
+        assert!(!manager.selection_deferred(V4));
+        feed(&mut manager, X, 1, &[7], &[]);
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[7, 8]), 0);
+        assert!(!table.0[&prefix(7)], "selected ahead of X's End-of-RIB");
+        feed(&mut manager, X, 1, &[8], &[]);
+        manager.handle_update(end_of_rib(X, 1, V4));
+        tick(&mut manager);
+        assert_eq!(table.read(&mut helper, &[7, 8]), 1);
     }
 }
 
@@ -1152,8 +1458,11 @@ struct Rules([BTreeMap<PeerId, bool>; 3]);
 impl Rules {
     fn arrives(&mut self, peer: PeerId, open: &Open, survivor: bool) {
         for (family, waiting) in MODEL_FAMILIES.iter().zip(&mut self.0) {
-            let lists = open.gr.as_ref().is_some_and(|gr| gr.contains(family));
-            if open.restarting || !lists || (survivor && !open.enhanced_refresh) {
+            if open.restarting
+                || open.gr.is_none()
+                || !open.families.contains(family)
+                || (survivor && !open.enhanced_refresh)
+            {
                 waiting.remove(&peer);
             } else if let Some(up) = waiting.get_mut(&peer) {
                 *up = true;
@@ -1274,9 +1583,15 @@ async fn random_histories_send_each_marker_once_and_on_time() {
                 }
                 3..=5 if !sessions.is_empty() => {
                     let (which, family) = (roll(sessions.len()), roll(3));
-                    let id = sessions[which].id;
-                    manager.handle_update(end_of_rib(peer, id, MODEL_FAMILIES[family]));
-                    if which + 1 == sessions.len() {
+                    let Live { id, survivor, .. } = sessions[which];
+                    let ends = !survivor || roll(2) == 0;
+                    if survivor && ends {
+                        refresh(&mut manager, peer, id, MODEL_FAMILIES[family]);
+                    } else {
+                        manager.handle_update(end_of_rib(peer, id, MODEL_FAMILIES[family]));
+                    }
+                    // A survivor finishes only with its refresh.
+                    if ends && which + 1 == sessions.len() {
                         rules.0[family].remove(&peer);
                     }
                 }
