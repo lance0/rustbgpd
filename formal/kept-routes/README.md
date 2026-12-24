@@ -138,6 +138,8 @@ limits were being built, and expects each to fail:
 | `stale-table` | A finished change of data still counted as open, so a later route leak got an allowance |
 | `newest-table` | A finished change counted for newer data that the session had yet to be told of |
 | `early-table` | A change left to the peer counted as done before the peer was asked |
+| `late-data` | A change that the store could not take was not applied when a refresh completed the store, so a later route leak got an allowance |
+| `swept-first` | Ended routes that a sweep had yet to remove kept the older data for a family's next first route, so a later route leak got an allowance |
 | `ask-table` | A request for an older change counted for data that the session had yet to be told of |
 | `forget-table` | The same, but only for a request that follows a change of policy |
 | `keep-dataset` | A request for a changed dataset did not count for it, so a later route leak got an allowance |
@@ -161,13 +163,14 @@ back) and `all-free` (one page at a time).
 
 | Model | Code |
 |---|---|
-| `Keep`, `OverflowOne`, `OverflowAll` | `update_validation_retention`, `insert`, `omit`, `overflow_family`, `overflow_all` in [validation_retention.rs](../../crates/transport/src/session/validation_retention.rs) |
+| `Keep`, `OverflowOne`, `OverflowAll` | `inputs_before_first_route`, `update_validation_retention`, `held`, `insert`, `omit`, `overflow_family`, `overflow_all` in [validation_retention.rs](../../crates/transport/src/session/validation_retention.rs) |
 | `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `retained_input_settles`, `covers_validation` |
 | `Owe` | `refresh_unicast_after_overflow`, `reset_for_lost_replay` |
 | `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
 | `Turn`, `SettleStore` | `advance_retention`, `sweep_page`, `begin_retention_turn` |
 | `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge`, `Recap` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request` |
+| `InUse` | `evaluate_with_tables_in_use`, after a request to the peer and at the end of a refresh |
 | `Room`, `Widened`, `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `path_cap`, `walk_capped`, `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
 | `Begin`, `End`, `Late` | `begin_refresh_accounting`, `end_refresh_accounting` in [refresh_accounting.rs](../../crates/transport/src/session/refresh_accounting.rs), `begin_refresh`, `end_refresh` |
 | `Marker`, `Admit` | `on_rib_admission` in [inbound.rs](../../crates/transport/src/session/inbound.rs), `refresh_boundary_held` |
@@ -194,7 +197,12 @@ reply and that the RIB has room again at some time.
 It leaves out:
 
 - several updates handled between two checks of the allowance, and one update
-  with many routes
+  with many routes. One that withdraws a family's last route and announces
+  another is a withdrawal and then an announcement here, which is the order in
+  the code. Data that change while an update is evaluated are left out too
+- a lookup that finds only ended routes and ends in the same page. It opens no
+  allowance in the code. Here a page holds one route, so each lookup waits for
+  the next turn. A session test covers this
 - the grace period of the deadline while input waits for the RIB
 - a received-prefix limit with `"shutdown"`, and what `"warning"` reports
 - an edit that adds, removes or changes a received-prefix limit, and one
