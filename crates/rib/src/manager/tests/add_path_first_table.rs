@@ -1001,20 +1001,26 @@ fn removing_a_mid_table_limit_does_not_duplicate_add_path_rows() {
 
 #[test]
 fn a_reinstalled_limit_does_not_repeat_the_table_after_the_marker() {
-    let mut rig = Rig::paged();
-    limit_one_page(&mut rig, 1, true);
-    let max = u32::try_from(TABLE).unwrap();
-    super::local_route_export::install_prefix_limits(&mut rig.manager, 3, rig.peer, max);
-    rig.finish();
-    assert_eq!(
-        (rig.rows.len(), rig.markers, rig.repeated),
-        (TABLE * LIMIT as usize, 1, 0)
-    );
-    assert!(!rig.manager.outbound_limit_recovery_pending());
-    assert_eq!(
-        rig.manager.outbound_prefix_limit_rows(rig.peer)[0].limit,
-        Some(max)
-    );
+    for prefixes in [TABLE, TABLE / 2] {
+        let mut rig = Rig::paged();
+        limit_one_page(&mut rig, 1, true);
+        let max = u32::try_from(prefixes).unwrap();
+        super::local_route_export::install_prefix_limits(&mut rig.manager, 3, rig.peer, max);
+        rig.finish();
+        assert_eq!(
+            (rig.rows.len(), rig.markers, rig.repeated),
+            (prefixes * LIMIT as usize, 1, 0)
+        );
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        assert_eq!(
+            rig.manager.outbound_blocking(rig.peer, V4.0),
+            prefixes < TABLE
+        );
+        assert_eq!(
+            rig.manager.outbound_prefix_limit_rows(rig.peer)[0].limit,
+            Some(max)
+        );
+    }
 }
 
 #[test]

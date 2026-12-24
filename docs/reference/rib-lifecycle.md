@@ -745,7 +745,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   unchanged paths the client already has. This counts toward the same eight
   restarts as an export-policy change. If an operator's outbound refresh
   is already resending pages, it finishes that pass before the scan
-  starts over. The repair does not repeat the refresh.
+  starts over. The repair does not repeat the refresh. If the pages fill
+  a limit set again during the join, the client stays at that limit without
+  another resend after End-of-RIB.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends

@@ -1303,18 +1303,26 @@ impl RibManager {
     }
 
     /// The private scan covered this family even if another family is held.
-    /// A reinstalled limit that never blocked also needs no further replay.
+    /// If the scan filled a reinstalled cap, only a later withdrawal or
+    /// limit change can make room. Keep the blocking episode open until then.
     pub(super) fn settle_first_table_limit(&mut self, peer: PeerId, afi: Afi) {
         if self
             .outbound_limit_control
             .recovery
             .get(&peer)
-            .is_some_and(|owed| owed.contains(&afi))
-            && !self.outbound_blocking(peer, afi)
-            && !self.outbound_limit_recovery_gated(peer, afi)
+            .is_none_or(|owed| !owed.contains(&afi))
+            || self.outbound_limit_recovery_gated(peer, afi)
         {
+            return;
+        }
+        if !self.outbound_blocking(peer, afi) {
             self.complete_outbound_limit_recovery(peer, afi);
             report_limit_recovered(peer, afi);
+        } else if self
+            .compare_outbound_usage(peer, afi)
+            .is_some_and(std::cmp::Ordering::is_ge)
+        {
+            self.complete_outbound_limit_recovery(peer, afi);
         }
     }
 
@@ -1644,7 +1652,10 @@ impl RibManager {
         // A raise can leave a family above its limit. It has no headroom to
         // recover, and a replay would end the blocking episode. A withdrawal
         // that brings usage below the limit schedules another recovery.
-        if self.outbound_limit_exceeded(peer, afi) {
+        if self
+            .compare_outbound_usage(peer, afi)
+            .is_some_and(std::cmp::Ordering::is_gt)
+        {
             self.complete_outbound_limit_recovery(peer, afi);
             return true;
         }
@@ -1672,18 +1683,12 @@ impl RibManager {
         true
     }
 
-    /// Whether `afi`'s known usage is above its installed limit. Unknown
-    /// usage (`usize::MAX`) does not count.
-    fn outbound_limit_exceeded(&self, peer: PeerId, afi: Afi) -> bool {
-        let grouped = self.grouped_member_of(peer).is_some();
-        let usage = self.outbound_family_usage(peer, afi, grouped);
-        usage != usize::MAX
-            && self
-                .outbound_prefix_limits
-                .get(&peer)
-                .and_then(|limits| limits.family(afi))
-                .and_then(|family| family.limit)
-                .is_some_and(|limit| usage > limit.get() as usize)
+    /// Compare known usage with the installed limit. Unknown usage is
+    /// not proof that a recovery has no room.
+    fn compare_outbound_usage(&self, peer: PeerId, afi: Afi) -> Option<std::cmp::Ordering> {
+        let limit = self.outbound_prefix_limits.get(&peer)?.family(afi)?.limit?;
+        let usage = self.outbound_family_usage(peer, afi, self.grouped_member_of(peer).is_some());
+        (usage != usize::MAX).then(|| usage.cmp(&(limit.get() as usize)))
     }
 
     pub(in crate::manager) fn outbound_blocking(&self, peer: PeerId, afi: Afi) -> bool {
