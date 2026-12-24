@@ -138,9 +138,9 @@ type CohortKey = (usize, u64, Option<u32>);
 const COHORT_OVERLAY_DIVISOR: usize = 16;
 
 /// An initial replay sends a cold member its table. A reconcile repairs a
-/// member whose replay lost track of its changes: it rescans the Loc-RIB
-/// with every key reconciled against admission (R1), then sweeps the
-/// admitted proof for keys the Loc-RIB no longer holds (R2). Both owe the
+/// member whose replay lost track of its changes: it checks live group
+/// rows and denials against admission (R1), then sweeps the admitted
+/// proof for keys that lost their slot (R2). Both owe the
 /// End-of-RIB the replay owed when it started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -1503,7 +1503,7 @@ impl RibManager {
             .and_then(|replay| replay.dirty_since)
     }
 
-    /// Restart a reconcile's scan from its first bucket. The proof stays.
+    /// Restart a reconcile at the first group prefix. The proof stays.
     fn rewind_initial_member_replay(&mut self, peer: PeerId) {
         let replay = self
             .initial_member_replays
@@ -1996,9 +1996,9 @@ impl RibManager {
     }
 
     /// R2: withdraw admitted keys whose current slot is gone, one page of
-    /// proof positions at a time in key order. R1 visited every key the
-    /// Loc-RIB holds; a key it dropped while the replay had lost track of
-    /// its changes has no scan repair and is found only here.
+    /// proof positions at a time in key order. A row that disappeared while
+    /// the replay had lost track of its changes has no scan repair and may
+    /// be found only here.
     fn sweep_initial_member_page(&mut self, peer: PeerId, gid: usize) {
         let Ok(mut operation) = self.begin_outbound_operation(peer, 1) else {
             self.initial_member_replays.blocked.push_back(peer);
@@ -2165,9 +2165,11 @@ impl RibManager {
             };
             keys
         } else {
-            let page = self
-                .loc_rib
-                .take_member_replay_page(peer, &self.group_ribs[&gid].table);
+            let page = self.loc_rib.take_member_replay_page(
+                peer,
+                &self.group_ribs[&gid].table,
+                self.replay_reconciles_denials(peer, gid),
+            );
             #[cfg(test)]
             super::slice_timing::record_work(
                 "initial_member_replay_visits",

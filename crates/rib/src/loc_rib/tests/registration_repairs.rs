@@ -267,9 +267,12 @@ fn registration_keeps_up_with_a_full_page_of_changes_on_sixteen_turns_in_sevente
 fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
     let (mut loc, mut routes) = discovered_winners(2 * REGISTRATION_PAGE_SIZE);
     let [a, b] = [1, 2].map(|n| crate::PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, n)));
-    let table = crate::adj_rib_out::AdjRibOut::new(a);
+    let mut table = AdjRibOut::new(a);
+    for route in &routes {
+        table.insert(route.clone());
+    }
     loc.start_member_replay_scan(a, None);
-    let first = loc.take_member_replay_page(a, &table);
+    let first = loc.take_member_replay_page(a, &table, false);
     assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
     let prefix = first.keys[0];
     let route = routes.iter_mut().find(|r| r.prefix == prefix).unwrap();
@@ -278,15 +281,15 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
 
     loc.start_member_replay_scan(b, None);
     assert!(loc.recompute(prefix, std::iter::empty()));
-    let a_page = loc.take_member_replay_page(a, &table);
+    let a_page = loc.take_member_replay_page(a, &table, false);
     assert_eq!(a_page.keys, [prefix]);
     assert!(a_page.displaced.is_empty());
     loc.stop_member_replay_scan(a);
     // Finishing a different member does not consume this member's repair.
-    let discovery = loc.take_member_replay_page(b, &table);
+    let discovery = loc.take_member_replay_page(b, &table, false);
     assert_eq!(discovery.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert!(!discovery.keys.contains(&prefix));
-    let repair = loc.take_member_replay_page(b, &table);
+    let repair = loc.take_member_replay_page(b, &table, false);
     assert_eq!(repair.keys, [prefix]);
     assert!(repair.displaced.is_empty());
     loc.stop_member_replay_scan(b);
@@ -301,15 +304,65 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
         loc.member_replay_scan_status(a),
         RegistrationScanStatus::Scanning
     );
-    let page = loc.take_member_replay_page(a, &table);
+    let page = loc.take_member_replay_page(a, &table, false);
     assert_eq!(page.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert_eq!(page.repairs, 0);
     assert!(!page.keys.contains(&prefix));
     let surviving = page.keys[0];
     loc.record_targeted_replay_changes(&[a].into(), &[], &[surviving].into());
-    let repair = loc.take_member_replay_page(a, &table);
+    let repair = loc.take_member_replay_page(a, &table, false);
     assert_eq!(repair.keys, [surviving]);
     assert_eq!(repair.repairs, 1);
+}
+
+// More rows appear ahead than the pass can visit. Even with no denials
+// the untouched suffix must reach the member, via the buckets, before Ready.
+#[test]
+fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
+    use crate::prefix_map::WALKED;
+
+    let peer = PeerId::LOCAL;
+    let rows = 2 * REGISTRATION_PAGE_SIZE;
+    let mut loc = LocRib::new();
+    let mut table = AdjRibOut::new(peer);
+    let mut expected = FastSet::default();
+    for n in 0..u32::try_from(rows).unwrap() {
+        let route = registration_route(4 * n);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        expected.insert(route.prefix);
+        table.insert(route);
+    }
+    loc.start_member_replay_scan(peer, None);
+    let start = WALKED.get();
+    let first = loc.take_member_replay_page(peer, &table, false);
+    assert_eq!(first.keys.len(), REGISTRATION_PAGE_SIZE);
+    let mut seen: FastSet<_> = first.keys.into_iter().collect();
+    for n in u32::try_from(REGISTRATION_PAGE_SIZE).unwrap()..u32::try_from(rows).unwrap() {
+        for offset in [1, 2] {
+            let route = registration_route(4 * n + offset);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+            expected.insert(route.prefix);
+            table.insert(route);
+        }
+    }
+    let buckets = REGISTRATION_VISITS.get().0;
+    for _ in 0..64 {
+        let before = WALKED.get();
+        let page = loc.take_member_replay_page(peer, &table, false);
+        assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
+        assert!(WALKED.get() - before <= page.bucket_visits);
+        seen.extend(page.keys);
+        if loc.member_replay_scan_status(peer) == RegistrationScanStatus::Ready {
+            assert_eq!(
+                WALKED.get() - start,
+                rows + rows / 4 + REGISTRATION_PAGE_SIZE
+            );
+            assert!(REGISTRATION_VISITS.get().0 > buckets);
+            assert_eq!(expected.difference(&seen).count(), 0, "lost live suffix");
+            return;
+        }
+    }
+    panic!("private discovery did not stop on its first wrap");
 }
 
 /// The next page of cohort scan `id` when the group table holds no row, so

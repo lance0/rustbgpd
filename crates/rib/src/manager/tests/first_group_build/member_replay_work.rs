@@ -187,7 +187,7 @@ async fn reconcile_bounds_visits_per_physical_poll() {
                 work.peak <= REGISTRATION_PAGE_SIZE,
                 "{member:?} pages={pages}: {work:?}"
             );
-            // The initial proof and partial walk, the rescan's bucket visits
+            // The initial proof and partial walk, the rescan's table visits
             // and repairs, and the proof sweep: each at most once per row.
             assert!(work.total <= 5 * rows, "{member:?} pages={pages}: {work:?}");
         }

@@ -495,8 +495,8 @@ fn receive(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Wire) -> (us
     (mixed, end)
 }
 
-/// A client that leaves the shared scan with the table's first `pages` pages
-/// and starts over on its own scan, whose order is another.
+/// A client that leaves the shared scan with the first `pages` pages and
+/// repairs scattered through the rest of the table.
 fn restarted_after(pages: usize) -> (Published, mpsc::Receiver<OutboundRouteUpdate>, Wire) {
     use crate::manager::initial_member_replay::PacedFallbackCause;
 
@@ -509,6 +509,17 @@ fn restarted_after(pages: usize) -> (Published, mpsc::Receiver<OutboundRouteUpda
         turn(manager);
         assert_eq!(receive(&mut rx, &mut wire), (0, false));
     }
+    // Both scans run in prefix order. Change the winner at the start of
+    // every other remaining page so the client receives those rows early.
+    let repairs: Vec<_> = (pages * PAGE..ROWS)
+        .step_by(2 * PAGE)
+        .map(|i| route(prefixes(u16::try_from(i).unwrap())[0], OTHER, 200))
+        .collect();
+    let expected = wire.len() + repairs.len();
+    announce(manager, OTHER, repairs);
+    turn(manager);
+    assert_eq!(receive(&mut rx, &mut wire), (0, false));
+    assert_eq!(wire.len(), expected, "one page of repairs before rewind");
     assert!(manager.recover_initial_member_replay(receiver(1), PacedFallbackCause::CohortLag));
     (published, rx, wire)
 }
@@ -527,9 +538,8 @@ fn restart_turn(
     received
 }
 
-// A client holds the lowest prefixes when it starts over, and its own scan
-// meets some of them on nearly every page. A page looks each key up once and
-// reserves, counts and admits the rows from those positions, held or not.
+// A page looks each key up once and reserves, counts and admits the rows
+// from those positions, whether the client holds all, some or none of them.
 #[test]
 fn a_restart_looks_each_key_up_once_whatever_the_client_holds() {
     use crate::manager::update_groups::admitted_recovery::KEY_COMPARISONS;

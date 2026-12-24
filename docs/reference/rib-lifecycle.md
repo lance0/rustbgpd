@@ -642,8 +642,11 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
-  of a one-turn resync: it rescans the table in pages, sending each key's
-  current row against what the member was sent, then sweeps the member's
+  of a one-turn resync: it starts its own pass through the group table in
+  prefix order, so neighboring routes with equal attributes can share an
+  UPDATE. The same page limit and rules for denied routes and table growth
+  apply as on the shared scan below. It checks each current row against
+  what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   It also pages through the member's export-policy denials for routes that
   left the table meanwhile. If one unicast family leaves the startup hold
