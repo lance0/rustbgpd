@@ -11151,16 +11151,23 @@ impl RibManager {
             };
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
+                // A member is handed back once its list is too long, and that
+                // search uses up what is left. So all members together look
+                // up no more new routes than the two tables have, and one
+                // more each.
+                let limit = handback.as_ref().map_or(usize::MAX, |_| record_growth + 1);
                 new_keys = self.held_policy_new_keys(
                     peer,
                     envelopes.iter().map(|(_, update)| update),
                     held_inventory[mask - 1].as_ref().expect("held projection"),
                     members,
                     &mut held_pools[mask - 1],
+                    limit,
                 );
                 match record_growth.checked_sub(new_keys.len()) {
                     Some(left) => record_growth = left,
                     None if handback.is_some() => {
+                        record_growth = 0;
                         result = Err((
                             PacedFallbackCause::IneligibleShape,
                             "the turn records no further member's new routes",

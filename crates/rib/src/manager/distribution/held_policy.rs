@@ -384,9 +384,10 @@ impl RibManager {
         before != batch.unicast.announce.len() + batch.unicast_withdrawals().len()
     }
 
-    /// The keys these envelopes add to `peer`'s record. `view` is the payload
-    /// members of one hold mask share. It is resolved once for each pool of
-    /// records in `pools`, so a member costs no step per row it already has.
+    /// Up to `limit` of the keys these envelopes add to `peer`'s record. `view`
+    /// is the payload members of one hold mask share. It is resolved once for
+    /// each pool of records in `pools`, so a member costs no step per row it
+    /// already has.
     pub(super) fn held_policy_new_keys<'a>(
         &self,
         peer: PeerId,
@@ -394,6 +395,7 @@ impl RibManager {
         view: &BatchedTransitionInventory,
         members: &[PeerId],
         pools: &mut FastMap<SnapshotHandle, PoolKeys>,
+        limit: usize,
     ) -> Vec<Key> {
         let proof = self
             .initial_group_admitted(peer)
@@ -406,6 +408,7 @@ impl RibManager {
         };
         let mut new = Vec::new();
         for update in updates {
+            let limit = limit - new.len();
             let shared = Arc::ptr_eq(&update.announce, &view.announce)
                 && update.announce_source_exclusion == Some(peer);
             if shared && let Some(handle) = self.pending_group_admitted.record_pool(peer) {
@@ -418,7 +421,7 @@ impl RibManager {
                         &mut |_| {},
                     )
                 });
-                new.extend(proof.missing(peer, announced, &mut |force| {
+                new.extend(proof.missing(peer, announced, limit, &mut |force| {
                     self.replacement_checkpoint(force);
                 }));
                 continue;
@@ -429,7 +432,8 @@ impl RibManager {
                     .iter()
                     .filter(|row| update.announce_source_exclusion != Some(row.peer))
                     .map(key)
-                    .filter(|&key| !proof.contains(&key.into())),
+                    .filter(|&key| !proof.contains(&key.into()))
+                    .take(limit),
             );
         }
         new
