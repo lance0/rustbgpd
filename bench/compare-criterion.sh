@@ -412,15 +412,21 @@ fi
 # resolves to one shared file. Exit 75 (EX_TEMPFAIL — host busy) on
 # contention so an unattended caller can skip rather than fail red.
 host_lock="${RUSTBGPD_HOST_LOCK:-${HOME}/.local/state/rustbgpd-host.lock}"
-mkdir -p "$(dirname "$host_lock")"
-touch "$host_lock"
-exec {host_lock_fd}>"$host_lock"
-if ! flock -n "$host_lock_fd"; then
-  echo "error: ${host_lock} is held by another process (soak or bench)" >&2
-  echo "       wait for it to finish or remove the lock if stale" >&2
-  exit 75
+if [[ "$build_only" -eq 0 ]]; then
+  mkdir -p "$(dirname "$host_lock")"
+  touch "$host_lock"
+  exec {host_lock_fd}>"$host_lock"
+  if ! flock -n "$host_lock_fd"; then
+    echo "error: ${host_lock} is held by another process (soak or bench)" >&2
+    echo "       wait for it to finish or remove the lock if stale" >&2
+    exit 75
+  fi
+  echo "acquired host lock: ${host_lock}"
+else
+  # Build-only runs take no exclusive lock: they must not block other work.
+  # Run them directly or under `hostlock run` to share the build lock.
+  echo "build-only: no exclusive host lock taken"
 fi
-echo "acquired host lock: ${host_lock}"
 
 if [[ "$relink_control" -eq 1 ]]; then
   run_id="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-relink-control-${package}-${bench_name}"

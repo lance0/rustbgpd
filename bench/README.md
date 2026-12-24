@@ -216,8 +216,10 @@ script stops with an error before timing. The padding shim uses x86 padding
 instruction bytes and is supported only on x86_64; other architectures stop
 with a clear error. The control is an A/A layout check: a delta between its two
 sides means the cell depends on where the linker puts code. `--build-only`
-performs the applicable builds and symbol checks and stops
-without timing. `bench/check-symbol-shift.py` implements the symbol table checks;
+performs the applicable builds and symbol checks and stops without timing; it
+takes no exclusive host lock, so it can run directly or under `hostlock run`
+without blocking other jobs. `bench/check-symbol-shift.py` implements the symbol
+table checks;
 `bench/tests/test-check-symbol-shift.py` covers shifted, unshifted, 64-byte
 aligned and missing-symbol fixtures (run by
 `bench/tests/test-compare-criterion-harness.sh`).
