@@ -115,9 +115,13 @@ Dispatch ==
           /\ (d = "apply" /\ ~Waiting) => Reached(m.op)
     /\ UNCHANGED <<fifo, writer, chain, own, pages, n>>
 
+\* A reload can first wait for its clients' records of denied paths, and only
+\* then build a table of its own.
 Page ==
     /\ Waiting /\ pages > 0 /\ pages' = pages - 1
-    /\ UNCHANGED <<fifo, actual, queue, window, writer, chain, own, n, fault>>
+    /\ own' \in {own, TRUE}
+    /\ own' # own => Reached("wait-then-build")
+    /\ UNCHANGED <<fifo, actual, queue, window, writer, chain, n, fault>>
 \* After the last commit nothing holds the window: its messages return to
 \* the front of the queue in their arrival order.
 Commit ==

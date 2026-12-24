@@ -85,15 +85,14 @@ pub(super) fn notification_backoff_holds_inbound(state: &PeerSessionState) -> bo
         && state.notification_idle_failures >= INBOUND_HOLD_NOTIFICATION_STREAK
 }
 
-/// The Established session negotiated Graceful Restart for at least one
-/// family and the local helper is on. RFC 4724 §5 then treats a new
-/// connection from the peer as the end of this one.
+/// The Established session negotiated ordinary or long-lived Graceful Restart
+/// for at least one family and the local helper is on. RFC 4724 §5 then treats
+/// a new connection from the peer as the end of this one.
 fn graceful_restart_negotiated(state: &PeerSessionState) -> bool {
     state
         .negotiated_session
         .as_ref()
-        .and_then(|negotiated| negotiated.graceful_restart.as_ref())
-        .is_some_and(|gr| gr.effective_retention_time.is_some())
+        .is_some_and(|negotiated| negotiated.restart_negotiated)
 }
 
 /// How a claimed candidate's primary ends before the candidate replaces it.

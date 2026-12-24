@@ -391,6 +391,7 @@ fn a_release_without_record_room_still_withdraws_a_paged_route() {
     assert!(!manager.dirty_peers.contains(&peer_v4(CLIENT)));
 }
 
+mod live_work;
 mod one_sender;
 mod random;
 mod shared_list;

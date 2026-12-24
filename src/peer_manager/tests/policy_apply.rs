@@ -3677,3 +3677,178 @@ async fn catalog_targets_apply_in_neighbor_order() {
         .collect();
     assert_eq!(applied, peers);
 }
+
+/// The second of two reloads waits in the RIB for the records of what the
+/// first one denied, until the manager gives up on it. No client had moved,
+/// so the rollback changes nothing in the RIB and does not wait for the
+/// records in its turn.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the real RIB, its relay, both reloads and the rollback form one sequence"
+)]
+#[tokio::test(start_paused = true)]
+async fn the_rollback_of_a_waiting_reload_does_not_wait() {
+    use crate::peer_manager::policy::PolicySnapshotFailureKind;
+
+    const ROUTES: u32 = 12 * 1024;
+    let permit = |policies| {
+        PolicyChain::new(vec![
+            rustbgpd_policy::Policy {
+                entries: Vec::new(),
+                default_action: rustbgpd_policy::PolicyAction::Permit,
+            };
+            policies
+        ])
+    };
+    let (real_tx, real_rx) = mpsc::channel::<RibUpdate>(64);
+    // The actor yields after each page, so its polls count the pages.
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polled = Arc::clone(&polls);
+    let mut run = Box::pin(
+        rustbgpd_rib::RibManager::new(real_rx, mpsc::channel(1).1, None, None, BgpMetrics::new())
+            .run(),
+    );
+    tokio::spawn(std::future::poll_fn(move |cx| {
+        polled.fetch_add(1, Ordering::SeqCst);
+        run.as_mut().poll(cx)
+    }));
+    let (rib_tx, mut relay_rx) = mpsc::channel::<RibUpdate>(64);
+    let expire = Arc::new(AtomicBool::new(false));
+    let restore_at = Arc::new(AtomicUsize::new(0));
+    let relay = {
+        let (expire, restore_at) = (Arc::clone(&expire), Arc::clone(&restore_at));
+        let polls = Arc::clone(&polls);
+        tokio::spawn(async move {
+            while let Some(mut update) = relay_rx.recv().await {
+                if let RibUpdate::PeerUp {
+                    per_client_best,
+                    outbound_tx,
+                    ..
+                } = &mut update
+                {
+                    *per_client_best = true;
+                    // Room for a whole table, which one turn sends.
+                    let (table_tx, mut table) = mpsc::channel(4096);
+                    *outbound_tx = table_tx;
+                    tokio::spawn(async move { while table.recv().await.is_some() {} });
+                }
+                // A preparation would give the records time to finish.
+                if expire.load(Ordering::SeqCst)
+                    && let RibUpdate::PrepareExportPolicyDestination { reply, .. } = update
+                {
+                    let _ = reply.send(Err("no preparation".to_string()));
+                    continue;
+                }
+                if matches!(update, RibUpdate::RestorePeerExportPolicies { .. }) {
+                    restore_at.store(polls.load(Ordering::SeqCst), Ordering::SeqCst);
+                }
+                let expires = expire.load(Ordering::SeqCst)
+                    && matches!(
+                        update,
+                        RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+                    );
+                real_tx.send(update).await.unwrap();
+                if expires {
+                    tokio::task::yield_now().await;
+                    tokio::time::advance(RIB_BATCH_REPLY_TIMEOUT + Duration::from_millis(1)).await;
+                }
+            }
+        })
+    };
+    let (_cmd_tx, cmd_rx) = mpsc::channel(16);
+    let mut mgr = PeerManager::new(
+        cmd_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+    );
+    let clients: Vec<IpAddr> = (2..=17)
+        .map(|octet| IpAddr::V4(Ipv4Addr::new(10, 0, 0, octet)))
+        .collect();
+    for &peer in &clients {
+        let handle = acking_policy_handle(peer, SessionState::Established);
+        insert_test_managed_peer(&mut mgr, peer, handle, false);
+        mgr.peers.get_mut(&key(peer)).unwrap().export_policy = Some(permit(1));
+        rib_tx
+            .send(RibUpdate::SetPeerExportEncoder {
+                peer: PeerId::from_addr(peer),
+                session_id: mgr.peers[&key(peer)].session_id(),
+                encoder: Arc::new(crate::test_support::AnyExport),
+            })
+            .await
+            .unwrap();
+        register_rib_session(&rib_tx, &mgr, peer, Some(permit(1))).await;
+    }
+    let source = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 100));
+    let _source = register_rib_session_as(
+        &rib_tx,
+        source,
+        1,
+        Some(permit(1)),
+        &rustbgpd_transport::handle::RibRegistrationState::default(),
+        Vec::new(),
+    )
+    .await;
+    let mut update = window_route_evaluation(source, 1)(true);
+    let RibUpdate::RoutesReceived { announced, .. } = &mut update else {
+        unreachable!("the evaluation announces a route");
+    };
+    let route = announced[0].clone();
+    let routes = (0..ROUTES).map(|index| {
+        let mut route = route.clone();
+        let address = Ipv4Addr::from(0x1400_0000 + index);
+        route.prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(address, 32));
+        route
+    });
+    *announced = routes.collect();
+    rib_tx.send(update).await.unwrap();
+    // The clock moves when the RIB has nothing left to do.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+
+    let targets = |policy: &PolicyChain| {
+        let target = |&address| rustbgpd_api::peer_types::ResolvedPeerPolicy {
+            address,
+            interface: None,
+            import_policy: None,
+            export_policy: Some(policy.clone()),
+        };
+        clients.iter().map(target).collect::<Vec<_>>()
+    };
+    let denying = deny_policy_chain();
+    mgr.apply_resolved_policy_snapshot(targets(&denying))
+        .await
+        .expect("the first reload moves every client");
+    let pages = clients.len() * usize::try_from(ROUTES).unwrap() / 1024;
+    expire.store(true, Ordering::SeqCst);
+    let failure = mgr
+        .apply_resolved_policy_snapshot_classified(targets(&permit(2)), true)
+        .await
+        .unwrap_err();
+    let answered_at = polls.load(Ordering::SeqCst);
+    let waited = answered_at - restore_at.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    let rest = polls.load(Ordering::SeqCst) - answered_at;
+    assert_eq!(
+        failure.kind,
+        PolicySnapshotFailureKind::FullyCompensated,
+        "{}",
+        failure.message()
+    );
+    assert!(failure.message().contains("did not reply within"));
+    assert_ne!(restore_at.load(Ordering::SeqCst), 0);
+    assert!(
+        waited < pages / 4,
+        "answered after {waited} of {pages} pages"
+    );
+    assert!(rest > pages / 2, "only {rest} of {pages} pages were left");
+    for &peer in &clients {
+        let managed = &mgr.peers[&key(peer)];
+        assert_eq!(managed.export_policy.as_ref(), Some(&denying));
+        assert!(!managed.pending_export_apply);
+    }
+    relay.abort();
+}

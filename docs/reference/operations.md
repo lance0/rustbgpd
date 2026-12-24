@@ -1575,15 +1575,26 @@ chain, etc.).
 
 ## What state persists
 
-| State | Where | When |
-|-------|-------|------|
-| Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected |
-| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected |
-| GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown |
-| Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot |
-| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. |
-| MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` |
-| gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime |
+| State | Where | Written / purpose | If deleted |
+|-------|-------|-------------------|-----------|
+| Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
+| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected | Same as above |
+| GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
+| Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
+| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. | While stopped: the next start owns nothing, so routes left in the kernel are treated as foreign and never removed |
+| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | An unusable receipt, renamed, or a copy made when a `[[fib_tables]]` signature changed; diagnostic only | No effect; never read back |
+| BLACKHOLE owned-state | `<runtime_state_dir>/blackhole-owned.json` | Exact daemon-owned BLACKHOLE prefixes; written before installs and after removals, mode `0600` (ADR-0060) | While stopped: routes left in the kernel are treated as foreign and never removed. While running: the daemon stops changing BLACKHOLE routes until it restarts |
+| EVPN core-isolation receipt | `<runtime_state_dir>/evpn-core-isolation-owned.json` | Links taken down by an EVPN core-isolation hold | While stopped: nothing raises links that are still down; raise them by hand |
+| EVPN core-isolation lock | `<runtime_state_dir>/evpn-core-isolation-owned.json.lock` | Empty lock keeping the daemon and `rustbgpd --release-core-isolation` apart | Recreated when needed; delete only while neither process runs |
+| Commit-confirm v3 prior and metadata | `<runtime_state_dir>/commit-confirm-v3-prior.toml`, `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Previous config and its metadata for a pending confirmed commit. They count only while the locator (next row) exists | While a commit is pending: the previous config is lost and the daemon refuses to start. Afterward: safe |
+| Commit-confirm v3 locator | `<config file>.commit-confirm-locator.json` | Marks a confirmed commit as pending; read at startup before the config | While a commit is pending: a restart no longer goes back to the previous config and starts with the unconfirmed one |
+| Unconfirmed config | `<config file>.unconfirmed-<id>` | The unconfirmed config that a startup rollback moved aside; can hold secrets; the daemon never deletes it | Loses only that copy |
+| Retired commit-confirm journal | `<runtime_state_dir>/commit-confirm-journal.json` | Pending commit from v0.64.0 or earlier; never written now, and the daemon refuses to start while it exists | Delete only after proving that the old commit is finished and the current config is the intended one |
+| Config last-persist marker | `<runtime_state_dir>/config-last-persist` | Modification time of the config file when the daemon last read or wrote it; only `rbgp doctor` reads it | `rbgp doctor` compares with the daemon's start time and can report the daemon's own write as an outside change, until the next start, reload or config write |
+| Config history | `<runtime_state_dir>/config-history/` | Up to 20 accepted configs for `rbgp config history` and rollback, mode `0600`; can hold secrets. A config over 10 MiB keeps metadata only | Loses the history and rollback targets; the current config is unchanged |
+| Panic reports | `<runtime_state_dir>/crash/panic-*.toml` | Panic message, location, thread, version and time; newest 10 kept; `rbgp doctor` collects them | Loses crash diagnostics only |
+| MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` | Loses those dumps only |
+| gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime | While running: clients cannot connect until the daemon restarts. Recreated on start |
 
 There is no non-persisting mode: the daemon always takes a config path (the
 positional argument, `/etc/rustbgpd/config.toml` by default), and the rows
@@ -2860,12 +2871,12 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
-| `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed |
+| `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |
 | `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
-| `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
+| `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort. For `reload_build`, the comparison made with the build pages did not cover both tables, so the last turn compared them again |
 | `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
@@ -2935,12 +2946,9 @@ writer's refusal keeps its own cause.
 `ineligible_shape` covers mixed destinations
 within a source group, incompatible group keys, an occupied destination with
 a dataset-dependent policy, a per-client-best source that cannot use a
-speculative destination, or an empty cohort. It also counts each client
-handed back because the new policy denies more paths than the local RIB has
-routes, over 1,024 for all clients together, and the shared move has no room
-to record them for another client. While route selection waits for End-of-RIB,
-it also counts each client handed back because the records of sent routes
-would gain more routes in one command than the old and new tables have.
+speculative destination, or an empty cohort. While route selection waits for
+End-of-RIB, it also counts each client handed back because the records of sent
+routes would gain more routes in one command than the old and new tables have.
 When no member is ready for a shared move, the batch counts
 `ineligible_shape` only if it did not already count a member refusal for that
 cohort.
@@ -5262,7 +5270,9 @@ reports retained routes, `unknown (stale state)` after a timed-out actor query,
 families`, `peer capable; disabled locally`, and active helper state. JSON and
 gRPC expose the same distinction with optional `negotiation_available`, an
 optional `negotiated_session` object, an optional nested `graceful_restart`
-object, and optional `effective_retention_time_seconds`. Scalar presence is
+object, and optional `effective_retention_time_seconds`. That object covers the
+ordinary phase only: it is absent for a peer that lists families just for
+long-lived restart (RFC 9494), whose routes are still kept. Scalar presence is
 meaningful: a negotiated hold or Restart Time of zero and
 `four_octet_as = false` are explicit values, not missing data.
 

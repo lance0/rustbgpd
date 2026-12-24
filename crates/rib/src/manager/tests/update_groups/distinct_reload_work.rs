@@ -198,7 +198,7 @@ fn check_distinct_reload(member_count: usize) {
         assert!(probes.load(Ordering::Relaxed) > probes_before);
         assert_eq!(
             crate::manager::distinct_reload_visits(),
-            (0, 0, 0),
+            0,
             "{member_count} disjoint policy pairs, restore={restore}"
         );
     }
