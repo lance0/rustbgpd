@@ -2984,6 +2984,8 @@ struct World {
     families: u32,
     /// The peer came back by graceful restart, and may send its End-of-RIB.
     restarted: bool,
+    /// `local_revalidation` is off: a table reaches it only by requests.
+    asked_only: bool,
 }
 
 impl World {
@@ -3043,6 +3045,7 @@ impl World {
             strict: false,
             families,
             restarted: false,
+            asked_only: false,
         }
     }
 
@@ -3404,7 +3407,10 @@ impl World {
             } else {
                 assert!(self.refresh, "{context}: nobody can replay {name:?}");
                 self.asked[family] = true;
-                self.leave_to_peer(family);
+                // What a new table refuses runs here if nothing is missing.
+                if !data || !self.covered() {
+                    self.leave_to_peer(family);
+                }
             }
         }
     }
@@ -3576,10 +3582,19 @@ impl World {
     }
 
     async fn change_validation(&mut self, med: u32, context: &str) {
+        // The peer is mostly in a refresh when it is asked for a new table.
+        if self.asked_only && self.refresh && !self.silent {
+            for family in 0..self.families as usize {
+                if self.sending[family].is_none() && self.rng.below(4) != 0 {
+                    self.asked[family] = true;
+                    self.step_refresh(family, false, context).await;
+                }
+            }
+        }
         let deltas = self.use_new_tables();
         self.tell(deltas, med, context).await;
         // Often the next thing is a route over the limit.
-        if self.up() && self.rng.below(3) == 0 {
+        if self.up() && (self.asked_only || self.rng.below(3) == 0) {
             while self.turn(context).await {}
             for _ in 0..4 {
                 if self.up() {
@@ -3606,13 +3621,14 @@ impl World {
             }
             // Without `local_revalidation` the peer manager asks for a replay.
             if self.restarted
+                || self.asked_only
                 || !matches!(
                     self.f.session.revalidate_import(&delta),
                     ImportRevalidation::Local { .. }
                 )
             {
                 assert!(
-                    self.refresh || self.restarted,
+                    self.refresh || self.restarted || self.asked_only,
                     "{context}: nobody can re-evaluate {delta:?}"
                 );
                 self.told = self.f.validation.borrow().clone();
@@ -3880,12 +3896,13 @@ impl World {
 }
 
 /// One random history, which ends as in a new session if it does not close.
-async fn random_session(seed: u64, toggles: bool, restarted: bool) -> World {
+async fn random_session(seed: u64, toggles: bool, restarted: bool, asked_only: bool) -> World {
     let block = seed % 4 < 2;
     let limit = seed / 4 % 6;
     // The setting is on, `local_revalidation` is alone, or it switches.
     let retention = seed / 72 % 3;
     let mut world = World::new(seed, retention != 1, |config| {
+        config.local_revalidation &= !asked_only;
         config.max_prefix_action = if block {
             MaxPrefixAction::Block
         } else {
@@ -3916,6 +3933,7 @@ async fn random_session(seed: u64, toggles: bool, restarted: bool) -> World {
     })
     .await;
     world.switches = retention == 2;
+    world.asked_only = asked_only;
     if restarted {
         world.restart();
     }
@@ -3968,7 +3986,7 @@ async fn random_session(seed: u64, toggles: bool, restarted: bool) -> World {
 async fn a_replay_ends_as_a_new_session_whatever_its_order() {
     let (mut settled, mut closed, mut withheld, mut expired) = (0, 0, 0, 0);
     for seed in 0..864 {
-        let world = random_session(seed, false, false).await;
+        let world = random_session(seed, false, false, false).await;
         expired += world.expired;
         if world.up() {
             settled += 1;
@@ -3993,7 +4011,7 @@ async fn kept_routes_count_whenever_a_received_limit_comes() {
     let blocks_received = |seed: &u64| seed % 4 < 2 && matches!(seed / 4 % 6, 3 | 5);
     let mut withheld = 0;
     for seed in (0..864).filter(blocks_received) {
-        let world = random_session(seed, true, false).await;
+        let world = random_session(seed, true, false, false).await;
         withheld += usize::from(world.rib.len() < world.accepted().len());
     }
     assert!(withheld > 30, "only {withheld} sessions met a limit");
@@ -4005,7 +4023,7 @@ async fn kept_routes_count_whenever_a_received_limit_comes() {
 async fn a_restarted_peers_routes_end_as_in_a_new_session() {
     let (mut settled, mut waiting) = (0, 0);
     for seed in (0..864).filter(|seed| seed / 72 % 3 == 0) {
-        let world = random_session(seed, false, true).await;
+        let world = random_session(seed, false, true, false).await;
         if world.up() {
             settled += 1;
             let mut families = world.negotiated().into_iter();
@@ -4014,6 +4032,20 @@ async fn a_restarted_peers_routes_end_as_in_a_new_session() {
     }
     assert!(settled > 200, "only {settled} sessions lasted");
     assert!((50..settled).contains(&waiting), "{waiting} still wait");
+}
+
+/// The same without `local_revalidation`: only a request says that a table
+/// changed, and the peer may announce other routes before it answers one.
+#[tokio::test]
+async fn a_peer_that_is_asked_for_each_table_ends_as_in_a_new_session() {
+    let mut settled = 0;
+    for seed in (0..864).filter(|seed| seed / 72 % 3 == 0) {
+        for restarted in [false, true] {
+            let world = random_session(seed, false, restarted, true).await;
+            settled += u32::from(world.up());
+        }
+    }
+    assert!(settled > 400, "only {settled} sessions lasted");
 }
 
 /// The peer owes the only family. The new policy refuses the accepted path,
