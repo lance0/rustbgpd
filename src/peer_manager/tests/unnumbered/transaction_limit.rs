@@ -822,3 +822,154 @@ async fn a_waiting_disable_survives_a_second_undone_admin_down() {
         assert!(!peer.enabled && peer.admin_down.is_none(), "{bound_during}");
     }
 }
+
+/// The undo has restored the port's `admin_down` and is not settled yet. An
+/// operator enables the port over it, and its limit stops it. That stop is not
+/// the trial's, so its countdown runs, with or without a binding. A session
+/// that still has the trial's settings leaves none.
+#[tokio::test(start_paused = true)]
+async fn an_enable_over_a_ports_restored_admin_down_keeps_its_countdown() {
+    let config = |more: &str| {
+        config_with(&port_stanza(
+            "swp1",
+            &format!("max_prefixes = 1\nmax_prefix_restart_seconds = 60\n{more}"),
+        ))
+    };
+    for binding in ["kept", "lost", "late"] {
+        let old = config("admin_down = true\n");
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        h.reload(old.clone()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let peer = swp1_key(2);
+        let trial = begin(&mut h, config("")).await;
+        let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
+        staged.unwrap();
+        if binding == "late" {
+            // Replaced after a crash, before the port takes the settings.
+            h.mgr.replace_unstoppable_primary(&peer, true).await;
+            commit(&mut h).await;
+            h.mgr.unnumbered_runtime.config_due = false;
+        } else {
+            commit_stage(&mut h).await;
+            assert!(!h.mgr.peers[&peer].enabled);
+            h.mgr.enable_peer(peer.clone()).await.unwrap();
+        }
+        let notice = SessionNotification::MaxPrefixExceeded {
+            session_id: h.session(&peer),
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: peer.address,
+            count: 2,
+            bound: 1,
+            family: None,
+            received: false,
+            path_limit: false,
+        };
+        h.mgr.handle_session_notification(notice).await;
+        assert!(h.mgr.max_prefix_latches[&peer].deadline.is_some());
+        if binding == "lost" {
+            h.links_changed(snapshot(true, &[("swp1", 7, false)]));
+            h.reconcile().await;
+        }
+        let _ = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+        let latch = match h.mgr.unnumbered_bound_peer("swp1") {
+            Some(peer) => &h.mgr.max_prefix_latches[&peer],
+            None => h.mgr.held_latch("swp1").unwrap(),
+        };
+        assert_eq!(latch.deadline.is_some(), binding != "late", "{binding}");
+    }
+}
+
+/// An operator enabled two ports in the trial. A session with the trial's
+/// settings replaces each primary, before the undo is committed or after it but
+/// before the port takes the restored settings, and its limit stops it. The
+/// restored `admin_down` ends that countdown on swp1, even if the trial had kept
+/// the key. No transaction edits swp2, so its countdown stays.
+#[tokio::test(start_paused = true)]
+async fn a_restored_admin_down_ends_the_countdown_of_a_late_trial_session() {
+    let config = |trial: bool, down: bool| {
+        let limits = "max_prefixes = 1\nmax_prefix_restart_seconds = 60\n";
+        let down = if down { "admin_down = true\n" } else { "" };
+        let hold = if trial { 45 } else { 90 };
+        config_with(
+            &(port_stanza("swp1", &format!("hold_time = {hold}\n{limits}{down}"))
+                + "\n"
+                + &port_stanza("swp2", &format!("{limits}admin_down = true\n"))),
+        )
+    };
+    let link_lost = |h: &mut Harness| {
+        h.links_changed(snapshot(true, &[("swp1", 7, false), ("swp2", 8, false)]));
+    };
+    for trial_down in [false, true] {
+        for (started, lost) in [
+            ("staged", "never"),
+            ("staged", "staged"),
+            ("staged", "committed"),
+            ("committed", "never"),
+            ("committed", "committed"),
+        ] {
+            let case = format!("trial down: {trial_down}, started: {started}, link lost: {lost}");
+            let old = config(false, true);
+            let mut h = harness(&[], &[("swp1", 7, true), ("swp2", 8, true)]);
+            h.reload(old.clone()).await;
+            h.bind("swp1", Some(endpoint(2, 7))).await;
+            h.bind("swp2", Some(endpoint(2, 8))).await;
+            let trial = begin(&mut h, config(true, trial_down)).await;
+            for port in ["swp1", "swp2"] {
+                let peer = h.mgr.unnumbered_bound_peer(port).unwrap();
+                h.mgr.enable_peer(peer).await.unwrap();
+            }
+            let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
+            staged.unwrap();
+            if started == "committed" {
+                commit(&mut h).await;
+            }
+            for port in ["swp1", "swp2"] {
+                let peer = h.mgr.unnumbered_bound_peer(port).unwrap();
+                h.mgr.replace_unstoppable_primary(&peer, true).await;
+                let notice = SessionNotification::MaxPrefixExceeded {
+                    session_id: h.session(&peer),
+                    role: rustbgpd_transport::SessionRole::Primary,
+                    peer_addr: peer.address,
+                    count: 2,
+                    bound: 1,
+                    family: None,
+                    received: false,
+                    path_limit: false,
+                };
+                h.mgr.handle_session_notification(notice).await;
+                assert!(h.mgr.max_prefix_latches[&peer].deadline.is_some(), "{case}");
+            }
+            if lost == "staged" {
+                link_lost(&mut h);
+                h.reconcile().await;
+                assert!(h.mgr.unnumbered_bound_peer("swp1").is_none(), "{case}");
+            }
+            if started == "staged" {
+                commit_stage(&mut h).await;
+            }
+            if lost == "committed" {
+                link_lost(&mut h);
+                h.reconcile().await;
+                assert!(h.mgr.unnumbered_bound_peer("swp1").is_none(), "{case}");
+            }
+            let _ = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+            let counts_down = |port: &str| match h.mgr.unnumbered_bound_peer(port) {
+                Some(peer) => h.mgr.max_prefix_latches[&peer].deadline.is_some(),
+                None => h.mgr.held_latch(port).unwrap().deadline.is_some(),
+            };
+            assert_eq!(
+                (counts_down("swp1"), counts_down("swp2")),
+                (false, true),
+                "{case}"
+            );
+            if lost == "never" {
+                tokio::time::advance(std::time::Duration::from_secs(61)).await;
+                h.mgr.handle_due_max_prefix_restarts().await;
+                for (port, restarted) in [("swp1", false), ("swp2", true)] {
+                    let peer = h.mgr.unnumbered_bound_peer(port).unwrap();
+                    assert_eq!(h.mgr.peers[&peer].enabled, restarted, "{case}: {port}");
+                }
+            }
+        }
+    }
+}

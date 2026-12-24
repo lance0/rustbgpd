@@ -1001,6 +1001,7 @@ struct PathReceiveAdmission {
 
 /// One net-new Add-Path ID that arrived past the per-key receive cap, and
 /// the action applied to it.
+#[derive(Clone, Copy)]
 pub(super) struct ExceededPath {
     pub(super) family: (Afi, Safi),
     /// The prefix (unicast, labeled) or RD + prefix (VPN) the ID is for.

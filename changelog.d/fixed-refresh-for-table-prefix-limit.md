@@ -1,0 +1,14 @@
+### Fixed
+
+- With `retain_pre_policy` and `max_prefix_action = "shutdown"`, a neighbor over
+  its prefix limit no longer gets extra routes in for a short time long after an
+  RPKI or ASPA change. This could happen once per change that a route refresh
+  answered. If a limit can close the session, it now evaluates the routes it
+  keeps as soon as it asks the neighbor for them.
+- When `retain_pre_policy` has just been turned on, an RPKI or ASPA change during
+  the route refresh that follows no longer closes a session that is within its
+  prefix limit once that refresh has ended.
+- With the same settings, a neighbor no longer gets extra routes in over its
+  prefix limit when an RPKI or ASPA table changed after all its routes of a
+  family had gone. The first route it announced then counted as evaluated with
+  the older table, or the change queued routes that a refresh had ended.

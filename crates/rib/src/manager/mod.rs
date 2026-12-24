@@ -1028,8 +1028,9 @@ pub struct RibManager {
     /// Local RFC 9234 role for the active outbound registration.
     peer_local_roles: HashMap<PeerId, Option<BgpRole>>,
     /// Current RFC 9234 egress-denied disposition, indexed by peer and
-    /// prefix so one-prefix churn never scans every denied route.
-    peer_otc_blocked: HashMap<PeerId, HashMap<Prefix, HashSet<u32>>>,
+    /// prefix so one-prefix churn never scans every denied route, and in
+    /// prefix order so one family is read without the other.
+    peer_otc_blocked: HashMap<PeerId, BTreeMap<Prefix, HashSet<u32>>>,
     /// OTC rejections waiting to ride the next reserved outbound envelope to
     /// transport's existing metric/event publisher. Every pending identity is
     /// also present in [`Self::peer_otc_blocked`].
@@ -5013,6 +5014,9 @@ impl RibManager {
                     && !*labeled
                     && self.unicast_release_in_progress(prefix_family(prefix).0)
             }
+            // Between batches every member was sent the rows its count names
+            // or owes a resync. Inside a batch the group table is ahead.
+            RibUpdate::QueryNeighborRibSnapshots { .. } => self.release_delivery_pending(),
             // Subscriptions report committed deltas and must see registrations
             // in order. The other queries here do not materialize unicast state.
             RibUpdate::SubscribeRouteEvents { .. }
@@ -10101,7 +10105,6 @@ impl RibManager {
                 false
             };
 
-            let accept_summary = !self.unicast_release_partial();
             let accept_general = (query_rx_open || self.parked_general.is_some())
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
@@ -10684,7 +10687,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,
@@ -10764,7 +10767,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,
