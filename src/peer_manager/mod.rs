@@ -3407,9 +3407,7 @@ impl PeerManager {
                 reason,
                 reply,
             } => {
-                let result = boxed(|| self.disable_peer(peer.clone(), reason)).await;
-                // The peer is disabled even if its session failed to stop.
-                self.note_operator_admin(peer, false);
+                let result = boxed(|| self.disable_peer(peer, reason)).await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::ResetPeer {
@@ -3795,11 +3793,10 @@ impl PeerManager {
         }
     }
 
-    /// Record an operator's enable or disable of `peer` while a config stage
-    /// is open.
+    /// Record a committed operator action for rollback and any open stage.
     fn note_operator_admin(&mut self, peer: PeerKey, enabled: bool) {
         self.note_trial_admin(&peer, enabled);
-        if self.config_snapshot_staged && self.peers.contains_key(&peer) {
+        if self.config_snapshot_staged {
             self.staged_operator_admin.insert(peer, enabled);
         }
     }
@@ -3869,7 +3866,6 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
-        self.cancel_trial_undo();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
@@ -3877,16 +3873,20 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        let imports = self.rollback_import_retention().await;
-        if rollback.live_restore_failed || imports.is_err() {
-            self.conditional_reconcile_fenced = true;
-        } else if let Some(prior) = prior
+        let mut restored = self.rollback_import_retention().await;
+        if !rollback.live_restore_failed
+            && restored.is_ok()
+            && let Some(prior) = prior
             && let Err(error) = self.restore_conditional_advertisements(*prior).await
         {
-            self.conditional_reconcile_fenced = true;
-            return Err(format!("restoring conditional advertisements: {error}"));
+            restored = Err(format!("restoring conditional advertisements: {error}"));
         }
-        imports
+        let complete = !rollback.live_restore_failed && restored.is_ok();
+        if !complete {
+            self.conditional_reconcile_fenced = true;
+        }
+        self.cancel_trial_undo(complete).await;
+        restored
     }
 
     /// Run the `PeerManager` event loop until shutdown or channel close.
