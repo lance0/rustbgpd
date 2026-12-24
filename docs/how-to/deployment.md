@@ -64,7 +64,7 @@ with an explicit stable tag (`vMAJOR.MINOR.PATCH`):
 
 ```sh
 less packaging/install.sh
-sh packaging/install.sh --tag v0.89.1
+sh packaging/install.sh --tag v0.90.0
 ```
 
 Without a source checkout, fetch the published asset:
@@ -80,10 +80,10 @@ systemd units. `--download-only` writes the verified selected artifact and its
 manifest without installing either.
 
 ```sh
-sh packaging/install.sh --tag v0.89.1 --prefix /opt/rustbgpd-0.89.1
-/opt/rustbgpd-0.89.1/rbgp doctor
+sh packaging/install.sh --tag v0.90.0 --prefix /opt/rustbgpd-0.90.0
+/opt/rustbgpd-0.90.0/rbgp doctor
 
-sh packaging/install.sh --tag v0.89.1 --download-only ./rustbgpd-v0.89.1
+sh packaging/install.sh --tag v0.90.0 --download-only ./rustbgpd-v0.90.0
 ```
 
 ### Pre-built binary tarball
@@ -176,7 +176,7 @@ subcommand name but not its flags. All three shells offer `--json-lines`,
 `--pager`, and `--json-version` only on command paths where those flags apply.
 
 To pin to a specific tag for reproducibility, swap `latest` for the
-version, e.g. `releases/download/v0.89.1/${TARBALL}`. SHA-256
+version, e.g. `releases/download/v0.90.0/${TARBALL}`. SHA-256
 checksums are published alongside each tarball as
 `checksums-${SUFFIX}.txt`.
 
@@ -900,8 +900,8 @@ docker compose down
 For your own deployment:
 
 - **Image name and command**: published GHCR version tags have **no leading
-  `v`**: use `ghcr.io/lance0/rustbgpd:0.89.1`, not
-  `ghcr.io/lance0/rustbgpd:v0.89.1`. The older `:0.68.0` image is
+  `v`**: use `ghcr.io/lance0/rustbgpd:0.90.0`, not
+  `ghcr.io/lance0/rustbgpd:v0.90.0`. The older `:0.68.0` image is
   amd64-only; it is not backfilled when a later release publishes multiple
   platforms. The production image runs as uid/gid 999 — pinned in the
   `Dockerfile` runtime stage (`useradd --uid 999 --gid 999` and
@@ -1011,7 +1011,7 @@ Use exactly one of these deployment paths:
      --entrypoint=/usr/bin/setpriv \
      --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
      --mount=type=bind,source=/var/lib/rustbgpd,target=/var/lib/rustbgpd \
-     ghcr.io/lance0/rustbgpd:0.89.1 \
+     ghcr.io/lance0/rustbgpd:0.90.0 \
      --reuid=999 --regid=999 --clear-groups \
      --inh-caps=-all,+net_bind_service \
      --ambient-caps=-all,+net_bind_service \
@@ -1269,7 +1269,7 @@ sudo install -m 0644 examples/systemd/rustbgpd-container.service \
   /etc/systemd/system/rustbgpd-container.service
 sudo install -d -m 0755 /etc/default
 sudo tee /etc/default/rustbgpd-container >/dev/null <<'EOF'
-RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.89.1
+RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.90.0
 EOF
 sudo chown root:root /etc/default/rustbgpd-container
 sudo chmod 0644 /etc/default/rustbgpd-container
@@ -1310,7 +1310,7 @@ docker run --rm \
   --cap-add=NET_RAW \
   --entrypoint=/usr/bin/setpriv \
   --mount=type=bind,source=/etc/rustbgpd,target=/etc/rustbgpd,readonly \
-  ghcr.io/lance0/rustbgpd:0.89.1 \
+  ghcr.io/lance0/rustbgpd:0.90.0 \
   --reuid=999 --regid=999 --clear-groups \
   --inh-caps=-all,+net_bind_service,+net_raw \
   --ambient-caps=-all,+net_bind_service,+net_raw \
@@ -1958,7 +1958,11 @@ running daemon, not the file on disk.
    delete one only after proving the transaction terminal and the current
    config intended. v0.65.0 and every later release otherwise refuse boot and
    leave the authority untouched.
-3. Stop the running daemon cleanly, then confirm it is down:
+3. A runtime `rbgp neighbor <addr> disable` or `rbgp gshut` does not survive
+   the restart. Set `admin_down = true` in the config for every neighbor that
+   must stay down.
+
+   Stop the running daemon cleanly, then confirm it is down:
 
    ```sh
    sudo systemctl stop rustbgpd
@@ -1975,6 +1979,11 @@ running daemon, not the file on disk.
    F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).
    This is not a forwarding-continuity guarantee; use a drained route-server
    pair when traffic continuity matters.
+
+   If a configured Graceful Restart neighbor does not come back, End-of-RIB
+   toward helpers
+   [waits up to 30 seconds](../reference/configuration.md#planned-restart-wait-for-returning-neighbors)
+   after daemon start.
 
    If a controller injects routes that must survive the restart at a GR
    helper (for example blackholes), consider
@@ -2037,7 +2046,8 @@ running daemon, not the file on disk.
 ### Rollback
 
 A rollback is another compatibility migration, not merely a package command.
-Read the target version's release notes. Extract the old package as above and
+Read the release notes of both versions; the newer one lists the steps and
+limits for going back. Extract the old package as above and
 run its `rustbgpd --check --strict` against the intended rollback config before
 stopping the current daemon. If the old binary rejects the current config,
 restore a version-controlled config known to that release, preflight that exact
@@ -2059,7 +2069,9 @@ the intended rollback config (or `rbgp config status`) and finish a pending conf
 transaction with `rbgp config confirm <id>` or `rbgp config abort <id>`. Do not
 delete a live locator to force the downgrade. Once the transaction is terminal,
 verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
-locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
+locator-free `commit-confirm-journal.json` are absent. Check again after the
+stop. If the locator exists then, start the current release once more so that
+it finishes the undo, then repeat these steps. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
 those commit-confirm v3-only names. Delete both after stopping the daemon:
@@ -2101,6 +2113,8 @@ above, and install the selected older package:
 ```sh
 previous_pkg=/path/to/rustbgpd_W.X.Y_amd64.deb # or the .rpm
 sudo systemctl stop rustbgpd
+# Delete commit-confirm-v3-prior.toml and commit-confirm-v3-metadata.json from
+# runtime_state_dir here, after checking that no locator exists.
 # Preserve and move config-history/ aside here if the target cannot read it.
 sudo apt-get install -y --allow-downgrades "$previous_pkg" # Debian / Ubuntu
 sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma

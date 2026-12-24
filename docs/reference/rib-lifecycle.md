@@ -10,10 +10,9 @@ question about any operation is: how long is the longest single turn, and
 what waits behind it? The answer depends on the shape of the session. This
 page gives it per shape and per stage.
 
-It was written for v0.84.0 and changes on main through November 23, 2026.
-Later changes updated the sections they touched, and the
-[policy](#policy-or-config-change) and [restart](#restart) sections were
-checked again against v0.87.0.
+It was written for v0.84.0. Later changes, through v0.90.0, updated the
+sections they touched; the [policy](#policy-or-config-change) and
+[restart](#restart) sections were last checked in full against v0.87.0.
 rustbgpd is public alpha overall; nothing here is a compatibility promise.
 The [stability guide](stability.md) says which route-server and
 route-reflector surfaces carry the narrow v1 contract and which families
