@@ -3011,11 +3011,20 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
-- **Per family.** The wait is separate for each family, with one exception.
+- **Per family.** The wait is separate for each family, with two exceptions.
   With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
   checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
   also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
-  the IPv6 ones, at the latest until the restart-marker window ends.
+  the IPv6 ones, at the latest until the restart-marker window ends. The
+  second exception is
+  [conditional advertisements](#conditional-advertisements).
+- **Conditional advertisements.** Toward a helper with
+  `conditional_advertisements`, IPv4 and IPv6 unicast End-of-RIB also waits
+  for the neighbors of each condition's family and until the condition has
+  applied, normally `settle_time` later. The helper therefore gets the routes
+  that the condition allows before End-of-RIB. The restart-marker window
+  bounds this wait too: with a `settle_time` that runs past its end, the
+  helper still deletes the routes and gets them again later.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -4865,6 +4874,8 @@ is pending, which suppresses its routes, until its first observation has
 settled (and RFC 4724 selection deferral, when active, has released). With
 `advertise_if = "absent"`, backup routes are therefore announced
 `settle_time` after startup if the primary condition has not arrived.
+After a planned restart, End-of-RIB toward an attached Graceful Restart helper
+[waits for this](#planned-restart-wait-for-returning-neighbors).
 
 **The gate.** For an attached neighbor, each candidate route that reaches
 the export chain is first checked against every attached definition that is

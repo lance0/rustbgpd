@@ -1,0 +1,502 @@
+//! End-of-RIB toward a helper with conditional advertisements attached.
+
+use super::super::conditional_advertisement::absent_if;
+use super::*;
+use crate::{ConditionalAdvertiseIf, ConditionalAdvertisement, ConditionalAdvertisementSet};
+
+/// A second source, which announces the condition.
+const COND: PeerId = peer_v4(Ipv4Addr::new(10, 0, 0, 4));
+const SEC: Duration = Duration::from_secs(1);
+/// The route the helper kept, and the IPv4 condition.
+const KEPT: u8 = 1;
+const CONDITION: u8 = 9;
+
+fn condition(v6: bool) -> Prefix {
+    if v6 {
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            "2001:db8:9::".parse().unwrap(),
+            48,
+        ))
+    } else {
+        prefix(CONDITION)
+    }
+}
+
+/// One definition over all routes, attached to the helper.
+fn attached(
+    when: ConditionalAdvertiseIf,
+    settle: Duration,
+    v6: bool,
+) -> ConditionalAdvertisementSet {
+    let definition = ConditionalAdvertisement {
+        advertise_if: when,
+        condition_prefixes: vec![rustbgpd_policy::sets::PrefixSetEntry::exact(condition(v6))],
+        ..absent_if(settle)
+    };
+    ConditionalAdvertisementSet {
+        attachments: BTreeMap::from([(
+            HELPER.endpoint().unwrap(),
+            vec![Arc::clone(&definition.name)],
+        )]),
+        definitions: vec![definition],
+    }
+}
+
+fn announce_condition(v6: bool) -> RibUpdate {
+    let mut update = routes(COND, 1, &[CONDITION], &[]);
+    if let RibUpdate::RoutesReceived { announced, .. } = &mut update
+        && v6
+    {
+        let mut route = make_v6_route(
+            rustbgpd_wire::Ipv6Prefix::new("2001:db8:9::".parse().unwrap(), 48),
+            "2001:db8::4".parse().unwrap(),
+        );
+        set_peer(&mut route, COND);
+        *announced = vec![route];
+    }
+    update
+}
+
+/// Whether the helper had the kept route when each IPv4 End-of-RIB arrived.
+fn markers(output: &mut Output, sent: &mut bool) -> Vec<bool> {
+    let mut seen = vec![];
+    while let Ok(update) = output.try_recv() {
+        *sent &= !update
+            .unicast_withdrawals()
+            .any(|(p, _)| *p == prefix(KEPT));
+        *sent |= update.announce.iter().any(|r| r.prefix == prefix(KEPT));
+        if update.end_of_rib.contains(&V4) {
+            seen.push(*sent);
+        }
+    }
+    seen
+}
+
+/// The controlled route goes out before End-of-RIB: with the default settle
+/// time, without one, with the condition in the other family, and when the
+/// neighbor with the condition returns after the condition settled as absent.
+#[tokio::test(start_paused = true)]
+async fn controlled_routes_precede_end_of_rib() {
+    use ConditionalAdvertiseIf::{Absent, Present};
+    let mut failed = vec![];
+    for (when, settle, v6, late) in [
+        (Present, 5, false, 0),
+        (Present, 5, false, 10),
+        (Present, 0, false, 10),
+        (Present, 5, true, 0),
+        (Present, 0, true, 0),
+        (Present, 0, true, 10),
+        (Present, 5, true, 10),
+        (Absent, 5, false, 0),
+        (Absent, 5, true, 0),
+    ] {
+        let family = if v6 { V6 } else { V4 };
+        let mut roster = vec![source(X, &[V4])];
+        if when == Present {
+            roster.push(source(COND, &[family]));
+        }
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let actor = tokio::spawn(
+            install(manager, roster)
+                .with_conditional_advertisements(attached(when, settle * SEC, v6))
+                .run(),
+        );
+        let (helper, mut out) = session(HELPER, 1, open(&[V4]));
+        let (x, _x) = session(X, 1, open(&[V4]));
+        for message in helper.into_iter().chain(x) {
+            tx.send(message).await.unwrap();
+        }
+        tx.send(routes(X, 1, &[KEPT], &[])).await.unwrap();
+        tx.send(end_of_rib(X, 1, V4)).await.unwrap();
+        sync(&tx).await;
+        tokio::time::sleep(late * SEC).await;
+        let (cond, _cond) = session(COND, 1, open(&[family]));
+        if when == Present {
+            for message in cond {
+                tx.send(message).await.unwrap();
+            }
+            tx.send(announce_condition(v6)).await.unwrap();
+            tx.send(end_of_rib(COND, 1, family)).await.unwrap();
+        }
+        tokio::time::sleep(settle * SEC + SEC).await;
+        sync(&tx).await;
+        let seen = markers(&mut out, &mut false);
+        if seen != [true] {
+            failed.push((when, settle, v6, late, seen));
+        }
+        drop(tx);
+        actor.await.unwrap();
+    }
+    assert!(
+        failed.is_empty(),
+        "kept route sent before each End-of-RIB: {failed:?}"
+    );
+}
+
+/// Clients that lose nothing at End-of-RIB, or have no definition attached,
+/// do not wait for the settle time. Neither does a cold start, nor a client
+/// with only the private copy that a reload keeps of an old definition.
+#[tokio::test(start_paused = true)]
+async fn other_clients_do_not_wait_for_conditions() {
+    let set = |retiring| {
+        let mut set = attached(ConditionalAdvertiseIf::Present, 5 * SEC, false);
+        set.definitions[0].retiring = retiring;
+        set
+    };
+    let restarting = Open {
+        restarting: true,
+        ..open(&[V4])
+    };
+    let plain = Open {
+        gr: None,
+        ..open(&[V4])
+    };
+    for (restart, peer, client, retiring) in [
+        (true, OTHER, open(&[V4]), false),
+        (true, HELPER, restarting, false),
+        (true, HELPER, plain, false),
+        (false, HELPER, open(&[V4]), false),
+        (true, HELPER, open(&[V4]), true),
+    ] {
+        let start = if restart {
+            planned(vec![source(X, &[V4])])
+        } else {
+            cold()
+        };
+        let mut m = start.with_conditional_advertisements(set(retiring));
+        let mut out = up(&mut m, peer, 1, client);
+        let _x = up(&mut m, X, 1, open(&[V4]));
+        m.handle_update(end_of_rib(X, 1, V4));
+        drain_unicast_release(&mut m);
+        drain_resync_ticks(&mut m);
+        assert_eq!(eors(&mut m, &mut out), [V4], "{peer}");
+    }
+}
+
+/// A settle time that outlasts the restart window does not hold End-of-RIB
+/// longer, and removing the definition ends the wait at once.
+#[tokio::test(start_paused = true)]
+async fn the_restart_window_or_a_reload_ends_the_wait_for_conditions() {
+    for reload in [false, true] {
+        let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(attached(
+            ConditionalAdvertiseIf::Present,
+            600 * SEC,
+            false,
+        ));
+        let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+        let _x = up(&mut m, X, 1, open(&[V4]));
+        m.handle_update(end_of_rib(X, 1, V4));
+        drain_unicast_release(&mut m);
+        drain_resync_ticks(&mut m);
+        after(&mut m, MARKER.checked_sub(MS).unwrap()).await;
+        assert_eq!(eors(&mut m, &mut out), []);
+        if reload {
+            let _ = m.handle_install_conditional_advertisements(
+                ConditionalAdvertisementSet::default(),
+                &[],
+            );
+            drain_resync_ticks(&mut m);
+        } else {
+            after(&mut m, MS).await;
+        }
+        assert_eq!(eors(&mut m, &mut out), [V4], "reload={reload}");
+    }
+}
+
+/// The running actor wakes at the end of the restart window, also with no
+/// other deadline left.
+#[tokio::test(start_paused = true)]
+async fn the_actor_wakes_at_the_end_of_the_window_for_conditions() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let set = attached(ConditionalAdvertiseIf::Present, 600 * SEC, false);
+    let actor = tokio::spawn(
+        install(manager, vec![source(X, &[V4])])
+            .with_conditional_advertisements(set)
+            .run(),
+    );
+    let (helper, mut out) = session(HELPER, 1, open(&[V4]));
+    let (x, _x) = session(X, 1, open(&[V4]));
+    for message in helper.into_iter().chain(x) {
+        tx.send(message).await.unwrap();
+    }
+    tx.send(end_of_rib(X, 1, V4)).await.unwrap();
+    sync(&tx).await;
+    assert_eq!(markers(&mut out, &mut false), [] as [bool; 0]);
+    // No message follows: only the timer can wake the actor.
+    let limit = MARKER + SEC;
+    let update = tokio::time::timeout(limit, out.recv()).await;
+    assert_eq!(update.unwrap().unwrap().end_of_rib, [V4]);
+    drop(tx);
+    actor.await.unwrap();
+}
+
+/// A reload with a definition that reads a data set the same reload publishes:
+/// End-of-RIB waits until the condition is looked up in the new data.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_publishes_the_data_of_a_condition_holds_end_of_rib() {
+    use super::super::conditional_advertisement_export::{data, dataset_chain};
+    use rustbgpd_policy::datasets::{DatasetHandle, DatasetKind};
+
+    // The second rule cannot be computed: the condition stays unknown, and
+    // there is nothing to wait for.
+    for (rule, expected) in [
+        (" { accept } reject", true),
+        (" { set med route.origin-as } reject", false),
+    ] {
+        let handle = Arc::new(DatasetHandle::new(
+            "upstreams",
+            DatasetKind::Prefix,
+            data(None),
+        ));
+        let mut m = planned(vec![source(X, &[V4])]);
+        let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+        let _x = up(&mut m, X, 1, open(&[V4]));
+        feed(&mut m, X, 1, &[KEPT, CONDITION], &[]);
+        let mut set = attached(ConditionalAdvertiseIf::Present, 5 * SEC, false);
+        set.definitions[0].condition_policy = Some(dataset_chain("upstreams", &handle, rule));
+        let swapping = ["upstreams".to_string()];
+        let _ = m.handle_install_conditional_advertisements(set, &swapping);
+        m.handle_update(end_of_rib(X, 1, V4));
+        drain_unicast_release(&mut m);
+        drain_resync_ticks(&mut m);
+        tick(&mut m);
+        let mut routed = false;
+        assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+        handle.refresh(data(Some(Ipv4Prefix::new(
+            Ipv4Addr::new(203, 0, CONDITION, 0),
+            24,
+        ))));
+        m.handle_reobserve_conditional_advertisement_datasets(&swapping, &[]);
+        drain_resync_ticks(&mut m);
+        tick(&mut m);
+        assert_eq!(markers(&mut out, &mut routed), [expected], "{rule}");
+    }
+}
+
+/// An injected blackhole deleted while the helper was away is withdrawn from it
+/// although only the settle time still holds End-of-RIB.
+#[tokio::test(start_paused = true)]
+async fn deleted_blackhole_leaves_a_returning_helper_while_conditions_settle() {
+    let mut set = attached(ConditionalAdvertiseIf::Absent, Duration::ZERO, false);
+    // Settled and advertising: the helper gets the injected route.
+    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(set.clone());
+    let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    let mut injected = make_route(
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, KEPT, 0), 24),
+        Ipv4Addr::new(10, 0, 0, 1),
+    );
+    injected.peer = PeerId::LOCAL;
+    injected.origin_type = crate::route::RouteOrigin::Local;
+    // Of the unicast routes, only blackholes are withdrawn during a hold.
+    AttrSet::edit(&mut injected.attributes, |attributes| {
+        attributes.push(rustbgpd_wire::PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_BLACKHOLE,
+        ]));
+    });
+    let (reply, _rx) = oneshot::channel();
+    m.handle_inject_route(injected, reply);
+    m.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut m);
+    drain_resync_ticks(&mut m);
+    tick(&mut m);
+    let mut routed = false;
+    assert_eq!(markers(&mut out, &mut routed), [true]);
+    m.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: HELPER,
+        session_id: 1,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![V4],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    drain_source_departure(&mut m);
+    let (reply, _rx) = oneshot::channel();
+    m.handle_withdraw_injected(prefix(KEPT), 0, false, "", false, reply);
+    // The condition appears, so its settle timer runs when the helper is back.
+    set.definitions[0].settle_time = 60 * SEC;
+    let _ = m.handle_install_conditional_advertisements(set, &[]);
+    feed(&mut m, X, 1, &[CONDITION], &[]);
+    let mut out = up(&mut m, HELPER, 2, open(&[V4]));
+    drain_resync_ticks(&mut m);
+    tick(&mut m);
+    let (mut withdrawn, mut marked) = (false, false);
+    while let Ok(update) = out.try_recv() {
+        withdrawn |= update
+            .unicast_withdrawals()
+            .any(|(p, _)| *p == prefix(KEPT));
+        marked |= update.end_of_rib.contains(&V4);
+    }
+    assert!(!marked, "the settle timer holds End-of-RIB");
+    assert!(withdrawn, "the deleted route stays at the helper");
+}
+
+/// Random returns, flaps, condition changes and reloads in the running actor.
+/// Each helper session gets one End-of-RIB by the end of the window. While
+/// the window is open, it is not sent without the kept route if that route
+/// was there and allowed throughout the step.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one loop draws, applies and checks each step"
+)]
+#[tokio::test(start_paused = true)]
+async fn random_histories_send_allowed_routes_before_end_of_rib() {
+    let (mut early, mut waited) = (0, 0);
+    for seed in 1..=300_u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % n
+        };
+        let v6 = roll(2) == 0;
+        let family = if v6 { V6 } else { V4 };
+        let random_set = |roll: &mut dyn FnMut(u64) -> u64| {
+            let when = if roll(2) == 0 {
+                ConditionalAdvertiseIf::Present
+            } else {
+                ConditionalAdvertiseIf::Absent
+            };
+            (
+                when,
+                attached(
+                    when,
+                    [0, 2, 5, 20][usize::try_from(roll(4)).unwrap()] * SEC,
+                    v6,
+                ),
+            )
+        };
+        let (when, set) = random_set(&mut roll);
+        let mut when = Some(when);
+        let start = Instant::now();
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let roster = vec![source(X, &[V4]), source(COND, &[family])];
+        let manager = install(manager, roster).with_conditional_advertisements(set);
+        let actor = tokio::spawn(manager.run());
+        // Per neighbor: its session, its output, and whether it has routes.
+        let mut sessions: BTreeMap<PeerId, (u64, Output, bool)> = BTreeMap::new();
+        let mut helper: Option<(u64, Output, bool, usize)> = None;
+        for step in 1..=40_u64 {
+            let allowed = |sessions: &BTreeMap<PeerId, (u64, Output, bool)>,
+                           when: Option<ConditionalAdvertiseIf>| {
+                let has = |peer| sessions.get(&peer).is_some_and(|session| session.2);
+                has(X) && when.is_none_or(|w| (w == ConditionalAdvertiseIf::Present) == has(COND))
+            };
+            let before = allowed(&sessions, when);
+            let peer = if roll(2) == 0 { X } else { COND };
+            let table = if peer == X { V4 } else { family };
+            match (roll(9), sessions.contains_key(&peer)) {
+                (0..=2, false) => {
+                    let (messages, output) = session(peer, step, open(&[table]));
+                    for message in messages {
+                        tx.send(message).await.unwrap();
+                    }
+                    sessions.insert(peer, (step, output, false));
+                }
+                (0..=2, true) => {
+                    let state = sessions.get_mut(&peer).unwrap();
+                    state.2 = roll(4) != 0;
+                    let mut update = if peer == X {
+                        routes(X, state.0, &[KEPT], &[])
+                    } else {
+                        announce_condition(v6)
+                    };
+                    if let RibUpdate::RoutesReceived {
+                        announced,
+                        withdrawn,
+                        session_id,
+                        ..
+                    } = &mut update
+                    {
+                        *session_id = state.0;
+                        if !state.2 {
+                            *withdrawn = announced.drain(..).map(|r| (r.prefix, 0)).collect();
+                        }
+                    }
+                    tx.send(update).await.unwrap();
+                }
+                (3 | 4, true) => {
+                    let id = sessions[&peer].0;
+                    tx.send(end_of_rib(peer, id, table)).await.unwrap();
+                }
+                (5, true) if roll(2) == 0 => {
+                    let (session_id, ..) = sessions.remove(&peer).unwrap();
+                    tx.send(RibUpdate::PeerDown { peer, session_id })
+                        .await
+                        .unwrap();
+                }
+                (6, _) if roll(3) == 0 => {
+                    let set = if roll(3) == 0 {
+                        when = None;
+                        ConditionalAdvertisementSet::default()
+                    } else {
+                        let (next, set) = random_set(&mut roll);
+                        when = Some(next);
+                        set
+                    };
+                    let (reply, done) = oneshot::channel();
+                    tx.send(RibUpdate::InstallConditionalAdvertisements {
+                        set,
+                        prior_gates: BTreeMap::new(),
+                        swapping_datasets: vec![],
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                    let _ = done.await.unwrap();
+                }
+                (7, _) => {
+                    if let Some((session_id, _, _, marked)) = helper.take() {
+                        assert!(marked <= 1, "seed {seed}: two markers");
+                        let down = RibUpdate::PeerDown {
+                            peer: HELPER,
+                            session_id,
+                        };
+                        tx.send(down).await.unwrap();
+                    } else {
+                        let (messages, output) = session(HELPER, step, open(&[V4]));
+                        for message in messages {
+                            tx.send(message).await.unwrap();
+                        }
+                        helper = Some((step, output, false, 0));
+                    }
+                }
+                _ => tokio::time::sleep(Duration::from_millis(roll(7) * 1000 + 50)).await,
+            }
+            sync(&tx).await;
+            tokio::time::sleep(50 * MS).await;
+            let after = allowed(&sessions, when);
+            for (_, output, _) in sessions.values_mut() {
+                while output.try_recv().is_ok() {}
+            }
+            let open = start.elapsed() < MARKER;
+            if let Some((_, output, sent, marked)) = &mut helper {
+                for with_route in markers(output, sent) {
+                    *marked += 1;
+                    waited += usize::from(open);
+                    if open && before && after && !with_route {
+                        early += 1;
+                        eprintln!("seed {seed} step {step}: End-of-RIB without the route");
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(MARKER + SEC).await;
+        sync(&tx).await;
+        if let Some((_, output, sent, marked)) = &mut helper {
+            *marked += markers(output, sent).len();
+            assert_eq!(*marked, 1, "seed {seed}: End-of-RIB count");
+        }
+        drop(tx);
+        actor.await.unwrap();
+    }
+    assert_eq!(early, 0);
+    assert!(waited > 100, "{waited}");
+}

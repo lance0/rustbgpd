@@ -850,6 +850,7 @@ impl RibManager {
             state.immediate = self.validation_walk.is_some();
             Self::apply_observation(&self.metrics, &mut state, out);
         }
+        self.offer_markers_behind_conditions();
         self.publish_conditional_metrics(&state);
         self.conditional_advertisements
             .definitions
@@ -999,7 +1000,7 @@ impl RibManager {
 
     /// Record a recomputed observation; a changed one restarts the debounce.
     fn settle_observation(
-        &self,
+        &mut self,
         state: &mut DefinitionState,
         observed: ConditionObservation,
         now: Instant,
@@ -1014,6 +1015,7 @@ impl RibManager {
             {
                 self.arm_or_apply(state, now, out);
             }
+            self.offer_markers_behind_conditions();
             self.publish_conditional_metrics(state);
         }
     }
@@ -1521,6 +1523,68 @@ impl RibManager {
     /// Whether `peer` has any conditional advertisement attached.
     pub(super) fn peer_has_conditional_advertisements(&self, peer: PeerId) -> bool {
         self.attached_names(peer).is_some()
+    }
+
+    /// Whether a condition can hold End-of-RIB toward anyone: only during a
+    /// planned restart's window.
+    pub(super) fn condition_window_open(&self) -> bool {
+        self.planned_restart_deadline.is_some()
+            && !self.conditional_advertisements.attachments.is_empty()
+    }
+
+    /// Whether a condition can hold `family`'s End-of-RIB toward `peer`,
+    /// connected or not.
+    pub(super) fn conditions_may_hold(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.condition_window_open()
+            && super::eor_hold::UNICAST.contains(&family)
+            && self.peer_has_conditional_advertisements(peer)
+    }
+
+    /// The definitions that decide which `family` routes a helper is sent
+    /// ahead of End-of-RIB. A retiring copy is never observed, so it holds
+    /// nothing back for its own sake.
+    fn restart_conditions(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> impl Iterator<Item = &DefinitionState> {
+        let holds = self.conditions_may_hold(peer, family) && self.peer_holds_stale_for_eor(peer);
+        self.attached_names(peer)
+            .filter(|_| holds)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.conditional_advertisements.definitions.get(name))
+    }
+
+    /// The families of the conditions behind `family`'s End-of-RIB toward
+    /// `peer`: an observation is final only once their tables are in.
+    pub(super) fn condition_families(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> impl Iterator<Item = (Afi, Safi)> {
+        self.restart_conditions(peer, family)
+            .flat_map(|state| &state.definition.condition_prefixes)
+            .map(|entry| prefix_family(&entry.prefix))
+    }
+
+    /// Whether a condition behind `family`'s End-of-RIB toward `peer` has
+    /// still to be applied, normally because its settle time runs, or to be
+    /// observed once a data set is published. An `unknown` one has nothing
+    /// to apply.
+    pub(super) fn conditions_unsettled(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.restart_conditions(peer, family).any(|state| {
+            state.held || Self::target(state).is_some_and(|target| target != state.applied)
+        })
+    }
+
+    /// A condition was observed anew, which may leave nothing to apply: offer
+    /// the markers that may have waited for it. One that is still held stays
+    /// owed. A changed gate needs no offer: its resync carries the markers.
+    fn offer_markers_behind_conditions(&mut self) {
+        if self.condition_window_open() {
+            self.eor.queue_released_markers(&super::eor_hold::UNICAST);
+        }
     }
 
     /// The `advertise_policy` of every installed definition attached to

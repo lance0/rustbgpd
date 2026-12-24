@@ -1267,9 +1267,9 @@ pub struct RibManager {
     /// restart; `None` once nobody is awaited.
     eor_sources: Option<eor_sources::EorSources>,
     /// Absolute end of the planned-restart window (`None` on cold starts and
-    /// once expired). Bounds [`eor_hold::EorHold::FlowSpecValidation`] so
-    /// continuous unicast churn cannot delay `FlowSpec` End-of-RIB past the
-    /// restart window.
+    /// once expired). Bounds [`eor_hold::EorHold::RestartInputs`] so that
+    /// neither continuous unicast churn nor a long settle time can delay
+    /// End-of-RIB past the restart window.
     planned_restart_deadline: Option<tokio::time::Instant>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
@@ -4559,7 +4559,7 @@ impl RibManager {
     }
 
     /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
-    /// window, a route-source limit, or the planned-restart validation cap.
+    /// window, a route-source limit, or the end of the planned-restart window.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
@@ -4567,7 +4567,7 @@ impl RibManager {
             self.next_eor_grace_deadline(),
             self.next_eor_source_deadline(),
             self.planned_restart_deadline
-                .filter(|_| self.flowspec_validation_enabled()),
+                .filter(|_| self.flowspec_validation_enabled() || self.condition_window_open()),
         ]
         .into_iter()
         .flatten()
@@ -4589,12 +4589,10 @@ impl RibManager {
             .planned_restart_deadline
             .is_some_and(|deadline| deadline <= due)
         {
+            let followers = self.eor_followers(&eor_hold::UNICAST);
             self.planned_restart_deadline = None;
-            if self.flowspec_validation_enabled() {
-                self.eor.queue_released_markers(&[
-                    (Afi::Ipv4, Safi::FlowSpec),
-                    (Afi::Ipv6, Safi::FlowSpec),
-                ]);
+            if !followers.is_empty() {
+                self.eor.queue_released_markers(&followers);
                 self.schedule_release_helper_retirement();
             }
         }

@@ -434,6 +434,17 @@ resolved.
   the [30-second wait](configuration.md#planned-restart-wait-for-returning-neighbors)
   was affected most. End-of-RIB now follows the routes, or goes out 60 seconds
   after the session comes up if no ROUTE-REFRESH arrives.
+- **After a planned restart, a helper with conditional advertisements could
+  lose the routes they control (affected: v0.90.0 and older).** A condition
+  applies `settle_time` after its first observation, 5 seconds by default.
+  Until then its routes are held back, but End-of-RIB was not. The helper then
+  deleted the routes it had kept, and got them again seconds later. With
+  `settle_time = 0` this happened when the neighbor that announces the
+  condition returned late. End-of-RIB toward such a helper now waits for the
+  condition, at most until the
+  [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
+  ends. In older versions, `settle_time = 0` helps if the condition is in the
+  same family and its neighbor is back with the others.
 
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
