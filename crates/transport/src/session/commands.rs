@@ -2279,6 +2279,11 @@ impl PeerSession {
                 let stops =
                     limits.is_some_and(|limits| self.install_import_limits(*limits, changes_chain));
                 if changes_chain && self.fsm.state() == SessionState::Established {
+                    if self.holds_import_limits() && self.validation_retention.is_none() {
+                        // The new chain reads no table, and the kept routes
+                        // went before their turn: the peer sends them again.
+                        self.allow_import_replay_excess();
+                    }
                     self.hold_limits_for_queued_replay();
                 }
                 if limited {

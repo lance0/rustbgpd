@@ -5113,3 +5113,138 @@ async fn a_request_for_a_table_costs_nothing_without_a_limit_that_can_close() {
     f.replay(V4).await.unwrap();
     assert!(f.session.revalidation_pending(), "path limit");
 }
+
+/// VRPs that make `route` Invalid.
+fn refusing(route: Prefix) -> ValidationSnapshot {
+    let (prefix, prefix_len) = match route {
+        Prefix::V4(p) => (IpAddr::V4(p.addr), p.len),
+        Prefix::V6(p) => (IpAddr::V6(p.addr), p.len),
+    };
+    vrps(vec![VrpEntry {
+        prefix,
+        prefix_len,
+        max_len: prefix_len,
+        origin_asn: HOLDER,
+    }])
+}
+
+fn plain(route: Prefix) -> UpdateMessage {
+    model_announce((route, 0), Announcement::default(), false)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    Family,
+    Aggregate,
+    /// Of the family, with one on received prefixes.
+    Received,
+}
+
+/// A limit of one, and a new table that swaps which of two routes is Invalid.
+/// The one that is Valid now comes while the other waits for its evaluation,
+/// so both are accepted.
+async fn swapping(routes: [Prefix; 2], limit: Limit, retain: bool, enhanced: bool) -> Fixture {
+    let mut f = fixture_with(refusing(routes[0]), deny_invalid(true), |config| {
+        config.retain_pre_policy = retain;
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        if matches!(limit, Limit::Aggregate) {
+            config.max_prefixes = Some(1);
+        } else {
+            config.max_prefixes_ipv4 = Some(1);
+            config.max_prefixes_ipv6 = Some(1);
+        }
+        if matches!(limit, Limit::Received) {
+            config.max_prefixes_received_ipv4 = Some(2);
+            config.max_prefixes_received_ipv6 = Some(2);
+        }
+    })
+    .await;
+    negotiate(&mut f.session, enhanced, false);
+    for route in routes {
+        f.session.process_update(plain(route)).await;
+    }
+    assert_eq!(f.session.known_prefix_count(), 1);
+    let table = refusing(routes[1]);
+    let delta = leading_to(&table, ValidationDelta::Rpki(None));
+    f.validation.send_replace(table);
+    f.session.revalidate_import(&delta);
+    f.session.process_update(plain(routes[0])).await;
+    assert_eq!(f.session.known_prefix_count(), 2);
+    f
+}
+
+/// Then a policy comes that reads no table, so what is kept for one goes. It
+/// may be taken back. One route fits the limit in the end, and until the peer
+/// has sent its routes again both may stay.
+#[tokio::test]
+async fn a_policy_that_reads_no_table_during_a_replay_keeps_the_session() {
+    let cases = [Limit::Family, Limit::Aggregate, Limit::Received]
+        .map(|limit| [0, 1].map(|family| (0..32).map(move |bits: u32| (limit, family, bits))));
+    for (limit, family, bits) in cases.into_iter().flatten().flatten() {
+        let [retain, enhanced, undone, with_limits, turn] =
+            [0, 1, 2, 3, 4].map(|b| bits >> b & 1 == 1);
+        let case = format!(
+            "{limit:?}, family {family}, retain {retain}, enhanced {enhanced}, undone {undone}, \
+             with limits {with_limits}, turn {turn}"
+        );
+        let routes = [0, 1].map(|index| model_prefix(family, index));
+        let mut f = swapping(routes, limit, retain, enhanced).await;
+        let mut installs = vec![(deny(&[routes[1]]), ImportPolicyInstall::Change)];
+        if undone {
+            installs.push((deny_invalid(true), ImportPolicyInstall::Restore));
+        }
+        for (chain, install) in installs {
+            let limits = with_limits.then(|| Box::new(ImportLimits::from(&f.session.config)));
+            let (reply, answer) = oneshot::channel();
+            let _ = f
+                .session
+                .handle_command(PeerCommand::UpdateImportPolicy {
+                    policy: Some(Box::new(chain)),
+                    limits,
+                    install,
+                    reply,
+                })
+                .await;
+            answer.await.unwrap().unwrap();
+            if turn {
+                // Before the peer is asked.
+                f.session.settle_import_replay().await;
+            }
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        f.finish().await;
+        let (afi, safi) = [V4, V6][family];
+        f.session.begin_refresh_accounting(afi, safi);
+        for route in routes {
+            f.session.process_update(plain(route)).await;
+        }
+        f.session.end_refresh_accounting(afi, safi);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        assert_eq!(f.session.known_prefix_count(), 1, "{case}");
+        assert!(deadline(&f.session).is_none(), "{case}");
+        let leak = plain(model_prefix(family, 2));
+        f.session.process_update(leak).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}: a leak");
+    }
+}
+
+/// Such a session still closes over a third route, or if the peer has not
+/// answered at the deadline of the replay.
+#[tokio::test]
+async fn a_policy_that_reads_no_table_does_not_hide_a_leak_or_move_the_deadline() {
+    for leak in [false, true] {
+        let mut f = swapping([v4(ONE), v4(TWO)], Limit::Family, false, true).await;
+        let end = deadline(&f.session).unwrap();
+        f.install(deny(&[v4(TWO)])).await.unwrap();
+        f.finish().await;
+        assert_eq!(deadline(&f.session), Some(end), "leak {leak}");
+        if leak {
+            f.announce(THREE).await;
+        } else {
+            f.session.expire_import_allowance().await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "leak {leak}");
+    }
+}

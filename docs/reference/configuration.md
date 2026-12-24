@@ -4520,9 +4520,12 @@ Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
 as they do under
 [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy): a change that
 swaps which routes are accepted does not close the session, but a result above
-a limit does. Under `"block"`, a route that a limit withholds is not kept. It
-comes back with the route refresh that is requested when the limit has room, or
-when the peer announces it again.
+a limit does. A new import policy that uses neither RPKI nor ASPA ends the work
+and drops the kept routes, unless `retain_pre_policy` is on. Routes above a limit
+at that point may stay until the peer has sent its routes again, for what is left
+of the five minutes. Under `"block"`, a route that a limit withholds is not kept.
+It comes back with the route refresh that is requested when the limit has room,
+or when the peer announces it again.
 
 After a Cache Reset, rustbgpd requests a full table. If the merged data
 stays the same, rustbgpd skips re-evaluation. With a previous table for
