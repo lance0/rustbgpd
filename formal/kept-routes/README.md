@@ -15,9 +15,6 @@ of them between any two pages.
 One page holds one route. The model compares the neighbor's current routes,
 the kept routes and the accepted routes, each with the policy that made it.
 
-No RFC defines this. The rules are the documented behavior of
-[`retain_pre_policy`](../../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).
-
 ## Shapes
 
 | Shape | What it varies |
@@ -116,6 +113,22 @@ A limit with `"shutdown"`:
 The script also requires that each unusual state is reached, such as an
 overflow during a walk, a failed change that is rolled back, or a deadline that
 passes during a replay. `Goals` in the model lists them.
+
+## Where the rules come from
+
+RFC 9324 §§4 and 5 are the source for keeping the received routes and evaluating
+them again after an RPKI change. The policy and ASPA cases, the limits and the
+fallbacks are ours. "Our own documentation" is that of
+[`retain_pre_policy`](../../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy)
+and [`local_revalidation`](../../docs/reference/configuration.md#local-re-evaluation-rfc-9324).
+
+| Rule | Source |
+|---|---|
+| `NoneBack` | RFC 4271 §3.1 for a withdrawn route, RFC 7313 §4 for one that a refresh does not bring again |
+| `Exact` | RFC 9324 §§4 and 5 for an RPKI change, our own documentation only for a policy or ASPA change |
+| `WholeIsWhole`, `ShortIsShort`, `RestartCurrent`, `SettingApplied`, `Bounded` | Our own documentation only |
+| `FreeSlot`, `FairStop`, `NoOrderStop`, `NoEarlyStop`, `Within`, `LimitMet`, `OneDeadline`, `HoldEnds`, `Ends`, `Expires` | Our own documentation only. The deadline is five minutes there |
+| `DataApplied`, `ShortQueue`, `NoDouble`, `Reaches`, `EpisodeRight` | Internal consistency; no outside source |
 
 ## Controls
 

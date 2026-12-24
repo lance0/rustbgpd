@@ -6,7 +6,7 @@ Use [elan](https://github.com/leanprover/elan), Bash, GNU coreutils, awk and the
 
 ## Model
 
-The question is which client of a route server receives a route, with how many prepends, and which communities are left on it. The spec is written from the [route-server cookbook](../../docs/cookbook/route-server.md#member-set-control-communities), not from the Rust code. `RS` is the route server's AS number and `PEER` the client's:
+The question is which client of a route server receives a route, with how many prepends, and which communities are left on it. `RS` is the route server's AS number and `PEER` the client's:
 
 | Request | Standard | Large |
 |---|---|---|
@@ -19,6 +19,10 @@ The question is which client of a route server receives a route, with how many p
 A "do not announce" for the client always suppresses. Otherwise "announce to no one" suppresses, unless an "announce to" names the client. Otherwise the client receives the route. The largest prepend count for the client applies, or without one the largest count for everybody.
 
 A standard community has two halves of 16 bits, and AS numbers are compared whole. A form exists when the AS numbers inside it fit: with a 4-byte route server, `0:PEER` still works for a 2-byte client. `rs-config-render` uses the same rule. The changed rule `standard-needs-2-byte-route-server` drops every standard form there, and the replay must reject it.
+
+## Where the rules come from
+
+All rules come only from our own documentation, the [route-server cookbook](../../docs/cookbook/route-server.md#member-set-control-communities). The spec is written from it, not from the Rust code. No RFC defines this matrix. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-7947-232--rfc-8195--route-server-control-communities) say how it relates to RFC 7947 and RFC 8195.
 
 ## Proofs
 

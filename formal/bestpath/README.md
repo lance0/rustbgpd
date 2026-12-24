@@ -29,6 +29,23 @@ Ordinary graceful-restart stale state leaves the route in the normal tier, so it
 
 No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route that carries SRv6 service SIDs but no usable one is removed before the comparison.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| Least preferred | [RFC 9494](https://www.rfc-editor.org/rfc/rfc9494) §4.3 and §4.4. For the rank of an ordinary GR-stale route: §4.2, by which Graceful Restart does not affect route preference |
+| RPKI | Our own documentation only: [design](../../docs/explanation/design.md). RFC 6811 §5 leaves the use of the validation state to local policy |
+| ASPA | draft-ietf-sidrops-aspa-verification-34 §5.7 for the equal rank of Valid and Unknown. The draft recommends that an Invalid route is not eligible at all. Ranking it last instead is our own choice: [ADR-0148](../../docs/adr/0148-aspa-preference-parity.md) |
+| `LOCAL_PREF` | [RFC 4271](https://www.rfc-editor.org/rfc/rfc4271) §9.1.1 and §9.1.2. The default of 100 is only in our own documentation |
+| `AS_PATH`, `ORIGIN` | RFC 4271 §9.1.2.2 a and b. The values for an absent attribute are our own choice |
+| MED | RFC 4271 §9.1.2.2 c, but only between routes from one neighboring AS. Comparing it between all routes is our own choice: [design](../../docs/explanation/design.md) |
+| Session type | RFC 4271 §9.1.2.2 d. Local routes together with iBGP: our own documentation only |
+| Interior cost | RFC 4271 §9.1.2.2 e, and RFC 9107 for the cost from `orr_vantage`. All other clients skip the step, which is our own choice |
+| Identifier, `CLUSTER_LIST` | RFC 4271 §9.1.2.2 f and [RFC 4456](https://www.rfc-editor.org/rfc/rfc4456) §9. Local routes first: our own [RFC notes](../../docs/reference/rfc-notes.md#9122--decision-process-tie-breaking) only |
+| Endpoint | RFC 4271 §9.1.2.2 g for the lower address. IPv4 before IPv6, and the interface name: our own documentation only |
+| Path identifier, handle | Our own documentation only: [design](../../docs/explanation/design.md) |
+| One order for all routes, whatever arrives first | Internal consistency; no outside source |
+
 ## Proofs
 
 [Proofs.lean](BestPath/Proofs.lean) uses no `sorry` and only Lean's standard axioms (`propext`, `Classical.choice`, `Quot.sound`), which the recipe checks:
