@@ -261,18 +261,18 @@ GrTimer ==
                          Kept(t, f, "llgr") # Kept(s, f, "llgr"))>>,
                    <<"bound", \E f \in Fam : Kept(t, f, "gr") # {}>>})
 
-\* Any set of LLSTs can be due together. With no session to finish the
-\* replay, the original LLST ends the family's GR wait too.
+\* Any set of LLSTs can be due together. Every stale path of these families
+\* ends, also one that an earlier session sent before it dropped (GR-stale).
+\* With no session to finish the replay, their GR wait ends too.
 Llst(due) ==
     /\ due # {} /\ due \subseteq s.llst
-    /\ LET ended == IF s.up THEN {} ELSE due
-           waiting == s.grw \ ended
+    /\ LET waiting == IF s.up THEN s.grw ELSE s.grw \ due
            a == IF s.grw = Absent THEN s
                 ELSE IF waiting = {} THEN EndGrWait(s) ELSE [s EXCEPT !.grw = waiting]
-           t == FinishExpiry(SweepLlgr(a, due, ended, s.up))
+           t == FinishExpiry(SweepLlgr(a, due, due, s.up))
        IN Step("Llst", t, {<<"lost", Lost(s, t, Fam)>>,
-                   <<"bound", \E f \in due : \/ Kept(t, f, "llgr") # {}
-                                             \/ ~s.up /\ Kept(t, f, "gr") # {}>>})
+                   <<"bound", \E f \in due :
+                      Kept(t, f, "gr") \cup Kept(t, f, "llgr") # {}>>})
 
 Next == \/ \E o \in Opens : PeerUp(o)
         \/ \E o \in Opens : ReplacingPeerUp(o)
