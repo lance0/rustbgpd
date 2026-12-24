@@ -1048,3 +1048,170 @@ async fn undone_reload_keeps_a_session_busy_for_700_ms_established() {
         d.rib_task.abort();
     }
 }
+
+/// BFD fails while the session's queue is full, so its stop waits for a
+/// retry. An undone reload that had disabled the neighbor must still end it.
+#[tokio::test]
+async fn undone_reload_keeps_the_stop_that_bfd_still_owes_a_busy_session() {
+    let mut ended = Vec::new();
+    for strict in [false, true] {
+        for reload in [false, true] {
+            let mut d = dialing_with_restart(1).await;
+            let (desired, _view) = watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
+            let (_, states) = crate::bfd_runtime::state_change_channel();
+            let params = crate::peer_manager::tests::bfd::bfd_params(SOURCE, strict);
+            d.mgr = d
+                .mgr
+                .with_bfd_coupling(desired, states, HashMap::from([(SOURCE, params)]));
+            bfd_up(&mut d.mgr).await;
+            let slots = d
+                .commands
+                .reserve_many(d.commands.max_capacity())
+                .await
+                .unwrap();
+            let revision = d.mgr.bfd_coupling.as_ref().unwrap().configured[&SOURCE].revision;
+            let ack = crate::bfd_runtime::BfdStateChange {
+                revision,
+                ..crate::peer_manager::tests::bfd::down_ack(SOURCE)
+            };
+            let failure = crate::bfd_runtime::BfdStateChange {
+                previous: Some(rustbgpd_bfd::SessionState::Up),
+                diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
+                ..ack.clone()
+            };
+            d.mgr.handle_bfd_state_change(failure).await;
+            assert!(d.mgr.bfd_retry_deadline().is_some(), "the stop waits");
+            if reload {
+                d.mgr.inject_hot_update_refusals.insert(key(LAST));
+                undone_reload(&mut d.mgr, |next| {
+                    next.neighbors.all_mut().last().unwrap().description = Some("edited".into());
+                })
+                .await;
+                assert!(d.mgr.peers[&key(SOURCE)].enabled);
+            }
+            // The unchanged BFD session reports its level again.
+            d.mgr.handle_bfd_state_change(ack).await;
+            assert!(d.mgr.bfd_withholding(&SOURCE));
+            drop(slots);
+            d.mgr.retry_bfd_commands(None);
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let info = d.mgr.get_peer_info(&key(SOURCE)).await.unwrap();
+            ended.push((strict, reload, info.state != SessionState::Established));
+            d.rib_task.abort();
+        }
+    }
+    assert_eq!(
+        ended,
+        [
+            (false, false, true),
+            (false, true, true),
+            (true, false, true),
+            (true, true, true)
+        ],
+        "strict, undone reload, session ended"
+    );
+}
+
+/// The link goes down while a reload has the neighbor opted out of fast
+/// external failover, or disabled with its stop still waiting. The reload
+/// fails later, and undoing it must end the session.
+#[tokio::test]
+async fn a_link_down_during_an_undone_reload_ends_the_session() {
+    use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
+    use crate::peer_manager::generation::ReloadGenerationOutcome;
+    use crate::peer_manager::tests::link_failover::loopback_links;
+    use rustbgpd_transport::PeerCommand;
+    let mut missed = Vec::new();
+    for mode in ["control", "opt-out", "disable"] {
+        let mut config = static_config(90);
+        for ip in [REMOVED, LAST] {
+            let mut neighbor = static_config(90).neighbors[0].clone();
+            neighbor.address = ip.to_string();
+            config.neighbors.push(neighbor);
+        }
+        let (links, rx) = watch::channel(Arc::new(loopback_links(true, true)));
+        let (mgr, _, task) = manager_with_rib_for(config.clone());
+        let mut mgr = mgr.with_link_failover(rx);
+        let listener = tokio::net::TcpListener::bind((SOURCE, 0)).await.unwrap();
+        let (commands, _) = insert_dialing_source_with_retry(&mut mgr, &listener, 1);
+        commands.send(PeerCommand::Start).await.unwrap();
+        let _socket = dialed_handshake(&listener).await;
+        await_dialed_established(&commands).await;
+        let id = mgr.peers[&key(SOURCE)].session_id();
+        let (held, mut received) = mpsc::channel(16);
+        let handle = PeerHandle::from_parts(held, tokio::spawn(std::future::pending()));
+        insert_test_managed_peer(&mut mgr, REMOVED, handle, false);
+        let _ = install_reset_recording_peer_at(&mut mgr, &key(LAST), true, 0, None);
+        mgr.inject_hot_update_refusals.insert(key(LAST));
+        let mut next = config.clone();
+        let mut neighbors = next.neighbors.all_mut();
+        let first = neighbors.next().unwrap();
+        match mode {
+            "control" => first.description = Some("control".into()),
+            "opt-out" => first.fast_external_failover = Some(false),
+            _ => first.admin_down = Some(true),
+        }
+        neighbors.next().unwrap().max_prefixes = Some(500);
+        neighbors.next().unwrap().description = Some("last".into());
+        drop(neighbors);
+        let actions = plan_reload_peer_actions(&config, &next).unwrap();
+        let room = commands.max_capacity();
+        let slots = if mode == "disable" {
+            Some(commands.reserve_many(room).await.unwrap())
+        } else {
+            None
+        };
+        let mut apply = Box::pin(mgr.apply_reload_generation(
+            next,
+            actions,
+            PreparedDatasetGeneration::default(),
+        ));
+        let outcome = tokio::time::timeout(Duration::from_secs(6), async {
+            let mut sent = false;
+            loop {
+                tokio::select! {
+                    result = &mut apply => break result,
+                    msg = received.recv() => {
+                        if let PeerCommand::UpdateRuntimeConfig { reply, .. } = msg.unwrap() {
+                            if !sent {
+                                sent = true;
+                                links.send(Arc::new(loopback_links(false, true))).unwrap();
+                                assert!(futures::poll!(&mut apply).is_pending());
+                            }
+                            reply.send(Ok(false)).unwrap();
+                        }
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(apply);
+        drop(slots);
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "{mode}: {outcome:?}"
+        );
+        assert_eq!(mgr.link_check.handled, 1);
+        assert_eq!(mgr.peers[&key(SOURCE)].session_id(), id);
+        assert!(mgr.peers[&key(SOURCE)].enabled);
+        assert!(
+            mgr.peers[&key(SOURCE)]
+                .transport_config
+                .fast_external_failover
+        );
+        mgr.retry_link_checks();
+        let state = PeerHandle::query_state_with(commands.clone(), Duration::from_secs(1))
+            .await
+            .unwrap()
+            .fsm_state;
+        task.abort();
+        if state == SessionState::Established {
+            missed.push(mode);
+        }
+    }
+    assert!(
+        missed.is_empty(),
+        "still up on a link that is down: {missed:?}"
+    );
+}

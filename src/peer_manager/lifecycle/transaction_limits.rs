@@ -167,6 +167,14 @@ impl PeerManager {
         }
     }
 
+    /// A disable lasts until the configuration enables the neighbor again: a
+    /// stop after that is owed its timed restart like any other.
+    pub(in crate::peer_manager) fn end_trial_disable(&mut self, peer: &PeerKey) {
+        if self.trial_disabled(peer) && self.peers.get(peer).is_some_and(|peer| peer.enabled) {
+            self.exclude_trial_restart(peer);
+        }
+    }
+
     fn note_trial_incident(&mut self, peer: &PeerKey, incident: Incident) {
         let owner = self.trial_owner(peer);
         if let Some(trial) = &mut self.limit_trial {
@@ -310,7 +318,6 @@ impl PeerManager {
             }
             return Some(peer);
         }
-        #[cfg(target_os = "linux")]
         if let Some(neighbor) = self.current_config.neighbors.interface_only_on(&name)
             && let Ok(resolved) = self
                 .current_config
