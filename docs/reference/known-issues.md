@@ -24,7 +24,7 @@ resolved.
   detection without these moves. See
   [Slow peers](operations.md#slow-peers-detection-and-isolation).
 
-- **A restarted dynamic neighbor can retain routes from more than one
+- **A restarted neighbor can retain routes from more than one
   session.** If an import change requires separating those routes outside
   unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
   a newer session's routes. Check the affected routes after replay or
@@ -79,8 +79,8 @@ resolved.
 
 - **Work toward private receivers can run as one long RIB turn.** A private
   receiver is one not served by a shared update group, for example every
-  EVPN receiver and peers using Add-Path, ORF or per-client best path. While
-  such a turn runs, every peer's updates wait behind it.
+  EVPN receiver and peers using Add-Path or ORF. While such a turn runs,
+  every peer's updates wait behind it.
   - Selection release, v0.83.0 and earlier: an RFC 4724 selection release
     toward private receivers ran as one RIB turn that grew with receivers ×
     rows: 94 s for unicast and 86 s for EVPN at 150 receivers × 150,000
@@ -97,9 +97,8 @@ resolved.
     the End-of-RIB markers whose table is complete, and the resync ticks
     deliver each owed family, one family of one receiver per step, after
     reading that receiver's credit. The evidence is work counts in
-    unit-level tests, not timings. Each owed family other than IPv4 and
-    IPv6 unicast and EVPN still goes out as one operation, like the
-    whole-family sends below.
+    unit-level tests, not timings. RT-Constrain still goes out as one
+    operation; see below.
   - Ordinary UPDATE bursts, v0.83.0 and earlier: 150,000 routes sent at
     once as ordinary UPDATEs toward 150 private receivers delayed an
     unrelated peer's updates by 27–34 s in single untimed harness runs on a
@@ -210,9 +209,9 @@ resolved.
     family of route distinguisher and prefix keys, at most 1,024 per step,
     each step charged against the receiver's credit, with the End-of-RIB
     after the last step. A receiver that is sent every Add-Path path of a
-    key takes one key per step. A receiver holds VPN outside every update
-    group, so the fallback for a receiver that falls behind is unicast's,
-    with no group table to walk. A receiver whose RT-Constrain
+    key takes one key per step. A private VPN receiver that falls
+    behind uses unicast's fallback; a group member that shares VPN is
+    resynced as a whole peer in one turn. A receiver whose RT-Constrain
     membership changes is still resynced as a whole peer. The evidence is
     work counts and wire content in unit-level tests; no timed run has
     been made.
@@ -413,6 +412,44 @@ resolved.
   deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
   because FRR drops them when the session goes down.
 
+- **Clients that join during a planned restart can hold the RIB for a long
+  time.** In v0.90.0 this affects clients with both IPv4 and IPv6 from 10,000
+  routes, while one family still waits but already has a route, for example an
+  injected blackhole or host route. Each first table then goes out in one step.
+  With Add-Path send, and in v0.89.1, it also happens without such a route. With
+  400,000 IPv4 routes, 20 clients held up other work for about 10 s and 100
+  clients for about 31 s; `rbgp health` fails after 30 s.
+  `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
+  rises. It ends by itself, so do not restart the daemon. After a planned
+  restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
+  their family.
+
+- **Clients that connect early after a planned restart can wait minutes for a
+  full table.** In v0.90.0 and v0.89.1, this affects clients that connect
+  before the first neighbor that rustbgpd waits for is back. They get their
+  routes when the wait ends, and the time grows faster than the table: with 70
+  clients on one shared policy it took about 30 s at 100,000 routes and 6 to 8
+  minutes at 400,000. Clients that connect after that neighbor got 400,000
+  routes in about 24 s. The tables are right in the end and `rbgp health` stays
+  fast, so do not restart the daemon.
+
+- **A joining client can get no End-of-RIB while many routes keep changing.**
+  In v0.90.0, the client has its routes, but End-of-RIB is held back until the
+  changes slow down. In one test on a busy machine, 24 clients that joined
+  together got it at 30,000 changes per second and none did at 60,000; with 100
+  clients, none did at 30,000. All got it within 1 s after the changes stopped.
+  A client that waits for End-of-RIB, for example after its own restart, waits
+  for its timer instead.
+
+- **After a planned restart, a neighbor can drop received FlowSpec rules for a
+  short time with `[flowspec] validation = "rfc9117"`.** In v0.90.0 and
+  v0.89.1, FlowSpec End-of-RIB does not wait for the unicast routes that make a
+  received rule valid. A Graceful Restart helper then removes the rules it had
+  kept, and filters nothing for them until the unicast routes are back and
+  rustbgpd announces the rules again. Rules added through the API and
+  `validation = "off"` are not affected. Have a controller add the rules you
+  cannot do without through the API right after the start.
+
 ## Resolved
 
 - **A client could keep a withdrawn route after a planned restart (fixed after
@@ -438,6 +475,7 @@ resolved.
   routes and the check, at most until the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends.
+
 - **After a planned restart, a helper that uses Outbound Route Filtering could
   lose its routes for a moment (affected: v0.90.0 and older).** With Outbound
   Route Filtering (RFC 5291), rustbgpd sends no routes until the peer's first
@@ -447,6 +485,80 @@ resolved.
   the [30-second wait](configuration.md#planned-restart-wait-for-returning-neighbors)
   was affected most. End-of-RIB now follows the routes, or goes out 60 seconds
   after the session comes up if no ROUTE-REFRESH arrives.
+
+- **A restarting neighbor's routes lost to every other route (fixed after
+  v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
+  all fresh routes, before LOCAL_PREF and AS_PATH are compared. If another
+  neighbor has the same prefix, clients switch to its route when the session
+  drops, and back when the restarted neighbor announces the prefix again.
+  `rbgp rib --prefix P --explain` then gives `stale_preference` as the reason.
+  On these versions, expect the two switches when you plan a restart. Newer
+  versions keep the normal rank until the routes become long-lived stale.
+
+- **The daemon could refuse to start after a confirmed `[[fib_tables]]`
+  change (fixed after v0.90.0).** In v0.90.0 and v0.89.1, a confirmed
+  transaction that changes only `[[fib_tables]]` is accepted even if a dataset
+  file was edited, or a symlink to a policy or dataset file was moved, without a
+  reload. If the daemon then stops before you confirm, the next start fails with
+  `external-source manifest does not match the retained history snapshot`. On
+  these versions, reload with SIGHUP before you apply, and leave the files alone
+  until you have confirmed. If the start fails, put the earlier files or symlink
+  back and start again. Newer versions refuse such a transaction.
+
+- **A neighbor that dropped twice could lose routes in spite of long-lived
+  graceful restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, if it drops
+  again before its End-of-RIB, the routes it had not sent again are withdrawn at
+  once, unless `rbgp neighbor ADDRESS` shows `Notification GR: true`. They return
+  when the neighbor sends them again; do not reset the session. If the long-lived
+  time ends while the neighbor sends its routes after a second drop, old routes
+  can also stay until End-of-RIB or until `gr_stale_routes_time` ends.
+
+- **An RPKI or ASPA change could close a session that was within its prefix
+  limits (fixed after v0.90.0).** In v0.90.0 this can happen with
+  `max_prefix_action = "shutdown"` (the default) if you use
+  `[rpki] local_revalidation` or `retain_pre_policy`, which are off by default:
+  when the import policy or a dataset that it uses changes before the session is
+  done with the RPKI or ASPA change, when the RPKI or ASPA change comes before
+  the peer has sent its routes again for a policy or dataset change, when
+  `retain_pre_policy` was just turned on, or when a session with
+  `add_path.receive_max` has more than 65,536 rejected routes. In the last case a
+  path can also get lost; `rbgp neighbor ADDRESS refresh-in` asks for it again.
+  With `retain_pre_policy`, routes above the limit can also get in for a short
+  time. On v0.90.0, leave more room in the limits or set
+  `max_prefix_action = "block"` (not possible together with `max_prefixes` or
+  `max_prefix_restart_seconds`). A closed session has `bgp_max_prefix_latched` = 1; bring it back with
+  `rbgp neighbor ADDRESS enable`.
+
+- **A dynamic neighbor could miss its timed restart after a prefix limit stop
+  (fixed after v0.90.0).** In v0.90.0 this needs a rare sequence: a confirmed
+  transaction deletes a static neighbor that an operator had disabled, a dynamic
+  neighbor connects from the same address before you confirm, and a later change
+  that removes `max_prefix_restart_seconds` is undone. Bring the neighbor back
+  with `rbgp neighbor ADDRESS enable`.
+
+- **A confirmed transaction could not be undone while a neighbor's interface was
+  missing (fixed after v0.90.0).** In v0.90.0 and v0.89.1, the abort or timeout
+  fails if the transaction edited or deleted a neighbor with an IPv6 link-local
+  address and its `interface` is gone by then. The unconfirmed change stays
+  active, and `rbgp config status` shows `abort_failed` or `auto_revert_failed`.
+  Bring the interface back and run `rbgp config abort ID` again, or restart the
+  daemon, which starts with the earlier config.
+
+- **Entries of a removed EVPN instance could stay on a detached VXLAN device
+  without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
+  device is taken off its bridge before the reload that deletes or moves the
+  instance. Traffic can go to the old VTEP once you attach it again. Newer
+  versions try again and warn, but cannot always remove the entries, so on every
+  version reload first and detach the device afterward. For a device that is
+  detached already, see
+  [Remote MACs left in an old bridge VLAN](../how-to/evpn-vtep-troubleshooting.md#remote-macs-left-in-an-old-bridge-vlan).
+
+- **A client could keep a route withdrawn during the End-of-RIB window
+  after a planned restart.** Fixed in v0.90.0. In v0.89.1, this could happen
+  when many clients share one update group, a reload allows more routes, and
+  one of those routes is withdrawn in the short window while End-of-RIB is
+  still going out to the clients. If a client kept such a route, reset its
+  session.
 
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
@@ -788,7 +900,8 @@ resolved.
   the session-side attribute rewrites (`ORIGINATOR_ID`/`CLUSTER_LIST`
   on reflection, GShut community, LLGR §4.6 form) and not be
   byte-faithful to what was advertised; pre-policy Adj-RIB-In is
-  unreconstructable post-import. Connect before BGP sessions establish for
+  unreconstructable post-import (`retain_pre_policy` keeps IPv4 and IPv6
+  unicast routes, but BMP does not read them). Connect before BGP sessions establish for
   automatic complete boundaries. For established IPv4/IPv6 unicast sessions,
   [explicit outbound replay](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
   can create a new outbound boundary for eligible collectors. It reannounces

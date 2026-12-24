@@ -1037,8 +1037,16 @@ What happens:
    changes both policy (definitions, inline rules or chain attachments) and
    export settings (for example `remove_private_as`, `local_ipv6_nexthop`,
    `route_server_client`, `families` or `add_path`) on any group or neighbor,
-   even on different peers. In that last case reload the authentication change
-   first, then the policy and export settings together. See the
+   even on different peers. It is also rejected when an import policy change
+   comes together with a change of an inbound prefix limit or
+   `max_prefix_action`, even on a different peer, or of
+   `discard_path_attributes`, `accept_origin_validation_state` or
+   `next_hop_ownership` on a neighbor whose import policy changes in an earlier
+   reload step. One neighbor record, or one peer-group definition, that changes
+   its own import policy together with one of these three settings is accepted.
+   In these policy cases reload the authentication change first, then the rest
+   together.
+   See the
    [reload matrix](reload-matrix.md#sighup-reload-routes). Apply
    independently reloadable families in separate reloads.
 5. **Automatic Route Refresh on import-policy hot-apply** — when a
@@ -4368,7 +4376,7 @@ for that peer's End-of-RIB. The peer
 never negotiated the family before the restart, so no stale routes are lost;
 expect only the churn of a new family coming up. To avoid it, make family
 edits after the window closes (the largest `gr_restart_time` among
-planned-restart neighbors, from process start).
+planned-restart neighbors, counted from shutdown).
 
 For active gates, `rbgp neighbor <address>` and
 `NeighborService.GetNeighborState` also show the peer's waiter state, stamped

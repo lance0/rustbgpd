@@ -39,11 +39,16 @@ jobs:
 
   test:
     runs-on: ubuntu-24.04
-    # The full workspace suite took 26-30 min on hosted runners for
-    # v0.85.0 and was cancelled at a 30-minute limit with no failures.
-    # A rerun uses the tagged workflow file, so a limit that is too low
-    # can only be fixed by moving the tag; keep about 2x headroom.
+    # Three shards. One job took 42-48 minutes for the whole suite, and more
+    # than this limit on a slow runner, where the RIB tests alone run about
+    # 1.8 times as long. Building the tests is about half of a shard, so more
+    # shards gain little. A rerun uses the tagged workflow file, so a limit
+    # that is too low can only be fixed by moving the tag.
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -52,14 +57,32 @@ jobs:
         with:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      # Same staged build as ci.yml's core tests: building every test target
-      # at once needs more memory than the 16 GB runner has.
+      # No rust-cache: only a rerun of the same tag could read an entry saved
+      # here, and each one evicts about 600 MB of main's caches.
+      - name: Install pinned cargo-nextest
+        run: |
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          scripts/install-nextest.sh --prepare-archive "$archive"
+          scripts/install-nextest.sh --install-archive "$archive" "$HOME/.cargo/bin"
+      # The steps below are ci.yml's core tests without its rustdoc builds:
+      # building every test target at once needs more memory than the 16 GB
+      # runner has, and nested Cargo runs must find their binaries built.
       - name: Build every workspace test target
         run: |
-          cargo test --locked --workspace --bins --no-run
-          cargo test --locked --workspace --no-run --jobs 2
-      - run: cargo test --locked --workspace
+          cargo nextest run --locked --workspace --bins --no-run
+          cargo nextest run --locked --workspace --no-run --build-jobs 2
+      - name: Build the binaries root tests start through nested Cargo
+        run: |
+          cargo build --locked -p rustbgpctl --bin rbgp
+          cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter
+          cargo build --locked -p rs-config-render --bin rs-config-render
+      - name: Run this shard's test partition
+        run: cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/3
+      # nextest cannot list the harness=false allocation binary or run doc tests.
+      - run: cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation
+        if: matrix.shard == 1
+      - run: cargo test --locked --workspace --doc
+        if: matrix.shard == 3
 
   build:
     needs: [verify-tag-version, test]
