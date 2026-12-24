@@ -11,6 +11,46 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.90.0] — 2026-12-24
+
+### Highlights
+
+- **Planned restarts keep good routes.** rustbgpd now waits until its neighbors
+  have sent their tables again before it tells clients that its own table is
+  complete, so clients no longer drop routes that are still valid. In a test
+  with 100 clients and 400,000 routes, with all neighbors back at once, IPv4
+  tables were usually complete about 2 seconds after the start, against 21 to
+  25 seconds without this fix.
+- **Unconfirmed config changes are undone again.** An abort or timeout of a
+  confirmed transaction failed in most cases when `[policy] rpol_files` was set,
+  and the unconfirmed config kept running. v0.69.0 and later are affected.
+- **Withdrawn routes no longer stay at slow clients.** Clients with a BGP Role
+  or `rs_control_communities` could keep a route after its withdrawal in rare
+  cases. v0.60.0 and later are affected.
+- **A stalled log reader no longer stops the daemon.** It now drops and counts
+  log lines instead of letting sessions time out.
+- **Change import policy without asking the peer again.** With
+  `retain_pre_policy = true`, the daemon keeps IPv4 and IPv6 unicast routes as
+  received and runs the new policy over them, also for peers without Route
+  Refresh. It is off by default and costs about 210 bytes per route.
+- **Check a config against recorded routes.** `rustbgpd --check-mrt` shows how
+  many routes of each neighbor a config would accept or reject, and why, before
+  any member connects.
+- **Find weak limits and shrinking RPKI caches.** `rbgp doctor` warns when a
+  prefix limit is more than ten times the real count, and when an RPKI cache
+  suddenly loses more than 2% of its records.
+- **Other neighbors wait less.** First tables, route-server reloads and
+  neighbor restarts now run in pages in more cases, so updates from other
+  neighbors get through in between.
+- **Faster with many neighbors.** On a route server with 5,000 neighbors, a
+  SIGHUP without changes takes about 0.2 seconds instead of 2.2.
+- **EVPN on Linux repairs itself.** Writes that the kernel refused are tried
+  again every minute, and a changed or deleted instance no longer leaves MAC
+  entries behind.
+
+Read the upgrade notes before you upgrade, above all those on EVPN port
+flooding, planned restarts and gRPC clients over TCP.
+
 ### Added
 
 - `bgp_inbound_connections_dropped_total` has a new
@@ -228,6 +268,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `admin_down` this way enabled the neighbor and started a session. This covers
   static and interface-only neighbors, with or without a peer address. A reload
   or a transaction that clears `admin_down` still enables the neighbor.
+- `rustbgpd-rpki` 0.12.2: `RtrClient` falls back to RTR v1 when a cache leaves
+  a v2 query unanswered, and `VrpManager::with_record_observer` reports the
+  record counts of each cache. It still uses `rustbgpd-wire` 0.30 and
+  `rustbgpd-fsm` 0.17, and existing code needs no change.
 
 ### Fixed
 
