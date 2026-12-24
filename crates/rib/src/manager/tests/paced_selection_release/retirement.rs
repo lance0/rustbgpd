@@ -78,7 +78,7 @@ async fn replacement_after_a_timed_out_preparation_runs_before_release_finishes(
             })
             .unwrap();
             let outcome = result.await.unwrap().unwrap();
-            assert!(outcome.skipped.is_empty());
+            assert_eq!(outcome.skipped, []);
             assert!(outcome.applied > 0);
             pending = outcome.pending;
             cost = outcome.cost;
