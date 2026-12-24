@@ -1,12 +1,13 @@
 ### Upgrade notes
 
 - To go back to v0.89.1, take these steps in order:
-  1. Remove `retain_pre_policy` from every neighbor and peer group. v0.89.1
-     does not start with a config file that contains it. A config saved by this
-     release has the key only if you set it, but `rbgp config effective` always
-     prints it.
-  2. If `rbgp config status` shows a pending transaction, confirm or abort it.
-     Confirm it if it removes `retain_pre_policy`: an abort puts the key back.
+  1. If `rbgp config status` shows a pending transaction, confirm or abort it.
+     The config cannot change while one is pending.
+  2. Remove `retain_pre_policy` from every neighbor and peer group. v0.89.1
+     does not start with a config file that contains it. If you remove it with a
+     confirmed transaction, confirm that one too: an abort puts the key back. A
+     config saved by this release has the key only if you set it, but
+     `rbgp config effective` always prints it.
   3. Stop the daemon. If `<config file>.commit-confirm-locator.json` still
      exists, do not delete it. Start this release again so that it finishes the
      undo, then repeat these steps.
