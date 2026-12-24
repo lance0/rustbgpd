@@ -1178,3 +1178,44 @@ async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
     }
     assert_eq!(waited[0].2, waited[1].2, "{waited:?}");
 }
+
+/// Paged, a second restart decides per family too: IPv4 has a Long-Lived Stale
+/// Time and keeps its rows, IPv6 has none and loses them.
+/// Mutation-red: a page that keeps every family once one is kept.
+#[tokio::test(start_paused = true)]
+async fn a_paged_second_restart_decides_each_family() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    let source = peer_v4(SOURCE);
+    let mut table = rows(SOURCE, 4096, 100);
+    for index in 0..8u16 {
+        let network = std::net::Ipv6Addr::new(0x2001, 0xdb8, index, 0, 0, 0, 0, 0);
+        let mut route = make_v6_route(Ipv6Prefix::new(network, 48), network);
+        set_peer(&mut route, source);
+        table.push(route);
+    }
+    announce(&mut manager, SOURCE, table);
+    for (id, left) in [(1, [4096, 8]), (2, [4096, 0])] {
+        if id == 2 {
+            manager.handle_update(registering_peer_up(source, 2));
+        }
+        let mut end = then_long_lived();
+        let RibUpdate::PeerGracefulRestart {
+            session_id,
+            gr_families,
+            ..
+        } = &mut end
+        else {
+            unreachable!()
+        };
+        *session_id = id;
+        gr_families.push(V6);
+        manager.handle_update(end);
+        assert!(manager.source_departure.is_some(), "the end is paged");
+        drain_source_departure(&mut manager);
+        let rib = &manager.ribs[&source];
+        let stale = [FAMILY, V6].map(|family| rib.gr_stale_family_len(family));
+        assert_eq!(stale, left, "session {id}");
+    }
+}

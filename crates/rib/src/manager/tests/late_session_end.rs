@@ -2588,3 +2588,28 @@ async fn repeated_drops_before_eor_extend_neither_deadline() {
         assert_eq!(held(&m, 1), None, "{end_first}");
     }
 }
+
+/// IPv4 has a Long-Lived Stale Time and IPv6 has none. Only the stale IPv6
+/// route was not sent again, and the second drop deletes it. No older route is
+/// left, so the first deadline does not shorten the wait for the refreshed one.
+/// Mutation-red: a stale route of any retained family keeps the first deadline.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_familys_stale_route_does_not_cap_the_next_wait() {
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    announce_routes(&mut m, 1, vec![ipv6_route_from_peer()]);
+    let end = |id| restart_end_with(id, DUAL_STACK.to_vec(), [3600, 0]);
+    let mut llgr = llgr_both();
+    llgr[1].stale_time = 0;
+    let wait = |m: &mut RibManager| m.next_gr_deadline().unwrap() - tokio::time::Instant::now();
+    m.handle_update(end(1));
+    let restart = wait(&mut m);
+    m.handle_update(reconnect_context(2, DUAL_STACK.to_vec(), llgr));
+    peer_up_superseding(&mut m, 2, Some(1));
+    announce(&mut m, 2, 1);
+    tokio::time::advance(wait(&mut m).saturating_sub(Duration::from_secs(1))).await;
+    m.handle_update(end(2));
+    assert_eq!(retention(&m).0, 1);
+    assert_eq!(wait(&mut m), restart);
+}

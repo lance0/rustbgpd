@@ -653,6 +653,10 @@ fn partial_replay_before_second_restart_retires_deleted_refusal() {
                 drain_source_departure(&mut manager);
             }
             assert_eq!(manager.loc_rib.get(&gone).is_some(), llgr);
+            // Without LLGR it ends with the restart, not with the timer.
+            let early = !llgr
+                && (manager.peer_unexportable.get(&client_id))
+                    .is_some_and(|keys| keys.contains(&refused));
             let before = manager.retained_stale_count(source);
             manager.sweep_gr_stale(source);
             drain_source_departure(&mut manager);
@@ -664,10 +668,9 @@ fn partial_replay_before_second_restart_retires_deleted_refusal() {
             } else {
                 assert_eq!((before, left), (refreshed.into(), 0));
             }
-            if manager
-                .peer_unexportable
-                .get(&client_id)
-                .is_some_and(|keys| keys.contains(&refused))
+            if early
+                || (manager.peer_unexportable.get(&client_id))
+                    .is_some_and(|keys| keys.contains(&refused))
             {
                 failures.push((private, llgr, refreshed, total));
             }
