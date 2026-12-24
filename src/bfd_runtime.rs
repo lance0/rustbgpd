@@ -260,7 +260,7 @@ pub struct BfdStateChangeSender {
 
 impl BfdStateChangeSender {
     /// Preserve a pending real transition in an owned reload acknowledgement.
-    fn pending_state(&self, peer: IpAddr) -> Option<BfdStateChange> {
+    pub(crate) fn pending_state(&self, peer: IpAddr) -> Option<BfdStateChange> {
         self.pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

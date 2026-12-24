@@ -193,6 +193,34 @@ fn check_type_length(message_type: MessageType, length: u16) -> Result<(), Decod
     }
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Any complete header and any negotiated limit: both readers agree,
+    // and encoding an accepted header reproduces all 19 octets.
+    #[kani::proof]
+    fn header_agreement() {
+        let bytes: [u8; 19] = kani::any();
+        let limit = kani::any();
+        let peek = peek_message_length(&bytes, limit);
+        let mut input = bytes.as_slice();
+        let decoded = BgpHeader::decode(&mut input, limit);
+        kani::cover!(decoded.is_ok(), "accepted header");
+        match (peek, decoded) {
+            (Ok(Some(len)), Ok(header)) => {
+                assert!(len == header.length && len <= limit);
+                assert!(input.is_empty());
+                let mut encoded = [0; 19];
+                header.encode(&mut encoded.as_mut_slice());
+                assert!(encoded == bytes);
+            }
+            (Err(_), Err(_)) => {}
+            _ => panic!("header readers disagree"),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::BytesMut;

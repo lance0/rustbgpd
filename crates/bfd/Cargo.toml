@@ -11,6 +11,9 @@ categories.workspace = true
 description = "RFC 5880 BFD control-packet codec and session state machine — pure, no I/O, no async runtime"
 readme = "README.md"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dependencies]
 bytes.workspace = true
 thiserror.workspace = true
