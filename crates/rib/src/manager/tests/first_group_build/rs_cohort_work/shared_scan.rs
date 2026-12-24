@@ -148,9 +148,7 @@ fn after_shrink(original: u16, live: u16) -> Published {
 
 fn shrink(published: &mut Published, original: u16, live: u16) {
     let Published {
-        manager,
-        _founder: founder,
-        ..
+        manager, founder, ..
     } = published;
     let gid = manager.grouped_member_of(receiver(200)).unwrap();
     let withdrawn: Vec<_> = (live..original).map(|i| (prefixes(i)[0], 0)).collect();
@@ -232,7 +230,7 @@ async fn a_warm_rs_join_bounds_slots_visited_after_the_group_shrinks() {
         let Published {
             manager,
             tx,
-            _founder,
+            founder: _founder,
             ..
         } = after_shrink(original, live);
         let gid = manager.grouped_member_of(receiver(200)).unwrap();
@@ -929,7 +927,7 @@ fn published_under(rows: usize, rs: Option<u32>, policy: &PolicyChain) -> (Publi
     let published = Published {
         manager,
         tx,
-        _founder: founder,
+        founder,
         _dual_founder: None,
     };
     (published, riders)
@@ -1060,7 +1058,7 @@ fn waiting_founder_dataset_change(block: bool, waiter: Waiter) {
     let Published {
         mut manager,
         tx: _tx,
-        _founder,
+        founder: _founder,
         ..
     } = published_with(INITIAL_DUMP_DEFER_MIN_ROUTES);
     manager.first_group_build_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
@@ -1612,4 +1610,5 @@ fn a_transparent_joiner_finishes_its_initial_replay_during_steady_updates() {
     }
 }
 
+mod steady_changes;
 mod table_order;

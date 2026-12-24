@@ -539,12 +539,15 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     but still be waiting for its first table and End-of-RIB. The delay
     does not cause the client to receive a wrong route. Two patterns can
     keep the RIB busy even when the table stays the same size:
-    - The first build for one group shares turns with another group's
-      initial replay. A steady stream of densely packed UPDATEs can
-      add a page of changes for each page the RIB finishes.
-      In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
-      back-to-back UPDATEs of 1,024 routes delayed both groups at about
-      265,000 changes/s.
+    - Clients that join a published group share turns with route input. The
+      more of them join together, the fewer changes per second fill each
+      client's turns with repairs: 24 clients took no End-of-RIB at 60,000
+      changes/s, and 100 clients none at 30,000. A client that the changes
+      hold back now gets a catch-up turn, which sends up to eight pages
+      before the next change is read (see Initial table, below). Each client
+      then ends while the changes go on. Every catch-up turn delays the other
+      peers' updates by that much. The first build for another group takes
+      its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
       still force the RIB to rank a prefix again for the client. After
       discovery, a first member with no competing claim on the build slot
@@ -564,9 +567,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       build, which can take a burst after its own 64 turns.
       This bounds the pause, not the time to join under arbitrary churn.
 
-    Once the changes slow enough for the RIB to catch up, the clients
-    receive the rest of their tables and End-of-RIB. The measured rate
-    above is an estimate for the test setup, not a live-session threshold.
+    Once the changes slow enough for the RIB to catch up, a first member
+    that they still hold back receives the rest of its table and End-of-RIB.
+    The rates above come from actor tests, not from live sessions, and
+    depend on the host.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions whose role can withhold routes
@@ -630,6 +634,16 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member resumes discovery and receives the current rows for repaired keys.
   A page that sends the last repair can also send End-of-RIB, so changes that
   arrive between any two turns do not hold the marker back.
+  Changes that never pause could still fill every page with repairs. A member
+  is owed a catch-up turn when its scan holds more than half of the longest
+  repair log, or when only repairs were left for four of its pages. At the next
+  boundary between route batches, the first member in the queue that is owed
+  one sends up to eight pages in one turn, and End-of-RIB if nothing is
+  left. The turn starts no page after 25 ms. If the member had only repairs
+  left and still did not end, or its scan did not advance, it keeps its place
+  and the next input slot. After 64 pages in such turns of one scan it takes the
+  one-turn resync (counted as `lag`). A turn that ends because the client's
+  writer is full does not count.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
@@ -1422,6 +1436,14 @@ changed sessions to the RIB, which moves them by one of three paths.
   increase beyond the reserved space adds about one fenced poll per
   1,024 saved rows to move them into larger buffers.
   Readers still see the old policy until commit.
+  After a planned restart, a dual-stack group can take this path while
+  one unicast family still waits for End-of-RIB. The other family must
+  have finished selection. The waiting family must have no selected or
+  staged routes, and only its marker may be outstanding. A client with
+  a retained record of sent routes needs a complete live table and an
+  unchanged set of advertised prefixes. Route-server control and pending
+  repairs still rule out this shortcut. The waiting family sends its
+  table and marker at release under the policy then in effect.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB
   answers readiness at every poll and a bounded number of reads between
@@ -1455,8 +1477,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   The movers must use one ranking, single best or per-client best, and send
   the same families:
   IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
-  one page budget. A selection deferral that can hold either sendable
-  family rules out this build. Each export chain can contain
+  one page budget. A possible selection hold rules out this build unless
+  one unicast family is already waiting with no selected routes and the
+  other is live. Each export chain can contain
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
@@ -1489,23 +1512,42 @@ changed sessions to the RIB, which moves them by one of three paths.
   started, which can be lower than the routes it has since been sent, and
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
-  the destination. Inventory comparison, membership changes and outbound
-  commit still run in one shared turn. In that turn the RIB also updates
-  each client's record of denied routes. The work grows with the number
-  of clients times the number of changed denials per client. With 2,048
-  changed denials per client, one test counted about 60,000 checkpoints
-  for the shared work plus 52,000 per client. These counts measure work,
-  not elapsed time. If the new policy denies more paths than the Loc-RIB has
-  routes, which only several denied paths per route can cause, and all
-  clients together would record more than 1,024 of them, one client's count
-  comes out of the turn's limit for private corrections (the rows of both
-  tables). The first client that was not still joining when the reload began
-  always moves; clients past the limit take the remaining-members path
-  (`authoritative_cohort/ineligible_shape`), where each writes its own
-  record. One client's record is still written in one turn, however many
-  paths are denied
+  the destination. Each page also compares the rows it built with the old
+  table, and one page of rows that input changed in the old table since. The
+  commit starts only once both are used up, and takes the finished comparison
+  without reading the tables
+  ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
+  If the comparison no longer fits the tables, one turn compares them again
+  and counts the cause under `reload_build`. Membership changes and outbound
+  commit still run in one shared turn, which also completes the counters of
+  permitted and denied routes. The batch replies after the turn finishes.
+  Each client also has its own record of the paths that its policy denied,
+  which `route_policy_filtered` events follow. That turn writes one page of
+  these records and every ordinary turn after it writes another, in turn with
+  route input, until all are complete. A page holds 1,024 old and new denied
+  paths, whatever the number of clients; a route with more is written whole.
+  The build pages list the routes that either table denies a path of, and the
+  record pages read that list once for each client. A route that input denies
+  after the move goes into every record in the same turn, so it adds no entry
+  to the list, and steady input cannot hold the pages back. If the new policy
+  accepted a path that input then has denied, that is a new event, also for a
+  client whose record still had the old denial.
+  A record must be complete before its client moves again. An authoritative
+  reload, or its rollback, that names a client whose record is not waits for
+  the pages, and the wait counts against its deadline. A reload whose caller
+  gave up, or a rollback to the policy that the clients already have, does not
+  wait. Meanwhile route input and reads go on, the pages get as much time as
+  the input, and later policy commands stay in order behind the reload. Input
+  that must not pass the reload, such as the new session of a client in it,
+  stops the queue until the pages are written. Due resyncs and End-of-RIB
+  retries, and clients that are joining already, do not wait for that. A
+  clean transition of such a client is refused (`clean_transition/inventory_rejected`), so the
+  authoritative reload takes over. A client that leaves the group alone first
+  gets the rest of its record. If its session ends, the unfinished record goes
+  with it, and the next session starts a new one. A path withdrawn before its
+  page gets no event. A client that moves alone still writes its whole record
+  in its own turn
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
-  The batch replies after the turn finishes.
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
@@ -1601,6 +1643,12 @@ check, such as a peer-group lookup. A queued change or a read waiting
 for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
+
+The release runs ahead of the preparation of an export policy change, so
+the preparation can time out after 5 seconds. The RIB then frees the
+discarded table, at most one page of 1,024 rows for each release step
+outside a delivery. The policy change that follows waits for that cleanup,
+not for the whole family to finish releasing.
 
 A grouped client that connects before the first awaited source can
 receive End-of-RIB for an empty table before the hold starts. Another
@@ -1900,9 +1948,13 @@ is zero and `multiple` reports whether several sources completed in that
 poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
-Mixed-family sources (including retained VPN, labeled or EVPN storage),
-selection deferral, conditional advertisement and FlowSpec validation retain
-synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
+During startup selection deferral, a teardown can still run in pages if
+the lost source had routes only in the released unicast family, the other
+unicast family has no selected routes and still has a waiter, and no
+other family can enter a hold. Losing the last waiter still needs
+synchronous selection. So do mixed-family sources (including retained VPN,
+labeled or EVPN storage), conditional advertisement and FlowSpec validation.
+During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.

@@ -61,11 +61,11 @@ reject DirtyAge 's/^Redirect(n) == .*/Redirect(n) == 1/'
 reject Classified 's/^      \[\] j = "replay" -> {"refresh"}/      [] j = "replay" -> {}/'
 reject FallbackRecorded 's/Note(\(\[s EXCEPT !\.phase = "whole".*\]\),why)/\1/'
 cp "$src/PacedWork.tla" .
-for job in first replay pcb large access reload departure; do
+for job in first replay clients pcb large access reload departure; do
     cp Progress.cfg "$job.cfg"
     echo "CONSTANT Focus = \"$job\"" >>"$job.cfg"
     case "$job" in
-        first|replay|large) expect_cycle "$job" ;;
+        large) expect_cycle "$job" ;;
         *) check "$job" Progress ;;
     esac
 done
@@ -80,5 +80,11 @@ cycle_without single-alternator access 's/slots.due\[open\]/slots.due[FALSE]/;s/
 cycle_without rotate-on-stall access 's/IF send THEN Other/IF ~founder THEN Other/'
 cycle_without skip-join access 's/join == founder .*/join == FALSE/'
 cycle_without unlimited-log access 's/IF drain THEN @+1 ELSE @/IF drain THEN 0 ELSE @/'
+cycle_without no-catch-up clients 's/^Owed(c) == .*/Owed(c) == FALSE/'
+cycle_without front-only clients 's/IF owed = {} THEN 1 ELSE.*/1/'
+cycle_without unlimited-catch-up clients 's/\[next EXCEPT !.unfinished = @+sent\]/next/;s/IF c.unfinished+sent >= Unfinished/IF FALSE/'
+cycle_without idle-catch-up clients 's/IF s.left < c.work.left THEN/IF c.work.left > 0 THEN/'
+cycle_without no-catch-up-replay replay 's/^Owed(c) == .*/Owed(c) == FALSE/'
+cycle_without no-catch-up-first first 's/^Owed(c) == .*/Owed(c) == FALSE/'
 reject FairShare 's/pcb.burst = 1 -> Burst/pcb.burst = 1 -> 1/' Progress
 exit "$failed"

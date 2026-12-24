@@ -62,6 +62,16 @@ enum Owner {
 }
 
 fn join_as(manager: &mut RibManager, owner: Owner, n: u8, tag: Option<u32>) -> Clients {
+    let (up, rx) = up_as(owner, n, tag);
+    manager.handle_update(up);
+    vec![rx]
+}
+
+fn up_as(
+    owner: Owner,
+    n: u8,
+    tag: Option<u32>,
+) -> (RibUpdate, mpsc::Receiver<OutboundRouteUpdate>) {
     let peer = receiver(n);
     let server = owner == Owner::RouteServer;
     let (out, rx) = mpsc::channel(64);
@@ -86,8 +96,7 @@ fn join_as(manager: &mut RibManager, owner: Owner, n: u8, tag: Option<u32>) -> C
     }
     *sendable_families = DUAL.to_vec();
     *export_policy = tag.map(community_chain);
-    manager.handle_update(up);
-    vec![rx]
+    (up, rx)
 }
 
 fn build(owner: Owner, clients: u8, per_family: u16) -> Build {
@@ -375,6 +384,36 @@ async fn a_clients_later_state_changes_stay_behind_its_waiting_request() {
                 first_group_order::Intake::Apply
             ));
         }
+    }
+}
+
+/// A build keeps the removal of a deleted neighbor's outbound limit waiting.
+/// A new session at that address joins a group that needs no build and still
+/// does not start with the old limit.
+#[tokio::test]
+async fn a_new_session_does_not_pass_the_removal_of_its_old_limit() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    let client = receiver(50);
+    for owner in [Owner::Reflector, Owner::RouteServer, Owner::Reload] {
+        let (mut manager, primary, _) = fixture(1_024);
+        let config = limit_config(&[(client, Some(1), Some(1))], &[]);
+        prepare(&mut manager, 1, config).unwrap();
+        apply(&mut manager, 1, true).unwrap();
+        let (mut manager, primary, _outputs, _reply) = build_on(manager, primary, owner, 2);
+        let deleted = crate::update::OutboundPrefixLimitOwner::Neighbor(client.endpoint().unwrap());
+        let (up, _output) = up_as(owner, 50, Some(OLD_TAG));
+        let removal = RibUpdate::ForgetOutboundPrefixLimit {
+            txn: 2,
+            owner: deleted,
+        };
+        for message in [removal, up] {
+            primary.try_send(message).unwrap();
+        }
+        while manager.drain_ready_updates().await {}
+        settle(&mut manager).await;
+        let rows = manager.outbound_prefix_limit_rows(client);
+        assert_eq!(rows.len(), 2, "{owner:?}: not registered");
+        assert!(rows.iter().all(|row| row.limit.is_none()), "{owner:?}");
     }
 }
 

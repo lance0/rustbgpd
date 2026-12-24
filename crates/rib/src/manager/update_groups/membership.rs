@@ -952,34 +952,32 @@ impl RibManager {
                     || (empty_flowspec
                         && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn))))
                     || (self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
-                        && !self.held_beside_live_unicast(record, family))
+                        && !self.live_family_beside_empty_hold(family)
+                            .is_some_and(|other| record.sendable_families.contains(&other)))
             })
             // With a local RR, export to a non-client depends on each source's
             // current client status, which can change without a Loc-RIB write.
             || (self.cluster_id.is_some() && !record.is_ebgp && !record.route_reflector_client))
     }
 
-    /// Whether a selection hold on `family` leaves this session's other
-    /// unicast family live and has no best route of its own a table walk
-    /// could send. The release fills the held table before the replay
-    /// resumes. End-of-RIB follows the table.
-    fn held_beside_live_unicast(
+    /// A table walk can serve the other unicast family if it cannot find
+    /// any selected route for the held one. The release fills the held table
+    /// before a replay resumes and still owns its marker.
+    pub(in crate::manager) fn live_family_beside_empty_hold(
         &self,
-        record: &super::super::LiveSessionRecord,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
-    ) -> bool {
+    ) -> Option<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)> {
         use rustbgpd_wire::{Afi, Safi};
         let [v4, v6] = self.loc_rib.family_lens().unicast;
         let (other, rows) = match family {
             (Afi::Ipv4, Safi::Unicast) => (Afi::Ipv6, v4),
             (Afi::Ipv6, Safi::Unicast) => (Afi::Ipv4, v6),
-            _ => return false,
+            _ => return None,
         };
-        rows == 0
-            && self.selection_deferral.as_ref().is_some_and(|state| {
-                state.selection_deferred(family) && !state.may_hold_family((other, Safi::Unicast))
-            })
-            && record.sendable_families.contains(&(other, Safi::Unicast))
+        let state = self.selection_deferral.as_ref()?;
+        let live = (other, Safi::Unicast);
+        (rows == 0 && state.selection_deferred(family) && !state.may_hold_family(live))
+            .then_some(live)
     }
 
     /// The Loc-RIB size from which an initial table is paced.
@@ -1176,10 +1174,13 @@ impl RibManager {
                 || families.is_empty()
                 || !families.iter().all(|&family| {
                     matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
-                        && !self
+                        && (!self
                             .selection_deferral
                             .as_ref()
                             .is_some_and(|state| state.may_hold_family(family))
+                            || self
+                                .live_family_beside_empty_hold(family)
+                                .is_some_and(|other| families.contains(&other)))
                 })
                 || replacement.export_policy.as_ref() != policy
             {
@@ -1220,6 +1221,8 @@ impl RibManager {
         if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
+        // So does the commit need its denials by source and label.
+        table.counts_denials = true;
         // The clients that move will need the control index. Keep it with the
         // pages, so the turn that commits them has no table to walk.
         if group.has_rs_members() {

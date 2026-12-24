@@ -138,6 +138,7 @@ pub(crate) fn negotiated_session(
     self_ipv6: Option<&str>,
 ) -> rustbgpd_transport::NegotiatedSessionState {
     rustbgpd_transport::NegotiatedSessionState {
+        restart_negotiated: false,
         bmp_peer_up_pending: false,
         local_address: None,
         import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {

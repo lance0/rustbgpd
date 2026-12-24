@@ -17,6 +17,7 @@ use crate::manager::eor_hold::EorHold;
 use crate::manager::eor_sources::EOR_SOURCE_RETURN_LIMIT as LIMIT;
 use crate::update::OutboundRouteUpdate;
 
+mod conditions;
 mod flowspec_rules;
 mod model_cases;
 
@@ -1927,7 +1928,7 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
     manager.handle_update(feed_flowspec(X, 1, vec![fs_route], vec![]));
     drain_route_chunks(&mut manager);
     manager.handle_update(end_of_rib(X, 1, V4_FS));
-    // Drain FlowSpec cursor debt so FlowSpecValidation is the sole remaining hold.
+    // Drain FlowSpec cursor debt so RestartInputs is the sole remaining hold.
     assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
     let holds = manager.eor_holds(HELPER, V4_FS);
     assert_eq!(
@@ -1935,7 +1936,7 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
             .into_iter()
             .filter(|&h| holds.contains(h))
             .collect::<Vec<_>>(),
-        vec![EorHold::FlowSpecValidation]
+        vec![EorHold::RestartInputs]
     );
 
     // Withdrawing the rule cancels its pending validation immediately inside
@@ -2053,7 +2054,7 @@ async fn flowspec_rfc9117_eor_source_flaps_and_restart_window_caps_validation() 
             .into_iter()
             .filter(|&h| holds.contains(h))
             .collect::<Vec<_>>(),
-        vec![EorHold::FlowSpecValidation]
+        vec![EorHold::RestartInputs]
     );
 
     // Without running validation chunks, advancing past the restart window still ends the wait.
