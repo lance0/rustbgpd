@@ -205,15 +205,28 @@ pub(crate) fn verify_retained_snapshot(
     if snapshot.normalized_toml().as_bytes() != normalized_toml.as_bytes() {
         return Err("normalized TOML does not match the retained history snapshot".to_string());
     }
-    let accepted_manifest = stored_manifest(snapshot);
-    if &accepted_manifest != manifest {
-        return Err(
-            "external-source manifest does not match the retained history snapshot".to_string(),
-        );
-    }
-    if snapshot.source_sha256() != source_sha256 {
+    verify_retained_sources(snapshot, manifest)?;
+    if snapshot.source_manifest().toml_sha256 != manifest.toml_sha256
+        || snapshot.source_sha256() != source_sha256
+    {
         return Err(
             "external-source digest does not match the retained history snapshot".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Only the policy files and datasets of `snapshot`. A digest vouches for its
+/// TOML if an undo wrote it. A transaction cannot change these files, so the
+/// manifest of the prior config holds for that config too.
+pub(crate) fn verify_retained_sources(
+    snapshot: &AcceptedConfigSnapshot,
+    manifest: &v2::Manifest,
+) -> Result<(), String> {
+    let loaded = stored_manifest(snapshot);
+    if loaded.rpol_units != manifest.rpol_units || loaded.datasets != manifest.datasets {
+        return Err(
+            "external-source manifest does not match the retained history snapshot".to_string(),
         );
     }
     Ok(())

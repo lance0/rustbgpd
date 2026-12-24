@@ -72,7 +72,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `DropLocator`, `SyncDrop`, `DropUnclear` | `cleanup_uncommitted_authority` |
 | `Refuse`, `Done` | the answers of the functions above; `mark_pending_rollback_failed` |
 | `Exit` | `RuntimeConfigFenceReason`; the [settlement contract](../../docs/how-to/settlement-watchdog.md) |
-| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started |
+| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started. Outside this model, boot keeps the file of an undo that chose another document, if the journal metadata holds its digest |
 | `Save`, `SyncSave` | `save_candidate_aside` in `src/confirm_journal/v3.rs` |
 | `Load` | `main` in `src/main.rs` |
 | `Edit`, `Crash` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
