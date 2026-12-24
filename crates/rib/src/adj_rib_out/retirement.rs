@@ -1,10 +1,9 @@
 //! Detached private advertisement storage. All readers and writers use the live table.
 use super::{
-    AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, EvpnRouteKey, FamilyPrefixMap,
-    FlowSpecKey, FlowSpecRoute, LabeledBodySlab, LabeledRibRouteKey, LocalExportSource,
-    NextHopAction, PathCell, PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route,
-    RouteRows, RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog,
-    VpnRibRoute, VpnRibRouteKey,
+    AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnIndex, EvpnRibRoute, FamilyPrefixMap, FlowSpecKey,
+    FlowSpecRoute, LabeledBodySlab, LabeledRibRouteKey, LocalExportSource, NextHopAction, PathCell,
+    PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route, RouteRows, RouteSlab,
+    RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog, VpnRibRoute, VpnRibRouteKey,
 };
 use std::collections::hash_map;
 
@@ -177,7 +176,7 @@ pub(crate) struct RetiringAdjRibOut {
     prefixes: Option<FamilyPrefixMap<PathCell>>,
     path_lists: Option<RouteSlab<PathList>>,
     flowspec: Option<hash_map::IntoIter<FlowSpecKey, FlowSpecRoute>>,
-    evpn_index: Option<ShardedMap<EvpnRouteKey, u32>>,
+    evpn_index: Option<EvpnIndex>,
     evpn_bodies: Option<RouteSlab<EvpnRibRoute>>,
     bgpls: Option<hash_map::IntoIter<BgpLsRouteKey, BgpLsRibRoute>>,
     vpn: Option<ShardedMap<VpnRibRouteKey, VpnRibRoute>>,
@@ -279,10 +278,10 @@ impl RetiringAdjRibOut {
             })
             && retire_slab(&mut self.path_lists, budget, checkpoint)
             && retire_owned_iter(&mut self.flowspec, budget, checkpoint)
-            && retire_slab(&mut self.evpn_bodies, budget, checkpoint)
             && self
                 .cursor
                 .release(&mut self.evpn_index, budget, checkpoint)
+            && retire_slab(&mut self.evpn_bodies, budget, checkpoint)
             && retire_owned_iter(&mut self.bgpls, budget, checkpoint)
             && self.cursor.release(&mut self.vpn, budget, checkpoint)
             && self.cursor.release(&mut self.vpn_paths, budget, checkpoint)

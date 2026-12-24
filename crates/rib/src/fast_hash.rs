@@ -2,6 +2,8 @@
 //! hasher change is a one-line edit. The `HashDoS` rationale for the choice
 //! is the block at the top of `adj_rib_in`.
 
+pub(crate) mod evpn;
+
 /// `BuildHasher` for the route-bearing maps. Construct it with
 /// `FastState::default()`, never a unit literal, so a seeded hasher can
 /// replace it here without touching call sites.
@@ -219,7 +221,7 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
     }
 }
 
-impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
     ShardedMap<K, V, SPLIT, N, PRESIZE>
 {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -280,7 +282,11 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
         }
         *self = Self::Split(shards);
     }
+}
 
+impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+    ShardedMap<K, V, SPLIT, N, PRESIZE>
+{
     #[inline]
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
@@ -407,7 +413,11 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
             }
         }
     }
+}
 
+impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+    ShardedMap<K, V, SPLIT, N, PRESIZE>
+{
     /// Pre-grow for a batch of up to `additional` new keys that are not
     /// known yet. A split map gives each shard an even share, so a skewed
     /// batch can still regrow one shard, which moves only that shard.
