@@ -3806,7 +3806,9 @@ category, type, peer, family, and prefix filters after compatibility validation.
 
 Route events are sourced from the structured RIB broadcast,
 including export-policy denial events (`route_policy_filtered`) for unicast
-routes present in Loc-RIB but filtered from an outbound peer;
+routes present in Loc-RIB but filtered from an outbound peer (after a policy
+reload shared by a group these follow in pages, and a path that is withdrawn
+before its page gets none);
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received
 events; policy events are sourced from the peer manager after a runtime policy

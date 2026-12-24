@@ -2860,12 +2860,12 @@ RIB checks competing paths for that prefix against the same tables.
 | `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
 | `proof_budget` | The replay's proof fits under neither recovery cap, for a joiner that shares another registration's one-turn send. A joiner that sends alone reports `peer_limit` or `daemon_limit` instead |
 | `policy_evaluation` | The export policy could not be evaluated privately, page by page |
-| `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed |
+| `source_changed` | The reload lost its last eligible original session, its source or destination changed, or its RPKI/ASPA snapshot changed. A client whose control communities setting changed during the build also counts here |
 | `lag` | A build or destination preparation exceeded its lag or rewind budget, or a clean cohort reached its precommit time limit. For `initial_replay` and `grouped_resync`, the replay rewound more than 8 times: churn overflowed its repair log, or policy moves, dirty marks, forced refreshes or releases arrived faster than its rescan could finish. For a client with Add-Path send, inserts moved the Loc-RIB's buckets under one pass over its initial table 64 times, and the table went out in one turn. For `release_selection`, a prefix finished over budget after the walk discarded eight partial selections |
 | `slot_busy` | Another paced build held the build slot. For `source_retirement`, the slot already held another table, so the old table was released inside the commit |
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
-| `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
+| `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort. For `reload_build`, the comparison made with the build pages did not cover both tables, so the last turn compared them again |
 | `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
@@ -2935,12 +2935,9 @@ writer's refusal keeps its own cause.
 `ineligible_shape` covers mixed destinations
 within a source group, incompatible group keys, an occupied destination with
 a dataset-dependent policy, a per-client-best source that cannot use a
-speculative destination, or an empty cohort. It also counts each client
-handed back because the new policy denies more paths than the local RIB has
-routes, over 1,024 for all clients together, and the shared move has no room
-to record them for another client. While route selection waits for End-of-RIB,
-it also counts each client handed back because the records of sent routes
-would gain more routes in one command than the old and new tables have.
+speculative destination, or an empty cohort. While route selection waits for
+End-of-RIB, it also counts each client handed back because the records of sent
+routes would gain more routes in one command than the old and new tables have.
 When no member is ready for a shared move, the batch counts
 `ineligible_shape` only if it did not already count a member refusal for that
 cohort.
