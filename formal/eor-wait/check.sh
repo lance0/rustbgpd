@@ -15,6 +15,9 @@ control() {
     reject "$1-$2" "$3" "/^CONSTANT /{s/Run = .*/Run = \"$1\"/;s/Omit = .*/Omit = \"$2\"/;}"
 }
 control roster old RoutesFirst
+control roster listed RoutesFirst
+control overlap listed RoutesFirst
+control roster survivor RoutesFirst
 control roster cutoff RoutesFirst
 control families data RoutesFirst
 control families reload StartupWait

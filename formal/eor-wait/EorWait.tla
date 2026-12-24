@@ -16,12 +16,20 @@ Local == "local"
 Keys(f) == (Sources \cup {Local}) \X {f}
 From(p) == {p} \X Families
 Up(m) == m \notin {"down", "disabled", "deleted", "edited"}
-Helper(m) == m \in {"gr", "partial", "helper", "added", "dynamic"}
+Helper(m) == m \in {"gr", "partial", "helper", "survivor", "added", "dynamic"}
 Negotiated(m) == IF ~Up(m) \/ m = "other" THEN {}
                  ELSE IF m = "partial" THEN {"ip"} ELSE Families
-\* R=1 speakers and helper-only OPENs owe no input for this gate.
-Expected(m) == IF m \in {"gr", "partial"} \/ (Omit = "cycle" /\ m = "restart")
-               THEN Negotiated(m) ELSE {}
+\* RFC 4724 4.1 and 4.2: a peer that exchanged GR with us and is not itself
+\* restarting (R=1) sends End-of-RIB for every negotiated family. "helper"
+\* stands for any OPEN whose own GR list omits the family, usually an empty
+\* list. The list covers what we retain on ITS restart, not what it sends.
+Owes(m) == IF m \in {"gr", "partial", "helper", "survivor"} THEN Negotiated(m) ELSE {}
+\* What the daemon waits for: exactly that. "listed" is the rule it had
+\* before, by which a list without the family ruled the source out. In the
+\* "survivor" control its own End-of-RIB, sent at once, ends the wait.
+Expected(m) == IF <<Omit, m>> \in {<<"listed", "helper">>, <<"survivor", "survivor">>} THEN {}
+               ELSE IF Omit = "cycle" /\ m = "restart" THEN Negotiated(m) ELSE Owes(m)
+Awaited == {k \in waiting : Up(mode[k[1]]) => k[2] \in Expected(mode[k[1]])}
 SourceHold(m, pending) == pending /\ Omit # "old" /\
     (Helper(m) \/ (m = "restart" /\ Omit = "receiver"))
 
@@ -33,7 +41,7 @@ Selection(p, m) == [f \in DOMAIN selecting |->
 Release(next) == [f \in {g \in DOMAIN next : next[g] # {}} |-> next[f]]
 Frozen(f) == f \in DOMAIN selecting /\ selecting[f] # {}
 Held(f) == Frozen(f) \/ grace \/
-           (SourceHold(mode[Receiver], waiting \cap Keys(f) # {}) /\
+           (SourceHold(mode[Receiver], Awaited \cap Keys(f) # {}) /\
             ~(Omit = "cutoff" /\ clock = "limit"))
 
 \* wire is the receiver's view. Stale local keys survive disconnect, but
@@ -61,6 +69,8 @@ Init == /\ IF Run = "refresh" THEN RefreshStart ELSE Start
 
 \* eor_source_up: only a surviving startup entry can be awaited. The
 \* added and dynamic sessions can advertise but never enter either gate.
+\* `waiting` keeps every table still owed, so that RoutesFirst sees one the
+\* daemon does not wait for; Awaited is the part it does.
 Opens(p) == CASE mode[p] = "deleted" -> {"added", "dynamic"}
               [] mode[p] = "edited" -> {"partial"}
               [] mode[p] \notin {"down", "disabled"} -> {}
@@ -69,7 +79,7 @@ Opens(p) == CASE mode[p] = "deleted" -> {"added", "dynamic"}
                           \cup (IF Run = "families" THEN {"partial"} ELSE {})
 Open(p, m) ==
     /\ mode' = [mode EXCEPT ![p] = m]
-    /\ waiting' = waiting \ (From(p) \ ({p} \X Expected(m)))
+    /\ waiting' = waiting \ (From(p) \ ({p} \X Owes(m)))
     /\ selecting' = IF p \notin Sources \/ m \in {"added", "dynamic"} THEN selecting
                     ELSE Release(Selection(p, m))
     /\ client' = IF p # Receiver THEN client ELSE
@@ -114,6 +124,16 @@ Announce(p, f) ==
            (p # Receiver /\ Helper(mode[Receiver]) /\ f \in client.marked
             /\ <<p, f>> \in waiting)]
     /\ UNCHANGED <<mode, waiting, selecting, clock, grace, pair>>
+
+\* fail_over_registration: a second session replaced p's and dropped. The
+\* survivor lost its rows and is asked for a refresh. Its own End-of-RIB
+\* proves nothing, so End now stands for the end of that refresh. It can
+\* drop during the refresh (Close) or survive another collision.
+Failback(p) == /\ p # Receiver /\ mode[p] \in {"gr", "helper", "survivor"}
+               /\ mode' = [mode EXCEPT ![p] = "survivor"]
+               /\ rows' = rows \ From(p)
+               /\ selecting' = Release(Selection(p, "survivor"))
+               /\ UNCHANGED <<waiting, clock, grace, client, pair>>
 
 \* Only a current session may complete its table. Completion is final
 \* for the source wait, even if the peer subsequently flaps.
@@ -204,6 +224,7 @@ Next == IF Run = "mutual" THEN Mutual ELSE IF Run = "refresh" THEN RefreshNext E
          \/ \E m \in Opens(p) : Open(p, m)
          \/ \E why \in {"deleted", "disabled", "down"} : Close(p, why)
     \/ \E p \in Sources, f \in Families : Announce(p, f) \/ End(p, f)
+    \/ \E p \in Sources : Failback(p)
     \/ \E f \in Families : Service(f) \/ Toggle(f)
     \/ Limit \/ Deadline \/ ReplayComplete \/ Reload
     \/ UNCHANGED <<mode, waiting, selecting, clock, rows, grace, client, pair>>

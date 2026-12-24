@@ -20,10 +20,20 @@ away. Only the marker toward a helper still waits for that source.
 It only shrinks. Adding a neighbor or family by reload cannot extend it.
 Removing a family from a missing neighbor keeps the same neighbor identity
 and does not shorten the wait. Its next OPEN can rule the family out. A return
-with Restart State set, without GR, without the family or with an empty GR
-family list rules the source out. A helper with an empty list can still
-keep our stale routes. A current session's End-of-RIB finishes that family's
-wait for the source. Neither exclusion nor completion is undone by a flap.
+with Restart State set, without GR or without negotiating the family rules
+the source out. The families in its own GR capability do not matter: they say
+which routes we keep when *it* restarts, not which tables it sends. A
+helper-only source lists none, owes End-of-RIB for every negotiated family
+(RFC 4724 §4.2) and holds back both selection and our marker. A current
+session's End-of-RIB finishes that family's wait for the source. Neither
+exclusion nor completion is undone by a flap.
+
+A second session of a source can replace the first and then drop
+(`Failback`). The surviving session lost the rows it had sent and is asked
+for an enhanced refresh. Its own End-of-RIB can arrive before that refresh
+and ends nothing: `End` then stands for the end of the refresh. The survivor
+can drop during it, or survive another collision. A refresh that is refused
+or never answered is a history without `End`, which `Deadline` finishes.
 
 `Limit` removes missing sources 30 seconds after process start. A source
 already sending a table keeps its place. If it drops before finishing,
@@ -81,13 +91,21 @@ writer at a time: no receiver can read another receiver's outbound markers.
   carried deletion needs one while a hold applies. If no service succeeds
   until all holds end, a stale key can instead leave at End-of-RIB.
 
-The controls remove the source hold (the old behavior), cut off a slow
-sender at 30 seconds, skip data, repeat a marker, ignore the restart
-deadline, wait on a restarting peer in each direction, and lose each kind
-of carried deletion. Two more prune a family at reload and make every
-dirty peer wait for resync before answering a refresh, even when only its
-sibling family is held. Each must violate its named invariant with TLC exit
-12. A timeout or a different error fails the check.
+`waiting` keeps every table still owed under RFC 4724, whether or not the
+daemon waits for it (`Awaited`). `RoutesFirst` can therefore see a table that
+the daemon ignores. An earlier version of this model took both from one rule,
+in which an empty list ruled the source out, and could not find that fault.
+
+The controls remove the source hold (the behavior before the wait existed),
+rule a source out by its GR family list (`listed`: the helper-only source's
+table then follows our marker), let a survivor's own End-of-RIB end the wait
+(`survivor`), cut off a slow sender at 30 seconds, skip data, repeat a
+marker, ignore the restart deadline, wait on a restarting peer in each
+direction, and lose each kind of carried deletion. Two more prune a family
+at reload and make every dirty peer wait for resync before answering a
+refresh, even when only its sibling family is held. Each must violate its
+named invariant with TLC exit 12. A timeout or a different error fails the
+check.
 
 ## Correspondence and limits
 
@@ -100,18 +118,20 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 | `Request`, `Refuse`, `Retry` | `route_refresh.rs` queues answers. `refresh_rides_resync` distinguishes outstanding data from a caught-up peer waiting only for a sibling gate. |
 | `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
 | `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
+| `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs`. |
 | `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
 
-A service stands for ordered delivery, not one actor turn or TCP write.
-The model omits collision failback, interface rebinding, simultaneous
-writers competing for credit, retained inbound routes after a drop, ORF,
-RT-Constrain, policy, Add-Path and the carry limit. It counts initial
-markers separately from refresh answers. A retry represents an entire
-enhanced refresh response, not the individual packets or timer scheduling.
-The model starts after startup filtering and uses one grace flag in the
-injection runs, not per-family controller deadlines. A source drop removes its row. Local
-and received keys do not collide here. The restart hold model covers
-replacement at the same key, unread envelopes and the documented candidate
-exceptions. Neither model guarantees delivery to a permanently blocked
-writer or after shutdown.
+A service stands for ordered delivery, not one actor turn or TCP write. The
+model covers a collision in one step, only for a source and only for one
+that supports enhanced refresh; without it a survivor is not waited for. It
+omits interface rebinding, simultaneous writers competing for credit,
+retained inbound routes after a drop, ORF, RT-Constrain, policy, Add-Path
+and the carry limit. It counts initial markers separately from refresh
+answers. A retry represents an entire enhanced refresh response, not the
+individual packets or timer scheduling. The model starts after startup
+filtering and uses one grace flag in the injection runs, not per-family
+controller deadlines. A source drop removes its row. Local and received keys
+do not collide here. The restart hold model covers replacement at the same
+key, unread envelopes and the documented candidate exceptions. Neither model
+guarantees delivery to a permanently blocked writer or after shutdown.
