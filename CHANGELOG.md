@@ -779,7 +779,8 @@ flooding, planned restarts and gRPC clients over TCP.
   withdrawn. This happened when a reload gave it an export policy that allows
   more routes while our End-of-RIB was still going out to the neighbors, a few
   at a time, and one of those routes was withdrawn before the neighbor's turn.
-  Such a neighbor now changes its policy by itself, not together with others.
+  Such a neighbor is now moved to the new policy on its own, not together with
+  others.
 - [`rbgp policy test --direction import`](docs/reference/rpol-language.md#live-rib-policy-dry-runs)
   no longer counts `set next-hop self` as a change on a route that already
   has the address import installs. Its samples now stop at about 3 MiB, so
