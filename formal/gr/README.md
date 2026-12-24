@@ -34,9 +34,21 @@ A waiter does not imply a stale path: a family waits for End-of-RIB even after a
 
 When a session ends that gave a family a zero Restart Time (or left it out of GR) and a zero LLST, the family is withdrawn, including LLGR-stale paths from an earlier restart whose LLST still runs. RFC 9494 §4.2 applies only base BGP to that end.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `OmittedGone`, `ListedRetained` | RFC 4724 §4.2 and RFC 9494 §4.2. Both also remove a listed family whose Forwarding State bit or F bit is clear. The daemon [keeps it](../../docs/reference/rfc-notes.md#all-gr-families-retained) |
+| `StaleBounded` | RFC 4724 §4.2, RFC 8538 §4.1 and RFC 9494 §4.2 |
+| `OriginalDeadline`; in `Released`, that an LLST does not start again | RFC 9494 §4.2, see below |
+| `RefreshedKept` | RFC 4724 §4.2 |
+| `ConsecutiveRestart` | RFC 4724 §4.2, RFC 8538 §4.1 and RFC 9494 §4.2, see below |
+| A GR timer that ends on a live session makes paths LLGR-stale | Our own documentation only. RFC 9494 §4.2 differs, see below |
+| `WaitersMatch`, `GaugesMatch`, the rest of `Released` | Internal consistency; no outside source |
+
 `ConsecutiveRestart` joins three rules. RFC 4724 §4.2: after consecutive restarts, "a route (from the peer) previously marked as stale MUST be deleted". [RFC 8538](https://www.rfc-editor.org/rfc/rfc8538) §4.1 lifts that with the N bit. RFC 9494 §4.2 lifts it with LLGR: "the previously marked stale routes MUST NOT be deleted before the timer for the Long-Lived Stale Time expires". When a replacement arrives before the old session's end, that end is unknown, so the model and the code do not apply N there.
 
-The long-lived timer follows RFC 9494 §4.2: a running one is never started again, and when it ends during a replay, "any stale routes that the peer has not refreshed are removed". One rule is rustbgpd's own. If a connected peer sends no End-of-RIB before the GR timer ends, its unrefreshed paths in a family with a positive LLST become LLGR-stale. RFC 9494 §4.2 applies the RFC 4724 procedures after a reconnect. There such a timer is optional and ends the retention, so the paths would be deleted. The [configuration reference](../../docs/reference/configuration.md) describes the effect.
+The long-lived timer follows RFC 9494 §4.2: a running one is never started again, and when it ends during a replay, "any stale routes that the peer has not refreshed are removed". The rule for a live session is rustbgpd's own. If a connected peer sends no End-of-RIB before the GR timer ends, its unrefreshed paths in a family with a positive LLST become LLGR-stale. RFC 9494 §4.2 applies the RFC 4724 procedures after a reconnect. There such a timer is optional and ends the retention, so the paths would be deleted. The [configuration reference](../../docs/reference/configuration.md#long-lived-graceful-restart-rfc-9494) describes the effect.
 
 ## Seeded bugs
 
@@ -72,7 +84,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - Pages. The daemon marks, promotes and sweeps a large table in pages, and keeps later input that depends on them waiting until the last one ([model of the input order](../inbound-order/README.md)). Here each is one step.
 - A `PeerUp` without the staged OPEN context. Transport always stages it.
 - An OPEN that lists a family twice for LLGR. The code takes the shortest time (`peer_stale_time` in `../update.rs`), so a zero one counts as here.
-- The F bit: the code [does not check it](../../docs/reference/rfc-notes.md#all-gr-families-retained).
+- The F bit, which the code does not check.
 
 ## Action map
 
