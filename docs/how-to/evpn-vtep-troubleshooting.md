@@ -244,6 +244,10 @@ entries of a VXLAN device with its own VNI stay. On a shared
 (collect-metadata) VXLAN device, the flood entries go too, so that traffic is
 lost until they are back.
 
+On a shared VXLAN device, the kernel maps a VNI to one VLAN only. After the
+reload, remove the old VLAN's tunnel mapping and then add the new one. The
+instance is not ready, and its traffic is lost, until the new mapping exists.
+
 Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
 VLAN on the `master` line:
 
