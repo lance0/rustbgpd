@@ -22,8 +22,10 @@
 //!
 //! - **Versions** — v2 (8210bis) is preferred for ASPA support, with
 //!   automatic fallback to v1 (RFC 8210) on explicit rejection (error
-//!   code 4) or pre-session disconnect. Every PDU in a session must carry
-//!   the negotiated version; a mismatch ends the session.
+//!   code 4), or when the cache disconnects, answers at a lower version,
+//!   or leaves the query unanswered until the transaction deadline before
+//!   it accepts v2. Every PDU in a session must carry the negotiated
+//!   version; a mismatch ends the session.
 //! - **Epoch model** — `(protocol version, session ID, serial)` is
 //!   tracked as ONE per-cache epoch, advanced only as a unit at a
 //!   validated End of Data. Incremental data is applied only when the

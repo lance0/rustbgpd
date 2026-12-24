@@ -3,7 +3,7 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## Unreleased
+## 0.12.2 - 2026-12-24
 
 - `VrpManager::with_record_observer` reports each cache's retained counts
   and flags a drop of more than 2% at an accepted End of Data. A flush
