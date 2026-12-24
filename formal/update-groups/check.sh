@@ -59,10 +59,12 @@ three+=";s/Lossy = .*/Lossy = FALSE/;$(events '"together", "clean"')"
 hold='s/Start = .*/Start = {"a"}/;s/Sources = .*/Sources = {}/;s/Plain = .*/Plain = {}/;s/Budget = .*/Budget = 4/'
 hold+=";s/Tagged = .*/Tagged = {\"p\", \"q\"}/;$(events '"hold", "sessions", "pages", "alone", "together"')"
 late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
+prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
     PageAfterRelease MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
+heap=2g start accept hold-prepared "$prepared" PrepareInHold Commit Refuse ResyncInHold Release Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
 start accept three-clients "$three" MoveTogether Commit Refuse
@@ -89,6 +91,8 @@ start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alo
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
 start reject change-after-release HoldsItsView '"change-is-sent"' "$hold"
 start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
+start reject prepared-beside-routes NothingBeforeRelease '"clean-beside-empty"' "$prepared"
+start reject prepared-changes-record HoldsItsView '"recorded-prefixes-stay"' "$prepared"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"

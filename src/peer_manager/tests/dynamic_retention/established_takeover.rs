@@ -1020,6 +1020,61 @@ async fn zero_peer_restart_time_does_not_assume_retention() {
     rib_task.abort();
 }
 
+/// RFC 9494 §4.1: a member that lists no family for the ordinary phase takes
+/// over its Established session too, and a failed reconnect keeps its routes
+/// and its slot in the long-lived phase.
+#[tokio::test]
+async fn long_lived_only_member_takes_over_and_keeps_its_routes() {
+    let mut open = gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 90, 120);
+    for capability in &mut open.capabilities {
+        if let Capability::GracefulRestart { families, .. } = capability {
+            families.clear();
+        }
+    }
+    open.capabilities
+        .push(Capability::LongLivedGracefulRestart(vec![
+            rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: false,
+                stale_time: 300,
+            },
+        ]));
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .llgr_stale_time = Some(3600);
+    let mut old = accept(&mut mgr).await;
+    establish_with(&mut mgr, &mut old, open.clone()).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    let (new, session) = start_takeover(&mut mgr, open).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), session);
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 1 && ret.stale_routes == 1
+    })
+    .await;
+    drop(new);
+    wait_back_to_idle(&mut mgr, session).await;
+    settle(&mut mgr).await;
+
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 1 && ret.stale_routes == 1
+    })
+    .await;
+    rib_task.abort();
+}
+
 /// Commit a peer-group edit through the real mutation path.
 async fn edit_group(
     mgr: &mut PeerManager,

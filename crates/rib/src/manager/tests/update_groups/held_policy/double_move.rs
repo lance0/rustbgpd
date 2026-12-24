@@ -263,6 +263,69 @@ fn a_first_move_without_room_sends_the_live_family_and_no_held_route() {
     assert!((daemon_episodes(&fleet.manager) - 1.).abs() < f64::EPSILON);
 }
 
+/// After the release, a reload built in pages moves clients that still wait for
+/// the sweep of their last change. The IPv4 rows are the sweep's to send.
+#[test]
+fn a_paged_reload_leaves_the_held_rows_to_a_waiting_sweep() {
+    let [gone, added, v6a, v6b] = fixture_prefixes();
+    for denied in [None, Some(added)] {
+        let mut fleet = old_fleet(added);
+        let movers = fleet.members[..2].to_vec();
+        let mut clients: [Client; 2] = Default::default();
+        for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+            client.read(rx);
+        }
+        let _waiter = arm(&mut fleet);
+        for &peer in &movers {
+            fleet.manager.owe_eor(peer, FAMILY);
+        }
+        replace(&mut fleet.manager, &movers, &policy(MIDDLE, Some(gone)));
+        for (&peer, rx) in movers.iter().zip(&mut fleet.receivers) {
+            clients[usize::from(peer == movers[1])].read(rx);
+            let writer = &fleet.manager.outbound_peers[&peer];
+            while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        }
+        fleet.manager.expire_selection_deferral();
+        while fleet.manager.unicast_release_runnable() {
+            fleet.manager.advance_unicast_release();
+        }
+        for (i, client) in clients.iter_mut().enumerate() {
+            client.read(&mut fleet.receivers[i]);
+            client.order.clear();
+            assert!(fleet.manager.held_policy_pending(movers[i]));
+        }
+
+        fleet.manager.first_group_build_min_routes = 1;
+        let latest = policy(NEW, denied);
+        let (reply, mut response) = oneshot::channel();
+        fleet
+            .manager
+            .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&movers, &latest),
+                reply,
+            });
+        assert!(fleet.manager.first_group_build.is_some(), "{denied:?}");
+        while fleet.manager.first_group_build.is_some() {
+            fleet.manager.advance_first_group_build();
+        }
+        assert_eq!(response.try_recv().unwrap().unwrap(), vec![], "{denied:?}");
+        for (i, client) in clients.iter_mut().enumerate() {
+            client.read(&mut fleet.receivers[i]);
+            assert_table(client, [(gone, OLD), (v6a, NEW), (v6b, NEW)]);
+        }
+        let expected: Vec<_> = [gone, added, v6a, v6b]
+            .into_iter()
+            .filter(|&prefix| Some(prefix) != denied)
+            .map(|prefix| (prefix, NEW))
+            .collect();
+        for (i, client) in clients.iter_mut().enumerate() {
+            finish_release(&mut fleet, client, i);
+            assert_table(client, expected.iter().copied());
+            assert_eq!(client.markers, 1);
+        }
+    }
+}
+
 /// What happens in the hold after the move whose record found no room.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum After {

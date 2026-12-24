@@ -537,6 +537,9 @@ fn authoritative_reload_repairs_displaced_winners_and_withdrawals_behind_the_cur
         for fleet in [&paced, &synchronous] {
             check_group_and_wire(fleet, target, keys[0]);
         }
+        for fleet in [&mut paced, &mut synchronous] {
+            while fleet.manager.advance_denial_records() {}
+        }
         for n in MOVERS {
             let peer = receiver(n);
             assert_eq!(

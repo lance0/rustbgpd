@@ -7,6 +7,7 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod live_family;
 mod record_in_use;
 
 use std::collections::BTreeMap;
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::super::outbound_prefix_limits::limit_config;
-use super::super::update_groups::community_chain;
+use super::super::update_groups::{community_chain, deny_statement};
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
@@ -372,6 +373,10 @@ struct World {
     context: String,
     seen: Seen,
     trace: bool,
+    /// Turns without a message after which nothing more is expected.
+    quiet: usize,
+    /// Some policies deny routes.
+    denying: bool,
 }
 
 impl Drop for World {
@@ -393,6 +398,7 @@ struct Seen {
     expired: usize,
     reloads: usize,
     limits: usize,
+    denials: usize,
     tables: usize,
     rows: usize,
     received: usize,
@@ -645,6 +651,7 @@ impl World {
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
         }
+        manager.actor_turn_check = Some(live_family::records_are_complete);
         let metrics = manager.metrics.clone();
         Self {
             actor: Box::pin(manager.run_actor()),
@@ -668,6 +675,8 @@ impl World {
             context: format!("seed={seed} {shape:?}"),
             seen: Seen::default(),
             trace: setting("HOLD_TRACE", 0) != 0,
+            quiet: 400,
+            denying: false,
         }
     }
 
@@ -1165,6 +1174,13 @@ impl World {
             0 => None,
             tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
         };
+        let policy = policy.map(|chain| {
+            if self.denying {
+                self.deny_some(chain)
+            } else {
+                chain
+            }
+        });
         let mut other = policy.clone();
         let mut undo = None;
         let mut policy = policy;
@@ -1292,6 +1308,20 @@ impl World {
             pending = outcome.pending;
             cost = outcome.cost;
         }
+    }
+
+    /// The best routes, the others or none.
+    fn deny_some(&mut self, chain: PolicyChain) -> PolicyChain {
+        let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+        deny.prefix = None;
+        match self.next(3) {
+            0 => deny.match_local_pref_ge = Some(110),
+            1 => deny.match_local_pref_le = Some(110),
+            _ => return chain,
+        }
+        let mut policies = chain.policies;
+        policies[0].policy.entries.insert(0, deny);
+        PolicyChain::from_named(policies)
     }
 
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
@@ -1485,7 +1515,7 @@ impl World {
                 0
             };
             let ended = |client: &Client| client.ends.len() == client.families.len();
-            if quiet > 400 && self.clients.iter().all(ended) {
+            if quiet > self.quiet && self.clients.iter().all(ended) {
                 return;
             }
             let state = self.clients.iter();
@@ -1604,6 +1634,14 @@ async fn random_holds_with_little_record_room() {
     run(seeds.chain(LITTLE_ROOM), Some(limit), false).await;
 }
 
+/// The same with policies that deny routes. A client can still owe records of
+/// denied paths when a hold starts or ends, and when it moves again.
+#[tokio::test(start_paused = true)]
+async fn random_holds_and_denials_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    run_with(first..first + setting("HOLD_SEEDS", 40), None, false, true).await;
+}
+
 /// The same with policies that deny routes and are taken back, injected
 /// blackholes, control communities, OTC, and a client that some routes do not
 /// fit.
@@ -1616,6 +1654,15 @@ async fn random_holds_with_route_controls() {
 }
 
 async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, controls: bool) {
+    run_with(seeds, record_limit, controls, false).await;
+}
+
+async fn run_with(
+    seeds: impl Iterator<Item = u64>,
+    record_limit: Option<usize>,
+    controls: bool,
+    denying: bool,
+) {
     let steps = setting("HOLD_STEPS", 160);
     let work = |name: &str| {
         crate::manager::slice_timing::group_work()
@@ -1627,6 +1674,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, cont
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
+        "denial_record_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();
@@ -1635,6 +1683,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, cont
     for seed in seeds {
         count += 1;
         let mut world = World::new(seed, record_limit, controls);
+        world.denying = denying;
         // Some routes arrive before the first hold, some clients inside it.
         world.start().await;
         for _ in 0..steps {
@@ -1643,7 +1692,9 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, cont
         world.finish().await;
         world.compare();
         world.fallbacks(&mut causes);
-        world.empty().await;
+        if !denying {
+            world.empty().await;
+        }
         let seen = std::mem::take(&mut world.seen);
         all.ends += seen.ends;
         all.stable_rows += seen.stable_rows;
@@ -1656,6 +1707,9 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, cont
         all.rows += seen.rows;
         all.received += seen.received;
         all.undone += seen.undone;
+        if denying {
+            all.denials += world.compare_denials().await;
+        }
     }
     let did: Vec<_> = names
         .iter()
@@ -1663,6 +1717,9 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, cont
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
+    if denying {
+        assert!(all.denials > 0 && did[3].1 > 0);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1986,7 +2043,7 @@ async fn random_releases_beside_a_first_table_match_a_new_manager() {
 
 impl World {
     /// The denied routes the manager keeps for each client, too.
-    async fn compare_denials(&mut self) {
+    async fn compare_denials(&mut self) -> usize {
         self.tx = mpsc::channel(1).0;
         let manager = tokio::time::timeout(Duration::from_secs(9), &mut self.actor).await;
         let manager = manager.expect("the actor ends with its input");
@@ -1996,14 +2053,18 @@ impl World {
             .map(|client| (client.n, client.families.clone(), client.policy.clone()))
             .collect();
         let (expected, _) = reference_manager(&self.input, self.shape, &clients);
+        let mut count = 0;
         for (n, ..) in clients {
+            let [got, expected] =
+                [&manager, &expected].map(|manager| retained_policy_rejection_keys(manager, id(n)));
             assert_eq!(
-                retained_policy_rejection_keys(&manager, id(n)),
-                retained_policy_rejection_keys(&expected, id(n)),
+                got, expected,
                 "{}: denied routes of client {n}",
                 self.context
             );
+            count += got.len();
         }
+        count
     }
 
     /// `count` neighboring prefixes of `n`'s table, the lowest ones half the

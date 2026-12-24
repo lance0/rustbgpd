@@ -122,6 +122,7 @@ impl EstablishedPolicyPeerAcks {
 /// The negotiated session a capability-reporting test session answers with.
 fn negotiated_session(route_refresh: bool) -> rustbgpd_transport::NegotiatedSessionState {
     rustbgpd_transport::NegotiatedSessionState {
+        restart_negotiated: false,
         bmp_peer_up_pending: false,
         local_address: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
         import_next_hop_self: rustbgpd_transport::PrePolicyNextHopSelf {

@@ -91,7 +91,15 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that many normal turns before borrowing again after exhaustion.
 * **Reload:** the same four-page suffix with one input page per poll at most.
   Closing discovery seals intake (empty residual frontier here); 64 behind
-  turns cause counted retirement and fallback. Both paths finish.
+  turns cause counted retirement and fallback. Both paths finish. The build
+  pages also compare the new table with the old one, which the model leaves
+  out: the old table is read once, and behind the sealed intake nothing adds
+  to its change log.
+* **Records of denied paths** follow a shared move in pages of their own.
+  They are not modeled either. Their list is fixed when the clients move,
+  input adds nothing to it, and every page finishes at least one entry. A
+  reload of the same clients waits for them, and then the pages get as much
+  time as the input.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
 
@@ -165,5 +173,5 @@ and bounds when the corresponding owner changes.
 | `Owed`, `CatchUpTurn`, `Borrows`, `Clients` | `initial_member_replay.rs`: `catch_up_owed`, `catch_up_initial_member`, `catch_up_unfinished`, `service_initial_member_replay` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
 | `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
-| `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload` |
+| `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload`; `update_groups/reload_comparison.rs`: `walked`, `reload_comparison_settled` |
 | Departure `Poll`, `Finish` | `source_departure.rs`: `classify`, `poll_source_departure_unit`, `advance_departure_retirement_page` |
