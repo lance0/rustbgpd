@@ -136,7 +136,9 @@ from the re-pin tree. Older dated receipts retain their original peer versions.
 Privileged containerlab/netns receipts on hosted runners via
 [`.github/workflows/kernel-dataplane.yml`](../.github/workflows/kernel-dataplane.yml)
 (lab-relevant PRs, non-documentation pushes to `main`, manual dispatch). Kernel claims are
-proved with kernel evidence (routes, FDB rows, nexthop groups, netdev state).
+proved with kernel evidence (routes, FDB rows, nexthop groups, netdev state). Several receipts
+share a job (`m36_m37_m37-ip_m38`, `m42_m50_m52_m58`, and the FRR, VRF and GoBGP EVPN bundles);
+each scenario still deploys, tests and proves teardown in turn.
 
 | Receipt | Proves | Peer stack |
 |---------|--------|------------|
@@ -345,7 +347,7 @@ artifacts under [`artifacts/soak/`](artifacts/soak). Harnesses live in
 |----------|---------|-------------------|
 | [`ci.yml`](../.github/workflows/ci.yml) | PRs and pushes to `main`, skipping Markdown-only changes | fmt, clippy (warnings denied), workspace tests, rustdoc, kernel-primitive gate, the exact fail-closed 33-target fuzz inventory, Criterion benchmark-body smokes (including the selection-deferral release self-test and bounded timing/diagnostic MRT snapshot-allocation modes), and committed receipt replays |
 | [`interop.yml`](../.github/workflows/interop.yml) | lab-relevant PR / non-documentation push | The PR-gated M-series table above, one containerlab job per milestone |
-| [`kernel-dataplane.yml`](../.github/workflows/kernel-dataplane.yml) | lab-relevant PR / non-documentation push / manual dispatch | Privileged EVPN/FIB/BFD/TCP-AO dataplane receipts + netns selectors |
+| [`kernel-dataplane.yml`](../.github/workflows/kernel-dataplane.yml) | lab-relevant PR / non-documentation push / manual dispatch | Privileged EVPN/FIB/BFD/TCP-AO dataplane receipts, bundled lab jobs, and netns selectors |
 | [`fuzz.yml`](../.github/workflows/fuzz.yml) | nightly 04:00 UTC + manual dispatch | The sole scheduled 33-target campaign (66 minutes of target time inside its 90-minute bound): all 13 wire targets have tracked seeds; `main` runs restore only a staged, manifest-validated corpus within 20,000 files / 16 MiB, fall back explicitly to tracked seeds on miss or service outage, and seal a fresh bounded bundle after success |
 | [`clusterfuzzlite.yml`](../.github/workflows/clusterfuzzlite.yml) | manual dispatch | On-demand official ClusterFuzzLite address-sanitized code-change fuzzing for the exact 33-target inventory; not a PR or scheduled gate |
 | [`audit.yml`](../.github/workflows/audit.yml) | daily 06:00 UTC | `cargo audit` / dependency advisories |
