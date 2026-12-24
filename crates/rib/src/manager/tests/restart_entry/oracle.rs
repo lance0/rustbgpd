@@ -52,7 +52,6 @@ impl Rng {
     }
 }
 
-type Flags = (bool, bool);
 type Wire = BTreeMap<(Prefix, u32), String>;
 
 thread_local! {
@@ -275,47 +274,6 @@ impl Side {
         }
     }
 
-    // Advertised pages use current flags only when the source paths agree.
-    // Otherwise check against this side's committed row: a full pass can
-    // replace its metadata without emitting a different UPDATE. The query
-    // predicate sees that row before the live flags are filled in.
-    async fn check_flags(
-        &self,
-        peer: PeerId,
-        routes: &[Route],
-        flags: &BTreeMap<(PeerId, Prefix), Option<Flags>>,
-    ) {
-        let mut committed = BTreeMap::new();
-        for row in routes {
-            let listed = (row.is_stale, row.is_llgr_stale);
-            if let Some(expected) = flags.get(&(row.peer, row.prefix)).copied().flatten() {
-                assert_eq!(listed, expected, "{peer} {row:?}");
-            } else {
-                committed.insert((row.prefix, row.path_id), listed);
-            }
-        }
-        let expected_count = u64::try_from(committed.len()).unwrap();
-        if expected_count == 0 {
-            return;
-        }
-        let (reply, response) = oneshot::channel();
-        self.send(RibUpdate::QueryRoutesPage {
-            accept_releasing: false,
-            live: false,
-            scope: RouteQueryScope::Advertised { peer },
-            filter: Some(Box::new(move |row| {
-                committed.get(&(row.prefix, row.path_id))
-                    == Some(&(row.is_stale, row.is_llgr_stale))
-            })),
-            after: None,
-            expected_version: None,
-            page_size: 1,
-            reply,
-        })
-        .await;
-        assert_eq!(response.await.unwrap().unwrap().total, expected_count);
-    }
-
     async fn outcome(&mut self) -> (Outcome, usize) {
         barrier(&self.tx).await;
         let sent = self.fold_wires();
@@ -323,22 +281,8 @@ impl Side {
             self.check_limited(limited);
         }
         let mut received = Vec::new();
-        let mut flags = BTreeMap::new();
         for source in SOURCES {
             let routes = query_received_routes(&self.tx, peer_v4(source)).await;
-            for route in &routes {
-                let current = Some((
-                    route.is_stale,
-                    route.is_llgr_stale
-                        || route
-                            .communities()
-                            .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
-                ));
-                let agreed = flags.entry((route.peer, route.prefix)).or_insert(current);
-                if *agreed != current {
-                    *agreed = None;
-                }
-            }
             received.push(sorted(&routes));
         }
         let mut advertised = Vec::new();
@@ -349,7 +293,6 @@ impl Side {
                 .map(|route| (route.prefix, route.path_id))
                 .collect();
             assert_eq!(listed, wire.keys().copied().collect(), "{address}");
-            self.check_flags(peer_v4(address), &routes, &flags).await;
             if self
                 .limited
                 .is_some_and(|limited| limited.address == address)
@@ -358,9 +301,6 @@ impl Side {
             }
             let unnamed = |route: &Route| Route {
                 path_id: 0,
-                // Checked against this side's input and committed rows above.
-                is_stale: false,
-                is_llgr_stale: false,
                 ..route.clone()
             };
             advertised.push(sorted(&routes.iter().map(unnamed).collect::<Vec<_>>()));
@@ -402,8 +342,9 @@ impl Side {
     }
 }
 
-/// Shape coverage: only paths, losers at winner-only clients, and paths
-/// that a receiver may have advertised alongside a competing route.
+/// Rows of an entering source by what its entry may do with them: the only
+/// path, not the winner, or re-selected. Read from the state both managers
+/// agreed on before the entry.
 fn rows_by_rule(before: &Outcome, source: usize, ranks_losers: bool) -> [usize; 3] {
     fn field(row: &str, index: usize) -> &str {
         row.split(' ').nth(index).unwrap()
@@ -608,7 +549,7 @@ async fn random_histories_match_the_full_entry() {
     }
     eprintln!(
         "entries [restart, long-lived, replaced] {entries:?}; rows [only path, not the winner, \
-         contested] {rows:?}; rows sent [full, skipping, paged] {sent:?}; turns with pages left \
+         re-selected] {rows:?}; rows sent [full, skipping, paged] {sent:?}; turns with pages left \
          [all, with a message waiting] {:?}",
         PAGE_TURNS.get()
     );

@@ -44,9 +44,8 @@ const HOT: u32 = 24;
 /// The histories of a plain run. Every two jobs that can overlap do so in
 /// one of them. The first fails when a departure's changes are not recorded
 /// for a client whose table is being sent, and the last when a refresh is
-/// answered ahead of a first table. Seed 2 overlaps a resend with a
-/// departure and a group build even when GR entry skips selection.
-const SEEDS: [u64; 4] = [92, 2, 157, 352];
+/// answered ahead of a first table.
+const SEEDS: [u64; 3] = [92, 157, 352];
 /// Rows of the source that never changes.
 const STEADY: u32 = 24;
 

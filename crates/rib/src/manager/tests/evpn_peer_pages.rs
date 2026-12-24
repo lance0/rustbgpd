@@ -331,18 +331,17 @@ async fn evpn_page_version_advances_across_gr_retention_and_eor_sweep() {
     let route = make_evpn_imet(Ipv4Addr::new(10, 0, 0, 1), 100);
     manager.process_evpn_announce_chunk(peer, vec![route.clone()]);
     let first = page(&mut manager, scope, None, None, 1).unwrap();
-    // Dispatch fences the pages even when a status-only change skips selection.
-    manager.handle_update(RibUpdate::PeerGracefulRestart {
+    assert!(manager.handle_peer_graceful_restart(
         peer,
-        session_id: 0,
-        restart_time: 120,
-        stale_routes_time: 360,
-        gr_families: evpn_sendable(),
-        peer_notification_gr: false,
-        peer_llgr_capable: false,
-        peer_llgr_families: vec![],
-        llgr_stale_time: 0,
-    });
+        0,
+        120,
+        360,
+        evpn_sendable(),
+        false,
+        false,
+        vec![],
+        0
+    ));
     let retained = page(&mut manager, scope, None, None, 1).unwrap();
     assert_eq!(retained.total, 1);
     assert!(retained.routes[0].is_stale);

@@ -357,9 +357,9 @@ impl RibManager {
             awaiting.remove(&family);
         }
 
-        // A replay already replaced the received row. Only paths still
-        // marked for this sweep can change selection at End-of-RIB.
-        let swept = |stale: bool, long: bool| (gr && stale) || (!keep_llgr_stale && long);
+        // Collect the affected keys BEFORE the sweep below removes the
+        // non-readvertised ones, so the recompute both withdraws swept keys
+        // downstream and re-promotes the retained ones.
         let rib = self.ribs.get(&peer);
         let bound = |len: fn(&AdjRibIn) -> usize, applies: bool| {
             if applies { rib.map_or(0, len) } else { 0 }
@@ -386,44 +386,42 @@ impl RibManager {
             HashSet::with_capacity(bound(AdjRibIn::rtc_len, safi == Safi::RtConstrain));
         inventory();
         if let Some(rib) = rib {
+            // FlowSpec selection keys are AFI-scoped: every rule of this AFI
+            // is re-selected whatever the End-of-RIB's SAFI.
             for route in rib.iter_flowspec().inspect(|_| inventory()) {
-                if route.family() == family && swept(route.is_stale, route.is_llgr_stale) {
+                if route.afi == afi {
                     fs_affected.insert(route.selection_key());
                 }
             }
             if family == (Afi::L2Vpn, Safi::Evpn) {
                 for route in rib.iter_evpn().inspect(|_| inventory()) {
-                    if swept(route.is_stale, route.is_llgr_stale) {
-                        evpn_affected.insert(route.key());
-                    }
+                    evpn_affected.insert(route.key());
                 }
             }
             if safi == Safi::MplsVpn {
                 for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
-                    if route.afi_safi() == family && swept(route.is_stale, route.is_llgr_stale) {
+                    if route.afi_safi() == family {
                         vpn_affected.insert(route.key());
                     }
                 }
             }
             if safi == Safi::LabeledUnicast {
                 for route in rib.iter_labeled_slots().inspect(|_| inventory()).flatten() {
-                    if route.afi_safi() == family && swept(route.is_stale, route.is_llgr_stale) {
+                    if route.afi_safi() == family {
                         labeled_affected.insert(route.key());
                     }
                 }
             }
             if let Some(bgpls_family) = bgpls_family {
                 for route in rib.iter_bgpls().inspect(|_| inventory()) {
-                    if route.family == bgpls_family && swept(route.is_stale, route.is_llgr_stale) {
+                    if route.family == bgpls_family {
                         bgpls_affected.insert(route.key());
                     }
                 }
             }
             if safi == Safi::RtConstrain {
                 for route in rib.iter_rtc().inspect(|_| inventory()) {
-                    if swept(route.is_stale, route.is_llgr_stale) {
-                        rtc_affected.insert(route.key());
-                    }
+                    rtc_affected.insert(route.key());
                 }
             }
         }

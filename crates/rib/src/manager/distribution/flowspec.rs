@@ -100,8 +100,6 @@ impl RibManager {
             .unwrap_or_default();
         let mut fs_affected: HashSet<FlowSpecKey> = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
-        let replay = self.may_refresh_gr(peer);
-        let mut refreshed = false;
         let mut replaced = 0usize;
 
         let (rib_len, flowspec_len) = {
@@ -113,16 +111,7 @@ impl RibManager {
             for mut route in flowspec_announced {
                 debug!(%peer, afi = ?route.afi, safi = ?route.family().1, rd = ?route.rd, rule = %route.rule, "flowspec announced");
                 let stale_key = route.key();
-                if replay
-                    && rib
-                        .get_flowspec(&stale_key)
-                        .is_some_and(|old| old.gr_refreshed_by(&route))
-                {
-                    self.loc_rib.copy_flowspec_staleness(&route);
-                    refreshed = true;
-                } else {
-                    fs_affected.insert(route.selection_key());
-                }
+                fs_affected.insert(route.selection_key());
                 self.attr_intern.intern(&mut route.attributes);
                 replaced += usize::from(rib.insert_flowspec(route));
                 if active_refresh.contains(&stale_key.family())
@@ -154,10 +143,6 @@ impl RibManager {
         self.update_peer_refresh_metrics(peer);
         if !fs_affected.is_empty() {
             self.recompute_and_distribute_flowspec(&fs_affected);
-        } else if refreshed {
-            self.advance_flowspec_table_pages();
-        }
-        if replaced != 0 || !fs_affected.is_empty() {
             self.defer_attr_gc(replaced);
             self.sync_attr_intern_gauge();
         }

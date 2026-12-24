@@ -2102,8 +2102,6 @@ impl RibManager {
         );
         let aspa_contexts =
             matches!(aspa, Revalidation::With(Some(_))).then(crate::route::AspaContextId::snapshot);
-        let replay = self.may_refresh_gr(peer) && self.validation_walk.is_none();
-        let mut refreshed = false;
         let mut affected = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
         let mut displaced = 0;
@@ -2134,19 +2132,10 @@ impl RibManager {
                     _ => {}
                 }
                 debug!(%peer, prefix = %route.prefix, "announced");
+                affected.insert(route.prefix);
                 let prefix = route.prefix;
                 let path_id = route.path_id;
                 self.attr_intern.intern(&mut route.attributes);
-                if replay
-                    && rib
-                        .get(&prefix, path_id)
-                        .is_some_and(|old| old.gr_refreshed_by(&route))
-                {
-                    self.loc_rib.copy_winner_staleness(&route);
-                    refreshed = true;
-                } else {
-                    affected.insert(prefix);
-                }
                 displaced += usize::from(rib.insert(route));
                 let family = prefix_family(&prefix);
                 if active_refresh.contains(&family)
@@ -2175,8 +2164,9 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
-        self.publish_unicast_write(peer, refreshed, !affected.is_empty());
         if !affected.is_empty() {
+            // The chunk's caller advanced the table version before it.
+            self.stamp_received_write(peer);
             // Every inserted prefix registers in the announcing-peers
             // reverse index BEFORE recompute — the index must never
             // under-count (see the `UnicastPrefixPeers` contract).
