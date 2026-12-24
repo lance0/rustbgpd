@@ -707,7 +707,9 @@ impl ConfigTransactionController {
             return Err("accepted-config authority unavailable".to_string());
         };
         let accepted = accepted_rx.borrow().clone();
-        transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await
+        transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted)
+            .await
+            .map(|(document, _)| document)
     }
 
     /// The accepted config file, and the running config under the same source
@@ -722,8 +724,15 @@ impl ConfigTransactionController {
             // is in flight; re-borrowing afterwards could otherwise relabel an
             // older runtime config with a newer external-source manifest.
             let accepted = accepted_rx.borrow().clone();
-            let runtime =
+            let (mut runtime, rpol) =
                 transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await?;
+            // The undo restores the policies that run now, also if their files
+            // change meanwhile. Its plan puts the live dataset handles back.
+            runtime.policy.rpol = rpol;
+            runtime
+                .policy
+                .dataset_bindings
+                .clone_from(&accepted.policy.dataset_bindings);
             let runtime = accepted.derive_config(runtime)?;
             return Ok((accepted, runtime));
         }
@@ -2375,6 +2384,17 @@ impl ConfigTransactionController {
         let plan = self
             .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
             .await?;
+        // The journal holds only the accepted document. If the daemon stops
+        // after the write below, the next start must know this other one.
+        if !Arc::ptr_eq(&document, accepted)
+            && let Some(files) = &pending.v3_files
+            && let Err(error) = files.record_undo_document(document.normalized_toml())
+        {
+            warn!(
+                error_kind = ?error.kind(),
+                "failed to record the undo's config in the v3 commit-confirm metadata; if the daemon stops during this undo, it can refuse the next start"
+            );
+        }
         // The rollback restores the chains the candidate replaced; it is
         // not a forward edit, so it is not refused for a peer that lost
         // Route Refresh inside the confirm window, and it is never unwound
