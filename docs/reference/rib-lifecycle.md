@@ -1058,12 +1058,14 @@ a graceful shutdown resend. Until the resend finishes its first pass,
 the RIB also checks whether each retained route still fits the writer's
 message limit. It withdraws a route that the shutdown community makes
 too large. After the first pass, it checks only the routes that changed
-since the resend sent them, unless the resend restarted: then it checks
-every route again until that pass ends. The comparison walks the member's saved keys,
-including positions it no longer holds. No further resync pages start
-after the close flush, even if the writer returns credit. A route change
-that arrives while the sessions drain goes straight to the member's
-writer, as it does for a member without a resend
+since the resend sent them. A resend that restarts begins its first pass
+again. The comparison walks the member's saved keys, including positions
+it no longer holds. No further resync pages start after the close flush,
+even if the writer returns credit. A route change that arrives while the
+sessions drain goes straight to the member's writer, as it does for a
+member without a resend. If that writer is full, the RIB repeats the
+comparison once it has room and sends the withdrawals it missed; a
+missed announcement is not sent again
 (`close_withdraws_a_route_the_stopped_resend_can_no_longer_send` in
 [`grouped_resync/clean_force.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync/clean_force.rs)).
 

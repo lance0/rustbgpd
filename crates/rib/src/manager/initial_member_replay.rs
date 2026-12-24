@@ -1511,8 +1511,15 @@ impl RibManager {
             self.abort_initial_member_replay(peer);
             return;
         }
-        // A late rewind or regroup can put a stopped resync back on the queue.
+        // A late rewind, regroup or dirty tick can put a stopped resync on the
+        // queue. It sends no page, but a dirty tick took over a change that the
+        // full writer missed: withdraw what the member lost, once there is room.
         if self.resync_stopped(peer) {
+            if self.outbound_channel_full(peer) {
+                self.initial_member_replays.blocked.push_back(peer);
+            } else {
+                self.flush_reconcile_withdrawals(peer);
+            }
             return;
         }
         let gid = job.gid;
@@ -1854,10 +1861,11 @@ impl RibManager {
             .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
         let rs_control = self.rs_control_context(peer);
         // Until R1 finishes, adding GSHUT can make even an unchanged
-        // slot too large. After it, only a changed slot can be. A restart
-        // drops the record of those, so R1 has to end again first. A GR
-        // helper can retain either across our Cease.
-        let all = job.forced || (job.rearms != 0 && job.swept.is_none() && !job.sweep_done);
+        // slot too large, and a change that the member missed before R1
+        // began, or whose record a restart dropped, is known only to R1.
+        // After it, only a recorded change can be too large. A GR helper
+        // can retain any of them across our Cease.
+        let all = job.forced || (job.swept.is_none() && !job.sweep_done);
         let encoder = self
             .peer_export_encoders
             .get(&peer)
