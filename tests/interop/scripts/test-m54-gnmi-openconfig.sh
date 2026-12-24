@@ -20,6 +20,7 @@
 #   docker build --target dev -t rustbgpd:dev .
 #   bash tests/interop/scripts/gen-m54-certs.sh
 #   containerlab deploy -t tests/interop/m54-gnmi-openconfig.clab.yml
+#   gnmic, grpcurl and jq installed on the host
 #
 # Usage:
 #   bash tests/interop/scripts/test-m54-gnmi-openconfig.sh

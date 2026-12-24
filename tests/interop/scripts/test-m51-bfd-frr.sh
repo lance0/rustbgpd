@@ -22,7 +22,7 @@
 # Prerequisites:
 #   - docker build --target dev -t rustbgpd:dev .
 #   - containerlab deploy -t tests/interop/m51-bfd-frr.clab.yml
-#   - grpcurl + jq installed on the host
+#   - grpcurl, jq and python3 installed on the host
 
 set -euo pipefail
 
