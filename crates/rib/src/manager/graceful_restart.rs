@@ -1957,7 +1957,9 @@ impl RibManager {
                 .map(|&((_, afi, safi), _)| (afi, safi))
                 .collect();
             // A family left out here is still due when the pages are done.
-            if let Some(&family) = families.iter().find(|f| self.pages_live_expiry(peer, **f)) {
+            if let Some(&family) =
+                (families.iter()).find(|f| self.pages_live_expiry(peer, **f) == Some(Ok(())))
+            {
                 self.start_paged_llgr_expiry(peer, family);
                 return;
             }
@@ -1967,15 +1969,22 @@ impl RibManager {
     }
 
     /// Whether the End-of-RIB pages can end the stale routes of `family`, whose
-    /// LLST ran out while `peer` replays a large table.
-    fn pages_live_expiry(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
-        family.1 == Safi::Unicast
-            && self.current_session_id(peer).is_some()
-            && self.needs_paged_retention(peer)
-            && self.ribs.get(&peer).is_some_and(|rib| {
-                rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
-                    && self.detached_input_refusal(rib).is_none()
-            })
+    /// LLST ran out while `peer` replays a large table, or why they cannot.
+    /// `None` when the family has nothing for them.
+    fn pages_live_expiry(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> Option<Result<(), PacedFallbackCause>> {
+        if family.1 != Safi::Unicast
+            || self.current_session_id(peer).is_none()
+            || !self.needs_paged_retention(peer)
+        {
+            return None;
+        }
+        let rib = self.ribs.get(&peer)?;
+        rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
+            .then(|| self.detached_input_refusal(rib).map_or(Ok(()), Err))
     }
 
     fn start_paged_llgr_expiry(&mut self, peer: PeerId, family: (Afi, Safi)) {
@@ -2057,10 +2066,13 @@ impl RibManager {
             self.finish_llgr_expiry(peer, true);
             return;
         }
+        let cause = (families.iter())
+            .find_map(|&family| self.pages_live_expiry(peer, family)?.err())
+            .unwrap_or(PacedFallbackCause::IneligibleShape);
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
             let session = manager.current_session_id(peer);
-            manager.sweep_llgr_stale_with_readiness(peer, families, &ended, session);
+            manager.sweep_llgr_stale_with_readiness(peer, families, &ended, session, cause);
         });
 
         self.prune_exact_export_rejections();
@@ -2087,7 +2099,8 @@ impl RibManager {
             return;
         }
         self.with_selection_readiness(|manager| {
-            manager.sweep_llgr_stale_with_readiness(peer, &omitted, &[], None);
+            let cause = PacedFallbackCause::IneligibleShape;
+            manager.sweep_llgr_stale_with_readiness(peer, &omitted, &[], None, cause);
         });
         self.prune_exact_export_rejections();
         self.finish_llgr_expiry(peer, false);
@@ -2128,6 +2141,7 @@ impl RibManager {
     /// Purge, recompute, distribute and clean up under the changing-count
     /// readiness owner. Families in `ended` lose their GR-stale paths too.
     /// Only actual timer expiry can fence a replay before synchronization.
+    /// `cause` is counted if this removes a route.
     #[expect(
         clippy::too_many_lines,
         reason = "family-scoped sweeps and recomputes across all seven route tables"
@@ -2138,6 +2152,7 @@ impl RibManager {
         families: &[(Afi, Safi)],
         ended: &[(Afi, Safi)],
         expired_session: Option<u64>,
+        cause: PacedFallbackCause,
     ) {
         let peer_label = Self::owned_label(peer);
         let readiness = self.replacement_readiness.clone();
@@ -2299,11 +2314,7 @@ impl RibManager {
             self.recompute_rtc_keys(&rtc_affected);
         }
         if had_any {
-            self.note_paced_fallback(
-                PacedJob::SourceDeparture,
-                PacedFallbackCause::IneligibleShape,
-                peer,
-            );
+            self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
             self.gc_attr_intern_with_checkpoint(&mut cleanup);
         }
         if had_rtc_swept {

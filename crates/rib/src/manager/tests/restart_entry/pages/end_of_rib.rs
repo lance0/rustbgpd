@@ -8,7 +8,7 @@ use crate::manager::source_departure::RECEIVER_ROWS_PER_POLL;
 
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 
-fn end_of_rib(session_id: u64, family: (Afi, Safi)) -> RibUpdate {
+pub(super) fn end_of_rib(session_id: u64, family: (Afi, Safi)) -> RibUpdate {
     RibUpdate::EndOfRib {
         peer: peer_v4(SOURCE),
         session_id,
@@ -24,7 +24,7 @@ enum Phase {
     LongLived,
 }
 
-fn finish_pages(manager: &mut RibManager) {
+pub(super) fn finish_pages(manager: &mut RibManager) {
     drain_source_departure(manager);
     drain_route_chunks(manager);
 }
@@ -201,7 +201,7 @@ async fn a_table_that_came_back_costs_no_page() {
     );
 }
 
-fn v6_row(row: u32, source: Ipv4Addr, preference: u32) -> Route {
+pub(super) fn v6_row(row: u32, source: Ipv4Addr, preference: u32) -> Route {
     let address = std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (u128::from(row) << 64));
     Route {
         prefix: Prefix::V6(Ipv6Prefix::new(address, 64)),
@@ -238,7 +238,7 @@ fn two_family_rows(source: Ipv4Addr, preference: u32, step: usize) -> Vec<Route>
     routes
 }
 
-fn dual_stack(mut up: RibUpdate) -> RibUpdate {
+pub(super) fn dual_stack(mut up: RibUpdate) -> RibUpdate {
     let RibUpdate::PeerUp {
         sendable_families,
         add_path_send_families,
@@ -884,4 +884,68 @@ async fn an_end_of_rib_that_finds_a_job_ends_in_one_turn() {
     finish_pages(&mut manager);
     let stale = manager.retained_stale_count(peer_v4(OTHER));
     assert_eq!(stale, u64::from(LARGE));
+}
+
+/// The end of a long-lived time in a replay takes one turn where the pages
+/// cannot run. The result is the same and the cause is counted once.
+#[tokio::test(start_paused = true)]
+async fn a_stale_time_that_ends_in_a_replay_in_one_turn_is_counted_once() {
+    const COUNT: u32 = LARGE + 3;
+    const CAUSES: [&str; 3] = ["ineligible_shape", "selection_release", "slot_busy"];
+    let source = peer_v4(SOURCE);
+    let counted = |m: &RibManager| {
+        CAUSES.map(|cause| {
+            let labels = [("job", SOURCE_JOB), ("cause", cause)];
+            counter_metric_value(&m.metrics, "bgp_rib_paced_fallback_total", &labels)
+        })
+    };
+    for name in ["pages", "validation", "conditional", "hold", "busy"] {
+        let (manager, added) = match name {
+            "validation" => {
+                let manager = new_manager().with_flowspec_validation(65_000);
+                (manager, [1.0, 0.0, 0.0])
+            }
+            "conditional" => {
+                let absent = conditional_advertisement::absent_if(Duration::from_secs(1));
+                let definitions = crate::ConditionalAdvertisementSet {
+                    definitions: vec![absent],
+                    attachments: BTreeMap::new(),
+                };
+                let manager = new_manager().with_conditional_advertisements(definitions);
+                (manager, [1.0, 0.0, 0.0])
+            }
+            "hold" => {
+                let manager = selection_deferral_dirty_rtbh::manager_with_dormant_waiter();
+                (manager, [0.0, 1.0, 0.0])
+            }
+            "busy" => (new_manager(), [0.0, 0.0, 1.0]),
+            _ => (new_manager(), [0.0; 3]),
+        };
+        let mut manager = holding(manager, COUNT);
+        let back = every_other(COUNT);
+        drop(come_back(&mut manager, Phase::LongLived, back));
+        manager.handle_update(restart(SOURCE, 2, 120, 360));
+        finish_pages(&mut manager);
+        let (tx, _rx) = mpsc::channel(4096);
+        manager.handle_update(peer_up(SOURCE, 3, Receives::Winner, tx));
+        let back = rows(SOURCE, COUNT, 200).into_iter().step_by(4).collect();
+        manager.handle_update(received(SOURCE, 3, back));
+        finish_pages(&mut manager);
+        if name == "busy" {
+            announce(&mut manager, OTHER, rows(OTHER, LARGE, 50));
+            manager.handle_update(restart(OTHER, 1, 120, 360));
+            assert!(manager.paging_retention());
+        }
+        let before = counted(&manager);
+        let due = manager.next_llgr_deadline().unwrap();
+        manager.sweep_expired_llgr_stale(due);
+        let paging = matches!(name, "pages" | "busy");
+        assert_eq!(manager.paging_retention(), paging, "{name}");
+        let after = counted(&manager);
+        assert_eq!([0, 1, 2].map(|i| after[i] - before[i]), added, "{name}");
+        finish_pages(&mut manager);
+        assert_eq!(manager.ribs[&source].len(), COUNT as usize / 4, "{name}");
+        assert_eq!(manager.retained_stale_count(source), 0, "{name}");
+        assert!(manager.gr_peers.contains_key(&source), "{name}");
+    }
 }
