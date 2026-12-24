@@ -426,14 +426,26 @@ fn an_otc_block_ends_when_its_path_leaves() {
 /// The source and attributes of each path a client holds.
 type Rows = BTreeMap<(Prefix, u32), (PeerId, Arc<[PathAttribute]>)>;
 
+/// The paths of `rows` without their IDs, by prefix and source.
+fn paths(rows: &Rows) -> Vec<(Prefix, PeerId, Arc<[PathAttribute]>)> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
+        .collect();
+    paths.sort_by_key(|(prefix, source, _)| (*prefix, *source));
+    paths
+}
+
 /// A manager and one client of it.
 struct Rig {
     manager: RibManager,
     peer: PeerId,
     output: mpsc::Receiver<OutboundRouteUpdate>,
     rows: Rows,
-    /// End-of-RIB markers received, apart from those of refresh answers.
+    /// IPv4 End-of-RIB markers received, apart from those of refresh answers.
     markers: usize,
+    /// The same for IPv6.
+    ipv6_markers: usize,
     /// Answers to a route refresh received.
     answers: usize,
     /// Rows an operator's refresh has still to send again.
@@ -442,6 +454,8 @@ struct Rig {
     repeated: usize,
     policy: Option<PolicyChain>,
     families: Vec<(Afi, Safi)>,
+    /// The families with Add-Path.
+    add_path: Vec<(Afi, Safi)>,
 }
 
 const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
@@ -458,11 +472,13 @@ impl Rig {
             output: mpsc::channel(1).1,
             rows: BTreeMap::new(),
             markers: 0,
+            ipv6_markers: 0,
             answers: 0,
             unsent: HashSet::new(),
             repeated: 0,
             policy: None,
             families: vec![V4],
+            add_path: vec![V4],
         };
         rig.connect(1, limit);
         rig
@@ -535,17 +551,20 @@ impl Rig {
             session_id,
             export_policy,
             sendable_families,
+            add_path_send_families,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
         *session_id = session;
+        *add_path_send_families = add_path_limits(self.add_path.clone(), limit);
         export_policy.clone_from(&self.policy);
         sendable_families.clone_from(&self.families);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
         (self.answers, self.unsent) = (0, HashSet::new());
+        self.ipv6_markers = 0;
         self.read();
     }
 
@@ -571,14 +590,16 @@ impl Rig {
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
-                let unicast = |family: &&(Afi, Safi)| **family == V4;
-                let markers = update.end_of_rib.iter().filter(unicast).count();
-                let unsent = self.unsent.len();
-                assert!(
-                    markers == 0 || unsent == 0,
-                    "End-of-RIB before {unsent} rows of an outbound refresh"
-                );
-                self.markers += markers;
+                let of = |family| update.end_of_rib.iter().filter(|&f| *f == family).count();
+                let [ipv4, ipv6] = [of(V4), of(V6)];
+                let early = |(prefix, _): &&(Prefix, u32)| match prefix {
+                    Prefix::V4(_) => ipv4 != 0,
+                    Prefix::V6(_) => ipv6 != 0,
+                };
+                let unsent = self.unsent.iter().filter(early).count();
+                assert_eq!(unsent, 0, "End-of-RIB before rows of an outbound refresh");
+                self.markers += ipv4;
+                self.ipv6_markers += ipv6;
             }
         }
     }
@@ -614,17 +635,9 @@ impl Rig {
     /// The client got one End-of-RIB and holds what one turn would send it
     /// now, with the same denied paths on record. A path keeps the ID it was first sent with, so IDs can differ.
     fn assert_as_one_turn(&mut self, limit: u32) {
-        let held = |rows: &Rows| {
-            let mut held: Vec<_> = rows
-                .iter()
-                .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
-                .collect();
-            held.sort_by_key(|(prefix, source, _)| (*prefix, *source));
-            held
-        };
         assert_eq!(self.markers, 1, "one End-of-RIB");
         assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
-        let rows = held(&self.rows);
+        let rows = paths(&self.rows);
         let denied = records(&self.manager, self.peer, &[]).denied;
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
@@ -633,7 +646,7 @@ impl Rig {
         });
         self.connect(u64::MAX, limit);
         assert!(!self.open());
-        let one_turn = held(&self.rows);
+        let one_turn = paths(&self.rows);
         let one_turn_denied = records(&self.manager, self.peer, &[]).denied;
         assert!(denied == one_turn_denied, "denied paths on record");
         assert!(
