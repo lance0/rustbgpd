@@ -437,3 +437,137 @@ async fn repaired_self_row_with_a_lost_reply_is_removed_too() {
         h.shutdown().await;
     }
 }
+
+/// An instance comes back while its rows are being removed: the rows that are
+/// left stay. The rows of an instance that is gone for good still go.
+#[tokio::test(start_paused = true)]
+async fn restored_instance_keeps_its_rows() {
+    let rows = [(100, 10), (200, 20)];
+    let mut h = installed(&rows, wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (started, resume) = h.handle.gate_next_snapshot();
+    h.intent_tx
+        .send(intent(2, instances(&[]), RemoteMacTable::new()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    h.handle.set_silent_removals(None);
+    h.intent_tx
+        .send(intent(3, instances(&rows[..1]), wanted(&[100], 5)))
+        .unwrap();
+    started.await.unwrap();
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    assert_eq!((unicast(&h.handle, 200), flood(&h.handle, 200)), (0, 0));
+    resume.send(()).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    h.shutdown().await;
+}
+
+/// Changes to other instances don't start the removal again, so its time limit
+/// holds.
+#[tokio::test(start_paused = true)]
+async fn other_instance_changes_do_not_prolong_a_removal() {
+    let h = installed(&[(100, 10), (200, 20)], wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(100), false)));
+    let (mut started, _resume) = h.handle.gate_next_snapshot();
+    let sent = tokio::time::Instant::now();
+    for (generation, rows) in (2..).zip([&[(300, 30)][..], &[]].into_iter().cycle()) {
+        h.intent_tx
+            .send(intent(generation, instances(rows), RemoteMacTable::new()))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if started.try_recv().is_ok() {
+            break;
+        }
+        assert!(sent.elapsed() < Duration::from_secs(8));
+    }
+    assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
+}
+
+/// A shared VXLAN port that lost the mapping to the VNI still has its rows, and
+/// only the warning tells. With the device, they are gone too. The same goes
+/// for a row that was put back under a bridge row of unknown origin. Its record
+/// stays, but is not a reason to retry.
+#[tokio::test(start_paused = true)]
+async fn row_of_a_lost_tunnel_mapping_is_not_left_silently() {
+    for (shared, repaired) in [(true, false), (false, false), (true, true), (false, true)] {
+        let (capture, _guards) = capture_logs("message");
+        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+        let mut link = managed_link("br100", 5, true, vec![]);
+        if shared {
+            link.svd_vxlan_ports
+                .push(rustbgpd_evpn_linux::snapshot::KernelSvdVxlanInfo {
+                    ifindex: 8,
+                    up: true,
+                    vnifilter: true,
+                    local_ip: None,
+                    learning_disabled: Some(true),
+                });
+        }
+        h.handle.set_links([("br100".into(), link)].into());
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        let table = || {
+            let mut table = RemoteMacTable::builder();
+            if !repaired {
+                return wanted(&[100], 0);
+            }
+            let entry = entry("10.0.0.2", None);
+            table.insert(vni(100), numbered_mac(0), entry).unwrap();
+            table.build()
+        };
+        h.intent_tx
+            .send(intent(1, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        if repaired {
+            let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
+            master.vlan = Some(10);
+            master.dst = None;
+            h.handle.pre_load_fdb(vni(100), master);
+            h.intent_tx
+                .send(intent(2, instances(&[(100, 10)]), table()))
+                .unwrap();
+            wait_for_generation(&mut h, 2).await;
+            let kernel = h.handle.kernel_snapshot();
+            let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
+            assert!(row.unwrap().is_repaired_self());
+        } else {
+            assert_eq!(flood(&h.handle, 100), 1);
+        }
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        reload(&mut h, &[], RemoteMacTable::new()).await;
+        let case = format!("shared {shared}, repaired {repaired}");
+        assert_eq!(warnings(&capture), usize::from(shared), "{case}");
+        let lookups = h.handle.remote_fdb_lookup_calls();
+        drain_reports_for(&mut h, 600).await;
+        // At most one for each periodic pass.
+        let lookups = h.handle.remote_fdb_lookup_calls() - lookups;
+        assert!(lookups <= 10, "{lookups} lookups, {case}");
+        assert_eq!(warnings(&capture), usize::from(shared), "{case}");
+        h.shutdown().await;
+    }
+}
+
+/// One of two deleted instances comes back while the other one's delete is
+/// unanswered. The other one is still removed, without a further change.
+#[tokio::test(start_paused = true)]
+async fn restored_instance_does_not_drop_the_removal_of_another() {
+    let rows = [(100, 10), (200, 20)];
+    let mut h = installed(&rows, wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(200), false)));
+    h.intent_tx
+        .send(intent(2, instances(&[]), RemoteMacTable::new()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    assert!(unicast(&h.handle, 200) + flood(&h.handle, 200) > 0);
+    h.handle.set_silent_removals(None);
+    h.intent_tx
+        .send(intent(3, instances(&rows[..1]), wanted(&[100], 5)))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!((unicast(&h.handle, 200), flood(&h.handle, 200)), (0, 0));
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    h.shutdown().await;
+}

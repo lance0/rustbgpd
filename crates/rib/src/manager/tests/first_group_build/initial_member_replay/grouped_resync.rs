@@ -794,6 +794,33 @@ fn an_ineligible_member_takes_one_counted_resync() {
     crate::manager::tests::assert_paced_fallbacks(&small.manager.metrics, &[]);
 }
 
+/// A full writer missed a replacement, now too large, before the resend
+/// began. The resend has no record of it, but the close finds it.
+#[test]
+fn close_withdraws_a_route_replaced_before_the_resend_began() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let mut lagged = Lagged::new(4 * 1024, 2, 0);
+    let key = prefixes(500)[0];
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(1, [ExactExportKey::Unicast(key, 0)]);
+    lagged
+        .manager
+        .peer_export_encoders
+        .insert(lagged.peer, encoder);
+    lagged.set(500, OTHER, Some(300));
+    lagged.tick();
+    assert!(lagged.reconciling() && lagged.state.contains_key(&key));
+    let (reply, mut ack) = oneshot::channel();
+    lagged
+        .manager
+        .handle_update(RibUpdate::BeginClose { reply });
+    ack.try_recv().unwrap();
+    lagged.read();
+    assert!(!lagged.state.contains_key(&key));
+}
+
 #[test]
 fn refused_reconcile_retries_count_once_until_the_dirty_episode_ends() {
     let mut lagged = Lagged::new(V4_ROWS, 2, 30);

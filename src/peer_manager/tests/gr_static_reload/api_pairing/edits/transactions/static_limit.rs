@@ -209,6 +209,99 @@ async fn a_failed_abort_keeps_the_stop_until_the_restore_succeeds() {
     daemon.stop();
 }
 
+/// Only the abort's replacement can report this stop: the save has not
+/// finished yet, and the original configuration has no timed restart.
+async fn stop_during_refused_abort(limit: u32, disable: bool, retry: bool) -> PeerInfo {
+    let before = limited(1, "shutdown");
+    let next = with_hold_time(with_timer(limited(limit, "shutdown"), 600), 45);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    let peers = daemon.peers.clone();
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        breach(&peers).await;
+        let info = latched(&peers).await;
+        assert_eq!(info.hold_time, Some(90));
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+        if disable {
+            Daemon::disable(peers).await;
+        }
+        false
+    });
+    let error = Box::pin(with_save(abort, save)).await.unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    let info = daemon.info().await;
+    assert_eq!((info.max_prefixes, info.hold_time), (Some(limit), Some(45)));
+    if retry {
+        Box::pin(daemon.abort("limit")).await.unwrap();
+        let back = daemon.info().await;
+        assert_eq!((back.max_prefixes, back.hold_time), (Some(1), Some(90)));
+        assert_eq!(back.max_prefix_restart_remaining_millis, None);
+        assert_eq!(back.enabled, info.enabled);
+    } else {
+        daemon
+            .controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "limit".into(),
+            })
+            .await
+            .unwrap();
+        let confirmed = daemon.info().await;
+        assert_eq!(confirmed.enabled, info.enabled);
+        assert_eq!(
+            confirmed.max_prefix_restart_remaining_millis.is_some(),
+            info.max_prefix_restart_remaining_millis.is_some()
+        );
+        if info.enabled {
+            assert!(Client::connect(&daemon.peers).await.is_some());
+        }
+    }
+    daemon.stop();
+    info
+}
+
+#[tokio::test]
+async fn refused_abort_restarts_a_neighbor_within_the_trial_limit() {
+    for retry in [false, true] {
+        let info = Box::pin(stop_during_refused_abort(2, false, retry)).await;
+        assert!(info.enabled);
+        assert_eq!(info.admin_down_reason, None);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    }
+}
+
+#[tokio::test]
+async fn refused_abort_arms_the_trial_timer_for_a_new_stop() {
+    for retry in [false, true] {
+        let info = Box::pin(stop_during_refused_abort(1, false, retry)).await;
+        assert!(!info.enabled);
+        assert_eq!(
+            info.admin_down_reason,
+            Some(AdminDownReason::MaxPrefixLatched)
+        );
+        assert!(matches!(
+            info.max_prefix_restart_remaining_millis,
+            Some(1..=600_000)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn refused_abort_respects_a_disable_after_the_stop() {
+    for limit in [1, 2] {
+        let info = Box::pin(stop_during_refused_abort(limit, true, false)).await;
+        assert!(!info.enabled);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    }
+}
+
 #[tokio::test]
 async fn confirming_the_tighter_limit_keeps_the_stop() {
     let daemon = Box::pin(trial()).await;
@@ -1002,4 +1095,98 @@ async fn a_stop_after_cleared_admin_down_keeps_its_timer() {
         daemon.stop();
     }
     assert_eq!(armed, [(false, true, true), (true, true, true)]);
+}
+
+/// Queue the stop just as compensation begins, before the old session
+/// retires. The already-handled ordering has a real wire breach above.
+#[tokio::test]
+async fn refused_abort_settles_a_stop_queued_at_replacement() {
+    let before = limited(1, "shutdown");
+    let (mut f, _socket) = Box::pin(client(&before)).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+        if matches!(command, PeerManagerCommand::ReconfigurePeer { .. })
+            && inject.swap(false, Ordering::SeqCst)
+        {
+            let session_id = mgr.peers[&key(SOURCE)].session_id();
+            mgr.session_notify_tx
+                .send(SessionNotification::MaxPrefixExceeded {
+                    session_id,
+                    role: rustbgpd_transport::SessionRole::Primary,
+                    peer_addr: SOURCE,
+                    count: 2,
+                    bound: 1,
+                    family: None,
+                    received: false,
+                    path_limit: false,
+                })
+                .unwrap();
+        }
+    }));
+    let mut daemon = run(f);
+    let next = with_hold_time(limited(5, "shutdown"), 45);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        armed.store(true, Ordering::SeqCst);
+        false
+    });
+    let error = Box::pin(with_save(abort, save)).await.unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    assert!(!armed.load(Ordering::SeqCst));
+    let info = daemon.info().await;
+    assert_eq!((info.max_prefixes, info.enabled), (Some(5), true));
+    assert!(Client::connect(&daemon.peers).await.is_some());
+    daemon.stop();
+}
+
+/// The failed abort settled a stop. The next breach of the trial limit
+/// must still get the restart that a successful abort owes it.
+#[tokio::test]
+async fn a_trial_stop_after_a_settled_one_restarts_on_abort() {
+    let mut ends = Vec::new();
+    for settled in [false, true] {
+        let mut before = static_config(90);
+        before.neighbors[0].max_prefixes_ipv4_unicast = Some(1);
+        before.neighbors[0].max_prefix_action = Some("shutdown".into());
+        let next = with_hold_time(limited(2, "shutdown"), 45);
+        let (f, _socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        let peers = daemon.peers.clone();
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        };
+        let abort = daemon.controller.clone().abort(request);
+        let send = async |octets: &[u8]| {
+            let mut new = Client::connect(&peers).await.expect("a new connection");
+            for octet in octets {
+                assert!(new.send(&peer_update([10, *octet, 0, 0], None)).await);
+            }
+            latched(&peers).await;
+        };
+        let save = persist(&mut daemon.persist, async {
+            if settled {
+                send(&[1, 2]).await;
+            }
+            false
+        });
+        Box::pin(with_save(abort, save)).await.unwrap_err();
+        assert!(daemon.info().await.enabled);
+        send(&[1, 2, 3]).await;
+        Box::pin(daemon.abort("limit")).await.unwrap();
+        ends.push((settled, daemon.info().await.enabled));
+        daemon.stop();
+    }
+    assert_eq!(
+        ends,
+        [(false, true), (true, true)],
+        "(settled before, enabled after)"
+    );
 }

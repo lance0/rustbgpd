@@ -25,7 +25,11 @@ fn neighbor() -> Config {
 }
 
 /// Hold the neighbor for `reason`, or leave it running.
-async fn hold(f: &mut Retained, socket: &mut TcpStream, reason: Option<AdminDownReason>) {
+pub(super) async fn hold(
+    f: &mut Retained,
+    socket: &mut TcpStream,
+    reason: Option<AdminDownReason>,
+) {
     let peer = key(SOURCE);
     match reason {
         None => {}

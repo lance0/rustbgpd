@@ -2088,7 +2088,18 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             reply,
         })
         .await?
-        .map_err(peer_lifecycle_error_status)?;
+        .map_err(|error| {
+            // Only the actor's deadline confirms the disable. A timeout
+            // waiting for the actor's reply above has no known outcome.
+            let mut status = peer_lifecycle_error_status(error);
+            if status.code() == tonic::Code::DeadlineExceeded {
+                status.metadata_mut().insert(
+                    "rustbgpd-neighbor-outcome",
+                    tonic::metadata::MetadataValue::from_static("disabled"),
+                );
+            }
+            status
+        })?;
 
         Ok(Response::new(proto::DisableNeighborResponse {}))
     }

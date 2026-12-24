@@ -1178,6 +1178,60 @@ async fn reconcile_emits_set_bum_port_flags_when_apply_enabled() {
     h.shutdown().await;
 }
 
+// An instance without a `bridge_vlan` on a VLAN-aware bridge is not ready, but
+// its Type 3 route is still advertised. A non-DF must keep the port suppressed
+// until the instance is deleted or moved to another bridge.
+#[tokio::test]
+async fn vlan_aware_bridge_keeps_suppression_until_the_instance_is_gone() {
+    let suppress = rustbgpd_evpn_linux::BumPortFlags::suppress_all();
+    let mut got = vec![];
+    // The last table holds another instance: the deleted one's row is left.
+    for (id, bridge) in [(100, "br100"), (100, "br200"), (200, "br200")] {
+        let mut h = Harness::spawn(ReconcileActorConfig {
+            apply_bum_enforcement: true,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "bridge br100 is VLAN-aware (vlan_filtering=1)".into(),
+            },
+        );
+        h.handle.set_links(BTreeMap::from([(
+            "br100".to_string(),
+            KernelLinkInfo {
+                bridge_name: "br100".to_string(),
+                vlan_filtering: true,
+                vxlan: Some(KernelVxlanInfo {
+                    ifindex: 200,
+                    up: true,
+                    vni: 100,
+                    local_ip: ipa("10.0.0.1"),
+                    learning_disabled: Some(true),
+                }),
+                ce_port_ifindexes: vec![10],
+                ..KernelLinkInfo::default()
+            },
+        )]));
+        let mut bum = BumEnforcementTable::new();
+        let esi = EthernetSegmentIdentifier::new([1; 10]);
+        bum.insert(esi, vni(100), DfRole::NonDf, "br100".to_string());
+        let inst = one_instance_table(instance(id, Some(bridge), "10.0.0.1"));
+        h.intent_tx
+            .send(intent_with_bum_enforcement(
+                1,
+                inst,
+                RemoteMacTable::new(),
+                bum,
+            ))
+            .unwrap();
+        while h.next_report().await.intent_generation == 0 {}
+        got.push(h.handle.bum_port_flags().get(&10) == Some(&suppress));
+        h.shutdown().await;
+    }
+    assert_eq!(got, [true, false, false], "[configured, moved, deleted]");
+}
+
 // 1c. Shutdown must restore any CE-facing ports the actor suppressed
 // even when there are no rustbgpd-owned FDB entries to drain. Without
 // this, a daemon exit that races before the segment orchestrator's
