@@ -36,7 +36,7 @@ The rules for the hold come from two texts, not from the code. RFC 4724, section
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,808,889 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,804,700 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,266,572 |
 
 An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
@@ -57,6 +57,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | While End-of-RIB waits after the release, the record of what a client was sent is still in use, and the client takes no part in a shared move at once | `HoldsItsView` |
 | The same for a prepared move | `HoldsItsView` |
 | What a client was sent is recorded before the table changes | `HoldsItsView` |
+| The pages of a first table pass over a route that the release has already sent, but not once it has changed again | `HoldsItsView` |
 | If a shared move during a hold drops a client's record, the held withdrawals of the move are noted for its resync | `HoldsItsView` |
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
@@ -91,6 +92,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Pages` | `paced_shape`, `held_beside_live_unicast` |
 | `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
+| `fresh` | `Replay::released`, which names the whole family: `note_replay_release`, `Replay::coalesce_rewind`, `record_initial_replay_changes`, `send_initial_member_page` |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |
 | `InUse` | `shared_policy_transition_member_ready` |
 | `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |

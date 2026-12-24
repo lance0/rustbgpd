@@ -76,6 +76,7 @@ async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
         let keys = work("capture_pool_keys");
         let mut peak_rows = 0;
         let mut peak_visits = 0;
+        let mut last = None;
         let run = poll_fn(|cx| {
             let visits = work("initial_member_replay_visits");
             let result = actor.as_mut().poll(cx);
@@ -85,6 +86,8 @@ async fn clean_force_bounds_each_actor_poll_from_8_to_32_pages() {
                 assert_eq!(page.end_of_rib, []);
                 assert!(page.unicast_withdrawals().next().is_none());
                 for row in page.announce.iter() {
+                    assert!(last < Some(row.prefix), "dual force lost prefix order");
+                    last = Some(row.prefix);
                     assert_eq!(
                         expected.remove(&row.prefix),
                         Some((row.peer, row.local_pref()))
