@@ -22,7 +22,7 @@ fn addr(peer: PeerId) -> Ipv4Addr {
     }
 }
 
-/// Destination of rule `n`: 198.51.n.0/24 or 2001:db8:n::/48.
+/// Destination of rule `n`: `198.51.n.0/24` or `2001:db8:n::/48`.
 fn dest(v6: bool, n: u8, more: Option<u16>) -> Prefix {
     if v6 {
         let base = format!("2001:db8:{n:x}:{:x}::", more.unwrap_or(0));
@@ -62,7 +62,7 @@ fn uni(peer: PeerId, prefix: Prefix, asn: u32) -> Route {
 }
 
 /// A rule injected before the helper's flap and deleted while it is away
-/// must be withdrawn from it while FlowSpec End-of-RIB is held.
+/// must be withdrawn from it while `FlowSpec` End-of-RIB is held.
 #[tokio::test(start_paused = true)]
 async fn deleted_injected_rule_leaves_a_returning_helper_while_end_of_rib_waits() {
     let mut failed = vec![];
