@@ -1505,6 +1505,10 @@ pub struct NegotiatedGracefulRestartState {
     reason = "query DTO mirrors independent peer capability results"
 )]
 pub struct NegotiatedSessionState {
+    /// Ordinary or long-lived Graceful Restart is negotiated and on locally,
+    /// so a new connection from the peer ends this session.
+    #[doc(hidden)]
+    pub restart_negotiated: bool,
     /// The periodic BMP sampler must not report this connection before Peer Up.
     #[doc(hidden)]
     pub bmp_peer_up_pending: bool,
@@ -4743,7 +4747,8 @@ impl PeerHandle {
         self.established.state.load(Ordering::Acquire) != EstablishedPublication::DOWN
     }
 
-    /// An Established session that cannot admit an RFC 4724 reconnect.
+    /// An Established session that cannot admit an RFC 4724 reconnect: neither
+    /// ordinary nor long-lived Graceful Restart is negotiated.
     /// A negative answer is not proof that the session is down.
     #[must_use]
     pub fn established_without_graceful_restart(&self) -> bool {

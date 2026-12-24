@@ -1575,15 +1575,26 @@ chain, etc.).
 
 ## What state persists
 
-| State | Where | When |
-|-------|-------|------|
-| Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected |
-| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected |
-| GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown |
-| Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot |
-| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. |
-| MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` |
-| gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime |
+| State | Where | Written / purpose | If deleted |
+|-------|-------|-------------------|-----------|
+| Neighbor add/delete/modify via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls runtime back if the write is rejected | Deletes the whole config file, not only this change: the running daemon keeps its configuration but refuses reloads and config writes, and the next start fails |
+| Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected | Same as above |
+| GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown; read at startup | The next start is a cold start: no restart bit, and route selection does not wait for End-of-RIB |
+| Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot | No effect on routing or startup |
+| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. | While stopped: the next start owns nothing, so routes left in the kernel are treated as foreign and never removed |
+| Stale FIB receipt | `<runtime_state_dir>/fib-owned.json.stale` | An unusable receipt, renamed, or a copy made when a `[[fib_tables]]` signature changed; diagnostic only | No effect; never read back |
+| BLACKHOLE owned-state | `<runtime_state_dir>/blackhole-owned.json` | Exact daemon-owned BLACKHOLE prefixes; written before installs and after removals, mode `0600` (ADR-0060) | While stopped: routes left in the kernel are treated as foreign and never removed. While running: the daemon stops changing BLACKHOLE routes until it restarts |
+| EVPN core-isolation receipt | `<runtime_state_dir>/evpn-core-isolation-owned.json` | Links taken down by an EVPN core-isolation hold | While stopped: nothing raises links that are still down; raise them by hand |
+| EVPN core-isolation lock | `<runtime_state_dir>/evpn-core-isolation-owned.json.lock` | Empty lock keeping the daemon and `rustbgpd --release-core-isolation` apart | Recreated when needed; delete only while neither process runs |
+| Commit-confirm v3 prior and metadata | `<runtime_state_dir>/commit-confirm-v3-prior.toml`, `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Previous config and its metadata for a pending confirmed commit. They count only while the locator (next row) exists | While a commit is pending: the previous config is lost and the daemon refuses to start. Afterward: safe |
+| Commit-confirm v3 locator | `<config file>.commit-confirm-locator.json` | Marks a confirmed commit as pending; read at startup before the config | While a commit is pending: a restart no longer goes back to the previous config and starts with the unconfirmed one |
+| Unconfirmed config | `<config file>.unconfirmed-<id>` | The unconfirmed config that a startup rollback moved aside; can hold secrets; the daemon never deletes it | Loses only that copy |
+| Retired commit-confirm journal | `<runtime_state_dir>/commit-confirm-journal.json` | Pending commit from v0.64.0 or earlier; never written now, and the daemon refuses to start while it exists | Delete only after proving that the old commit is finished and the current config is the intended one |
+| Config last-persist marker | `<runtime_state_dir>/config-last-persist` | Modification time of the config file when the daemon last read or wrote it; only `rbgp doctor` reads it | `rbgp doctor` compares with the daemon's start time and can report the daemon's own write as an outside change, until the next start, reload or config write |
+| Config history | `<runtime_state_dir>/config-history/` | Up to 20 accepted configs for `rbgp config history` and rollback, mode `0600`; can hold secrets. A config over 10 MiB keeps metadata only | Loses the history and rollback targets; the current config is unchanged |
+| Panic reports | `<runtime_state_dir>/crash/panic-*.toml` | Panic message, location, thread, version and time; newest 10 kept; `rbgp doctor` collects them | Loses crash diagnostics only |
+| MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` | Loses those dumps only |
+| gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime | While running: clients cannot connect until the daemon restarts. Recreated on start |
 
 There is no non-persisting mode: the daemon always takes a config path (the
 positional argument, `/etc/rustbgpd/config.toml` by default), and the rows
@@ -5259,7 +5270,9 @@ reports retained routes, `unknown (stale state)` after a timed-out actor query,
 families`, `peer capable; disabled locally`, and active helper state. JSON and
 gRPC expose the same distinction with optional `negotiation_available`, an
 optional `negotiated_session` object, an optional nested `graceful_restart`
-object, and optional `effective_retention_time_seconds`. Scalar presence is
+object, and optional `effective_retention_time_seconds`. That object covers the
+ordinary phase only: it is absent for a peer that lists families just for
+long-lived restart (RFC 9494), whose routes are still kept. Scalar presence is
 meaningful: a negotiated hold or Restart Time of zero and
 `four_octet_as = false` are explicit values, not missing data.
 
