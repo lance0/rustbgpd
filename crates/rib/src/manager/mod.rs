@@ -1248,7 +1248,9 @@ pub struct RibManager {
     /// capability: they may still hold our routes stale and delete them at
     /// our next End-of-RIB (RFC 4724 §4.2). Set or cleared each time a
     /// session ends, and read by the next session, whose ORF-gated families
-    /// then keep their initial `EoR` behind the gated table.
+    /// then keep their initial `EoR` behind the gated table. After a planned
+    /// restart also set when a helper's ORF session registers before the
+    /// window ends: it may hold routes from the previous process.
     peer_may_hold_stale: HashSet<PeerId>,
     /// The [`ORF_EOR_HOLD_CAP`] deadline of a session whose ORF-gated
     /// initial `EoR` waits for the peer's refresh: armed at registration for
@@ -4453,30 +4455,15 @@ impl RibManager {
             .is_some_and(|state| state.is_gated(family))
     }
 
-    /// Whether `peer` is a Graceful Restart helper connecting during our
-    /// planned-restart window, so it may still hold routes from the previous
-    /// process stale until our End-of-RIB (RFC 4724 §4.2).
-    pub(super) fn planned_restart_helper_holds_stale(&self, peer: PeerId) -> bool {
-        let in_window = self
-            .selection_deferral
-            .as_ref()
-            .is_some_and(|state| tokio::time::Instant::now() < state.restart_deadline())
-            || self.eor_sources_awaited(None);
-        in_window && self.peer_holds_stale_for_eor(peer)
-    }
-
     /// Whether an ORF-gated family's initial `EoR` toward `peer` waits for
     /// its gated table: the peer is a GR restarter, or it may still hold our
-    /// routes stale (including on its first session after our planned
-    /// restart), and the [`ORF_EOR_HOLD_CAP`] has not passed (a registration
-    /// deferred past the cap dumps with no hold). A restarter completes its
-    /// route selection at that `EoR` (RFC 4724 §4.1); a helper deletes the
-    /// routes it still holds stale from us (§4.2).
+    /// routes stale, and the [`ORF_EOR_HOLD_CAP`] has not passed (a
+    /// registration deferred past the cap dumps with no hold). A restarter
+    /// completes its route selection at that `EoR` (RFC 4724 §4.1); a helper
+    /// deletes the routes it still holds stale from us (§4.2).
     pub(super) fn orf_initial_eor_follows_table(&self, peer: PeerId) -> bool {
         !self.orf_eor_cap_passed.contains(&peer)
-            && (self.gr_peers.contains_key(&peer)
-                || self.peer_may_hold_stale.contains(&peer)
-                || self.planned_restart_helper_holds_stale(peer))
+            && (self.gr_peers.contains_key(&peer) || self.peer_may_hold_stale.contains(&peer))
     }
 
     /// Whether `family`'s ROUTE-REFRESH from `peer` is already queued: the

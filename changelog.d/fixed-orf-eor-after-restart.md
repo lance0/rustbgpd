@@ -1,5 +1,5 @@
 ### Fixed
-- Held initial End-of-RIB for up to 60 seconds until the peer's first
-  `ROUTE-REFRESH` on a Graceful Restart helper's first session after a planned
-  restart when Outbound Route Filtering (RFC 5291) is negotiated, preventing
-  the helper from dropping stale routes before its filter table is sent.
+- After a planned restart, End-of-RIB toward a Graceful Restart helper that
+  negotiated Outbound Route Filtering (RFC 5291) now waits for the helper's
+  first `ROUTE-REFRESH`, for up to 60 seconds, on its first session too. The
+  helper could delete the routes it had kept before rustbgpd sent them again.

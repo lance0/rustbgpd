@@ -1235,7 +1235,7 @@ mod planned_restart_first_session {
         send_eor(&mut manager, src, 1, V4);
         assert!(!manager.selection_convergence_held(V4));
 
-        // First post-restart session: `peer_may_hold_stale` and `gr_peers` are empty.
+        // First post-restart session: nothing is known about the helper yet.
         assert!(!manager.peer_may_hold_stale.contains(&helper));
         assert!(!manager.gr_peers.contains_key(&helper));
         let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
@@ -1353,6 +1353,43 @@ mod planned_restart_first_session {
         send_refresh(&mut manager, helper, 1, V4);
         drain_markers(&mut manager);
         assert_eq!(collect(&mut helper_rx), (vec![pfx], vec![V4]));
+    }
+
+    /// The restart window and the neighbor wait can end while the hold is
+    /// open. The hold is the session's own: End-of-RIB still follows the
+    /// table, or the 60 s cap, and goes out once.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_hold_outlasts_the_restart_window() {
+        for refresh in [true, false] {
+            let src = peer_v4(SRC_ADDR);
+            let helper = peer_v4(HELPER_ADDR);
+            let mut manager =
+                planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+            let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+            let pfx = announce_v4(&mut manager, src, 1, 113);
+            send_eor(&mut manager, src, 1, V4);
+
+            tokio::time::advance(MARKER - Duration::from_secs(10)).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            manager.settle_eor_now(helper);
+            drain_markers(&mut manager);
+            assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+            assert!(manager.orf_initial_eor_follows_table(helper));
+
+            let table = if refresh {
+                send_refresh(&mut manager, helper, 1, V4);
+                vec![pfx]
+            } else {
+                vec![]
+            };
+            tokio::time::advance(ORF_EOR_HOLD_CAP).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            drain_markers(&mut manager);
+            assert_eq!(collect(&mut helper_rx), (table, vec![V4]));
+        }
     }
 
     /// Dropping the helper's session while it is waiting on `OrfTable` clears
