@@ -27,8 +27,6 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `NothingStuck` | While something is owed or unread, some step can go on. |
 | `WorkEnds` | Every such step leaves less to do. |
 
-The rules for the hold come from two texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. The RIB contract has the hold and its release per family under [Restart](../../docs/reference/rib-lifecycle.md#restart). Its [invariants](../../docs/reference/rib-lifecycle.md#invariants) state the rest: every client converges to the table that a new session would get, End-of-RIB follows its routes, and a withdrawal names a route that the client holds. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
-
 `NothingStuck` and `WorkEnds` together mean that everything settles once no new event comes, provided that the work keeps being scheduled: the RIB takes its next step whenever it has one, and each client goes on reading its queue. That is an assumption: the specification has no fairness condition for it. A client that stops reading for good stays behind until its session ends.
 
 | Run | Clients | Events | Distinct states |
@@ -71,6 +69,20 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `HoldsItsView` | RFC 4271 §9.1.3 and §9.2, and the [invariants](../../docs/reference/rib-lifecycle.md#invariants) of the RIB: every client converges to the table that a new session would get |
+| `WithdrawsWhatWasSent` | Our own documentation only: by the same invariants, a withdrawal names a route that the client holds |
+| `OneEndOfRib` | RFC 4724 §2 and §4.1: End-of-RIB follows the initial update |
+| `NothingBeforeRelease` | RFC 4724 §4.1. The hold and its release per family: [Restart](../../docs/reference/rib-lifecycle.md#restart) in the RIB contract |
+| `NoOwnRoute` | RFC 4271 §9.2 between iBGP neighbors. Toward eBGP neighbors it is our own choice |
+| The pages of a first table pass over a route that a release has sent | Our own documentation only: [Session comes up](../../docs/reference/rib-lifecycle.md#session-comes-up) |
+| `TableIsCurrent`, `NothingStuck`, `WorkEnds` | Internal consistency; no outside source |
+
+The rules for the hold were taken from these texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
+
 ## Action map
 
 TLC checks the model, not the Rust code. This table is a mapping made by hand from reading the code, and nothing checks it. Review it when these functions change. Paths are under `crates/rib/src/manager/`.
@@ -87,7 +99,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Repair`, `Page`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `complete_initial_member_replay`; `recover_initial_member_replay` |
 | `Move`, `MoveAlone` | `recompute_update_group_inner`, `regroup_baseline_is_actual`, `seed_dirty_private_join_proof`; `handle_peer_slow_state`; the per-member part of an export policy change |
 | `Redirect` | `move_blocked_policy_member` |
-| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory` |
+| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory`; for a reload built in pages `finish_reload_comparison` in `update_groups/reload_comparison.rs`, with `compare`, `forget`, `advance_reload_comparison` and `reload_comparison_settled` |
 | `Clean`, `PrepareInHold` | `clean_policy_member_refusal`, `complete_held_admission`, `clean_policy_transition_destination` |
 | `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
 | `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
@@ -106,10 +118,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.
 
+A reload that builds its table in pages also compares the two tables in pages. In the model this is still one step, `MoveTogether`: the move takes the comparison only after the old table has been read once and no change of either table is left to compare, and otherwise compares both tables itself. In the Rust tests, every paged comparison that is used is checked against a comparison in one turn.
+
 `MoveTogether` compares the two tables but not the forms that each client gets, so it may repeat a route that the client has. That is harmless, and no property forbids it.
 
 ## Left out
 
+- Each client's record of the paths that its policy denied. After a shared move it is written in pages, and a later reload of the client waits for them. It decides which denials are new events, not what a client is sent.
 - The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement and routes that do not fit into a message. Outbound prefix limits have a [model of their own](../outbound-limits/README.md).

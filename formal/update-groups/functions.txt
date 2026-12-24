@@ -1,14 +1,14 @@
-reviewed: 0d56467532b942db
+reviewed: 8ed84d7fed27d3e0
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
 crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass ef186e4a6a702804
 crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
-crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table 866ba4f20f344740
+crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table 77ea4e915b0a0dbf
 crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual cd5657f975988a3f
 crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 67c06255bb736b50
 crates/rib/src/manager/update_groups/views.rs RibManager::assemble_group_resync 77bb0b1336b8c542
-crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_inventory 9d9d638c80b47ce3
+crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_inventory 2b5ccd49ad6f729f
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::commit_clean_policy_transition_member cf2886535ce74ec7
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_keys_qualify 01cd2f442e06afae
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row 05476d9d69017e84
@@ -41,8 +41,13 @@ crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbo
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
-crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 47bd4c8a83096b52
+crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 3d0e2b3514d7b08e
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373
 crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer 8cbd65da43a0f370
+crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::compare ff680dfd753ad4f3
+crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::forget 7ae3587677082b0f
+crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::advance_reload_comparison 85b1b376fed1df83
+crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::reload_comparison_settled 2838f48dd290dbad
+crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::finish_reload_comparison 8812b96d15fb2ff6

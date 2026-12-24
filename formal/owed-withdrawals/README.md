@@ -62,6 +62,16 @@ the unfiltered group table, send a learned replacement early or withdraw
 a learned row during the hold. Each requires the named invariant and TLC
 exit 12, not a timeout or parse error.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `CaughtUp`, `Recorded` | RFC 4271 §3.1 and §9.1.3: a route that is no longer advertised is withdrawn or replaced |
+| `AnswerComplete` | RFC 2918 §4: the answer is the whole outbound table |
+| `HeldRemoval` | RFC 4724 §4.1 for learned routes. That injected routes pass the hold departs from it and is only in our own [RFC notes](../../docs/reference/rfc-notes.md#injected-unicast-during-selection-deferral) |
+| `BuildReady` | Our own documentation only: a table is [never visible while partly built](../../docs/reference/rib-lifecycle.md#invariants) |
+| `DepartureApplied` | Internal consistency; no outside source |
+
 ## Action map
 
 Paths below start at `crates/rib/src/manager/`. The mapping is manual.
