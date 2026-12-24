@@ -4,16 +4,17 @@
 
 That is not obvious, because the shared table changes before the messages are sent. When a client's queue is full, the table already holds routes that the client never got, and no longer holds routes that the client still has. The RIB keeps small records to make up for that: the prefixes that the client was sent, the group's withdrawals, and what the client held before it changed groups.
 
-Run it from the repository root. It needs Bash, GNU coreutils and Java, takes about a minute, and is an optional local check. The script downloads TLA+ tools 1.7.4 and verifies the pinned SHA-256; `TLA2TOOLS_JAR` names a local copy.
+Run it from the repository root. It needs Bash, GNU coreutils, Java and 5 GB of memory, takes about three minutes, and is an optional local check. The script downloads TLA+ tools 1.7.4 and verifies the pinned SHA-256; `TLA2TOOLS_JAR` names a local copy.
 
 ## Model
 
-Two prefixes, two policies and two or three clients. The policies agree on one prefix. On the other, the second policy denies one route and changes all others. One client gets a changed route in its old form, as when only the next hop differs and its session sets that anyway. A client may advertise a route itself, which is then never sent back to it. Each client's queue holds one message, so one unread message already fills it.
+Two prefixes, two policies and two or three clients. The policies agree on one prefix. On the other, the second policy denies one route and changes all others. In the run with a hold, the second policy also changes the routes of the first prefix. One client gets a changed route in its old form, as when only the next hop differs and its session sets that anyway. A client may advertise a route itself, which is then never sent back to it. Each client's queue holds one message, so one unread message already fills it.
 
 - A route changes, or a client leaves, joins again and gets its first table in one message or in pages. One client keeps our routes over a restart until End-of-RIB, as a Graceful Restart helper does.
 - A client that missed a message gets a resync in one message or in pages. The pages may be given up at any time. The record of what a client was sent may be refused, as when memory for it runs out.
 - One client moves to the other group, or to a table of its own when it is slow, and back. This may happen again before the first move has settled.
 - Several clients of a group move together: at once, or after a preparation during which routes change. A prepared move may be refused or canceled, or commit only some of its clients.
+- In a run of its own, the two prefixes are two address families, and each may be held once, as after our own restart. Clients keep what they have of a held family. Its routes change meanwhile, clients join or change their group, and the other family goes on, for a new client in pages too. The release selects the family and sends what is owed, and there may be no room left for it in the record of a client.
 
 | Property | Meaning |
 |---|---|
@@ -22,8 +23,11 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `WithdrawsWhatWasSent` | If the RIB has a record of what a client was sent, it withdraws nothing else. |
 | `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. |
 | `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
+| `NothingBeforeRelease` | No route and no End-of-RIB of a held family is sent before its release. |
 | `NothingStuck` | While something is owed or unread, some step can go on. |
 | `WorkEnds` | Every such step leaves less to do. |
+
+The rules for the hold come from two texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. The RIB contract has the hold and its release per family under [Restart](../../docs/reference/rib-lifecycle.md#restart). Its [invariants](../../docs/reference/rib-lifecycle.md#invariants) state the rest: every client converges to the table that a new session would get, End-of-RIB follows its routes, and a withdrawal names a route that the client holds. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
 
 `NothingStuck` and `WorkEnds` together mean that everything settles once no new event comes, provided that the work keeps being scheduled: the RIB takes its next step whenever it has one, and each client goes on reading its queue. That is an assumption: the specification has no fairness condition for it. A client that stops reading for good stays behind until its session ends.
 
@@ -32,10 +36,11 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,800,275 |
 
-An event is a route change, a session change, a move, or giving up the pages. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
+An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
-The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `WorkEnds`, so a parse error, a timeout or another violation fails the run. The first six were shipped bugs:
+The recipe then removes one rule at a time through `Dropped`. TLC must report the named property and exit with status 12, or 13 for `WorkEnds` and `NothingBeforeRelease`, so a parse error, a timeout or another violation fails the run. The first nine were faults in the code:
 
 | Rule removed | Violates |
 |---|---|
@@ -45,6 +50,9 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A client that leaves its group for a table of its own still gets the withdrawals that it missed | `HoldsItsView` |
 | A withdrawal goes only to a client that was sent the route | `WithdrawsWhatWasSent` |
 | A resync that has no routes to send still sends End-of-RIB | `OneEndOfRib` |
+| A release keeps the record of a client that still gets its other family in pages, even without room for the released route | `HoldsItsView` |
+| During a hold, a client without a record does not take part in a shared move to a table that has a held route | `NothingBeforeRelease` |
+| During a hold, a client whose record has no room for the other family waits for the resync | `NothingBeforeRelease` |
 | What a client was sent is recorded before the table changes | `HoldsItsView` |
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
@@ -54,6 +62,8 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | End-of-RIB waits for the last page | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
+
+The model has the intended behavior for the last two of these nine. At the commit in [functions.txt](functions.txt) the code still differs: `apply_batched_group_transition` sends the held family with the shared move when a client has no record, and also when a valid record cannot grow for the other family. A test in [double_move.rs](../../crates/rib/src/manager/tests/update_groups/held_policy/double_move.rs) expects the second. Remove this paragraph when both are fixed.
 
 ## Action map
 
@@ -75,6 +85,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
 | `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
 | `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase with `CleanDelivery`, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
+| `Hold` | `retain_selection_group_admission` |
+| `Pages` | `paced_shape`, `held_beside_live_unicast` |
+| `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
+| `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
+| `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |
+| `Resync` in a hold | `filter_deferred_unicast_recovery`, `frozen_unicast_withdraw`, `selection_resync_held` |
+| `MoveTogether` in a hold | `held_policy_mask`, `apply_batched_group_transition`, `filter_held_policy_release` |
 | `Drain` | the client's session, and the client |
 
 The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.
@@ -89,7 +106,11 @@ The prepared move owns its shared comparison, and nothing keeps it afterward. It
 - A prepared move that is refused because its clients need two different sets of rows. `Refuse` can happen for any reason.
 - A forced resend to a settled client. `try_paged_refresh` in [initial_member_replay.rs](../../crates/rib/src/manager/initial_member_replay.rs) captures what the client already received and resends in pages without a new initial End-of-RIB. This is neither `Join` nor an answer to a peer's ROUTE-REFRESH. `OneEndOfRib` does not check this path.
 - A withdrawal hidden by route-server controls while the key remains in the shared table. `assemble_group_resync` in [update_groups/views.rs](../../crates/rib/src/manager/update_groups/views.rs) can owe that withdrawal without a tombstone.
-- Protocol route refresh, the selection hold after a restart, and shutdown. At close, `stop_resyncs` prevents further resync pages and `flush_reconcile_withdrawals` compares the client's admitted keys with its current routes.
+- Protocol route refresh and shutdown. At close, `stop_resyncs` prevents further resync pages and `flush_reconcile_withdrawals` compares the client's admitted keys with its current routes.
+- In the run with a hold: a client's own routes, a table of its own, and prepared moves, which the RIB refuses during a hold. The injected blackhole routes that pass a hold have a [model of their own](../restart-hold/README.md).
+- More than one prefix per family, so a release is one step and a later batch cannot meet an earlier one. A withdrawal of a held route before the release is not checked either.
+- A resync in pages during a hold. The code allows it to a client that joined during the hold; the model sends that resync in one message. In the model, a client whose record is full waits for the release. The code sends to one that joined during the hold right away, and still uses the old record for the withdrawals.
+- How a hold starts and ends: which peers it waits for, and the timer. The [End-of-RIB wait model](../eor-wait/README.md) covers that.
 - The first table of a client with Add-Path send, which never joins a group. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
-- VPN, EVPN, FlowSpec and other families, which keep records of their own.
+- VPN, EVPN, FlowSpec and other families besides IPv4 and IPv6 unicast, which keep records of their own.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.
