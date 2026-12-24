@@ -196,7 +196,7 @@ fn release(manager: &mut RibManager, reason: EorHold) {
             manager.resync_settles_eor(TARGET, None);
         }
         EorHold::SourceDeparture
-        | EorHold::FlowSpecValidation
+        | EorHold::RestartInputs
         | EorHold::InitialReplay
         | EorHold::EvpnFeed
         | EorHold::OwedKeys

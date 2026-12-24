@@ -1557,13 +1557,13 @@ async fn restore_during_a_settle_window_reinstates_state_and_wire() {
     assert_eq!(withdrawn, BTreeSet::from([(v4(controlled()), 0)]));
 }
 
-fn data(prefix: Option<Ipv4Prefix>) -> DatasetData {
+pub(super) fn data(prefix: Option<Ipv4Prefix>) -> DatasetData {
     DatasetData::Prefix(PrefixSet::new(
         prefix.map(|prefix| PrefixSetEntry::exact(v4(prefix))),
     ))
 }
 
-fn dataset_chain(name: &str, handle: &Arc<DatasetHandle>, rule: &str) -> PolicyChain {
+pub(super) fn dataset_chain(name: &str, handle: &Arc<DatasetHandle>, rule: &str) -> PolicyChain {
     let mut bindings = DatasetBindings::new();
     bindings.insert(Arc::clone(handle));
     let compiled = RpolFile::parse(&format!(
