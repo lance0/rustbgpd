@@ -5351,3 +5351,149 @@ async fn removing_a_blocking_limit_ends_its_episode_once() {
         );
     }
 }
+
+/// Two routes fit the limit of two in the end: the new policy refuses the third.
+/// Before the peer has sent its routes again that must not close the session,
+/// also if the policy still reads the table, or if `retain_pre_policy` was just
+/// turned off.
+#[tokio::test]
+async fn a_policy_during_a_replay_waits_for_the_peer() {
+    let mut closed = Vec::new();
+    for off in [false, true] {
+        for reads in [false, true] {
+            for retain in [false, true] {
+                let [one, two, three] = [v4(ONE), v4(TWO), v4(THREE)];
+                let mut f = fixture_with(refusing(one), deny_invalid(true), |config| {
+                    config.retain_pre_policy = retain;
+                    config.max_prefix_action = MaxPrefixAction::Shutdown;
+                    config.max_prefixes_ipv4 = Some(2);
+                })
+                .await;
+                negotiate(&mut f.session, true, false);
+                for route in [one, two, three] {
+                    f.session.process_update(plain(route)).await;
+                }
+                let entry = |route: Prefix| {
+                    let Prefix::V4(p) = route else { unreachable!() };
+                    VrpEntry {
+                        prefix: IpAddr::V4(p.addr),
+                        prefix_len: p.len,
+                        max_len: p.len,
+                        origin_asn: HOLDER,
+                    }
+                };
+                let table = refusing(two);
+                let delta = leading_to(&table, changed_vrps(vec![entry(one), entry(two)]));
+                f.validation.send_replace(table);
+                f.session.revalidate_import(&delta);
+                f.session.process_update(plain(one)).await;
+                assert_eq!(f.session.known_unicast_v4, 3);
+                if off {
+                    f.session.set_retain_pre_policy(false);
+                }
+                let mut entries = vec![PolicyStatement {
+                    prefix: Some(three),
+                    match_rpki_validation: None,
+                    ..deny_invalid_statement(true)
+                }];
+                if reads {
+                    entries.push(PolicyStatement {
+                        prefix: Some(v4([10, 77, 0, 0])),
+                        ..deny_invalid_statement(true)
+                    });
+                }
+                f.install(import_chain(entries)).await.unwrap();
+                f.session.settle_import_replay().await;
+                f.replay(V4).await.unwrap();
+                f.drain().await;
+                let case = format!("off {off} reads {reads} retain {retain}");
+                if f.session.fsm.state() != SessionState::Established {
+                    closed.push(case);
+                    continue;
+                }
+                f.session.begin_refresh_accounting(V4.0, V4.1);
+                for route in [one, two, three] {
+                    f.session.process_update(plain(route)).await;
+                }
+                f.session.end_refresh_accounting(V4.0, V4.1);
+                f.finish_sweep().await;
+                f.drain().await;
+                f.survives(2, &case);
+            }
+        }
+    }
+    assert!(closed.is_empty(), "closed: {closed:#?}");
+}
+
+/// Two routes stay over a limit of one under the new policy. The session closes
+/// when it has evaluated them itself. If the peer is to send them again it has
+/// until the deadline, also if it is done before.
+#[tokio::test]
+async fn a_policy_during_a_replay_that_keeps_too_many_closes_the_session() {
+    let limits = [Limit::Family, Limit::Aggregate, Limit::Received];
+    for (limit, bits) in limits
+        .map(|l| (0..8).map(move |bits| (l, bits)))
+        .into_iter()
+        .flatten()
+    {
+        let [family, reads, retain] = [0, 1, 2].map(|bit| bits >> bit & 1);
+        let case = format!("{limit:?}, family {family}, reads {reads}, retain {retain}");
+        let routes = [0, 1].map(|index| model_prefix(family, index));
+        let mut f = swapping(routes, limit, retain == 1, true).await;
+        let end = deadline(&f.session);
+        let elsewhere = PolicyStatement {
+            prefix: Some(v4([10, 77, 0, 0])),
+            ..deny_invalid_statement(true)
+        };
+        let chain = if reads == 1 {
+            import_chain(vec![elsewhere])
+        } else {
+            deny(&[])
+        };
+        f.install(chain).await.unwrap();
+        // Before the daemon asks for the routes.
+        f.session.settle_import_replay().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        f.finish().await;
+        if retain == 0 {
+            let (afi, safi) = [V4, V6][family];
+            f.session.begin_refresh_accounting(afi, safi);
+            for route in routes {
+                f.session.process_update(plain(route)).await;
+            }
+            f.session.end_refresh_accounting(afi, safi);
+            f.finish_sweep().await;
+            f.drain().await;
+            assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+            assert_eq!(f.session.known_prefix_count(), 2, "{case}");
+            assert_eq!(deadline(&f.session), end, "{case}");
+            f.session.expire_import_allowance().await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}");
+    }
+}
+
+/// An aggregate limit lowered alone below the count acts at the next UPDATE. A
+/// policy that comes in between gives no more time: nothing was being evaluated.
+#[tokio::test]
+async fn a_policy_without_a_replay_allows_nothing_over_a_limit() {
+    for retain in [false, true] {
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.retain_pre_policy = retain;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes = Some(2);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        set_limits(&mut f.session, |config| config.max_prefixes = Some(1)).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        f.install(deny(&[])).await.unwrap();
+        assert!(f.session.import_allowance.is_none(), "retain {retain}");
+        f.announce(ONE).await;
+        // What the session keeps is evaluated with the new policy first.
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "retain {retain}");
+    }
+}
