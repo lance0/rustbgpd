@@ -5270,7 +5270,9 @@ reports retained routes, `unknown (stale state)` after a timed-out actor query,
 families`, `peer capable; disabled locally`, and active helper state. JSON and
 gRPC expose the same distinction with optional `negotiation_available`, an
 optional `negotiated_session` object, an optional nested `graceful_restart`
-object, and optional `effective_retention_time_seconds`. Scalar presence is
+object, and optional `effective_retention_time_seconds`. That object covers the
+ordinary phase only: it is absent for a peer that lists families just for
+long-lived restart (RFC 9494), whose routes are still kept. Scalar presence is
 meaningful: a negotiated hold or Restart Time of zero and
 `four_octet_as = false` are explicit values, not missing data.
 
