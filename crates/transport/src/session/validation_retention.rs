@@ -343,8 +343,8 @@ impl PartialEq for ImportInputs {
 /// The overflow that just emptied the store, or one family of it.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct RetentionOverflow {
-    /// Families whose queued re-evaluation went with the input: only the
-    /// peer's replay can still honor it.
+    /// Families whose queued re-evaluation, or a path that waited for room,
+    /// went with the input: only the peer can still send it.
     owed: Vec<Afi>,
 }
 
@@ -538,11 +538,9 @@ impl ValidationRetention {
     }
 
     fn overflow_all(&mut self) -> RetentionOverflow {
-        let owed = if self.has_pending() {
-            vec![Afi::Ipv4, Afi::Ipv6]
-        } else {
-            Vec::new()
-        };
+        let pending = self.has_pending();
+        let mut owed = vec![Afi::Ipv4, Afi::Ipv6];
+        owed.retain(|&afi| pending || !self.capped[family_index(afi)].is_empty());
         *self = Self::new(self.rule, false);
         self.coverage = [Coverage::Overflowed; 2];
         RetentionOverflow { owed }
@@ -1255,9 +1253,17 @@ impl ValidationRetention {
         // bounded even when most of the queue is skipped.
         let (mut keys, walked) = self.walk_page(limit);
         let queued = self.pending.len().min(limit - keys.len());
+        // A lookup may queue what the walk of this page comes to as well.
+        let walking: HashSet<RetainedKey> = if queued > 0 {
+            keys.iter().copied().collect()
+        } else {
+            HashSet::new()
+        };
         for key in self.pending.drain(..queued) {
             self.queued.remove(&key);
-            keys.push(key);
+            if !walking.contains(&key) {
+                keys.push(key);
+            }
         }
         for key in keys {
             let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
@@ -2468,6 +2474,33 @@ mod tests {
         assert_eq!(store.len(), (0, 0), "an incomplete store retains nothing");
         store.clear();
         assert!(store.is_complete());
+    }
+
+    /// A path that waits over the path limit goes with the store. Only its own
+    /// family is owed, and nothing is where no path waits.
+    #[test]
+    fn a_reject_overflow_owes_the_family_of_a_waiting_path() {
+        for (verdict, owed) in [
+            (RetainedVerdict::Capped, vec![Afi::Ipv6]),
+            (RetainedVerdict::DeniedByValidation, vec![]),
+        ] {
+            let mut store = ValidationRetention::new(RetentionRule::ValidationDependent, true);
+            store.reject_limit = 1;
+            let mut insert = |prefix, verdict| {
+                store.insert(
+                    (prefix, 1),
+                    AttrSet::new(Vec::new()),
+                    RetainedReach::Body,
+                    verdict,
+                    ReceivedAt::now(),
+                )
+            };
+            insert(v6("2001:db8::", 32), verdict).unwrap();
+            assert_eq!(
+                insert(v4([192, 0, 2, 0], 24), RetainedVerdict::DeniedByValidation),
+                Err(RetentionOverflow { owed })
+            );
+        }
     }
 
     #[test]

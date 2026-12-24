@@ -4485,7 +4485,8 @@ Each session keeps at most 65,536 live retained rejects. A session that exceeds 
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
-fallback. If the overflow interrupts queued work, the session requests the
+fallback. If the overflow interrupts queued work, or drops a path that waited
+for room under the peer's limit on received paths, the session requests the
 unicast replay immediately. FlowSpec import still sees the destination
 prefix's RPKI state and is not retained, so negotiated FlowSpec families keep
 Route Refresh. An import policy that starts depending on validation state

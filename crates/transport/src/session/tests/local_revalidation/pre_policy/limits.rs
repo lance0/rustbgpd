@@ -4431,3 +4431,56 @@ async fn a_withheld_path_over_the_path_limit_does_not_wait_without_an_allowance(
     f.drain().await;
     assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }
+
+/// A table change is looked up while a walk of the family is queued: the chunk
+/// holds the refused path twice.
+#[tokio::test]
+async fn a_path_newly_over_the_limit_counts_once_when_two_changes_queue_it() {
+    for action in [MaxPrefixAction::Block, MaxPrefixAction::Shutdown] {
+        let mut f = one_path(action, deny(&[v4(ONE)])).await;
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), 1).await;
+        }
+        f.install(deny_invalid(true)).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        let table = vrps(covering(&[THREE]));
+        f.validation.send_replace(table.clone());
+        let covers_one = changed_vrps(vec![vrp(ONE, HOLDER)]);
+        f.session.revalidate_import(&leading_to(&table, covers_one));
+        f.drain().await;
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", action.as_str());
+        assert!(
+            (attempts - 1.0).abs() < f64::EPSILON,
+            "{action:?}: {attempts}"
+        );
+    }
+}
+
+/// The last page of the evaluation takes the rejects over their bound, and the
+/// path that waits goes with the store. The new data refuses the other path, so
+/// it must be accepted, or asked for again.
+#[tokio::test]
+async fn a_waiting_path_lost_on_the_last_page_is_asked_for_again() {
+    let mut f = shutdown_at_one_path(false).await;
+    let store = f.session.validation_retention.as_mut().unwrap();
+    store.set_reject_limit(1);
+    f.announce_path((v4(ONE), 1), 1).await;
+    let table = vrps(covering(&[ONE]));
+    f.validation.send_replace(table.clone());
+    let delta = leading_to(&table, changed_vrps(covering(&[ONE])));
+    f.session.revalidate_import(&delta);
+    let sent = Sent {
+        med: 1,
+        origin: HOLDER,
+    };
+    f.session
+        .process_update(sent_message((v4(ONE), 2), sent, true))
+        .await;
+    assert_eq!(f.retained_path(ONE, 2), Some(false), "it waits");
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    if f.session.known_unicast_v4 == 0 {
+        assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    }
+}
