@@ -1497,10 +1497,8 @@ impl AdmittedRecovery {
             if shared_pin { 0 } else { snapshot_charge },
             checkpoint,
         )?;
-        for _ in 0..actual_words {
-            checkpoint(false);
-            self.records[index].words.push(0);
-        }
+        self.records[index].words.resize(actual_words, 0);
+        checkpoint(true);
         let handle = match reused {
             Some(handle) => handle,
             None => self
@@ -5141,6 +5139,22 @@ mod tests {
             AdmittedRecovery::merge_page(&mut keys, run, &mut |_| {});
             assert_eq!(keys, expected, "case {case}, run {run}");
         }
+    }
+
+    #[test]
+    fn joining_a_key_list_costs_the_same_for_a_long_list() {
+        let [short, long] = [1_000, 1_000_000].map(|rows| {
+            let mut ledger = AdmittedRecovery::new();
+            let (mut list, mut checkpoints) = (None, 0);
+            for n in 0..32 {
+                capture(&mut ledger, peer(n), &[]);
+                let joined = ledger.join_key_list(peer(n), rows, list, &mut |_| checkpoints += 1);
+                list = joined.unwrap();
+                assert!(list.is_some());
+            }
+            checkpoints
+        });
+        assert_eq!(short, long);
     }
 
     #[test]
