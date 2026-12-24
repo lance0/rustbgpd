@@ -960,16 +960,17 @@ impl RibManager {
     }
 
     /// Whether a selection hold on `family` leaves this session's other
-    /// unicast family live and has no best route of its own a table walk
-    /// could send. The release then sends the held family's whole table, and
-    /// its End-of-RIB stays owed until that release.
+    /// unicast family live and has no best route that it keeps back. Injected
+    /// routes that the hold lets pass go out with the pages. The release then
+    /// sends the rest of the held family's table, and its End-of-RIB stays
+    /// owed until that release.
     fn held_beside_live_unicast(
         &self,
         record: &super::super::LiveSessionRecord,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     ) -> bool {
         use rustbgpd_wire::{Afi, Safi};
-        let [v4, v6] = self.loc_rib.family_lens().unicast;
+        let [v4, v6] = self.loc_rib.holdable_unicast();
         let (other, rows) = match family {
             (Afi::Ipv4, Safi::Unicast) => (Afi::Ipv6, v4),
             (Afi::Ipv6, Safi::Unicast) => (Afi::Ipv4, v6),

@@ -36,6 +36,7 @@ pub use first_group_order::source_retirement_policy_deferrals;
 mod flowspec_validation;
 mod graceful_restart;
 mod helpers;
+pub(crate) use helpers::unicast_deferral_exempt;
 mod initial_member_replay;
 #[cfg(feature = "bench-internals")]
 pub use initial_member_replay::BenchReplayEvent;

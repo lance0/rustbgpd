@@ -16,6 +16,7 @@ use rustbgpd_wire::{Origin, PathAttribute};
 use crate::PeerId;
 use crate::best_path::{best_path_cmp, best_path_cmp_ranked, compare_bgp_identifier, stale_rank};
 use crate::fast_hash::{FastMap as HashMap, FastSet, ShardedMap};
+use crate::manager::unicast_deferral_exempt;
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,
@@ -375,6 +376,8 @@ pub struct FamilyLens {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SecondFamilyCounts {
     pub(crate) unicast: usize,
+    /// IPv4 and IPv6 unicast bests that a selection hold lets pass.
+    pub(crate) unicast_exempt: [usize; 2],
     pub(crate) flowspec: usize,
     /// VPN `FlowSpec` (SAFI 134) rules by AFI, beside the two global AFIs.
     pub(crate) flowspec_vpn: [usize; 2],
@@ -487,12 +490,16 @@ impl LocRib {
                         scan.before_write(&self.routes, prefix, previous.map(|(route, _)| route));
                     }
                 }
-                let was_absent = self
-                    .routes
-                    .insert(prefix, (new_best, SystemTime::now()))
-                    .is_none();
+                let exempt = unicast_deferral_exempt(&new_best);
+                let old = self.routes.insert(prefix, (new_best, SystemTime::now()));
+                let was_exempt = old
+                    .as_ref()
+                    .is_some_and(|(old, _)| unicast_deferral_exempt(old));
+                let was_absent = old.is_none();
                 let v6 = matches!(prefix, Prefix::V6(_));
                 track(&mut self.second_family.unicast, v6, was_absent, false);
+                let count = &mut self.second_family.unicast_exempt[usize::from(v6)];
+                track(count, true, exempt, was_exempt);
                 if was_absent {
                     self.note_membership_change(prefix);
                 }
@@ -503,6 +510,11 @@ impl LocRib {
             let removed = previous.is_some();
             let v6 = matches!(prefix, Prefix::V6(_));
             track(&mut self.second_family.unicast, v6, false, removed);
+            let was_exempt = previous
+                .as_ref()
+                .is_some_and(|(old, _)| unicast_deferral_exempt(old));
+            let count = &mut self.second_family.unicast_exempt[usize::from(v6)];
+            track(count, true, false, was_exempt);
             if removed {
                 if let Some(scans) = &mut self.registration_scans {
                     // Removing a bucket leaves other entries in place.
@@ -1386,6 +1398,13 @@ impl LocRib {
             labeled: split(self.labeled_routes.len(), second.labeled),
             bgpls: split(self.bgpls_routes.len(), second.bgpls),
         }
+    }
+
+    /// The IPv4 and IPv6 unicast bests that a selection hold keeps back.
+    pub(crate) fn holdable_unicast(&self) -> [usize; 2] {
+        let [v4, v6] = self.family_lens().unicast;
+        let [exempt_v4, exempt_v6] = self.second_family.unicast_exempt;
+        [v4 - exempt_v4, v6 - exempt_v6]
     }
 
     /// Return the backing capacity of the unicast best-path map.
@@ -3124,6 +3143,46 @@ mod tests {
         assert_eq!(loc.family_lens().unicast, [1, 0]);
         assert!(loc.recompute(v4, std::iter::empty()));
         assert_eq!(loc.family_lens().unicast, [0, 0]);
+    }
+
+    /// A hold lets injected host routes and blackholes pass. The count of the
+    /// others follows every way a best route can come, change and go.
+    #[test]
+    fn holdable_unicast_follows_exempt_and_ordinary_best_routes() {
+        let v4 = |len| Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), len);
+        let mut loc = LocRib::new();
+        let learned = make_route(1, v4(24), 200);
+        let mut injected = make_route(1, v4(24), 100);
+        injected.peer = PeerId::LOCAL;
+        let mut blackhole = injected.clone();
+        let mut attributes = blackhole.attributes.to_vec();
+        attributes.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_BLACKHOLE,
+        ]));
+        blackhole.attributes = crate::AttrSet::new(attributes);
+        let prefix = injected.prefix;
+        // Every route follows and precedes every other one, and none.
+        let states = [
+            (None, 0),
+            (Some(&learned), 1),
+            (Some(&injected), 1),
+            (Some(&blackhole), 0),
+        ];
+        for from in states {
+            for to in states {
+                for (route, holdable) in [from, to] {
+                    loc.recompute(prefix, route.into_iter());
+                    assert_eq!(loc.holdable_unicast(), [holdable, 0]);
+                }
+            }
+        }
+        loc.recompute(prefix, std::iter::empty());
+        let mut host = make_route(1, v4(32), 100);
+        for (peer, holdable) in [(host.peer, 1), (PeerId::LOCAL, 0)] {
+            host.peer = peer;
+            loc.recompute(host.prefix, std::iter::once(&host));
+            assert_eq!(loc.holdable_unicast(), [holdable, 0]);
+        }
     }
 
     /// `insert_vpn` must share the selection path's VPN-IPv6 accounting:

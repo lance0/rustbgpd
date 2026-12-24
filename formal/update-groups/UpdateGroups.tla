@@ -19,6 +19,8 @@ CONSTANTS
 
 \* A hold does not occur together with a client's own table or own routes.
 ASSUME "hold" \in Events => "solo" \notin Events /\ Sources = {}
+\* Moves do not occur together with injected routes.
+ASSUME "inject" \in Events => "hold" \in Events /\ {"alone", "together", "clean"} \cap Events = {}
 
 VARIABLES s, left
 vars == <<s, left>>
@@ -34,12 +36,14 @@ Prefixes == {"p", "q"}
 Groups == {"g", "h"}
 No == "-"
 Outside == {"x1", "x2"}     \* two versions of a route from somebody else
+Injected == "i"             \* a route of our own that a hold lets pass
 \* The prefixes stand for two address families. On q, h denies x1. It changes
 \* every other route of a tagged prefix, and leaves the rest as it is.
 Changed(r) == r \o "h"
 Export(g, p, r) ==
     IF g = "h" /\ p \in Tagged /\ r # No
     THEN IF p = "q" /\ r = "x1" THEN No ELSE Changed(r) ELSE r
+Passes(row) == row \in {Injected, Changed(Injected)}
 Src(row) == IF \E c \in Clients : row \in {c, Changed(c)}
             THEN CHOOSE c \in Clients : row \in {c, Changed(c)} ELSE "x"
 Rows(g, best) == [p \in Prefixes |-> Export(g, p, best[p])]
@@ -111,13 +115,15 @@ Members(S, g) == {c \in Clients : S.cl[c].on /\ S.cl[c].home = g}
 Behind(k) == k.dirty \/ k.replay = "repair" \/ k.waits # {}
 \* Families that are not held.
 Live(S) == Prefixes \ S.held
+\* The prefixes whose routes go out now.
+Open(S) == Live(S) \cup {p \in S.held : Passes(S.best[p])}
 \* What a client should hold: what it was exported when a clean move froze the
 \* table, otherwise what is exported now.
 Want(S, c) == View(c, IF S.cl[c].home = "solo" THEN Rows(S.cl[c].policy, S.best)
                       ELSE S.tab[S.cl[c].home])
 \* A group that starts now builds its table. A held family is not selected yet,
 \* so it is missing.
-Table(S, g) == IF Members(S, g) = {} THEN Only(Rows(g, S.best), Live(S)) ELSE S.tab[g]
+Table(S, g) == IF Members(S, g) = {} THEN Only(Rows(g, S.best), Open(S)) ELSE S.tab[g]
 \* A record lasts until its client is owed nothing, no family is held and no
 \* End-of-RIB waits.
 Retire(S) == [S EXCEPT !.cl = [c \in Clients |->
@@ -177,10 +183,12 @@ ToSolo(S, c, best) ==
               [cl |-> [k EXCEPT !.own = new], net |-> Put(c, n, Diff(k.own, new), new, TRUE)]
          [] OTHER -> [cl |-> [k EXCEPT !.dirty = TRUE], net |-> n]
 
-\* The clients of `homes` get the difference between their table and `best`.
+\* The clients of `homes` get the difference between their table and `best`. Of
+\* a held family only an injected route changes.
 Pass(state, best, homes, lose) == LET Passed(S) ==
-    LET table == [g \in Groups |-> IF g \in homes /\ Members(S, g) # {}
-                                   THEN Over(Only(Rows(g, best), Live(S)), Only(S.tab[g], S.held))
+    LET kept == {p \in S.held : S.best[p] = best[p]}
+        table == [g \in Groups |-> IF g \in homes /\ Members(S, g) # {}
+                                   THEN Over(Only(Rows(g, best), Prefixes \ kept), Only(S.tab[g], kept))
                                    ELSE S.tab[g]]
         to == [c \in Clients |->
                  IF ~S.cl[c].on \/ S.cl[c].home \notin homes
@@ -224,9 +232,22 @@ Hold(p) ==
 
 \* A route changes meanwhile. Nothing is selected.
 ChangeHeld(p, r) ==
-    /\ p \in s.held /\ r # s.next[p] /\ r \in {No} \cup Outside
-    /\ s' = [s EXCEPT !.next[p] = r]
+    /\ p \in s.held /\ r \in {No} \cup Outside
+    /\ LET next == IF r = No /\ s.best[p] = Injected THEN Injected ELSE r
+       IN next # s.next[p] /\ s' = [s EXCEPT !.next[p] = next]
     /\ Seen("ChangeHeld")
+
+\* An injected route that passes the hold comes or goes, and is sent at once. At
+\* the release it may win against the other routes or not.
+Inject(p) ==
+    /\ p \in s.held /\ ~s.move.on
+    /\ \E lose \in Losses :
+       LET on == s.best[p] # Injected
+           S == Pass(s, [s.best EXCEPT ![p] = IF on THEN Injected ELSE No], Groups, lose)
+       IN \E next \in IF on THEN {Injected} \cup ({s.next[p]} \ {No})
+                      ELSE IF s.next[p] = Injected THEN {No} \cup Outside ELSE {s.next[p]} :
+              s' = [S EXCEPT !.next[p] = next]
+    /\ Seen("Inject")
 
 \* What a member gets from the release of p: the change of its group's table, and
 \* the row that was left out when it joined. The pages send their own changes.
@@ -313,8 +334,11 @@ Depart(p) ==
     /\ Seen("Depart")
 
 \* Pages go out if no family may be held any more, or next to a held family that
-\* has no route from before the hold.
-Pages(S) == S.may \subseteq S.held /\ S.held # Prefixes /\ \A p \in S.held : S.best[p] = No
+\* has no selected route except injected ones that pass the hold. The pages visit
+\* every selected route.
+Pages(S) ==
+    /\ S.may \subseteq S.held /\ S.held # Prefixes
+    /\ Rule("pages-beside-injected-only") => \A p \in S.held : S.best[p] = No \/ p \in Open(S)
 \* The whole table and End-of-RIB in one message, or in pages. A held family
 \* waits. The RIB records what was sent only if it left out a row.
 Join(c) ==
@@ -323,16 +347,18 @@ Join(c) ==
     /\ LET k == Fresh(s.cl[c].policy)
            S == [s EXCEPT !.cl[c] = k, !.tab[k.home] = Table(s, k.home)]
            view == Want(S, c)
-           m == [Diff(Blank, Only(view, Live(s))) EXCEPT !.eor = Live(s) \ s.late]
-           omits == Keys(view) \cap s.held # {}
+           m == [Diff(Blank, Only(view, Open(s))) EXCEPT !.eor = Live(s) \ s.late]
+           omits == Keys(view) \ Open(s) # {}
        IN \/ /\ \E lose \in IF omits THEN Losses ELSE {FALSE} :
                   s' = [S EXCEPT !.net[c] = Put(c, @, m, view, TRUE), !.cl[c].eor = s.held \cup s.late,
                           !.cl[c].proof = IF omits THEN Record(k, Keys(m.ann), lose) ELSE @]
              /\ Seen(IF s.held = {} THEN "Join" ELSE "JoinInHold")
           \/ /\ "pages" \in Events /\ Pages(s)
              /\ s' = [S EXCEPT !.cl[c].eor = Prefixes, !.cl[c].replay = "first",
-                          !.cl[c].todo = Live(s), !.cl[c].proof = Proof({})]
+                          !.cl[c].todo = Live(s) \cup {p \in s.held : s.best[p] # No},
+                          !.cl[c].proof = Proof({})]
              /\ Seen(IF s.held = {} THEN "JoinInPages" ELSE "JoinInPagesInHold")
+             /\ Open(s) # Live(s) => Seen("JoinInPagesWithInjected")
 
 \* The client reads one message.
 Drain(c) ==
@@ -368,7 +394,7 @@ Resync(c) ==
         rows == [ann |-> [p \in Prefixes |-> IF want[p] # same[p] THEN want[p] ELSE No],
                  wd |-> wd \ Keys(want), eor |-> {}]
         m == [rows EXCEPT !.eor = IF Rule("empty-resync-marker") \/ ~Empty(rows) THEN k.eor \ s.late ELSE {}]
-        part == Part(m, Live(s))
+        part == [Part(m, Open(s)) EXCEPT !.eor = @ \ s.held]
     IN /\ k.on /\ k.dirty /\ k.replay = "off" /\ ~s.move.on
        /\ k.proof.k # "lost" \/ Rule("resync-without-record")
        /\ \/ /\ s.held = {}
@@ -386,7 +412,7 @@ Resync(c) ==
                 ELSE s' = Tidy([s EXCEPT !.net[c] = Put(c, n, part, want, TRUE),
                       !.cl[c] = [k EXCEPT !.dirty = FALSE, !.proof = Sent(k, part), !.base = NoBase,
                           !.extras = (@ \cup Keys(k.base.rows)) \cap s.held, !.eor = @ \ part.eor,
-                          !.waits = (Keys(m.ann) \cup m.wd) \cap s.held]])
+                          !.waits = (Keys(m.ann) \cup m.wd) \ Open(s)]])
              /\ Seen("ResyncInHold")
 
 \* The same in pages, for a group member with a record of what it was sent.
@@ -612,6 +638,7 @@ Protocol ==
 Event ==
     \/ \E p \in Prefixes, r \in {No} \cup Outside \cup Sources : Change(p, r) \/ ChangeHeld(p, r)
     \/ "hold" \in Events /\ \E p \in Prefixes : Hold(p)
+    \/ "inject" \in Events /\ \E p \in Prefixes : Inject(p)
     \/ \E c \in Clients :
         \/ "sessions" \in Events /\ (Leave(c) \/ Join(c))
         \/ "pages" \in Events /\ GiveUp(c)
@@ -631,10 +658,10 @@ Spec == Init /\ [][Next]_vars
 \* Nothing is owed to the client.
 Quiet(c) == LET k == s.cl[c] IN k.on /\ ~k.dirty /\ k.replay = "off"
 \* A client that is owed nothing holds exactly what is exported to it, without
-\* its own routes, once it has read its queue. A family that is held, or that is
-\* still owed after its release, comes later.
+\* its own routes, once it has read its queue. A family that is held, except for
+\* an injected route, or that is still owed after its release, comes later.
 HoldsItsView == \A c \in Clients : Quiet(c) =>
-    LET here == Live(s) \ s.cl[c].waits
+    LET here == Open(s) \ s.cl[c].waits
         got == Held(s.net[c])
     IN Only(got.has, here \ got.stale) = Only(Want(s, c), here) /\ got.stale \cap here \subseteq s.cl[c].eor
 \* The table of a group is up to date, except while a clean move is prepared. For
@@ -642,10 +669,12 @@ HoldsItsView == \A c \in Clients : Quiet(c) =>
 TableIsCurrent == ~s.move.on => \A g \in Groups : Members(s, g) # {} =>
     \A p \in Prefixes : LET row == Export(g, p, s.best[p]) IN
         IF p \in s.held THEN s.tab[g][p] \in {No, row} ELSE s.tab[g][p] = row /\ s.next[p] = s.best[p]
-\* No route and no End-of-RIB of a held family is sent before the release.
+\* No route and no End-of-RIB of a held family is sent before the release, except
+\* for an injected route.
 NothingBeforeRelease == [][\A c \in Clients : LET q == s'.net[c].q IN
-    Len(q) > Len(s.net[c].q) => /\ (Keys(q[Len(q)].ann) \cup q[Len(q)].eor) \cap s'.held = {}
-                                  /\ q[Len(q)].eor \cap s'.late = {}]_vars
+    Len(q) > Len(s.net[c].q) => LET m == q[Len(q)] IN
+        /\ m.eor \cap (s'.held \cup s'.late) = {}
+        /\ \A p \in Keys(m.ann) \cap s'.held : Passes(m.ann[p])]_vars
 NoOwnRoute == \A c \in Clients : "own" \notin s.net[c].wrong /\ \A p \in Prefixes : Src(s.net[c].has[p]) # c
 \* The RIB withdraws only what the client was sent, if it has a record of that.
 WithdrawsWhatWasSent == \A c \in Clients : "unknown" \notin s.net[c].wrong

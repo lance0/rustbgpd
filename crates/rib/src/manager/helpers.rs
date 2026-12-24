@@ -18,7 +18,7 @@ use crate::route::{BgpLsFamily, RouteOrigin};
 pub(super) const LOCAL_PEER: crate::PeerId = crate::PeerId::LOCAL;
 
 /// Controller RTBH intent may be selected while received routes are incomplete.
-pub(super) fn unicast_deferral_exempt(route: &crate::route::Route) -> bool {
+pub(crate) fn unicast_deferral_exempt(route: &crate::route::Route) -> bool {
     route.peer == LOCAL_PEER
         && (crate::adj_rib_out::is_unicast_host(&route.prefix)
             || route
