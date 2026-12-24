@@ -1580,3 +1580,47 @@ async fn a_policy_move_in_a_hold_stays_shared() {
         world.compare();
     }
 }
+
+/// Loc-RIB rows a policy move of client 6 reads to learn whether its new table
+/// can have a held route. IPv4 waits and has routes from before the hold. With
+/// `table_in_use` IPv6 waits too.
+async fn rows_read_for_a_move(families: &[Family], table_in_use: bool) -> usize {
+    let read = || {
+        let work = crate::manager::slice_timing::group_work();
+        work.get("held_policy_exposed").copied().unwrap_or(0)
+    };
+    let mut world = World::new(4, None);
+    world.shape.kinds = [Kind::Plain; 3];
+    let policy = |tag: u32| Some(community_chain(0x0002_0000 + tag));
+    world.connect(5, &BOTH, policy(1)).await;
+    world.announce(5, 60).await;
+    world.connect(2, &BOTH[..1], policy(2)).await;
+    if table_in_use {
+        world.connect(1, families, None).await;
+    }
+    world.connect(6, families, policy(3)).await;
+    let held = [0, 1].map(|slot| world.holds[slot].holds_rows());
+    assert_eq!(held, [true, table_in_use], "client 1 has both families");
+    let before = read();
+    assert!(!world.drop_policy(6, Move::Batch).await);
+    let rows = read() - before;
+    for _ in 0..50 {
+        world.poll().await;
+    }
+    world.finish().await;
+    world.compare();
+    rows
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_of_clients_without_a_held_family_does_not_look_for_held_routes() {
+    assert_eq!(rows_read_for_a_move(&BOTH[1..], false).await, 0);
+    // A client that has the family needs the answer.
+    assert_ne!(rows_read_for_a_move(&BOTH, false).await, 0);
+}
+
+// The group that client 1 is in was built in the hold, without a held route.
+#[tokio::test(start_paused = true)]
+async fn a_move_to_a_table_in_use_does_not_read_the_loc_rib() {
+    assert_eq!(rows_read_for_a_move(&BOTH, true).await, 0);
+}

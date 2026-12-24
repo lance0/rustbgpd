@@ -140,23 +140,41 @@ impl RibManager {
         assert_eq!(self.initial_group_admitted_counts(peer), Some(counts));
     }
 
-    /// The unicast families, as mask bits, for which a move into
-    /// `destination` can announce a route that a hold keeps back: its table,
-    /// or the Loc-RIB a new table is built from, has one. A shared move can
-    /// only hold it back for a member whose sent routes are recorded. One that
-    /// registered inside the hold with nothing to omit has no such record.
-    pub(super) fn held_policy_exposed(&self, destination: usize) -> usize {
-        if !self.selection_deferred_any() {
+    /// [`Self::held_policy_mask`] of a member whose sent routes are not
+    /// recorded. A refused record sends the member back on its own.
+    pub(super) fn unrecorded_hold_mask(&self, peer: PeerId) -> usize {
+        if self.initial_group_admitted(peer).is_some()
+            || self.admission_proof_refusal(peer).is_some()
+        {
+            return 0;
+        }
+        self.held_policy_mask(peer)
+    }
+
+    /// The unicast families of `mask` for which a move into `destination` can
+    /// announce a route that a hold keeps back: its table, or the Loc-RIB a
+    /// new table is built from, has one. A shared move can only hold it back
+    /// for a member whose sent routes are recorded. One that registered inside
+    /// the hold with nothing to omit has no such record.
+    pub(super) fn held_policy_exposed(&self, destination: usize, mask: usize) -> usize {
+        if mask == 0 || !self.selection_deferred_any() {
             return 0;
         }
         let loc_rib = self.loc_rib.family_lens().unicast;
-        let table = self.group_ribs.get(&destination).map(|group| &group.table);
+        let destination = self.group_ribs.get(&destination);
+        let table = destination.map(|group| &group.table);
+        // `apply_batched_group_transition` uses the table of a group that has
+        // members as it is. Only published tables get members, and a hold
+        // stages none of its routes. Any other table can still be built from
+        // the Loc-RIB, which can have routes from before the hold.
+        let reused = destination.is_some_and(|group| !group.members.is_empty());
         [Afi::Ipv4, Afi::Ipv6]
             .into_iter()
             .enumerate()
             .filter(|&(index, afi)| {
                 let family = (afi, Safi::Unicast);
-                self.selection_deferred(family)
+                mask & (1 << index) != 0
+                    && self.selection_deferred(family)
                     && (table.is_some_and(|table| {
                         table
                             .iter_ordered_family_from(None, Some(afi))
@@ -168,11 +186,16 @@ impl RibManager {
                                         .local_export_source(&row.prefix, row.path_id)
                                         .is_some_and(|source| source.deferral_exempt)
                             })
-                    }) || (loc_rib[index] != 0
+                    }) || (!reused
+                        && loc_rib[index] != 0
                         && self
                             .loc_rib
                             .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
+                            .inspect(|_| {
+                                self.replacement_checkpoint(false);
+                                #[cfg(test)]
+                                super::super::slice_timing::record_work("held_policy_exposed", 1);
+                            })
                             .any(|row| {
                                 prefix_family(&row.prefix) == family
                                     && !crate::manager::helpers::unicast_deferral_exempt(row)
