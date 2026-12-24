@@ -302,7 +302,6 @@ async fn a_rejected_reload_over_a_live_member_leaves_the_address_to_the_range() 
 /// in between does not lift that.
 #[tokio::test]
 async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
-    use crate::peer_manager::tests::session_crash::SESSION_CRASH_LATCH;
     use rustbgpd_api::peer_types::AdminDownReason;
     for (reason, undo) in [
         (AdminDownReason::Operator, Undo::Abort),
@@ -314,21 +313,16 @@ async fn an_abort_over_a_live_member_restores_the_deleted_hold() {
     ] {
         let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
         let (mut f, mut socket) = Box::pin(client(&before)).await;
-        let peer = key(SOURCE);
-        match reason {
-            AdminDownReason::Operator => f.mgr.disable_peer(peer.clone(), None).await.unwrap(),
-            AdminDownReason::MaxPrefixLatched => {
-                send_bgp_message(&mut socket, &peer_update([203, 0, 113, 0], None)).await;
-                while !f.mgr.max_prefix_latches.contains_key(&peer) {
-                    let notice = f.mgr.session_notify_rx.recv().await.unwrap();
-                    f.mgr.handle_session_notification(notice).await;
-                }
-            }
-            _ => f
-                .mgr
-                .test_record_session_crashes(&peer, SESSION_CRASH_LATCH),
-        }
-        f.mgr.set_graceful_shutdown(Some(peer), true).await.unwrap();
+        Box::pin(super::deleted_holds::hold(
+            &mut f,
+            &mut socket,
+            Some(reason),
+        ))
+        .await;
+        f.mgr
+            .set_graceful_shutdown(Some(key(SOURCE)), true)
+            .await
+            .unwrap();
         let mut daemon = run(f);
         let (peers, rib_tx) = (daemon.peers.clone(), daemon.rib_tx.clone());
         let member = async {
@@ -514,6 +508,85 @@ async fn a_disable_of_the_member_holds_for_the_restored_neighbor() {
     }
 }
 
+/// The first restore ends the member, but the static neighbor cannot
+/// start. An all-peers clear can still reach the saved neighbor.
+#[tokio::test]
+async fn retried_abort_keeps_the_displaced_members_drain_until_cleared() {
+    for clear in [false, true] {
+        let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+        f.mgr.test_command_hook = Some(Arc::new(|mgr, command| {
+            if matches!(command, PeerManagerCommand::AddPeer { .. })
+                && mgr.peers.get(&key(SOURCE)).is_some_and(|m| m.is_dynamic)
+            {
+                mgr.fail_next_peer_start = true;
+            }
+        }));
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let mut member = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::drain(daemon.peers.clone()).await;
+        let info = daemon.info().await;
+        assert!(info.is_dynamic && info.graceful_shutdown_advertise_intent);
+        let error = Box::pin(daemon.abort("undo")).await.unwrap_err();
+        assert!(error.to_string().contains("failed to start"), "{error}");
+        assert!(member.table().await.is_none());
+        if clear {
+            let (reply, done) = oneshot::channel();
+            daemon
+                .peers
+                .send(PeerManagerCommand::SetGracefulShutdown {
+                    peer: None,
+                    enabled: false,
+                    reply,
+                })
+                .await
+                .unwrap();
+            done.await.unwrap().unwrap();
+        }
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled);
+        assert_eq!(info.graceful_shutdown_advertise_intent, !clear);
+        daemon.stop();
+    }
+}
+
+/// A disabled member needs no Start. Refuse the save after its replacement
+/// instead, then check the retried abort still honors both operator commands.
+#[tokio::test]
+async fn retried_abort_keeps_the_displaced_members_disable() {
+    let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+    let mut daemon = run(f);
+    daemon
+        .apply(&range(), "undo", async { true })
+        .await
+        .unwrap();
+    drop(socket);
+    let _member = router(&daemon.peers, &daemon.rib_tx).await;
+    Daemon::drain(daemon.peers.clone()).await;
+    Daemon::disable(daemon.peers.clone()).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "undo".into(),
+        });
+    let error = with_save(abort, persist(&mut daemon.persist, async { false }))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let info = daemon.info().await;
+    assert!(!info.is_dynamic && !info.enabled);
+    assert!(info.graceful_shutdown_advertise_intent);
+    assert!(Client::connect(&daemon.peers).await.is_none());
+    daemon.stop();
+}
+
 /// The first change of a transaction is a neighbor that does not start. If it
 /// had replaced a connected member, that session is gone, and the failure says
 /// that something visible happened.
@@ -537,6 +610,255 @@ async fn a_failed_first_add_reports_the_member_it_replaced() {
             assert!(member.is_some(), "the address is the range's again");
         }
         assert!(daemon.info().await.is_dynamic);
+        daemon.stop();
+    }
+}
+
+/// The clear at the member's address also clears the deleted neighbor's
+/// original drain, without a failed save or a second abort.
+#[tokio::test]
+async fn a_clean_abort_observes_a_drain_cleared_by_address() {
+    let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+    f.mgr
+        .set_graceful_shutdown(Some(key(SOURCE)), true)
+        .await
+        .unwrap();
+    let mut daemon = run(f);
+    daemon
+        .apply(&range(), "undo", async { true })
+        .await
+        .unwrap();
+    drop(socket);
+    let _member = router(&daemon.peers, &daemon.rib_tx).await;
+    Daemon::drain(daemon.peers.clone()).await;
+    assert!(daemon.info().await.graceful_shutdown_advertise_intent);
+    Daemon::undrain(daemon.peers.clone()).await;
+    let member = daemon.info().await;
+    assert!(member.is_dynamic && !member.graceful_shutdown_advertise_intent);
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let restored = daemon.info().await;
+    assert!(!restored.is_dynamic && restored.enabled);
+    assert!(!restored.graceful_shutdown_advertise_intent);
+    daemon.stop();
+}
+
+/// The first abort ends a drained member and fails. The router comes
+/// back as a new member, and the operator clears that one's drain by address.
+#[tokio::test]
+async fn retried_abort_observes_a_later_clear_by_address() {
+    let mut seen = Vec::new();
+    for set_again in [false, true] {
+        let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+            if matches!(command, PeerManagerCommand::AddPeer { .. })
+                && mgr.peers.get(&key(SOURCE)).is_some_and(|m| m.is_dynamic)
+                && !failed.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                mgr.fail_next_peer_start = true;
+            }
+        }));
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let first = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::drain(daemon.peers.clone()).await;
+        Box::pin(daemon.abort("undo")).await.unwrap_err();
+        drop(first);
+        let _second = Client::connect(&daemon.peers).await.expect("a new member");
+        let shown = daemon.info().await.graceful_shutdown_advertise_intent;
+        if set_again {
+            Daemon::drain(daemon.peers.clone()).await;
+        }
+        Daemon::undrain(daemon.peers.clone()).await;
+        let cleared = daemon.info().await;
+        assert!(cleared.is_dynamic && !cleared.graceful_shutdown_advertise_intent);
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic);
+        seen.push((set_again, shown, info.graceful_shutdown_advertise_intent));
+        daemon.stop();
+    }
+    assert!(
+        seen.iter().all(|s| !s.2),
+        "(set again, new member drained, restored drained) {seen:?}"
+    );
+}
+
+/// A member's disable, then its replacement's, is lifted by the
+/// operator before the abort is retried.
+#[tokio::test]
+async fn retried_abort_observes_a_later_enable_by_address() {
+    let (f, socket) = Box::pin(client(&range_and_static(""))).await;
+    let mut daemon = run(f);
+    daemon
+        .apply(&range(), "undo", async { true })
+        .await
+        .unwrap();
+    drop(socket);
+    let _first = router(&daemon.peers, &daemon.rib_tx).await;
+    Daemon::disable(daemon.peers.clone()).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "undo".into(),
+        });
+    with_save(abort, persist(&mut daemon.persist, async { false }))
+        .await
+        .unwrap_err();
+    let second = router(&daemon.peers, &daemon.rib_tx).await;
+    assert!(daemon.info().await.is_dynamic);
+    Daemon::disable(daemon.peers.clone()).await;
+    Daemon::enable(daemon.peers.clone()).await;
+    drop(second);
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let info = daemon.info().await;
+    assert!(
+        !info.is_dynamic && info.enabled,
+        "restored disabled after a later enable"
+    );
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn enabling_the_member_clears_the_deleted_neighbors_incidents() {
+    use rustbgpd_api::peer_types::AdminDownReason;
+    for reason in [
+        AdminDownReason::MaxPrefixLatched,
+        AdminDownReason::SessionCrashLatched,
+    ] {
+        let before = range_and_static("max_prefixes = 1\nmax_prefix_restart_seconds = 600\n");
+        let (mut f, mut socket) = Box::pin(client(&before)).await;
+        Box::pin(super::deleted_holds::hold(
+            &mut f,
+            &mut socket,
+            Some(reason),
+        ))
+        .await;
+        let mut daemon = run(f);
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let _member = router(&daemon.peers, &daemon.rib_tx).await;
+        Daemon::enable(daemon.peers.clone()).await;
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic && info.enabled, "{reason:?}");
+        assert_eq!(info.admin_down_reason, None);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+        daemon.stop();
+    }
+}
+
+/// Commands at one address can reach the static neighbor, a range member
+/// or a neighbor restored during a refused abort. The last accepted command
+/// for each setting wins when the static neighbor returns.
+#[tokio::test]
+async fn undone_review_the_last_command_wins() {
+    use super::super::walk::Random;
+
+    // Enable/disable, drain/clear by address, then drain/clear all.
+    async fn act(
+        peers: &mpsc::Sender<PeerManagerCommand>,
+        what: usize,
+        expected: &mut (bool, bool),
+    ) {
+        let peer = key(SOURCE);
+        let enabled = what.is_multiple_of(2);
+        if what >= 2 {
+            let (reply, done) = oneshot::channel();
+            peers
+                .send(PeerManagerCommand::SetGracefulShutdown {
+                    peer: (what < 4).then_some(peer),
+                    enabled,
+                    reply,
+                })
+                .await
+                .unwrap();
+            if done.await.unwrap().is_ok() {
+                expected.1 = enabled;
+            }
+        } else {
+            let (reply, done) = oneshot::channel();
+            let command = if enabled {
+                PeerManagerCommand::EnablePeer { peer, reply }
+            } else {
+                PeerManagerCommand::DisablePeer {
+                    peer,
+                    reason: None,
+                    reply,
+                }
+            };
+            peers.send(command).await.unwrap();
+            if done.await.unwrap().is_ok() {
+                expected.0 = enabled;
+            }
+        }
+    }
+
+    for seed in 1..=150 {
+        let mut random = Random(seed);
+        let (mut f, socket) = Box::pin(client(&range_and_static(""))).await;
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let armed = fail.clone();
+        f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+            if matches!(command, PeerManagerCommand::AddPeer { .. }) {
+                mgr.fail_next_peer_start = armed.swap(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+        let mut daemon = run(f);
+        let peers = daemon.peers.clone();
+        let mut expected = (true, false);
+        if random.below(2) == 0 {
+            act(&peers, random.below(4), &mut expected).await;
+        }
+        daemon
+            .apply(&range(), "undo", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let mut clients = Vec::new();
+        for _ in 0..random.below(4) {
+            let connected = Client::connect(&peers).await;
+            clients.extend(connected);
+            for _ in 0..random.below(3) {
+                let what = random.below(6);
+                act(&peers, what, &mut expected).await;
+            }
+            if random.below(3) == 0 {
+                clients.clear();
+            }
+            fail.store(random.below(3) == 0, std::sync::atomic::Ordering::SeqCst);
+            let abort = daemon
+                .controller
+                .clone()
+                .abort(proto::AbortConfigTransactionRequest {
+                    confirm_id: "undo".into(),
+                });
+            let what = random.below(8);
+            let save = persist(&mut daemon.persist, async {
+                if what < 6 {
+                    act(&peers, what, &mut expected).await;
+                }
+                false
+            });
+            Box::pin(with_save(abort, save)).await.unwrap_err();
+            fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        Box::pin(daemon.abort("undo")).await.unwrap();
+        let info = daemon.info().await;
+        assert!(!info.is_dynamic, "seed {seed}");
+        assert_eq!(
+            (info.enabled, info.graceful_shutdown_advertise_intent),
+            expected,
+            "seed {seed}: enabled, drained"
+        );
         daemon.stop();
     }
 }

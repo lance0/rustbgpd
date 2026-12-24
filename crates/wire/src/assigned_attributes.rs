@@ -52,6 +52,37 @@ pub struct Srv6SidStructure {
     pub transposition_offset: u8,
 }
 
+#[cfg(kani)]
+impl kani::Arbitrary for Srv6SidStructure {
+    fn any() -> Self {
+        Self {
+            locator_block_length: kani::any(),
+            locator_node_length: kani::any(),
+            function_length: kani::any(),
+            argument_length: kani::any(),
+            transposition_length: kani::any(),
+            transposition_offset: kani::any(),
+        }
+    }
+}
+
+#[cfg(kani)]
+impl kani::Arbitrary for Srv6SidInformation {
+    fn any() -> Self {
+        Self {
+            sid_value: Ipv6Addr::from(kani::any::<[u8; 16]>()),
+            endpoint_behavior: kani::any(),
+            flags: kani::any(),
+            // Composition distinguishes empty, singleton and multiple entries.
+            structures: match kani::any::<u8>() {
+                0 => vec![],
+                1 => vec![kani::any()],
+                _ => vec![kani::any(), kani::any()],
+            },
+        }
+    }
+}
+
 /// Inspect the raw value of a Prefix-SID path attribute (type 40).
 ///
 /// Only the first L3 and first L2 Service TLV are decoded, matching RFC 9252
