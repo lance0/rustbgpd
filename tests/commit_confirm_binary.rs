@@ -2612,3 +2612,213 @@ fn confirm_keeps_the_new_rpol_policy() {
         serde_json::json!(["closed"])
     );
 }
+
+/// A config whose `.rpol` file imports a module, and a dataset. All of them
+/// are reached through the symlink `current`, as in a release directory.
+struct SourcesLab {
+    lab: Lab,
+    _temp: tempfile::TempDir,
+}
+
+impl SourcesLab {
+    /// `change` turns the config into the candidate.
+    fn new(change: impl Fn(&str) -> String) -> Self {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(&std::fs::canonicalize(temp.path()).unwrap());
+        for release in ["v1", "v2"] {
+            let release = lab.dir.join(release);
+            std::fs::create_dir(&release).unwrap();
+            std::fs::write(release.join("main.rpol"), "import \"module.rpol\"\n").unwrap();
+            std::fs::write(release.join("module.rpol"), MEMBERS_RPOL).unwrap();
+            std::fs::write(release.join("customers.list"), "64601\n").unwrap();
+        }
+        std::os::unix::fs::symlink("v1", lab.dir.join("current")).unwrap();
+        let toml = std::fs::read_to_string(&lab.config_path).unwrap()
+            + "\n[policy]\nrpol_files = [\"current/main.rpol\"]\n\n\
+               [policy.datasets.customers]\npath = \"current/customers.list\"\n\n\
+               [[fib_tables]]\nname = \"edge\"\ntable_id = 1001\nmetric = 200\n\
+               families = [\"ipv4_unicast\"]\n";
+        std::fs::write(&lab.config_path, &toml).unwrap();
+        std::fs::write(&lab.candidate_path, change(&toml)).unwrap();
+        Self { lab, _temp: temp }
+    }
+
+    /// Point `current` at another release.
+    fn move_to(&self, release: &str) {
+        let next = self.lab.dir.join("next");
+        std::os::unix::fs::symlink(release, &next).unwrap();
+        std::fs::rename(&next, self.lab.dir.join("current")).unwrap();
+    }
+
+    fn apply(&self, confirm: &[&str]) -> Output {
+        let candidate = self.lab.candidate_path.to_str().unwrap();
+        let plan = rbgp_json(
+            &self.lab.grpc_addr,
+            &["--json", "config", "plan", candidate],
+        );
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        let mut args = vec!["--json", "config", "apply", candidate];
+        args.extend(["--expected-runtime-snapshot-token", token]);
+        args.extend(confirm);
+        rbgp(&self.lab.grpc_addr, &args)
+    }
+
+    /// Start the daemon and return why it refuses.
+    fn refusal(&self) -> String {
+        let mut refused = Daemon::spawn(&self.lab.config_path, self.lab.dir.join("refused.log"));
+        let exit = refused.wait_for_exit();
+        assert_eq!(exit.code(), Some(1), "{}", refused.stderr());
+        refused.stderr()
+    }
+}
+
+/// A start that ends the confirm window needs the accepted policy files and
+/// datasets, so a confirmed transaction does not begin with other ones.
+#[test]
+fn a_confirmed_fib_change_needs_the_accepted_policy_files() {
+    const CONFIRM: [&str; 4] = ["--confirm-id", "fib", "--confirm-timeout", "600"];
+
+    let sources = SourcesLab::new(|toml| toml.replace("metric = 200", "metric = 201"));
+    let lab = &sources.lab;
+    let dataset = lab.dir.join("v1/customers.list");
+    let daemon = lab.spawn("first.stderr.log");
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    let refused = |context: &str, first: &str| {
+        let output = sources.apply(&CONFIRM);
+        assert_eq!(output.status.code(), Some(1), "{context}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            error.contains("a restart could not undo") && error.contains(first),
+            "{context}: {error}"
+        );
+        assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);
+        lab.assert_no_v3_authority(context);
+        lab.assert_no_v3_residue_eventually(context);
+    };
+    std::fs::write(&dataset, "64602\n").unwrap();
+    refused("edited dataset", "v1/customers.list");
+    std::fs::write(&dataset, "64601\n").unwrap();
+    sources.move_to("v2");
+    refused("moved symlink", "v2/main.rpol");
+
+    // A reload accepts the files of the other release.
+    lab.edit_and_reload(&daemon, "metric = 200", "metric = 200 # v2", "complete");
+    let output = sources.apply(&CONFIRM);
+    assert!(output.status.success(), "{output:?}");
+    daemon.sigkill();
+
+    // The journaled config needs the accepted files as well.
+    let dataset = lab.dir.join("v2/customers.list");
+    std::fs::write(&dataset, "64602\n").unwrap();
+    let refusal = sources.refusal();
+    let first = format!("{dataset:?} is the first file that differs");
+    assert!(refusal.contains(&first), "{refusal}");
+    assert!(lab.locator_path.exists());
+    std::fs::write(&dataset, "64601\n").unwrap();
+    let _daemon = lab.spawn("second.stderr.log");
+    lab.assert_no_v3_authority("the start must revert the transaction");
+    assert_eq!(lab.effective()["fib_tables"][0]["metric"], 200);
+
+    // Without a confirm window there is nothing to undo at a start.
+    let file = std::fs::read_to_string(&lab.config_path).unwrap();
+    let candidate = file.replace("metric = 200", "metric = 201");
+    std::fs::write(&lab.candidate_path, candidate).unwrap();
+    std::fs::write(&dataset, "64602\n").unwrap();
+    let output = sources.apply(&[]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(lab.effective()["fib_tables"][0]["metric"], 201);
+}
+
+/// The daemon is killed after an abort wrote the running config and before the
+/// abort ended. The next start takes that config only with its policy files.
+#[cfg(debug_assertions)]
+#[test]
+fn a_start_after_an_interrupted_undo_needs_the_accepted_policy_files() {
+    const VERSION: &str = "version=settlement-control-v1";
+
+    let sources = SourcesLab::new(|toml| format!("{toml}{DYNAMIC_NEIGHBOR_EXTRA}"));
+    let lab = &sources.lab;
+    let control = lab.dir.join("control");
+    std::fs::create_dir(&control).unwrap();
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let write = |name: &str, body: String| {
+        let temporary = control.join("temporary");
+        std::fs::write(&temporary, body).unwrap();
+        std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&temporary, control.join(name)).unwrap();
+    };
+    write(
+        "settings.v1",
+        format!("{VERSION}\nbudget_ms=60000\ngrace_ms=5000\n"),
+    );
+    let stderr_path = lab.dir.join("first.stderr.log");
+    let stderr = File::create(&stderr_path).unwrap();
+    let mut daemon = Daemon {
+        child: Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
+            .arg(&lab.config_path)
+            .env("RUSTBGPD_TEST_SETTLEMENT_CONTROL_DIR", &control)
+            .stdout(Stdio::from(stderr.try_clone().unwrap()))
+            .stderr(Stdio::from(stderr))
+            .spawn()
+            .unwrap(),
+        stderr_path,
+    };
+    wait_until_serving(&lab.grpc_addr, &mut daemon);
+    let before = lab.effective();
+    let token = lab.accept_listener_with_token_file(&daemon);
+    lab.apply_confirmed(&daemon, "undo", "600");
+    // The accepted config no longer loads, so the abort writes the running one.
+    std::fs::remove_file(&token).unwrap();
+    write(
+        "arm.v1",
+        format!(
+            "{VERSION}\nnonce=00000000000000000000000000002901\n\
+             checkpoint=staged_commit_before_publish\naction=drop_ack\n"
+        ),
+    );
+    let mut abort = Command::new(support::rbgp_binary())
+        .args(["--addr", &lab.grpc_addr, "config", "abort", "undo"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let config = || std::fs::read_to_string(&lab.config_path).unwrap();
+    while config().contains("192.0.2.0/24") {
+        assert!(Instant::now() < deadline, "{}", daemon.stderr());
+        thread::sleep(Duration::from_millis(5));
+    }
+    daemon.sigkill();
+    abort.wait().unwrap();
+    assert!(lab.locator_path.exists());
+    assert!(!config().contains("token_file"));
+
+    let state = || {
+        [
+            &lab.config_path,
+            &lab.locator_path,
+            &lab.raw_path,
+            &lab.metadata_path,
+        ]
+        .map(|path| std::fs::read(path).unwrap())
+    };
+    let written = state();
+    for name in ["main.rpol", "module.rpol", "customers.list"] {
+        let source = lab.dir.join("v1").join(name);
+        let original = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(&source, format!("# edited\n{original}")).unwrap();
+        let refusal = sources.refusal();
+        let first = format!("{source:?} is the first file that differs");
+        assert!(refusal.contains(&first), "{name}: {refusal}");
+        std::fs::remove_file(&source).unwrap();
+        let refusal = sources.refusal();
+        assert!(refusal.contains(name), "{name}: {refusal}");
+        assert!(state() == written, "{name}: a refused start wrote a file");
+        std::fs::write(&source, original).unwrap();
+    }
+
+    let _daemon = lab.spawn("second.stderr.log");
+    assert_eq!(lab.effective(), before);
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), written[0]);
+    lab.assert_no_v3_authority("the start must finish the undo");
+}

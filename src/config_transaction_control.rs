@@ -1234,6 +1234,56 @@ impl ConfigTransactionController {
         }
     }
 
+    /// Refuse a confirmed transaction if a policy or dataset file is missing,
+    /// invalid, or differs from the accepted one. A start in the confirm window
+    /// restores `prior` only with the accepted files, even if the candidate no
+    /// longer uses them. This runs before the journal is published, so that a
+    /// stop during the refusal does not leave the journal to such a start. Like
+    /// [`Self::revertible_document`], it admits one check at a time.
+    async fn refuse_changed_sources(
+        &self,
+        prior: &Arc<AcceptedConfigSnapshot>,
+        progress: &RuntimeConfigMutationProgress,
+    ) -> Result<(), ConfigTransactionApplyError> {
+        if !AcceptedConfigSnapshot::config_declares_external_sources(prior.config_ref()) {
+            return Ok(());
+        }
+        let (config_path, target) = self.rollback_config_source()?;
+        let permit = Arc::clone(&self.document_check)
+            .try_acquire_owned()
+            .map_err(|_| {
+                ConfigTransactionApplyError::Unavailable(
+                    "an earlier check of the config files has not finished; nothing was applied"
+                        .to_string(),
+                )
+            })?;
+        let prior = Arc::clone(prior);
+        let check = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let loaded = AcceptedConfigSnapshot::load_retained_for_api(
+                prior.normalized_toml(),
+                &config_path,
+                target,
+            )?;
+            let accepted = crate::config_history::stored_manifest(&prior);
+            crate::config_history::verify_retained_sources(&loaded, &accepted)
+        });
+        before_pre_effect_deadline(progress.pre_effect_deadline(), check)
+            .await
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                ConfigTransactionApplyError::Unavailable(
+                    "the check of the policy and dataset files did not finish; nothing was applied"
+                        .to_string(),
+                )
+            })?
+            .map_err(|error| {
+                ConfigTransactionApplyError::FailedPrecondition(format!(
+                    "refusing confirmed apply: a restart could not undo this transaction ({error}); put back the accepted policy and dataset files, or reload with SIGHUP first"
+                ))
+            })
+    }
+
     /// The config file that a revert writes: the accepted one, or the running
     /// config if only the accepted one fails validation. An edit that waits for
     /// a restart can name a file that has disappeared since, and the edit is
@@ -1290,7 +1340,7 @@ impl ConfigTransactionController {
             confirm_id,
             error,
             dropped_edits = edits,
-            "the accepted config file no longer validates; a revert of this transaction writes the running config and drops these edits from the file"
+            "the accepted config file no longer validates, or its check did not finish; if this transaction is reverted, the revert writes the running config and drops these edits from the file"
         );
         Arc::clone(running)
     }
@@ -1361,6 +1411,9 @@ impl ConfigTransactionController {
                     .to_string(),
             ));
         }
+
+        self.refuse_changed_sources(&prior_document, progress)
+            .await?;
 
         let timeout = Duration::from_secs(u64::from(confirmed.timeout_seconds));
         let authority_deadline_unix_seconds = SystemTime::now()

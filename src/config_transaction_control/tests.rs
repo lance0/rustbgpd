@@ -4408,6 +4408,56 @@ async fn v3_publication_failure_without_authority_is_failed_precondition() {
     std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// The file check comes before the publication, so a stop during the refusal
+/// cannot leave a journal that the changed files make a start refuse.
+#[tokio::test]
+async fn changed_sources_refuse_a_confirmed_apply_before_the_journal_exists() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = v3_external_fence_harness(RuntimeConfigTransactionStatus::Rejected);
+    let source = harness.locator.with_file_name("policy.rpol");
+    // A publication would fail with another error.
+    let pending_dir = harness.journal.parent().unwrap();
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refusal = || async {
+        let request = confirmed_dynamic_request(harness.current_toml.clone(), "changed", 60);
+        harness.controller.clone().apply(request).await.unwrap_err()
+    };
+    let edited = "policy p { term rest { reject } }\n";
+    let first = format!("{source:?} is the first file that differs");
+    for (text, expected) in [
+        (Some(edited), first.as_str()),
+        (Some("policy p { secret-text }\n"), "policy.rpol"),
+        (None, "policy.rpol"),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&source, text).unwrap(),
+            None => std::fs::remove_file(&source).unwrap(),
+        }
+        let error = refusal().await;
+        let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+            panic!("{text:?}: {error:?}");
+        };
+        assert!(
+            message.contains("a restart could not undo") && message.contains(expected),
+            "{text:?}: {message}"
+        );
+        assert!(!message.contains("secret-text"), "{message}");
+    }
+    // A check that hangs keeps its slot, so a retry starts no second one.
+    let hung = Arc::clone(&harness.controller.document_check)
+        .try_acquire_owned()
+        .unwrap();
+    let error = refusal().await;
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::Unavailable(message)
+            if message.contains("has not finished")),
+        "{error:?}"
+    );
+    drop(hung);
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 #[tokio::test]
 async fn v3_activation_preserves_external_true_noop_exception() {
     // Destructive proof: reinstating the declaration fence rejects this
