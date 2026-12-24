@@ -117,6 +117,7 @@ impl RibManager {
                 deadline,
                 waiting,
             });
+            self.planned_restart_deadline = Some(deadline);
         }
         self
     }
@@ -141,6 +142,18 @@ impl RibManager {
             self.eor_sources = None;
         }
         if !released.is_empty() {
+            if self.flowspec_validation_enabled() {
+                let mut flowspec_released = Vec::new();
+                for &(afi, safi) in &released {
+                    if safi == Safi::Unicast && matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
+                        let fs = (afi, Safi::FlowSpec);
+                        if !released.contains(&fs) && !flowspec_released.contains(&fs) {
+                            flowspec_released.push(fs);
+                        }
+                    }
+                }
+                released.extend(flowspec_released);
+            }
             self.eor.queue_released_markers(&released);
             self.schedule_release_helper_retirement();
         }
@@ -153,16 +166,20 @@ impl RibManager {
             .is_some_and(|wait| family.is_none_or(|family| wait.waiting.contains_key(&family)))
     }
 
+    /// Whether `peer` is a Graceful Restart helper holding our stale routes
+    /// until our End-of-RIB (and not itself restarting under RFC 4724 §4.1).
+    pub(super) fn peer_holds_stale_for_eor(&self, peer: PeerId) -> bool {
+        self.live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last()?.gr_context.as_ref())
+            .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
+    }
+
     /// Whether the wait holds `family`'s End-of-RIB toward `peer`: only a
     /// helper keeps stale routes, and one with Restart State set needs our
     /// End-of-RIB for its own route selection (RFC 4724 §4.1).
     pub(super) fn eor_sources_held(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
-        self.eor_sources_awaited(Some(family))
-            && self
-                .live_sessions
-                .get(&peer)
-                .and_then(|sessions| sessions.last()?.gr_context.as_ref())
-                .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
+        self.eor_sources_awaited(Some(family)) && self.peer_holds_stale_for_eor(peer)
     }
 
     /// Update `peer` in each family it is awaited in: `next` returns what it

@@ -415,6 +415,18 @@ resolved.
 
 ## Resolved
 
+- **Planned restart could send FlowSpec End-of-RIB before RFC 9117 validation
+  finished (affected: v0.90.0 and older).** With
+  `[flowspec] validation = "rfc9117"`, FlowSpec End-of-RIB waited only for
+  FlowSpec sources and selection, not for the same address family's unicast
+  convergence, unicast Graceful Restart sources, or pending RFC 9117
+  validation work. Because FlowSpec tables finish ahead of unicast, a
+  Graceful Restart helper could receive an early FlowSpec End-of-RIB, sweep
+  its stale FlowSpec rules, and stay without them until unicast converged and
+  validation completed. FlowSpec End-of-RIB toward helpers now waits for the
+  same address family's unicast selection, unicast route sources, and pending
+  validation work, bounded by the restart-marker window.
+
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
   could happen when a dataset changed after the RIB finished a shared

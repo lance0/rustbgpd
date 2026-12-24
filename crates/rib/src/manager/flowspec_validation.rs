@@ -646,15 +646,76 @@ impl RibManager {
         self
     }
 
+    pub(super) fn flowspec_validation_pending_for(&self, afi: Afi) -> bool {
+        let state = &self.flowspec_validation;
+        if state.local_as.is_none() || !matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
+            return false;
+        }
+        let family_idx = usize::from(afi == Afi::Ipv6);
+        let prefix_matches = |prefix: Prefix| {
+            matches!(
+                (prefix, afi),
+                (Prefix::V4(_), Afi::Ipv4) | (Prefix::V6(_), Afi::Ipv6)
+            )
+        };
+        !state.queues[family_idx].is_empty()
+            || state.active.as_ref().is_some_and(|job| job.id.0.afi == afi)
+            || state
+                .dependency
+                .as_ref()
+                .is_some_and(|scan| prefix_matches(scan.scope.prefix))
+            || state
+                .changes
+                .keys()
+                .any(|scope| prefix_matches(scope.prefix))
+    }
+
+    fn flowspec_validation_pending(&self) -> [bool; 2] {
+        [
+            self.flowspec_validation_pending_for(Afi::Ipv4),
+            self.flowspec_validation_pending_for(Afi::Ipv6),
+        ]
+    }
+
+    /// Whether pending RFC 9117 validation holds `family`'s End-of-RIB toward
+    /// a Graceful Restart helper during our planned restart window.
+    pub(super) fn flowspec_validation_eor_held(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        let Some((afi, _)) = self.flowspec_validation_unicast_family(family) else {
+            return false;
+        };
+        self.planned_restart_deadline.is_some()
+            && self.flowspec_validation_pending_for(afi)
+            && self.peer_holds_stale_for_eor(peer)
+    }
+
+    fn release_settled_flowspec_validation_eor(&mut self, before: [bool; 2]) {
+        if self.planned_restart_deadline.is_none() || !self.flowspec_validation_enabled() {
+            return;
+        }
+        let after = self.flowspec_validation_pending();
+        let mut released = Vec::new();
+        for (idx, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+            if before[idx] && !after[idx] {
+                released.push((afi, Safi::FlowSpec));
+            }
+        }
+        if !released.is_empty() {
+            self.eor.queue_released_markers(&released);
+            self.schedule_release_helper_retirement();
+        }
+    }
+
     pub(super) fn sync_flowspec_validation(&mut self, affected: &HashSet<FlowSpecKey>) {
         if self.flowspec_validation.local_as.is_none() {
             return;
         }
+        let before = self.flowspec_validation_pending();
         let readiness = self.replacement_readiness.clone();
         let checkpoint =
             || super::replacement_readiness_checkpoint_at(&readiness, "flowspec_inventory", false);
         self.flowspec_validation
             .sync_rules(affected, &self.ribs, &self.loc_rib, &checkpoint);
+        self.release_settled_flowspec_validation_eor(before);
     }
 
     pub(super) fn invalidate_flowspec_dependencies(&mut self, changed: &HashSet<Prefix>) {
@@ -837,6 +898,7 @@ impl RibManager {
         if !self.pending_route_batches.is_empty() {
             return false;
         }
+        let before = self.flowspec_validation_pending();
         let started = Instant::now();
         let processed = self.with_selection_readiness(|manager| {
             let dependencies = manager.process_flowspec_dependency_chunk();
@@ -846,6 +908,7 @@ impl RibManager {
             self.metrics
                 .observe_rib_actor_work(RibActorWorkUnit::FlowspecValidation, started.elapsed());
         }
+        self.release_settled_flowspec_validation_eor(before);
         processed
     }
 
