@@ -16,6 +16,10 @@ Use Bash, GNU coreutils, the workspace Rust toolchain and Lean 4 through [elan](
 
 The recipe also breaks copies of the models and one contract, and requires each proof to fail in the expected theorem. It rejects `sorry` and any axiom beyond Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`).
 
+## Where the rules come from
+
+All rules come from the RFCs in the Contract column. RFC 6793 leaves one case open, an AS4_AGGREGATOR without an AGGREGATOR; see the limits below.
+
 ## Limits
 
 - FlowSpec inputs hold one component in one NLRI below 240 octets. Component order, the extended length form and prefix components are not modeled.

@@ -47,6 +47,19 @@ queries and failed attempts that put the same head back spend no admission.
 Each page consumes one item and each dispatch removes one message. With
 finite input only the drained state can loop; TLC checks for deadlock.
 
+## Where the rules come from
+
+This covers both models.
+
+| Rule | Source |
+|---|---|
+| `Tables`, `History`, `PerPeer` | RFC 4271 §3.1: a later route of a session replaces the earlier one. Which input may pass which: our own documentation only, the [primary queue](../../docs/reference/rib-lifecycle.md#overview) |
+| `Answered` | RFC 2918 §4 and RFC 7313 §4: the answer is the whole table |
+| `Outbound` | RFC 4724 §4.1 and §4.2 for the marker, RFC 2918 §4 for the refresh |
+| `Release` | RFC 4724 §4.1 |
+| `HeadService`, `Paid` | Our own documentation only: the primary queue |
+| `Inbound`, `Position`, `Fenced`, `Flow` | Internal consistency; no outside source |
+
 ## Action map
 
 Paths below are in [the RIB manager](../../crates/rib/src/manager/). The

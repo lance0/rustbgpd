@@ -113,6 +113,8 @@ The recipes intentionally expose their direct commands:
 - If you change a rule in a function listed in a `formal/` action map,
   update the model and its map in the same PR. Run the matching recipe
   below and check that removing the rule produces the expected failure.
+  Each model's README names the sources of its rules under "Where the
+  rules come from"; update the row when a rule or its source changes.
 - `just check-fsm` checks the [BGP session model](formal/fsm/README.md)
   with TLC and replays its transitions and actions through `rustbgpd-fsm`.
   This optional local check requires Java.
