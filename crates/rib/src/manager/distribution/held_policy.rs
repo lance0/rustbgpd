@@ -97,6 +97,47 @@ impl RibManager {
         })
     }
 
+    /// The unicast families, as mask bits, for which a move into
+    /// `destination` can announce a route that a hold keeps back: its table,
+    /// or the Loc-RIB a new table is built from, has one. A shared move can
+    /// only hold it back for a member whose sent routes are recorded. One that
+    /// registered inside the hold with nothing to omit has no such record.
+    pub(super) fn held_policy_exposed(&self, destination: usize) -> usize {
+        if !self.selection_deferred_any() {
+            return 0;
+        }
+        let loc_rib = self.loc_rib.family_lens().unicast;
+        let table = self.group_ribs.get(&destination).map(|group| &group.table);
+        [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .enumerate()
+            .filter(|&(index, afi)| {
+                let family = (afi, Safi::Unicast);
+                self.selection_deferred(family)
+                    && (table.is_some_and(|table| {
+                        table
+                            .iter_ordered_family_from(None, Some(afi))
+                            .take_while(|row| prefix_family(&row.prefix) == family)
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .any(|row| {
+                                row.peer != LOCAL_PEER
+                                    || !table
+                                        .local_export_source(&row.prefix, row.path_id)
+                                        .is_some_and(|source| source.deferral_exempt)
+                            })
+                    }) || (loc_rib[index] != 0
+                        && self
+                            .loc_rib
+                            .iter()
+                            .inspect(|_| self.replacement_checkpoint(false))
+                            .any(|row| {
+                                prefix_family(&row.prefix) == family
+                                    && !crate::manager::helpers::unicast_deferral_exempt(row)
+                            })))
+            })
+            .fold(0, |mask, (index, _)| mask | (1 << index))
+    }
+
     pub(super) fn enroll_held_policy_move(&mut self, peer: PeerId, mask: usize) {
         self.pending_group_admitted.begin_reconcile(peer);
         for index in 0..2 {

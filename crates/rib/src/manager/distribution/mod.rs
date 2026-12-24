@@ -10245,6 +10245,7 @@ impl RibManager {
             // A completed join may share the paged result only with the
             // same lag, writer and reservation checks as a ready member.
             let mut counted_refusal = false;
+            let exposed = self.held_policy_exposed(destination);
             members.retain(|&peer| {
                 if self.shared_policy_transition_member_ready(peer)
                     && self.reload_session_member(peer, defer_retries.then_some(destination))
@@ -10258,6 +10259,10 @@ impl RibManager {
                             && let Some(cause) = self.admission_proof_refusal(peer)
                         {
                             cause.into()
+                        } else if self.held_policy_mask(peer) & exposed != 0
+                            && self.initial_group_admitted(peer).is_none()
+                        {
+                            PacedFallbackCause::MissingProof
                         } else if handback && self.policy_member_lagging(peer) {
                             PacedFallbackCause::AlreadyDirty
                         } else {

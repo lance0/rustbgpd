@@ -2919,6 +2919,10 @@ to record them for another client.
 When no member is ready for a shared move, the batch counts
 `ineligible_shape` only if it did not already count a member refusal for that
 cohort.
+`missing_proof` counts each client handed back because it connected while
+route selection waits for End-of-RIB after a restart, the RIB keeps no record
+of what it sent that client, and the new policy's table has routes that must
+wait.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'

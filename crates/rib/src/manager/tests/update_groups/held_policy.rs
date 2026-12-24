@@ -418,16 +418,24 @@ fn rollback_without_a_saved_list_keeps_existing_writer_admission() {
         .unwrap();
     assert_eq!(
         result,
-        [crate::update::PeerExportPolicyRestoreReceipt::Restored {
-            peer: mover,
-            original_matched: false,
-        }]
+        [crate::update::PeerExportPolicyRestoreReceipt::Deferred { peer: mover }]
     );
+    let outcome = m
+        .apply_paced_export_policies(batch_replacements(&[mover], &next), None, true)
+        .unwrap();
+    assert_eq!(outcome.pending, []);
     client.read(&mut fleet.receivers[0]);
     assert!(m.selection_deferred(FAMILY));
-    assert_eq!(client.order, [(false, dead, 0)]);
+    assert_eq!((client.order.as_slice(), client.markers), (&[][..], 0));
+    // The release sends what the new policy withdraws.
+    m.expire_selection_deferral();
+    for _ in 0..64 {
+        m.advance_unicast_release();
+        m.resync_dirty_peers_bounded();
+        client.read(&mut fleet.receivers[0]);
+    }
+    assert_eq!(client.order.first(), Some(&(false, dead, 0)));
     assert!(!client.routes.contains_key(&(dead, 0)));
-    assert_eq!(client.markers, 0);
     assert!(m.group_recovery_fallback(mover).is_none());
     for cause in ["peer_limit", "daemon_limit", "allocation_failure"] {
         let count = super::super::counter_metric_value(
