@@ -77,6 +77,7 @@ use rustbgpd_telemetry::reason_labels::GrpcTlsHandshakeFailureReason;
 
 const MAX_CONCURRENT_GRPC_TLS_HANDSHAKES: usize = 64;
 const GRPC_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const GRPC_PREFACE_TIMEOUT: Duration = Duration::from_secs(10);
 const GRPC_LISTENER_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 /// HTTP/2 PING cadence on a TCP connection that sends no request data.
 /// Without it, a client that vanishes without closing its connection keeps
@@ -334,6 +335,7 @@ fn tls_handshake_failure_reason(error: &std::io::Error) -> GrpcTlsHandshakeFailu
 /// the listener has one.
 async fn admit_tcp(
     stream: tokio::net::TcpStream,
+    accepted_at: tokio::time::Instant,
     tls: Option<Arc<tokio_rustls::rustls::ServerConfig>>,
     metrics: &BgpMetrics,
     warning_seconds: u32,
@@ -344,10 +346,14 @@ async fn admit_tcp(
     if let Err(error) = stream.set_nodelay(true) {
         warn!(%error, "failed to set TCP_NODELAY on an accepted gRPC connection");
     }
-    match tls {
-        Some(tls) => accept_tls(stream, tls, metrics, warning_seconds).await,
-        None => Some(RustbgpdTcpStream::new(stream)),
-    }
+    let (stream, start) = match tls {
+        Some(tls) => {
+            let stream = accept_tls(stream, tls, metrics, warning_seconds).await?;
+            (stream, tokio::time::Instant::now())
+        }
+        None => (RustbgpdTcpStream::new(stream), accepted_at),
+    };
+    Some(stream.with_preface_deadline(start + GRPC_PREFACE_TIMEOUT))
 }
 
 async fn accept_tls(
@@ -2169,6 +2175,8 @@ async fn run_tcp_listener(
     );
     let accepted = report_accept_end(accepted, accept_ended_tx);
     let incoming = FuturesStreamExt::map(accepted, move |accepted| {
+        // Capture accept time before bounded_handshakes buffers this future.
+        let accepted_at = tokio::time::Instant::now();
         let generation = credential_store.load();
         let metrics = handshake_metrics.clone();
         async move {
@@ -2177,9 +2185,15 @@ async fn run_tcp_listener(
                 Err(error) => return Some(Err(error)),
             };
             let tls = generation.listener(credential_index).tls.clone();
-            admit_tcp(stream, tls, &metrics, tls_expiry_warning_seconds)
-                .await
-                .map(Ok)
+            admit_tcp(
+                stream,
+                accepted_at,
+                tls,
+                &metrics,
+                tls_expiry_warning_seconds,
+            )
+            .await
+            .map(Ok)
         }
     });
     let incoming = bounded_handshakes(incoming);
@@ -4251,6 +4265,210 @@ mod tests {
         assert!(interceptor.call(new).is_ok());
     }
 
+    mod preface {
+        use std::io;
+        use std::sync::mpsc::Sender;
+
+        use futures::FutureExt;
+        use hyper_util::rt::TokioIo;
+        use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpStream, UnixStream};
+        use tokio::time::{Instant, advance, timeout};
+        use tonic::transport::{Endpoint, Uri};
+
+        use super::*;
+
+        const MAGIC: &[u8; 24] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+        const LIMIT: Duration = Duration::from_secs(10);
+
+        // Prevent Tokio's paused clock from jumping to the next timer while
+        // waiting for real loopback I/O. Drop the sender to allow jumps again.
+        pub(super) fn hold_clock() -> Sender<()> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tokio::task::spawn_blocking(move || {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            });
+            tx
+        }
+
+        async fn plain() -> (TcpStream, RustbgpdTcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let accepted = Instant::now();
+            // Time queued before admission already counts on plain TCP.
+            advance(Duration::from_secs(2)).await;
+            let server = admit_tcp(server, accepted, None, &BgpMetrics::new(), 0)
+                .await
+                .unwrap();
+            (client, server)
+        }
+
+        fn service() -> GlobalServiceServer<GlobalService> {
+            GlobalServiceServer::new(GlobalService::new(
+                65000,
+                "192.0.2.1".into(),
+                179,
+                BgpMetrics::new(),
+            ))
+        }
+
+        async fn settings(client: &mut (impl AsyncRead + Unpin)) {
+            let mut header = [0; 9];
+            client.read_exact(&mut header).await.unwrap();
+            assert_eq!(header[3], 4);
+            let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+            client.read_exact(&mut vec![0; len as usize]).await.unwrap();
+        }
+
+        pub(super) async fn expect_close(
+            mut client: impl AsyncRead + Unpin,
+            server: RustbgpdTcpStream,
+            elapsed: Duration,
+            clock: Sender<()>,
+        ) {
+            // At 9.999 s the server must still be able to send SETTINGS.
+            // This also rules out arming the timer on h2's first read.
+            let before = Duration::from_millis(9999);
+            advance(before.checked_sub(elapsed).unwrap()).await;
+            tokio::spawn(
+                grpc_tcp_server()
+                    .add_service(service())
+                    .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(server))),
+            );
+            settings(&mut client).await;
+            let mut byte = [0];
+            // Allow one timer tick for rounding, then wall time for the FIN.
+            advance(Duration::from_millis(2)).await;
+            tokio::time::resume();
+            drop(clock);
+            let result = timeout(Duration::from_millis(500), client.read(&mut byte))
+                .await
+                .expect("connection stayed open past the preface deadline");
+            // rustls reports TCP EOF without close_notify as UnexpectedEof.
+            match result {
+                Ok(n) => assert_eq!(n, 0),
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::UnexpectedEof),
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn silent_plain_tcp() {
+            let clock = hold_clock();
+            let (client, server) = plain().await;
+            expect_close(client, server, Duration::from_secs(2), clock).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_partial_preface_does_not_restart_the_clock() {
+            let clock = hold_clock();
+            let (mut client, mut server) = plain().await;
+            advance(Duration::from_secs(5)).await;
+            client.write_all(&MAGIC[..23]).await.unwrap();
+            let mut prefix = [0; 23];
+            server.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(prefix, MAGIC[..23]);
+            expect_close(client, server, Duration::from_secs(7), clock).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn byte_24_cancels_the_deadline_even_before_settings() {
+            let _clock = hold_clock();
+            let (mut client, mut server) = plain().await;
+            let mut magic = [0; 24];
+            for part in [0..23, 23..24] {
+                client.write_all(&MAGIC[part.clone()]).await.unwrap();
+                server.read_exact(&mut magic[part]).await.unwrap();
+            }
+            assert_eq!(&magic, MAGIC);
+            advance(LIMIT).await;
+            client.write_all(b"\0\0\0\x04\0\0\0\0\0").await.unwrap();
+            settings(&mut server).await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_fragmented_preface_allows_an_idle_watch_past_the_deadline() {
+            let _clock = hold_clock();
+            let (mut wire, server) = plain().await;
+            let (rib, _) = spawn_fake_rib();
+            let (peer, events, _) = spawn_fake_peer_manager();
+            tokio::spawn(
+                grpc_tcp_server()
+                    .add_service(EventServiceServer::new(EventService::new(rib, peer)))
+                    .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(server))),
+            );
+
+            // Split tonic's real preface, then relay the rest unchanged.
+            let (client, mut relay) = tokio::io::duplex(8192);
+            tokio::spawn(async move {
+                let mut magic = [0; 24];
+                relay.read_exact(&mut magic).await.unwrap();
+                assert_eq!(&magic, MAGIC);
+                wire.write_all(&magic[..23]).await.unwrap();
+                advance(Duration::from_millis(7999)).await;
+                wire.write_all(&magic[23..]).await.unwrap();
+                tokio::io::copy_bidirectional(&mut wire, &mut relay)
+                    .await
+                    .unwrap();
+            });
+            let mut client = Some(client);
+            let channel = Endpoint::from_static("http://preface.test")
+                .connect_with_connector(tower::service_fn(move |_: Uri| {
+                    std::future::ready(
+                        client
+                            .take()
+                            .map(TokioIo::new)
+                            .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected)),
+                    )
+                }))
+                .await
+                .unwrap();
+            let mut events_client = EventServiceClient::new(channel);
+            let request = WatchEventsRequest {
+                categories: vec![EventCategory::Session as i32],
+                ..Default::default()
+            };
+            let mut watch = events_client
+                .watch_events(request.clone())
+                .await
+                .unwrap()
+                .into_inner();
+            advance(LIMIT).await;
+            let _second = events_client.watch_events(request).await.unwrap();
+            events
+                .send(Arc::new(session_event(
+                    "192.0.2.9".parse().unwrap(),
+                    SessionLifecycleEventType::Established,
+                )))
+                .unwrap();
+            assert_eq!(
+                watch.message().await.unwrap().unwrap().peer_address,
+                "192.0.2.9"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_silent_unix_socket_can_still_start_http2_later() {
+            let _clock = hold_clock();
+            let (mut client, server) = UnixStream::pair().unwrap();
+            tokio::spawn(
+                grpc_server()
+                    .add_service(service())
+                    .serve_with_incoming(tokio_stream::once(Ok::<_, io::Error>(server))),
+            );
+            settings(&mut client).await;
+            advance(2 * LIMIT).await;
+            assert!(client.read_u8().now_or_never().is_none());
+            client.write_all(MAGIC).await.unwrap();
+            client.write_all(b"\0\0\0\x04\0\0\0\0\0").await.unwrap();
+            let mut ack = [0; 9];
+            client.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"\0\0\0\x04\x01\0\0\0\0");
+        }
+    }
+
     mod tls_handshake_metrics {
         use rcgen::{
             BasicConstraints, Certificate, CertificateParams, DnType, ExtendedKeyUsagePurpose,
@@ -4424,6 +4642,36 @@ mod tests {
             );
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn silent_tls_preface_gets_ten_seconds_after_the_handshake() {
+            let clock = preface::hold_clock();
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let (ca_cert, issuer) = ca("trusted CA");
+            let tls = server_config(&ca_cert, &issuer);
+            let identity = leaf(&issuer, ExtendedKeyUsagePurpose::ClientAuth, None);
+            let mut roots = RootCertStore::empty();
+            roots.add(ca_cert.der().clone()).unwrap();
+            let config = client_config(roots, Some(&identity), &rustls::version::TLS13);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (server, _) = listener.accept().await.unwrap();
+            let metrics = BgpMetrics::new();
+            let (server, client) = tokio::join!(
+                biased;
+                admit_tcp(server, tokio::time::Instant::now(), Some(tls), &metrics, 0),
+                async {
+                    tokio::time::advance(Duration::from_secs(3)).await;
+                    TlsConnector::from(config)
+                        .connect("localhost".try_into().unwrap(), client)
+                        .await
+                        .unwrap()
+                }
+            );
+            preface::expect_close(client, server.unwrap(), Duration::ZERO, clock).await;
+        }
+
         #[tokio::test]
         async fn accepted_plain_and_tls_sockets_have_tcp_nodelay() {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -4443,12 +4691,14 @@ mod tests {
             let stream = accepted.unwrap().0;
             // The kernel default, so the assertions below see our setting.
             assert!(!stream.nodelay().unwrap());
-            let plain = admit_tcp(stream, None, &metrics, 0).await.unwrap();
+            let plain = admit_tcp(stream, tokio::time::Instant::now(), None, &metrics, 0)
+                .await
+                .unwrap();
             assert!(plain.nodelay().unwrap());
 
             let (tls_client, encrypted) = tokio::join!(connect(addr, config), async {
                 let stream = listener.accept().await.unwrap().0;
-                admit_tcp(stream, Some(tls), &metrics, 0).await
+                admit_tcp(stream, tokio::time::Instant::now(), Some(tls), &metrics, 0).await
             });
             let _tls_client = tls_client.unwrap();
             assert!(encrypted.unwrap().nodelay().unwrap());

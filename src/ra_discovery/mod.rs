@@ -53,13 +53,11 @@
 
 pub mod engine;
 pub mod packet;
-#[cfg(target_os = "linux")]
 mod runtime;
 
 pub use engine::{DiscoveryConfig, DiscoveryEvent, Endpoint, LinkEvent, LinkState, RaTiming};
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) use runtime::{Command, event_channel};
-#[cfg(target_os = "linux")]
 pub use runtime::{DiscoveryEvents, RaDiscovery, probe_raw_socket};
 
 #[cfg(test)]

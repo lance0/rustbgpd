@@ -1353,6 +1353,59 @@ fn format_bitmask(ops: &[BitmaskMatch]) -> String {
 // Tests
 // ---------------------------------------------------------------------------
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Error text is discarded; keep formatting out of the codec proofs.
+    fn discard_message(_: std::fmt::Arguments<'_>) -> String {
+        String::new()
+    }
+
+    // Length, offset and a full 16-octet pattern, all arbitrary. Compare
+    // decoded values, not padding bits which encoding may clear.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(19)]
+    fn flowspec_ipv6() {
+        let input: [u8; 18] = kani::any();
+        let decoded = decode_prefix_component(&input, Afi::Ipv6);
+        let (len, offset) = (input[0], input[1]);
+        assert!(decoded.is_ok() == ((len == 0 && offset == 0) || (offset < len && len <= 128)));
+        kani::cover!(decoded.is_ok() && offset != 0, "accepted offset");
+        if let Ok((prefix, used)) = decoded {
+            let mut encoded = Vec::with_capacity(18);
+            encode_prefix_component(&prefix, &mut encoded, Afi::Ipv6);
+            assert!(encoded.len() == used && used <= input.len());
+            let (again, read) = decode_prefix_component(&encoded, Afi::Ipv6).unwrap();
+            assert!(again == prefix && read == used);
+        }
+    }
+
+    // Every 12-bit NLRI length, including the transition at 240.
+    #[kani::proof]
+    fn flowspec_length() {
+        let len = usize::from(kani::any::<u16>() & 0x0fff);
+        let mut encoded = Vec::with_capacity(2);
+        encode_flowspec_length(len, &mut encoded);
+        let (again, read) = decode_flowspec_length(&encoded).unwrap();
+        assert!(again == len && read == encoded.len());
+        assert!(read == if len < 240 { 1 } else { 2 });
+    }
+
+    // Negative control: one terminal DSCP equality with a two-octet
+    // operand. The former type-11 arm allowed all numeric widths.
+    #[kani::proof]
+    #[kani::stub(std::fmt::format, discard_message)]
+    #[kani::unwind(3)]
+    fn old_dscp_width() {
+        let component = [11, 0x91, kani::any(), kani::any()];
+        assert!(decode_component(&component, Afi::Ipv4).is_err());
+        let old = decode_numeric_ops(&component[1..], false, u64::MAX);
+        assert!(old.is_err(), "multi-octet DSCP accepted");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

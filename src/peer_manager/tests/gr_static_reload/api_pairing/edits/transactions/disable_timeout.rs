@@ -15,7 +15,7 @@ async fn while_full<T>(commands: &mpsc::Sender<PeerCommand>, work: impl Future<O
     work.await
 }
 
-async fn disable(peers: &mpsc::Sender<PeerManagerCommand>) -> Disabled {
+pub(super) async fn disable(peers: &mpsc::Sender<PeerManagerCommand>) -> Disabled {
     let (reply, done) = oneshot::channel();
     let command = PeerManagerCommand::DisablePeer {
         peer: key(SOURCE),
@@ -70,6 +70,42 @@ async fn disabled_late(f: Retained) -> Daemon {
         "{error:?}"
     );
     daemon
+}
+
+/// Undoing `admin_down` would enable this neighbor without the operator's
+/// intervening disable. Its Stop is still waiting when the command replies.
+#[tokio::test]
+async fn a_late_operator_stop_counts_on_abort() {
+    let up = static_config(90);
+    let (mut f, _socket) = Box::pin(client(&up)).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+        if let PeerManagerCommand::GetPeerState { peer, .. } = command {
+            tx.send(mgr.peers[peer].handle().commands_sender()).unwrap();
+        }
+    }));
+    let mut daemon = run(f);
+    daemon
+        .apply(&admin_down(up), "undo", async { true })
+        .await
+        .unwrap();
+    assert!(!daemon.info().await.enabled);
+    let queue = rx.recv().await.unwrap();
+    let error = while_full(&queue, disable(&daemon.peers))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, PeerLifecycleError::DeadlineExceeded(_)),
+        "{error:?}"
+    );
+    Box::pin(daemon.abort("undo")).await.unwrap();
+    let restored = daemon.info().await;
+    assert!(!restored.enabled);
+    assert_eq!(
+        restored.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::Operator)
+    );
+    daemon.stop();
 }
 
 #[tokio::test]

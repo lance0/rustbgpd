@@ -27,6 +27,8 @@ use crate::authz::{AuthTier, LOCAL_OPERATOR_PRINCIPAL, PrincipalRole, ResolvedPr
 use crate::connect_info::{RustbgpdTcpConnectInfo, RustbgpdTcpStream};
 use crate::test_support::metrics_text as gather_text;
 
+mod rpc_metrics;
+
 #[derive(Clone)]
 struct EchoService;
 
@@ -1545,7 +1547,23 @@ async fn liveness_rpc_authenticates_and_respects_read_listener_cap() {
         client.get_health(request).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
+    let liveness = "/rustbgpd.v1.ControlService/CheckLiveness";
+    rpc_metrics::assert_gauge(&metrics, liveness, 0);
+    rpc_metrics::assert_count(&metrics, liveness, "response", 1);
     let text = gather_text(&metrics);
+    // Neither the missing token nor the over-tier request entered dispatch.
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("bgp_grpc_requests_in_flight{"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("bgp_grpc_request_duration_seconds_count{"))
+            .count(),
+        1
+    );
     for (tier, result) in [
         ("read", "handler_ok"),
         ("read", "authn_failed"),
