@@ -20,5 +20,12 @@
   kernel read before the shutdown drain does not show every general FIB route; keeping the missing ones in the owned state
   ```
 
+  Two EVPN messages have a new ending. Match only their beginnings:
+
+  ```text
+  dataplane op failed permanently
+  L3 op failed permanently
+  ```
+
   The refresh message no longer means that everything was sent: large tables
   can still be on their way to the neighbor.
