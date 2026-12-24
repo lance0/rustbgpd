@@ -435,24 +435,23 @@ resolved.
 ## Resolved
 
 - **Clients that connected early after a planned restart could wait minutes for
-  a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affected
+  a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is
-  back. They got their routes when the wait ended. With 70 clients on one
-  shared policy it took about 30 s at 100,000 routes and 6 to 8 minutes at
-  400,000. Clients that connect after that neighbor got 400,000 routes in
-  about 24 s. rustbgpd now merges each batch of routes it sends into the list
-  of routes it already sent, instead of sorting the whole list again for each
-  batch. In the same test, 70 clients on one shared policy with 400,000 routes
-  received their routes in about 18 s median. The tables were right in the end
-  and `rbgp health` stayed fast, so do not restart the daemon.
+  back. They get their routes when the wait ends, and the time grows faster
+  than the table: with 70 clients on one shared policy it took about 30 s at
+  100,000 routes and 6 to 8 minutes at 400,000. Clients that connect after that
+  neighbor got 400,000 routes in about 24 s. The tables are right in the end and
+  `rbgp health` stays fast, so do not restart a daemon that runs one of these
+  versions. Newer versions no longer sort all previously sent routes again for
+  each batch; 400,000 routes took about 18 s in the same test.
 
-- **After a policy reload, a route-server client's `prefixes_sent` count could
-  be too high (affected: v0.90.0).** This concerns clients with
-  `per_client_best` that use control communities. A reload can move some
-  clients of a group first and the others a moment later. If another client
+- **After a policy reload, a route-server client's advertised count
+  (`prefixes_sent`) could be too high (affected: v0.90.0).** This concerns
+  clients with `per_client_best` that use control communities. A reload can
+  move some clients of a group first and the others a moment later. If another client
   tagged a route to withhold it between the two moves, a client that moved
-  later could be counted as having sent that route. For this, its own route had
-  to be the best one for the prefix. The count was one too high for each such
+  later could be counted as having that route. For this, its own route had to
+  be the best one for the prefix. The count was one too high for each such
   prefix until that prefix changed again. The routes sent were right.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
@@ -464,7 +463,9 @@ resolved.
   rustbgpd sent them again. FlowSpec End-of-RIB now waits for the unicast
   routes and the check, at most until the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
-  ends.
+  ends. Rules added through the API were not affected: on these versions, have a
+  controller add the rules you cannot do without through the API right after the
+  start.
 
 - **After a planned restart, a helper that uses Outbound Route Filtering could
   lose its routes for a moment (affected: v0.90.0 and older).** With Outbound
