@@ -390,7 +390,7 @@ async fn metered_stream_is_applied_in_order() {
         }
         let (reply, mut barrier) = oneshot::channel();
         tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
-        let mut actor = Box::pin(manager.run());
+        let mut actor = std::pin::pin!(manager.run());
         let mut count = None;
         for _ in 0..100 {
             assert!(

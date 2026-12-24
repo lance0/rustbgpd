@@ -15,7 +15,7 @@ async fn closed_internal_command_lane_disables_after_first_poll() {
     );
     assert!(internal_rx.is_none());
 
-    let mut second = Box::pin(PeerManager::receive_internal_command(&mut internal_rx));
+    let mut second = std::pin::pin!(PeerManager::receive_internal_command(&mut internal_rx));
     assert!(matches!(
         futures::poll!(second.as_mut()),
         std::task::Poll::Pending
