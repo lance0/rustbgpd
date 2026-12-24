@@ -961,7 +961,8 @@ impl RibManager {
     }
 
     /// A table walk can serve the other unicast family if it cannot find
-    /// any selected route for the held one. Release still owns its marker.
+    /// any selected route for the held one. The release fills the held table
+    /// before a replay resumes and still owns its marker.
     pub(in crate::manager) fn live_family_beside_empty_hold(
         &self,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),

@@ -728,6 +728,10 @@ impl SelectionDeferral {
             .then_some(self.deadline)
     }
 
+    pub(super) fn restart_deadline(&self) -> tokio::time::Instant {
+        self.deadline
+    }
+
     #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn peer_snapshot(
         &self,

@@ -349,6 +349,18 @@ planned Graceful Restart, a slow client no longer keeps a removed
 API-injected route until route selection ends. It is also the first 0.89
 container image.
 
+v0.90.0 (2026-12-24) makes planned restarts keep good routes: rustbgpd waits
+for its neighbors' tables before it says that its own is complete. An abort or
+timeout of a confirmed transaction now also undoes it when `rpol_files` is set;
+before, this failed in most cases and the unconfirmed config kept running.
+`retain_pre_policy` changes import policy without asking the neighbor again,
+and `rustbgpd --check-mrt` checks a config against recorded routes. First
+tables, route-server reloads and neighbor restarts run in pages in more cases.
+Refused EVPN kernel writes are tried again. Before upgrading, read the
+[upgrade notes](../../CHANGELOG.md) on EVPN port flooding, planned restarts and
+gRPC clients over TCP. The release needs `rustbgpd-wire` 0.30.1 and
+`rustbgpd-rpki` 0.12.2. The 24-hour route-server soak receipt is pending.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
