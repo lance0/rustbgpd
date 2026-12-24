@@ -4543,7 +4543,12 @@ async fn an_overflow_ahead_of_a_waiting_path_does_not_close_the_session() {
                 f.validation.send_replace(vrps(table));
                 f.session.revalidate_import(&ValidationDelta::Rpki(None));
             }
+            let attempts = |f: &Fixture| {
+                add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown").to_bits()
+            };
+            let before = attempts(&f);
             f.drain().await;
+            assert_eq!(attempts(&f), before, "{context}: counted once it is sent");
             let left = if refused { 0 } else { 2 };
             f.survives(left, &context);
             if refreshes {

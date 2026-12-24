@@ -4845,10 +4845,12 @@ impl PeerSession {
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
             rejected_retained
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
-            // One that waits already is no new attempt when it is evaluated again.
+            // One that waits already is no new attempt when it is evaluated
+            // again, and one the peer is asked for counts when it is sent.
             let exceeded = admission.exceeded.iter();
+            let asked = self.asks_for_lost_paths();
             self.record_path_receive_attempts(
-                exceeded.filter(|path| from_wire || !self.waits_over_path_limit(path)),
+                exceeded.filter(|path| from_wire || !asked && !self.waits_over_path_limit(path)),
             );
         }
         // LAN-472: an explicit withdrawal clears any retained reject for

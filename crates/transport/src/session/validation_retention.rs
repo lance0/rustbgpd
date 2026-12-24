@@ -1923,15 +1923,24 @@ impl PeerSession {
             .is_some_and(|store| store.is_capped(&(prefix, path.path_id)))
     }
 
-    /// These paths of a replay are over the path limit, and not kept. If that
-    /// is because a route ahead of them took the rejects over their bound, one
-    /// behind them may still make room: they wait for the peer, which is asked
-    /// once for each family.
+    /// Whether a route of this replay took the rejects over their bound: a path
+    /// over the path limit cannot wait here any more. One behind it may still
+    /// make room, so it is up to the peer to send it again.
+    pub(super) fn asks_for_lost_paths(&self) -> bool {
+        self.config.max_prefix_action == MaxPrefixAction::Shutdown
+            && self.validation_retention.as_ref().is_some_and(|store| {
+                store.rule == RetentionRule::ValidationDependent
+                    && store.coverage == [Coverage::Overflowed; 2]
+            })
+    }
+
+    /// Leave these paths of a replay, over the path limit and not kept, to the
+    /// peer if [`Self::asks_for_lost_paths`]. It is asked once for each family.
     pub(super) fn ask_for_lost_paths(&mut self, lost: &mut Vec<ExceededPath>) {
-        let Some(store) = self.validation_retention.as_mut().filter(|store| {
-            store.rule == RetentionRule::ValidationDependent
-                && store.coverage == [Coverage::Overflowed; 2]
-        }) else {
+        if !self.asks_for_lost_paths() {
+            return;
+        }
+        let Some(store) = self.validation_retention.as_mut() else {
             return;
         };
         let mut owed = Vec::new();
