@@ -2,11 +2,12 @@
 
 use std::net::IpAddr;
 
-use rustbgpd_rib::{RibSummaryQuery, RibUpdate};
+use rustbgpd_rib::{PeerId, RibSummaryQuery, RibUpdate};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
 use crate::health_probe::DaemonGate;
+use crate::import_roster::ImportRosterReader;
 use crate::peer_types::{EnqueuedOperatorQuery, PeerManagerCommand, PeerManagerOperatorQuery};
 
 /// Server-side deadline for every peer-manager read. All peer-manager reads
@@ -86,7 +87,6 @@ impl KnownPeerQueries {
         }
         // Snapshot before either actor read: completion may race their replies.
         let initial_roster_pending = self.daemon_gate.initial_roster_pending();
-        let rib_peer = crate::peer_selector::rib_peer(self.roster.as_ref(), address, None);
         let known = tokio::time::timeout(PEER_MANAGER_READ_TIMEOUT, async {
             let managed = peer_manager_operator_read(
                 &self.peer_manager,
@@ -97,8 +97,9 @@ impl KnownPeerQueries {
             if managed {
                 return Ok(true);
             }
+            let peer = neighbor_rib_peer(&self.rib, self.roster.as_ref(), address, None).await?;
             let retained = rib_manager_read(&self.rib, |reply| RibUpdate::QueryPeerRetainedStale {
-                peer: rib_peer,
+                peer,
                 reply,
             })
             .await?;
@@ -133,6 +134,35 @@ impl KnownPeerQueries {
             }
         })
     }
+}
+
+/// The RIB identity of the neighbor at `address` for a peer-scoped read.
+///
+/// A dynamic neighbor whose routes are kept over a graceful restart has none
+/// in the roster while it is down, or connected with its OPEN still to come.
+/// The RIB then names the identity it keeps the routes under.
+/// [`PeerId::UNASSIGNED`] when neither knows the neighbor.
+pub(crate) async fn neighbor_rib_peer(
+    rib: &mpsc::Sender<RibUpdate>,
+    roster: Option<&ImportRosterReader>,
+    address: IpAddr,
+    interface: Option<&str>,
+) -> Result<PeerId, Status> {
+    let peer = crate::peer_selector::rib_peer(roster, address, interface);
+    if peer != PeerId::UNASSIGNED {
+        return Ok(peer);
+    }
+    let reply = rib_manager_read(rib, |reply| RibUpdate::QueryNeighborRibSnapshots {
+        peers: Vec::new(),
+        comparison: None,
+        include_retained: true,
+        reply,
+    })
+    .await?;
+    let mut retained = reply.retained.iter().map(|snapshot| snapshot.peer);
+    Ok(retained
+        .find(|peer| peer.addr() == address && peer.interface().as_deref() == interface)
+        .unwrap_or(PeerId::UNASSIGNED))
 }
 
 /// Send one read-only request to the RIB manager and await its reply.

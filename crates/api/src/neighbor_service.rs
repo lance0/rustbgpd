@@ -522,6 +522,28 @@ fn apply_rib_snapshot(state: &mut proto::NeighborState, snapshot: &NeighborRibSn
     state.prefixes_sent_pending = Some(resync.advertised_count_pending);
 }
 
+/// Move a listed neighbor's kept routes from `retained` to its own row in
+/// `rows`. A dynamic neighbor that has reconnected but not sent its OPEN is
+/// listed without a RIB identity. `infos` is sorted by address and interface.
+fn fold_retained_into_listed(
+    infos: &[PeerInfo],
+    rows: &mut [NeighborRibSnapshot],
+    retained: &mut Vec<NeighborRibSnapshot>,
+) {
+    retained.retain(|snapshot| {
+        let interface = snapshot.peer.interface();
+        let key = (snapshot.peer.addr(), interface.as_deref());
+        let listed =
+            infos.binary_search_by(|info| (info.address, info.interface.as_deref()).cmp(&key));
+        if let Ok(index) = listed
+            && rows[index].peer == PeerId::UNASSIGNED
+        {
+            rows[index] = snapshot.clone();
+        }
+        listed.is_err()
+    });
+}
+
 /// A row for an address with no neighbor-inventory entry whose GR/LLGR stale
 /// routes the RIB still retains (a dynamic neighbor whose session went idle).
 /// Only the address, the ASN the RIB last recorded, and the RIB-owned fields
@@ -1798,6 +1820,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 Err(error) => status = missing_summary(error)?,
             }
         }
+        fold_retained_into_listed(&infos, &mut rows, &mut retained);
         let mut keyed: Vec<(NeighborPageKey, proto::NeighborState)> =
             Vec::with_capacity(infos.len() + retained.len() + unbound.len());
         for (index, info) in infos.iter().enumerate() {
@@ -1819,7 +1842,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         }
         if !retained.is_empty() {
             // Merge the retention-only rows into (address, interface) order.
-            // The RIB excluded every listed PeerId, so no (address, interface)
+            // The listed neighbors' own are gone, so no (address, interface)
             // pair appears twice.
             for snapshot in &retained {
                 keyed.push((
@@ -1945,7 +1968,7 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             self.rib_summary_tx.as_ref(),
             vec![rib_peer],
             comparison_pair,
-            false,
+            rib_peer == PeerId::UNASSIGNED,
         )
         .await
         {
@@ -1967,7 +1990,12 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             .next()
             .filter(|snapshot| snapshot.peer == rib_peer)
             .ok_or_else(|| Status::internal("RIB snapshot did not include requested neighbor"))?;
-        apply_rib_snapshot(&mut state, &snapshot);
+        // Asked for only before the neighbor's OPEN, as in `list_neighbors`.
+        let kept = snapshots.retained.iter().find(|kept| {
+            kept.peer.addr() == info.address
+                && kept.peer.interface().as_deref() == info.interface.as_deref()
+        });
+        apply_rib_snapshot(&mut state, kept.unwrap_or(&snapshot));
         if compare_peer.is_some() {
             let comparison = snapshots.comparison.ok_or_else(|| {
                 Status::internal("RIB snapshot did not include requested update-group comparison")
@@ -7325,5 +7353,197 @@ mod tests {
                 ("fe80::1".to_string(), "swp2".to_string(), 65002),
             ]
         );
+    }
+
+    /// A neighbor whose routes a graceful restart keeps, over a real RIB: it
+    /// is down, then connected with its OPEN still to come. In both, the
+    /// neighbor list has it once, on each page, and the route reads show its
+    /// kept route.
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one retained neighbor is read through every service in both states"
+    )]
+    async fn neighbor_and_route_reads_agree_on_a_returning_neighbor() {
+        use proto::rib_service_server::RibService as RibServiceRpc;
+
+        const FAMILY: (rustbgpd_wire::Afi, rustbgpd_wire::Safi) =
+            (rustbgpd_wire::Afi::Ipv4, rustbgpd_wire::Safi::Unicast);
+        let addr: IpAddr = "192.0.2.10".parse().unwrap();
+        let other: IpAddr = "192.0.2.20".parse().unwrap();
+        let peer = PeerId::allocate(rustbgpd_rib::PeerEndpoint::new(addr, None));
+        let (rib_tx, rib_rx) = mpsc::channel(64);
+        let rib = rustbgpd_rib::RibManager::new(
+            rib_rx,
+            mpsc::channel(1).1,
+            None,
+            None,
+            rustbgpd_telemetry::BgpMetrics::new(),
+        );
+        tokio::spawn(rib.run());
+        let prefix = rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+            std::net::Ipv4Addr::new(198, 51, 100, 0),
+            24,
+        ));
+        let mut route = crate::test_support::unicast_route(prefix, addr);
+        route.peer = peer;
+        let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+        for update in [
+            RibUpdate::PeerUp {
+                supersedes: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                session_id: 1,
+                peer,
+                peer_asn: 65002,
+                peer_router_id: std::net::Ipv4Addr::new(10, 0, 0, 2),
+                outbound_tx,
+                export_policy: None,
+                sendable_families: vec![FAMILY],
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            },
+            RibUpdate::RoutesReceived {
+                peer,
+                session_id: 1,
+                announced: vec![route],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            },
+            RibUpdate::PeerGracefulRestart {
+                peer,
+                session_id: 1,
+                restart_time: 120,
+                stale_routes_time: 360,
+                gr_families: vec![FAMILY],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            },
+        ] {
+            rib_tx.send(update).await.unwrap();
+        }
+
+        for connected in [false, true] {
+            // As the peer manager publishes it: gone while down, and without
+            // an identity until its OPEN is validated.
+            let mut publisher = crate::import_roster::ImportRosterPublisher::new();
+            let row = |address, rib_peer| crate::import_roster::ImportRosterPeer {
+                key: PeerKey::new(address, None),
+                session_id: 2,
+                publication: tokio::sync::watch::channel(None).1,
+                rib_peer,
+            };
+            let mut rows = vec![row(
+                other,
+                rustbgpd_transport::RibPeerSlot::assigned(PeerId::from_addr(other)),
+            )];
+            if connected {
+                let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(peer, 65002);
+                rows.insert(0, row(addr, slot));
+            }
+            publisher.publish(rows, std::sync::Arc::new([]));
+
+            let (peer_tx, mut peer_rx) = mpsc::channel(16);
+            tokio::spawn(async move {
+                while let Some(cmd) = peer_rx.recv().await {
+                    let info = |address| {
+                        let mut info = peer_info(address);
+                        info.state = rustbgpd_fsm::SessionState::OpenSent;
+                        info
+                    };
+                    let listed = |address| address == other || (connected && address == addr);
+                    match cmd {
+                        PeerManagerCommand::ListPeers { reply } => {
+                            let peers = [addr, other].into_iter().filter(|a| listed(*a));
+                            let _ = reply.send(peers.map(info).collect());
+                        }
+                        PeerManagerCommand::GetPeerState { peer, reply } => {
+                            let _ = reply.send(listed(peer.address).then(|| info(peer.address)));
+                        }
+                        PeerManagerCommand::HasPeerAddress { address, reply } => {
+                            let _ = reply.send(listed(address));
+                        }
+                        _ => panic!("unexpected peer read command"),
+                    }
+                }
+            });
+            let known = crate::actor_read::KnownPeerQueries {
+                peer_manager: peer_tx.clone(),
+                operator_lane: None,
+                rib: rib_tx.clone(),
+                daemon_gate: DaemonGate::new(),
+                roster: Some(publisher.reader()),
+            };
+            known.require_known(addr).await.unwrap();
+            let routes =
+                crate::rib_service::RibService::new(rib_tx.clone()).with_known_peer_queries(known);
+            let neighbors = NeighborService::new(
+                65000,
+                AuthTier::SensitiveRead,
+                peer_tx,
+                rib_tx.clone(),
+                None,
+            )
+            .with_peer_roster(publisher.reader());
+
+            let (mut listed, mut token) = (Vec::new(), String::new());
+            loop {
+                let page = neighbors
+                    .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                        page_size: 1,
+                        page_token: token,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(page.total_count, 2, "connected: {connected}");
+                listed.extend(page.neighbors.into_iter().map(|row| {
+                    let stale = row.gr_retention.first().and_then(|kept| kept.stale_routes);
+                    (row.config.unwrap().address, stale)
+                }));
+                if page.next_page_token.is_empty() {
+                    break;
+                }
+                token = page.next_page_token;
+            }
+            assert_eq!(
+                listed,
+                [(addr.to_string(), Some(1)), (other.to_string(), None)],
+                "connected: {connected}"
+            );
+            let state = neighbors
+                .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
+                    address: addr.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(state.gr_retention.len(), 1, "connected: {connected}");
+
+            let received = |address: IpAddr| {
+                RibServiceRpc::list_received_routes(
+                    &routes,
+                    Request::new(proto::ListRoutesRequest {
+                        neighbor_address: address.to_string(),
+                        ..Default::default()
+                    }),
+                )
+            };
+            let page = received(addr).await.unwrap().into_inner();
+            assert_eq!(page.routes.len(), 1, "connected: {connected}");
+            let unknown = received("192.0.2.30".parse().unwrap()).await;
+            assert_eq!(unknown.unwrap_err().code(), tonic::Code::NotFound);
+        }
     }
 }

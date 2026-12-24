@@ -780,6 +780,9 @@ carries `config.address`, `config.remote_asn` (the ASN the RIB last recorded,
 `gr_retention`; every other configuration and session field is its default.
 `ListNeighbors` merges these rows into address order; `GetNeighborState`
 returns one only for an address without an interface or comparison peer.
+Route reads for that address, such as `ListReceivedRoutes`, return the retained
+routes too. Once the neighbor has connected again it has an ordinary row, which
+shows the retention also while its OPEN is still to come.
 The row disappears when retention ends. The neighbor keeps its RIB identity
 and its `dynamic_neighbor_limit` slot until then (longer when it may still
 hold our routes as our helper), so a reconnect from the address returns as an
