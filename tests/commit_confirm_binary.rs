@@ -1222,6 +1222,58 @@ fn abort_restores_a_config_that_names_a_missing_file() {
     });
 }
 
+/// The undo brings back a neighbor whose interface is missing, as a start with
+/// that config does. A new change that names a missing interface is refused.
+#[test]
+fn undo_restores_a_neighbor_whose_interface_is_missing() {
+    let temp = tempfile::tempdir().expect("failed to create temp dir");
+    let lab = lab(temp.path());
+    // The first transaction writes these two keys, so state them.
+    let without = std::fs::read_to_string(&lab.config_path).unwrap().replace(
+        "listen_port = 0",
+        "listen_port = 0\nebgp_requires_policy = false",
+    );
+    let without = format!("config_epoch = 1\n{without}");
+    let neighbor = |hold_time| {
+        format!(
+            "{without}\n[[neighbors]]\naddress = \"fe80::5\"\ninterface = \"rbgp-missing\"\n\
+             remote_asn = 65005\nhold_time = {hold_time}\n"
+        )
+    };
+    std::fs::write(&lab.config_path, neighbor(90)).unwrap();
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let candidate = lab.candidate_path.to_str().unwrap();
+    let before = lab.effective();
+    for (seconds, abort) in [("600", true), ("2", false)] {
+        std::fs::write(&lab.candidate_path, &without).unwrap();
+        let plan = rbgp(&lab.grpc_addr, &["--json", "config", "plan", candidate]);
+        let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        let apply = ["--json", "config", "apply", candidate];
+        let token = ["--expected-runtime-snapshot-token", token];
+        let confirm = ["--confirm-id", "gone", "--confirm-timeout", seconds];
+        rbgp_json(
+            &lab.grpc_addr,
+            &[&apply[..], &token[..], &confirm[..]].concat(),
+        );
+        if abort {
+            assert_ne!(lab.effective(), before);
+            rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "gone"]);
+        } else {
+            lab.wait_for_auto_revert();
+        }
+        assert_eq!(lab.effective(), before);
+        lab.assert_no_v3_authority("undone");
+        let peers = rbgp_json(&lab.grpc_addr, &["--json", "neighbor"]);
+        assert!(peers.to_string().contains("fe80::5"), "{peers}");
+    }
+    std::fs::write(&lab.candidate_path, neighbor(45)).unwrap();
+    let output = rbgp(&lab.grpc_addr, &["config", "plan", candidate]);
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("rbgp-missing"), "{error}");
+}
+
 /// See [`abort_restores_a_config_that_names_a_missing_file`].
 #[test]
 fn timeout_auto_revert_restores_a_config_that_names_a_missing_file() {
