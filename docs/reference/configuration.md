@@ -3039,7 +3039,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   End-of-RIB. After a collision, the older session may have sent it already
   and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
   family it can refresh with Enhanced Route Refresh (RFC 7313), until that
-  refresh ends.
+  refresh ends. A neighbor that is deleted and added again counts as new, also
+  when the undo of a failed reload or of a config transaction adds it: not
+  waited for, no grace window, Restart State 0.
 - **Changed during the wait.** The neighbors and families to wait for are
   fixed at startup. A reload that removes a family from a neighbor ends the
   wait for that family only once the neighbor returns with the new families;
