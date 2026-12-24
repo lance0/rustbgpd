@@ -86,6 +86,21 @@ Publishing the file does not promote anything into v1. Alpha messages, fields
 and RPCs in it stay alpha; the
 [v1 contract](v1-stable-contract.md) still defines the stable subset.
 
+## Client connection guidance
+
+Open one gRPC channel per daemon endpoint and reuse it for unary and streaming
+calls. A TCP or Unix connection carries at most 128 RPCs at once, long-lived
+streams included; open a second channel only if they leave no room for ordinary
+calls. More channels do not add stream slots, which are counted for the whole
+daemon (see [Watch unified events](#watch-unified-events)).
+
+Set a deadline on every unary call. General RIB reads have no server-side
+timeout and can wait behind a policy-transition fence without one (see
+[Operator-read deadlines](#operator-read-deadlines)).
+
+For long-lived streams over TCP, enable HTTP/2 keepalive with a 30-second
+interval and a 20-second timeout, matching the daemon's TCP listener.
+
 ## Service overview
 
 | Service | RPCs | Purpose |
@@ -299,6 +314,8 @@ The API uses gRPC status codes consistently across services:
 | `NOT_FOUND` | A named or targeted resource does not exist: peer, policy, neighbor set, peer group, IP-VRF, route-event target, or injected route |
 | `ALREADY_EXISTS` | A create request targets an existing resource, such as duplicate neighbor creation or an exact-duplicate dynamic-neighbor range |
 | `FAILED_PRECONDITION` | The request is valid but the daemon is not in a state where it can complete it, such as MRT export being disabled or a policy object still being referenced |
+| `ABORTED` | A paged listing or dry-run walk was invalidated between pages because the route table or route content, export policy or export state, dataset, peer session, or lease generation changed (or the daemon restarted). Discard partial rows and restart the walk from the beginning (with an empty `page_token` where the RPC uses one). |
+| `RESOURCE_EXHAUSTED` | A bounded limit is reached: a streamed config plan or apply is busy (one operator waiter is allowed), a candidate chunk is over 1 MiB or the candidate is over 384 MiB or cannot be allocated, a gNMI render would exceed 65,536 leaf updates or 64 `Subscribe` streams are in use, all 64 `WatchEvents` streams are in use, both policy dry-run slots are in use, an all-path import-policy explain has more than 4,096 matches, or an injection lease or mutation-window cap is reached (64 live owners, 16,384 keys per owner, 64 live windows per owner, 4,096 total). Reduce the request or close unused streams, specify `path_id` for the explain, or wait for leases or windows to expire; retry with backoff. The refused request changed nothing. |
 | `DEADLINE_EXCEEDED` | A bounded actor or session read did not complete before its operation deadline; this does not mean the targeted runtime state is absent |
 | `UNAVAILABLE` | A required actor or session task exited, or a required actor, command channel, or persistence queue is unavailable, closed, or back-pressured; or the daemon is starting and has not registered its configured neighbors yet |
 | `UNIMPLEMENTED` | The RPC is reserved in the protobuf but runtime support has not shipped yet, the connected daemon predates the RPC, or a gNMI path or extension is outside the supported subset |
@@ -1285,7 +1302,7 @@ added at runtime.
 
 | RPC | Description |
 |-----|-------------|
-| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB cannot take them within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
+| `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB is too busy to accept that request within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update; a persistence refusal before teardown leaves the peer running, while a final publication failure after teardown ends without a gRPC status (the daemon fences and exits 70; the peer stays deleted at runtime, while the config file may hold either the prior entry or the deletion depending on how far the write got) |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
@@ -1662,8 +1679,9 @@ registration return `FAILED_PRECONDITION`.
 RIB queue admission and acknowledgement share a five-second budget. Readiness
 and operator reads remain admitted during that wait. A read already in
 progress finishes under its own deadline before the scheduling call returns;
-later mutations stay queued until both settle. A timeout does not prove that
-an admitted refresh had no effect.
+later mutations stay queued until both settle. A refresh whose five-second RIB
+budget expires, or whose RIB dispatch fails, returns `INTERNAL`. A timeout does
+not prove that an admitted refresh had no effect.
 
 This is an O(table) operation for the selected peer and can create a full-table
 UPDATE burst on a production session. Serialize operational use; the API
@@ -2176,8 +2194,8 @@ route changes through `EventService.WatchEvents`.
 | `ListBlackholeDiscards` | RFC 7999 BLACKHOLE kernel-discard install status when `[global] honor_blackhole = true` and `[global] install_blackhole_discard = true` |
 | `ListFibRoutes` | ADR-0061 general unicast Linux FIB route status for configured `[[fib_tables]]` |
 | `ListFibTables` | List the committed `[[fib_tables]]` and whether the FIB reconciler was started with an open command channel; `UNAVAILABLE` if that channel has closed. Served without querying the reconciler, so `runtime_available = true` is not a responsiveness guarantee (`sensitive_read`) |
-| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`) |
-| `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`) |
+| `SetFibTable` | Create-or-replace a `[[fib_tables]]` entry by name (upsert; full definition, not a patch) at runtime; `metric` must be 1 through 4294967295 (0, which is also what an omitted field sends, returns `INVALID_ARGUMENT`); hot-applies through the reconciler and persists. Requires the reconciler running (≥1 table at startup) else `FAILED_PRECONDITION` (`mutating`). Validation failures return `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
+| `DeleteFibTable` | Remove a `[[fib_tables]]` entry by name at runtime; `NOT_FOUND` if absent (`mutating`). An empty name returns `INVALID_ARGUMENT`; persistence back-pressure or unavailability returns `UNAVAILABLE`; an internal fault that leaves nothing changed returns `INTERNAL`. A change that can be neither confirmed nor undone ends without a gRPC status (the daemon fences and exits 70) |
 | `ListRouteEvents` | Recent unicast route add / withdraw / best-change / export-policy-filtered event history from the bounded in-memory RIB ring |
 
 Limit-blocked `ListBlackholeDiscards` rows reuse `REJECTED` with stable reason
@@ -3594,7 +3612,9 @@ empty. `rbgp rib fib` exposes the same filters as `--table`, `--state`,
 `--reason`, `--prefix`, and `--neighbor`. `page_size` and `page_token` enable
 optional pagination over the filtered status rows; `page_size = 0` keeps the
 legacy full-snapshot response, and `page_token` is valid only when
-`page_size > 0`. The response includes `next_page_token` and `total_count`.
+`page_size > 0`. A malformed or mismatched `page_token`, or an offset past the
+matching rows, returns `INVALID_ARGUMENT`. The response includes
+`next_page_token` and `total_count`.
 
 A scoped peer selector such as `fe80::1%eth0` matches the row's retained
 address and interface. Rows with another interface or no recorded interface do
@@ -5386,7 +5406,7 @@ Daemon lifecycle, health checks, and metrics.
 |-----|-------------|
 | `CheckLiveness` | Empty authenticated request; Read tier. A response means only the gRPC handler answered, without actor readiness or topology. Its one field, `incarnation`, is drawn at random at daemon start (the lease `incarnation`) and changes on every start. Outside the narrow v1 contract; older servers return `UNIMPLEMENTED`, or an `incarnation` of zero. |
 | `GetHealth` | Returns health status, uptime, active peers, total routes; core actor probes are bounded by the same 200 ms deadline as HTTP `/readyz` |
-| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when the wait for the shared one-at-a-time render exceeds 5 s; the render itself is not canceled |
+| `GetMetrics` | Returns Prometheus metrics as text; returns `DEADLINE_EXCEEDED` when waiting for the shared one-at-a-time render slot plus the render itself exceeds 5 s; the render itself is not canceled |
 | `Shutdown` | Initiates graceful shutdown |
 | `TriggerMrtDump` | Triggers an on-demand MRT TABLE_DUMP_V2 dump; bounded server-side to 30 minutes (`DEADLINE_EXCEEDED`), canceling an unfinished queued or in-flight dump while leaving an already-published file committed. A post-rename failure such as a parent-directory sync error returns `INTERNAL` although the final file remains on disk |
 
@@ -5530,7 +5550,7 @@ semantics used by both `ApplyEvpnRuntime` and SIGHUP reload.
 | `ListManagedNetdevs` | List configured ADR-0091 managed EVPN bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN rows joined with the latest Linux link snapshot, plus rustbgpd-stamped orphan/unsafe rows for the configured owner. Reports class, name, desired flag, ownership stamp, state (`desired-absent`, `owned-safe`, `foreign-present`, `owned-unsafe`, `orphaned`, or `unknown`), observed ifindex, bridge `vlan_filtering`, VXLAN/SVD/L3VXLAN `vni` / `local` / `dstport` / `learning` / `collect-metadata` / `vnifilter` / master attributes, VLAN upper `vlan`, VRF `table_id`, L3VXLAN `router_mac`, observed rustbgpd ownership stamps, and reason text. Bridge, fixed-VNI VXLAN, SVD VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle execution is active in the dataplane actor; this RPC remains read-only status. |
 | `GetIpVrf`          | Detail view of a single IP-VRF including the seven readiness predicates (`not_ready_reasons`) when `readiness_state != Ready` and scoped remote Type 5 projection-drop counts |
 | `ListDuplicateMacQuarantines` | List at most 4096 active duplicate-MAC local-origin quarantine keys from one actor-published snapshot, ordered by VNI and raw MAC. `omitted` is exact and `complete` is true exactly when no rows were omitted. |
-| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when no active quarantine exists; an inactive clear still resets that key's duplicate-move window and known-key state. An actor reply lost after acceptance returns `UNAVAILABLE` although the clear may have completed; read-only listeners reject it. |
+| `ClearDuplicateMacQuarantine` | Clear one RFC 7432 §15.1 duplicate-MAC local-origin quarantine by `(vni, mac)`. Returns `cleared=false` when the VNI is configured and no active quarantine exists; an unknown VNI returns `NOT_FOUND`. An inactive clear still resets that key's duplicate-move window and known-key state. An actor reply lost after acceptance returns `UNAVAILABLE` although the clear may have completed; read-only listeners reject it. |
 | `SetEthernetSegmentDrain` | Add or remove the `operator` drain reason on one configured Ethernet Segment (ADR-0084); see [Drain or undrain an Ethernet Segment](#drain-or-undrain-an-ethernet-segment) |
 | `ApplyEvpnRuntime` | Validate or apply a full candidate EVPN runtime model through the ADR-0063 coordinator. `validate_only=true` returns the plan without mutation; no-op applies succeed. Supported live changes include single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds. A binding-only or `[evpn_core_isolation]`-only change returns `COMMITTED` with the EVPN model generation unchanged, and plans report `bindings_changed`; a dry run names what would be updated after the shape or step verdict. L2VNI add/delete republishes the current instance table to the segment actor so later ES add/redefine can bind a VNI added at runtime, including the first segment on a daemon started without one; ES-member L2VNI redefine rebuilds the segment actor's Type 1/4 routes from the candidate instance snapshot. L3VNI/device/table IP-VRF identity changes remain restart-required by design. Unsupported dependency cycles fail closed before commit; mid-sequence convergence failures stop after already committed generations; unrestored failures pin the coordinator and increment `evpn_runtime_decomposed_fail_stops_total`. |
 

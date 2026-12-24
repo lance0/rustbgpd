@@ -805,6 +805,92 @@ async fn runtime_family_limit_lowering_enforces_and_removal_drops_series() {
     );
 }
 
+/// Open all refresh windows together. An omitted key releases just its own
+/// slot, not the same prefix or rule in the other AFI or SAFI.
+#[tokio::test]
+async fn simultaneous_family_blocks_recover_in_refresh_completion_order() {
+    use PrefixLimitFamily::{
+        Ipv4Flowspec, Ipv4LabeledUnicast, Ipv6Flowspec, Ipv6LabeledUnicast, L2vpnEvpn, L3vpnIpv4,
+        L3vpnIpv6,
+    };
+    let families = [
+        Ipv6Flowspec,
+        L3vpnIpv4,
+        Ipv6LabeledUnicast,
+        L2vpnEvpn,
+        Ipv4Flowspec,
+        L3vpnIpv6,
+        Ipv4LabeledUnicast,
+    ];
+    let mut config = mode_config(MaxPrefixAction::Block);
+    for family in families {
+        config.max_prefixes_family.0[family as usize] = Some(1);
+    }
+    let (mut session, mut rx, _notify, mut wire) = notifying_session(config).await;
+    install_enhanced_refresh_session(
+        &mut session,
+        families
+            .into_iter()
+            .map(PrefixLimitFamily::afi_safi)
+            .collect(),
+        false,
+    );
+    for family in families.into_iter().rev() {
+        session.process_update(announce(family, &[1, 2])).await;
+        assert_eq!(drain_delivered_announcements(&mut rx), 1, "{family:?}");
+        let (afi, safi) = family.afi_safi();
+        buffer_route_refresh(&mut session, afi, safi, RouteRefreshSubtype::BoRR);
+        session.process_read_buffer().await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RibUpdate::BeginRouteRefresh { .. })
+        ));
+    }
+    for (index, family) in families.into_iter().enumerate() {
+        let (afi, safi) = family.afi_safi();
+        buffer_route_refresh(&mut session, afi, safi, RouteRefreshSubtype::EoRR);
+        session.process_read_buffer().await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(RibUpdate::EndRouteRefresh { .. })
+        ));
+        for (other_index, other) in families.into_iter().enumerate() {
+            assert_eq!(
+                family_usage(&session, other),
+                usize::from(other != family),
+                "{family:?} swept {other:?}"
+            );
+            assert_eq!(
+                session.max_prefix_scope_blocking(MaxPrefixScope::Family(other)),
+                other_index > index,
+                "{family:?} released {other:?}"
+            );
+        }
+        // Normal refreshes and KEEPALIVEs share the writer's priority FIFO.
+        // Read through the fence before completing another family.
+        session.enqueue_priority(&Message::Keepalive).unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let replay = loop {
+                if let Message::RouteRefresh(rr) = read_single_bgp_message(&mut wire).await {
+                    break rr;
+                }
+            };
+            assert_eq!(replay.subtype(), RouteRefreshSubtype::Normal);
+            assert_eq!((replay.afi_raw, replay.safi_raw), (afi as u16, safi as u8));
+            let next = read_single_bgp_message(&mut wire).await;
+            assert!(
+                matches!(next, Message::Keepalive),
+                "{family:?}: extra frame {next:?}"
+            );
+        })
+        .await
+        .expect("expected one replay followed by the keepalive");
+        session.process_update(announce(family, &[2])).await;
+        assert_eq!(drain_delivered_announcements(&mut rx), 1, "{family:?}");
+        assert_eq!(session.known_prefix_count(), families.len());
+    }
+}
+
 /// Mutant: sweeping `known_vpn` directly at `EoRR` (bypassing the per-family
 /// counter) leaves VPN-IPv4 usage at 2 and trips the bound on the next route.
 #[tokio::test]

@@ -7,7 +7,7 @@ use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::tests::update_groups::community_chain;
 
 const RS_ASN: u32 = 65_000;
-const PAGES: u16 = 4;
+const PAGES: u16 = 8;
 
 #[derive(Debug, Default)]
 struct Rejoin {

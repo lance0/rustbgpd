@@ -89,7 +89,7 @@ use rustbgpd_mrt::{
 };
 use rustbgpd_rib::{RibManager, RibUpdate, WarmMrtSnapshotBudget, WarmMrtSnapshotView};
 use rustbgpd_telemetry::metrics::SighupReloadOutcome as SighupReloadMetricOutcome;
-use rustbgpd_telemetry::{BgpMetrics, init_logging};
+use rustbgpd_telemetry::{BgpMetrics, LOG_FLUSH_LIMIT, flush_logs, init_logging, write_stderr};
 use rustbgpd_transport::{
     BgpListener, ListenerSocketOptions, TcpAoAlgorithm, TcpAoConfig as TransportTcpAoConfig,
     TcpAoKeyring, TcpAoListenerKey, TcpAoListenerOwnerKind,
@@ -2412,7 +2412,10 @@ pub(crate) fn unnumbered_discovery_config(config: &Config) -> ra_discovery::Disc
     }
 }
 
+/// Startup messages like this one go to stderr directly. The queued log lines
+/// go out first, so that none lands inside when both streams share a file.
 fn print_startup_banner(config: &Config, grpc_listeners: &[GrpcListenerConfig]) {
+    flush_logs(LOG_FLUSH_LIMIT);
     let ebgp = config
         .neighbors
         .iter()
@@ -2571,7 +2574,26 @@ fn non_loopback_grpc_tcp_warning(
 
 fn fatal_startup_error(message: &'static str, error: impl std::fmt::Display) -> ! {
     error!(error = %error, "{message}");
-    process::exit(1);
+    exit_after_logs(1);
+}
+
+/// Exit once the queued log lines are out, or [`LOG_FLUSH_LIMIT`] has passed.
+/// Every exit after `init_logging` goes through here, `main`'s return and
+/// unwinding through [`FlushLogsOnDrop`]; the settlement fail-stop does not
+/// (its `_exit` is unconditional, and its lines are logged a grace period
+/// earlier).
+fn exit_after_logs(code: i32) -> ! {
+    flush_logs(LOG_FLUSH_LIMIT);
+    process::exit(code);
+}
+
+/// Writes the queued log lines when `main` returns or unwinds.
+struct FlushLogsOnDrop;
+
+impl Drop for FlushLogsOnDrop {
+    fn drop(&mut self) {
+        flush_logs(LOG_FLUSH_LIMIT);
+    }
 }
 
 /// Map a BFD session state to its gRPC proto enum (ADR-0067).
@@ -2959,7 +2981,7 @@ fn set_sighup_mask(how: nix::sys::signal::SigmaskHow) {
     set.add(nix::sys::signal::Signal::SIGHUP);
     if let Err(error) = nix::sys::signal::pthread_sigmask(how, Some(&set), None) {
         eprintln!("error: cannot change the SIGHUP signal mask: {error}");
-        process::exit(1);
+        exit_after_logs(1);
     }
 }
 
@@ -3508,6 +3530,7 @@ fn main() -> ExitCode {
         eprintln!("error: failed to initialize logging: {e}");
         process::exit(1);
     }
+    let _flush_logs = FlushLogsOnDrop;
 
     #[cfg(target_os = "linux")]
     match raise_nofile_soft_limit() {
@@ -3536,11 +3559,12 @@ fn main() -> ExitCode {
             );
             // The log may go to stdout or a collector; a refusal to start
             // must also say why where a supervisor shows it.
+            flush_logs(LOG_FLUSH_LIMIT);
             eprintln!(
                 "error: refusing to start: runtime_state_dir {}: {error}",
                 runtime_state_path.display()
             );
-            process::exit(1);
+            exit_after_logs(1);
         }
     };
     // Panic reports use the same retained authority as all other runtime state.
@@ -3587,7 +3611,7 @@ fn main() -> ExitCode {
         // The coordinated teardown already ran (NOTIFICATIONs, GR marker,
         // checkpoints); the non-zero code tells supervisors (e.g. systemd
         // Restart=on-failure) this was a component failure, not a clean stop.
-        process::exit(1);
+        exit_after_logs(1);
     }
     ExitCode::SUCCESS
 }
@@ -3707,6 +3731,11 @@ fn stop_waiting_on_signal(
     stop_waiting
 }
 
+/// How long a panicking thread waits for the queued log lines. Most panics are
+/// contained in one task and the daemon runs on, so this stays far below the
+/// shortest BGP hold time.
+const PANIC_LOG_FLUSH_LIMIT: Duration = Duration::from_millis(100);
+
 /// Number of panic reports retained in `<runtime_state_dir>/crash/`;
 /// older reports are pruned on every write.
 const PANIC_REPORTS_KEPT: usize = 10;
@@ -3724,11 +3753,10 @@ struct PanicReport<'a> {
 }
 
 /// Install a global panic hook that writes a panic report under
-/// `crash_dir` before delegating to the previous hook (the default
-/// stderr backtrace). `rbgp doctor` sweeps these reports into support
-/// bundles.
+/// `crash_dir` and queues the message for stderr, worded as by the default
+/// hook, which would wait for a stalled reader. `rbgp doctor` sweeps these
+/// reports into support bundles.
 fn install_panic_hook(directory: Arc<PinnedRuntimeStateDirectory>) {
-    let previous = std::panic::take_hook();
     let last_location = Mutex::new(String::new());
     std::panic::set_hook(Box::new(move |info| {
         let message = info
@@ -3762,7 +3790,19 @@ fn install_panic_hook(directory: Arc<PinnedRuntimeStateDirectory>) {
                 &thread,
             )
         });
-        previous(info);
+        // `RUST_BACKTRACE` alone decides, as in the default hook.
+        // `Backtrace::capture` would let `RUST_LIB_BACKTRACE` override it.
+        let backtrace = || std::backtrace::Backtrace::force_capture();
+        let backtrace = match std::env::var_os("RUST_BACKTRACE") {
+            Some(style) if style == "full" => format!("stack backtrace:\n{:#}", backtrace()),
+            Some(style) if style != "0" => format!("stack backtrace:\n{}", backtrace()),
+            _ => "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
+                .to_string(),
+        };
+        write_stderr(format!("\nthread '{thread}' {info}\n{backtrace}"));
+        // Wait only briefly: the messages matter if this panic ends the
+        // process, and this may be a thread that routes.
+        flush_logs(PANIC_LOG_FLUSH_LIMIT);
     }));
 }
 
@@ -5049,7 +5089,7 @@ async fn run<T>(
     let metrics = BgpMetrics::new();
     let grpc_listeners = resolve_grpc_listeners(&config).unwrap_or_else(|e| {
         error!(error = %e, "invalid gRPC listener configuration");
-        process::exit(1);
+        exit_after_logs(1);
     });
     let grpc_credentials = grpc_listeners
         .first()
@@ -5093,6 +5133,7 @@ async fn run<T>(
                 "commit-confirmed transaction was never confirmed before the last shutdown — reverted to the pre-transaction config at boot; the unconfirmed candidate config was saved aside"
             );
         }
+        flush_logs(LOG_FLUSH_LIMIT);
         eprintln!(
             "!! commit-confirm boot revert: transaction {:?} was never confirmed before the last shutdown.",
             notice.confirm_id
@@ -5131,7 +5172,7 @@ async fn run<T>(
             error = %e,
             "invalid router-id after configuration validation"
         );
-        process::exit(1);
+        exit_after_logs(1);
     });
     // Resolve the complete static-peer set before the RIB actor or any BGP
     // session starts. RFC 4724 restarting-speaker deferral must freeze this
@@ -5139,7 +5180,7 @@ async fn run<T>(
     // can release selection prematurely in a multi-peer topology.
     let mut peer_configs = config.resolved_neighbors_for_startup().unwrap_or_else(|e| {
         error!(error = %e, "invalid policy configuration");
-        process::exit(1);
+        exit_after_logs(1);
     });
     // Allocate each static neighbor's RIB identity up front: the RIB's
     // startup waiters below and the peer manager's sessions share it.
@@ -5158,7 +5199,7 @@ async fn run<T>(
     // a programming error, but remains daemon-fatal instead of dropping state.
     let _ = config.export_chain().unwrap_or_else(|e| {
         error!(error = %e, "invalid global export policy");
-        process::exit(1);
+        exit_after_logs(1);
     });
     let evpn_instances = std::sync::Arc::new(config.resolve_evpn_instances().unwrap_or_else(|e| {
         fatal_startup_error(
@@ -5332,7 +5373,7 @@ async fn run<T>(
                 error = %e,
                 "failed to bind BGP listener on either address family (legacy mode) or every explicitly configured endpoint (explicit mode); inbound BGP sessions cannot be accepted — exiting"
             );
-            process::exit(1);
+            exit_after_logs(1);
         }
     };
     let tcp_ao_listener_handle = Some(listener.tcp_ao_rotation_handle());
@@ -5524,7 +5565,7 @@ async fn run<T>(
             .interface_only_resolved_for_comparison()
             .unwrap_or_else(|e| {
                 error!(error = %e, "invalid interface-only Graceful Restart configuration");
-                process::exit(1);
+                exit_after_logs(1);
             });
         let restart = planned_restart(
             &peer_configs,
@@ -5556,7 +5597,7 @@ async fn run<T>(
         Ok(set) => rib_manager = rib_manager.with_conditional_advertisements(set),
         Err(e) => {
             error!(error = %e, "failed to resolve conditional advertisements — exiting");
-            process::exit(1);
+            exit_after_logs(1);
         }
     }
     if let Some(tx) = bmp_loc_rib_tx {
@@ -5993,7 +6034,7 @@ async fn run<T>(
     } else {
         if !link_monitor {
             error!("interface-only neighbors need the netlink link monitor, which did not start");
-            process::exit(1);
+            exit_after_logs(1);
         }
         match ra_discovery::RaDiscovery::spawn(
             unnumbered_discovery_config(&config),
@@ -6004,7 +6045,7 @@ async fn run<T>(
             }
             Err(error) => {
                 error!(%error, "interface-only neighbor discovery could not start");
-                process::exit(1);
+                exit_after_logs(1);
             }
         }
     };
@@ -12742,6 +12783,86 @@ mod tests {
             read_panic_reports(dir.path()).is_empty(),
             "an interrupted write must not publish a report"
         );
+    }
+
+    /// Set in the child processes of
+    /// [`the_last_log_lines_precede_an_exit_and_a_panic`].
+    const LAST_LINES_CHILD: &str = "RUSTBGPD_TEST_LAST_LINES_CHILD";
+
+    /// The last log lines reach a healthy reader before `exit_after_logs`
+    /// ends the process and before a panic unwinds out of `main`, and the
+    /// panic message reaches stderr with the backtrace `RUST_BACKTRACE` asks
+    /// for. The process must own stdout and end, so each case runs in a child.
+    #[test]
+    fn the_last_log_lines_precede_an_exit_and_a_panic() {
+        use std::io::{BufRead as _, Read as _};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // More than a pipe holds.
+        const LINES: usize = 5_000;
+        const LAST_LINES_LOGGED: &str = "every line is logged";
+        if let Ok(end) = std::env::var(LAST_LINES_CHILD) {
+            init_logging(&[], true).unwrap();
+            let state = std::env::current_dir().unwrap();
+            install_panic_hook(Arc::new(
+                PinnedRuntimeStateDirectory::prepare(&state).unwrap(),
+            ));
+            let panicked = std::panic::catch_unwind(|| {
+                let _flush_logs = FlushLogsOnDrop;
+                for line in 0..LINES {
+                    info!(line, "last lines");
+                }
+                eprintln!("{LAST_LINES_LOGGED}");
+                if end == "exit" {
+                    exit_after_logs(7);
+                }
+                panic!("the injected panic");
+            });
+            assert!(panicked.is_err());
+            // As when a panic leaves `main`: nothing runs in between.
+            process::exit(101);
+        }
+        for (end, code) in [("exit", 7), ("panic", 101)] {
+            let state = tempfile::tempdir().unwrap();
+            // The daemon refuses a directory that others can write to.
+            std::fs::set_permissions(state.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::the_last_log_lines_precede_an_exit_and_a_panic",
+                    "--nocapture",
+                ])
+                .env(LAST_LINES_CHILD, end)
+                .env("RUST_BACKTRACE", "full")
+                .env("RUST_LIB_BACKTRACE", "0")
+                .env_remove("RUST_LOG")
+                .current_dir(state.path())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            // Read nothing until the child is about to end, so most lines are
+            // still queued and only the wait at the exit can save them.
+            let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+            let logged = stderr
+                .by_ref()
+                .lines()
+                .any(|line| line.unwrap() == LAST_LINES_LOGGED);
+            let mut stdout = String::new();
+            let mut pipe = child.stdout.take().unwrap();
+            pipe.read_to_string(&mut stdout).unwrap();
+            assert_eq!(child.wait().unwrap().code(), Some(code), "{end}");
+            assert!(logged, "{end}: {stdout}");
+            assert_eq!(stdout.matches("\"last lines\"").count(), LINES, "{end}");
+            let last = format!("\"line\":{}", LINES - 1);
+            assert!(stdout.lines().last().unwrap().contains(&last), "{end}");
+            let mut panic = String::new();
+            stderr.read_to_string(&mut panic).unwrap();
+            let backtrace = panic.split_once("the injected panic\nstack backtrace:\n");
+            // Only the full format has addresses.
+            let full = backtrace.is_some_and(|(_, frames)| frames.contains(" 0x"));
+            assert_eq!(full, end == "panic", "{panic}");
+        }
     }
 
     /// Set in the child process of

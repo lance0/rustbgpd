@@ -216,9 +216,11 @@ Preferred posture:
 - Peer-group read RPCs redact `md5_password` rather than echoing stored
   secret material; they expose only the non-secret `has_md5_password`
   presence flag. The write path preserves an omitted redacted MD5 value by
-  default. `has_md5_password=false` creates a new group without a password, but
-  can't remove the password of an existing one: that change is rejected with
-  `FAILED_PRECONDITION`, so make it through the configuration file and SIGHUP.
+  default. `has_md5_password=false` creates a new group without a password;
+  on an existing group, any change to `md5_password`, `ttl_security`, or
+  `ttl_security_hops` returns `FAILED_PRECONDITION`, even when the group has
+  no password yet. Edit the configuration file and send SIGHUP (or restart)
+  to change these fields.
   Treat the
   remaining peer-group template, policy, and topology data as sensitive
   operational metadata.

@@ -12,7 +12,7 @@
   queued. If a stop is still waiting when the reload has made its peer
   changes, `rbgp config last-reload` lists the neighbor as unapplied
   `neighbors.stop`. If the reload is undone before the session takes the stop,
-  the neighbor stays connected.
+  the neighbor stays connected, unless BFD or its link has gone down.
   A rejected reload that had enabled a neighbor lists it the same way when the
   stop that disables it again is still waiting.
   See [Enable / disable a
