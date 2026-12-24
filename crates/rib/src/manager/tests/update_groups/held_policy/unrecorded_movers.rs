@@ -168,3 +168,129 @@ fn replace_all(
         ))
         .unwrap()
 }
+
+/// A client whose session cannot carry one of the routes is not recorded with
+/// the others. It moves by itself, and no held route goes out in the hold.
+#[test]
+fn a_client_that_the_shared_move_cannot_record_moves_by_itself() {
+    // `CohortExactEncoder` gives a route with this community 192 bytes.
+    const LONG: u32 = 0xfde8_0002;
+    let old = community_chain(OLD);
+    let new = community_chain(NEW);
+    let mut fleet = replacement_readiness_fleet_n(&deny_prefixes_chain(&[]), 4);
+    replace_all(&mut fleet, 0..3, &old);
+    let alone = fleet.members[0];
+    let encoder = CohortExactEncoder {
+        owner: 1,
+        profile: 55,
+        max_len: 128,
+        generation: AtomicUsize::new(0),
+        advance_generation: false,
+        probes: Arc::clone(&fleet.probes),
+        reuses: Arc::clone(&fleet.reuses),
+    };
+    let encoders = &mut fleet.manager.peer_export_encoders;
+    encoders.insert(alone, Arc::new(encoder));
+    let mut long = make_v6_route(
+        Ipv6Prefix::new("2001:db8:9900::".parse().unwrap(), 48),
+        "2001:db8::54".parse().unwrap(),
+    );
+    set_peer(&mut long, peer_v4(SOURCE));
+    long.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![LONG])]);
+    fleet.manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+        announced: vec![long],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while fleet.manager.process_next_route_chunk() {}
+    let mut clients: Vec<Client> = (0..3).map(|_| Client::default()).collect();
+    let sent = |i: usize| if i == 0 { 4 } else { 5 };
+    for (i, client) in clients.iter_mut().enumerate() {
+        client.read(&mut fleet.receivers[i]);
+        assert_eq!(client.routes.len(), sent(i));
+        client.order.clear();
+    }
+    let _waiter = arm(&mut fleet);
+    for &peer in &fleet.members[..3] {
+        fleet.manager.owe_eor(peer, FAMILY);
+        fleet.manager.release_group_admitted_keys(peer);
+    }
+    let pending = replace_all(&mut fleet, 0..3, &new);
+    assert_eq!(pending, [alone]);
+    finish_paced_replacements(&mut fleet.manager, pending, &new);
+    for (i, client) in clients.iter_mut().enumerate() {
+        client.read(&mut fleet.receivers[i]);
+        let live = |row: &(bool, Prefix, u32)| matches!(row.1, Prefix::V6(_));
+        assert!(client.order.iter().all(live), "a held route went out");
+        assert_eq!((client.order.len(), client.markers), (sent(i) - 2, 0));
+    }
+    fleet.manager.expire_selection_deferral();
+    while double_move::release_turn(&mut fleet.manager) {}
+    for (i, client) in clients.iter_mut().enumerate() {
+        client.read(&mut fleet.receivers[i]);
+        assert_eq!((client.routes.len(), client.markers), (sent(i), 1));
+        assert!(client.routes.values().all(|(_, tags)| tags.contains(&NEW)));
+    }
+}
+
+/// With a best path for each client and a role that keeps Only-to-Customer
+/// routes back, clients of one group can lack its best route or get the next
+/// one. Each record is taken from the client's own view.
+#[test]
+fn clients_with_an_only_to_customer_role_are_recorded_one_by_one() {
+    let mut fleet = batched_pcb_fleet(None);
+    let role = Some(rustbgpd_wire::BgpRole::Customer);
+    let gid = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
+    fleet.manager.group_ribs.get_mut(&gid).unwrap().local_role = role;
+    for &peer in &fleet.members {
+        fleet.manager.peer_local_roles.insert(peer, role);
+    }
+    let kept_back = Ipv4Prefix::new(Ipv4Addr::new(10, 202, 0, 0), 24);
+    let next_best = Ipv4Prefix::new(Ipv4Addr::new(10, 203, 0, 0), 24);
+    let mut best = [kept_back, next_best].map(|prefix| make_route_with_lp(prefix, SOURCE, 300));
+    for route in &mut best {
+        AttrSet::edit(&mut route.attributes, |attributes| {
+            attributes.push(PathAttribute::OnlyToCustomer(64_512));
+        });
+    }
+    let other = Ipv4Addr::new(192, 0, 2, 55);
+    for (source, routes) in [
+        (SOURCE, best.to_vec()),
+        (other, vec![make_route_with_lp(next_best, other, 200)]),
+    ] {
+        register_test_peer(&mut fleet.manager, peer_v4(source), 0);
+        fleet.manager.handle_update(RibUpdate::RoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: routes,
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        while fleet.manager.process_next_route_chunk() {}
+    }
+    let mut recorded = fleet
+        .manager
+        .capture_group_admitted_keys_batch(&fleet.members);
+    recorded.sort_unstable();
+    assert_eq!(recorded, fleet.members);
+    for &peer in &fleet.members {
+        let record = fleet.manager.initial_group_admitted(peer);
+        let record = record
+            .or(fleet.manager.pending_group_admitted.get(&peer))
+            .unwrap();
+        for (prefix, sent) in [(kept_back, false), (next_best, true)] {
+            let key = ExactExportKey::Unicast(Prefix::V4(prefix), 0);
+            assert_eq!(record.contains(&key), sent, "{peer} {prefix}");
+        }
+    }
+}

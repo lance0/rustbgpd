@@ -156,7 +156,7 @@ async fn change_before_the_marker(
     allow: bool,
     room: Option<usize>,
 ) -> (bool, bool) {
-    let mut world = World::new(4, room);
+    let mut world = World::new(4, room, false);
     world.shape.kinds = [kind; 3];
     world.context = format!("{how:?} {kind:?} known {known} allow {allow} room {room:?}");
     let old = chain(0x0002_0002, allow);
@@ -206,7 +206,7 @@ async fn change_before_the_marker(
 /// reaches all of them, and their source then withdraws some. Whether one
 /// shared move took them all.
 async fn change_between_the_markers(how: How, count: u8, known: bool, turns: usize) -> bool {
-    let mut world = World::new(4, None);
+    let mut world = World::new(4, None, false);
     world.shape.kinds = [Kind::Plain; 3];
     world.context = format!("{how:?}, {count} clients, known {known}, {turns} turns");
     let families = &BOTH[..1];
