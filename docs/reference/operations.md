@@ -546,19 +546,21 @@ neighbor, its router can reconnect enabled until you retry the abort; the retry
 puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
-restores the prior import policy and resets each Established session whose
-peer did not negotiate Route Refresh, so the peer resends its routes under
-that policy. `rbgp config abort` and `rbgp config status` name each reset peer,
-and the rollback logs a warning with them. A policy restore that fails partway
-is not undone back to the candidate: the daemon fences and exits 70, and the
-restart boot-reverts from the retained journal (see the
-[settlement watchdog guide](../how-to/settlement-watchdog.md)). A
-rollback failure therefore points at the apply path itself — persistence
-unavailable, or the prior snapshot no longer committable — and the abort error
-and the daemon log carry the reason. A confirmed apply that itself fails without proof of a
-terminal outcome (lost persistence acknowledgement, post-persist finalization
-failure, or compound rollback failure) likewise retains the journal and blocks
-all config mutations until a restart boot-reverts.
+restores the prior import policy and applies it to the routes that the session
+kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
+for each address family. An Established session is reset only if one of its
+families needs a resend and the peer did not negotiate Route Refresh. `rbgp
+config abort` and `rbgp config status` name each reset peer, and the rollback
+logs a warning with them. A policy restore that fails partway is not undone
+back to the candidate: the daemon fences and exits 70, and the restart
+boot-reverts from the retained journal (see the [settlement watchdog
+guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
+at the apply path itself — persistence unavailable, or the prior snapshot no
+longer committable — and the abort error and the daemon log carry the reason. A
+confirmed apply that itself fails without proof of a terminal outcome (lost
+persistence acknowledgement, post-persist finalization failure, or compound
+rollback failure) likewise retains the journal and blocks all config mutations
+until a restart boot-reverts.
 
 An abort or timer rollback restores the `.rpol` policies that ran before the
 transaction from memory and keeps the live datasets. It does not read their
@@ -641,11 +643,16 @@ or is gone, the daemon refuses to start until you put back the earlier file. The
 error names the first file that differs, or says that the list of files differs.
 With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
-restored as above. An older release does not read metadata with
-this digest. If the daemon stopped between the removal of the locator and the
-cleanup, such a file can remain, and the older release then refuses every
-confirmed apply. If no locator is present, you can delete the two
-`commit-confirm-v3-*` files in `runtime_state_dir` before a downgrade.
+restored as above.
+
+An older release does not read metadata with this digest. While the locator
+exists, the older release refuses to start: start this release again so that it
+finishes the undo. If the daemon stopped between the removal of the locator and
+the cleanup, the metadata can remain without a locator. The older release then
+starts but refuses every confirmed apply, and starting this release does not
+remove the file. With the daemon stopped and no locator present, delete
+`commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json` from
+`runtime_state_dir` before a downgrade.
 
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
@@ -1546,7 +1553,9 @@ table add / remove / edit **hot-applies** on SIGHUP, with the in-memory
 snapshot advancing only after the reconciler acks the new desired set. Only
 *starting* the FIB subsystem from an empty config (0→N) still requires a
 restart — surfaced under "Restart-required" in `--diff` as `[[fib_tables]]
-(start FIB from an empty config)`.
+(start FIB from an empty config)`. Deleting the last table does not stop the
+reconciler, so a table can come back live. `rustbgpd --diff` compares only files
+and still reports a restart then; `rbgp config diff` asks the daemon.
 
 Use `rustbgpd --diff` to preview changes before reloading; the diff
 buckets the changes by Reload-applied / Restart-required and surfaces

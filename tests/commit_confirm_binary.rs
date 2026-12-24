@@ -2431,37 +2431,76 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
 }
 
 /// While a transaction waits for its confirmation, a reload of a changed
-/// policy file is refused. The undo still brings back the policy that ran
-/// before, and the next reload loads the changed file.
+/// policy or dataset file is refused. The undo still brings back the policy
+/// and the dataset that ran before, and the next reload loads the changed file.
 #[test]
-fn undo_after_a_refused_reload_of_the_policy_file() {
-    let policy = PolicyLab::new(11);
-    let lab = &policy.lab;
-    let daemon = policy.start();
-    policy.apply_closed("600");
-    let changed = MEMBERS_RPOL.replace("{ accept }", "{ reject }");
-    std::fs::write(&policy.rpol, changed).unwrap();
-    let reload = || {
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
-            nix::sys::signal::Signal::SIGHUP,
-        )
-        .unwrap();
-    };
-    reload();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let output = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
-        if String::from_utf8_lossy(&output.stdout).contains("rejected_no_effect") {
-            break;
+fn undo_after_a_refused_reload_of_a_policy_input() {
+    let changed_policy = MEMBERS_RPOL.replace("{ accept }", "{ reject }");
+    for (case, file, changed) in [
+        (11, "members.rpol", changed_policy.as_str()),
+        (15, "customers.list", "64999\n"),
+    ] {
+        let policy = PolicyLab::new(case);
+        let lab = &policy.lab;
+        let daemon = policy.start();
+        policy.apply_closed("600");
+        std::fs::write(lab.dir.join(file), changed).unwrap();
+        let reload = || {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+                nix::sys::signal::Signal::SIGHUP,
+            )
+            .unwrap();
+        };
+        reload();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
+            if String::from_utf8_lossy(&output.stdout).contains("rejected_no_effect") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{file}: {output:?}");
+            thread::sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < deadline, "{output:?}");
-        thread::sleep(Duration::from_millis(50));
+        rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+        policy.wait_for_route(true, &format!("{file}: the undo restores what ran before"));
+        reload();
+        policy.wait_for_route(false, &format!("{file}: the reload loads the changed file"));
     }
-    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
-    policy.wait_for_route(true, "the undo restores the policy that ran before");
-    reload();
-    policy.wait_for_route(false, "the reload loads the changed policy file");
+}
+
+/// A transaction that changes only `[[fib_tables]]` has its own executor. The
+/// daemon has no peer here, so it installs no route. The undo brings back even
+/// the only table: the FIB reconciler still runs.
+#[test]
+fn undo_of_a_fib_table_change_with_policy_files() {
+    let policy = PolicyLab::new(14);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let with_table = |max_routes| {
+        format!(
+            "{base}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n\
+             families = [\"ipv4_unicast\"]\nmax_routes = {max_routes}\n"
+        )
+    };
+    std::fs::write(&lab.config_path, with_table(10)).unwrap();
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    for candidate in [with_table(20), base.clone()] {
+        std::fs::write(&lab.candidate_path, candidate).unwrap();
+        for (timeout, abort) in [("600", true), ("2", false)] {
+            let output = policy.apply(timeout);
+            assert!(output.status.success(), "{output:?}");
+            if abort {
+                assert_ne!(lab.effective(), before);
+                rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+            } else {
+                lab.wait_for_auto_revert();
+            }
+            assert_eq!(lab.effective(), before);
+            lab.assert_no_v3_authority("undone");
+        }
+    }
 }
 
 /// A transaction cannot change which policy files are loaded, so no undo has
