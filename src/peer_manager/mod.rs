@@ -18,7 +18,7 @@ use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::PeerConfig;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::RibUpdate;
+use rustbgpd_rib::{OutboundPrefixLimitOwner, RibUpdate};
 use rustbgpd_telemetry::{BgpMetrics, LogThrottle};
 use rustbgpd_transport::SessionNotification;
 use rustbgpd_transport::{
@@ -2121,6 +2121,17 @@ impl PeerManager {
         Ok(())
     }
 
+    /// Remove the outbound maximum of a neighbor or peer group that the API
+    /// deleted. A reload and a config transaction install the whole table
+    /// instead. `label` keeps a neighbor added again at once behind this.
+    fn forget_outbound_prefix_limit(
+        &mut self,
+        label: Option<String>,
+        owner: OutboundPrefixLimitOwner,
+    ) {
+        let _ = self.defer_rib_update(label, RibUpdate::ForgetOutboundPrefixLimit { owner });
+    }
+
     /// Send every deferred update, oldest first, serving readiness while the
     /// mailbox is full. Fails once the RIB has exited, which discards them.
     async fn flush_deferred_rib_updates(
@@ -2961,8 +2972,13 @@ impl PeerManager {
                         boxed(|| self.owned_runtime_create_peer(spec)).await
                     }
                     OwnedNeighborMutation::Delete(peer) => {
+                        let owner = OutboundPrefixLimitOwner::Neighbor(peer.rib_endpoint());
+                        let label = self.peer_metric_label(&peer);
                         match boxed(|| self.delete_peer_runtime(peer, true)).await {
-                            Ok(_) => OwnedNeighborMutationOutcome::Success,
+                            Ok(_) => {
+                                self.forget_outbound_prefix_limit(Some(label), owner);
+                                OwnedNeighborMutationOutcome::Success
+                            }
                             Err(error) => OwnedNeighborMutationOutcome::RejectedNoEffect(
                                 OwnedNeighborMutationError::Peer(error),
                             ),
@@ -2970,7 +2986,13 @@ impl PeerManager {
                     }
                     OwnedNeighborMutation::DeleteInterfaceOnly(interface) => {
                         match self.delete_interface_only_neighbor(&interface) {
-                            Ok(()) => OwnedNeighborMutationOutcome::Success,
+                            Ok(()) => {
+                                self.forget_outbound_prefix_limit(
+                                    Some(rustbgpd_telemetry::interface_peer_label(&interface)),
+                                    OutboundPrefixLimitOwner::Interface(interface),
+                                );
+                                OwnedNeighborMutationOutcome::Success
+                            }
                             Err(error) => OwnedNeighborMutationOutcome::RejectedNoEffect(
                                 OwnedNeighborMutationError::Peer(error),
                             ),
@@ -3065,11 +3087,17 @@ impl PeerManager {
                         boxed(|| self.sync_rpol_policies_owned(snapshot)).await
                     }
                     OwnedCatalogMutation::DeletePeerGroup { name } => {
-                        self.apply_peer_group_change_owned(
-                            ConfigEvent::DeletePeerGroup { name, ack: None },
-                            Vec::new(),
-                        )
-                        .await
+                        let owner = OutboundPrefixLimitOwner::Group(name.clone());
+                        let outcome = self
+                            .apply_peer_group_change_owned(
+                                ConfigEvent::DeletePeerGroup { name, ack: None },
+                                Vec::new(),
+                            )
+                            .await;
+                        if matches!(&outcome, OwnedCatalogMutationOutcome::Success) {
+                            self.forget_outbound_prefix_limit(None, owner);
+                        }
+                        outcome
                     }
                     OwnedCatalogMutation::SetNeighborPeerGroup {
                         address,

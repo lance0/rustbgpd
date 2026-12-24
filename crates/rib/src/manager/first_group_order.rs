@@ -170,6 +170,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::PrepareOutboundPrefixLimits { .. }
         | RibUpdate::StageOutboundPrefixLimits { .. }
         | RibUpdate::ApplyOutboundPrefixLimits { .. }
+        | RibUpdate::ForgetOutboundPrefixLimit { .. }
         | RibUpdate::ReplacePeerExportPolicy { .. }
         | RibUpdate::ReplacePeerExportPolicies { .. }
         | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }

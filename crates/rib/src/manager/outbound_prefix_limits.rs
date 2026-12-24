@@ -30,8 +30,8 @@ use super::RibManager;
 use super::helpers::prefix_family;
 use super::initial_member_replay::PacedFallbackCause;
 use crate::update::{
-    OutboundPrefixLimitConfig, OutboundPrefixLimitFamilyState, OutboundPrefixLimitPair,
-    OutboundPrefixLimitViolation,
+    OutboundPrefixLimitConfig, OutboundPrefixLimitFamilyState, OutboundPrefixLimitOwner,
+    OutboundPrefixLimitPair, OutboundPrefixLimitViolation,
 };
 
 /// The unicast families this accounting covers. VPN, labeled unicast,
@@ -429,6 +429,23 @@ impl OutboundLimitControl {
     #[cfg(test)]
     pub(in crate::manager) fn advance_epoch_for_test(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
+    }
+
+    /// Drop the entry of a neighbor or peer group that a runtime delete
+    /// removed. No other change of the limits is prepared or staged then: the
+    /// daemon runs one configuration change at a time.
+    pub(in crate::manager) fn forget(&mut self, owner: &OutboundPrefixLimitOwner) {
+        match owner {
+            OutboundPrefixLimitOwner::Neighbor(endpoint) => {
+                self.config.neighbors.remove(endpoint);
+            }
+            OutboundPrefixLimitOwner::Interface(interface) => {
+                self.config.interfaces.remove(interface);
+            }
+            OutboundPrefixLimitOwner::Group(name) => {
+                self.config.groups.remove(name);
+            }
+        }
     }
 
     /// Drop one departing registration's pending recovery intent. The

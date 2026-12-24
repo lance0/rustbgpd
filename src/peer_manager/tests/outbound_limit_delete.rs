@@ -1,0 +1,174 @@
+//! A runtime delete takes the neighbor's or peer group's outbound maximum
+//! out of the RIB too; a replacement keeps it.
+use super::*;
+use rustbgpd_api::peer_types::{
+    OwnedCatalogMutation, OwnedCatalogMutationOutcome, OwnedNeighborMutation,
+    OwnedNeighborMutationOutcome,
+};
+use rustbgpd_rib::{PeerEndpoint, PeerId, RibManager};
+
+const CONFIG: &str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[peer_groups.edge]
+max_prefixes_out_ipv4_unicast = 3
+[[neighbors]]
+address = "192.0.2.10"
+remote_asn = 65002
+max_prefixes_out_ipv4_unicast = 1
+[[neighbors]]
+interface = "swp1"
+remote_asn = "external"
+families = ["ipv6_unicast"]
+max_prefixes_out_ipv6_unicast = 2
+"#;
+
+const NEIGHBOR: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+const LEARNED: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+const MEMBER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20));
+
+/// The peer manager and the RIB as the daemon starts them on [`CONFIG`].
+async fn started() -> (PeerManager, mpsc::Sender<RibUpdate>) {
+    let config = load_test_config(CONFIG);
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(4);
+    let rib = RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new());
+    tokio::spawn(rib.run());
+    crate::reload::apply_outbound_prefix_limits(&rib_tx, &config)
+        .await
+        .unwrap();
+    let mut mgr = PeerManager::new_with_config(
+        mpsc::channel(16).1,
+        mpsc::channel(1).1,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        config,
+    );
+    mgr.add_peer(make_config(NEIGHBOR, 65002), false)
+        .await
+        .unwrap();
+    (mgr, rib_tx)
+}
+
+/// The outbound maxima that a new session at this endpoint gets.
+async fn limits(
+    rib: &mpsc::Sender<RibUpdate>,
+    address: IpAddr,
+    interface: Option<&str>,
+    group: Option<&str>,
+) -> Vec<u32> {
+    let peer = PeerId::allocate(PeerEndpoint::new(address, interface));
+    let (outbound_tx, _outbound_rx) = mpsc::channel(16);
+    rib.send(RibUpdate::SetPeerPolicyContext {
+        peer,
+        session_id: 1,
+        peer_group: group.map(str::to_owned),
+    })
+    .await
+    .unwrap();
+    rib.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 1,
+        peer,
+        peer_asn: 65002,
+        peer_router_id: Ipv4Addr::new(10, 0, 0, 2),
+        outbound_tx,
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        add_path_send_families: vec![],
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    })
+    .await
+    .unwrap();
+    let (reply, state) = oneshot::channel();
+    rib.send(RibUpdate::QueryPeerOutboundState { peer, reply })
+        .await
+        .unwrap();
+    let rows = state.await.unwrap().outbound_prefix_limits;
+    rows.iter().filter_map(|row| row.limit).collect()
+}
+
+async fn delete_neighbor(mgr: &mut PeerManager, mutation: OwnedNeighborMutation) {
+    let (reply, outcome) = oneshot::channel();
+    let command = PeerManagerCommand::OwnedNeighborMutation { mutation, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedNeighborMutationOutcome::Success),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_neighbor_added_again_has_no_outbound_limit() {
+    let (mut mgr, rib) = started().await;
+    assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
+    delete_neighbor(&mut mgr, OwnedNeighborMutation::Delete(key(NEIGHBOR))).await;
+    mgr.add_peer(make_config(NEIGHBOR, 65003), true)
+        .await
+        .unwrap();
+    assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [0; 0]);
+    assert_eq!(limits(&rib, LEARNED, Some("swp1"), None).await, [2]);
+    assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [3]);
+}
+
+#[tokio::test]
+async fn a_deleted_interface_only_neighbor_added_again_has_no_outbound_limit() {
+    let (mut mgr, rib) = started().await;
+    assert_eq!(limits(&rib, LEARNED, Some("swp1"), None).await, [2]);
+    let mutation = OwnedNeighborMutation::DeleteInterfaceOnly("swp1".into());
+    delete_neighbor(&mut mgr, mutation).await;
+    assert_eq!(limits(&rib, LEARNED, Some("swp1"), None).await, [0; 0]);
+    assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
+}
+
+#[tokio::test]
+async fn a_deleted_peer_group_added_again_has_no_outbound_limit() {
+    let (mut mgr, rib) = started().await;
+    assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [3]);
+    let (reply, outcome) = oneshot::channel();
+    let mutation = OwnedCatalogMutation::DeletePeerGroup {
+        name: "edge".into(),
+    };
+    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+    assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [0; 0]);
+    assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
+}
+
+/// A replacement deletes the neighbor and adds it again, and its
+/// configuration still has the maximum.
+#[tokio::test]
+async fn a_replaced_neighbor_keeps_its_outbound_limit() {
+    let (mut mgr, rib) = started().await;
+    let session = mgr.peers[&key(NEIGHBOR)].session_id();
+    let mut config = make_config(NEIGHBOR, 65002);
+    config.hold_time = Some(33);
+    let (reply, outcome) = oneshot::channel();
+    let command = PeerManagerCommand::ReconfigurePeer { config, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    outcome.await.unwrap().unwrap();
+    assert_ne!(mgr.peers[&key(NEIGHBOR)].session_id(), session, "replaced");
+    assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
+}

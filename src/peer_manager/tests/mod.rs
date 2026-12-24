@@ -2228,6 +2228,7 @@ mod link_failover;
 mod max_prefix;
 mod metrics;
 mod operator_read_wait;
+mod outbound_limit_delete;
 mod outbound_waits;
 mod peer_groups;
 mod persistence;
