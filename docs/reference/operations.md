@@ -546,19 +546,21 @@ neighbor, its router can reconnect enabled until you retry the abort; the retry
 puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
-restores the prior import policy and resets each Established session whose
-peer did not negotiate Route Refresh, so the peer resends its routes under
-that policy. `rbgp config abort` and `rbgp config status` name each reset peer,
-and the rollback logs a warning with them. A policy restore that fails partway
-is not undone back to the candidate: the daemon fences and exits 70, and the
-restart boot-reverts from the retained journal (see the
-[settlement watchdog guide](../how-to/settlement-watchdog.md)). A
-rollback failure therefore points at the apply path itself — persistence
-unavailable, or the prior snapshot no longer committable — and the abort error
-and the daemon log carry the reason. A confirmed apply that itself fails without proof of a
-terminal outcome (lost persistence acknowledgement, post-persist finalization
-failure, or compound rollback failure) likewise retains the journal and blocks
-all config mutations until a restart boot-reverts.
+restores the prior import policy and applies it to the routes that the session
+kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
+for each address family. An Established session is reset only if one of its
+families needs a resend and the peer did not negotiate Route Refresh. `rbgp
+config abort` and `rbgp config status` name each reset peer, and the rollback
+logs a warning with them. A policy restore that fails partway is not undone
+back to the candidate: the daemon fences and exits 70, and the restart
+boot-reverts from the retained journal (see the [settlement watchdog
+guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
+at the apply path itself — persistence unavailable, or the prior snapshot no
+longer committable — and the abort error and the daemon log carry the reason. A
+confirmed apply that itself fails without proof of a terminal outcome (lost
+persistence acknowledgement, post-persist finalization failure, or compound
+rollback failure) likewise retains the journal and blocks all config mutations
+until a restart boot-reverts.
 
 An abort or timer rollback restores the `.rpol` policies that ran before the
 transaction from memory and keeps the live datasets. It does not read their
@@ -1538,7 +1540,9 @@ table add / remove / edit **hot-applies** on SIGHUP, with the in-memory
 snapshot advancing only after the reconciler acks the new desired set. Only
 *starting* the FIB subsystem from an empty config (0→N) still requires a
 restart — surfaced under "Restart-required" in `--diff` as `[[fib_tables]]
-(start FIB from an empty config)`.
+(start FIB from an empty config)`. Deleting the last table does not stop the
+reconciler, so a table can come back live. `rustbgpd --diff` compares only files
+and still reports a restart then; `rbgp config diff` asks the daemon.
 
 Use `rustbgpd --diff` to preview changes before reloading; the diff
 buckets the changes by Reload-applied / Restart-required and surfaces
