@@ -10,6 +10,7 @@ fake_bin="${tmp}/bin"
 harness_path="crates/rib/benches/rib_ops.rs"
 dash_harness_path="-crates/rib/benches/rib_ops.rs"
 real_git="$(command -v git)"
+real_date="$(command -v date)"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -97,6 +98,18 @@ if [[ ${1:-} == -V ]]; then
   echo 'cargo 1.95.0 (fixture)'
   exit 0
 fi
+no_run=0
+for arg in "$@"; do
+  [[ $arg == --no-run ]] && no_run=1
+done
+if [[ $no_run -eq 1 ]]; then
+  mkdir -p "${CARGO_TARGET_DIR:?}"
+  exe="${CARGO_TARGET_DIR}/fake-rib-ops"
+  printf '%s\n' 'fake bench executable' >"$exe"
+  chmod +x "$exe"
+  printf '{"reason":"compiler-artifact","target":{"name":"rib_ops","kind":["bench"]},"executable":"%s"}\n' "$exe"
+  exit 0
+fi
 [[ -n ${FAKE_HARNESS_PATH:-} && -n ${FAKE_CARGO_LOG:-} ]]
 git hash-object -- "$FAKE_HARNESS_PATH" >>"$FAKE_CARGO_LOG"
 baseline=''
@@ -114,6 +127,26 @@ mkdir -p "$(dirname "$result")"
 printf '%s\n' '{"median":{"point_estimate":1000,"confidence_interval":{"lower_bound":990,"upper_bound":1010}}}' >"$result"
 EOF
 chmod +x "${fake_bin}/cargo"
+cat >"${fake_bin}/nm" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' \
+  '0000000000001000 T <rustbgpd_rib::attr_intern::AttrInternTable>::intern' \
+  '0000000000001100 T <rustbgpd_rib::attr_intern::AttrInternTable>::gc' \
+  '0000000000001200 T <rustbgpd_rib::adj_rib_in::AdjRibIn>::withdraw_vpn' \
+  '0000000000001300 T <rustbgpd_rib::loc_rib::LocRib>::recompute::<core::slice::iter::Iter<rustbgpd_rib::route::Route>>'
+EOF
+chmod +x "${fake_bin}/nm"
+cat >"${fake_bin}/date" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ ${1:-} == -u && ${2:-} == +%Y%m%dT%H%M%SZ ]]; then
+  echo '20000101T000000Z'
+  exit 0
+fi
+exec "$REAL_DATE" "$@"
+EOF
+chmod +x "${fake_bin}/date"
 cat >"${fake_bin}/git" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -124,6 +157,9 @@ exec "$REAL_GIT" "$@"
 EOF
 chmod +x "${fake_bin}/git"
 export REAL_GIT="$real_git"
+export REAL_DATE="$real_date"
+mkdir -p "${repo}/bench"
+cp "${source_root}/bench/check-symbol-shift.py" "${repo}/bench/check-symbol-shift.py"
 export PATH="${fake_bin}:${PATH}"
 export RUSTBGPD_HOST_LOCK="${tmp}/host.lock"
 export FAKE_HARNESS_PATH="$harness_path"
@@ -164,6 +200,23 @@ assert_metadata "$metadata" head_installed_harness_blob "$harness_blob"
 assert_metadata "$metadata" head_installed_harness_sha256 "$harness_sha256"
 assert_metadata "$metadata" base_harness_overlay overlaid
 assert_metadata "$metadata" head_harness_overlay overlaid
+assert_metadata "$metadata" aligned_functions 1
+assert_metadata "$metadata" bench_strip none
+assert_metadata "$metadata" relink_control 0
+assert_metadata "$metadata" build_only 0
+assert_metadata "$metadata" symbol_alignment_ok 1
+base_bench_binary="$(sed -n 's/^base_bench_binary=//p' "$metadata")"
+head_bench_binary="$(sed -n 's/^head_bench_binary=//p' "$metadata")"
+[[ -n $base_bench_binary && -f $base_bench_binary ]] \
+  || fail "missing base bench binary in metadata: ${base_bench_binary}"
+[[ -n $head_bench_binary && -f $head_bench_binary ]] \
+  || fail "missing head bench binary in metadata: ${head_bench_binary}"
+[[ $base_bench_binary != "$head_bench_binary" ]] \
+  || fail 'base and head bench binaries must be separate'
+assert_metadata "$metadata" base_bench_binary_sha256 \
+  "$(sha256sum "$base_bench_binary" | awk '{print $1}')"
+assert_metadata "$metadata" head_bench_binary_sha256 \
+  "$(sha256sum "$head_bench_binary" | awk '{print $1}')"
 mapfile -t measured_blobs <"$FAKE_CARGO_LOG"
 [[ ${#measured_blobs[@]} -eq 2 ]] || fail 'expected two measured harness blobs'
 [[ ${measured_blobs[0]} == "$harness_blob" && ${measured_blobs[1]} == "$harness_blob" ]] \
@@ -204,6 +257,21 @@ plain_out="${tmp}/plain"
 plain_metadata="$(find "$plain_out" -name metadata.txt -print -quit)"
 assert_metadata "$plain_metadata" harness_enabled 0
 assert_metadata "$plain_metadata" harness_ref ''
+assert_metadata "$plain_metadata" aligned_functions 0
+
+collide_out="${tmp}/collide"
+for _ in 1 2; do
+  (cd "$repo" && "$driver" \
+    --base "$base_sha" --head "$head_sha" --no-taskset --attempts 1 \
+    --allow-dirty --package example --bench other \
+    --out-dir "$collide_out" >/dev/null)
+done
+mapfile -t colliding_metadata < <(find "$collide_out" -name metadata.txt -print | sort)
+[[ ${#colliding_metadata[@]} -eq 2 ]] \
+  || fail 'two runs in the same second must get separate directories'
+[[ "$(basename "$(dirname "${colliding_metadata[0]}")")" != \
+   "$(basename "$(dirname "${colliding_metadata[1]}")")" ]] \
+  || fail 'two runs in the same second reused one run directory'
 
 expect_failure 'must be provided together' 2 --harness-ref "$harness_sha"
 expect_failure 'must be provided together' 2 --harness-path "$harness_path"
@@ -243,5 +311,7 @@ grep -Fq "for f in bench/compare-criterion.sh bench/tests/test-compare-criterion
 grep -Fq 'shellcheck bench/compare-criterion.sh bench/tests/test-compare-criterion-harness.sh' "$ci"
 grep -Fq 'bash bench/tests/test-compare-criterion-harness.sh' "$ci"
 grep -Fq "&& \$harness_enabled == 0" "$driver"
+
+python3 "${source_root}/bench/tests/test-check-symbol-shift.py"
 
 echo 'fixed comparison harness tests passed'

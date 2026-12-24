@@ -1110,11 +1110,7 @@ async fn restart_expiry_during_registration_controls_the_first_open() {
     for window in [120, 1] {
         let temp = private_tempdir();
         let (mut daemon, hold) = start_held(temp.path(), Some(window)).await;
-        assert!(
-            daemon.logs().contains("detected GR restart marker"),
-            "{}",
-            daemon.logs()
-        );
+        daemon.wait_for_log_line("detected GR restart marker");
         let marker = temp.path().join("runtime/gr-restart.toml");
         if window == 1 {
             let until = Instant::now() + Duration::from_secs(10);
@@ -1636,6 +1632,12 @@ fn rpki_client_panic_restarts_that_client_and_leaves_bgp_and_other_caches_up() {
     assert_eq!(read_rtr_pdu(&mut second_session), RtrPdu::ResetQuery);
     write_rtr_full_table(&mut second_session, 101);
 
+    for message in [
+        "injected RTR client task panic",
+        "RTR client panicked; restarting its session with the held data retained",
+    ] {
+        daemon.wait_for_log_line(message);
+    }
     let logs = daemon.logs();
     for message in [
         "injected RTR client task panic",
@@ -1937,6 +1939,8 @@ fn rpki_cache_record_drop_tracks_only_accepted_sets() {
         f.wait_for_metric(&drop_row(0));
         let scrape = scrape_metrics(f.metrics_port);
         assert!(scrape.contains(&count(cache, "ipv6", 1)));
+        f.daemon
+            .wait_for_log_line("RPKI cache record count dropped");
         let logs = f.daemon.logs();
         let warnings: Vec<_> = logs
             .lines()
@@ -1984,6 +1988,12 @@ fn rpki_manager_update_panic_keeps_bgp_up_and_the_tables_in_use() {
         assert!(after.contains(&expected), "missing {expected}\n{after}");
     }
 
+    for message in [
+        "injected VRP manager update panic",
+        "VRP manager panicked handling a message; continuing with its state as before it",
+    ] {
+        f.daemon.wait_for_log_line(message);
+    }
     let logs = f.daemon.logs();
     for message in [
         "injected VRP manager update panic",
@@ -2053,9 +2063,12 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
     ] {
         assert!(after.contains(&expected), "missing {expected}\n{after}");
     }
-    f.daemon.wait_for_log_line(
+    for message in [
+        "injected VRP forwarder panic",
         "validation-table forwarder panicked; forwarding the latest table again in full",
-    );
+    ] {
+        f.daemon.wait_for_log_line(message);
+    }
     let logs = f.daemon.logs();
     for message in [
         "injected VRP forwarder panic",
@@ -3156,6 +3169,12 @@ fn metrics_server_exit_restarts_in_place_and_keeps_bgp_sessions_established() {
     );
     let readyz = http_get(metrics_port, "/readyz").expect("/readyz after the restart");
     assert!(readyz.starts_with("HTTP/1.1 200 OK"), "{readyz}");
+    for message in [
+        "listener socket unusable; stopping its accept loop",
+        "metrics/readiness server exited unexpectedly; restarting it in place",
+    ] {
+        daemon.wait_for_log_line(message);
+    }
     let logs = daemon.logs();
     for message in [
         "listener socket unusable; stopping its accept loop",

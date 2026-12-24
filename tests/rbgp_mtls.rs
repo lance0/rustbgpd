@@ -147,7 +147,27 @@ remote_asn = 65002
     // runs log_format = "json" here, so the events are the JSON spelling;
     // the text format quotes both fields differently and is out of scope
     // for this assertion.
-    let logs = fs::read_to_string(&log).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let logs = loop {
+        let logs = fs::read_to_string(&log).unwrap();
+        if logs
+            .lines()
+            .filter(|line| line.contains(r#""event":"grpc_tls_client_certificate""#))
+            .count()
+            >= 2
+        {
+            break logs;
+        }
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "daemon exited before logging TLS certificate events: {logs}"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "TLS certificate events were not logged: {logs}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
     let groups: Vec<Option<String>> = logs
         .lines()
         .filter(|line| line.contains(r#""event":"grpc_tls_client_certificate""#))
