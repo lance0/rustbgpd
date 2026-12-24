@@ -600,11 +600,12 @@ member individually.
     routes as least preferred. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724.html#section-4.2)
     likewise says the receiving speaker "MUST NOT differentiate between
     stale and other routing information during forwarding." rustbgpd keeps
-    the ordinary GR-stale flag for retention, export gates, explain output
-    and metrics but ranks those routes with fresh routes. Locally LLGR-stale
-    routes and routes carrying `LLGR_STALE` remain least preferred in every
-    address family; between two least-preferred routes the later tie-breaks
-    apply ([RFC 9494 §4.4](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.4)).
+    the ordinary GR-stale flag for retention, explain output and metrics.
+    The flag does not affect rank or suppress export. The LLGR export gate
+    checks local LLGR-stale state and the `LLGR_STALE` community. Either
+    makes a route least preferred in every address family. If both routes
+    are least preferred, the later tie-breaks apply
+    ([RFC 9494 §4.4](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.4)).
 
 [^frr-stale]: FRR 10.7.1 checks the `LLGR_STALE` community first in
     [`bgp_path_info_cmp`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L1020-L1038).

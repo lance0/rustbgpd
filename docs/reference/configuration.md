@@ -2114,9 +2114,10 @@ except during a remote administrative shutdown.
 
 An Established session torn down by a BFD Down does not retain the peer's
 routes under Graceful Restart or LLGR. It sends Cease/BFD Down (Hard Reset
-when Notification GR is negotiated) and withdraws the peer's routes. When BFD
-holds the neighbor down in Idle, Connect or Active, it also withdraws routes
-retained from the previous session without waiting for the stale timers.
+when Notification GR is negotiated) and withdraws the peer's routes. In Idle,
+Connect or Active, BFD Down withdraws routes retained from the previous
+session without waiting for the stale timers. A strict BFD admission hold
+alone stops a new connection attempt but leaves those routes in place.
 
 A **remote `AdminDown`** — the peer *administratively disabling* BFD — is treated
 per RFC 5882 §4.1 as administrative, not a liveness failure: the BGP adjacency is
@@ -2857,10 +2858,10 @@ for its per-family End-of-RIB markers. The cap inherits from a peer group and a
 neighbor value overrides the group.
 
 GR-stale routes keep their normal best-path rank, including ECMP grouping,
-Add-Path and per-client ordering, and EVPN Type 2 sticky selection. A
-restarting neighbor whose routes return unchanged therefore causes no routing
-churn. The stale flag stays set, and `bgp_gr_stale_routes` still counts the
-retained routes. Only LLGR-stale routes, and routes that arrive with
+Add-Path and per-client ordering, and EVPN Type 2 sticky selection. Marking
+a route GR-stale and then refreshing it unchanged sends no UPDATE to clients.
+While the route is stale, the stale flag stays set and `bgp_gr_stale_routes`
+counts it. Only LLGR-stale routes, and routes that arrive with
 `LLGR_STALE`, rank least preferred; see
 [Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
 

@@ -65,8 +65,8 @@ namespace Route
 
 /-- A path is least preferred when this speaker holds it LLGR-stale or when it
 carries the received `LLGR_STALE` community (RFC 9494 sections 4.3, 4.4).
-Ordinary GR-stale state does not affect rank; its flag remains on the route for
-retention, export gates and metrics. -/
+The ordinary GR-stale flag tracks retention and appears in diagnostics and
+metrics. It affects neither rank nor the LLGR export gate. -/
 def leastPreferred (r : Route) : Bool :=
   r.llgrStale || r.llgrCommunity
 
