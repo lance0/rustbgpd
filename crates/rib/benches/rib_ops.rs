@@ -1073,9 +1073,25 @@ fn bench_adj_rib_in_insert(c: &mut Criterion) {
     group.finish();
 }
 
+/// Fisher-Yates order from a fixed seed. A sequential probe would walk the
+/// route slab in allocation order and hide the cost of reading scattered rows.
+fn evpn_probe_order(count: u32) -> Vec<u32> {
+    let mut order: Vec<_> = (0..count).collect();
+    let mut state = 0x2b41_fe6c_b924_4b17_u64;
+    for index in (1..count).rev() {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let target = usize::try_from(state % u64::from(index + 1)).unwrap();
+        order.swap(index as usize, target);
+    }
+    order
+}
+
 /// Report-only storage probes. Like evpn-tester, vary only the low 24 MAC
-/// bits within a single Type 2 source. The two sizes straddle the index split.
-fn bench_evpn_adj_rib_in(c: &mut Criterion) {
+/// bits within a single Type 2 source. Inbound sizes straddle the index split;
+/// outbound sizes exercise one private receiver after the split.
+fn bench_evpn_adjacencies(c: &mut Criterion) {
     use rustbgpd_rib::route::EvpnRibRoute;
     use rustbgpd_wire::evpn::{
         EthernetSegmentIdentifier, EthernetTagId, EvpnMacIp, EvpnRoute, MacAddress, MplsLabel,
@@ -1155,6 +1171,77 @@ fn bench_evpn_adj_rib_in(c: &mut Criterion) {
                 BatchSize::PerIteration,
             );
         });
+    }
+    group.finish();
+
+    let mut group = c.benchmark_group("evpn_adj_rib_out");
+    group.sample_size(10);
+    for count in [200_000_u32, 1_000_000] {
+        // Leave initial fills sequential. Build the permutation only when a
+        // selected cell needs it, never inside the measured loop.
+        let order = std::cell::LazyCell::new(|| evpn_probe_order(count));
+        let populated = || {
+            let mut rib = AdjRibOut::new(peer);
+            for i in 0..count {
+                rib.insert_evpn(route(i));
+            }
+            rib
+        };
+        for replace in [false, true] {
+            let name = if replace { "replace" } else { "insert" };
+            group.bench_function(BenchmarkId::new(name, count), |b| {
+                b.iter_batched_ref(
+                    || {
+                        let rib = if replace {
+                            populated()
+                        } else {
+                            AdjRibOut::new(peer)
+                        };
+                        let rows: Vec<_> = (0..count)
+                            .map(|i| {
+                                let mut row = route(if replace { order[i as usize] } else { i });
+                                row.next_hop = IpAddr::V4(Ipv4Addr::LOCALHOST);
+                                row
+                            })
+                            .collect();
+                        (rib, rows)
+                    },
+                    |(rib, rows)| {
+                        for row in rows.drain(..) {
+                            rib.insert_evpn(row);
+                        }
+                        assert_eq!(rib.evpn_len(), count as usize);
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+        group.bench_function(BenchmarkId::new("withdraw", count), |b| {
+            let keys: Vec<_> = order.iter().map(|&i| route(i).key()).collect();
+            b.iter_batched_ref(
+                populated,
+                |rib| {
+                    for key in &keys {
+                        assert!(rib.remove_evpn(key));
+                    }
+                    assert_eq!(rib.evpn_len(), 0);
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        for (name, start) in [("hit", 0), ("miss", count)] {
+            group.bench_function(BenchmarkId::new(name, count), |b| {
+                let rib = populated();
+                let keys: Vec<_> = order.iter().map(|&i| route(start + i).key()).collect();
+                b.iter(|| {
+                    let mut hits = 0;
+                    for key in &keys {
+                        hits += usize::from(std::hint::black_box(rib.get_evpn(key)).is_some());
+                    }
+                    assert_eq!(hits, if start == 0 { keys.len() } else { 0 });
+                });
+            });
+        }
     }
     group.finish();
 }
@@ -1736,7 +1823,7 @@ criterion_group!(
     bench_attr_hashing_route_churn,
     bench_best_path_cmp,
     bench_adj_rib_in_insert,
-    bench_evpn_adj_rib_in,
+    bench_evpn_adjacencies,
     bench_loc_rib_recompute,
     bench_loc_rib_steady,
     bench_rib_pipeline,
