@@ -11,6 +11,9 @@ categories.workspace = true
 description = "RPKI origin validation — VRP table, RTR protocol client, cache management"
 readme = "README.md"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [dependencies]
 rustbgpd-wire.workspace = true
 smallvec.workspace = true

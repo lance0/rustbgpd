@@ -39,7 +39,7 @@ async fn settle(mgr: &PeerManager, addr: IpAddr) {
 }
 
 /// The peer's live config as a forward reload target, not a rollback prior.
-fn forward_config(mgr: &PeerManager, addr: IpAddr) -> PeerManagerNeighborConfig {
+pub(super) fn forward_config(mgr: &PeerManager, addr: IpAddr) -> PeerManagerNeighborConfig {
     let mut config = PeerManager::removed_peer_config(&key(addr), &mgr.peers[&key(addr)]);
     config.restore_admin_enabled = None;
     config

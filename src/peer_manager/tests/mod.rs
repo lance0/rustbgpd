@@ -2201,6 +2201,7 @@ fn spawn_rfc8212_rib_stub(
 
 mod admin_down;
 mod bfd;
+mod bfd_walk;
 mod bmp_periodic;
 mod candidate_sources;
 mod cohort_budgets;
@@ -2244,7 +2245,6 @@ mod snapshots;
 mod soft_reset;
 mod staged_registration;
 mod transport_config;
-#[cfg(target_os = "linux")]
 mod unnumbered;
 mod wait_sites;
 mod walk_events;
