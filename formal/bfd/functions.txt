@@ -1,16 +1,16 @@
-reviewed: 8a6f81e688b489f552945a05fc87d089bdc4b4d0
-crates/bfd/src/session.rs Session::admits_zero_your_discriminator
-crates/bfd/src/session.rs Session::administratively_down
-crates/bfd/src/session.rs Session::on_packet
-crates/bfd/src/session.rs Session::on_tx_timer
-crates/bfd/src/session.rs Session::on_detect_timer
-crates/bfd/src/session.rs Session::apply_fsm
-crates/bfd/src/session.rs Session::sync_tx_timer
-crates/bfd/src/session.rs Session::desired_tx_interval
-crates/bfd/src/session.rs Session::detect_time_us
-crates/bfd/src/session.rs Session::build_packet
-crates/bfd/src/session.rs slow_or_fast
-src/bfd_runtime.rs BfdStateChange::is_genuine_down
-src/bfd_runtime.rs Actor::schedule_linger
-src/bfd_runtime.rs Actor::admin_down_and_remove
-src/bfd_runtime.rs Actor::fire_due_timers
+reviewed: d1843651ef153cbf
+crates/bfd/src/session.rs Session::admits_zero_your_discriminator ef4e9d685dde8570
+crates/bfd/src/session.rs Session::administratively_down 5f8a91085223e5e3
+crates/bfd/src/session.rs Session::on_packet 4e243797f476eb00
+crates/bfd/src/session.rs Session::on_tx_timer 770ce9070c978ab0
+crates/bfd/src/session.rs Session::on_detect_timer d8cb24251e4ddec9
+crates/bfd/src/session.rs Session::apply_fsm 3bda6224955f49ab
+crates/bfd/src/session.rs Session::sync_tx_timer 95ee019340355d93
+crates/bfd/src/session.rs Session::desired_tx_interval a30b35206ebd89be
+crates/bfd/src/session.rs Session::detect_time_us e207351eb9244d40
+crates/bfd/src/session.rs Session::build_packet 5253e86497908018
+crates/bfd/src/session.rs slow_or_fast 8c1e3154506d6858
+src/bfd_runtime.rs BfdStateChange::is_genuine_down 57efc750a8b0a8cc
+src/bfd_runtime.rs Actor::schedule_linger a116941c31654d4f
+src/bfd_runtime.rs Actor::admin_down_and_remove 41161a9caef82afe
+src/bfd_runtime.rs Actor::fire_due_timers 195f9e2ec206f825

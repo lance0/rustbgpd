@@ -25,7 +25,7 @@ run_tlc() {
     mkdir "$work/$2"
     sed "$3" "formal/neighbor-run-state/$1.cfg" >"$work/$2/RunState.cfg"
     sed "$4" "$model.tla" >"$work/$2/RunState.tla"
-    (cd "$work/$2" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$2" -Xmx1g -XX:+UseParallelGC \
+    (cd "$work/$2" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$2" -Xmx1g -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -coverage 60 -config RunState.cfg RunState) \
         >"$work/$2/log" 2>&1
 }

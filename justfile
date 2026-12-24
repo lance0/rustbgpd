@@ -171,6 +171,10 @@ check-model-functions *args:
     python3 -m unittest scripts/test_check_model_functions.py
     python3 scripts/check-model-functions.py {{args}}
 
+# Run every formal check, or those of the named models, one after another (about an hour for all on four cores).
+check-formal *models:
+    python3 -m unittest scripts/test_run_formal_models.py
+    python3 scripts/run-formal-models.py {{models}}
 
 # Check the pinned developer tooling versions.
 check-devtools:
