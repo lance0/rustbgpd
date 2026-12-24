@@ -677,6 +677,12 @@ impl RibManager {
         ]
     }
 
+    /// Whether the planned-restart window in which validation, or the unicast
+    /// table behind it, can hold `FlowSpec` End-of-RIB is still open.
+    pub(super) fn flowspec_validation_window_open(&self) -> bool {
+        self.flowspec_validation_enabled() && self.planned_restart_deadline.is_some()
+    }
+
     /// Whether pending RFC 9117 validation holds `family`'s End-of-RIB toward
     /// a Graceful Restart helper during our planned restart window.
     pub(super) fn flowspec_validation_eor_held(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
