@@ -82,7 +82,7 @@ impl RibManager {
         self.held_policy_needs_old(peer) && self.group_recovery_fallback(peer).is_some()
     }
 
-    pub(super) fn held_policy_mask(&self, peer: PeerId) -> usize {
+    pub(in crate::manager) fn held_policy_mask(&self, peer: PeerId) -> usize {
         if !self.selection_deferred_any() && !self.held_policy_queue_active() {
             return 0;
         }
