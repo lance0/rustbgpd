@@ -920,6 +920,8 @@ async fn a_dynamic_member_after_deleted_disabled_static_keeps_its_timer() {
             .apply(&no_timer, "tx2", async { true })
             .await
             .unwrap();
+        let pending = daemon.info().await.max_prefix_restart_remaining_millis;
+        assert_eq!(pending, None, "{prior:?}: tx2 stops the countdown");
         Box::pin(daemon.abort("tx2")).await.unwrap();
 
         let after = daemon.info().await.max_prefix_restart_remaining_millis;
