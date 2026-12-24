@@ -66,12 +66,16 @@ pub(super) enum EorHold {
     /// is queued for its bounded release after the departure or after the
     /// family's last awaited route source.
     SourceDeparture,
+    /// Under `[flowspec] validation = "rfc9117"` during a planned restart,
+    /// `FlowSpec` End-of-RIB toward a helper waits for pending validation of
+    /// received rules in the same address family, bounded by the restart window.
+    FlowSpecValidation,
     /// The writer refused the marker; the next offer is a resync or a tick.
     Writer,
 }
 
 impl EorHold {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Selection,
         Self::RtMembership,
         Self::Grace,
@@ -82,6 +86,7 @@ impl EorHold {
         Self::Resync,
         Self::OwedKeys,
         Self::SourceDeparture,
+        Self::FlowSpecValidation,
         Self::Writer,
     ];
 
@@ -105,7 +110,8 @@ impl HoldSet {
             | EorHold::RtMembership.bit()
             | EorHold::Grace.bit()
             | EorHold::RouteSources.bit()
-            | EorHold::SourceDeparture.bit(),
+            | EorHold::SourceDeparture.bit()
+            | EorHold::FlowSpecValidation.bit(),
     );
     /// The reasons an admitted resync envelope satisfies for the markers it
     /// carries: it is the resync, it covers the owed keys, it has a writer
@@ -449,11 +455,28 @@ impl EorObligations {
 }
 
 impl RibManager {
+    /// When RFC 9117 `FlowSpec` validation is enabled, IPv4/IPv6 SAFI 133
+    /// feasibility depends on the same address family's unicast table.
+    pub(super) fn flowspec_validation_unicast_family(
+        &self,
+        family: (Afi, Safi),
+    ) -> Option<(Afi, Safi)> {
+        (self.flowspec_validation_enabled()
+            && family.1 == Safi::FlowSpec
+            && matches!(family.0, Afi::Ipv4 | Afi::Ipv6))
+        .then_some((family.0, Safi::Unicast))
+    }
+
     /// Whether `hold` applies to `family`'s End-of-RIB toward `peer` now.
     /// Every reason is decided here and nowhere else.
     fn eor_hold_applies(&self, peer: PeerId, family: (Afi, Safi), hold: EorHold) -> bool {
         match hold {
-            EorHold::Selection => self.selection_peer_convergence_held(peer, family),
+            EorHold::Selection => {
+                self.selection_peer_convergence_held(peer, family)
+                    || self
+                        .flowspec_validation_unicast_family(family)
+                        .is_some_and(|unicast| self.selection_convergence_held(unicast))
+            }
             EorHold::SourceDeparture => {
                 self.source_departure
                     .as_ref()
@@ -468,7 +491,13 @@ impl RibManager {
                 self.eor.rt_membership_held(peer) && Self::rtc_gated_family(family)
             }
             EorHold::Grace => self.eor_grace_held(peer, family),
-            EorHold::RouteSources => self.eor_sources_held(peer, family),
+            EorHold::RouteSources => {
+                self.eor_sources_held(peer, family)
+                    || self
+                        .flowspec_validation_unicast_family(family)
+                        .is_some_and(|unicast| self.eor_sources_held(peer, unicast))
+            }
+            EorHold::FlowSpecValidation => self.flowspec_validation_eor_held(peer, family),
             EorHold::OrfTable | EorHold::Writer => self.eor.stored(peer, family).contains(hold),
             EorHold::InitialReplay => self.is_initial_member_replay(peer),
             EorHold::EvpnFeed => {
@@ -711,6 +740,7 @@ impl RibManager {
             }
             EorHold::Selection
             | EorHold::SourceDeparture
+            | EorHold::FlowSpecValidation
             | EorHold::Grace
             | EorHold::RouteSources
             | EorHold::InitialReplay

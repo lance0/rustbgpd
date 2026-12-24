@@ -3011,10 +3011,11 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
-- **Per family.** The wait is separate for each family, so with
-  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
-  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
-  from a neighbor that is still missing and is not configured for FlowSpec.
+- **Per family.** The wait is separate for each family. With
+  `[flowspec] validation = "rfc9117"`, IPv4 and IPv6 FlowSpec (SAFI 133)
+  End-of-RIB toward helpers also waits for the same address family's unicast
+  selection, unicast Graceful Restart route sources, and pending RFC 9117
+  validation of received rules, bounded by the restart-marker window.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -4268,7 +4269,10 @@ There are no per-peer exemptions or destinationless-rule bypass settings.
 Without an `ORIGINATOR_ID`, the originator is the advertising neighbor's
 address, and a link-local originator is compared together with its interface,
 so neighbors that share a link-local address on different interfaces are
-different originators. See
+different originators. After a planned restart, `"rfc9117"` also holds IPv4
+and IPv6 FlowSpec End-of-RIB toward Graceful Restart helpers until the same
+address family's unicast selection, unicast route sources, and pending rule
+validation finish (at the latest when the restart-marker window ends). See
 [ADR-0135](../adr/0135-flowspec-feasibility.md) for the exact validation and
 revalidation semantics.
 
