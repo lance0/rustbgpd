@@ -1235,6 +1235,8 @@ struct BgpMetricsInner {
     session_event_source_dropped: IntCounterVec,
     session_event_history_evicted: IntCounter,
     grpc_authz_decisions: IntCounterVec,
+    grpc_request_duration_seconds: HistogramVec,
+    grpc_requests_in_flight: IntGaugeVec,
     grpc_credential_reloads: IntCounterVec,
     grpc_tls_handshake_failures: IntCounterVec,
     sighup_reload_outcomes: IntCounterVec,
@@ -2145,6 +2147,23 @@ impl BgpMetrics {
                 "ADR-0064 gRPC authorization tier decisions by bounded listener and decision labels.",
             ),
             &["tier", "result", "authn", "listener_max_tier"],
+        )
+        .expect("valid metric definition");
+        let grpc_request_duration_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "bgp_grpc_request_duration_seconds",
+                "Seconds from gRPC dispatch to response headers or earlier failure or cancellation. Excludes stream lifetime and final trailer status.",
+            )
+            .buckets(vec![0.001, 0.01, 0.1, 0.5, 2.0, 10.0]),
+            &["method", "result"],
+        )
+        .expect("valid metric definition");
+        let grpc_requests_in_flight = IntGaugeVec::new(
+            Opts::new(
+                "bgp_grpc_requests_in_flight",
+                "Dispatched gRPC calls still awaiting a response or serving a response body, including open streams.",
+            ),
+            &["method"],
         )
         .expect("valid metric definition");
         let grpc_tls_handshake_failures = IntCounterVec::new(
@@ -4217,6 +4236,12 @@ impl BgpMetrics {
             .register(Box::new(grpc_authz_decisions.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(grpc_request_duration_seconds.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(grpc_requests_in_flight.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(grpc_tls_handshake_failures.clone()))
             .expect("metric not already registered");
         registry
@@ -4907,6 +4932,8 @@ impl BgpMetrics {
             session_event_source_dropped,
             session_event_history_evicted,
             grpc_authz_decisions,
+            grpc_request_duration_seconds,
+            grpc_requests_in_flight,
             grpc_credential_reloads,
             grpc_tls_handshake_failures,
             sighup_reload_outcomes,
@@ -6388,11 +6415,34 @@ impl BgpMetrics {
         }
     }
 
+    /// Count an admitted RPC until its response body ends or is dropped.
+    /// Use the static inventory path or `unknown`, never the request URI.
+    #[must_use]
+    pub fn grpc_request_guard(&self, method: &'static str) -> GrpcRequestGuard {
+        let gauge = self.0.grpc_requests_in_flight.with_label_values(&[method]);
+        gauge.inc();
+        GrpcRequestGuard(gauge)
+    }
+
+    /// Observe time to headers or earlier termination for an admitted RPC.
+    /// Use the same inventory label as [`Self::grpc_request_guard`] and
+    /// `response`, `error` or `cancelled` for the result at this boundary.
+    pub fn observe_grpc_request_duration(
+        &self,
+        method: &'static str,
+        result: &'static str,
+        elapsed: std::time::Duration,
+    ) {
+        self.0
+            .grpc_request_duration_seconds
+            .with_label_values(&[method, result])
+            .observe(elapsed.as_secs_f64());
+    }
+
     /// Record an ADR-0064 gRPC authorization decision.
     ///
-    /// Labels are deliberately bounded: method path, listener address,
-    /// and principal are emitted in structured logs by `rustbgpd-api`
-    /// rather than as Prometheus labels.
+    /// Raw paths, listener addresses and principals belong in structured
+    /// logs, not Prometheus labels.
     pub fn record_grpc_authz_decision(
         &self,
         tier: &str,
@@ -9379,6 +9429,16 @@ impl BgpMetrics {
                     .with_label_values(&[&worker.to_string()])
             })
             .collect()
+    }
+}
+
+/// One in-flight RPC. Move it from the handler future to the response body.
+#[derive(Debug)]
+pub struct GrpcRequestGuard(IntGauge);
+
+impl Drop for GrpcRequestGuard {
+    fn drop(&mut self) {
+        self.0.dec();
     }
 }
 

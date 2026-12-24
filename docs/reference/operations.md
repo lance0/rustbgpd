@@ -3003,6 +3003,38 @@ Two fail-signal counters outside that pack also deserve an alert:
 rotations that kept the last-known-good generation (see
 [security.md](security.md)).
 
+### gRPC calls by method
+
+| Metric | What it measures |
+|--------|------------------|
+| `bgp_grpc_requests_in_flight{method}` | Calls waiting for headers or still sending a response. A watch counts until the server finishes its response body or drops it, including after a client disconnect. |
+| `bgp_grpc_request_duration_seconds{method,result}` | Time from dispatch to response headers or earlier failure or cancellation. For a watch this measures opening the stream, not how long it stays open. Histogram bounds in seconds: 0.001, 0.01, 0.1, 0.5, 2 and 10, plus `+Inf`. |
+
+`method` is the full [inventory](grpc-method-inventory.md) path, for example
+`/rustbgpd.v1.EventService/WatchEvents`. Unknown and retired paths share
+`unknown`. Series appear on first use across TCP and Unix listeners. They
+include incoming gNMI `Subscribe`, not outgoing dial-out `Publish`. Calls
+refused before dispatch, including authentication and authorization failures,
+appear only in `bgp_grpc_authz_decisions_total` among these RPC metrics.
+
+`result="response"` means the headers showed no error. Even a unary call
+can report its final status in trailers. `error` means an HTTP, gRPC or
+service error before or at headers. `cancelled` means a `CANCELLED` status
+at headers or a call dropped before headers, including a handler panic.
+Later stream errors do not change this observation.
+
+To find slow methods, compare the 95th percentile of time to headers with
+the number of calls still open. A stuck call contributes to the gauge but
+not yet to the histogram. A long-lived watch can keep the gauge high even
+when new watches open quickly. If you read these metrics through `GetMetrics`,
+the gauge includes that call. An HTTP `/metrics` scrape adds no gRPC call.
+
+```promql
+histogram_quantile(0.95, sum by (instance, method, le) (
+  rate(bgp_grpc_request_duration_seconds_bucket{result="response"}[5m])
+))
+```
+
 ### HTTP probes
 
 The telemetry HTTP listener exposes these read-only paths:
