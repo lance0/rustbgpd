@@ -1,4 +1,7 @@
-reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
+reviewed: SET-TO-THE-LANDED-COMMIT
+crates/rib/src/update.rs retention_phases
+crates/rib/src/update.rs peer_stale_time
+crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families
 crates/rib/src/manager/graceful_restart.rs RibManager::reset_retention_phases
 crates/rib/src/manager/graceful_restart.rs RibManager::handle_peer_graceful_restart
 crates/rib/src/manager/graceful_restart.rs RibManager::settle_ended_session_retention

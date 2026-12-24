@@ -70,6 +70,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - `NO_LLGR` paths, Add-Path, route selection, distribution, the pages of a sweep and the per-family received-route gauges. All families share one set of rules here; the Rust sweeps are per family type.
 - Pages. The daemon marks, promotes and sweeps a large table in pages, and keeps later input that depends on them waiting until the last one ([model of the input order](../inbound-order/README.md)). Here each is one step.
 - A `PeerUp` without the staged OPEN context. Transport always stages it.
+- An OPEN that lists a family twice for LLGR. The code takes the shortest time (`peer_stale_time` in `../update.rs`), so a zero one counts as here.
 - The F bit: the code [does not check it](../../docs/reference/rfc-notes.md#all-gr-families-retained).
 
 ## Action map
@@ -86,7 +87,7 @@ Functions are in `crates/rib/src/manager/`.
 | `Phases` | `graceful_restart.rs`: `reset_retention_phases`; `../update.rs`: `retention_phases` |
 | `KeepGr` | `graceful_restart.rs`: `handle_peer_graceful_restart`; `helpers.rs`: `kept_across_restarts` |
 | `MarkStale` | `graceful_restart.rs`: `mark_gr_retention_with_readiness`; for a large table `retention_page` |
-| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention`, `arm_llgr_deadlines` |
+| `Settle` | `graceful_restart.rs`: `settle_ended_session_retention`, `arm_llgr_deadlines`; `helpers.rs`: `promoted_families` |
 | `EnterLlgr`, `Arm` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness`, `arm_llgr_deadlines`; for a large table `start_paged_retention` (`source_departure.rs`) and `retention_page` |
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
 | `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |

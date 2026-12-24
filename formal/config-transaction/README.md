@@ -59,7 +59,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Apply` | `apply_with_context`, `apply_locked` |
 | `Set` | `apply_gnmi_set_with_context`; `apply_transaction_to_config` in `src/gnmi_set_bridge.rs` |
 | `Crud` | `run_config_bridge_accepted` in `src/reload.rs`; `persist` in `src/config_persister.rs` |
-| `Confirmed` | `apply_confirmed_locked`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
+| `Confirmed` | `apply_confirmed_locked`, `refuse_changed_sources`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
 | `Confirm` | `confirm_locked` |
 | `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
 | `Reload`, `Adopt`, `AdoptUnclear` | the SIGHUP path in `src/reload.rs`; `replace_ack` in `src/config_persister.rs` |
@@ -108,8 +108,8 @@ The rules come from [commit-confirm](../../docs/reference/operations.md#config-d
 | Model action | Implementation |
 |---|---|
 | `Apply`, `Check`, `PlanUndo` | `verified_external_inputs`, `finish_config_transaction_plan` in `src/peer_manager/reconcile.rs`; `classify_config_transaction_v1`, `ConfigDiff::normalize_running_fib` in `src/config/mod.rs` |
-| `Check` | `apply_confirmed_locked`, `accepted_prior_snapshot` |
-| `Commit`, `Undo` | `resolve_static_neighbors`, `resolve_peer_session_reshape_targets`; `rollback_pending_locked` |
+| `Check` | `apply_confirmed_locked`, `accepted_prior_snapshot`, `refuse_changed_sources` |
+| `Commit`, `Undo` | `Config::resolve_transaction_neighbor` in `src/config/resolution.rs`; `resolve_static_neighbors`, `resolve_peer_session_reshape_targets`; `rollback_pending_locked` |
 | `Reload` | `reject_if_pending` |
 | `Start` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; `verify_retained_sources` in `src/config_history.rs`; `fib_reconciler_running` in `PeerManager` |
 
@@ -128,4 +128,5 @@ Left out: refused changes (they have no effect here), edits of the configuration
 - The raw prior and its metadata are one journal step. The code writes and syncs them in turn, and only the locator makes them count.
 - Changes that arrive together. One coordinator serializes transactions, targeted calls and reloads, and the model takes that as given.
 - History entries, a second daemon on the same file, and time. A timeout may happen at any moment while a transaction waits.
+- A policy or dataset file that changed or disappeared since it was accepted. The [second model](#files-tables-and-interfaces) has these.
 - A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout, and in this first model the files named by a config apart from the four outcomes. The model keeps one outcome for a waiting edit until the next edit; boot has only the journal and does not check again.
