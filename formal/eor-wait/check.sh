@@ -19,6 +19,8 @@ control roster listed RoutesFirst
 control overlap listed RoutesFirst
 control families partly RoutesFirst
 control roster survivor RoutesFirst
+control roster released RoutesFirst
+control roster freeze SelectionResumes
 control roster cutoff RoutesFirst
 control families data RoutesFirst
 control families reload StartupWait

@@ -37,6 +37,12 @@ and ends nothing: `End` then stands for the end of the refresh. The survivor
 can drop during it, or survive another collision. A refresh that is refused
 or never answered is a history without `End`, which `Deadline` finishes.
 
+The refresh holds back our End-of-RIB but not selection. If the gate is still
+armed, it stays armed until the refresh ends, while selection resumes once no
+other session owes its table. A new session that owes one stops selection
+again. If selection was released before the collision, only the source wait
+remains.
+
 `Limit` removes missing sources 30 seconds after process start. A source
 already sending a table keeps its place. If it drops before finishing,
 it can return before the limit, but a drop after the limit ends its wait.
@@ -68,6 +74,8 @@ writer at a time: no receiver can read another receiver's outbound markers.
   marker. It also catches a later announcement from a still-awaited source
   to an already marked helper. This second check catches the empty-table
   case even though no row was available when the marker went out.
+- `SelectionResumes` checks that selection stops only for a session that
+  still owes its own table, not for a collision survivor's refresh.
 - `Once` detects a second initial marker. Each session starts with fresh
   marker debt. Disconnect cancels that session's undelivered debt.
 - `Eventually` is a bounded obligation. From every state after the deadline,
@@ -101,7 +109,9 @@ in which the list ruled the source out, and could not find that fault.
 The controls remove the source hold (the behavior before the wait existed),
 rule a source out by an empty GR family list (`listed`) or for a family its
 list leaves out (`partly`), so that its table follows our marker, let a
-survivor's own End-of-RIB end the wait (`survivor`), cut off a slow sender
+survivor's own End-of-RIB end the wait (`survivor`), forget the wait for a
+survivor if selection was already released (`released`), stop selection for
+its refresh (`freeze`), cut off a slow sender
 at 30 seconds, skip data, repeat a marker, ignore the restart deadline, wait
 on a restarting peer in each direction, and lose each kind of carried
 deletion. Two more prune a family at reload and make every dirty peer wait
@@ -144,7 +154,7 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 | `Request`, `Refuse`, `Retry` | `route_refresh.rs` queues answers. `refresh_rides_resync` distinguishes outstanding data from a caught-up peer waiting only for a sibling gate. |
 | `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
 | `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
-| `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs`. |
+| `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs` and `await_collision_failback_refresh` in `selection_deferral.rs`. |
 | `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
 
