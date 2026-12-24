@@ -972,7 +972,7 @@ async fn release_in_turn(first: (Afi, Safi), joiner: Joiner, during: bool) {
     assert!(!manager.selection_convergence_held(first) && manager.selection_deferred(second));
 
     let peer = peer_v4(CLIENT);
-    let (mut up, joined) = client_up(CLIENT, &[V4, V6]);
+    let (mut up, second_rx) = client_up(CLIENT, &[V4, V6]);
     let RibUpdate::PeerUp {
         sendable_families,
         per_client_best,
@@ -1021,7 +1021,7 @@ async fn release_in_turn(first: (Afi, Safi), joiner: Joiner, during: bool) {
         manager.handle_update(end_of_rib(waiter(second), second));
     }
     let actor = tokio::spawn(manager.run_actor());
-    let mut readers = [(both, Seen::default()), (joined, Seen::default())];
+    let mut readers = [(both, Seen::default()), (second_rx, Seen::default())];
     for released in [false, true] {
         if released && !during {
             tx.send(end_of_rib(waiter(second), second)).await.unwrap();
@@ -1165,6 +1165,67 @@ async fn a_hold_that_begins_again_refuses_no_page() {
                 &[("reason", OutboundCommitRefusal::SelectionGate.as_str())],
             );
             assert!(refused.abs() < f64::EPSILON, "{context}: {refused} refused");
+            drop(tx);
+            actor.await.unwrap();
+        }
+    }
+}
+
+/// The record of what a client was sent runs out of room while its pages skip
+/// the held family's early routes. Sent routes and an early one then go. The
+/// client still loses the routes that went, and the release sends it the rest.
+#[tokio::test(start_paused = true)]
+async fn a_full_record_beside_early_routes_loses_nothing() {
+    for pages in [0, 1, 3, 6, 9] {
+        for daemon in [false, true] {
+            let context = format!("{pages} pages, daemon limit {daemon}");
+            let (tx, rx) = mpsc::channel(64);
+            let mut before = neighbor_first(2_500);
+            let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+            before.push(up);
+            let mut manager = live_beside_injected(rx, before, 2_500);
+            let (up, mut rx) = client_up(CLIENT, &[V4, V6]);
+            manager.handle_update(up);
+            for _ in 0..pages {
+                manager.wake_initial_member_replay();
+                manager.service_initial_member_replay();
+            }
+            if daemon {
+                manager.pending_group_admitted.set_test_daemon_limit(1);
+            } else {
+                manager.pending_group_admitted.set_test_peer_limit(1);
+            }
+            let mut left = update(SOURCE, vec![]);
+            if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut left {
+                withdrawn.extend(v4_rows(100).iter().map(|row| (row.prefix, 0)));
+            }
+            manager.handle_update(left);
+            let mut left = update(NEIGHBOR, vec![]);
+            if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut left {
+                withdrawn.push((blackhole(1).prefix, 0));
+            }
+            manager.handle_update(left);
+            let actor = tokio::spawn(manager.run_actor());
+            let mut seen = Seen::default();
+            let mut held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
+            for released in [false, true] {
+                if released {
+                    tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap();
+                    let rest = neighbor_rows(2_500).split_off(1);
+                    held.extend(rest.iter().map(|row| (row.prefix, row.peer)));
+                }
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    seen.read(&mut rx);
+                }
+                let context = format!("{context}, released {released}");
+                assert_eq!(seen.ipv6().len(), held.len(), "{context}");
+                assert_eq!(seen.ipv6(), held, "{context}");
+                let v4 = seen.rows.len() - held.len();
+                assert_eq!(v4, usize::try_from(ROWS).unwrap() - 100, "{context}");
+                let markers: &[_] = if released { &[V4, V6] } else { &[V4] };
+                assert_eq!(seen.markers, markers, "{context}");
+            }
             drop(tx);
             actor.await.unwrap();
         }
