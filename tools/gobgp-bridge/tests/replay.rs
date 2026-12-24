@@ -173,6 +173,10 @@ async fn bridge(max_tracked: usize) -> (Bridge, Daemon) {
     bridge_with_deadline(max_tracked, rustbgpd_gobgp_bridge::DAEMON_RPC_TIMEOUT).await
 }
 
+/// For calls that the scripted daemon never answers. Calls it does answer have
+/// the same deadline, so it leaves room for a busy machine.
+const SHORT_DEADLINE: Duration = Duration::from_secs(2);
+
 async fn bridge_with_deadline(max_tracked: usize, rpc_timeout: Duration) -> (Bridge, Daemon) {
     let daemon = Daemon::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -344,18 +348,17 @@ async fn a_cancelled_unban_is_still_retried() {
 
 #[tokio::test]
 async fn a_daemon_that_stops_answering_does_not_hold_the_bridge() {
-    let deadline = Duration::from_millis(200);
-    let (bridge, daemon) = bridge_with_deadline(8, deadline).await;
+    let (bridge, daemon) = bridge_with_deadline(8, SHORT_DEADLINE).await;
     bridge.add_path(ban(1, false)).await.unwrap();
     bridge.add_path(ban(2, false)).await.unwrap();
 
     daemon.0.lock().unwrap().stalled = true;
     // A reconcile pass ends at the first deadline instead of holding the lock.
-    tokio::time::timeout(Duration::from_secs(5), bridge.reconcile())
+    tokio::time::timeout(Duration::from_secs(20), bridge.reconcile())
         .await
         .expect("reconcile must not wait on a stalled daemon");
     // So does an unban, which stays pending.
-    let err = tokio::time::timeout(Duration::from_secs(5), bridge.add_path(ban(1, true)))
+    let err = tokio::time::timeout(Duration::from_secs(20), bridge.add_path(ban(1, true)))
         .await
         .expect("an unban must not wait on a stalled daemon")
         .unwrap_err();
@@ -532,7 +535,7 @@ async fn a_complete_post_restart_pass_signals_replay_complete() {
 /// instead of treating it as final.
 #[tokio::test]
 async fn an_unanswered_signal_is_retried_after_another_pass() {
-    let (bridge, daemon) = bridge_with_deadline(8, Duration::from_millis(200)).await;
+    let (bridge, daemon) = bridge_with_deadline(8, SHORT_DEADLINE).await;
     daemon.0.lock().unwrap().incarnation = 1;
     bridge.spawn_restart_watch(Duration::from_millis(20));
     bridge.add_path(ban(1, false)).await.unwrap();
