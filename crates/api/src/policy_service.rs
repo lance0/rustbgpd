@@ -12,7 +12,9 @@ use rustbgpd_wire::{Afi, Ipv4Prefix, Ipv6Prefix, Prefix, Safi};
 use tokio::sync::mpsc;
 use tonic::{Request, Response, Status};
 
-use crate::actor_read::{peer_manager_operator_read, peer_manager_read, rib_manager_read};
+use crate::actor_read::{
+    neighbor_rib_peer, peer_manager_operator_read, peer_manager_read, rib_manager_read,
+};
 use crate::audit::{GrpcAuditHandle, GrpcRequestSummary};
 use crate::health_probe::DaemonGate;
 use crate::import_roster::{
@@ -1929,15 +1931,16 @@ impl proto::policy_service_server::PolicyService for PolicyService {
             Status::failed_precondition("route snapshot runtime unavailable on this listener")
         })?;
         let query_scope = if import {
-            RouteQueryScope::Received {
-                peer: peer_key.as_ref().map(|key| {
-                    crate::peer_selector::rib_peer(
-                        self.import_roster.as_ref(),
-                        key.address,
-                        key.interface.as_deref(),
-                    )
-                }),
-            }
+            let peer = match &peer_key {
+                Some(key) => {
+                    let (roster, interface) =
+                        (self.import_roster.as_ref(), key.interface.as_deref());
+                    let peer = neighbor_rib_peer(rib_tx, roster, key.address, interface);
+                    Some(self.dry_run_setup_read(deadline, "RIB", peer).await?)
+                }
+                None => None,
+            };
+            RouteQueryScope::Received { peer }
         } else {
             RouteQueryScope::Best
         };

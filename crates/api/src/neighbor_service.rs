@@ -7357,8 +7357,9 @@ mod tests {
 
     /// A neighbor that a graceful restart keeps, with a route or without one,
     /// over a real RIB: it is down, then connected with its OPEN still to
-    /// come. In both, the neighbor list has it once, on each page, and the
-    /// route reads know it and show its kept route.
+    /// come. In both, the neighbor list has it once, on each page, the route
+    /// reads know it and show its kept route, and a policy dry run on its
+    /// input evaluates that route.
     #[tokio::test]
     async fn neighbor_and_route_reads_agree_on_a_returning_neighbor() {
         for kept in [1, 0] {
@@ -7493,6 +7494,14 @@ mod tests {
             known.require_known(addr).await.unwrap();
             let routes =
                 crate::rib_service::RibService::new(rib_tx.clone()).with_known_peer_queries(known);
+            let policies = crate::policy_service::PolicyService::new(
+                AuthTier::SensitiveRead,
+                peer_tx.clone(),
+                None,
+                None,
+            )
+            .with_rib_query(rib_tx.clone())
+            .with_import_roster(publisher.reader());
             let neighbors = NeighborService::new(
                 65000,
                 AuthTier::SensitiveRead,
@@ -7551,6 +7560,19 @@ mod tests {
             };
             let page = received(addr).await.unwrap().into_inner();
             assert_eq!(page.routes.len(), kept, "connected: {connected}");
+            let dry_run = proto::policy_service_server::PolicyService::test_policy(
+                &policies,
+                Request::new(proto::TestPolicyRequest {
+                    rpol_source: "policy all { term all { accept } }".into(),
+                    policy: "all".into(),
+                    direction: "import".into(),
+                    peer: addr.to_string(),
+                    ..Default::default()
+                }),
+            );
+            let dry_run = dry_run.await.unwrap().into_inner();
+            assert!(dry_run.compiled, "{}", dry_run.diagnostics);
+            assert_eq!(dry_run.routes_evaluated, kept as u64, "{connected}");
             let unknown = received("192.0.2.30".parse().unwrap()).await;
             assert_eq!(unknown.unwrap_err().code(), tonic::Code::NotFound);
         }
