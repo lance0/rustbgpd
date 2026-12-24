@@ -2795,8 +2795,9 @@ go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
-re-select the retained routes in pages of the same job. A table that cannot
-use the pages is re-selected in one turn and counts once, even if it keeps
+mark the retained routes, and re-select those whose result can change, in
+pages of the same job. A table that cannot use the pages takes one turn and
+counts once, even if it keeps
 every route: `slot_busy` and `selection_release` as above, and
 `ineligible_shape` also when a unicast family with routes is not retained,
 when a new session replaces the old one before it ended, and when the restart
@@ -2822,7 +2823,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
+| `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
@@ -2937,10 +2938,18 @@ a dataset-dependent policy, a per-client-best source that cannot use a
 speculative destination, or an empty cohort. It also counts each client
 handed back because the new policy denies more paths than the local RIB has
 routes, over 1,024 for all clients together, and the shared move has no room
-to record them for another client.
+to record them for another client. While route selection waits for End-of-RIB,
+it also counts each client handed back because the records of sent routes
+would gain more routes in one command than the old and new tables have.
 When no member is ready for a shared move, the batch counts
 `ineligible_shape` only if it did not already count a member refusal for that
 cohort.
+`missing_proof` counts each client handed back because it connected while
+route selection waits for End-of-RIB after a restart, the new policy's table
+has routes that must wait, and the RIB has no record of what it sent that
+client. The shared move makes that record first for most clients. It leaves
+out, for example, a client with an outbound prefix limit or with a route that
+its session cannot carry.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'

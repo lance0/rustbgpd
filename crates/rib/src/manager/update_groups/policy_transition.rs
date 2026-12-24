@@ -1948,6 +1948,13 @@ impl RibManager {
         if self.is_initial_member_replay(peer) {
             return false;
         }
+        // Neither shared path adds new routes to a record of sent routes,
+        // except for a held family. After the release the record is in use
+        // until the member's End-of-RIB turn, and a withdrawal of a route
+        // that it lacks would not go out.
+        if self.held_policy_mask(peer) == 0 && self.initial_group_admitted(peer).is_some() {
+            return false;
+        }
         self.shared_policy_transition_ready_but_replay(peer)
     }
 

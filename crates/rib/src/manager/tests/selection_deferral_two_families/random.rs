@@ -7,6 +7,8 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod record_in_use;
+
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -140,10 +142,6 @@ enum Kind {
     Reflected,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts about one test client"
-)]
 struct Client {
     n: u8,
     session: u64,
@@ -160,13 +158,9 @@ struct Client {
     /// Nothing sent before the hold can still arrive.
     quiet_rows: [bool; 2],
     quiet_marker: [bool; 2],
-    /// A reload moved it while a family was held: rows of that family that
-    /// came all the same.
-    reloaded_in_hold: bool,
     /// Its End-of-RIB waited for the release. A hold that starts and ends at
     /// once does not make a marker already on its way wait.
     waited: [bool; 2],
-    early: usize,
     /// Refreshes it asked for and may still be answered.
     asked: [usize; 2],
     messages: usize,
@@ -194,20 +188,11 @@ impl Client {
             changed: false,
             quiet_rows: [false; 2],
             quiet_marker: [false; 2],
-            reloaded_in_hold: false,
             waited: [false; 2],
-            early: 0,
             asked: [0; 2],
             messages: 0,
             received: 0,
         }
-    }
-
-    /// Known gap: a client that joins a group first seen inside a hold has no
-    /// record of sent rows, so a reload that moves it into an older table sends
-    /// that table before the release. The test only counts these rows.
-    fn may_be_early(&self, prefix: Prefix) -> bool {
-        self.reloaded_in_hold && !self.ends.contains(&BOTH[slot_of(&prefix)])
     }
 
     fn table(&self) -> Table {
@@ -236,19 +221,26 @@ impl Client {
                 );
             }
             for key in update.unicast_withdrawals() {
-                self.rows.remove(key);
+                let old = self.rows.remove(key);
+                // A held route stays until the release, unless we injected it.
+                // A client that was away may get a withdrawal of an injected
+                // route that it no longer has, and so may, outside a hold, a
+                // client that is sent its whole table again.
+                assert!(
+                    !self.quiet_rows[slot_of(&key.0)]
+                        || old.is_none_or(|row| row.starts_with(&PeerId::LOCAL.to_string())),
+                    "{context}: client {} got a withdrawal of {key:?} while its family is held",
+                    self.n
+                );
             }
-            for row in update.announce.iter() {
-                if update.announce_source_exclusion == Some(row.peer) {
+            for (index, row) in update.announce.iter().enumerate() {
+                if !update.announces(index) {
                     continue;
                 }
                 assert_ne!(row.peer, id(self.n), "{context}: own route came back");
-                let early = self.quiet_rows[slot_of(&row.prefix)] && row.peer != PeerId::LOCAL;
-                if early && self.may_be_early(row.prefix) {
-                    self.early += 1;
-                }
                 assert!(
-                    !early || self.may_be_early(row.prefix),
+                    !self.quiet_rows[slot_of(&row.prefix)]
+                        || crate::manager::helpers::unicast_deferral_exempt(row),
                     "{context}: client {} got {:?} while its family is held",
                     self.n,
                     row.prefix
@@ -303,6 +295,39 @@ struct Shape {
     threshold: usize,
     build: usize,
     page: usize,
+    /// Route-server control communities, OTC, a client that cannot carry some
+    /// routes, and policies that deny some.
+    blackholes: bool,
+    rs: bool,
+    otc: bool,
+    reject: bool,
+    deny: bool,
+}
+
+/// An export policy that tags with `tag` and denies what `bits` choose.
+fn denying(tag: u32, bits: usize) -> PolicyChain {
+    let mut chain = community_chain(tag);
+    let permit = chain.policies[0].policy.entries[0].clone();
+    let mut entries = Vec::new();
+    for at in 0..14 {
+        // One block in three goes whole, one host or network of each other.
+        let mut deny = permit.clone();
+        deny.action = rustbgpd_policy::PolicyAction::Deny;
+        deny.modifications = rustbgpd_policy::RouteModifications::default();
+        let pick = bits.wrapping_mul(2 * at + 7) >> 3;
+        let index = at * 16 + pick % 16;
+        if pick % 5 < 2 {
+            let block = at * 16 + 8 * (pick % 2);
+            deny.prefix = Some(key(block));
+            deny.le = Some(if pick.is_multiple_of(2) { 32 } else { 128 });
+        } else {
+            deny.prefix = Some(key(index));
+        }
+        entries.push(deny);
+    }
+    entries.push(permit);
+    chain.policies[0].policy.entries = entries;
+    chain
 }
 
 impl Shape {
@@ -368,7 +393,7 @@ struct Seen {
     tables: usize,
     rows: usize,
     received: usize,
-    early: usize,
+    undone: usize,
 }
 
 fn routes(n: u8, session: u64, announced: Vec<Route>, withdrawn: Vec<(Prefix, u32)>) -> RibUpdate {
@@ -394,7 +419,7 @@ fn registration(
     families: &[Family],
     policy: Option<PolicyChain>,
     helper: bool,
-) -> [RibUpdate; 2] {
+) -> Vec<RibUpdate> {
     let context = RibUpdate::SetPeerGracefulRestartContext {
         peer: id(n),
         session_id,
@@ -442,7 +467,36 @@ fn registration(
             *orr_vantage = shape.reflector.then_some(vantage);
         }
     }
-    [context, up]
+    let mut messages = vec![context];
+    if shape.rs && n != 4 {
+        messages.push(RibUpdate::SetPeerRsControl {
+            peer: id(n),
+            session_id,
+            rs_control_asn: Some(65_000),
+        });
+    }
+    if shape.otc && n != 6 {
+        messages.push(RibUpdate::SetPeerExportContext {
+            peer: id(n),
+            session_id,
+            local_role: Some(rustbgpd_wire::BgpRole::Peer),
+        });
+    }
+    if shape.reject && n == 1 {
+        let encoder = super::super::exportability::MockExactExportEncoder::accepting(1);
+        let rejected = (0..KEYS).filter(|at| at % 7 == 3);
+        encoder.set_profile(
+            1,
+            rejected.flat_map(|at| (0..3).map(move |id| ExactExportKey::Unicast(key(at), id))),
+        );
+        messages.push(RibUpdate::SetPeerExportEncoder {
+            peer: id(n),
+            session_id,
+            encoder,
+        });
+    }
+    messages.push(up);
+    messages
 }
 
 fn new_manager(rx: mpsc::Receiver<RibUpdate>, shape: Shape) -> RibManager {
@@ -505,7 +559,8 @@ fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
 
 impl World {
     /// `record_limit` caps one client's record of sent routes, in bytes.
-    fn new(seed: u64, record_limit: Option<usize>) -> Self {
+    /// `controls` adds what the last five fields of [`Shape`] say.
+    fn new(seed: u64, record_limit: Option<usize>, controls: bool) -> Self {
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
         let mut pick = |bound: usize| {
             rng = rng
@@ -531,6 +586,16 @@ impl World {
             threshold: [1, 1, 40][pick(3)],
             build: [1, 1, 60, usize::MAX][pick(4)],
             page: 2 + pick(16),
+            blackholes: controls,
+            rs: controls && seed.is_multiple_of(3),
+            otc: controls && seed % 5 == 1,
+            reject: controls && seed % 7 == 2,
+            deny: controls && seed % 4 != 3,
+        };
+        let shape = Shape {
+            rs: shape.rs && !shape.reflector,
+            otc: shape.otc && !shape.reflector,
+            ..shape
         };
         let (tx, rx) = mpsc::channel(8);
         let waiters: Vec<_> = (1..=PEERS)
@@ -746,9 +811,39 @@ impl World {
         ]);
         if n == LOCAL {
             row.origin_type = crate::route::RouteOrigin::Local;
+            if self.shape.blackholes && self.next(4) != 0 {
+                let tags = vec![tag, rustbgpd_wire::COMMUNITY_BLACKHOLE];
+                let mut attributes = row.attributes.to_vec();
+                attributes[3] = PathAttribute::Communities(tags);
+                row.attributes = AttrSet::new(attributes);
+            }
         } else {
             row.path_id = u32::try_from(self.next(2)).unwrap();
         }
+        let mut attributes = row.attributes.to_vec();
+        if self.shape.rs {
+            attributes[1] = PathAttribute::AsPath(AsPath {
+                segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![
+                    64_600 + u32::from(n),
+                ])],
+            });
+            let large = |f, at| rustbgpd_wire::LargeCommunity::new(65_000, f, at);
+            let target = 64_600 + 1 + u32::try_from(self.next(6)).unwrap();
+            let list = match self.next(6) {
+                0 => vec![large(0, target)],
+                1 => vec![large(0, 0)],
+                2 => vec![large(0, 0), large(1, target)],
+                3 => vec![large(101, target)],
+                _ => vec![],
+            };
+            if !list.is_empty() {
+                attributes.push(PathAttribute::LargeCommunities(list));
+            }
+        }
+        if self.shape.otc && self.next(3) == 0 {
+            attributes.push(PathAttribute::OnlyToCustomer(64_999));
+        }
+        row.attributes = AttrSet::new(attributes);
         row
     }
 
@@ -885,7 +980,6 @@ impl World {
         if let Some(at) = self.clients.iter().position(|client| client.n == n) {
             let client = self.clients.remove(at);
             self.seen.received += client.received;
-            self.seen.early += client.early;
         }
         self.senders.remove(&n);
         for slot in 0..2 {
@@ -1027,20 +1121,48 @@ impl World {
         panic!("{}: a command was never answered", self.context);
     }
 
-    /// Every client, or one, takes a new policy as a reload applies it.
-    async fn reload(&mut self, only: Option<u8>) {
-        self.clock += 1;
-        self.seen.reloads += 1;
+    /// The next reload's policy for the even clients and the odd ones, and
+    /// after how many paced clients it goes back.
+    fn next_policies(&mut self) -> (Option<PolicyChain>, Option<PolicyChain>, Option<usize>) {
         let policy = match self.next(4) {
             0 => None,
             tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
         };
+        let mut other = policy.clone();
+        let mut undo = None;
+        let mut policy = policy;
+        if self.shape.deny {
+            let bits = self.next(1 << 14);
+            if policy.is_some() && self.next(3) != 0 {
+                policy = Some(denying(
+                    0x0002_0000 + u32::try_from(bits % 3).unwrap(),
+                    bits,
+                ));
+            }
+            if self.next(4) == 0 {
+                other = Some(denying(0x0002_0005, bits >> 5));
+            } else {
+                other = policy.clone();
+            }
+            undo = (self.next(4) == 0).then(|| self.next(4));
+        }
+        (policy, other, undo)
+    }
+
+    /// Every client, or one, takes a new policy as a reload applies it.
+    async fn reload(&mut self, only: Option<u8>) {
+        self.clock += 1;
+        self.seen.reloads += 1;
+        let (policy, other, undo) = self.next_policies();
+        let old: BTreeMap<u8, Option<PolicyChain>> = (self.clients.iter())
+            .map(|client| (client.n, client.policy.clone()))
+            .collect();
         let mut replacements = Vec::new();
         for client in &mut self.clients {
             if only.is_none_or(|n| n == client.n) {
-                client.policy.clone_from(&policy);
+                let policy = if client.n % 2 == 0 { &policy } else { &other };
+                client.policy.clone_from(policy);
                 client.changed = true;
-                client.reloaded_in_hold |= client.quiet_rows.contains(&true);
                 replacements.push(PeerExportPolicyReplacement {
                     peer: id(client.n),
                     export_policy: policy.clone(),
@@ -1048,7 +1170,7 @@ impl World {
                 });
             }
         }
-        self.log(|| format!("reload {only:?}"));
+        self.log(|| format!("reload {only:?} undo {undo:?} two {}", other != policy));
         if replacements.is_empty() {
             return;
         }
@@ -1073,6 +1195,52 @@ impl World {
             }
             ExportPolicyCohortOutcome::Yielded { .. } => unreachable!("not prepared"),
         };
+        let Some(moves) = undo else {
+            self.apply_paced(&replacements, pending).await;
+            return;
+        };
+        // The command fails after `moves` paced clients: all go back.
+        self.seen.undone += 1;
+        for _ in 0..moves {
+            if pending.is_empty() {
+                break;
+            }
+            let (reply, response) = oneshot::channel();
+            let next = replacements.iter().filter(|r| pending.contains(&r.peer));
+            self.send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: next.cloned().collect(),
+                cost: Some(crate::update::PacedMemberCost {
+                    recompute: Duration::from_secs(1),
+                    pass_share: Duration::from_secs(1),
+                }),
+                reply,
+            })
+            .await;
+            pending = self.answer(response).await.unwrap().pending;
+        }
+        self.log(|| format!("undo, {} left", pending.len()));
+        for replacement in &mut replacements {
+            let at = self.clients.iter_mut();
+            let client = at.into_iter().find(|c| id(c.n) == replacement.peer);
+            let client = client.expect("no client left");
+            client.policy.clone_from(&old[&client.n]);
+            replacement.export_policy.clone_from(&old[&client.n]);
+        }
+        let (reply, response) = oneshot::channel();
+        self.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: replacements.clone(),
+            reply,
+        })
+        .await;
+        let pending = self.answer(response).await.unwrap();
+        self.apply_paced(&replacements, pending).await;
+    }
+
+    async fn apply_paced(
+        &mut self,
+        replacements: &[PeerExportPolicyReplacement],
+        mut pending: Vec<PeerId>,
+    ) {
         let mut cost = None;
         while !pending.is_empty() {
             let (reply, response) = oneshot::channel();
@@ -1295,6 +1463,27 @@ impl World {
         panic!("{}: never quiet", self.context);
     }
 
+    /// Nothing stays charged once every neighbor is gone.
+    async fn empty(&mut self) {
+        for n in 1..=PEERS {
+            self.leave(n, true).await;
+        }
+        for _ in 0..3_000 {
+            self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+        }
+        for family in self.metrics.registry().gather() {
+            if family.name() == "bgp_update_group_recovery_bytes" {
+                let left = family.get_metric()[0].get_gauge().get_value();
+                assert!(
+                    left < 1_000.0,
+                    "{}: {left} bytes stay charged",
+                    self.context
+                );
+            }
+        }
+    }
+
     fn compare(&mut self) {
         let clients: Vec<_> = self
             .clients
@@ -1319,7 +1508,6 @@ impl World {
             self.seen.tables += 1;
             self.seen.rows += expected.len();
             self.seen.received += client.received;
-            self.seen.early += client.early;
         }
     }
 
@@ -1347,13 +1535,25 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// Histories that kept a stale route when the release of one family deleted
-/// the record of a client whose other family was still going out in pages.
-const LITTLE_ROOM: [u64; 7] = [21, 322, 795, 871, 1024, 1191, 1235];
+/// the record of a client whose other family was still going out in pages, and
+/// one (25) that finds a withdrawal sweep that stops after its first page.
+const LITTLE_ROOM: [u64; 8] = [21, 25, 322, 795, 871, 1024, 1191, 1235];
 
+/// Histories that found a planted defect no early history finds: a policy move
+/// that holds no rows back (64), or moves a client without a record of sent
+/// routes with the others (193 and 291), a paced table that ignores a release
+/// (328 and 666), and pages beside a held family that has routes (the rest).
+const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
+
+// A long run chooses the histories itself: HOLD_FIRST=1000 HOLD_SEEDS=3000
+// cargo test --release -p rustbgpd-rib --lib random_holds_match
 #[tokio::test(start_paused = true)]
 async fn random_holds_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
-    run(first..first + setting("HOLD_SEEDS", 40), None).await;
+    match setting("HOLD_SEEDS", 0) {
+        0 => run((0..60).chain(FOUND), None, false).await,
+        count => run(first..first + count, None, false).await,
+    }
 }
 
 /// The same with room for only a few dozen routes in each client's record.
@@ -1364,10 +1564,21 @@ async fn random_holds_with_little_record_room() {
     let first = setting("HOLD_FIRST", 0);
     let limit = usize::try_from(setting("HOLD_LIMIT", 3_000)).unwrap();
     let seeds = first..first + setting("HOLD_SEEDS", 20);
-    run(seeds.chain(LITTLE_ROOM), Some(limit)).await;
+    run(seeds.chain(LITTLE_ROOM), Some(limit), false).await;
 }
 
-async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
+/// The same with policies that deny routes and are taken back, injected
+/// blackholes, control communities, OTC, and a client that some routes do not
+/// fit.
+#[tokio::test(start_paused = true)]
+async fn random_holds_with_route_controls() {
+    let first = setting("HOLD_FIRST", 0);
+    let limit = usize::try_from(setting("HOLD_LIMIT", 0)).unwrap();
+    let seeds = first..first + setting("HOLD_SEEDS", 60);
+    run(seeds, (limit > 0).then_some(limit), true).await;
+}
+
+async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, controls: bool) {
     let steps = setting("HOLD_STEPS", 160);
     let work = |name: &str| {
         crate::manager::slice_timing::group_work()
@@ -1386,7 +1597,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
     let mut count = 0;
     for seed in seeds {
         count += 1;
-        let mut world = World::new(seed, record_limit);
+        let mut world = World::new(seed, record_limit, controls);
         // Some routes arrive before the first hold, some clients inside it.
         world.start().await;
         for _ in 0..steps {
@@ -1395,6 +1606,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         world.finish().await;
         world.compare();
         world.fallbacks(&mut causes);
+        world.empty().await;
         let seen = std::mem::take(&mut world.seen);
         all.ends += seen.ends;
         all.stable_rows += seen.stable_rows;
@@ -1406,7 +1618,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         all.tables += seen.tables;
         all.rows += seen.rows;
         all.received += seen.received;
-        all.early += seen.early;
+        all.undone += seen.undone;
     }
     let did: Vec<_> = names
         .iter()
@@ -1414,4 +1626,219 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Clean,
+    Batch,
+    Paced,
+    Single,
+}
+
+impl World {
+    /// Give `n` no export policy, with one of the commands a reload sends.
+    /// Whether the batch handed it back.
+    async fn drop_policy(&mut self, n: u8, how: Move) -> bool {
+        self.clock += 1;
+        let client = self.clients.iter_mut().find(|client| client.n == n);
+        let client = client.expect("a connected client");
+        client.policy = None;
+        client.changed = true;
+        let replacements = vec![PeerExportPolicyReplacement {
+            peer: id(n),
+            export_policy: None,
+            original_registration: None,
+        }];
+        match how {
+            Move::Clean => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
+                    replacements,
+                    reply,
+                })
+                .await;
+                let outcome = self.answer(response).await.unwrap();
+                assert!(matches!(
+                    outcome,
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+                ));
+            }
+            Move::Batch => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: replacements.clone(),
+                    reply,
+                })
+                .await;
+                let pending = self.answer(response).await.unwrap();
+                let handed_back = !pending.is_empty();
+                self.apply_paced(&replacements, pending).await;
+                return handed_back;
+            }
+            Move::Paced => self.apply_paced(&replacements, vec![id(n)]).await,
+            Move::Single => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPolicy {
+                    peer: id(n),
+                    expected_registration: None,
+                    export_policy: None,
+                    reply,
+                })
+                .await;
+                self.answer(response).await.unwrap();
+            }
+        }
+        false
+    }
+
+    /// `n` connects as a client that reads everything.
+    async fn connect(&mut self, n: u8, families: &[Family], policy: Option<PolicyChain>) {
+        self.clock += 1;
+        self.sessions += 1;
+        let (out, rx) = mpsc::channel(64);
+        let mut client = Client::new(n, self.sessions, rx, families);
+        client.policy.clone_from(&policy);
+        client.joined = self.clock;
+        self.session_up(n, families, false);
+        self.settle_holds();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            client.quiet_rows[slot] = hold.holds_rows();
+            client.quiet_marker[slot] = hold.holds_marker();
+            client.waited[slot] = hold.holds_marker();
+        }
+        self.clients.push(client);
+        for message in registration(n, self.sessions, out, self.shape, families, policy, true) {
+            self.send(message).await;
+        }
+        for _ in 0..50 {
+            self.poll().await;
+        }
+    }
+}
+
+// The first client of a group has no record of sent routes when it connects in
+// a hold. A policy change that puts it in a group from before the hold, whose
+// table is complete, still sends it no held route until the release. The reads
+// in `World::poll` fail on one that comes early.
+#[tokio::test(start_paused = true)]
+async fn a_policy_move_in_a_hold_sends_no_held_route() {
+    for how in [Move::Batch, Move::Paced, Move::Single, Move::Clean] {
+        for (kind, families, ipv6_held) in [
+            (Kind::Plain, &BOTH[..1], false),
+            (Kind::Plain, &BOTH[..1], true),
+            (Kind::Plain, &BOTH[..], false),
+            (Kind::Plain, &BOTH[..], true),
+            (Kind::PerClientBest, &BOTH[..], false),
+        ] {
+            let mut world = World::new(4, None, false);
+            world.shape.kinds = [kind; 3];
+            world.context = format!("{how:?} {kind:?} {families:?} IPv6 held {ipv6_held}");
+            // The group without a policy has its table before the hold.
+            world.connect(5, families, None).await;
+            world.announce(5, 60).await;
+            world
+                .connect(2, &BOTH[..1], Some(community_chain(0x0002_0001)))
+                .await;
+            world
+                .connect(6, families, Some(community_chain(0x0002_0002)))
+                .await;
+            if ipv6_held {
+                world
+                    .connect(3, &BOTH[1..], Some(community_chain(0x0002_0003)))
+                    .await;
+            }
+            world.drop_policy(6, how).await;
+            for _ in 0..50 {
+                world.poll().await;
+            }
+            assert!(world.holds[0].holds_rows(), "{}", world.context);
+            if matches!(how, Move::Clean) {
+                world.drop_policy(6, Move::Batch).await;
+            }
+            world.withdraw(5, 20).await;
+            world.finish().await;
+            world.compare();
+            assert!(world.seen.rows > 0, "{}", world.context);
+        }
+    }
+}
+
+// A reload in a hold keeps the shared move, whether or not the hold keeps a
+// route from the client. Its live family has the new policy before the release.
+#[tokio::test(start_paused = true)]
+async fn a_policy_move_in_a_hold_stays_shared() {
+    for (kind, held_route) in [
+        (Kind::Plain, false),
+        (Kind::Plain, true),
+        (Kind::PerClientBest, true),
+    ] {
+        let mut world = World::new(4, None, false);
+        world.shape.kinds = [kind; 3];
+        world
+            .connect(5, &BOTH[..=usize::from(held_route)], None)
+            .await;
+        world.announce(5, 60).await;
+        world.connect(3, &BOTH[1..], None).await;
+        assert!(world.holds[1].holds_rows() && !world.holds[0].holds_rows());
+        let policy = Some(community_chain(0x0002_0002));
+        world.connect(6, &BOTH, policy).await;
+        assert!(!world.drop_policy(6, Move::Batch).await);
+        for _ in 0..50 {
+            world.poll().await;
+        }
+        assert!(world.holds[1].holds_rows());
+        let client = world.clients.iter().find(|client| client.n == 6).unwrap();
+        assert!(!client.rows.is_empty());
+        for (key, row) in &client.rows {
+            assert!(!row.contains("131074"), "{key:?} has the old policy");
+        }
+        world.finish().await;
+        world.compare();
+    }
+}
+
+/// Loc-RIB rows a policy move of client 6 reads to learn whether its new table
+/// can have a held route. IPv4 waits and has routes from before the hold. With
+/// `table_in_use` IPv6 waits too.
+async fn rows_read_for_a_move(families: &[Family], table_in_use: bool) -> usize {
+    let read = || {
+        let work = crate::manager::slice_timing::group_work();
+        work.get("held_policy_exposed").copied().unwrap_or(0)
+    };
+    let mut world = World::new(4, None, false);
+    world.shape.kinds = [Kind::Plain; 3];
+    let policy = |tag: u32| Some(community_chain(0x0002_0000 + tag));
+    world.connect(5, &BOTH, policy(1)).await;
+    world.announce(5, 60).await;
+    world.connect(2, &BOTH[..1], policy(2)).await;
+    if table_in_use {
+        world.connect(1, families, None).await;
+    }
+    world.connect(6, families, policy(3)).await;
+    let held = [0, 1].map(|slot| world.holds[slot].holds_rows());
+    assert_eq!(held, [true, table_in_use], "client 1 has both families");
+    let before = read();
+    assert!(!world.drop_policy(6, Move::Batch).await);
+    let rows = read() - before;
+    for _ in 0..50 {
+        world.poll().await;
+    }
+    world.finish().await;
+    world.compare();
+    rows
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_move_of_clients_without_a_held_family_does_not_look_for_held_routes() {
+    assert_eq!(rows_read_for_a_move(&BOTH[1..], false).await, 0);
+    // A client that has the family needs the answer.
+    assert_ne!(rows_read_for_a_move(&BOTH, false).await, 0);
+}
+
+// The group that client 1 is in was built in the hold, without a held route.
+#[tokio::test(start_paused = true)]
+async fn a_move_to_a_table_in_use_does_not_read_the_loc_rib() {
+    assert_eq!(rows_read_for_a_move(&BOTH, true).await, 0);
 }
