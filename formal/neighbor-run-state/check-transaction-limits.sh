@@ -7,11 +7,12 @@ source formal/tlc.sh
 
 # Request coverage on the clean run. TLC reports each action as new:generated.
 log=$work/model.log
-(cd "$work" && timeout 90s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC \
+(cd "$work" && timeout 300s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC \
     -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 2 -cleanup -coverage 60 \
     -config "$module.cfg" "$module") >"$log" 2>&1 || { cat "$log"; exit 1; }
 for action in Apply Save Refuse Abort Timeout Confirm Undo Again Resume Breach Enable Disable \
-              Crash Capacity LateNotice RetireDisabled Unbind Bind Tick TimedSuccess TimedFailure TimedBlocked; do
+              Crash Capacity LateNotice RetireDisabled Unbind Bind Tick TimedSuccess TimedFailure TimedBlocked \
+              Replace Adopt Fail Continue Rearm Reboot; do
     grep -Eq "^<$action line .*>: [0-9]+:[1-9][0-9]*$" "$log" ||
         { echo "$action was never taken" >&2; exit 1; }
 done
@@ -21,11 +22,16 @@ grep -E 'Model checking completed|states generated, .* 0 states left|Finished in
 # progressing clock, save refusals preserve the deadline but aborts can
 # postpone it indefinitely. Require an actual cycle, not a stalled clock.
 repeat() {
-    printf 'SPECIFICATION %s\nCONSTANT Dropped = {}\nPROPERTY ComesDue\nCHECK_DEADLOCK FALSE\n' \
-        "$1" >"$work/$module.cfg"
+    printf 'SPECIFICATION %s\nCONSTANT Dropped = {}\nPROPERTY %s\nCHECK_DEADLOCK FALSE\n' \
+        "$1" "${2:-ComesDue}" >"$work/$module.cfg"
 }
 repeat Refusals
 echo 'Repeated refusals:'
+check_model
+# One trial whose undo fails again and again. Each failure puts back the
+# deadline, so the attempt comes due.
+repeat Retries RetryDue
+echo 'Repeated failed undos:'
 check_model
 repeat Aborts
 status=0
@@ -56,7 +62,7 @@ done
 fault late-retirement Disabled 's/Dropped = {}/Dropped = {"late-retirement"}/
     /^Bind ==$/{n;s/~Settled/pc = "after"/;}
     /^Confirm ==$/{n;s/pc = "pending"/FALSE/;}
-    /^Timeout ==/s/pc = "pending"/FALSE/'
+    /^Timeout ==$/{n;s/pc = "pending"/FALSE/;}'
 drop keep-trial Confirmed
 fault no-release Undone 's/~MayRelease ->/TRUE ->/'
 fault ignore-count Undone 's/incident.count <= prior.limit/TRUE/'
@@ -64,18 +70,18 @@ fault lift-second Undone 's/incident.exclude # "repeat"/TRUE/'
 fault lift-crash Undone '/incident.exclude # "earlier"/s/n.hold = "none"/n.hold # "capacity"/'
 fault start-unbound Undone 's/"held" -> "wait"/"held" -> "start"/'
 fault forget-enable OperatorWins 's/incident.exclude # "operator"/TRUE/'
-fault forget-disable OperatorWins 's|ELSE @ /\\ ~prior.down|ELSE (@ \\/ n.hold = "disable") /\\ ~prior.down|'
+fault forget-disable OperatorWins 's|ELSE n.enabled /\\ ~prior.down|ELSE (n.enabled \\/ n.hold = "disable") /\\ ~prior.down|'
 fault enable-disabled Undone 's|incident.exclude # "disabled" /\\|TRUE /\\|'
 fault enable-crashed Undone '/^Reenables ==/s/"disable"}/"disable", "crash"}/'
-fault stay-down Undone 's/IF candidate.down THEN Reenables/IF candidate.down THEN @/'
+fault stay-down Undone 's/IF candidate.down THEN Reenables/IF candidate.down THEN n.enabled/'
 fault keep-added OneAttempt 's/IF prior.every = 0 THEN Off/IF prior.every = 0 THEN @/
     s/ELSE Delay(new)/ELSE IF new = 0 THEN t ELSE Delay(new)/'
 fault wrong-interval OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN candidate.every/'
 fault arm-disabled OneAttempt '/IF ~x.latch/s/prior.down/FALSE/'
 # A staged enable before the breach must not let a running trial timer
 # survive compensation to admin_down, even after a correct retime.
-fault retain-disabled OneAttempt 's|CASE prior.down -> Off|CASE prior.down -> IF pc = "refused" /\\ incident.exclude = "operator" THEN Retime(@, candidate.every, prior.every) ELSE Off|'
-fault reset-refused OneAttempt 's/THEN carried ELSE/THEN prior.every ELSE/'
+fault retain-disabled OneAttempt 's|CASE prior.down -> Off|CASE prior.down -> IF incident.exclude = "operator" THEN Retime(@, candidate.every, prior.every) ELSE Off|'
+fault reset-refused OneAttempt 's/carried # Off -> carried/carried # Off -> prior.every/'
 drop refused-retime OneAttempt
 fault lose-canceled OneAttempt 's/IF @ = Off THEN prior.every/IF @ = Off THEN Off/'
 fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Running(x) ELSE IF busy THEN [x EXCEPT !.left = Off] ELSE x/'
@@ -84,3 +90,21 @@ fault failed-release-spends-timer OneAttempt 's/THEN Running(x) ELSE x/THEN Runn
 # the trial enables it. Look past the first bad state to the lost timer.
 fault down-before-trial OneAttempt '/^Breach ==$/,/^Enable ==$/s/!.owed = TRUE/!.owed = ~prior.down/
     s|n.latch /\\ n.owed /\\|n.latch /\\|'
+
+# An undo that fails, and the trial that goes on after it.
+for seed in stale staged-enable staged-disable timer-ran carry-back trial-interval settle-new settle-new-only; do
+    drop "$seed" Failed
+done
+drop forget-lifted Undone
+drop boot-revert Undone
+fault keep-undone-state Failed 's/OTHER -> undo.was/OTHER -> n.enabled/'
+fault leave-new-stop Failed 's/~MayLift ->/TRUE ->/'
+fault lift-excluded Failed 's/incident.exclude = "none" \/\\ incident.count # 0/incident.count # 0/'
+fault lift-over-limit Failed 's/incident.count <= candidate.limit/TRUE/'
+fault forget-earlier Undone 's/undo.fresh \/\\ ~n'"'"'.latch/TRUE/'
+fault run-while-saving OneAttempt '/^Keeps ==/s/~prior.down/TRUE/'
+fault bind-staged Failed '/^Bind ==$/,/^$/{/pc # "staged"/d;}'
+# The deadline passes while an abort has restored the settings but not saved
+# them. A second undo must not take that state for the trial's.
+fault overtake Failed '/^Timeout ==$/{n;s/pc = "pending"/pc \\in {"pending", "replaced"}/;}'
+fault revert-twice OneRevert '/^Timeout ==$/,/Stage/{/clock = "armed"$/d;}'

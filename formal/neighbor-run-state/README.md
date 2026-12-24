@@ -170,16 +170,47 @@ Rollback makes two decisions. It can request a `Start` immediately if the trial 
 | `OneAttempt` | Undo gives a remaining stop the right deadline. No timer for a spent or blocked attempt, a disable, a crash latch, a capacity stop or a stop that entered the trial without a countdown. A bound neighbor can take a due attempt. |
 | `Spent` | At most one timed attempt per stop. Once spent, it has no deadline. |
 | `Confirmed` | Confirm leaves the trial settings, binding, enabled state, latches and remaining time untouched. |
+| `Failed` | After an undo that fails, the trial's settings are back and the rules [below](#when-the-undo-fails) hold. The next undo must still satisfy `Undone`, `OperatorWins` and `OneAttempt`. |
+| `OneRevert` | The deadline undoes a trial by itself at most once, unless the operator sets a new duration. |
 
 `g` records what happened independently of the manager's trial record. An exclusion blocks **immediate** recovery for the rest of the transaction. It does not cancel a later stop's timed attempt. For example, after a timed success and a second breach, a replacing abort drops the deadline. The second stop still needs one.
 
 A refused save restores the original deadline for a stop that predates the trial. For a **new** stop, the restored interval decides what happens, also after an abort or a timeout. If the interval is unchanged, the countdown keeps running. If it changed, the full restored interval starts at rollback. Restoring no interval or `admin_down` cancels the trial countdown, even if an operator enabled the neighbor before the breach.
 
+### When the undo fails
+
+An abort or an expired deadline first stages the earlier settings. A static neighbor then takes them **before** they are saved, so it runs under them while the save is pending. An interface-only neighbor takes them after the save, and gets no new binding while they are staged. An operator command, a breach, a crash and the restart timer can all arrive at any point.
+
+| The undo fails | What happens |
+|---|---|
+| Before it is staged: the plan is rejected, or an advertisement condition cannot be installed | Nothing changed. The trial goes on. |
+| Once staged, before it reaches this neighbor | The same for this neighbor. A stop or a command since then stands, as it would without the undo. |
+| After it replaced this neighbor: the save is refused, or another neighbor's replacement fails | The trial's settings are put back, by the rules below. The trial goes on. |
+| The earlier settings cannot be put back, or it is unclear what was saved | The daemon exits and its next start restores the earlier settings. |
+| After the save: the journal's locator cannot be removed | The same. No stop is settled first. |
+
+After a failed undo that had replaced the neighbor:
+
+1. A neighbor that nothing happened to is as it was before the undo: running or not, with the same latch and the same deadline. That includes a countdown that the undo canceled to restore another interval or `admin_down`. Failing again and again does not postpone it (`RetryDue`).
+2. The last operator command during the undo stands. An enable holds even if the trial set `admin_down`.
+3. A countdown of the trial that ran out during the undo is spent. If it started the neighbor, the neighbor runs.
+4. A crash latch or a capacity block during the undo stays.
+5. A stop during the undo came from settings that never took effect. The trial's settings decide about it. If the trial's limit allows the count, the neighbor is started again. Otherwise it gets the trial's interval: the running countdown if the undo did not change the interval, a full one if it did, none if the trial has none or sets `admin_down`.
+6. Rule 5 starts no neighbor that an operator enabled or disabled during the trial, or that a prefix limit had already stopped, before the trial or in it. This is the rule for an undo that succeeds. Such a neighbor waits for the trial's interval. Without one it waits for an enable, even though the trial's limit allows its routes.
+7. A stop during the undo that is over by the time the undo fails is forgotten: the next breach is the trial's first. One that remains counts, so a breach after its timed restart is a second stop, which a retry does not release at once.
+8. The trial goes on with its history, and confirm, abort and the deadline work as before. A deadline that passes during an abort waits for the result. If it then undoes the trial itself and fails, only the operator can try again, confirm, set a new duration or restart the daemon.
+
+An enable after the undo has restored `admin_down` is a new command over that key, not one that the undo takes back. It stays if the undo succeeds, and a stop after it has a normal countdown.
+
+**One known fault.** An interface-only neighbor loses that last countdown. `settle_restored_timers` ends every countdown since the trial began on a port restored to `admin_down`, also that of a session since the undo. It takes an enable, a new session and a breach between the save and the end of the undo, and leaves the neighbor waiting for another enable. The model follows the code here (`PortDown`).
+
+Stopping the daemon at any point of a trial or of its undo ends the trial. The next start restores the earlier settings, without the latches, countdowns and operator commands of the old process. The [transaction model](../config-transaction/README.md) covers how it finds them.
+
 ### Can a transaction keep pushing the deadline back?
 
 Yes, if it cancels the countdown and is then aborted or times out. Undo starts the full restored interval again. With two ticks left, let one tick pass, replace the session without a timer and abort. The same stop now has two ticks left. Repeat before the second tick and the attempt never comes due.
 
-The recipe checks `ComesDue` separately on a static neighbor with that two-tick countdown. `Refusals` must pass: save compensation puts back the original deadline. `Aborts` must produce a cycle on the unmodified model. Both runs require each trial to make progress and the clock to keep ticking between trials. There are no new breaches, operator commands or other holds in these runs.
+The recipe checks `ComesDue` separately on a static neighbor with that two-tick countdown. `Refusals` must pass: save compensation puts back the original deadline. `Aborts` must produce a cycle on the unmodified model. `RetryDue` asks the same of one trial whose undo keeps failing, and must pass: every failure puts back the deadline. All three runs require progress and a clock that keeps ticking between trials or attempts. There are no new breaches, operator commands or other holds in these runs.
 
 ### Transaction bounds
 
@@ -187,11 +218,11 @@ One static or interface-only neighbor, initially running, configured down, disab
 
 `Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch, which the idle session of a neighbor that the trial disabled can also do. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
-The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, a matching receipt and a notice from the current or retiring primary. It omits dynamic admission, BFD, queues, path limits, journal recovery and an undo that fails (`cancel_trial_undo`), after which the trial goes on. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary. It omits neighbors that the trial adds or deletes, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
-The recipe checks all six invariants over 272,967 distinct states. It requires every action to run and each of the 33 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all eight invariants over 1,030,004 distinct states. It requires every action to run and each of the 52 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -217,6 +248,28 @@ The recipe checks all six invariants over 272,967 distinct states. It requires e
 | `forget-enable`, `forget-disable` | `OperatorWins` |
 | `keep-trial`: confirm clears the stop | `Confirmed` |
 
+These break an undo that fails, or the trial after it. The number is the rule above.
+
+| Faults | Rule | Invariant |
+|---|---|---|
+| `keep-undone-state`: a neighbor that the trial set `admin_down` keeps running | 1 | `Failed` |
+| `carry-back`: a countdown that the undo canceled is lost | 1 | `Failed` |
+| `settle-new-only`: a stop from before the undo is settled as if it were new | 1 | `Failed` |
+| `staged-enable`, `staged-disable`: the command is lost | 2 | `Failed` |
+| `stale`: an enable during the undo brings back the deadline of the stop that it ended | 2 | `Failed` |
+| `timer-ran`: the neighbor stops again, although its timer had started it | 3 | `Failed` |
+| `leave-new-stop`: a stop that the trial's limit allows stays | 5 | `Failed` |
+| `lift-over-limit`: a stop that the trial's limit does not allow is lifted | 5 | `Failed` |
+| `trial-interval`, `settle-new`: a stop keeps the restored interval, or gets none | 5 | `Failed` |
+| `lift-excluded`: a stop after an operator enable is lifted | 6 | `Failed` |
+| `forget-lifted`: a stop of the failed undo still counts, and a retry leaves the next one | 7 | `Undone` |
+| `forget-earlier`: the trial's own stop is forgotten, and a retry leaves it | 8 | `Undone` |
+| `overtake`: the deadline starts a second undo while an abort has replaced the neighbor | 8 | `Failed` |
+| `revert-twice`: the deadline tries again by itself | 8 | `OneRevert` |
+| `run-while-saving`: a countdown keeps running over a restored `admin_down` | | `OneAttempt` |
+| `bind-staged`: a new binding takes settings that are not saved | | `Failed` |
+| `boot-revert`: a start keeps the unconfirmed settings | | `Undone` |
+
 ### Transaction action map
 
 This hand-written map relates the model to Rust. TLC does not check the mapping or run the daemon.
@@ -231,6 +284,12 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | `LateNotice`, `RetireDisabled` | `MaxPrefixExceeded` after another stop, `finish_bound_peer_retirement` in `unnumbered.rs` |
 | `Tick`, `TimedSuccess`, `TimedFailure`, `TimedBlocked` | `MaxPrefixLatch.deadline`, `handle_due_max_prefix_restarts`, `restart_max_prefix_peers`, `forfeit_max_prefix_restart` |
 | `Unbind`, `Bind` | `HeldState`, `sync_interface_restart_policy` and the latch transfer in `unnumbered.rs` |
-| `Undo` | `finish_transaction_limits` after compensation or `remove_pending_after_rollback`; `begin_trial_undo`, `finish_limit_trial`, `restored_trial_peer` and `Breach::covered_by` in `src/peer_manager/lifecycle/transaction_limits.rs` |
-| `Restore`, `Reenables`, `SettleTimer` | `config_admin_enable`, `undo_keeps_disabled`, `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule`, `settle_restored_timers`, `MaxPrefixLatch::settle_deadline` |
+| `Stage` | `rollback_pending_locked`, `stage_transaction_config` with `FullRestore`, `begin_trial_undo` |
+| `Replace`, `Adopt` | `reconfigure_peer_classified` and `replace_max_prefix_restart` for a static neighbor; `CommitConfigSnapshotStage`, `sync_unnumbered_ports` for a port |
+| `Undo` | `finish_transaction_limits` after compensation or `remove_pending_after_rollback`; `finish_limit_trial`, `restored_trial_peer` and `Breach::covered_by` in `src/peer_manager/lifecycle/transaction_limits.rs` |
+| `Fail`, `Asked`, `Replay` | `rollback_static_and_snapshot`; `reconfigure_peer_classified` with the captured prior, `staged_operator_admin`, `replace_max_prefix_restart` |
+| `SettleFresh`, `MayLift`, `Continue` | `restore_transaction_config`, `cancel_trial_undo`, `settle_trial_limits`, `mark_pending_rollback_failed` |
+| `Rearm` | `reset_rollback_duration_locked` |
+| `Reboot` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`, after a stop or a fence |
+| `Enabled`, `Reenables`, `SettleTimer` | `config_admin_enable`, `undo_keeps_disabled`, `replace_max_prefix_restart`, `MaxPrefixLatch::reschedule`, `settle_restored_timers`, `MaxPrefixLatch::settle_deadline` |
 | `Resume`, `Again` | Return to the run loop, then the next `begin_limit_trial` checks `restart_owed` against the surviving deadline |

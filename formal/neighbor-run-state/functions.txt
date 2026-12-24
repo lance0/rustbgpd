@@ -10,6 +10,7 @@ src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation
 src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change
 src/peer_manager/bfd.rs BfdCoupling::releasable_holds
 src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch
+src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified
 src/peer_manager/lifecycle.rs PeerManager::replace_max_prefix_restart
 src/peer_manager/lifecycle.rs PeerManager::rearm_max_prefix_restart
 src/peer_manager/lifecycle.rs PeerManager::restore_max_prefix_latch
@@ -33,6 +34,8 @@ src/peer_manager/notifications.rs PeerManager::handle_session_task_exit
 src/peer_manager/policy.rs ChangedImport::still_owns
 src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit
 src/peer_manager/mod.rs PeerManager::rolling_back_import_of
+src/peer_manager/mod.rs PeerManager::restore_transaction_config
+src/peer_manager/mod.rs PeerManager::stage_transaction_config
 src/peer_manager/unnumbered.rs PeerManager::held_latches
 src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit
 src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy
