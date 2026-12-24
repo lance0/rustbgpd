@@ -1083,7 +1083,7 @@ impl RibManager {
     /// it began with only repairs left, or if it left the scan where it was.
     /// The member then keeps its place and the next intake slot, and the
     /// number of its pages in these turns is limited. A full writer ends the
-    /// turn uncounted.
+    /// turn uncounted, unless it filled on the last page that the turn allows.
     fn catch_up_initial_member(&mut self, peer: PeerId) {
         #[cfg(test)]
         super::slice_timing::record_work("initial_replay_catch_ups", 1);

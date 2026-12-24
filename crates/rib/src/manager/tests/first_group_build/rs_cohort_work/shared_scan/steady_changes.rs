@@ -443,11 +443,12 @@ fn catch_up_turns_after_a_release_keep_no_slot() {
 // A per-client-best group whose best paths are all kept from the client, so
 // each changed key also reads its other paths. With two of them, one turn has
 // room for all the repairs. With more, turns end unfinished: they borrow input
-// slots, and the last one hands the client to the one-turn resync.
+// slots, and the last one hands the client to the one-turn resync. That also
+// ends a client whose writer has room for just the eight pages of a turn.
 #[test]
 fn many_fallback_rows_take_several_catch_up_turns() {
     const KEYS: u16 = 4_096;
-    for (paths, unfinished) in [(2, false), (8, true), (32, true)] {
+    for (paths, room, unfinished) in [(2, 64, false), (8, 64, true), (32, 64, true), (4, 8, true)] {
         let (mut manager, tx, _) = fixture(0);
         super::super::super::pcb_work::seed_crowded_prefixes(&mut manager, KEYS, paths, 64_601);
         let founder = shaped_client(&mut manager, 200, 1 << 14, Some(RS_ASN), &V4, true);
@@ -457,7 +458,7 @@ fn many_fallback_rows_take_several_catch_up_turns() {
         manager.flush_poll_budget = std::time::Duration::MAX;
         tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
             .unwrap();
-        let rx = shaped_client(&mut manager, 1, 64, Some(RS_ASN), &V4, true);
+        let rx = shaped_client(&mut manager, 1, room, Some(RS_ASN), &V4, true);
         let mut joined = Joined {
             published: Published {
                 manager,

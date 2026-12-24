@@ -644,8 +644,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   left. The turn starts no page after 25 ms. If the member had only repairs
   left and still did not end, or its scan did not advance, it keeps its place
   and the next input slot. After 64 pages in such turns of one scan it takes the
-  one-turn resync (counted as `lag`). A turn that ends because the client's
-  writer is full does not count.
+  one-turn resync (counted as `lag`). A turn that the client's full writer
+  cuts short does not count. A turn that fills it with the last page it may
+  send does.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
