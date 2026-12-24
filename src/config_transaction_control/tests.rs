@@ -1508,8 +1508,8 @@ peer_group = "edge"
         .expect("target neighbor must exist")
         .clone();
 
-    let resolved =
-        resolve_static_neighbors(&candidate, &[touched]).expect("target neighbor must resolve");
+    let resolved = resolve_static_neighbors(&candidate, &[touched], TransactionConfigScope::Full)
+        .expect("target neighbor must resolve");
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].address.to_string(), "10.0.0.3");
@@ -2640,7 +2640,8 @@ peer_group = "{group}"
 fn resolved_static_peer_configs(toml: &str) -> Vec<PeerManagerNeighborConfig> {
     let config = Config::load_toml_with_diagnostics(toml, "peer reshape test config")
         .expect("test config must load");
-    resolve_static_neighbors(&config, &config.neighbors).expect("test config peers must resolve")
+    resolve_static_neighbors(&config, &config.neighbors, TransactionConfigScope::Full)
+        .expect("test config peers must resolve")
 }
 
 fn peer_session_reshape_plan() -> RuntimeConfigTransactionPlan {
@@ -4405,6 +4406,56 @@ async fn v3_publication_failure_without_authority_is_failed_precondition() {
         "expected FailedPrecondition, got: {error:?}"
     );
     std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// The file check comes before the publication, so a stop during the refusal
+/// cannot leave a journal that the changed files make a start refuse.
+#[tokio::test]
+async fn changed_sources_refuse_a_confirmed_apply_before_the_journal_exists() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = v3_external_fence_harness(RuntimeConfigTransactionStatus::Rejected);
+    let source = harness.locator.with_file_name("policy.rpol");
+    // A publication would fail with another error.
+    let pending_dir = harness.journal.parent().unwrap();
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refusal = || async {
+        let request = confirmed_dynamic_request(harness.current_toml.clone(), "changed", 60);
+        harness.controller.clone().apply(request).await.unwrap_err()
+    };
+    let edited = "policy p { term rest { reject } }\n";
+    let first = format!("{source:?} is the first file that differs");
+    for (text, expected) in [
+        (Some(edited), first.as_str()),
+        (Some("policy p { secret-text }\n"), "policy.rpol"),
+        (None, "policy.rpol"),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&source, text).unwrap(),
+            None => std::fs::remove_file(&source).unwrap(),
+        }
+        let error = refusal().await;
+        let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+            panic!("{text:?}: {error:?}");
+        };
+        assert!(
+            message.contains("a restart could not undo") && message.contains(expected),
+            "{text:?}: {message}"
+        );
+        assert!(!message.contains("secret-text"), "{message}");
+    }
+    // A check that hangs keeps its slot, so a retry starts no second one.
+    let hung = Arc::clone(&harness.controller.document_check)
+        .try_acquire_owned()
+        .unwrap();
+    let error = refusal().await;
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::Unavailable(message)
+            if message.contains("has not finished")),
+        "{error:?}"
+    );
+    drop(hung);
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]
@@ -7441,13 +7492,21 @@ fn session_reshape_targets_require_missing_interface_resolution() {
         diff.effective_neighbor_impact[0].kind,
         EffectiveNeighborImpactKind::SessionReshape
     );
-    let error = resolve_peer_session_reshape_targets(&previous, &candidate)
-        .err()
-        .expect("a replacement must resolve a fresh interface before mutation");
-    let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
-        panic!("unexpected reshape error: {error:?}");
-    };
-    assert!(reason.contains("rbgp-missing"), "{reason}");
+    let forward = TransactionConfigScope::Full;
+    for error in [
+        resolve_peer_session_reshape_targets(&previous, &candidate, forward).err(),
+        resolve_static_neighbors(&candidate, &candidate.neighbors, forward).err(),
+    ] {
+        let error = error.expect("a replacement must resolve a fresh interface before mutation");
+        let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
+            panic!("unexpected reshape error: {error:?}");
+        };
+        assert!(reason.contains("rbgp-missing"), "{reason}");
+    }
+    // An undo accepts what a start with that config accepts.
+    let undo = TransactionConfigScope::FullRestore;
+    assert!(resolve_peer_session_reshape_targets(&previous, &candidate, undo).is_ok());
+    assert!(resolve_static_neighbors(&candidate, &candidate.neighbors, undo).is_ok());
 }
 
 /// `fe80::5` on a missing interface (group `core`) and on `lo` (group
@@ -7494,9 +7553,12 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
         .collect::<Vec<_>>();
     assert_eq!(scoped, [(Some("lo"), PolicyAction::Deny)]);
 
-    let reshape =
-        resolve_peer_session_reshape_targets(&previous, &same_address_policy_config("permit", 180))
-            .unwrap();
+    let reshape = resolve_peer_session_reshape_targets(
+        &previous,
+        &same_address_policy_config("permit", 180),
+        TransactionConfigScope::Full,
+    )
+    .unwrap();
     let reshaped = reshape
         .static_targets
         .iter()
@@ -14228,7 +14290,7 @@ async fn confirmed_live_policy_faults_are_enumerated() {
         serde_json::from_value(baseline["interactions"].clone()).unwrap();
     assert_ne!(interactions.len(), 0);
     let actors: Vec<_> = interactions.iter().map(|(actor, _)| *actor).collect();
-    for index in 0..actors.len() {
+    let check = |index: usize| {
         // Whether a reply lost at this interaction leaves an effect
         // unconfirmed, learned from the dropped reply, which fails at once
         // where the missing one would wait. A reply that never arrives must
@@ -14259,7 +14321,15 @@ async fn confirmed_live_policy_faults_are_enumerated() {
                 assert_ne!(observed.get(index), interactions.get(index));
             }
         }
-    }
+    };
+    // A child that fences waits out its budget and grace in real time and
+    // uses almost no CPU, so the interactions run side by side.
+    std::thread::scope(|scope| {
+        for index in 0..actors.len() {
+            let check = &check;
+            scope.spawn(move || check(index));
+        }
+    });
 }
 
 /// Interface-only neighbors ride the families that stage the full candidate:

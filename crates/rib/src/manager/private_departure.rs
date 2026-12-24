@@ -5,7 +5,9 @@ mod readiness;
 mod tests;
 
 use readiness::PageReadiness;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map, hash_set};
+use std::collections::{
+    BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map, hash_map, hash_set,
+};
 
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::{Prefix, VpnRouteKey};
@@ -24,7 +26,7 @@ pub(super) struct PrivateTables(VecDeque<Table>, PageReadiness);
 enum Table {
     Outbound(Box<RetiringAdjRibOut>),
     Regroup(Box<RegroupMaps>),
-    Blocked(Option<hash_map::IntoIter<Prefix, HashSet<u32>>>),
+    Blocked(Option<btree_map::IntoIter<Prefix, HashSet<u32>>>),
     Pending(Option<hash_map::IntoIter<(Prefix, u32), Route>>),
     Rejections(PeerId, hash_set::IntoIter<ExactExportKey>),
     Group(Box<DepartingGroup>),
@@ -77,7 +79,7 @@ impl PrivateTables {
 
     pub(super) fn add_otc(
         &mut self,
-        blocked: Option<HashMap<Prefix, HashSet<u32>>>,
+        blocked: Option<BTreeMap<Prefix, HashSet<u32>>>,
         pending: Option<HashMap<(Prefix, u32), Route>>,
     ) {
         if let Some(map) = blocked {

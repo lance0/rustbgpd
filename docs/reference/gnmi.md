@@ -145,8 +145,9 @@ Transaction and validation behavior:
 - If either the running or generated candidate references external `.rpol`
   graphs or `[policy.datasets]` snapshots, a supported non-noop Set is rejected
   before mutation: those bytes are outside the transaction token and rollback
-  boundary. A true no-op remains a no-op. Deploy the TOML and external files
-  together and use SIGHUP. (The native transaction API's targeted pure-
+  boundary. A true no-op remains a no-op, but with the commit-confirmed extension
+  it returns `FAILED_PRECONDITION` if one of these files is not the accepted one.
+  Deploy the TOML and external files together and use SIGHUP. (The native transaction API's targeted pure-
   `[[fib_tables]]` exception is not a gNMI Set surface.)
 - unsupported config leaves, including `enabled`, `local-as`, auth, timers,
   transport, BFD, AFI-SAFI, policy, route-reflector/client,

@@ -119,6 +119,35 @@ for resync before answering a refresh, even when only its sibling family is
 held. Each must violate its named invariant with TLC exit 12. A timeout or a
 different error fails the check.
 
+## Replay in the RIB
+
+The [replay test](../../crates/rib/src/manager/tests/eor_sources/model_cases.rs)
+puts random histories of this model through the RIB. After each event it
+compares, for each family, whether selection is held, how many End-of-RIB
+markers the receiver's session got, and whose routes it has. It is an ordinary
+`cargo test` and needs no TLC.
+
+[cases.sh](cases.sh) writes the
+[histories](../../crates/rib/src/manager/tests/eor_sources/model_cases.txt):
+125 of 12 events for each of `roster`, `overlap` and `families`. After a change
+to the model, write that file again:
+
+```sh
+formal/eor-wait/cases.sh >crates/rib/src/manager/tests/eor_sources/model_cases.txt
+```
+
+`just check-eor-wait` fails while the file is not current. To replay others,
+such as 5000 per run with seed 7, set `EOR_WAIT_CASES` to the absolute path of
+a file from `formal/eor-wait/cases.sh 5000 12 7`.
+
+A difference means that the model or the RIB is wrong. The replay can't tell
+which, and it can't see a rule that is wrong in both. An invariant that does
+not take the daemon's rule for granted, such as `RoutesFirst`, has to find
+that. [EorCases](EorCases.tla) lets the RIB finish its work after each event,
+so an event during a paged release, a full writer or a refresh request is
+not covered. The `refresh`, `mutual`, `host` and `rule` runs are not replayed,
+and IPv6 unicast stands for FlowSpec.
+
 ## What this model assumes about others
 
 The model gives no evidence for these. If one is false, routes can be lost

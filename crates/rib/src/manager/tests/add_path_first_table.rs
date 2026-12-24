@@ -4,6 +4,8 @@
 //! about 25 ms are spent. These tests set that budget to zero, so that a poll
 //! is one step.
 
+mod limit_changes;
+
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
@@ -424,14 +426,26 @@ fn an_otc_block_ends_when_its_path_leaves() {
 /// The source and attributes of each path a client holds.
 type Rows = BTreeMap<(Prefix, u32), (PeerId, Arc<[PathAttribute]>)>;
 
+/// The paths of `rows` without their IDs, by prefix and source.
+fn paths(rows: &Rows) -> Vec<(Prefix, PeerId, Arc<[PathAttribute]>)> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
+        .collect();
+    paths.sort_by_key(|(prefix, source, _)| (*prefix, *source));
+    paths
+}
+
 /// A manager and one client of it.
 struct Rig {
     manager: RibManager,
     peer: PeerId,
     output: mpsc::Receiver<OutboundRouteUpdate>,
     rows: Rows,
-    /// End-of-RIB markers received, apart from those of refresh answers.
+    /// IPv4 End-of-RIB markers received, apart from those of refresh answers.
     markers: usize,
+    /// The same for IPv6.
+    ipv6_markers: usize,
     /// Answers to a route refresh received.
     answers: usize,
     /// Rows an operator's refresh has still to send again.
@@ -440,6 +454,8 @@ struct Rig {
     repeated: usize,
     policy: Option<PolicyChain>,
     families: Vec<(Afi, Safi)>,
+    /// The families with Add-Path.
+    add_path: Vec<(Afi, Safi)>,
 }
 
 const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
@@ -456,11 +472,13 @@ impl Rig {
             output: mpsc::channel(1).1,
             rows: BTreeMap::new(),
             markers: 0,
+            ipv6_markers: 0,
             answers: 0,
             unsent: HashSet::new(),
             repeated: 0,
             policy: None,
             families: vec![V4],
+            add_path: vec![V4],
         };
         rig.connect(1, limit);
         rig
@@ -533,17 +551,20 @@ impl Rig {
             session_id,
             export_policy,
             sendable_families,
+            add_path_send_families,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
         *session_id = session;
+        *add_path_send_families = add_path_limits(self.add_path.clone(), limit);
         export_policy.clone_from(&self.policy);
         sendable_families.clone_from(&self.families);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
         (self.answers, self.unsent) = (0, HashSet::new());
+        self.ipv6_markers = 0;
         self.read();
     }
 
@@ -569,14 +590,16 @@ impl Rig {
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
-                let unicast = |family: &&(Afi, Safi)| **family == V4;
-                let markers = update.end_of_rib.iter().filter(unicast).count();
-                let unsent = self.unsent.len();
-                assert!(
-                    markers == 0 || unsent == 0,
-                    "End-of-RIB before {unsent} rows of an outbound refresh"
-                );
-                self.markers += markers;
+                let of = |family| update.end_of_rib.iter().filter(|&f| *f == family).count();
+                let [ipv4, ipv6] = [of(V4), of(V6)];
+                let early = |(prefix, _): &&(Prefix, u32)| match prefix {
+                    Prefix::V4(_) => ipv4 != 0,
+                    Prefix::V6(_) => ipv6 != 0,
+                };
+                let unsent = self.unsent.iter().filter(early).count();
+                assert_eq!(unsent, 0, "End-of-RIB before rows of an outbound refresh");
+                self.markers += ipv4;
+                self.ipv6_markers += ipv6;
             }
         }
     }
@@ -612,26 +635,18 @@ impl Rig {
     /// The client got one End-of-RIB and holds what one turn would send it
     /// now, with the same denied paths on record. A path keeps the ID it was first sent with, so IDs can differ.
     fn assert_as_one_turn(&mut self, limit: u32) {
-        let held = |rows: &Rows| {
-            let mut held: Vec<_> = rows
-                .iter()
-                .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
-                .collect();
-            held.sort_by_key(|(prefix, source, _)| (*prefix, *source));
-            held
-        };
         assert_eq!(self.markers, 1, "one End-of-RIB");
         assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
-        let rows = held(&self.rows);
+        let rows = paths(&self.rows);
         let denied = records(&self.manager, self.peer, &[]).denied;
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
             peer: self.peer,
-            session_id: 1,
+            session_id: self.manager.outbound_session_ids[&self.peer],
         });
-        self.connect(9, limit);
+        self.connect(u64::MAX, limit);
         assert!(!self.open());
-        let one_turn = held(&self.rows);
+        let one_turn = paths(&self.rows);
         let one_turn_denied = records(&self.manager, self.peer, &[]).denied;
         assert!(denied == one_turn_denied, "denied paths on record");
         assert!(
@@ -957,6 +972,188 @@ fn a_new_prefix_limit_caps_a_paged_table() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// Apply a limit for one page, then remove it. A tight limit admits one
+/// more prefix; a loose one admits the whole page.
+fn limit_one_page(rig: &mut Rig, txn: u64, tight: bool) {
+    use super::local_route_export::install_prefix_limits;
+    let max = if tight {
+        rig.rows.len() / LIMIT as usize + 1
+    } else {
+        TABLE
+    };
+    install_prefix_limits(&mut rig.manager, txn, rig.peer, u32::try_from(max).unwrap());
+    rig.tick();
+    assert_eq!(rig.manager.outbound_blocking(rig.peer, V4.0), tight);
+    assert!(rig.open());
+    install_prefix_limits(&mut rig.manager, txn + 1, rig.peer, 0);
+}
+
+#[test]
+fn removing_a_mid_table_limit_does_not_duplicate_add_path_rows() {
+    for tight in [false, true] {
+        let mut rig = Rig::paged();
+        let start = candidate_paths_read();
+        limit_one_page(&mut rig, 1, tight);
+        for _ in 0..100 {
+            let before = candidate_paths_read();
+            rig.tick();
+            assert_eq!(rig.repeated, 0, "tight: {tight}");
+            assert!(
+                candidate_paths_read() - before <= REGISTRATION_PAGE_SIZE * usize::from(SOURCES)
+            );
+            if rig.markers != 0 {
+                break;
+            }
+        }
+        assert_eq!((rig.rows.len(), rig.markers), (TABLE * LIMIT as usize, 1));
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        if !tight {
+            assert!(candidate_paths_read() - start < TABLE * usize::from(SOURCES));
+        }
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+#[test]
+fn a_reinstalled_limit_does_not_repeat_the_table_after_the_marker() {
+    for prefixes in [TABLE, TABLE / 2] {
+        let mut rig = Rig::paged();
+        limit_one_page(&mut rig, 1, true);
+        let max = u32::try_from(prefixes).unwrap();
+        super::local_route_export::install_prefix_limits(&mut rig.manager, 3, rig.peer, max);
+        rig.finish();
+        assert_eq!(
+            (rig.rows.len(), rig.markers, rig.repeated),
+            (prefixes * LIMIT as usize, 1, 0)
+        );
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        assert_eq!(
+            rig.manager.outbound_blocking(rig.peer, V4.0),
+            prefixes < TABLE
+        );
+        assert_eq!(
+            rig.manager.outbound_prefix_limit_rows(rig.peer)[0].limit,
+            Some(max)
+        );
+    }
+}
+
+#[test]
+fn a_held_vpn_does_not_keep_the_unicast_recovery_open() {
+    const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+    let mut rig = Rig::hold(VPN, &[V4, VPN]);
+    rig.tick();
+    limit_one_page(&mut rig, 1, true);
+    rig.finish();
+    assert!(rig.manager.selection_deferred(VPN));
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_eq!(rig.repeated, 0);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_limit_repair_does_not_force_the_same_pages_twice() {
+    let mut rig = Rig::paged();
+    let requested = rig.rows.len();
+    rig.refresh();
+    rig.tick();
+    assert_eq!(rig.repeated, requested);
+    limit_one_page(&mut rig, 1, true);
+    rig.finish();
+    assert_eq!(rig.repeated, requested);
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_second_limit_during_recovery_keeps_the_first_table_paged() {
+    let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    // Reinstall before the next tick. Let the scan reach new prefixes.
+    super::local_route_export::install_prefix_limits(
+        &mut rig.manager,
+        3,
+        rig.peer,
+        u32::try_from(rig.rows.len() / LIMIT as usize + 1).unwrap(),
+    );
+    for _ in 0..10 {
+        rig.tick();
+        if rig.manager.outbound_blocking(rig.peer, V4.0) {
+            break;
+        }
+    }
+    assert!(rig.open() && rig.manager.outbound_blocking(rig.peer, V4.0));
+    super::local_route_export::install_prefix_limits(&mut rig.manager, 4, rig.peer, 0);
+    rig.finish();
+    assert_eq!(rig.repeated, 0);
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "prefix_limit", 2.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_removed_limit_follows_the_first_table_until_completion_or_abort() {
+    for abort in [false, true] {
+        let mut rig = Rig::paged();
+        limit_one_page(&mut rig, 1, true);
+        let spent = crate::OutboundCharge::new(
+            &rig.manager.outbound_credit_handle(rig.peer),
+            rig.manager.outbound_row_credit(),
+        );
+        let before = rig.rows.len();
+        rig.tick();
+        assert!(rig.open());
+        assert_eq!((rig.rows.len(), rig.markers), (before, 0));
+        drop(spent);
+        if abort {
+            fall_off_the_change_log(&mut rig);
+        }
+        rig.finish();
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        assert_eq!(rig.repeated, 0);
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+#[test]
+fn a_limit_rewind_past_the_restart_budget_hands_recovery_to_the_resync() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    let mut rig = Rig::paged();
+    for i in 0..MAX_REARMS {
+        rig.reload(&[usize::from(i)]);
+        rig.tick();
+    }
+    limit_one_page(&mut rig, 1, true);
+    assert!(!rig.open());
+    rig.finish();
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[
+            ("initial_replay", "already_dirty", f64::from(MAX_REARMS)),
+            ("initial_replay", "lag", 1.0),
+        ],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn reconnect_during_limit_recovery_gets_one_new_table() {
+    let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    rig.connect(2, LIMIT);
+    assert!(rig.open());
+    rig.finish();
+    assert_eq!(
+        (rig.rows.len(), rig.markers, rig.repeated),
+        (TABLE * LIMIT as usize, 1, 0)
+    );
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+}
+
 /// Inserts that keep moving the Loc-RIB's buckets start the scan's shard over.
 /// Once that spent the scan's budget the table goes out in one turn, and the
 /// clients behind it get theirs.
@@ -1044,7 +1241,13 @@ fn a_refresh_waits_for_the_paged_table() {
 /// Shutdown amid the table withdraws what left and sends no End-of-RIB.
 #[test]
 fn shutdown_amid_a_paged_table_withdraws_and_sends_no_marker() {
+    shutdown_amid_a_paged_table(Rig::paged());
     let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    shutdown_amid_a_paged_table(rig);
+}
+
+fn shutdown_amid_a_paged_table(mut rig: Rig) {
     let gone = (0..TABLE)
         .find(|&index| rig.rows.contains_key(&(Prefix::V4(prefix(index)), 1)))
         .unwrap();
@@ -1554,16 +1757,18 @@ impl Slots {
         others: &[(Afi, Safi)],
         vantage: Option<IpAddr>,
     ) -> Self {
-        Self::join_gated(manager, capacity, others, vantage, &[])
+        Self::join_with(manager, capacity, others, vantage, &[], None)
     }
 
-    /// The same, with the tables of `orf` waiting for the client's ORF.
-    fn join_gated(
+    /// The same, with the tables of `orf` waiting for the client's ORF, and
+    /// an export policy.
+    fn join_with(
         mut manager: RibManager,
         capacity: usize,
         others: &[(Afi, Safi)],
         vantage: Option<IpAddr>,
         orf: &[(Afi, Safi)],
+        policy: Option<PolicyChain>,
     ) -> Self {
         let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
         let (outbound_tx, output) = mpsc::channel(capacity);
@@ -1577,12 +1782,14 @@ impl Slots {
             sendable_families,
             orr_vantage,
             negotiated_orf_recv,
+            export_policy,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
         *negotiated_orf_recv = orf.to_vec();
+        *export_policy = policy;
         *sendable_families = [&[V4], others].concat();
         *orr_vantage = vantage;
         manager.handle_update(registration);
@@ -1816,6 +2023,142 @@ fn a_row_sent_between_the_unlock_and_its_resync_is_withdrawn() {
     assert_eq!(out.iter_prefix(&prefix).count(), 0, "it keeps the route");
 }
 
+/// A denied route can leave while the resync of the unlock waits for room.
+/// Its denial record leaves with it, so the next denial of the same path is
+/// reported again.
+#[test]
+fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    use super::super::outbound_owing::OwedFamily;
+    use super::orr::{ORR_FEED, feed_update};
+    use crate::orr::fixtures::{A, X, square_topology};
+
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    register_test_peer(&mut manager, peer_v4(ORR_FEED), 0);
+    manager.handle_update(feed_update(square_topology(ORR_FEED), vec![]));
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    // The first page records a denial of the family that is not unlocked.
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let first = Ipv4Prefix::new(Ipv4Addr::new(11, 0, 0, 0), 24);
+    let route = make_route(first, Ipv4Addr::new(10, 0, 0, 1));
+    manager.handle_update(test_routes_received(source, vec![route]));
+    drain_route_chunks(&mut manager);
+    let denied = ipv6_route(0).prefix;
+    let policy = Some(deny_prefixes_chain(&[Prefix::V4(first), denied]));
+    let mut client = Slots::join_with(manager, 2, &[], Some(vantage), &[], policy);
+    let peer = client.peer;
+    client.manager.resync_dirty_peers_bounded();
+    assert_eq!(client.output.len(), 2, "no room for the unlock's resync");
+    let denials = |manager: &RibManager| {
+        let denied = records(manager, peer, &[]).denied.into_iter();
+        denied.map(|row| row.0).collect::<Vec<_>>()
+    };
+    assert_eq!(denials(&client.manager), [Prefix::V4(first)]);
+    client.unlock_ipv6();
+    client.ipv6 = 0;
+    client.read();
+    client.ipv6 = 1;
+    let events = |manager: &RibManager| {
+        let events = manager.route_event_history.iter();
+        events
+            .filter(|event| {
+                event.event_type == crate::event::RouteEventType::PolicyFiltered
+                    && event.prefix == denied
+            })
+            .count()
+    };
+    let manager = &mut client.manager;
+    let routes = vec![ipv6_route(0), ipv6_route(1)];
+    manager.handle_update(test_routes_received(source, routes));
+    drain_route_chunks(manager);
+    assert_eq!(client.output.len(), 1, "the change goes out");
+    assert_eq!(denials(manager), [Prefix::V4(first), denied]);
+    assert_eq!(events(manager), 1);
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((denied, 0));
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+    assert!(manager.loc_rib.first_table_open(peer));
+    // The restart owes the row and the denial of IPv6 by key, not the denial
+    // of IPv4: the pages go over that family again.
+    assert!(manager.restart_first_table(peer, false));
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV4_UNICAST), 0);
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV6_UNICAST), 2);
+    client.finish(3, |_, _| {});
+    let manager = &mut client.manager;
+    assert_eq!(denials(manager), [Prefix::V4(first)]);
+    manager.handle_update(test_routes_received(source, vec![ipv6_route(0)]));
+    drain_route_chunks(manager);
+    assert_eq!(events(manager), 2, "the second denial is reported");
+}
+
+/// A path the client's role blocks can leave there too. A refresh has
+/// recorded its block meanwhile, and the next block is reported again.
+#[test]
+fn an_otc_block_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    const FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let announce = |manager: &mut RibManager| {
+        let mut route = ipv6_route(0);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::OnlyToCustomer(64_512));
+        });
+        manager.handle_update(test_routes_received(source, vec![route]));
+        drain_route_chunks(manager);
+    };
+    let blocks = |client: &mut Slots| {
+        let sent: Vec<_> = std::iter::from_fn(|| client.output.try_recv().ok()).collect();
+        let records = records(&client.manager, client.peer, &sent);
+        (records.otc_blocked.len(), records.otc_reported.len())
+    };
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    announce(&mut manager);
+    change_other(&mut manager, FLOWSPEC, 0);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer: peer_v4(Ipv4Addr::new(10, 0, 1, 1)),
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let mut client = Slots::join_with(manager, 4096, &[FLOWSPEC], None, &[V6], None);
+    let peer = client.peer;
+    client.unlock_ipv6();
+    assert_eq!(blocks(&mut client), (0, 0));
+    client
+        .manager
+        .handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 1,
+            afi: V6.0,
+            safi: V6.1,
+            queued: Arc::default(),
+        });
+    // The resync waits until the client has read the refresh's answer.
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((ipv6_route(0).prefix, 0));
+    client.manager.handle_update(update);
+    drain_route_chunks(&mut client.manager);
+    assert!(client.manager.dirty_peers.contains(&peer));
+    assert!(client.manager.loc_rib.first_table_open(peer));
+    assert_eq!(blocks(&mut client), (1, 1));
+    for _ in 0..20 {
+        client.manager.resync_dirty_peers_bounded();
+        assert_eq!(blocks(&mut client).1, 0);
+    }
+    assert!(client.manager.owing(peer).is_none());
+    assert!(!client.manager.dirty_peers.contains(&peer));
+    assert_eq!(blocks(&mut client), (0, 0));
+    announce(&mut client.manager);
+    assert_eq!(blocks(&mut client), (1, 1));
+}
+
 /// The join leaves a `FlowSpec` message in the queue, so the resync of the
 /// unlock waits. A refresh then opens the ORF gate of IPv6 and sends its whole
 /// table. The resync owes at most a page of those rows by key; with more, the
@@ -1849,7 +2192,7 @@ fn a_refresh_ahead_of_the_unlocks_resync_does_not_grow_its_keys() {
         manager.handle_update(test_routes_received(source, announced));
         drain_route_chunks(&mut manager);
         change_other(&mut manager, FLOWSPEC, 0);
-        let mut client = Slots::join_gated(manager, 4096, &[FLOWSPEC], None, &[V6]);
+        let mut client = Slots::join_with(manager, 4096, &[FLOWSPEC], None, &[V6], None);
         let peer = client.peer;
         assert!(client.manager.outbound_operation_live(peer));
         client.unlock_ipv6();

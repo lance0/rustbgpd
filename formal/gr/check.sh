@@ -29,8 +29,14 @@ reject eor-gauge GaugesMatch 's/ELSE IF Retaining(d) THEN d/ELSE IF Retaining(d)
 # or let the family start another one.
 reject llst-down StaleBounded 's/ended == IF s.up THEN {} ELSE due/ended == {}/'
 reject llst-renewed Released 's/!.cfg = Without(@, F)]/!.cfg = @]/'
+# A second session end before End-of-RIB deleted the paths still stale from
+# the first one, also in a family with a positive LLST.
+reject second-end ConsecutiveRestart \
+    's/^KeepGr(.*/KeepGr(retained, llgr, n) == IF n THEN retained ELSE {}/'
 
 # Made-up faults for the checks that no bug above reaches first.
+reject keep-without-llst ConsecutiveRestart \
+    's/^KeepGr(.*/KeepGr(retained, llgr, n) == retained/'
 reject sweep-fresh RefreshedKept 's/\[\] gr -> {"gr", "llgr"}/[] gr -> {"fresh", "gr", "llgr"}/'
 reject unpublished GaugesMatch 's/c == Publish(IF keep/c == (IF keep/'
 

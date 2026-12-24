@@ -944,7 +944,7 @@ impl RibManager {
                 !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
             }
             _ => false,
-        } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
+        } && (!dirty || self.resync_reconcile_refusal(peer, Live, None).is_ok());
         let mut cause = cause;
         if reconcilable
             && self
@@ -1091,10 +1091,12 @@ impl RibManager {
     /// table below the pacing threshold, a selection hold, an owed-row cap
     /// eviction (counted as `owed_row_cap`), a selection-held rebuild, or a
     /// replay that already counted the fallback that made the member dirty.
+    /// `destination` is the group a policy move is about to put `peer` in.
     fn resync_reconcile_refusal(
         &self,
         peer: PeerId,
         entry: ReconcileEntry,
+        destination: Option<usize>,
     ) -> Result<usize, Option<PacedFallbackCause>> {
         use PacedFallbackCause as Cause;
         let live = entry == ReconcileEntry::Live;
@@ -1151,6 +1153,12 @@ impl RibManager {
             return Err(None);
         }
         let cause = if !self.paced_session_shape(record)
+            // The session record can already have the policy of a move that
+            // has not run. The pages come from the group's table.
+            || self
+                .group_ribs
+                .get(&destination.unwrap_or(gid))
+                .is_some_and(|group| group.per_client_best && group.export_chain.is_some())
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1218,7 +1226,7 @@ impl RibManager {
         {
             return false;
         }
-        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) {
+        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean, None) {
             Ok(gid) => gid,
             Err(cause) => {
                 // A direct force bypasses the dirty tick's fallback accounting.
@@ -1291,7 +1299,7 @@ impl RibManager {
                 return Ok(());
             }
         }
-        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty)?;
+        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty, None)?;
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
@@ -1314,7 +1322,7 @@ impl RibManager {
         } else {
             ReconcileEntry::Dirty
         };
-        let Ok(source) = self.resync_reconcile_refusal(peer, entry) else {
+        let Ok(source) = self.resync_reconcile_refusal(peer, entry, Some(destination)) else {
             return false;
         };
         // Don't transfer an unfinished proof universe or another writer's
