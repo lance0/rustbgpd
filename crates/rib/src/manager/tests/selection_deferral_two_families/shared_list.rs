@@ -121,10 +121,23 @@ impl Rig {
     }
 
     fn read(&mut self) {
+        let records = &self.m.pending_group_admitted;
         for client in &mut self.clients {
             client.read();
+            // Its record, while it has one, is the table it was sent.
+            if let Some(record) = records.get(&client.id()) {
+                let mut sent = client.table.keys();
+                assert!(
+                    record.len() == client.table.len()
+                        && sent.all(|&(p, id)| record.contains(&ExactExportKey::Unicast(p, id))),
+                    "client {}: {} noted, {} sent",
+                    client.n,
+                    record.len(),
+                    client.table.len()
+                );
+            }
         }
-        assert_eq!(self.m.pending_group_admitted.keys_noted_twice(), 0);
+        assert_eq!(records.keys_noted_twice(), 0);
     }
 
     fn settle(&mut self) {

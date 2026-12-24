@@ -14,23 +14,14 @@ use super::{
     UnicastReleaseInventory,
 };
 use crate::PeerId;
+use crate::loc_rib::{REGISTRATION_PAGE_SIZE, registration_page_rows};
 use crate::manager::distribution::{ReleaseDistribution, ReleaseSelection};
 use crate::manager::outbound_owing::OwedFamily;
 use crate::manager::update_groups::admitted_recovery::{Key, SnapshotHandle};
 use crate::outbound_credit::CHUNK_ROWS;
 
-/// The prefixes one release page sends.
-#[cfg(not(test))]
-const fn release_page_rows() -> usize {
-    CHUNK_ROWS
-}
-
-/// A test with a small table can release it in many pages.
-#[cfg(test)]
-fn release_page_rows() -> usize {
-    CHUNK_ROWS.min(crate::loc_rib::TEST_PAGE_ROWS.get())
-}
-
+// A release page goes out in one chunk.
+const _: () = assert!(REGISTRATION_PAGE_SIZE <= CHUNK_ROWS);
 const INVENTORY_STEPS: usize = 256;
 const SELECTION_STEPS: usize = 1024;
 pub(in crate::manager) const PEERS_PER_STEP: usize = 32;
@@ -717,22 +708,16 @@ impl RibManager {
     /// list lacks is noted by each client itself: one behind the last page,
     /// or one past the room the list was given.
     fn extend_release_key_list(&mut self, afi: Afi, page: &HashSet<Prefix>) {
-        let list = &mut self.unicast_release.key_lists[usize::from(afi == Afi::Ipv6)];
-        let (Some(handle), Some(peers)) = (*list, &self.unicast_release.peers) else {
+        let Some(list) = self.unicast_release.key_lists[usize::from(afi == Afi::Ipv6)] else {
             return;
         };
         let mut keys: Vec<_> = page.iter().map(|&prefix| Key::Unicast(prefix, 0)).collect();
         keys.sort_unstable();
         #[cfg(test)]
         crate::manager::slice_timing::record_work("release_list_keys", keys.len());
-        let peers: Vec<_> = peers.iter().copied().collect();
-        if !self.pending_group_admitted.extend_initial_replay_universe(
-            handle,
-            keys.into_iter(),
-            &peers,
-        ) {
-            *list = None;
-        }
+        // Once its last client is gone, so is the list.
+        self.pending_group_admitted
+            .extend_initial_replay_universe(list, keys.into_iter());
     }
 
     fn enroll_release_peer(&mut self, peer: PeerId, family: (Afi, Safi)) {
@@ -861,7 +846,8 @@ impl RibManager {
 
     fn poll_unicast_walk(&mut self, afi: Afi, walk: &mut Walk) -> bool {
         if walk.distribution.is_none() {
-            let slots = release_page_rows() - walk.keys.len() - usize::from(walk.retry.is_some());
+            let slots =
+                registration_page_rows() - walk.keys.len() - usize::from(walk.retry.is_some());
             if slots > 0 && !walk.exhausted {
                 let (keys, exhausted) = self
                     .next_unicast_release_batch(&mut walk.inventory, slots.min(INVENTORY_STEPS));
@@ -875,7 +861,7 @@ impl RibManager {
             #[cfg(test)]
             let mut charged = 0;
             while budget > 0
-                && walk.covered.len() < release_page_rows()
+                && walk.covered.len() < registration_page_rows()
                 && let Some(&key) = walk.keys.front()
             {
                 let selection = walk
@@ -927,7 +913,7 @@ impl RibManager {
                     .overflowed_families
                     .contains(&(afi, Safi::Unicast));
             if flush_withdrawals
-                || walk.covered.len() == release_page_rows()
+                || walk.covered.len() == registration_page_rows()
                 || (!walk.covered.is_empty()
                     && walk.exhausted
                     && (walk.keys.is_empty() || walk.selection.is_some()))

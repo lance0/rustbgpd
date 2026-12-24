@@ -232,7 +232,6 @@ const SLOT_MISMATCH_BUDGET: usize = 4_096;
 struct Snapshot {
     handle: SnapshotHandle,
     references: usize,
-    parked_references: usize,
     keys: Keys,
     /// Unicast slab slot -> key position for `..vpn_base`, then open-addressed
     /// VPN key buckets: VPN rows have no slab slot to index. An initial
@@ -1278,7 +1277,6 @@ impl AdmittedRecovery {
         self.snapshots.push(Snapshot {
             handle,
             references: 0,
-            parked_references: 0,
             keys: owned,
             slot_positions,
             vpn_base: slot_count,
@@ -2334,10 +2332,6 @@ impl AdmittedRecovery {
         {
             return false;
         }
-        if let Some(h) = self.records[i].snapshot {
-            let s = self.snapshot_index(h).expect("referenced snapshot");
-            self.snapshots[s].parked_references += 1;
-        }
         self.records[i].state = State::Complete(Some(id));
         true
     }
@@ -2355,10 +2349,6 @@ impl AdmittedRecovery {
             || (i != 0 && self.records[i - 1].peer == peer)
         {
             return false;
-        }
-        if let Some(h) = self.records[i].snapshot {
-            let s = self.snapshot_index(h).expect("referenced snapshot");
-            self.snapshots[s].parked_references -= 1;
         }
         self.records[i].state = State::Complete(None);
         true
@@ -2853,7 +2843,6 @@ impl AdmittedRecovery {
         &mut self,
         handle: SnapshotHandle,
         keys: impl Iterator<Item = Key>,
-        enrolled: &[PeerId],
     ) -> bool {
         let Some(snapshot) = self
             .snapshot_index(handle)
@@ -2866,35 +2855,16 @@ impl AdmittedRecovery {
         // reconcile, admits keys into its overlay while the others still
         // walk. A universe key must be admitted by its mask bit alone, so a
         // key any such overlay holds stays out of the universe.
-        // Only a peer that enrolled with this universe references it.
-        let mut overlays: SmallVec<[usize; 0]> = enrolled
-            .iter()
-            .filter_map(|peer| self.index(*peer).ok())
-            .filter(|&index| {
-                let record = &self.records[index];
-                record.snapshot == Some(handle) && !record.keys.0.is_empty()
-            })
-            .collect();
-        if self.snapshots[snapshot].parked_references != 0 {
-            // Enrollment remembers the peer even after its writer changes.
-            // Keep the original sparse identities outside the growing pool.
-            overlays.extend(
-                enrolled
-                    .iter()
-                    .filter_map(|&peer| self.parked_index(peer))
-                    .filter(|&i| {
-                        let r = &self.records[i];
-                        r.snapshot == Some(handle) && !r.keys.0.is_empty()
-                    }),
-            );
-        }
-        // Search only the overlays with a key inside this page.
+        // A parked record is one of them. Search only the overlays with a key
+        // inside this page.
         let keys: Vec<_> = keys.collect();
         let (first, last) = (keys.iter().min(), keys.iter().max());
-        let overlays: Vec<_> = overlays
+        let overlays: Vec<_> = self
+            .records
             .iter()
-            .map(|&index| {
-                let held = &self.records[index].keys.0[..];
+            .filter(|record| record.snapshot == Some(handle))
+            .map(|record| {
+                let held = &record.keys.0[..];
                 let from = held.partition_point(|key| Some(key) < first);
                 let to = held.partition_point(|key| Some(key) <= last);
                 &held[from..to]
@@ -3048,16 +3018,12 @@ impl AdmittedRecovery {
         record.masked = 0;
         record.initial_replay = false;
         let snapshot = record.snapshot.take();
-        let parked = record.parked();
         self.used -= bytes;
         checkpoint(true);
         if let Some(handle) = snapshot
             && let Some(snapshot) = self.snapshot_index(handle)
         {
             self.snapshots[snapshot].references -= 1;
-            if parked {
-                self.snapshots[snapshot].parked_references -= 1;
-            }
             self.release_snapshot(handle, checkpoint);
         }
     }
@@ -3912,9 +3878,9 @@ mod tests {
                 .unwrap(),
             Some(universe)
         );
-        // Both writers share one enrolled PeerId. B must not cause A's
+        // Both writers share one PeerId. B must not cause A's
         // sparse admission to acquire an unset position in the shared pool.
-        assert!(ledger.extend_initial_replay_universe(universe, (0..2).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..2).map(slot_key)));
         ledger
             .apply_admitted(who, [slot_key(1)].into_iter(), [].into_iter())
             .unwrap();
@@ -4527,7 +4493,6 @@ mod tests {
             assert!(ledger.extend_initial_replay_universe(
                 universe,
                 (start..(start + 63).min(rows)).map(|n| key(u32::try_from(n).unwrap())),
-                &[who],
             ));
         }
         let prepared = ledger.get(&who).unwrap();
@@ -4578,7 +4543,7 @@ mod tests {
         let who = peer(1);
         ledger.insert_empty(who).unwrap();
         let universe = ledger.begin_initial_replay(who, 64, None).unwrap().unwrap();
-        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key)));
         // Even keys above the universe, admitted in order: one sorted run.
         for start in (0..sparse).step_by(PAGE as usize) {
             let page = (start..(start + PAGE).min(sparse)).map(|n| slot_key(1_000 + 2 * n));
@@ -4641,7 +4606,7 @@ mod tests {
         let who = peer(1);
         ledger.insert_empty(who).unwrap();
         let universe = ledger.begin_initial_replay(who, 64, None).unwrap().unwrap();
-        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key)));
         let Key::Unicast(prefix, 0) = slot_key(3) else {
             unreachable!()
         };
@@ -4675,7 +4640,7 @@ mod tests {
         assert_eq!(ledger.bytes() - seeded - first, rows as usize / 8);
         assert!(first - rows as usize / 8 >= rows as usize * size_of::<Key>());
         assert_eq!(ledger.snapshots.len(), 1);
-        assert!(ledger.extend_initial_replay_universe(universe, (0..rows).map(key), &[a, b]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..rows).map(key)));
 
         // The same keys with different outcomes, plus one outside the universe.
         let outside = key(rows + 7);
