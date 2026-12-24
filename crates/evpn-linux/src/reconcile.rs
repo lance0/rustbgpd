@@ -9302,7 +9302,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// exactly as observed. The expected target is the one this writer
     /// recorded, so a mismatched replacement is left untouched. Returns
     /// `true` when a lost reply must stop the FDB drain. `keep_refused` keeps
-    /// the record of a leg that the kernel refused to delete.
+    /// the record of a leg that is still there.
     async fn drain_repaired_self(
         &mut self,
         of: impl Fn(EvpnInstanceId) -> bool,
@@ -9352,7 +9352,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     ?vlan,
                     "repaired SELF drain failed; leaving kernel row"
                 );
-                if keep_refused && !matches!(e, DataplaneError::LinkNotFound { .. }) {
+                // Without a target the row went with its device, but a shared
+                // port that lost the mapping to this VNI still has it.
+                let gone = matches!(e, DataplaneError::LinkNotFound { .. })
+                    && !self.state.on_shared_vxlan.contains(&vni);
+                if keep_refused && !gone {
                     continue;
                 }
             }
