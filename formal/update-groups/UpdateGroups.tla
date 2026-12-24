@@ -103,6 +103,7 @@ Fresh(policy) == [
     eor |-> {},             \* families whose End-of-RIB is owed
     replay |-> "off",       \* "first" table, or "repair" of a dirty client, in pages
     todo |-> {},            \* prefixes that the pages still have to visit
+    fresh |-> {},           \* of these, sent by a release and unchanged since
     waits |-> {},           \* held families that a move or a resync passed over
     old |-> FALSE]          \* a shared move did, so the record must stay
 Down(policy) == [Fresh(policy) EXCEPT !.on = FALSE]
@@ -118,9 +119,10 @@ Want(S, c) == View(c, IF S.cl[c].home = "solo" THEN Rows(S.cl[c].policy, S.best)
 \* A group that starts now builds its table. A held family is not selected yet,
 \* so it is missing.
 Table(S, g) == IF Members(S, g) = {} THEN Only(Rows(g, S.best), Live(S)) ELSE S.tab[g]
-\* A record lasts until its client is owed nothing and no family is held.
+\* A record lasts until its client is owed nothing, no family is held and no
+\* End-of-RIB waits.
 Retire(S) == [S EXCEPT !.cl = [c \in Clients |->
-    IF Behind(@[c]) \/ @[c].replay # "off" \/ S.held # {} THEN @[c]
+    IF Behind(@[c]) \/ @[c].replay # "off" \/ S.held \cup S.late # {} THEN @[c]
     ELSE [@[c] EXCEPT !.proof = NoProof, !.base = NoBase, !.extras = {}, !.old = FALSE]]]
 \* A group ends with its last member, and forgets its withdrawals with the
 \* last member that is behind.
@@ -152,9 +154,13 @@ ToMember(S, c, t0, t1, lose) ==
                  THEN {p \in Prefixes : t0[p] # No /\ Src(t0[p]) # c /\ Src(t1[p]) = c} ELSE {}
         sent == IF Rule("record-before-change") THEN Keys(old) ELSE Keys(new)
         \* What a move or a resync passed over goes out later, as it is then.
-        m == Part(Diff(old, new), Prefixes \ k.waits)
+        part == Part(Diff(old, new), Prefixes \ k.waits)
+        \* Nothing is withdrawn that the record does not have.
+        m == IF k.proof.k = "keys" THEN [part EXCEPT !.wd = @ \cap k.proof.keys] ELSE part
+        changed == {p \in Prefixes : t0[p] # t1[p]}
     IN CASE k.replay # "off" ->
-              [cl |-> [k EXCEPT !.todo = @ \cup {p \in Prefixes : t0[p] # t1[p]}], net |-> n]
+              [cl |-> [k EXCEPT !.todo = @ \cup changed,
+                          !.fresh = IF Rule("change-is-sent") THEN @ \ changed ELSE @], net |-> n]
          [] k.replay = "off" /\ k.dirty ->
               [cl |-> [k EXCEPT !.extras = @ \cup flips], net |-> n]
          [] k.replay = "off" /\ ~k.dirty /\ Empty(m) -> [cl |-> k, net |-> n]
@@ -226,7 +232,8 @@ ChangeHeld(p, r) ==
     /\ Seen("ChangeHeld")
 
 \* What a member gets from the release of p: the change of its group's table, and
-\* the row that was left out when it joined. The pages send their own changes.
+\* the row that was left out when it joined. The pages send their own changes, but
+\* pass over a row that the release sent, unless it changes again.
 Freed(c, p, t0, t1, lose) ==
     LET k == s.cl[c]
         n == s.net[c]
@@ -237,19 +244,22 @@ Freed(c, p, t0, t1, lose) ==
         m == [ann |-> IF has /\ (pages \/ old[p] = new[p]) THEN Blank ELSE Only(new, {p}),
               wd |-> IF has /\ ~pages /\ new[p] = No THEN {p} ELSE {}, eor |-> {}]
         on == [k EXCEPT !.todo = IF pages THEN @ \cup {p} ELSE @]
-        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.waits = {}]
+        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.fresh = {}, !.waits = {}]
     IN IF k.dirty \/ p \in k.waits THEN [cl |-> k, net |-> n]
        ELSE IF k.proof.k = "lost" THEN [cl |-> behind, net |-> n]
        ELSE IF Empty(m) \/ (pages /\ ~Room(n)) THEN [cl |-> on, net |-> n]
        ELSE IF ~Room(n) THEN [cl |-> [behind EXCEPT !.proof = Record(k, Keys(old), lose)], net |-> n]
        ELSE IF ~Refused(k, m.ann, lose)
-       THEN [cl |-> [on EXCEPT !.proof = Sent(k, m)], net |-> Put(c, n, m, new, TRUE)]
+       THEN [cl |-> [on EXCEPT !.proof = Sent(k, m), !.fresh = IF pages THEN @ \cup {p} ELSE @],
+             net |-> Put(c, n, m, new, TRUE)]
        \* The record has no room for the row. If the pages or an earlier move
        \* need the record, it stays and the row waits for the resync.
        ELSE IF k.old \/ (pages /\ Rule("release-keeps-record")) THEN [cl |-> behind, net |-> n]
        ELSE [cl |-> [behind EXCEPT !.proof = Lost], net |-> Put(c, n, m, new, TRUE)]
 
 \* The last End-of-RIB that we wait for has come, or the timer has expired.
+\* The family's own End-of-RIB may come later: it goes out to a few clients at a
+\* time. In the model all of them wait.
 Release(p) ==
     /\ p \in s.held /\ ~s.move.on
     /\ \E lose \in Losses :
@@ -258,10 +268,17 @@ Release(p) ==
                                       ELSE [s.tab[g] EXCEPT ![p] = Export(g, p, best[p])]]
            to == [c \in Clients |-> IF ~s.cl[c].on THEN [cl |-> s.cl[c], net |-> s.net[c]]
                     ELSE Freed(c, p, s.tab[s.cl[c].home], table[s.cl[c].home], lose)]
-       IN s' = Tidy([s EXCEPT !.held = @ \ {p}, !.may = @ \ {p}, !.best = best, !.tab = table,
+       IN s' = Tidy([s EXCEPT !.held = @ \ {p}, !.may = @ \ {p}, !.best = best,
+                !.late = @ \cup (IF "late" \in Events THEN {p} ELSE {}), !.tab = table,
                 !.tomb = [g \in Groups |-> @[g] \cup (Keys(s.tab[g]) \ Keys(table[g]))],
                 !.cl = [c \in Clients |-> to[c].cl], !.net = [c \in Clients |-> to[c].net]])
     /\ Seen("Release")
+
+\* End-of-RIB of the family may go out now.
+MayEnd(p) ==
+    /\ p \in s.late
+    /\ s' = IF s.move.on THEN [s EXCEPT !.late = @ \ {p}] ELSE Tidy([s EXCEPT !.late = @ \ {p}])
+    /\ Seen("MayEnd")
 
 \* After the release: what a move or a resync passed over. The record says what
 \* has to be withdrawn.
@@ -279,7 +296,7 @@ Sweep(c, p) ==
 \* End-of-RIB of a released family follows its rows.
 Marker(c) ==
     LET k == s.cl[c]
-        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup k.waits)]
+        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup s.late \cup k.waits)]
     IN /\ k.on /\ ~k.dirty /\ k.replay = "off" /\ m.eor # {} /\ Room(s.net[c]) /\ ~s.move.on
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Want(s, c), TRUE), !.cl[c].eor = @ \ m.eor]
        /\ Seen("Marker")
@@ -311,10 +328,10 @@ Join(c) ==
     /\ LET k == Fresh(s.cl[c].policy)
            S == [s EXCEPT !.cl[c] = k, !.tab[k.home] = Table(s, k.home)]
            view == Want(S, c)
-           m == [Diff(Blank, Only(view, Live(s))) EXCEPT !.eor = Live(s)]
+           m == [Diff(Blank, Only(view, Live(s))) EXCEPT !.eor = Live(s) \ s.late]
            omits == Keys(view) \cap s.held # {}
        IN \/ /\ \E lose \in IF omits THEN Losses ELSE {FALSE} :
-                  s' = [S EXCEPT !.net[c] = Put(c, @, m, view, TRUE), !.cl[c].eor = s.held,
+                  s' = [S EXCEPT !.net[c] = Put(c, @, m, view, TRUE), !.cl[c].eor = s.held \cup s.late,
                           !.cl[c].proof = IF omits THEN Record(k, Keys(m.ann), lose) ELSE @]
              /\ Seen(IF s.held = {} THEN "Join" ELSE "JoinInHold")
           \/ /\ "pages" \in Events /\ Pages(s)
@@ -355,14 +372,16 @@ Resync(c) ==
                 \cup (IF group THEN {} ELSE Keys(k.own))
         rows == [ann |-> [p \in Prefixes |-> IF want[p] # same[p] THEN want[p] ELSE No],
                  wd |-> wd \ Keys(want), eor |-> {}]
-        m == [rows EXCEPT !.eor = IF Rule("empty-resync-marker") \/ ~Empty(rows) THEN k.eor ELSE {}]
+        m == [rows EXCEPT !.eor = IF Rule("empty-resync-marker") \/ ~Empty(rows) THEN k.eor \ s.late ELSE {}]
         part == Part(m, Live(s))
     IN /\ k.on /\ k.dirty /\ k.replay = "off" /\ ~s.move.on
        /\ k.proof.k # "lost" \/ Rule("resync-without-record")
        /\ \/ /\ s.held = {}
              /\ Empty(m) \/ Room(n)
              /\ s' = Tidy([s EXCEPT !.net[c] = Put(c, n, m, want, k.proof.k # "lost"),
-                              !.cl[c] = [Settle(k) EXCEPT !.own = IF group THEN Blank ELSE want]])
+                              !.cl[c] = [Settle(k) EXCEPT !.own = IF group THEN Blank ELSE want,
+                                  !.eor = k.eor \cap s.late,
+                                  !.proof = IF s.late = {} THEN @ ELSE Sent(k, m)]])
              /\ Seen(IF group THEN "Resync" ELSE "ResyncSolo")
           \/ /\ s.held # {} /\ known
              /\ Empty(part) \/ Room(n)
@@ -378,7 +397,7 @@ Resync(c) ==
 \* The same in pages, for a group member with a record of what it was sent.
 Repair(c) ==
     LET k == s.cl[c]
-    IN /\ "pages" \in Events /\ s.may = {}
+    IN /\ "pages" \in Events /\ s.may \cup s.late = {}
        /\ k.on /\ k.dirty /\ k.replay = "off" /\ ~s.move.on
        /\ k.home # "solo" /\ k.proof.k = "keys" /\ ~k.base.on
        /\ s' = [s EXCEPT !.cl[c].replay = "repair", !.cl[c].todo = Prefixes, !.cl[c].dirty = FALSE]
@@ -388,32 +407,32 @@ Repair(c) ==
 Page(c, p) ==
     LET k == s.cl[c]
         row == Want(s, c)[p]
-        m == [ann |-> Only(Want(s, c), {p}), eor |-> {},
+        m == [ann |-> Only(Want(s, c), {p} \ k.fresh), eor |-> {},
               wd |-> IF row = No /\ p \in k.proof.keys THEN {p} ELSE {}]
     IN /\ k.on /\ k.replay # "off" /\ p \in k.todo /\ ~s.move.on
        /\ Empty(m) \/ Room(s.net[c])
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Blank, TRUE),
-                    !.cl[c].todo = @ \ {p},
+                    !.cl[c].todo = @ \ {p}, !.cl[c].fresh = @ \ {p},
                     !.cl[c].proof = Sent(k, m)]
-       /\ Seen("Page")
+       /\ Seen(IF p \in k.fresh THEN "PageAfterRelease" ELSE "Page")
 
 \* The pages are done, and so is every change that arrived meanwhile.
 Finish(c) ==
     LET k == s.cl[c]
-        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ s.held]
+        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup s.late)]
     IN /\ k.on /\ k.replay # "off" /\ ~s.move.on
        /\ k.todo = {} \/ (k.eor # {} /\ ~Rule("marker-last") /\ k.todo # Prefixes)
        /\ Empty(m) \/ Room(s.net[c])
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Want(s, c), TRUE),
                     !.cl[c] = IF k.todo # {} THEN [k EXCEPT !.eor = @ \ m.eor]
-                              ELSE IF s.held = {} THEN Settle(k)
+                              ELSE IF s.held \cup s.late = {} THEN Settle(k)
                               ELSE [k EXCEPT !.replay = "off", !.eor = @ \ m.eor]]
        /\ Seen("Finish")
 
 \* The pages cannot go on. A normal resync takes over, with the same record.
 GiveUp(c) ==
     /\ s.cl[c].on /\ s.cl[c].replay # "off" /\ ~s.move.on
-    /\ s' = [s EXCEPT !.cl[c].replay = "off", !.cl[c].todo = {}, !.cl[c].dirty = TRUE]
+    /\ s' = [s EXCEPT !.cl[c].replay = "off", !.cl[c].todo = {}, !.cl[c].fresh = {}, !.cl[c].dirty = TRUE]
     /\ Seen("GiveUp")
 
 \* ---- One client moves alone ----
@@ -439,7 +458,7 @@ Move(c, policy, home, lose) ==
                     \cup (IF ~solo /\ behind /\ Rule("carry-withdrawals") THEN s.tomb[k.home] ELSE {})
                     \cup (IF actual THEN {} ELSE Keys(base))
         next == [k EXCEPT
-            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.waits = {},
+            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.fresh = {}, !.waits = {},
             !.extras = extras,
             !.proof = IF home = "solo" /\ ~late THEN NoProof ELSE proof,
             !.base = IF actual /\ home # "solo" THEN [on |-> TRUE, rows |-> base] ELSE NoBase,
@@ -461,11 +480,11 @@ MoveAlone(c) ==
 \* against the table of its new group. The record of what it was sent stays.
 Redirect(c, to) ==
     LET k == s.cl[c]
-    IN /\ k.on /\ ~s.move.on /\ s.may = {} /\ to # k.policy /\ k.home = k.policy /\ Members(s, to) # {}
+    IN /\ k.on /\ ~s.move.on /\ s.may \cup s.late = {} /\ to # k.policy /\ k.home = k.policy /\ Members(s, to) # {}
        /\ k.dirty \/ k.replay # "off"
        /\ k.proof.k = "keys" /\ ~k.base.on
        /\ s' = Tidy([s EXCEPT !.cl[c] = [k EXCEPT !.policy = to, !.home = to, !.dirty = FALSE,
-                                        !.replay = "repair", !.todo = Prefixes]])
+                                        !.replay = "repair", !.todo = Prefixes, !.fresh = {}]])
        /\ Seen("Redirect")
 
 \* ---- Members of one group move together ----
@@ -473,14 +492,20 @@ Redirect(c, to) ==
 \* The part of a shared message that concerns one client.
 For(c, m, old) == [ann |-> IF Rule("skip-source") THEN View(c, m.ann) ELSE m.ann, wd |-> m.wd \cap Keys(View(c, old)), eor |-> {}]
 
+\* A shared move does not add its rows to a record that is still in use after the
+\* release, until the client gets its End-of-RIB.
+InUse(c) == /\ s.late # {} /\ s.held \cup s.cl[c].waits = {} /\ s.cl[c].proof.k = "keys"
+            /\ Rule("record-in-use-moves-alone")
+
 \* At once. Clients that are behind, or have no room, are resynced later. A held
 \* family waits, which needs a record of what the client was sent. If the new
 \* table has a row to hold back, a client without a record gets one first, from
 \* the old table, or moves alone. `tight`: there is no room for that record, or
-\* for the held withdrawals of a client whose record cannot grow.
+\* for the held withdrawals of a client whose record cannot grow. A client
+\* whose record is still in use after the release moves alone.
 MoveTogether(who, from, to) ==
     /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on
-    /\ \A c \in who : s.cl[c].replay = "off"
+    /\ \A c \in who : s.cl[c].replay = "off" /\ ~InUse(c)
     /\ \E lose \in Losses, tight \in IF s.held = {} THEN {FALSE} ELSE Losses :
        LET old == s.tab[from]
            new == Table(s, to)
@@ -527,7 +552,7 @@ MoveTogether(who, from, to) ==
 Needs(c, old, m) == {p \in Keys(View(c, m.ann)) : Wire(c, old[p]) # Wire(c, m.ann[p])}
 Prepare(who, from, to) ==
     /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on /\ s.held = {}
-    /\ \A c \in who : s.cl[c] = Fresh(from)
+    /\ \A c \in who : ~InUse(c) /\ [s.cl[c] EXCEPT !.proof = IF s.late = {} THEN @ ELSE NoProof] = Fresh(from)
     /\ LET m == Diff(s.tab[from], Table(s, to))
            first == CHOOSE c \in who : TRUE
        IN s' = [s EXCEPT !.move = [on |-> TRUE, who |-> who, from |-> from, to |-> to,
@@ -548,7 +573,8 @@ Commit(who) ==
     /\ \E lose \in Losses :
         s' = Resume([s EXCEPT
             !.tab[s.move.to] = s.move.rows,
-            !.cl = [c \in Clients |-> IF c \in who THEN Fresh(s.move.to) ELSE @[c]],
+            !.cl = [c \in Clients |-> IF c \in who THEN [@[c] EXCEPT !.policy = s.move.to, !.home = s.move.to]
+                                      ELSE @[c]],
             !.net = [c \in Clients |-> IF c \in who
                 THEN Put(c, @[c], shared(c), View(c, s.move.rows), TRUE)
                 ELSE @[c]]], lose)
@@ -565,6 +591,7 @@ Refuse ==
 Steady(best, policy, may) == [best |-> best, move |-> NoMove,
     may |-> may,        \* families that may still be held, or are
     held |-> {},        \* families whose routes are not selected yet
+    late |-> {},        \* released families whose End-of-RIB waits
     next |-> best,      \* what selection would choose now
     tomb |-> [g \in Groups |-> {}],
     tab |-> [g \in Groups |-> IF g = "g" /\ Start # {} THEN Rows(g, best) ELSE Blank],
@@ -583,7 +610,7 @@ Protocol ==
     \/ \E c \in Clients : Drain(c)
     \/ \E p \in Prefixes : Depart(p)
     \/ \E c \in Clients : Resync(c) \/ Repair(c) \/ Finish(c) \/ \E p \in Prefixes : Page(c, p)
-    \/ \E p \in Prefixes : Release(p) \/ \E c \in Clients : Sweep(c, p)
+    \/ \E p \in Prefixes : Release(p) \/ MayEnd(p) \/ \E c \in Clients : Sweep(c, p)
     \/ \E c \in Clients : Marker(c)
     \/ \E who \in SUBSET Clients : Commit(who)
     \/ Refuse
@@ -622,7 +649,8 @@ TableIsCurrent == ~s.move.on => \A g \in Groups : Members(s, g) # {} =>
         IF p \in s.held THEN s.tab[g][p] \in {No, row} ELSE s.tab[g][p] = row /\ s.next[p] = s.best[p]
 \* No route and no End-of-RIB of a held family is sent before the release.
 NothingBeforeRelease == [][\A c \in Clients : LET q == s'.net[c].q IN
-    Len(q) > Len(s.net[c].q) => (Keys(q[Len(q)].ann) \cup q[Len(q)].eor) \cap s'.held = {}]_vars
+    Len(q) > Len(s.net[c].q) => /\ (Keys(q[Len(q)].ann) \cup q[Len(q)].eor) \cap s'.held = {}
+                                  /\ q[Len(q)].eor \cap s'.late = {}]_vars
 NoOwnRoute == \A c \in Clients : "own" \notin s.net[c].wrong /\ \A p \in Prefixes : Src(s.net[c].has[p]) # c
 \* The RIB withdraws only what the client was sent, if it has a record of that.
 WithdrawsWhatWasSent == \A c \in Clients : "unknown" \notin s.net[c].wrong
@@ -633,7 +661,7 @@ OneEndOfRib == \A c \in Clients :
         sent <= 1 /\ (Quiet(c) /\ p \notin s.cl[c].eor => sent = 1)
 \* As long as something is owed or unread, some step can go on.
 Settled ==
-    /\ ~s.move.on /\ s.held = {}
+    /\ ~s.move.on /\ s.held \cup s.late = {}
     /\ \A p \in Prefixes : Src(s.best[p]) \in Clients => s.cl[s.best[p]].on
     /\ \A c \in Clients : s.cl[c].on =>
         Quiet(c) /\ s.cl[c].waits = {} /\ s.cl[c].eor = {} /\ s.net[c].q = <<>>
@@ -648,7 +676,7 @@ Work(S) ==
                     + 2 * Cardinality(k(c).waits) + 2 * Cardinality(k(c).eor)
                     + (IF k(c).dirty THEN 10 ELSE 0) + (IF k(c).replay # "off" THEN 2 ELSE 0)
                     + (IF k(c).proof.k = "lost" THEN 0 ELSE 1)]
-    IN Sum(one, Clients) + (IF S.move.on THEN 100 ELSE 0) + 100 * Cardinality(S.held)
+    IN Sum(one, Clients) + (IF S.move.on THEN 100 ELSE 0) + 100 * Cardinality(S.held) + 50 * Cardinality(S.held \cup S.late)
         + 100 * Cardinality({p \in Prefixes : Src(S.best[p]) \in Clients /\ ~S.cl[S.best[p]].on})
 WorkEnds == [][left' = left => Work(s') < Work(s)]_vars
 =============================================================================

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M39b manual smoke — RFC 8365 §5.1.2.1 auto-derived Route Targets,
+# M39b interop test — RFC 8365 §5.1.2.1 auto-derived Route Targets,
 # cross-vendor against FRR. The over-the-wire proof for the
 # `auto_derive_route_target` config: rustbgpd PE1 and FRR PE2 each
 # DERIVE their import/export RT (no explicit RT on either side), and
@@ -17,9 +17,9 @@
 #      vrf1's kernel table — the derived RT matched on rustbgpd's
 #      import side too (FRR → rustbgpd direction).
 #
-# This is a manual / protected-runner smoke (kernel `vrf` module +
-# CAP_NET_ADMIN), modeled on M39 and reusing its kernel topology and
-# start scripts. It does not run on the hosted CI runner.
+# Requires the kernel `vrf` module and CAP_NET_ADMIN; the hosted
+# kernel-dataplane workflow provisions it on ubuntu-latest, modeled on
+# M39 and reusing its kernel topology and start scripts.
 #
 # Prerequisites:
 #   - containerlab deploy -t tests/interop/m39b-evpn-auto-rt-frr.clab.yml

@@ -346,6 +346,57 @@ impl AspaContexts {
     }
 }
 
+// A replay can skip selection only if receive time and the ordinary GR
+// flag are the only changes. Exhaustive patterns force a decision for new
+// fields, including those used by validation, reflection and forwarding.
+macro_rules! gr_replay {
+    ($ty:ident, $($field:ident),+) => {
+        impl $ty {
+            pub(crate) fn gr_refreshed_by(&self, new: &Self) -> bool {
+                let Self { is_stale, is_llgr_stale, received_at: _, peer,
+                    origin_type, peer_router_id, attributes, $($field),+ } = self;
+                *is_stale && !*is_llgr_stale && !new.is_stale && !new.is_llgr_stale
+                    && *peer == new.peer && *origin_type == new.origin_type
+                    && *peer_router_id == new.peer_router_id && *attributes == new.attributes
+                    $(&& *$field == new.$field)+
+            }
+        }
+    };
+}
+
+gr_replay!(
+    Route,
+    prefix,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope,
+    validation_state,
+    aspa_state,
+    received_as_path,
+    aspa_context
+);
+gr_replay!(FlowSpecRoute, rule, afi, rd, path_id, received_as_path);
+gr_replay!(EvpnRibRoute, route, next_hop, link_local_next_hop);
+gr_replay!(
+    VpnRibRoute,
+    nlri,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope
+);
+gr_replay!(
+    LabeledRibRoute,
+    nlri,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope
+);
+gr_replay!(BgpLsRibRoute, family, nlri, path_id, next_hop);
+gr_replay!(RtcRibRoute, nlri, path_id, next_hop);
+
 /// A single route stored in the Adj-RIB-In.
 #[derive(Debug, Clone)]
 pub struct Route {
@@ -1310,7 +1361,8 @@ impl FlowSpecRoute {
     }
 
     /// Whether a peer that holds `self` would be sent the same UPDATE for
-    /// `other`. Everything but the receive time counts: the session builds
+    /// `other`. Ordinary GR status and receive-only fields don't change
+    /// the UPDATE. The session builds
     /// the reflection attributes (`ORIGINATOR_ID`) from `origin_type` and
     /// `peer_router_id`, not from `attributes` alone. The destructuring makes
     /// a new field a decision here instead of an omission.
@@ -1324,7 +1376,7 @@ impl FlowSpecRoute {
             received_at: _,
             origin_type,
             peer_router_id,
-            is_stale,
+            is_stale: _,
             is_llgr_stale,
             path_id,
             received_as_path: _,
@@ -1333,7 +1385,6 @@ impl FlowSpecRoute {
             && *path_id == other.path_id
             && *origin_type == other.origin_type
             && *peer_router_id == other.peer_router_id
-            && *is_stale == other.is_stale
             && *is_llgr_stale == other.is_llgr_stale
             && *afi == other.afi
             && *rd == other.rd
@@ -2008,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn flowspec_same_advertisement_ignores_the_received_path() {
+    fn flowspec_same_advertisement_ignores_the_received_path_and_ordinary_restart() {
         let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::new(198, 51, 100, 1));
         let mut with_received = route.clone();
         with_received.received_as_path = Some(Arc::new(Some(rustbgpd_wire::AsPath {
@@ -2018,6 +2069,11 @@ mod tests {
             with_received.same_advertisement(&route),
             "receive-only provenance is not part of the advertised UPDATE"
         );
+        with_received.is_stale = true;
+        assert!(with_received.same_advertisement(&route), "ordinary restart");
+        with_received.is_llgr_stale = true;
+        assert!(!with_received.same_advertisement(&route), "long-lived");
+        with_received.is_llgr_stale = false;
         route.attributes = AttrSet::new(vec![PathAttribute::AsPath(rustbgpd_wire::AsPath {
             segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
         })]);

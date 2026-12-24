@@ -1240,12 +1240,10 @@ fn labeled_peer_down_during_refresh_clears_stale_state() {
 
 // --- Graceful restart (RFC 4724) ---
 
-/// A peer entering GR with (IPv4, `LabeledUnicast`) in its capability keeps
-/// its labeled routes as stale. Staleness demotes the tiebreak rank, so a
-/// fresh route from another peer takes over; with every candidate stale the
-/// normal tiebreak re-applies and the key stays reflected.
+/// RFC 9494 §4.2: ordinary GR preserves the higher preference even
+/// while another source still has a fresh route.
 #[tokio::test]
-async fn labeled_gr_marks_stale_and_demotes_routes() {
+async fn labeled_gr_marks_stale_without_demotion() {
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let handle = tokio::spawn(manager.run());
@@ -1301,10 +1299,10 @@ async fn labeled_gr_marks_stale_and_demotes_routes() {
     let after_winner_gr = query_labeled_routes(&tx).await;
     assert_eq!(after_winner_gr.len(), 1);
     assert_eq!(
-        after_winner_gr[0].peer, alternate_peer,
-        "stale demotion must hand the Loc-RIB to the fresh alternate route"
+        after_winner_gr[0].peer, best_peer,
+        "the preferred route keeps its normal rank"
     );
-    assert!(!after_winner_gr[0].is_stale);
+    assert!(after_winner_gr[0].is_stale);
 
     tx.send(RibUpdate::PeerGracefulRestart {
         session_id: 0,
@@ -1328,7 +1326,7 @@ async fn labeled_gr_marks_stale_and_demotes_routes() {
     );
     assert_eq!(
         after_last_gr[0].peer, best_peer,
-        "with both candidates stale the normal tiebreak (higher LOCAL_PREF) re-applies"
+        "higher LOCAL_PREF still wins when both candidates are stale"
     );
     assert!(after_last_gr[0].is_stale);
 

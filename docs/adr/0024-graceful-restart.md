@@ -1,5 +1,13 @@
 # ADR-0024: Graceful Restart — Receiving Speaker / Helper Mode (RFC 4724)
 
+> **Current behavior (2026-12-24):** The stale-route demotion below, and the
+> GR-stale tier in ADR-0042, are historical. rustbgpd keeps ordinary GR-stale
+> routes at their normal best-path rank, including ECMP and EVPN Type 2
+> sticky selection; only LLGR-stale routes and routes carrying `LLGR_STALE`
+> are least preferred. See the [RFC notes](../reference/rfc-notes.md) and
+> [Graceful Restart configuration](../reference/configuration.md#graceful-restart-rfc-4724).
+> The retention, timers and End-of-RIB procedures below still apply.
+
 **Status:** Accepted (superseded in part by ADR-0040 for restarting-speaker mode)
 **Date:** 2026-03-01
 

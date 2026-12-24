@@ -51,8 +51,10 @@ the recipe is the config + runbook it enables:
 These run on every lab-relevant pull request (documentation-only, standalone
 fuzz-only, and release/package-only pull requests skip them) via
 [`.github/workflows/interop.yml`](../.github/workflows/interop.yml); each job
-id names its milestone, and some jobs run several receipts (`m85` also runs
-M93 and M95; `m26_m27_m28_m59_m91` runs five). Full procedures:
+id names its milestone, and several jobs run multiple receipts (`m85` also
+runs M93 and M95; `m26_m27_m28_m59_m91` runs five; the FRR bundles
+`m1_m13_m14_m15_m80`, `m25_m29_m34_m35_m57`, `m35b_m35c_m41_m45_m64`, and
+`m55_m114_m115_m116` run four or five). Full procedures:
 [`INTEROP.md`](interop.md).
 
 Peer stacks below describe the current CI configuration. The 2026-10-05
@@ -346,6 +348,7 @@ artifacts under [`artifacts/soak/`](artifacts/soak). Harnesses live in
 | [`kernel-dataplane.yml`](../.github/workflows/kernel-dataplane.yml) | lab-relevant PR / non-documentation push / manual dispatch | Privileged EVPN/FIB/BFD/TCP-AO dataplane receipts + netns selectors |
 | [`fuzz.yml`](../.github/workflows/fuzz.yml) | nightly 04:00 UTC + manual dispatch | The sole scheduled 33-target campaign (66 minutes of target time inside its 90-minute bound): all 13 wire targets have tracked seeds; `main` runs restore only a staged, manifest-validated corpus within 20,000 files / 16 MiB, fall back explicitly to tracked seeds on miss or service outage, and seal a fresh bounded bundle after success |
 | [`clusterfuzzlite.yml`](../.github/workflows/clusterfuzzlite.yml) | manual dispatch | On-demand official ClusterFuzzLite address-sanitized code-change fuzzing for the exact 33-target inventory; not a PR or scheduled gate |
+| [`formal-models.yml`](../.github/workflows/formal-models.yml) | Mondays 03:23 UTC + manual dispatch | Every check under [`formal/`](../formal): the TLA+ models with their seeded faults, the Lean proofs and Kani harnesses, and the replays through the Rust code. It also fails while a function that a model describes differs from the one last reviewed |
 | [`audit.yml`](../.github/workflows/audit.yml) | daily 06:00 UTC | `cargo audit` / dependency advisories |
 
 ClusterFuzzLite's PR commissioning run

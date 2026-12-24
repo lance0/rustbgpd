@@ -539,7 +539,7 @@ wait_rustbgpd_vpn_inventory() {
 # path per NLRI only) and the blue /96 is dual-originated by the PE and the
 # client (and the red /96 by the client's CLI widen) — a PE-attributed row
 # legitimately flips to the client's fresh copy the moment the PE's goes
-# stale (stale rank demotion). The PE's staleness lifecycle is therefore
+# LLGR-stale (stale rank demotion). The PE's staleness lifecycle is therefore
 # pinned on the import-only RT 65001:222 /96 that ONLY the PE originates.
 pe_rtc_row_count() {
     local shape=${1:-any} rt=${2:-}

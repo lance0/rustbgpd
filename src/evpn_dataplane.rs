@@ -1954,9 +1954,7 @@ fn project_one(
     }
 
     let (sticky, mobility_sequence) = extract_mac_mobility(&route.attributes);
-    // Match Loc-RIB freshness-before-sticky ordering (`evpn_stale_rank`): a
-    // GR-stale, LLGR-stale, or received-LLGR_STALE route must not beat a fresh
-    // route across RDs by virtue of its sticky bit.
+    // As in the Loc-RIB, only LLGR strips sticky preference during GR.
     let sticky = sticky && rustbgpd_rib::evpn_stale_rank(route) == 0;
     Some(ProjectedEvpnRoute {
         rd: macip.rd,
@@ -6778,7 +6776,7 @@ mod tests {
         }
     }
 
-    fn assert_fresh_non_sticky_beats_stale_sticky(form: &str, stale_sticky: EvpnRibRoute) {
+    fn assert_sticky_order(form: &str, stale_sticky: EvpnRibRoute, sticky_wins: bool) {
         let mut inst = local_instance(100, None);
         inst.local_vtep_ip = ipa("10.0.0.2");
         let mut instances = EvpnInstanceTable::new();
@@ -6808,19 +6806,23 @@ mod tests {
                 .expect("remote FDB entry must be programmed");
             assert_eq!(
                 entry.remote_vtep_ip,
-                ipa("10.0.0.3"),
-                "{form} ({order}): fresh non-sticky seq 1 must beat stale sticky seq 0"
+                ipa(if sticky_wins { "10.0.0.1" } else { "10.0.0.3" }),
+                "{form} ({order})"
             );
-            assert_eq!(entry.mobility_sequence, Some(1), "{form} ({order})");
+            assert_eq!(
+                entry.mobility_sequence,
+                Some(u32::from(!sticky_wins)),
+                "{form} ({order})"
+            );
         }
     }
 
     #[test]
-    fn fresh_non_sticky_beats_gr_stale_sticky_in_both_orders() {
+    fn gr_stale_sticky_beats_fresh_non_sticky_in_both_orders() {
         let mut gr_stale =
             evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(0));
         gr_stale.is_stale = true;
-        assert_fresh_non_sticky_beats_stale_sticky("gr_stale", gr_stale);
+        assert_sticky_order("gr_stale", gr_stale, true);
     }
 
     #[test]
@@ -6828,7 +6830,7 @@ mod tests {
         let mut llgr_stale =
             evpn_macip_route_rd_mobility(100, rd(1, 100), 0xaa, "10.0.0.1", true, Some(0));
         llgr_stale.is_llgr_stale = true;
-        assert_fresh_non_sticky_beats_stale_sticky("llgr_stale", llgr_stale);
+        assert_sticky_order("llgr_stale", llgr_stale, false);
     }
 
     #[test]
@@ -6840,9 +6842,10 @@ mod tests {
             rustbgpd_wire::COMMUNITY_LLGR_STALE,
         ]));
         received_llgr_community.attributes = AttrSet::new(attrs);
-        assert_fresh_non_sticky_beats_stale_sticky(
+        assert_sticky_order(
             "received_llgr_stale_community",
             received_llgr_community,
+            false,
         );
     }
 }

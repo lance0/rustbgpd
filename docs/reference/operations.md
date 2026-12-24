@@ -2773,7 +2773,8 @@ page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
-`ineligible_shape` when they synchronously remove routes. Cleanup of an empty
+`ineligible_shape` when they synchronously remove routes, with the exceptions
+below. Cleanup of an empty
 peer adds zero.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
@@ -2786,8 +2787,9 @@ go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
-re-select the retained routes in pages of the same job. A table that cannot
-use the pages is re-selected in one turn and counts once, even if it keeps
+mark the retained routes, and re-select those whose result can change, in
+pages of the same job. A table that cannot use the pages takes one turn and
+counts once, even if it keeps
 every route: `slot_busy` and `selection_release` as above, and
 `ineligible_shape` also when a unicast family with routes is not retained,
 when a new session replaces the old one before it ended, and when the restart
@@ -2796,7 +2798,8 @@ adds zero. An outbound prefix limit does not refuse these pages either, with
 the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
 after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
-cannot use them.
+cannot use them. The same holds when a long-lived stale time ends while the
+neighbor replays such a table.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2812,7 +2815,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
+| `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
@@ -4394,17 +4397,21 @@ running; `gr_awaiting_eor`: re-established, waiting for End-of-RIB before
 `gr_stale_routes_time` expires; `llgr`: long-lived stale), the time remaining
 until the RIB's next deadline for that family (GR expiry sweeps the routes or
 promotes them to LLGR; LLGR expiry sweeps them), and the stale-route count.
-If BFD holds the neighbor down while BGP is Idle, Connect or Active — a BFD
-failure on any coupled peer, or the strict-only configuration paths: an
-unacknowledged BFD reload, a link-local BFD scope move, or a reload that makes
-a peer strict or replaces a strict peer's BFD session (another profile or
-`multihop`) while BFD is not Up — rustbgpd withdraws the previous session's
-retained routes without waiting for either stale timer to expire. The
-withdrawal is owner-checked: if a newer session has taken over the retention
-by the time it is applied, the end is discarded and the newer session's rows
-stay.
-The count comes from counters the RIB maintains per family, so the neighbor
-list (`rbgp neighbor`, `--json` included) and `rbgp doctor` report it too
+
+In Idle, Connect or Active, BFD Down withdraws the previous session's
+retained routes without waiting for either stale timer. If a newer session
+has taken ownership, its routes stay. A BFD failure can trigger this
+withdrawal in either mode. In strict mode, an unacknowledged BFD reload
+or a link-local BFD scope move can also trigger it. So can a reload that
+enables strict mode or replaces a strict peer's BFD session (profile or
+`multihop` change) when BFD does not permit BGP.
+
+A strict admission hold alone stops a new connection attempt but preserves
+the previous session's retained routes. For example, this happens when the
+remote peer leaves `AdminDown` and BFD enters `Init`.
+
+The RIB tracks stale-route counts per family, so the neighbor list
+(`rbgp neighbor`, `--json` included) and `rbgp doctor` report them too
 without scanning any peer's received routes during a mass restart event. The
 row disappears once nothing is retained. A dynamic neighbor leaves the neighbor inventory when its
 session goes idle; while the RIB still retains its routes it stays listed as a
@@ -6626,8 +6633,10 @@ not advertise that MAC itself.
   unique prefixes, FlowSpec rules, EVPN keys, BGP-LS objects, VPN routes,
   labeled-unicast routes and RT-Constrain memberships.
 - **GR / LLGR stale handling is implemented for EVPN.** When negotiated
-  for the family, restart handling marks retained EVPN routes stale and
-  ranks them below fresh alternatives (RFC 4724 §4.2 / RFC 9494 §4.7).
+  for the family, restart handling marks retained EVPN routes stale.
+  Ordinary GR-stale routes keep their normal best-path rank, including
+  Type 2 sticky selection; LLGR-stale routes and routes carrying
+  `LLGR_STALE` are least preferred (RFC 4724 §4.2 / RFC 9494 §4.7).
   Unit and integration tests cover the transitions; the
   [live FRR VTEP restart evidence](../interop.md#p15--evpn-route-reflector-validation-depth)
   remains pending.
@@ -6643,8 +6652,10 @@ not advertise that MAC itself.
   that contender is gone, or bumps above it when the kernel learns the MAC
   on another local port. A sticky MAC never withdraws. Same-segment peer
   synchronization can adopt a higher sequence without incrementing it.
-  EVPN selection also considers freshness, sticky status, and the remaining
-  tie-breaks; a higher sequence alone does not guarantee a path change.
+  EVPN selection also considers the least-preferred stale tier (LLGR-stale
+  or received `LLGR_STALE`; ordinary GR-stale keeps normal rank), sticky
+  status, and the remaining tie-breaks; a higher sequence alone does not
+  guarantee a path change.
 - **Sticky MAC conflict.** `EVPN sticky MAC conflict` warns when a locally
   learned MAC and a fresh remote sticky Type 2 overlap in the same VNI,
   in either order and regardless of IP bindings. Advertisements do not

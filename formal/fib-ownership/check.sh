@@ -26,7 +26,7 @@ run_tlc() {
     mkdir "$work/$1"
     sed "$3" "$dir/$2.cfg" >"$work/$1/$2.cfg"
     cp "$dir/$2.tla" "$work/$1/"
-    (cd "$work/$1" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$1" -Xmx1g -XX:+UseParallelGC \
+    (cd "$work/$1" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$1" -Xmx1g -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -config "$2.cfg" "$2") >"$work/$1/log" 2>&1
 }
 # accept NAME MODULE CFG-EDIT [ACTION...] fails if an ACTION is never taken.

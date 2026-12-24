@@ -57,6 +57,7 @@ mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
 | `Arrive`, `Across`, `Candidate` | `parked_primaries.rs`: `classify`, `Ahead::could_pass`, `Ahead::passes`, `read_ahead`, `decide_tail` |
 | `CanPass`, `Dispatch`, `Admit` | `mod.rs`: `take_overtake`, `drain_primary_unit`, `run_actor`, `admit_fifo`; `parked_primaries.rs`: `small_head`, `take_candidate`, `admitted`, `put_classified` |
 | `Apply`, `Complete`, `Publish` | `mod.rs`: `handle_update`, `traced_route_chunk`; `peer_lifecycle.rs`: `handle_peer_up`, `handle_peer_down`; `route_refresh.rs`: `handle_route_refresh_request`, `resolve_end_of_rib_with_readiness` |
+| `Best` | `../best_path.rs`: `stale_tier`, for the rank of long-lived stale paths |
 | `Begin`, `Independent` | `source_departure.rs`: `install_source_departure`, `SourceDeparture::independent_routes`; `graceful_restart.rs`: `RetentionPages::source_left` |
 | `Page`, `Finish` | `source_departure.rs`: `poll_source_departure_unit`, `select_departure_input_page`, `advance_source_departure`; `graceful_restart.rs`: `retention_page` |
 | `Send`, refresh answer | `eor_hold.rs`: `eor_holds`, `settle_eor_now`; `source_departure.rs`: `finish_source_departure_markers`; `route_refresh.rs`: `handle_route_refresh_request` |
@@ -64,9 +65,10 @@ mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
 ## Bounds and exceptions
 
 Two unicast senders, one possible BGP-LS supplier and one stable client.
-Two visible prefixes. Fresh paths beat stale paths; A wins ties except at
-the client when the supplier makes B closer. Five starts cover one path,
-a stale path, competing paths, topology and a selection gate that can arm
+Two visible prefixes. Long-lived stale paths lose to all others; a path kept
+in an ordinary restart keeps its rank. A wins ties except at the client when
+the supplier makes B closer. Six starts cover one path, an ordinary and a
+long-lived stale path, competing paths, topology and a selection gate that can arm
 on A's return. TLC explores up to three arrivals from `Inputs` and four
 six-message orders with arbitrary service between arrivals. They cover
 repeated passes of one head, reconnect, partial replay and stale sweep.
