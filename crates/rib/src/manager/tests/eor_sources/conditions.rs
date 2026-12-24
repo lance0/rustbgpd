@@ -336,6 +336,55 @@ async fn deleted_blackhole_leaves_a_returning_helper_while_conditions_settle() {
     assert!(withdrawn, "the deleted route stays at the helper");
 }
 
+/// The status is answered while the first table is still being sent, and says
+/// the same as after it.
+#[tokio::test(start_paused = true)]
+async fn the_status_is_answered_during_the_release_after_a_restart() {
+    fn status(m: &mut RibManager) -> crate::ConditionalAdvertisementStatus {
+        let (reply, mut answer) = oneshot::channel();
+        m.serve_general_query(RibUpdate::QueryConditionalAdvertisements { reply });
+        let mut definitions = answer.try_recv().expect("the status waits");
+        definitions.remove(0)
+    }
+
+    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(attached(
+        ConditionalAdvertiseIf::Present,
+        5 * SEC,
+        false,
+    ));
+    let _out = up(&mut m, HELPER, 1, open(&[V4]));
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    feed(&mut m, X, 1, &[KEPT, CONDITION], &[]);
+    // More than one page, so that the release takes several turns.
+    let table = (0..2048_u32)
+        .map(|offset| {
+            let address = Ipv4Addr::from(0x0a80_0000 + offset);
+            let mut route = make_route(Ipv4Prefix::new(address, 32), Ipv4Addr::new(10, 0, 0, 1));
+            set_peer(&mut route, X);
+            route
+        })
+        .collect();
+    m.handle_update(feed_unicast(X, 1, table));
+    drain_route_chunks(&mut m);
+    let before = status(&mut m);
+    assert!(before.selection_deferred);
+    assert_eq!((before.observed, before.applied), ("present", "pending"));
+    assert_eq!(before.settle_remaining, None);
+
+    m.handle_update(end_of_rib(X, 1, V4));
+    assert!(m.unicast_release_partial());
+    let during = status(&mut m);
+    assert!(!during.selection_deferred);
+    assert_eq!((during.observed, during.applied), ("present", "pending"));
+    assert_eq!(during.settle_remaining, Some(5 * SEC));
+    assert_eq!(during.conditions[0].present_sample, [condition(false)]);
+    assert_eq!(during.attached_neighbors, [HELPER.endpoint().unwrap()]);
+
+    drain_unicast_release(&mut m);
+    assert!(!m.unicast_release_partial());
+    assert_eq!(status(&mut m), during);
+}
+
 /// Random returns, flaps, condition changes and reloads in the running actor.
 /// Each helper session gets one End-of-RIB by the end of the window. While
 /// the window is open, it is not sent without the kept route if that route

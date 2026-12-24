@@ -5059,6 +5059,7 @@ impl RibManager {
             | RibUpdate::QueryPeerUpdateGroup { .. }
             | RibUpdate::QueryUpdateGroupSnapshot { .. }
             | RibUpdate::QueryLeasedKeys { .. }
+            | RibUpdate::QueryConditionalAdvertisements { .. }
             | RibUpdate::SubscribeEvpnRouteEvents { .. }
             | RibUpdate::QueryEvpnRouteEventHistory { .. }
             | RibUpdate::QueryEvpnRoutes { .. }
