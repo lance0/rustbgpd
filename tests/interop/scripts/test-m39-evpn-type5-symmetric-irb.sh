@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M39 manual smoke — bidirectional EVPN Type 5 (RFC 9136 §4.4.2
+# M39 interop test — bidirectional EVPN Type 5 (RFC 9136 §4.4.2
 # symmetric Interface-less IRB) between rustbgpd (PE1) and FRR
 # (PE2). Validates the full Gate 9 slice 6 datapath end-to-end:
 #
@@ -25,9 +25,8 @@
 # Prerequisites:
 #   - containerlab deploy -t tests/interop/m39-evpn-type5-symmetric-irb.clab.yml
 #   - grpcurl + jq installed on the host
-#   - kernel `vrf` module present (Azure GHA runners have
-#     historically lacked it intermittently; M39 is manual-only
-#     for exactly this reason)
+#   - kernel `vrf` module present (the hosted kernel-dataplane
+#     workflow supplies it through setup-dataplane-host)
 #
 # Usage:
 #   bash tests/interop/scripts/test-m39-evpn-type5-symmetric-irb.sh

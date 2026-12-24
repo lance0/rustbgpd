@@ -7,11 +7,11 @@
 # add -a rtc`: a CLI-injected RTC path carries ORIGIN incomplete while the
 # VRF-derived ones carry IGP, and that ORIGIN asymmetry would hand the
 # RR's best-path tiebreak for the dual-originated red /96 to the PE — whose
-# GR-stale demotion at the kill would then flip the best and put one
-# reflected-interest withdraw on the client's wire during the GR window.
+# LLGR-stale demotion at promotion would then flip the best and put one
+# reflected-interest withdraw on the client's wire during the LLGR phase.
 # Config-derived membership keeps both dual-originated /96s origin-equal,
 # the lower-address client copy always wins, and the client's wire stays
-# provably silent at GR entry.
+# provably silent from GR entry on.
 #
 # This client advertises LLGR for both VPN families and RTC. On promotion
 # it receives LLGR_STALE. Of the two VPN receivers without LLGR, the iBGP

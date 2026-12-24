@@ -633,9 +633,9 @@ async fn flowspec_gr_omitted_families_withdraw_all_paths_and_redistribute() {
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "covers the stale demotion, RFC 4724 §4.1 re-advertise-before-EoR, and best-path flip-back in one scenario"
+    reason = "covers GR entry, replay and End-of-RIB with a competing source and a receiver"
 )]
-async fn gr_flowspec_eor_recomputes_and_redistributes() {
+async fn gr_flowspec_replay_preserves_the_winner_without_updates() {
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let handle = tokio::spawn(manager.run());
@@ -730,17 +730,12 @@ async fn gr_flowspec_eor_recomputes_and_redistributes() {
     .await
     .unwrap();
 
-    let stale_switch = fixture_delivery(out_rx.recv()).await.unwrap();
-    assert_eq!(stale_switch.flowspec_announce.len(), 1);
-    assert_eq!(stale_switch.flowspec_announce[0].peer, source_b);
-
     let best_during_gr = query_flowspec_routes(&tx).await;
     assert_eq!(best_during_gr.len(), 1);
-    assert_eq!(best_during_gr[0].peer, source_b);
+    assert_eq!(best_during_gr[0].peer, source_a);
+    assert!(best_during_gr[0].is_stale);
+    assert!(out_rx.try_recv().is_err());
 
-    // RFC 4724 §4.1: a route still marked stale at End-of-RIB is removed,
-    // so source_a must re-advertise its rule for it to survive (and win
-    // the best-path back from source_b).
     tx.send(registering_peer_up(source_a, 0)).await.unwrap();
     tx.send(RibUpdate::RoutesReceived {
         session_id: 0,
@@ -764,14 +759,12 @@ async fn gr_flowspec_eor_recomputes_and_redistributes() {
     .await
     .unwrap();
 
-    let eor_switch = fixture_delivery(out_rx.recv()).await.unwrap();
-    assert_eq!(eor_switch.flowspec_announce.len(), 1);
-    assert_eq!(eor_switch.flowspec_announce[0].peer, source_a);
-    assert_eq!(eor_switch.flowspec_announce[0].rule, rule);
-
     let best_after_eor = query_flowspec_routes(&tx).await;
     assert_eq!(best_after_eor.len(), 1);
     assert_eq!(best_after_eor[0].peer, source_a);
+    assert_eq!(best_after_eor[0].rule, rule);
+    assert!(!best_after_eor[0].is_stale);
+    assert!(out_rx.try_recv().is_err());
 
     drop(tx);
     handle.await.unwrap();

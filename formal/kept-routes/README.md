@@ -40,7 +40,7 @@ No RFC defines this. The rules are the documented behavior of
 | `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
 | `stop-switch`, `stop-switch-paths` | `"block"` becomes `"shutdown"` with the policy. The second one has a limit on paths, and an open refresh |
 | `stop-validation` | `"shutdown"` with only `local_revalidation`. The data may change again before the session is told of the first change |
-| `stop-dataset`, `stop-dataset-paths` | `"shutdown"` when a dataset changes as well as the data, and the peer has to send the routes again. The second one has a limit on paths |
+| `stop-dataset`, `stop-dataset-first`, `stop-dataset-paths` | `"shutdown"` when a dataset changes as well as the data, and the peer has to send the routes again. In the second one the data of one of two families can change before it does. The third one has a limit on paths |
 | `stop-reads` | `"shutdown"` when only the second policy reads the validation data. `retain_pre_policy` is on |
 | `stop-forgets` | `"shutdown"` with only `local_revalidation` when the second policy does not read the data: the kept routes go, and start again with the first policy |
 | `steady`, `steady-families` | The data never stop changing. In `steady` updates never stop either |
@@ -87,9 +87,10 @@ A limit with `"shutdown"`:
   replay counts.
   The store lacks routes that a change of data needs. Or the accepted routes fit
   only without those that wait for the peer to send them again: a new route can
-  come first, as the peer chooses the order, and a dataset that changes during a
-  replay brings no allowance. A route that only validation data refuse, which the
-  session has yet to be told of, is not one of those.
+  come first, as the peer chooses the order. A route that only validation data
+  refuse, which the session has yet to be told of, is not one of those. Nor is one
+  that a dataset refuses after a change during a replay, or that waited for the
+  peer when the replay began.
 - `NoEarlyStop`: if a policy comes during a replay and the peer has to send some
   of the routes again, no session stops over what was accepted by then, before
   the peer has answered or the deadline has passed.
@@ -162,7 +163,12 @@ limits were being built, and expects each to fail:
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 | `capped-data` | The same for a new dataset |
 | `capped-switch` | The same for a policy that brought `"shutdown"`, as nothing held the limits yet |
+| `paths-only` | Of the routes that the peer was asked for during a replay, only paths over the path limit were evaluated with a new dataset |
+| `stay-left` | A replay after a change of data ended without the routes that the peer was asked for before, because of a dataset |
 | `deadline-paths` | After the deadline a kept path stopped the session when its turn came, although a later turn would have made room |
+
+`capped-left`, `capped-data`, `capped-switch` and `paths-only` also leave out the
+later rule that `stay-left` removes: at the end of a replay it makes up for them.
 
 These remove a rule in the same way: `partial` (an incomplete family is not
 replayed), `replay-waiting` (a route that waits to be re-sent is skipped),
@@ -185,7 +191,7 @@ slots bring withheld routes back) and `all-free` (one page at a time).
 | `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
 | `Turn`, `SettleStore` | `advance_retention`, `sweep_page`, `begin_retention_turn` |
-| `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge`, `Recap` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request` |
+| `Capped`, `Hold`, `HoldQueued`, `HoldForReplay`, `Told`, `Unjudge`, `Recap`, `EvaluateLeft` | `capped_family`, `hold_import_limits`, `hold_limits_for_queued_replay`, `hold_limits_for_replay`, `judge_again`, `import_replay_left_to_peer`, `await_replay_request`, `accepted_routes_can_close`, `evaluate_left_to_peer` |
 | `InUse` | `evaluate_with_tables_in_use`, after a request to the peer and at the end of a refresh |
 | `Room`, `Widened`, `Inherit`, `Reduce`, `Reconcile`, `Enforce`, `Final`, `SettleReplay`, `Expire` | `path_cap`, `walk_capped`, `set_inherited_excess`, `reduce_import_replay_excess`, `reconcile_max_prefix_modes`, `enforce_prefix_limits`, `enforce_limits_after_replay`, `settle_import_allowance`, `expire_import_allowance` in [session/mod.rs](../../crates/transport/src/session/mod.rs) |
 | `Begin`, `End`, `Late` | `begin_refresh_accounting`, `end_refresh_accounting` in [refresh_accounting.rs](../../crates/transport/src/session/refresh_accounting.rs), `begin_refresh`, `end_refresh` |
@@ -238,4 +244,8 @@ It leaves out:
 - a refresh that an operator asks for
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation
-  rule's bound
+  rule's bound. An overflow ends an allowance before the peer has answered. It
+  takes new routes during the replay, or refused ones of the other family or of
+  further paths, to close a session that way. Two new routes are enough if the
+  limit and the bound on rejects are both full
+  ([validation_retention.rs](../../crates/transport/src/session/validation_retention.rs))

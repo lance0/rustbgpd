@@ -650,12 +650,9 @@ impl RibManager {
     /// removal and transfer; the affected sets are reserved from the table
     /// sizes they are drawn from.
     ///
-    /// Staleness only makes this peer's routes worse, and nothing but
-    /// selection, reads and BMP looks at it. Two kinds of unicast prefix
-    /// therefore keep their winner and everything already advertised, and
-    /// skip selection and distribution: one whose only path is this peer's,
-    /// and, when every receiver exports only winners, one another peer
-    /// already wins. The caller promotes `llgr_only` families right after
+    /// Ordinary GR preserves rank. Skip selection for the only path to a
+    /// prefix and, when every receiver exports only winners, a path that
+    /// another peer already beats. The caller promotes `llgr_only` families after
     /// this mark, which re-selects their routes once with the final flags.
     ///
     /// With `paged` all of this, and the promotion, is left to the pages of a
@@ -949,12 +946,8 @@ impl RibManager {
                     evpn_affected.insert(route.key());
                 }
             }
-            // Stale marking demotes the tiebreak rank without removing the
-            // route, so every RETAINED key of a GR-covered typed family must
-            // be recomputed too — the same full re-add the unicast/EVPN
-            // paths do above. (BGP-LS stale routes deliberately stay in the
-            // topology feed: `iter_bgpls` includes them, which is what keeps
-            // ORR vantages resolved through the restart window.)
+            // Recompute retained keys to publish the new flags. BGP-LS
+            // routes stay in the topology feed throughout GR.
             for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
                 if retained.contains(&route.afi_safi()) {
                     vpn_affected.insert(route.key());
@@ -1010,8 +1003,7 @@ impl RibManager {
             self.stamp_received_write(peer);
         }
         if skipped && affected.is_empty() {
-            // Distribution wakes the FIB for any other key. A stale route
-            // leaves the equal-cost set of a fresh winner.
+            // Keep FIB candidate status current even when selection skipped the key.
             self.fib_candidate_changes_tx
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }
@@ -1230,8 +1222,7 @@ impl RibManager {
             work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr);
         }
         if skipped {
-            // Distribution wakes the FIB for any other key. A stale route
-            // leaves the equal-cost set of a fresh winner.
+            // Keep FIB candidate status current even when selection skipped the key.
             self.fib_candidate_changes_tx
                 .send_modify(|generation| *generation = generation.wrapping_add(1));
         }

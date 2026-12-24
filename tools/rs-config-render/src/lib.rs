@@ -34,6 +34,7 @@
 //! AS_SET-terminated aggregate.
 
 #![deny(unsafe_code)]
+#![deny(clippy::all)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;

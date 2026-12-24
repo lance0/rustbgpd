@@ -1238,7 +1238,7 @@ async fn deferred_evpn_churn_recovers_exact_announces_and_withdrawals() {
 }
 
 #[tokio::test]
-async fn evpn_gr_marks_stale_and_demotes_routes() {
+async fn evpn_gr_marks_stale_without_demotion() {
     let (tx, rx) = mpsc::channel(64);
     let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 100));
     let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
