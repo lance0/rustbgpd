@@ -1766,7 +1766,7 @@ fn advertised_stale_reads_only_the_group_members_page_and_stops_at_disagreement(
     let input = manager.ribs.get_mut(&source).unwrap();
     for id in 1..32 {
         path.path_id = id;
-        path.is_stale = true;
+        (path.is_stale, path.is_llgr_stale) = (true, true);
         input.insert(path.clone());
     }
     AdjRibIn::take_path_visits();
@@ -1805,8 +1805,17 @@ fn advertised_stale_follows_each_family_source_after_paging() {
     rtc.is_stale = true;
     bgpls.is_stale = true;
     fs.is_stale = true;
+    // One of the paths also arrived with `LLGR_STALE`: `stale` still agrees.
+    let tagged = AttrSet::new(vec![PathAttribute::Communities(vec![
+        rustbgpd_wire::COMMUNITY_LLGR_STALE,
+    ])]);
+    let (mut vpn_tagged, mut labeled_tagged) = (vpn.clone(), labeled.clone());
+    (vpn_tagged.path_id, vpn_tagged.attributes) = (424, tagged.clone());
+    (labeled_tagged.path_id, labeled_tagged.attributes) = (68, tagged);
     input.insert_vpn(vpn);
+    input.insert_vpn(vpn_tagged);
     input.insert_labeled(labeled);
+    input.insert_labeled(labeled_tagged);
     input.insert_rtc(rtc);
     input.insert_bgpls(bgpls);
     input.insert_flowspec(fs);
