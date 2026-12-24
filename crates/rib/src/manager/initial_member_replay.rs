@@ -1854,12 +1854,14 @@ impl RibManager {
             .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
         let rs_control = self.rs_control_context(peer);
         // Until R1 finishes, adding GSHUT can make even an unchanged
-        // slot too large. After it, only a changed slot can be. A GR helper
-        // can retain either across our Cease.
+        // slot too large. After it, only a changed slot can be. A restart
+        // drops the record of those, so R1 has to end again first. A GR
+        // helper can retain either across our Cease.
+        let all = job.forced || (job.rearms != 0 && job.swept.is_none() && !job.sweep_done);
         let encoder = self
             .peer_export_encoders
             .get(&peer)
-            .filter(|_| job.forced || job.changes.unsent())
+            .filter(|_| all || job.changes.unsent())
             .map(|e| e.snapshot());
         let mut withdraw = Vec::new();
         let mut prior = FastSet::default();
@@ -1881,7 +1883,7 @@ impl RibManager {
                 if held[usize::from(matches!(prefix, Prefix::V6(_)))] {
                     continue;
                 }
-                if encoder.is_none() || !(job.forced || job.changes.coalesced(&prefix)) {
+                if encoder.is_none() || !(all || job.changes.coalesced(&prefix)) {
                     if !group.member_retains(peer, &prefix, id, rs_control) {
                         remove(prefix, id);
                     }
