@@ -72,9 +72,9 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   drained page without overflowing the four-page log. The replay's
   catch-up ends that: at a boundary it sends page after page. Its time
   limit can cut the turn to one page, its writer can refuse the borrowed
-  slot, and the last unfinished turn takes the one-turn path. We scale
-  four pages of repairs to two, eight pages in a turn to three and eight
-  unfinished turns to two. The first build ends because the replay does.
+  slot, and the last page of its unfinished turns takes the one-turn path.
+  We scale four pages of repairs to two, eight pages in a turn to three and
+  64 pages in unfinished turns to six. The first build ends because the replay does.
   An endless supply of new replays beside it is not modeled. This run
   isolates coalesced repairs, not ordered-log drains.
 * **Clients:** two replays take turns in step with one-chunk messages, so

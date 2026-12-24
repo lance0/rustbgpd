@@ -181,10 +181,11 @@ pub(super) const MAX_REARMS: u16 = 8;
 /// They empty the longest repair log, so only changes that go on use them up.
 const REPAIR_PAGES_BEFORE_CATCH_UP: u8 = 4;
 
-/// Pages one catch-up turn may send, and the catch-up turns a member may
-/// leave unfinished. The last one hands it to the dirty resync, cause `lag`.
+/// Pages one catch-up turn may send, and the pages a member may take in turns
+/// it leaves unfinished. The last one hands it to the dirty resync, cause
+/// `lag`. Pages, not turns: the time limit cuts turns short on a slow host.
 const CATCH_UP_PAGES: usize = 8;
-const MAX_UNFINISHED_CATCH_UPS: u8 = 8;
+const MAX_UNFINISHED_PAGES: usize = 8 * CATCH_UP_PAGES;
 
 #[expect(
     clippy::struct_excessive_bools,
@@ -216,9 +217,10 @@ struct Replay {
     // Rewinds this replay took after its scan had started.
     rearms: u16,
     // Turns that found only repairs left, up to the count that owes a
-    // catch-up, and catch-up turns that did not finish. Both are the scan's.
+    // catch-up, and pages of catch-up turns that did not finish. Both are the
+    // scan's.
     repair_pages: u8,
-    unfinished: u8,
+    unfinished: usize,
     // The reconcile consumed a forced resync, which holds until R1 has
     // resent every row. A fallback before then must force its resync.
     forced: bool,
@@ -1023,7 +1025,7 @@ impl RibManager {
     /// before End-of-RIB, or before the scan moves on. A turn is unfinished if
     /// it began with only repairs left, or if it left the scan where it was.
     /// The member then keeps its place and the next intake slot, and the
-    /// number of these turns is limited. A writer without room for the marker,
+    /// number of its pages in these turns is limited. A writer without room for the marker,
     /// and for a page before it if one is left, ends the turn uncounted.
     fn catch_up_initial_member(&mut self, peer: PeerId) {
         #[cfg(test)]
@@ -1033,7 +1035,9 @@ impl RibManager {
         let place = self.replay_scan_place(peer);
         let last = offered && self.initial_member_replays.members[&peer].sweeps_done();
         let mut operation = None;
-        for page in 1..=CATCH_UP_PAGES {
+        let mut pages = 0;
+        while pages < CATCH_UP_PAGES {
+            pages += 1;
             self.advance_initial_member_replay(peer, &mut operation);
             // Completed, parked, handed over, or about to start over.
             if self.initial_member_replays.ready.back() != Some(&peer)
@@ -1047,7 +1051,7 @@ impl RibManager {
             if room < 2 - usize::from(ready) {
                 return;
             }
-            if page == CATCH_UP_PAGES || start.elapsed() >= self.flush_poll_budget {
+            if pages == CATCH_UP_PAGES || start.elapsed() >= self.flush_poll_budget {
                 break;
             }
             self.initial_member_replays.ready.pop_back();
@@ -1063,8 +1067,8 @@ impl RibManager {
             .members
             .get_mut(&peer)
             .expect("live replay");
-        replay.unfinished += 1;
-        if replay.unfinished == MAX_UNFINISHED_CATCH_UPS {
+        replay.unfinished += pages;
+        if replay.unfinished >= MAX_UNFINISHED_PAGES {
             self.recover_initial_member_replay(peer, PacedFallbackCause::Lag);
         } else {
             self.initial_member_replays.ready.push_front(peer);

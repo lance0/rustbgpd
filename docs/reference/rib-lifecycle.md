@@ -643,7 +643,7 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   one sends up to eight pages in one turn, and End-of-RIB if nothing is
   left. The turn starts no page after 25 ms. If the member had only repairs
   left and still did not end, or its scan did not advance, it keeps its place
-  and the next input slot. After eight such turns in one scan it takes the
+  and the next input slot. After 64 pages in such turns of one scan it takes the
   one-turn resync (counted as `lag`). A turn that ends because the client's
   writer is full does not count.
   A per-client-best member's slot also follows its runner-up, and

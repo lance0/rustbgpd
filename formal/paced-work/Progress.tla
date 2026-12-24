@@ -11,11 +11,11 @@ Burst == 4
 Lag == 2
 \* A replay that sent this many pages with only repairs left is owed a
 \* catch-up. One such turn sends up to CatchUp pages; the time limit can cut
-\* it to one. The last unfinished turn takes the counted one-turn path.
-\* Rust: four pages, eight pages, eight turns.
+\* it to one. The last page of its unfinished turns takes the counted
+\* one-turn path. Rust: four pages, eight pages, 64 pages.
 Repairs == 2
 CatchUp == 3
-Unfinished == 2
+Unfinished == 6
 Replay == [work |-> Fresh, pages |-> 0, unfinished |-> 0]
 VARIABLES turn, member, behind, sealed, slots, pcb, clients
 allVars == <<vars, turn, member, behind, sealed, slots, pcb, clients>>
@@ -51,8 +51,8 @@ CatchUpTurn(c,sent) ==
         s == next.work
     IN IF s.left+s.debt = 0 THEN [next EXCEPT !.work = Finish(s)]
        ELSE IF s.left < c.work.left THEN next
-       ELSE IF c.unfinished+1 = Unfinished THEN [next EXCEPT !.work = Whole(s,"lag")]
-       ELSE [next EXCEPT !.unfinished = @+1]
+       ELSE IF c.unfinished+sent >= Unfinished THEN [next EXCEPT !.work = Whole(s,"lag")]
+       ELSE [next EXCEPT !.unfinished = @+sent]
 \* One page. Inside a batch it cannot finish the replay.
 PageTurn(c,open) ==
     LET next == IF c.work.phase = "scan" THEN Send(c) ELSE c
