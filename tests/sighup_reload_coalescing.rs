@@ -150,6 +150,21 @@ impl Daemon {
         std::fs::read_to_string(&self.log_path).unwrap_or_default()
     }
 
+    /// Wait for a line the running daemon has logged but its writer thread
+    /// may not have written yet.
+    fn wait_for_log(&mut self, message: &str) {
+        let deadline = Instant::now() + WAIT;
+        while !self.log().contains(message) {
+            self.assert_running();
+            assert!(
+                Instant::now() < deadline,
+                "daemon log never contained {message:?}\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn log_count(&self, message: &str) -> usize {
         self.log()
             .lines()
@@ -520,6 +535,7 @@ fn follow_up_runs_after_a_rejected_reload_and_rbgp_reload_waits_for_it() {
 fn sighup_during_startup_is_held_until_the_handler_and_runs_one_reload() {
     let mut fixture = Fixture::start_with_env(false, &[("RUSTBGPD_TEST_SIGHUP_BEFORE_RUN", "1")]);
     wait_for_outcome_count(&mut fixture.daemon, fixture.metrics, "complete", 1);
+    fixture.daemon.wait_for_log("rustbgpd ready:");
     let log = fixture.daemon.log();
     assert_eq!(fixture.daemon.log_count("rustbgpd ready:"), 1, "{log}");
 
@@ -594,16 +610,9 @@ fn stop_during_reload(component_failure: bool, force: bool) {
     } else {
         fixture.daemon.signal(Signal::SIGTERM);
     }
-    let deadline = Instant::now() + WAIT;
-    while !fixture
+    fixture
         .daemon
-        .log()
-        .contains("initiating coordinated shutdown")
-    {
-        fixture.daemon.assert_running();
-        assert!(Instant::now() < deadline, "{}", fixture.daemon.log());
-        thread::sleep(Duration::from_millis(10));
-    }
+        .wait_for_log("initiating coordinated shutdown");
     assert!(http_get(fixture.metrics, "/readyz").starts_with("HTTP/1.1 503"));
     assert!(http_get(fixture.metrics, "/livez").starts_with("HTTP/1.1 200"));
     fixture.daemon.signal(Signal::SIGHUP);
@@ -623,12 +632,9 @@ fn stop_during_reload(component_failure: bool, force: bool) {
         let mut late = TcpStream::connect(bgp).unwrap();
         late.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         assert_eq!(late.read(&mut [0]).unwrap(), 0);
-        assert!(
-            fixture
-                .daemon
-                .log()
-                .contains("rejecting inbound BGP connection: daemon is shutting down")
-        );
+        fixture
+            .daemon
+            .wait_for_log("rejecting inbound BGP connection: daemon is shutting down");
     }
     if force {
         fixture.daemon.signal(Signal::SIGTERM);
