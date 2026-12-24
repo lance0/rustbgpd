@@ -10,10 +10,9 @@ question about any operation is: how long is the longest single turn, and
 what waits behind it? The answer depends on the shape of the session. This
 page gives it per shape and per stage.
 
-It was written for v0.84.0 and changes on main through November 23, 2026.
-Later changes updated the sections they touched, and the
-[policy](#policy-or-config-change) and [restart](#restart) sections were
-checked again against v0.87.0.
+It was written for v0.84.0. Later changes, through v0.90.0, updated the
+sections they touched; the [policy](#policy-or-config-change) and
+[restart](#restart) sections were last checked in full against v0.87.0.
 rustbgpd is public alpha overall; nothing here is a compatibility promise.
 The [stability guide](stability.md) says which route-server and
 route-reflector surfaces carry the narrow v1 contract and which families
@@ -642,12 +641,22 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
-  of a one-turn resync: it rescans the table in pages, sending each key's
-  current row against what the member was sent, then sweeps the member's
+  of a one-turn resync: it starts its own pass through the group table in
+  prefix order, so neighboring routes with equal attributes can share an
+  UPDATE. The same page limit and rules for denied routes and table growth
+  apply as on the shared scan below, with one difference: when the denied
+  routes fit in one page, they follow the table as a list and the pass
+  skips the Loc-RIB. It checks each current row against
+  what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   It also pages through the member's export-policy denials for routes that
-  left the table meanwhile. End-of-RIB still follows the complete table,
-  once. A replay that rewinds more than 8 times (repair-log overflows, or
+  left the table meanwhile. If one unicast family leaves the startup hold
+  while the other is still going out in pages, the release sends the missing
+  routes first. For a family that started empty, the rescan skips those
+  announcements while their routes remain current. A change or a failed
+  delivery can require a resend. The client can still see earlier pages
+  of the other family again. End-of-RIB follows the complete
+  table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
   the join completes. A policy reload can redirect a partial unicast

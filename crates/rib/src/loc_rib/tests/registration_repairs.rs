@@ -267,9 +267,12 @@ fn registration_keeps_up_with_a_full_page_of_changes_on_sixteen_turns_in_sevente
 fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
     let (mut loc, mut routes) = discovered_winners(2 * REGISTRATION_PAGE_SIZE);
     let [a, b] = [1, 2].map(|n| crate::PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, n)));
-    let table = crate::adj_rib_out::AdjRibOut::new(a);
+    let mut table = AdjRibOut::new(a);
+    for route in &routes {
+        table.insert(route.clone());
+    }
     loc.start_member_replay_scan(a, None);
-    let first = loc.take_member_replay_page(a, &table);
+    let first = loc.take_member_replay_page(a, &table, false, || None);
     assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
     let prefix = first.keys[0];
     let route = routes.iter_mut().find(|r| r.prefix == prefix).unwrap();
@@ -278,15 +281,15 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
 
     loc.start_member_replay_scan(b, None);
     assert!(loc.recompute(prefix, std::iter::empty()));
-    let a_page = loc.take_member_replay_page(a, &table);
+    let a_page = loc.take_member_replay_page(a, &table, false, || None);
     assert_eq!(a_page.keys, [prefix]);
     assert!(a_page.displaced.is_empty());
     loc.stop_member_replay_scan(a);
     // Finishing a different member does not consume this member's repair.
-    let discovery = loc.take_member_replay_page(b, &table);
+    let discovery = loc.take_member_replay_page(b, &table, false, || None);
     assert_eq!(discovery.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert!(!discovery.keys.contains(&prefix));
-    let repair = loc.take_member_replay_page(b, &table);
+    let repair = loc.take_member_replay_page(b, &table, false, || None);
     assert_eq!(repair.keys, [prefix]);
     assert!(repair.displaced.is_empty());
     loc.stop_member_replay_scan(b);
@@ -301,15 +304,68 @@ fn member_replay_tracks_changed_keys_and_keeps_each_cursor_independent() {
         loc.member_replay_scan_status(a),
         RegistrationScanStatus::Scanning
     );
-    let page = loc.take_member_replay_page(a, &table);
+    let page = loc.take_member_replay_page(a, &table, false, || None);
     assert_eq!(page.bucket_visits, REGISTRATION_PAGE_SIZE);
     assert_eq!(page.repairs, 0);
     assert!(!page.keys.contains(&prefix));
     let surviving = page.keys[0];
     loc.record_targeted_replay_changes(&[a].into(), &[], &[surviving].into());
-    let repair = loc.take_member_replay_page(a, &table);
+    let repair = loc.take_member_replay_page(a, &table, false, || None);
     assert_eq!(repair.keys, [surviving]);
     assert_eq!(repair.repairs, 1);
+}
+
+// More rows appear ahead than the pass can visit. Even with no denials
+// the untouched suffix must reach the member, via the buckets, before Ready.
+#[test]
+fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
+    use crate::prefix_map::WALKED;
+
+    let peer = PeerId::LOCAL;
+    let rows = 2 * REGISTRATION_PAGE_SIZE;
+    let mut loc = LocRib::new();
+    let mut table = AdjRibOut::new(peer);
+    let mut expected = FastSet::default();
+    for n in 0..u32::try_from(rows).unwrap() {
+        let route = registration_route(4 * n);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        expected.insert(route.prefix);
+        table.insert(route);
+    }
+    loc.start_member_replay_scan(peer, None);
+    let start = WALKED.get();
+    let first = loc.take_member_replay_page(peer, &table, false, || None);
+    assert_eq!(first.keys.len(), REGISTRATION_PAGE_SIZE);
+    let first: FastSet<_> = first.keys.into_iter().collect();
+    let mut seen = first.clone();
+    for n in u32::try_from(REGISTRATION_PAGE_SIZE).unwrap()..u32::try_from(rows).unwrap() {
+        for offset in [1, 2] {
+            let route = registration_route(4 * n + offset);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+            expected.insert(route.prefix);
+            table.insert(route);
+        }
+    }
+    let buckets = REGISTRATION_VISITS.get().0;
+    for _ in 0..64 {
+        let before = WALKED.get();
+        let page = loc.take_member_replay_page(peer, &table, false, || None);
+        assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
+        assert!(WALKED.get() - before <= page.bucket_visits);
+        // The buckets do not repeat what the table part sent.
+        assert!(page.keys.iter().all(|key| !first.contains(key)));
+        seen.extend(page.keys);
+        if loc.member_replay_scan_status(peer) == RegistrationScanStatus::Ready {
+            assert_eq!(
+                WALKED.get() - start,
+                rows + rows / 4 + REGISTRATION_PAGE_SIZE
+            );
+            assert!(REGISTRATION_VISITS.get().0 > buckets);
+            assert_eq!(expected.difference(&seen).count(), 0, "lost live suffix");
+            return;
+        }
+    }
+    panic!("private discovery did not stop on its first wrap");
 }
 
 /// The next page of cohort scan `id` when the group table holds no row, so
@@ -820,4 +876,198 @@ fn a_member_sees_every_unchanged_key_whichever_passes_are_cut() {
         assert_eq!(passes_with([12_000, 24_000], denied), [true, true]);
         assert_eq!(passes_with([24_000, 12_000], denied), [true, true]);
     }
+}
+
+/// A Loc-RIB and its group table, with the version of each live row.
+struct Churned {
+    loc: LocRib,
+    table: AdjRibOut,
+    live: std::collections::BTreeMap<u32, u32>,
+    version: u32,
+    /// Denied keys, whether or not they are live.
+    denied: std::collections::BTreeSet<u32>,
+}
+
+fn churned_key(n: u32) -> Prefix {
+    if n.is_multiple_of(3) {
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (u128::from(n) << 64)),
+            64,
+        ))
+    } else {
+        registration_route(n).prefix
+    }
+}
+
+impl Churned {
+    /// Deny key `n`, or lift its denial. The Loc-RIB row stays.
+    fn deny(&mut self, peer: PeerId, n: u32) {
+        let lifted = self.denied.remove(&n);
+        if !lifted {
+            self.denied.insert(n);
+        }
+        let prefix = churned_key(n);
+        if let Some(version) = self.live.get_mut(&n) {
+            self.version += 1;
+            *version = self.version;
+            if lifted {
+                let mut route = registration_route(n);
+                route.prefix = prefix;
+                self.table.insert(route);
+            } else {
+                self.table.withdraw(&prefix, 0);
+            }
+            assert!(self.loc.record_member_replay_change(peer, prefix));
+        }
+    }
+
+    fn set(&mut self, n: u32, keep: bool) {
+        let mut route = registration_route(n);
+        route.prefix = churned_key(n);
+        if keep {
+            self.version += 1;
+            route.attributes =
+                crate::attr_set::AttrSet::new(vec![rustbgpd_wire::PathAttribute::LocalPref(
+                    self.version,
+                )]);
+            assert!(self.loc.recompute(route.prefix, [&route].into_iter()));
+            self.live.insert(n, self.version);
+            if !self.denied.contains(&n) {
+                self.table.insert(route);
+            }
+        } else if self.live.remove(&n).is_some() {
+            assert!(self.loc.recompute(route.prefix, std::iter::empty()));
+            self.table.withdraw(&route.prefix, 0);
+        }
+    }
+
+    /// The next page of `peer`'s scan. A page may read `limit` keys. `ends`
+    /// counts the pages behind the table: from the buckets, or as a list.
+    fn page(&mut self, peer: PeerId, limit: usize, ends: &mut [usize; 2]) -> RegistrationPage {
+        use crate::prefix_map::WALKED;
+
+        // The list also names denied keys that left the Loc-RIB.
+        let denied = &self.denied;
+        let list = (denied.len() <= limit)
+            .then(|| denied.iter().map(|&n| churned_key(n)).collect::<Vec<_>>());
+        let before = WALKED.get();
+        let page = self
+            .loc
+            .take_member_replay_page(peer, &self.table, !denied.is_empty(), || {
+                ends[usize::from(list.is_some())] += 1;
+                list
+            });
+        assert!(WALKED.get() - before <= limit);
+        page
+    }
+}
+
+/// Random changes of the Loc-RIB and the group table between the pages of one
+/// client's own scan, and of what is denied. At its end the client has read
+/// every row and every denied key as it is now. No page reads more keys than
+/// it may.
+#[test]
+fn random_changes_between_private_pages_reach_the_client() {
+    use crate::loc_rib::TEST_PAGE_ROWS;
+    use std::collections::BTreeMap;
+
+    let setting = |name: &str, default| {
+        std::env::var(name).map_or(default, |value| value.parse::<u64>().unwrap())
+    };
+    let peer = PeerId::LOCAL;
+    let page_rows = TEST_PAGE_ROWS.get();
+    let first = setting("SCAN_FIRST", 0);
+    let mut ends = [0; 2];
+    for seed in first..first + setting("SCAN_SEEDS", 300) {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
+        let mut next = |bound: u32| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((rng >> 33) % u64::from(bound)).unwrap()
+        };
+        let limit = 1 + next(8) as usize;
+        TEST_PAGE_ROWS.set(limit);
+        let space = [40, 400, 3_000][next(3) as usize];
+        let names: BTreeMap<Prefix, u32> = (0..space).map(|n| (churned_key(n), n)).collect();
+        let mut state = Churned {
+            loc: LocRib::new(),
+            table: AdjRibOut::new(peer),
+            live: BTreeMap::new(),
+            version: 0,
+            denied: std::collections::BTreeSet::new(),
+        };
+        // None, a few, or more than a page of them.
+        if let step @ 1.. = [0, space / 3, 5][next(3) as usize] {
+            state.denied = (0..space).step_by(step as usize).collect();
+        }
+        let denials_change = next(2) == 0;
+        // A small table that grows is cut before the scan has read it all.
+        let grows = next(3) == 0;
+        for _ in 0..next(if grows { 20 } else { space }) {
+            state.set(next(space), true);
+        }
+        state.loc.start_member_replay_scan(peer, None);
+        let mut read: BTreeMap<u32, u32> = BTreeMap::new();
+        let (mut pages, mut cursor) = (0, None);
+        let busy = 1 + next(6);
+        while state.loc.member_replay_scan_status(peer) != RegistrationScanStatus::Ready {
+            pages += 1;
+            assert!(pages < 60_000, "seed {seed}: the scan never ends");
+            let page = state.page(peer, limit, &mut ends);
+            assert!(page.bucket_visits + page.repairs <= limit, "seed {seed}");
+            assert!(page.keys.len() <= limit, "seed {seed}");
+            for prefix in page.keys {
+                let n = names[&prefix];
+                if page.repairs == 0 {
+                    assert!(state.live.contains_key(&n), "seed {seed}: {n} is gone");
+                    let queued = state.loc.member_replay_change_recorded(peer, prefix);
+                    assert!(!queued, "seed {seed}: {n} waits for its repair");
+                }
+                let now = state.live.get(&n).copied().unwrap_or(0);
+                read.insert(n, now);
+                cursor = Some(prefix);
+            }
+            if pages > 400 {
+                continue;
+            }
+            if grows {
+                for _ in 0..next(20) {
+                    state.set(next(space), true);
+                }
+            }
+            for _ in 0..next(busy) {
+                // At the cursor, just ahead of it, or anywhere.
+                let at = match (next(3), cursor) {
+                    (0, Some(prefix)) => names[&prefix],
+                    (1, Some(prefix)) => {
+                        let mut ahead = names.range(prefix..).skip(1);
+                        ahead
+                            .find(|(_, n)| state.live.contains_key(*n))
+                            .map_or(0, |(_, n)| *n)
+                    }
+                    _ => next(space),
+                };
+                let keep = next(5) > 1;
+                state.set(at, keep);
+                if denials_change && next(4) == 0 {
+                    let lifted = state.denied.iter().nth(next(4) as usize).copied();
+                    let n = lifted.filter(|_| next(2) == 0);
+                    state.deny(peer, n.unwrap_or(at));
+                }
+            }
+        }
+        for (n, version) in &state.live {
+            assert_eq!(
+                read.get(n),
+                Some(version),
+                "seed {seed}: {n} {:?} denied {}",
+                churned_key(*n),
+                state.denied.contains(n)
+            );
+        }
+    }
+    TEST_PAGE_ROWS.set(page_rows);
+    eprintln!("[buckets, list] behind the table: {ends:?}");
+    assert!(ends.iter().all(|&n| n > 20), "{ends:?}");
 }
