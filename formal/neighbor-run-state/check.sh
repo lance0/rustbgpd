@@ -90,6 +90,8 @@ drop restore-countdown Undone hot
 drop no-restart-after-disable OneAttempt
 drop crash-latch-ends-countdown Enabled
 drop recheck-replaces-start Gated '' strict
+drop undo-keeps-bfd-retry Gated hot strict
+drop undo-keeps-recheck Gated hot strict
 drop disabled-has-no-countdown OneAttempt hot
 drop disabled-has-no-countdown OneAttempt replace
 drop hold-owned-exit ExitHeld import
@@ -103,6 +105,7 @@ fault bfd-start-not-retried Runs 's/ELSE IF Full(x) THEN \[x EXCEPT !.b.retry = 
     's/Kinds = .*/Kinds = {}/;s/"none"/"relaxed"/'
 fault undone-interval-kept OneAttempt 's/IF n.every THEN "armed" ELSE "held"\] ELSE St/IF n.every THEN "armed" ELSE @] ELSE St/' \
     's/Kinds = .*/Kinds = {"replace"}/'
+fault undo-forgets-start Runs 's/THEN IF s.late THEN Retract(x)/THEN IF TRUE THEN Retract(x)/' 's/Kinds = .*/Kinds = {"hot"}/'
 fault late-stop-never-sent Restarts 's| /\\ WF_vars(LateStop)||' ''
 
 failed=0
