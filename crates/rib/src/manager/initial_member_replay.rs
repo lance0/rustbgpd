@@ -14,7 +14,7 @@ mod observation;
 #[cfg(feature = "bench-internals")]
 pub use observation::BenchReplayEvent;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use changes::ReplayChanges;
@@ -140,9 +140,9 @@ type CohortKey = (usize, u64, Option<u32>);
 const COHORT_OVERLAY_DIVISOR: usize = 16;
 
 /// An initial replay sends a cold member its table. A reconcile repairs a
-/// member whose replay lost track of its changes: it rescans the Loc-RIB
-/// with every key reconciled against admission (R1), then sweeps the
-/// admitted proof for keys the Loc-RIB no longer holds (R2). Both owe the
+/// member whose replay lost track of its changes: it checks live group
+/// rows and denials against admission (R1), then sweeps the admitted
+/// proof for keys that lost their slot (R2). Both owe the
 /// End-of-RIB the replay owed when it started.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -197,8 +197,11 @@ struct Replay {
     carry: VecDeque<Prefix>,
     mode: Mode,
     // A reconcile restarts its scan at its next turn. Until then the scan is
-    // stopped: the rescan revisits every key, so nothing needs recording.
+    // stopped: only changes to rows filled by the release matter.
     rewind: bool,
+    // A selection release filled this family from zero admissions. Until
+    // its view changes, any admitted key already has its current row.
+    released: Option<Afi>,
     // Rewinds this replay took after its scan had started.
     rearms: u16,
     // A page skipped a row of a held family. The group already has that row,
@@ -230,6 +233,20 @@ struct Replay {
     // or from a later dirty mark. The member counts as pending a resync
     // until the replay completes.
     dirty_since: Option<tokio::time::Instant>,
+}
+
+impl Replay {
+    /// Successive batches of a release share one rewind. A new scan or
+    /// another recovery can no longer rely on the release's admissions.
+    fn coalesce_rewind(&mut self, cause: PacedFallbackCause, dirty: bool) -> bool {
+        if !self.rewind || dirty || cause != PacedFallbackCause::ReleaseFanout {
+            self.released = None;
+        }
+        if !self.rewind {
+            self.rearms += 1;
+        }
+        self.rewind
+    }
 }
 
 /// What a paceable registration waits for before its replay can start.
@@ -351,6 +368,18 @@ impl RibManager {
             .members
             .get(&peer)
             .is_some_and(|replay| replay.mode == Mode::Reconcile)
+    }
+
+    /// A fill only sends missing keys. On a second visit to a key it
+    /// cannot vouch for the attributes the writer accepted the first time.
+    pub(super) fn note_replay_release(&mut self, peer: PeerId, fresh: Option<Afi>) {
+        if let Some(replay) = self.initial_member_replays.members.get_mut(&peer)
+            && replay.rewind
+            && !replay.resync
+            && !replay.forced
+        {
+            replay.released = fresh;
+        }
     }
 
     /// A queued change is already in the group table but not yet accepted by
@@ -686,6 +715,7 @@ impl RibManager {
                 carry: VecDeque::new(),
                 mode: Mode::Initial,
                 rewind: false,
+                released: None,
                 rearms: 0,
                 held_back: false,
                 forced: false,
@@ -981,13 +1011,7 @@ impl RibManager {
             if let Some(since) = episode {
                 replay.dirty_since.get_or_insert(since);
             }
-            // A pending rewind already covers every later cause, such as the
-            // next batch of a paged release.
-            let pending = replay.rewind;
-            if !pending {
-                replay.rearms += 1;
-            }
-            if pending {
+            if replay.coalesce_rewind(cause, dirty) {
                 replay.forced |= cause == Cause::ForcedResync;
                 if cause == Cause::ForcedResync {
                     self.force_outbound_peers.remove(&peer);
@@ -1007,7 +1031,7 @@ impl RibManager {
                 replay.sweep_done = false;
                 replay.denied = None;
                 replay.denials_done = false;
-                // Every reconcile row is a forced replay.
+                // A forced resync must resend even freshly released rows.
                 replay.forced |= cause == Cause::ForcedResync;
                 let job = if replay.resync {
                     PacedJob::GroupedResync
@@ -1422,6 +1446,7 @@ impl RibManager {
                 mode: Mode::Reconcile,
                 // Only clean single-family resends have already started a scan.
                 rewind: family.is_none(),
+                released: None,
                 rearms,
                 held_back: false,
                 forced,
@@ -1494,7 +1519,7 @@ impl RibManager {
             .and_then(|replay| replay.dirty_since)
     }
 
-    /// Restart a reconcile's scan from its first bucket. The proof stays.
+    /// Restart a reconcile at the first group prefix. The proof stays.
     fn rewind_initial_member_replay(&mut self, peer: PeerId) {
         let replay = self
             .initial_member_replays
@@ -1768,13 +1793,11 @@ impl RibManager {
             self.send_initial_replay_change(peer, operation);
             return;
         }
-        let reconcile = replay.mode == Mode::Reconcile;
-        let carry_empty = replay.carry.is_empty();
-        let rs_control = self.rs_control_context(peer);
-        let held = self.held_unicast();
-        if carry_empty && !self.fill_replay_carry(peer, gid, &mut operation) {
+        if replay.carry.is_empty() && !self.fill_replay_carry(peer, gid, &mut operation) {
             return;
         }
+        let rs_control = self.rs_control_context(peer);
+        let held = self.held_unicast();
         let replay = self
             .initial_member_replays
             .members
@@ -1804,7 +1827,7 @@ impl RibManager {
             let (position, sent) = admitted.locate_unicast(prefix);
             // A coalesced key reconciles its current row against admission,
             // and so does every key a reconcile visits.
-            if reconcile || replay.changes.coalesced(&prefix) {
+            if replay.mode == Mode::Reconcile || replay.changes.coalesced(&prefix) {
                 reconciled.push(prefix);
             } else if sent || replay.changes.owns_absent(&prefix) {
                 continue;
@@ -1818,6 +1841,10 @@ impl RibManager {
                 continue;
             }
             if let Some(entry) = slot {
+                // Still visit gaps and withdraw rows that lost their slot.
+                if sent && replay.released == Some(super::helpers::prefix_family(&prefix).0) {
+                    continue;
+                }
                 routes.push(group.rewritten_entry_route(entry, rs_control));
                 positions.push(position);
                 actions.push(entry.nh.cloned());
@@ -1988,9 +2015,9 @@ impl RibManager {
     }
 
     /// R2: withdraw admitted keys whose current slot is gone, one page of
-    /// proof positions at a time in key order. R1 visited every key the
-    /// Loc-RIB holds; a key it dropped while the replay had lost track of
-    /// its changes has no scan repair and is found only here.
+    /// proof positions at a time in key order. A row that disappeared while
+    /// the replay had lost track of its changes has no scan repair and may
+    /// be found only here.
     fn sweep_initial_member_page(&mut self, peer: PeerId, gid: usize) {
         let Ok(mut operation) = self.begin_outbound_operation(peer, 1) else {
             self.initial_member_replays.blocked.push_back(peer);
@@ -2157,9 +2184,20 @@ impl RibManager {
             };
             keys
         } else {
+            let denials = self.replay_reconciles_denials(peer, gid);
+            let group = &self.group_ribs[&gid];
+            let history = self.policy_filtered_routes.get(&peer);
             let page = self
                 .loc_rib
-                .take_member_replay_page(peer, &self.group_ribs[&gid].table);
+                .take_member_replay_page(peer, &group.table, denials, || {
+                    let old = history.map_or(0, BTreeMap::len);
+                    let limit = registration_page_rows().checked_sub(old)?;
+                    let mut keys: Vec<_> = group.list_policy_filtered(limit)?.collect();
+                    keys.extend(history.into_iter().flat_map(BTreeMap::keys));
+                    keys.sort_unstable();
+                    keys.dedup();
+                    Some(keys)
+                });
             #[cfg(test)]
             super::slice_timing::record_work(
                 "initial_member_replay_visits",

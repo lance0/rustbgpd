@@ -2825,6 +2825,14 @@ impl GroupRibOut {
         self.policy_filtered.len() + self.otc_blocked.storage_shape().0
     }
 
+    /// The denied prefixes, if listing them visits at most `limit` slots.
+    pub(in crate::manager) fn list_policy_filtered(
+        &self,
+        limit: usize,
+    ) -> Option<impl Iterator<Item = Prefix>> {
+        (self.policy_filtered.slots() <= limit).then(|| self.policy_filtered.keys().copied())
+    }
+
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }

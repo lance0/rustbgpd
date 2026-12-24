@@ -107,6 +107,7 @@ Fresh(policy) == [
     eor |-> {},             \* families whose End-of-RIB is owed
     replay |-> "off",       \* "first" table, or "repair" of a dirty client, in pages
     todo |-> {},            \* prefixes that the pages still have to visit
+    fresh |-> {},           \* of these, sent by a release and unchanged since
     waits |-> {},           \* held families that a move or a resync passed over
     old |-> FALSE]          \* a shared move did, so the record must stay
 Down(policy) == [Fresh(policy) EXCEPT !.on = FALSE]
@@ -162,8 +163,10 @@ ToMember(S, c, t0, t1, lose) ==
         part == Part(Diff(old, new), Prefixes \ k.waits)
         \* Nothing is withdrawn that the record does not have.
         m == IF k.proof.k = "keys" THEN [part EXCEPT !.wd = @ \cap k.proof.keys] ELSE part
+        changed == {p \in Prefixes : t0[p] # t1[p]}
     IN CASE k.replay # "off" ->
-              [cl |-> [k EXCEPT !.todo = @ \cup {p \in Prefixes : t0[p] # t1[p]}], net |-> n]
+              [cl |-> [k EXCEPT !.todo = @ \cup changed,
+                          !.fresh = IF Rule("change-is-sent") THEN @ \ changed ELSE @], net |-> n]
          [] k.replay = "off" /\ k.dirty ->
               [cl |-> [k EXCEPT !.extras = @ \cup flips], net |-> n]
          [] k.replay = "off" /\ ~k.dirty /\ Empty(m) -> [cl |-> k, net |-> n]
@@ -250,7 +253,8 @@ Inject(p) ==
     /\ Seen("Inject")
 
 \* What a member gets from the release of p: the change of its group's table, and
-\* the row that was left out when it joined. The pages send their own changes.
+\* the row that was left out when it joined. The pages send their own changes, but
+\* pass over a row that the release sent, unless it changes again.
 Freed(c, p, t0, t1, lose) ==
     LET k == s.cl[c]
         n == s.net[c]
@@ -261,13 +265,14 @@ Freed(c, p, t0, t1, lose) ==
         m == [ann |-> IF has /\ (pages \/ old[p] = new[p]) THEN Blank ELSE Only(new, {p}),
               wd |-> IF has /\ ~pages /\ new[p] = No THEN {p} ELSE {}, eor |-> {}]
         on == [k EXCEPT !.todo = IF pages THEN @ \cup {p} ELSE @]
-        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.waits = {}]
+        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.fresh = {}, !.waits = {}]
     IN IF k.dirty \/ p \in k.waits THEN [cl |-> k, net |-> n]
        ELSE IF k.proof.k = "lost" THEN [cl |-> behind, net |-> n]
        ELSE IF Empty(m) \/ (pages /\ ~Room(n)) THEN [cl |-> on, net |-> n]
        ELSE IF ~Room(n) THEN [cl |-> [behind EXCEPT !.proof = Record(k, Keys(old), lose)], net |-> n]
        ELSE IF ~Refused(k, m.ann, lose)
-       THEN [cl |-> [on EXCEPT !.proof = Sent(k, m)], net |-> Put(c, n, m, new, TRUE)]
+       THEN [cl |-> [on EXCEPT !.proof = Sent(k, m), !.fresh = IF pages THEN @ \cup {p} ELSE @],
+             net |-> Put(c, n, m, new, TRUE)]
        \* The record has no room for the row. If the pages or an earlier move
        \* need the record, it stays and the row waits for the resync.
        ELSE IF k.old \/ (pages /\ Rule("release-keeps-record")) THEN [cl |-> behind, net |-> n]
@@ -428,14 +433,14 @@ Page(c, p) ==
     LET k == s.cl[c]
         row == Want(s, c)[p]
         pass == row # No /\ p \notin Open(s) /\ Rule("pages-skip-held-rows")
-        m == [ann |-> IF pass THEN Blank ELSE Only(Want(s, c), {p}), eor |-> {},
+        m == [ann |-> IF pass THEN Blank ELSE Only(Want(s, c), {p} \ k.fresh), eor |-> {},
               wd |-> IF row = No /\ p \in k.proof.keys THEN {p} ELSE {}]
     IN /\ k.on /\ k.replay # "off" /\ p \in k.todo /\ ~s.move.on
        /\ Empty(m) \/ Room(s.net[c])
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Blank, TRUE),
-                    !.cl[c].todo = @ \ {p},
+                    !.cl[c].todo = @ \ {p}, !.cl[c].fresh = @ \ {p},
                     !.cl[c].proof = Sent(k, m)]
-       /\ Seen("Page")
+       /\ Seen(IF p \in k.fresh THEN "PageAfterRelease" ELSE "Page")
 
 \* The pages are done, and so is every change that arrived meanwhile. If they
 \* passed over a row, the record stays: only it says that the client lacks one
@@ -457,7 +462,7 @@ Finish(c) ==
 \* The pages cannot go on. A normal resync takes over, with the same record.
 GiveUp(c) ==
     /\ s.cl[c].on /\ s.cl[c].replay # "off" /\ ~s.move.on
-    /\ s' = [s EXCEPT !.cl[c].replay = "off", !.cl[c].todo = {}, !.cl[c].dirty = TRUE]
+    /\ s' = [s EXCEPT !.cl[c].replay = "off", !.cl[c].todo = {}, !.cl[c].fresh = {}, !.cl[c].dirty = TRUE]
     /\ Seen("GiveUp")
 
 \* ---- One client moves alone ----
@@ -483,7 +488,7 @@ Move(c, policy, home, lose) ==
                     \cup (IF ~solo /\ behind /\ Rule("carry-withdrawals") THEN s.tomb[k.home] ELSE {})
                     \cup (IF actual THEN {} ELSE Keys(base))
         next == [k EXCEPT
-            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.waits = {},
+            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.fresh = {}, !.waits = {},
             !.extras = extras,
             !.proof = IF home = "solo" /\ ~late THEN NoProof ELSE proof,
             !.base = IF actual /\ home # "solo" THEN [on |-> TRUE, rows |-> base] ELSE NoBase,
@@ -509,7 +514,7 @@ Redirect(c, to) ==
        /\ k.dirty \/ k.replay # "off"
        /\ k.proof.k = "keys" /\ ~k.base.on
        /\ s' = Tidy([s EXCEPT !.cl[c] = [k EXCEPT !.policy = to, !.home = to, !.dirty = FALSE,
-                                        !.replay = "repair", !.todo = Prefixes]])
+                                        !.replay = "repair", !.todo = Prefixes, !.fresh = {}]])
        /\ Seen("Redirect")
 
 \* ---- Members of one group move together ----

@@ -962,8 +962,7 @@ impl RibManager {
     /// Whether a selection hold on `family` leaves this session's other
     /// unicast family live. The pages carry the injected routes that the hold
     /// lets pass and skip the held family's other rows. The release then
-    /// sends the rest of that family's table, and its End-of-RIB stays owed
-    /// until that release.
+    /// fills that table before the replay resumes, and End-of-RIB follows it.
     fn held_beside_live_unicast(
         &self,
         record: &super::super::LiveSessionRecord,

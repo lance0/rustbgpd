@@ -1,4 +1,4 @@
-reviewed: 0910d1700ae8748c
+reviewed: 2891eecaaf57211e
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -13,7 +13,11 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::commit_cle
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_keys_qualify 01cd2f442e06afae
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row 05476d9d69017e84
 crates/rib/src/manager/initial_member_replay.rs RibManager::complete_initial_member_replay 7909fdaa3a1d7268
-crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 0346b244365d3c58
+crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay 1441902a897bb736
+crates/rib/src/manager/initial_member_replay.rs RibManager::note_replay_release 819367de4a800c21
+crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind b5b9c84e29fef798
+crates/rib/src/manager/initial_member_replay.rs RibManager::send_initial_member_page afa30c1a4f265707
+crates/rib/src/manager/initial_member_replay/changes.rs RibManager::record_initial_replay_changes d6cd68cb2b214ff2
 crates/rib/src/manager/initial_member_replay.rs RibManager::sweep_initial_member_page 2153b967d5d74722
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member 734d83ef5e472a34
 crates/rib/src/manager/initial_member_replay.rs RibManager::reconcile_grouped_resync d2fc296ffdfaf8a4
@@ -24,7 +28,7 @@ crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape 06cee
 crates/rib/src/manager/update_groups/membership.rs RibManager::held_beside_live_unicast 80f9d7bf11ebe385
 crates/rib/src/manager/helpers.rs unicast_deferral_exempt 629da4dd31d54977
 crates/rib/src/manager/update_groups/payload.rs AdvEntry::held_back cb1dd30cbff4018e
-crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows 122faa7c5397c558
+crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows 26d99c08891bf5c4
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_group_proof 126b011d3781097b
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof 716de189b4a780af
 crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_needs_old 805852eac18f169c
