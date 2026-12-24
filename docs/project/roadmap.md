@@ -350,8 +350,9 @@ API-injected route until route selection ends. It is also the first 0.89
 container image.
 
 v0.90.0 (2026-12-24) makes planned restarts keep good routes: rustbgpd waits
-for its neighbors' tables before it says that its own is complete. A confirmed
-transaction that is not confirmed can now be undone when `rpol_files` is set.
+for its neighbors' tables before it says that its own is complete. An abort or
+timeout of a confirmed transaction now also undoes it when `rpol_files` is set;
+before, this failed in most cases and the unconfirmed config kept running.
 `retain_pre_policy` changes import policy without asking the neighbor again,
 and `rustbgpd --check-mrt` checks a config against recorded routes. First
 tables, route-server reloads and neighbor restarts run in pages in more cases.
