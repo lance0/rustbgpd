@@ -3007,6 +3007,18 @@ impl AdmittedRecovery {
         }
     }
 
+    /// Drop the keys of `peer` after a reservation that kept them.
+    pub(in crate::manager) fn refuse_with_checkpoint(
+        &mut self,
+        peer: PeerId,
+        error: Failure,
+        checkpoint: &mut impl FnMut(bool),
+    ) {
+        if let Ok(index) = self.index_with_checkpoint(peer, checkpoint) {
+            self.fail(index, error, checkpoint);
+        }
+    }
+
     fn fail(&mut self, index: usize, error: Failure, checkpoint: &mut impl FnMut(bool)) -> Failure {
         self.free_keys(index, checkpoint);
         self.records[index].state = State::Failed(error);

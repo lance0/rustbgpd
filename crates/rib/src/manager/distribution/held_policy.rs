@@ -268,6 +268,71 @@ impl RibManager {
             .take(crate::loc_rib::REGISTRATION_PAGE_SIZE + 1)
             .copied()
             .collect();
+        self.owe_withdrawals(peer, owed)
+    }
+
+    /// The withdrawals in `batch` of rows that `peer`'s record names.
+    pub(super) fn recorded_withdrawals(
+        &self,
+        peer: PeerId,
+        batch: &super::OutboundCommitBatch<'_>,
+    ) -> Vec<(Prefix, u32)> {
+        let Some(proof) = self.pending_group_admitted.get(&peer) else {
+            return Vec::new();
+        };
+        batch
+            .unicast_withdrawals()
+            .iter()
+            .filter(|&&(prefix, id)| {
+                self.replacement_checkpoint(false);
+                proof.contains(&ExactExportKey::Unicast(prefix, id))
+            })
+            .copied()
+            .collect()
+    }
+
+    /// Give up the record of grouped `peer`, which has no room to grow. Note
+    /// the rows it names that have left the table, for the next resync. False
+    /// if they are more than a page: then the record stays.
+    pub(super) fn owe_recorded_withdrawals(
+        &mut self,
+        peer: PeerId,
+        failure: super::super::update_groups::admitted_recovery::Failure,
+    ) -> bool {
+        let rs = self.rs_control_context(peer);
+        let Some((proof, group)) = self.pending_group_admitted.get(&peer).zip(
+            self.grouped_member_of(peer)
+                .and_then(|gid| self.group_ribs.get(&gid)),
+        ) else {
+            return false;
+        };
+        let owed: Vec<(Prefix, u32)> = proof
+            .iter_with_checkpoint(|force| self.replacement_checkpoint(force))
+            .filter_map(|key| match key {
+                ExactExportKey::Unicast(prefix, id)
+                    if !group.member_retains(peer, &prefix, id, rs) =>
+                {
+                    Some((prefix, id))
+                }
+                _ => None,
+            })
+            .take(crate::loc_rib::REGISTRATION_PAGE_SIZE + 1)
+            .collect();
+        #[cfg(test)]
+        super::super::slice_timing::record_work("owed_record_keys", proof.len());
+        if !self.owe_withdrawals(peer, owed) {
+            return false;
+        }
+        self.with_summary_recovery_ledger(None, |ledger, _, readiness, live| {
+            ledger.refuse_with_checkpoint(peer, failure, &mut |force| {
+                super::super::checkpoint_with_summary_reader(readiness, None, force, live);
+            });
+        });
+        self.refresh_group_recovery_gauges();
+        true
+    }
+
+    fn owe_withdrawals(&mut self, peer: PeerId, owed: Vec<(Prefix, u32)>) -> bool {
         if owed.len() > crate::loc_rib::REGISTRATION_PAGE_SIZE {
             return false;
         }
