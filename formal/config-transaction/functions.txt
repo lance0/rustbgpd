@@ -1,4 +1,4 @@
-reviewed: 3fb7e28a9f1ccdf21132834fa9241c4c9b19f010
+reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
 src/config_transaction_control.rs check_revertible
 src/config_transaction_control.rs ConfigTransactionController::revertible_document
 src/config_transaction_control.rs ConfigTransactionController::accepted_prior_snapshot

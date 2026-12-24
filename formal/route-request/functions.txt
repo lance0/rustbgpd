@@ -1,4 +1,4 @@
-reviewed: 1758ab07057319ad2ca39dc4eb15e376ea30924a
+reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
 crates/rib/src/manager/mod.rs RibManager::set_rt_membership
 crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete
 crates/rib/src/manager/mod.rs RibManager::expire_eor_holds

@@ -1,4 +1,4 @@
-reviewed: 09f901a8b50346f757fe03a884274b010118ce05
+reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
 crates/rib/src/manager/graceful_restart.rs RibManager::reset_retention_phases
 crates/rib/src/manager/graceful_restart.rs RibManager::handle_peer_graceful_restart
 crates/rib/src/manager/graceful_restart.rs RibManager::settle_ended_session_retention

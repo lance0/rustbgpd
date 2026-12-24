@@ -1,4 +1,4 @@
-reviewed: 63e01b81b6e0b45a1cf702c04a604a09c3154f8b
+reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old

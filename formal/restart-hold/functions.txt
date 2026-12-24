@@ -1,4 +1,4 @@
-reviewed: c6dfe7c95c0a2d38a593ac7f4278626bd79a2f2d
+reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session
 crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery
