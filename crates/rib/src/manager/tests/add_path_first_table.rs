@@ -1876,6 +1876,70 @@ fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
     assert_eq!(events(manager), 2, "the second denial is reported");
 }
 
+/// A path the client's role blocks can leave there too. A refresh has
+/// recorded its block meanwhile, and the next block is reported again.
+#[test]
+fn an_otc_block_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    const FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let announce = |manager: &mut RibManager| {
+        let mut route = ipv6_route(0);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::OnlyToCustomer(64_512));
+        });
+        manager.handle_update(test_routes_received(source, vec![route]));
+        drain_route_chunks(manager);
+    };
+    let blocks = |client: &mut Slots| {
+        let sent: Vec<_> = std::iter::from_fn(|| client.output.try_recv().ok()).collect();
+        let records = records(&client.manager, client.peer, &sent);
+        (records.otc_blocked.len(), records.otc_reported.len())
+    };
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    announce(&mut manager);
+    change_other(&mut manager, FLOWSPEC, 0);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer: peer_v4(Ipv4Addr::new(10, 0, 1, 1)),
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let mut client = Slots::join_with(manager, 4096, &[FLOWSPEC], None, &[V6], None);
+    let peer = client.peer;
+    client.unlock_ipv6();
+    assert_eq!(blocks(&mut client), (0, 0));
+    client
+        .manager
+        .handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 1,
+            afi: V6.0,
+            safi: V6.1,
+            queued: Arc::default(),
+        });
+    // The resync waits until the client has read the refresh's answer.
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((ipv6_route(0).prefix, 0));
+    client.manager.handle_update(update);
+    drain_route_chunks(&mut client.manager);
+    assert!(client.manager.dirty_peers.contains(&peer));
+    assert!(client.manager.loc_rib.first_table_open(peer));
+    assert_eq!(blocks(&mut client), (1, 1));
+    for _ in 0..20 {
+        client.manager.resync_dirty_peers_bounded();
+        assert_eq!(blocks(&mut client).1, 0);
+    }
+    assert!(client.manager.owing(peer).is_none());
+    assert!(!client.manager.dirty_peers.contains(&peer));
+    assert_eq!(blocks(&mut client), (0, 0));
+    announce(&mut client.manager);
+    assert_eq!(blocks(&mut client), (1, 1));
+}
+
 /// The join leaves a `FlowSpec` message in the queue, so the resync of the
 /// unlock waits. A refresh then opens the ORF gate of IPv6 and sends its whole
 /// table. The resync owes at most a page of those rows by key; with more, the

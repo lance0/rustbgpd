@@ -5646,16 +5646,11 @@ impl RibManager {
                 .saturating_add(affected_prefixes.len());
         }
         let readiness = self.replacement_readiness.clone();
-        let mut reconcile = |current: &mut HashMap<Prefix, HashSet<u32>>,
+        let mut reconcile = |current: &mut std::collections::BTreeMap<Prefix, HashSet<u32>>,
                              pending: &mut HashMap<(Prefix, u32), crate::route::Route>,
                              live: Option<&Self>| {
             let mut checkpoint =
                 || super::checkpoint_with_summary_reader(&readiness, None, false, live);
-            super::update_groups::ensure_map_capacity_with_checkpoint(
-                current,
-                current.len().saturating_add(prefix_bound),
-                &mut checkpoint,
-            );
             super::update_groups::ensure_map_capacity_with_checkpoint(
                 pending,
                 pending.len().saturating_add(route_bound),
@@ -15376,7 +15371,10 @@ impl RibManager {
                             .pending_extra_withdraws
                             .get(&peer)
                             .map_or(0, |extra| extra.unicast.len());
-                        capacity += self.peer_otc_blocked.get(&peer).map_or(0, HashMap::len);
+                        capacity += self
+                            .peer_otc_blocked
+                            .get(&peer)
+                            .map_or(0, std::collections::BTreeMap::len);
                         capacity += self
                             .policy_filtered_routes
                             .get(&peer)
