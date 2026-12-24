@@ -4336,10 +4336,18 @@ impl RibManager {
             .keys()
             .inspect(|_| self.replacement_checkpoint(false))
             .copied()
+            // A receiver already held for its own families was captured then,
+            // or registered into that hold. Capturing it again would make it
+            // record every row of its release for another family's hold.
             .filter(|peer| {
-                self.selection_receiver_held_families(*peer)
-                    .into_iter()
-                    .any(|held| held)
+                self.peer_sendable_families
+                    .get(peer)
+                    .is_some_and(|families| {
+                        newly_held.iter().any(|family| {
+                            matches!(family.1, Safi::Unicast | Safi::MplsVpn)
+                                && families.contains(family)
+                        })
+                    })
             })
             .collect();
         let mut visits = self.frozen_group_local_visit_budget(newly_held);

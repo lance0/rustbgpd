@@ -5527,18 +5527,9 @@ fn setup_bgpls_release_manager(
         .iter()
         .find(|(p, _)| *p == feed)
         .map_or_else(|| vec![BGPLS], |(_, f)| f.clone());
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: feed,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: feed_families,
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    manager.handle_update(registering_peer_up(feed, 1));
+    for update in receive_only_waiter(feed, 1, &feed_families) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(BGPLS));
 
     for (src, nh) in [(ORR_SRC_X, orr_nh_x()), (ORR_SRC_Y, orr_nh_y())] {
@@ -5569,26 +5560,6 @@ fn setup_bgpls_release_manager(
         assert!(manager.ribs[&feed].bgpls_len() > 0);
     }
     manager
-}
-
-fn register_gr_waiter(
-    manager: &mut RibManager,
-    peer: PeerId,
-    session_id: u64,
-    families: Vec<(Afi, Safi)>,
-) {
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer,
-        session_id,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: families,
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    manager.handle_update(registering_peer_up(peer, session_id));
 }
 
 fn setup_dormant_bgpls_manager(feed: PeerId, prefixes: &[Ipv4Prefix]) -> RibManager {
@@ -5946,18 +5917,9 @@ fn orr_bgpls_collision_stage_then_release_keeps_eor_behind_routes() {
         true,
     );
     for sid in [20u64, 21] {
-        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-            peer: survivor,
-            session_id: sid,
-            peer_restart_state: false,
-            peer_gr_helper: true,
-            peer_restart_time: 120,
-            peer_gr_families: vec![BGPLS],
-            peer_enhanced_refresh: true,
-            peer_llgr_families: vec![],
-            local_llgr_stale_time: 0,
-        });
-        manager.handle_update(registering_peer_up(survivor, sid));
+        for update in receive_only_waiter(survivor, sid, &[BGPLS]) {
+            manager.handle_update(update);
+        }
     }
     manager.handle_update(RibUpdate::PeerDown {
         peer: survivor,
@@ -6168,7 +6130,9 @@ fn orr_force_only_peer_promoted_on_selection_release_resends_unchanged_rows() {
     assert_eq!(drain_final_unicast(&mut rx_no_eor).len(), prefixes.len());
     assert!(!manager.eor_pending(c_no_eor).contains(&BGPLS));
 
-    register_gr_waiter(&mut manager, feed, 77, vec![BGPLS]);
+    for update in receive_only_waiter(feed, 77, &[BGPLS]) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(BGPLS));
     let mut rx_with_eor = connect_release_client(
         &mut manager,
@@ -6297,25 +6261,9 @@ async fn a_selection_hold_that_starts_late_hides_the_topology_from_every_client(
     };
     assert_eq!(next_hop(&mut bound), Some(orr_nh_y()));
 
-    tx.send(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![family],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: Vec::new(),
-        local_llgr_stale_time: 0,
-    })
-    .await
-    .unwrap();
-    let mut up = registering_peer_up(waiter, 0);
-    let RibUpdate::PeerUp { session_id, .. } = &mut up else {
-        unreachable!()
-    };
-    *session_id = 1;
-    tx.send(up).await.unwrap();
+    for update in receive_only_waiter(waiter, 1, &[family]) {
+        tx.send(update).await.unwrap();
+    }
     assert_eq!(query_orr_status(&tx).await.topology_nodes, 0);
     advance_orr_resync_ticks(&tx, 4).await;
     assert_eq!(next_hop(&mut bound), Some(orr_nh_x()));
@@ -6516,20 +6464,9 @@ impl OrrClients {
     /// Connect the held feeder, which starts a hold.
     fn hold(&mut self, session_id: u64) {
         let peer = peer_v4(HELD_FEED);
-        self.manager
-            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
-                peer,
-                session_id,
-                peer_restart_state: false,
-                peer_gr_helper: true,
-                peer_restart_time: 120,
-                peer_gr_families: vec![BGP_LS],
-                peer_enhanced_refresh: true,
-                peer_llgr_families: Vec::new(),
-                local_llgr_stale_time: 0,
-            });
-        self.manager
-            .handle_update(registering_peer_up(peer, session_id));
+        for update in receive_only_waiter(peer, session_id, &[BGP_LS]) {
+            self.manager.handle_update(update);
+        }
     }
 
     /// Deliver everything owed to the clients.

@@ -11,7 +11,9 @@ After a review, change the commit, to one on main: a squash merge drops others.
 
 Comments, formatting and lint attributes do not count. The reader is lexical. It
 does not expand macros or follow calls: a changed helper, constant or type is
-noticed only if a listed function changes with it. Functions of one name in a
+noticed only if a listed function changes with it. Nor does it see what stands before
+`fn` (`async`, `#[cfg]`) or a tuple's last comma; nested block comments can
+report a function that did not change. Functions of one name in a
 file (`cfg` variants, two trait impls) count as one. Items under exactly
 `#[cfg(test)]` or `#[test]` are skipped; `cfg(any(test, ..))` is not.
 """

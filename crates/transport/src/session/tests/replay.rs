@@ -1810,10 +1810,8 @@ fn replay_rib(
     while let Ok(mut update) = registration.try_recv() {
         match &mut update {
             RibUpdate::SetPeerExportEncoder { .. } if case == C::MissingEncoder => continue,
-            RibUpdate::SetPeerGracefulRestartContext {
-                peer_gr_families, ..
-            } => {
-                *peer_gr_families = vec![family];
+            RibUpdate::SetPeerGracefulRestartContext { peer_gr_helper, .. } => {
+                *peer_gr_helper = case == C::Withheld;
             }
             RibUpdate::PeerUp {
                 outbound_tx,
