@@ -1202,11 +1202,9 @@ async fn learned_external_member_keeps_its_asn_pinned() {
             false,
         )
         .unwrap();
-    {
-        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
-        managed.remote_asn = 0;
-        managed.transport_config = resolved.transport_config;
-    }
+    mgr.peers.get_mut(&key(addr)).unwrap().remote_asn = 0;
+    mgr.peers
+        .set_transport_config(&key(addr), resolved.transport_config);
     mgr.register_session(91, &key(addr));
     mgr.handle_session_notification(open_received(91, addr, 65002))
         .await;

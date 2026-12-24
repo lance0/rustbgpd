@@ -1001,12 +1001,14 @@ async fn missed_export_probe_never_addresses_an_unassigned_or_reassigned_neighbo
         let successor = PeerId::allocate(addr.into());
         assert_ne!(original, successor);
         let managed = mgr.peers.get_mut(&key(addr)).unwrap();
-        managed.transport_config.rib_peer = if unassigned {
-            managed.is_dynamic = true;
+        managed.is_dynamic |= unassigned;
+        let mut config = managed.transport_config.clone();
+        config.rib_peer = if unassigned {
             RibPeerSlot::allocate_after_open()
         } else {
             RibPeerSlot::assigned(original)
         };
+        mgr.peers.set_transport_config(&key(addr), config);
         if !unassigned {
             mgr.rib_peers
                 .insert(key(addr), RibPeerSlot::assigned(successor));
