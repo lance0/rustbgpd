@@ -1033,8 +1033,11 @@ What happens:
    comes together with a change of an inbound prefix limit or
    `max_prefix_action`, even on a different peer, or of
    `discard_path_attributes`, `accept_origin_validation_state` or
-   `next_hop_ownership` on a neighbor that the policy change reaches. In these
-   policy cases reload the authentication change first, then the rest together.
+   `next_hop_ownership` on a neighbor whose import policy changes in an earlier
+   reload step. One neighbor record, or one peer-group definition, that changes
+   its own import policy together with one of these three settings is accepted.
+   In these policy cases reload the authentication change first, then the rest
+   together.
    See the
    [reload matrix](reload-matrix.md#sighup-reload-routes). Apply
    independently reloadable families in separate reloads.
