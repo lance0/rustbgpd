@@ -251,7 +251,7 @@ fn a_small_writer_ends_while_changes_go_on() {
         (64, 1_024, 3),
     ] {
         let mut feed = Feed::new(4_096, per);
-        let mut joined = joined(4_096, 2, room);
+        let mut joined = joined(4_096, 3, room);
         let Joined { published, clients } = &mut joined;
         let mut passes = 0;
         while clients.iter().any(|client| !client.ended) {

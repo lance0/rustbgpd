@@ -988,7 +988,6 @@ impl RibManager {
             || matches!(replay.phase, Phase::PrepareProof)
             || !self.pending_route_batches.is_empty()
             || self.unicast_distribution_pending()
-            || self.source_departure.is_some()
         {
             return false;
         }
@@ -1025,8 +1024,8 @@ impl RibManager {
     /// before End-of-RIB, or before the scan moves on. A turn is unfinished if
     /// it began with only repairs left, or if it left the scan where it was.
     /// The member then keeps its place and the next intake slot, and the
-    /// number of its pages in these turns is limited. A writer without room for the marker,
-    /// and for a page before it if one is left, ends the turn uncounted.
+    /// number of its pages in these turns is limited. A full writer ends the
+    /// turn uncounted.
     fn catch_up_initial_member(&mut self, peer: PeerId) {
         #[cfg(test)]
         super::slice_timing::record_work("initial_replay_catch_ups", 1);
@@ -1043,12 +1042,6 @@ impl RibManager {
             if self.initial_member_replays.ready.back() != Some(&peer)
                 || self.initial_member_replays.members[&peer].rewind
             {
-                return;
-            }
-            let room = operation.as_ref().map_or(0, OutboundOperation::reserved)
-                + self.initial_member_replays.members[&peer].sender.capacity();
-            let ready = self.replay_scan_status(peer) == RegistrationScanStatus::Ready;
-            if room < 2 - usize::from(ready) {
                 return;
             }
             if pages == CATCH_UP_PAGES || start.elapsed() >= self.flush_poll_budget {
