@@ -457,7 +457,7 @@ fn compare(manager: &mut RibManager, left: PeerId, right: PeerId) -> UpdateGroup
     manager.handle_update(crate::RibUpdate::QueryNeighborRibSnapshots {
         peers: vec![left],
         comparison: Some((left, right)),
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
         reply: tx,
     });
     rx.try_recv().unwrap().comparison.unwrap()

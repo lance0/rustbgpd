@@ -324,7 +324,7 @@ fn observe_recording(
             peers: Vec::new(),
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
         })
         .unwrap();
     let pending = Arc::new(Mutex::new(

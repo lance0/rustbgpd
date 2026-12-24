@@ -369,7 +369,8 @@ async fn retained_route_replacement(promote_candidate: bool) {
         rustbgpd_transport::SessionIdentity::primary(original_id),
     );
     insert_test_managed_peer(&mut mgr, peer_addr, handle, false);
-    mgr.peers.get_mut(&key(peer_addr)).unwrap().transport_config = retained_config;
+    mgr.peers
+        .set_transport_config(&key(peer_addr), retained_config);
     mgr.peers[&key(peer_addr)]
         .handle()
         .start_inbound_timeout(0, Duration::from_secs(2))

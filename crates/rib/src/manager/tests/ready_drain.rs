@@ -151,7 +151,7 @@ async fn assert_timer_drain_yields_before_backlog_is_empty(pending_chunk: bool) 
             peers: Vec::new(),
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
         })
         .unwrap();
     let (readiness, mut readiness_response) = oneshot::channel();
@@ -312,7 +312,7 @@ async fn timer_drain_preserves_newly_accepted_policy_transition_fence() {
             peers: Vec::new(),
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
         })
         .unwrap();
     let (reply, mut readiness) = oneshot::channel();
@@ -597,7 +597,7 @@ async fn startup_release_answers_readiness_and_summaries_between_batches() {
         .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
             peers: Vec::new(),
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         })
         .unwrap();

@@ -131,7 +131,7 @@ pub use update::{
     OutboundPrefixLimitViolation, OutboundResyncState, OutboundRouteUpdate, PacedApplyOutcome,
     PacedMemberCost, PageSource, PeerExportPolicyReplacement, PeerExportPolicyRestoreReceipt,
     PeerOutboundState, PeerRetention, PlannedGroupability, ReceivedFlowSpecRoute, RetainedEnd,
-    RibCommandError, RibReadinessError, RibReadinessQuery, RibRowFilter, RibRowsPage,
+    RetainedRows, RibCommandError, RibReadinessError, RibReadinessQuery, RibRowFilter, RibRowsPage,
     RibSummaryQuery, RibUpdate, RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter,
     RouteQueryKey, RouteQueryPlanKind, RouteQueryScope, RouteSourceIdentity, RpkiValidationCounts,
     RtcRouteQueryKey, RuleExclusion, SelectionDeferralPeerFamilyState, SharedGroupEncode,

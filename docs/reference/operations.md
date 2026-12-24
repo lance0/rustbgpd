@@ -6373,10 +6373,11 @@ all-peers toggle:
 - a dynamic neighbor whose last session went down with an operator intent
   still pending (graceful shutdown, an unfired route refresh or export
   change), through its dead-letter entry. That table holds at most
-  `dynamic_neighbor_limit` entries and evicts the oldest when full. A
-  dynamic neighbor without an entry, including an evicted one, is accepted
-  as a new peer with no graceful-shutdown intent; re-run `rbgp gshut --all`
-  after it reconnects.
+  `dynamic_neighbor_limit` entries and evicts the oldest when full. Deleting
+  a static neighbor configured at the same address since then drops the entry
+  too. A dynamic neighbor without an entry, including an evicted one, is
+  accepted as a new peer with no graceful-shutdown intent; re-run
+  `rbgp gshut --all` after it reconnects.
 
 The command returns once every live session has accepted the toggle. A session
 that times out keeps its setting and is reported as a failure; run the command

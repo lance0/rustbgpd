@@ -143,7 +143,7 @@ fn observe_apply(manager: &mut RibManager, txn: u64) -> BTreeMap<&'static str, u
         .try_send(crate::RibSummaryQuery::NeighborRibSnapshots {
             peers: Vec::new(),
             comparison: None,
-            include_retained: true,
+            include_retained: crate::RetainedRows::All,
             reply,
         })
         .unwrap();

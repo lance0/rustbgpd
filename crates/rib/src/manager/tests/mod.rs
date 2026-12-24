@@ -610,7 +610,7 @@ fn neighbor_rib_snapshot_query_projects_policy_stats() {
         peers: vec![peer],
         comparison: None,
         reply,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
     });
     let response = response
         .try_recv()
@@ -1341,7 +1341,7 @@ async fn query_neighbor_policy_stats(
     tx.send(RibUpdate::QueryNeighborRibSnapshots {
         peers: vec![peer],
         comparison: None,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
         reply: reply_tx,
     })
     .await
