@@ -311,8 +311,8 @@ device/inode, readable valid `/proc/self/timens_offsets`, and a sampleable and
 representable `CLOCK_BOOTTIME` deadline. When the complete live domain matches
 exactly at startup, that deadline is insulated from discontinuous
 `CLOCK_REALTIME` steps between shutdown and startup. Otherwise startup uses the
-marker's generation-bound wall deadline, capped by the current configured
-restart maximum; a forward wall-clock step can shorten or expire that fallback.
+marker's generation-bound wall deadline, capped by the
+[restart window](#planned-restart-window); a forward wall-clock step can shorten or expire that fallback.
 If publication cannot form a complete v3 marker, it emits generation-bound v2.
 Checkpoint failure similarly selects a generationless v3 when available or
 wall-only v1 marker. The current boot path still rebuilds all routing state from
@@ -3018,6 +3018,13 @@ valid marker the start is cold: nothing waits.
   negotiated RFC 8538 keep them, and long-lived retention also needs the
   neighbor's LLGR capability. If no neighbor kept any, the only effect is one
   restart window on the next start.
+- **A crash after the start.** The marker file stays until the restart window
+  ends. If rustbgpd crashes or fails to start before that, the next start is a
+  planned restart again with a new window, as long as the marker is valid:
+  neighbors with LLGR must keep the routes across restarts in a row
+  (RFC 9494 §4.2). After the window the file is gone, and a crash is followed
+  by a cold start. To force a cold start, delete the file while rustbgpd is
+  stopped.
 - **Clocks.** After a host reboot only the wall clock can tell how long the
   stop took. If it is wrong at the start, the marker can expire early or late.
   The window keeps its limit in either case.

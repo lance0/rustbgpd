@@ -3553,6 +3553,53 @@ fn sigterm_marker_window_follows_an_llgr_stale_time_raised_at_runtime() {
     );
 }
 
+/// A crash inside the restart window leaves the marker for the next start: the
+/// neighbors still keep our routes. The window ends it, although the marker is
+/// valid for years, and a later crash is followed by a cold start.
+#[test]
+fn a_crash_keeps_the_restart_marker_until_the_window_ends() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&path);
+    let config = std::fs::read_to_string(&path).unwrap();
+    let start = |window: &str| {
+        std::fs::write(
+            &path,
+            config.replace(
+                "graceful_restart = false",
+                &format!("gr_restart_time = {window}"),
+            ),
+        )
+        .unwrap();
+        spawn_daemon(temp.path(), &path)
+    };
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    std::fs::write(&marker, "version = 1\nexpires_at_unix = 4102444800\n").unwrap();
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut daemon = start("120");
+    daemon.wait_for_log_line("detected GR restart marker");
+    drop(daemon); // SIGKILL
+    assert!(marker.exists(), "a start must not use up the marker");
+
+    let mut daemon = start("1");
+    daemon.wait_for_log_line("detected GR restart marker");
+    let until = Instant::now() + Duration::from_secs(10);
+    while marker.exists() {
+        assert!(Instant::now() < until, "{}", daemon.logs());
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(daemon);
+
+    let mut daemon = start("120");
+    daemon.wait_for_log_line("rustbgpd ready:");
+    assert!(
+        !daemon.logs().contains("detected GR restart marker"),
+        "{}",
+        daemon.logs()
+    );
+}
+
 /// The IPv4 unicast End-of-RIB, an UPDATE without routes.
 fn ipv4_end_of_rib() -> [u8; 23] {
     let mut message = [0xff; 23];

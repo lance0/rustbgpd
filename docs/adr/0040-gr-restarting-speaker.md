@@ -175,7 +175,15 @@ The one value is now two, both over the same neighbors as before:
   at most the largest `gr_restart_time`. A neighbor with `llgr_stale_time`
   counts with at least 30 seconds, the fixed limit for a neighbor that has not
   returned. The window bounds Restart State, selection deferral, the
-  End-of-RIB waits and the marker file, so none of them lasts for hours.
+  End-of-RIB waits and the marker file, so a long `llgr_stale_time` never
+  lengthens any of them beyond those 30 seconds.
+
+A start does not use up the marker. It stays until the window ends, so a crash
+or a failed start before that is followed by another planned restart. This is
+the earlier behavior, and it fits RFC 9494 §4.2: across restarts in a row, a
+neighbor keeps the stale routes until its Long-Lived Stale Time ends, and an
+early End-of-RIB from a cold start would delete them. The cost is one bounded
+window per start.
 
 Restart State is set in the long-lived phase too. RFC 4724 §4.1 requires it of
 a speaker that has restarted, and RFC 9494 does not change that. It also tells
