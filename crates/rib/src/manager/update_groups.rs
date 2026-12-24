@@ -1326,7 +1326,9 @@ impl GroupRibOut {
 
     /// Record a write about to change what [`Self::inventory_log`] tracks at
     /// `key`. The first one keeps the slab handle from before all of them.
+    /// The control index reads the same rows, so it is no longer exact.
     fn log_inventory_write(&mut self, key: (Prefix, u32)) {
+        self.rs_index_proof = None;
         if let Some(log) = &mut self.inventory_log {
             log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
         }
@@ -1339,7 +1341,6 @@ impl GroupRibOut {
         // Attribute edits and source flips keep the same key and slot; capture
         // subtracts today's sources, never a previous member's exclusions.
         let key = (delta.prefix, delta.path_id);
-        self.rs_index_proof = None;
         self.log_inventory_write(key);
         if delta.path_id == 0
             && let Some(writes) = &mut self.cohort_writes
@@ -2219,7 +2220,6 @@ impl GroupRibOut {
         for transition in transitions {
             checkpoint();
             let key = (transition.prefix, transition.path_id);
-            self.rs_index_proof = None;
             self.log_inventory_write(key);
             if transition.path_id == 0
                 && let Some(writes) = &mut self.cohort_writes
