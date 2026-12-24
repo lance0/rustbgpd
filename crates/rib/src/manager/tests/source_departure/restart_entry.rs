@@ -1,4 +1,4 @@
-//! Restarting the preferred source forces a real change at every prefix.
+//! Direct LLGR forces a real change at every prefix. Ordinary GR does not.
 
 use super::*;
 use crate::manager::slice_timing::group_work;
@@ -92,8 +92,12 @@ async fn takeover(clients: u8, rows: u32, pcb: bool) -> [usize; 2] {
     INPUT_WORK.set([0; 2]);
     let mut total = [0; 2];
     let mut peak = [0; 2];
-    tx.try_send(super::super::timer_cutoffs::restart(SOURCE, 0, 120, 300))
-        .unwrap();
+    let mut restart = super::super::timer_cutoffs::llgr_end(SOURCE);
+    let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut restart else {
+        unreachable!()
+    };
+    *session_id = 0;
+    tx.try_send(restart).unwrap();
     drop(tx);
     let mut actor = Box::pin(manager.run_actor());
     let end = poll_fn(|cx| {
@@ -116,7 +120,10 @@ async fn takeover(clients: u8, rows: u32, pcb: bool) -> [usize; 2] {
     .await;
     assert!(end.dirty_peers.is_empty());
     assert_eq!(
-        end.ribs[&peer_v4(SOURCE)].gr_stale_family_len(V4),
+        end.ribs[&peer_v4(SOURCE)]
+            .iter()
+            .filter(|route| route.is_llgr_stale)
+            .count(),
         rows as usize
     );
     for i in 0..rows {

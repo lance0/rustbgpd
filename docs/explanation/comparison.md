@@ -584,7 +584,7 @@ member individually.
 | eBGP over iBGP | Yes | Yes | Yes | Yes | Yes |
 | CLUSTER_LIST length | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
 | ORIGINATOR_ID | Yes | Yes | Yes | No[^gobgp-bestpath] | Yes |
-| Stale route demotion | GR and LLGR | LLGR[^frr-stale] | LLGR | LLGR | No |
+| Stale route demotion | LLGR[^gr-stale] | LLGR[^frr-stale] | LLGR[^bird-stale] | LLGR | No |
 | RPKI preference (built-in step)[^rpki-step] | Yes | No | No | No | No |
 | AIGP | No | Yes | Yes | No[^gobgp-bestpath] | No |
 | Multipath/ECMP | Yes[^multipath] | Yes | Yes | Yes | Add-Path send only[^openbgpd-ecmp] |
@@ -594,9 +594,54 @@ member individually.
     comparison](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L440-L540)
     does not read them. The router-ID step compares the advertising peer's ID.
 
-[^frr-stale]: FRR 10.7.1 ranks paths carrying `LLGR_STALE` last. An ordinary
-    graceful-restart stale path loses only at the final neighbor-address
-    tiebreak.
+[^gr-stale]: [RFC 9494 §4.2](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.2)
+    says that "while the procedures of GR are in effect, route preference
+    would not be affected"; only the long-lived period treats retained
+    routes as least preferred. [RFC 4724 §4.2](https://www.rfc-editor.org/rfc/rfc4724.html#section-4.2)
+    likewise says the receiving speaker "MUST NOT differentiate between
+    stale and other routing information during forwarding." rustbgpd keeps
+    the ordinary GR-stale flag for retention, explain output and metrics.
+    The flag does not affect rank or suppress export. The LLGR export gate
+    checks local LLGR-stale state and the `LLGR_STALE` community. Either
+    makes a route least preferred in every address family. If both routes
+    are least preferred, the later tie-breaks apply
+    ([RFC 9494 §4.4](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.4)).
+
+[^frr-stale]: FRR 10.7.1 checks the `LLGR_STALE` community first in
+    [`bgp_path_info_cmp`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L1020-L1038).
+    Ordinary `BGP_PATH_STALE` (set for GR wait and enhanced route refresh at
+    [`L7242-L7246`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L7242-L7246))
+    has one check, in step 15 immediately before neighbor-address comparison
+    and after router ID and cluster-list length
+    ([`L1753-L1829`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L1753-L1829)).
+    A fresh path wins there when both paths reach the check, while two fresh
+    paths would continue to neighbor address. The same step carries the
+    source comment that a stale path's peer router ID is zero and wins the
+    earlier router-ID comparison when no `ORIGINATOR_ID` is present, so FRR's
+    ordinary-GR tie behavior is not identical to treating the path as fresh.
+    Multipath equality is decided earlier, in step 11
+    ([`L1635-L1685`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L1635-L1685)),
+    and the multipath candidate loop admits `NSF_WAIT` peers
+    ([`L3712-L3736`](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L3712-L3736));
+    an ordinary GR-stale path can share an ECMP set with a fresh path, while
+    a path carrying `LLGR_STALE` cannot.
+
+[^bird-stale]: BIRD 3.3.3 defines `rte_stale()` only from the `LLGR_STALE`
+    community and depreferences only that case before `LOCAL_PREF` in
+    [`bgp_rte_better`](https://gitlab.nic.cz/labs/bird/-/blob/v3.3.3/proto/bgp/attrs.c#L3025-L3061).
+    Ordinary GR uses a table refresh cycle
+    ([`bgp_handle_graceful_restart`](https://gitlab.nic.cz/labs/bird/-/blob/v3.3.3/proto/bgp/bgp.c#L1717-L1723))
+    and leaves the route's comparison unchanged, so a GR-stale path ties and
+    breaks like a fresh path; the final tie-break is peer address
+    ([`L3144-L3172`](https://gitlab.nic.cz/labs/bird/-/blob/v3.3.3/proto/bgp/attrs.c#L3144-L3172)).
+    BIRD documents ECMP export as the Kernel protocol's
+    [`merge paths`](https://bird.nic.cz/doc/bird-3.3.3.html#krt-merge-paths)
+    option, which is off by default, defaults to a limit of 16 when enabled,
+    takes the exported route's properties from the best path and adds the
+    non-best paths only as next hops. [`bgp_rte_mergable`](https://gitlab.nic.cz/labs/bird/-/blob/v3.3.3/proto/bgp/attrs.c#L3177-L3194)
+    rejects a pair that differs in `LLGR_STALE` state and ignores router ID,
+    cluster list and peer address, so ordinary GR-stale and fresh paths can
+    merge while an `LLGR_STALE` path cannot.
 
 [^rpki-step]: FRR 10.7.1, BIRD 3.3.3 and 2.19.3, GoBGP v4.12.0 and OpenBGPD 9.3
     apply RPKI origin state through policy, for example by rejecting Invalid
@@ -613,7 +658,10 @@ member individually.
     `[global].multipath_relax` knob relaxes the default exact-`AS_PATH` grouping
     to `AS_PATH`-length-only (FRR's `bgp bestpath as-path multipath-relax`).
     Per-class caps (`maximum_paths_ebgp` / `maximum_paths_ibgp`, FRR parity) let
-    eBGP and iBGP groups carry different widths. The global
+    eBGP and iBGP groups carry different widths. ECMP grouping uses the same
+    stale rank as selection: ordinary GR-stale paths group with fresh paths,
+    while locally LLGR-stale and `LLGR_STALE` paths stay in a separate
+    least-preferred group. The global
     `[global].link_bandwidth_weighted` knob (ADR-0068) weights ECMP next-hops by
     their lowest usable RFC 10005 Link Bandwidth Extended Community (receiver
     subset; exact type 0x00/0x40). Zero or unusable values use equal-cost

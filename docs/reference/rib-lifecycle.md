@@ -1717,9 +1717,10 @@ remains fails the registration over to the survivor
 **Entry into graceful restart.** Entry marks the source's retained unicast
 routes stale, with a readiness checkpoint per table slot. It also deletes
 routes that an earlier restart left stale, unless the ended session signaled a
-graceful end. A stale route only ranks lower than before, so two kinds of
-prefix keep their winner and what every receiver was sent. The RIB neither
-re-selects them nor stages them again:
+graceful end. Ordinary GR changes neither a route's rank nor its equal-cost
+membership. The stored winner takes the stale flag, but a change to that
+flag alone sends no UPDATE. The RIB skips selection and staging for two
+kinds of unicast prefix:
 
 - The source has the only path. The stored best route is marked stale where
   it is.
@@ -1736,8 +1737,8 @@ staleness, and while a selection hold is pending or active for any family. A fam
 straight to long-lived staleness (restart time zero) is selected once, when
 its routes are promoted. Other address families re-select every retained key.
 A prefix that is not re-selected sends no best-changed route event. The FIB
-still reads its candidates again, because a stale path can leave an
-equal-cost set. During an RPKI or ASPA validation walk, a prefix that is not
+still reads its candidates again to pick up the new flags. During an RPKI or
+ASPA validation walk, a prefix that is not
 re-selected gets its new verdict when the walk reaches it, as every other
 untouched prefix does.
 

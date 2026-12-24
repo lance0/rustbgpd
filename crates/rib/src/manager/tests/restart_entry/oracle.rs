@@ -117,19 +117,6 @@ fn sorted(routes: &[Route]) -> Vec<String> {
     rows
 }
 
-/// A stored winner, with its staleness as selection ranks it. A route that
-/// arrived tagged `LLGR_STALE` ranks the same with either flag, and then
-/// selection leaves the stored flags as they were.
-fn stored(route: &Route) -> String {
-    let rank = crate::best_path::stale_rank(route);
-    let unflagged = Route {
-        is_stale: false,
-        is_llgr_stale: false,
-        ..route.clone()
-    };
-    format!("{} rank={rank}", seen(&unflagged))
-}
-
 #[derive(Clone, Copy)]
 struct Session {
     address: Ipv4Addr,
@@ -324,7 +311,7 @@ impl Side {
         let mut multipath = Vec::new();
         for relax in [false, true] {
             for set in query_fib_install_candidates_relax(&self.tx, 4, relax).await {
-                multipath.push(format!("{relax} {} {:?}", stored(&set.best), set.next_hops));
+                multipath.push(format!("{relax} {} {:?}", seen(&set.best), set.next_hops));
             }
         }
         multipath.sort();
@@ -344,11 +331,7 @@ impl Side {
         let wires = wires.collect();
         let fib_woken = self.fib.has_changed().unwrap();
         self.fib.borrow_and_update();
-        let mut best: Vec<_> = query_best_routes(&self.tx)
-            .await
-            .iter()
-            .map(stored)
-            .collect();
+        let mut best: Vec<_> = query_best_routes(&self.tx).await.iter().map(seen).collect();
         best.sort();
         let outcome = Outcome {
             best,

@@ -675,6 +675,9 @@ struct Harness {
     held: bool,
     /// Prefix to the exempt injections on its wire rows at the last check.
     blackholed: BTreeMap<usize, BTreeSet<usize>>,
+    /// Exempt rows of an expired source that the late refresh sends again.
+    /// Each may leave the wire once, also when a local path replaces it.
+    expired_blackholes: BTreeMap<usize, BTreeSet<usize>>,
     /// Current writer's known locally admitted exempt prefixes. A legitimate
     /// local withdrawal retires the entry once no local exempt export still
     /// wants the prefix; a received row never enters it. Reconnect retires
@@ -766,6 +769,7 @@ impl Harness {
             orf_gated: config.orf,
             held: false,
             blackholed: BTreeMap::new(),
+            expired_blackholes: BTreeMap::new(),
             continuous_blackhole: BTreeSet::new(),
             session: OBSERVER_SESSION,
             stale: HashSet::new(),
@@ -1252,18 +1256,9 @@ impl Harness {
         }
     }
 
-    /// Best first: a fresh path before a GR-stale one (RFC 4724 tier,
-    /// `best_path::stale_rank`), then higher `LOCAL_PREF`.
-    fn rank(&self, injection: usize) -> (bool, std::cmp::Reverse<u32>) {
-        let stale = self.source_gr.as_ref().is_some_and(|gr| {
-            gr.stale
-                .iter()
-                .any(|key| self.received.get(key) == Some(&injection))
-        });
-        (
-            stale,
-            std::cmp::Reverse(self.injections[injection].preference),
-        )
+    /// Ordinary GR keeps the same preference. This model has no LLGR.
+    fn rank(&self, injection: usize) -> std::cmp::Reverse<u32> {
+        std::cmp::Reverse(self.injections[injection].preference)
     }
 
     /// The source's route for injection `injection` at `(index, path)`.
@@ -1492,8 +1487,9 @@ impl Harness {
             let gr = self.source_gr.as_ref().expect("open window");
             self.received.retain(|key, _| !gr.stale.contains(key));
             let continuous = self.wanted_blackholes();
-            self.blackholed
-                .retain(|index, _| continuous.contains(index));
+            (self.blackholed, self.expired_blackholes) = std::mem::take(&mut self.blackholed)
+                .into_iter()
+                .partition(|(index, _)| continuous.contains(index));
         }
         let mut announced = Vec::new();
         for ((index, path), old) in paths {
@@ -2118,7 +2114,7 @@ impl Harness {
         for &index in self
             .blackholed
             .keys()
-            .filter(|index| wanted.contains(index))
+            .filter(|index| wanted.contains(index) && !self.expired_blackholes.contains_key(index))
         {
             prop_assert!(
                 blackholed.contains_key(&index),
@@ -2133,6 +2129,8 @@ impl Harness {
             );
         }
         self.track_continuous_blackhole();
+        self.expired_blackholes
+            .retain(|index, rows| blackholed.get(index) == Some(rows));
         self.blackholed = blackholed;
         Ok(())
     }
@@ -4485,6 +4483,48 @@ fn late_refresh_reannounces_an_expired_blackhole() {
     );
     assert!(harness.exempt_rows().contains_key(&0));
     assert!((harness.source_expirations() - 1.0).abs() < f64::EPSILON);
+}
+
+/// The expired received BLACKHOLE won until its sweep. A plain local path
+/// then takes over the row in place until the late refresh.
+#[test]
+fn late_refresh_replaces_an_expired_blackhole_in_place() {
+    let config = Config {
+        grouped: false,
+        add_path: false,
+        per_client_best: false,
+        orf: false,
+        limit: false,
+        late: false,
+    };
+    let setup = [
+        Op::Inject {
+            prefix: 2,
+            path: 0,
+            preference: 0,
+            blackhole: false,
+        },
+        Op::Receive {
+            prefix: 2,
+            path: 0,
+            preference: 0,
+            blackhole: true,
+        },
+        Op::RestartPeer {
+            source: false,
+            restart: 1,
+            stale: 0,
+        },
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::AdvancePastDeadlinesAndRefresh,
+    ];
+    if let Some(reason) = failure(config, &setup, &[]) {
+        panic!("{reason}");
+    }
 }
 
 /// A refused send leaves one row owed. The late sweep and refresh wait for

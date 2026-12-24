@@ -1310,7 +1310,8 @@ impl FlowSpecRoute {
     }
 
     /// Whether a peer that holds `self` would be sent the same UPDATE for
-    /// `other`. Everything but the receive time counts: the session builds
+    /// `other`. Ordinary GR status and receive-only fields don't change
+    /// the UPDATE. The session builds
     /// the reflection attributes (`ORIGINATOR_ID`) from `origin_type` and
     /// `peer_router_id`, not from `attributes` alone. The destructuring makes
     /// a new field a decision here instead of an omission.
@@ -1324,7 +1325,7 @@ impl FlowSpecRoute {
             received_at: _,
             origin_type,
             peer_router_id,
-            is_stale,
+            is_stale: _,
             is_llgr_stale,
             path_id,
             received_as_path: _,
@@ -1333,7 +1334,6 @@ impl FlowSpecRoute {
             && *path_id == other.path_id
             && *origin_type == other.origin_type
             && *peer_router_id == other.peer_router_id
-            && *is_stale == other.is_stale
             && *is_llgr_stale == other.is_llgr_stale
             && *afi == other.afi
             && *rd == other.rd
@@ -2008,7 +2008,7 @@ mod tests {
     }
 
     #[test]
-    fn flowspec_same_advertisement_ignores_the_received_path() {
+    fn flowspec_same_advertisement_ignores_the_received_path_and_ordinary_restart() {
         let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::new(198, 51, 100, 1));
         let mut with_received = route.clone();
         with_received.received_as_path = Some(Arc::new(Some(rustbgpd_wire::AsPath {
@@ -2018,6 +2018,11 @@ mod tests {
             with_received.same_advertisement(&route),
             "receive-only provenance is not part of the advertised UPDATE"
         );
+        with_received.is_stale = true;
+        assert!(with_received.same_advertisement(&route), "ordinary restart");
+        with_received.is_llgr_stale = true;
+        assert!(!with_received.same_advertisement(&route), "long-lived");
+        with_received.is_llgr_stale = false;
         route.attributes = AttrSet::new(vec![PathAttribute::AsPath(rustbgpd_wire::AsPath {
             segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
         })]);

@@ -2,18 +2,20 @@
 # M29 interop test — rustbgpd EVPN Route Reflector ↔ FRR VTEP
 #
 # Phase 1 scope: control-plane sanity. Validates that:
-#   1. FRR 10.x reaches Established with L2VPN/EVPN capability negotiated.
-#   2. rustbgpd's gRPC ListBestEvpnRoutes RPC returns a well-formed response.
-#   3. Capability negotiation state on the rustbgpd side shows EVPN.
-#   4. Session flaps cleanly on restart (no stale state).
+#   1. FRR reaches Established with the L2VPN/EVPN family.
+#   2. FRR reports the L2VPN/EVPN capability negotiated.
+#   3. rustbgpd's gRPC ListNeighbors reports the FRR peer Established.
+#   4. rustbgpd's gRPC ListBestEvpnRoutes returns a well-formed response
+#      (the route table may be empty; Phase 1 configures no VNIs or bridges).
 #
 # Not in Phase 1: VXLAN data-plane interfaces, MAC learning, Type 2
 # exchange. Those require kernel-level VXLAN setup inside the containers
 # and are pushed to follow-up work once the basic RR is production-tested.
 #
 # Prerequisites:
+#   - docker build --target dev -t rustbgpd:dev .
 #   - containerlab deployed: containerlab deploy -t tests/interop/m29-evpn-rr-frr.clab.yml
-#   - grpcurl installed on the host
+#   - grpcurl and jq installed on the host
 #
 # Usage:
 #   bash tests/interop/scripts/test-m29-evpn-rr-frr.sh
