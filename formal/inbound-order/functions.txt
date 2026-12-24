@@ -1,4 +1,4 @@
-reviewed: dc16d0eedd7367de
+reviewed: 9ddd29363f05be53
 crates/rib/src/manager/parked_primaries.rs classify 3ca0ff863e2afeb8
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
@@ -22,3 +22,4 @@ crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of 1
 crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer ffe28a0cc417c8fa
 crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies 474a4ecd8898088b
 crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent 4d039a98a2d6711b
+crates/rib/src/best_path.rs stale_tier 0f3e9c19e181268f
