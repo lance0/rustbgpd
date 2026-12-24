@@ -3011,10 +3011,11 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
-- **Per family.** The wait is separate for each family, so with
-  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
-  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
-  from a neighbor that is still missing and is not configured for FlowSpec.
+- **Per family.** The wait is separate for each family, with one exception.
+  With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
+  checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
+  also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
+  the IPv6 ones, at the latest until the restart-marker window ends.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -3042,6 +3043,16 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   refresh ends. A neighbor that is deleted and added again counts as new, also
   when the undo of a failed reload or of a config transaction adds it: not
   waited for, no grace window, Restart State 0.
+- **RPKI and ASPA are not waited for.** Until the first table from a cache is
+  loaded, every route is `not_found` (ASPA: `unknown`). A policy that rejects
+  only `invalid` loses no routes, but lets invalid ones through until then. A
+  policy that requires `valid` or rejects `not_found` leaves nothing to send,
+  so helpers delete the routes at End-of-RIB. They come back once the table is
+  loaded; with an import policy, only after the neighbors have also sent their
+  routes again or `[rpki] local_revalidation` has checked the kept ones.
+- **Optimal Route Reflection does not wait for BGP-LS.** Until the topology is
+  back, clients with `orr_vantage` get the standard best path. A client whose
+  own route is that best path can miss its backup path for that time.
 - **Changed during the wait.** The neighbors and families to wait for are
   fixed at startup. A reload that removes a family from a neighbor ends the
   wait for that family only once the neighbor returns with the new families;
@@ -4270,7 +4281,9 @@ There are no per-peer exemptions or destinationless-rule bypass settings.
 Without an `ORIGINATOR_ID`, the originator is the advertising neighbor's
 address, and a link-local originator is compared together with its interface,
 so neighbors that share a link-local address on different interfaces are
-different originators. See
+different originators. After a planned restart, FlowSpec End-of-RIB
+[waits for the unicast routes](#planned-restart-wait-for-returning-neighbors)
+that the rules are checked against. See
 [ADR-0135](../adr/0135-flowspec-feasibility.md) for the exact validation and
 revalidation semantics.
 
@@ -5310,8 +5323,8 @@ same entry are ANDed.
 | `match_med_ge`           | u32      | no*      | Minimum MED to match (inclusive)                      |
 | `match_med_le`           | u32      | no*      | Maximum MED to match (inclusive)                      |
 | `match_next_hop`         | string   | no*      | Exact next-hop IP address to match (unicast only)     |
-| `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"` |
-| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"` |
+| `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"`. Every route is `"not_found"` until the first RPKI table is loaded, so rejecting it can [cost helpers their routes after a planned restart](#planned-restart-wait-for-returning-neighbors) |
+| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"`. Every route is `"unknown"` until the first ASPA table is loaded, with the same effect |
 | `action`                 | string   | yes      | `"permit"` or `"deny"`                                |
 
 *At least one of `prefix`, `match_community`, `match_as_path`,

@@ -24,7 +24,7 @@ cp "$model".{cfg,tla} "$work/"
 # run_tlc LOG [TIMEOUT [WORKERS [OPTION...]]]. TLC unpacks its standard modules
 # into the Java temporary directory, so concurrent runs must not share one.
 run_tlc() {
-    (cd "$work" && timeout "${2:-60s}" java -Djava.io.tmpdir="$work" -Xmx"${TLC_HEAP:-512m}" -XX:+UseParallelGC -XX:ParallelGCThreads=2 \
+    (cd "$work" && timeout "${TLC_TIMEOUT:-${2:-60s}}" java -Djava.io.tmpdir="$work" -Xmx"${TLC_HEAP:-512m}" -XX:+UseParallelGC -XX:ParallelGCThreads=2 \
         -cp "$jar" tlc2.TLC -workers "${3:-1}" -cleanup -config "$module.cfg" "${@:4}" "$module") >"$work/$1.log" 2>&1
 }
 # shellcheck disable=SC2120

@@ -27,11 +27,31 @@ fn connect(
     receive_orf: &[(Afi, Safi)],
     capacity: usize,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    connect_as(
+        manager,
+        peer,
+        session_id,
+        restarting,
+        true,
+        receive_orf,
+        capacity,
+    )
+}
+
+fn connect_as(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    restarting: bool,
+    helper: bool,
+    receive_orf: &[(Afi, Safi)],
+    capacity: usize,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
         peer,
         session_id,
         peer_restart_state: restarting,
-        peer_gr_helper: true,
+        peer_gr_helper: helper,
         peer_restart_time: 120,
         peer_gr_families: vec![V4, V6],
         peer_enhanced_refresh: true,
@@ -1109,28 +1129,50 @@ fn deferred_orf_update_keeps_the_initial_gate_through_selection_release() {
     assert_completed(&mut manager, &mut target_rx);
 }
 
-/// An ORF peer with no stale retention whose IPv4 marker our selection hold
-/// records, arming the cap: its other gated family, IPv6, which no hold
-/// covers, keeps the immediate honest-empty End-of-RIB. Red proof: keying
-/// the table-first predicate on an armed cap defers IPv6 too.
+/// The held marker of one ORF-gated family arms the cap. Another gated
+/// family that selection does not hold keeps its honest-empty End-of-RIB
+/// toward a peer without Graceful Restart. A helper, which may hold routes
+/// from the previous process, gets that marker behind the table too.
 #[test]
-fn unflagged_cap_does_not_defer_another_gated_family() {
-    let (manager, _source_rx, mut target_rx) = setup(&[V4, V6], 64, false);
-    let target = peer_v4(TARGET_ADDR);
-    assert!(!manager.peer_may_hold_stale.contains(&target));
-    assert!(
-        manager.orf_eor_hold.contains_key(&target),
-        "IPv4's held marker armed the cap"
-    );
-    let eors: Vec<_> = std::iter::from_fn(|| target_rx.try_recv().map(delivered).ok())
-        .flat_map(|update| update.end_of_rib)
-        .collect();
-    assert_eq!(
-        eors,
-        vec![V6],
-        "IPv6's honest-empty End-of-RIB is immediate"
-    );
-    assert_eq!(manager.eor_behind_orf_table(target), HashSet::from([V4]));
+fn armed_cap_defers_another_gated_family_only_toward_a_helper() {
+    for helper in [false, true] {
+        let source = peer_v4(SOURCE_ADDR);
+        let target = peer_v4(TARGET_ADDR);
+        let (_tx, rx) = mpsc::channel(8);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_secs(60),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: source.into(),
+                    families: vec![V4],
+                }],
+            });
+        let _source_rx = connect(&mut manager, source, SOURCE_SESSION, false, &[], 64);
+        receive(&mut manager, &[ordinary_v4(), ordinary_v6(0x100)]);
+        let mut target_rx = connect_as(
+            &mut manager,
+            target,
+            TARGET_SESSION,
+            false,
+            helper,
+            &[V4, V6],
+            64,
+        );
+        assert!(
+            manager.orf_eor_hold.contains_key(&target),
+            "IPv4's held marker armed the cap"
+        );
+        let eors: Vec<_> = std::iter::from_fn(|| target_rx.try_recv().map(delivered).ok())
+            .flat_map(|update| update.end_of_rib)
+            .collect();
+        let (sent, held) = if helper {
+            (vec![], HashSet::from([V4, V6]))
+        } else {
+            (vec![V6], HashSet::from([V4]))
+        };
+        assert_eq!(eors, sent, "helper={helper}");
+        assert_eq!(manager.eor_behind_orf_table(target), held);
+    }
 }
 
 /// A replay grace window longer than the ORF cap: the cap releases the
