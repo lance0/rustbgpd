@@ -70,8 +70,8 @@ STAGED_TEST_BUILDS = {
     )
     for workflow, job, cargo, jobs in (
         (WORKFLOWS[0], "core_tests", "cargo nextest run", "--build-jobs"),
-        (WORKFLOWS[1], "test", "cargo test", "--jobs"),
-        (WORKFLOWS[4], "test", "cargo test", "--jobs"),
+        (WORKFLOWS[1], "test", "cargo nextest run", "--build-jobs"),
+        (WORKFLOWS[4], "test", "cargo nextest run", "--build-jobs"),
     )
 }
 # The route-work matrix runs in its own job beside scale_receipts; neither
