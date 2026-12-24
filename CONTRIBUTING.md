@@ -200,25 +200,25 @@ The recipes intentionally expose their direct commands:
   and takes about half a minute.
 - `just check-model-functions` names the models whose listed functions changed
   since somebody last compared the two. `formal/<model>/functions.txt` holds
-  that commit (`reviewed:`) and the functions. After comparing them again, set
-  the commit to one on main. CI runs the same check on a pull request against
-  its base and adds a warning, never a failure, for each model that describes a
-  function you changed. If a rule changed, update the model in the same pull
-  request. Otherwise say in the pull request why the model still holds. The
-  warning stays either way: the mark can name your change only once it is on
-  main, so renew it in a follow-up. For a branch, use
-  `just check-model-functions --since $(git merge-base origin/main HEAD)`. List
-  only functions that decide what the model states. The check reads names and
-  text, not calls, so it cannot see a changed helper or a wrong assumption about
-  a neighbor. The `aspa`, `bestpath`, `fsm`, `kani`, `rs-control` and `wire`
-  checks run the Rust code itself and need no list. All other models describe
-  the code by hand and have one.
+  each function with a digest of its text at that review. If you change such a
+  function, read `just check-model-functions --diff MODEL` against the model.
+  If a rule changed, update the model. Then run
+  `just check-model-functions --renew MODEL` in the same pull request and say
+  there why the model holds: renewing means that you read this diff against the
+  model. CI adds a warning, never a failure, to a pull request that changes a
+  listed function without renewing. Two pull requests that renew the same model
+  conflict on purpose: resolve the list, then read the diff and renew again.
+  List only functions that decide what the model states. The check reads names
+  and text, not calls, so it cannot see a changed helper or a wrong assumption
+  about a neighbor. The `aspa`, `bestpath`, `fsm`, `kani`, `rs-control` and
+  `wire` checks run the Rust code itself and need no list. All other models
+  describe the code by hand and have one.
 - `just check-formal` runs all formal checks one after another, or only those of
   the models you name. The `formal-models.yml` workflow runs them every Sunday
   night (US Eastern) and on request, together with `check-model-functions` over
-  main. It fails if a check fails or a mark is out of date, and lists each
-  model's result, time and states. A new `formal/<model>/check.sh` joins it
-  without further setup.
+  main. It fails if a check fails or a function changed without a renewal, and
+  lists each model's result, time and states. A new `formal/<model>/check.sh`
+  joins it without further setup.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the
