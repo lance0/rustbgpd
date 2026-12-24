@@ -6,7 +6,7 @@
 //! neighbor has resent its table. While a configured Graceful Restart
 //! neighbor of a family is still missing, or is back but has not sent its own
 //! End-of-RIB, our End-of-RIB for the family waits
-//! ([`EorHold::RouteSources`](super::eor_hold::EorHold::RouteSources)).
+//! (`EorHold::RouteSources`).
 //! Selection, announcements and withdrawals do not wait.
 //!
 //! This is not the selection gate: the gate ignores a neighbor that is not
