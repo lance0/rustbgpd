@@ -433,14 +433,6 @@ resolved.
   routes in about 24 s. The tables are right in the end and `rbgp health` stays
   fast, so do not restart the daemon.
 
-- **A joining client can get no End-of-RIB while many routes keep changing.**
-  In v0.90.0, the client has its routes, but End-of-RIB is held back until the
-  changes slow down. In one test on a busy machine, 24 clients that joined
-  together got it at 30,000 changes per second and none did at 60,000; with 100
-  clients, none did at 30,000. All got it within 1 s after the changes stopped.
-  A client that waits for End-of-RIB, for example after its own restart, waits
-  for its timer instead.
-
 - **After a planned restart, a neighbor can drop received FlowSpec rules for a
   short time with `[flowspec] validation = "rfc9117"`.** In v0.90.0 and
   v0.89.1, FlowSpec End-of-RIB does not wait for the unicast routes that make a
@@ -451,6 +443,14 @@ resolved.
   cannot do without through the API right after the start.
 
 ## Resolved
+
+- **A joining client could get no End-of-RIB while many routes kept changing
+  (affected: v0.90.0).** The client had its routes, but End-of-RIB was held back
+  until the changes slowed down. In one test on a busy machine, 24 clients that
+  joined together got it at 30,000 changes per second and none did at 60,000;
+  with 100 clients, none did at 30,000. A client held back in this way now gets
+  a turn of up to eight pages before the next change is read, and ends while the
+  changes go on.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
