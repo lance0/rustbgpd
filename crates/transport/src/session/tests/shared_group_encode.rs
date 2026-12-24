@@ -960,7 +960,7 @@ async fn shared_group_elected_encoder_yields_for_new_reads() {
     let routes = shared_fairness_routes();
     let routes = Arc::new(routes);
     let update = shared_group_envelope(&member, &shared, Ipv4Addr::new(10, 44, 0, 2), &routes);
-    let mut delivery = Box::pin(member.handle_outbound_route_update(update));
+    let mut delivery = std::pin::pin!(member.handle_outbound_route_update(update));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(delivery.as_mut().poll(&mut cx).is_pending());
     let stream = shared

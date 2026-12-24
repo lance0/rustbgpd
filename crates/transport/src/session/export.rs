@@ -254,8 +254,8 @@ impl SessionExportProfile {
             remove_private_as: session.config.remove_private_as,
             cluster_id: session.config.cluster_id,
             configured_local_ipv6_nexthop: session.config.local_ipv6_nexthop,
-            is_ebgp: session.negotiated.as_ref().map_or_else(
-                || session.config.peer.remote_asn != session.config.peer.local_asn,
+            is_ebgp: session.negotiated.as_ref().map_or(
+                session.config.peer.remote_asn != session.config.peer.local_asn,
                 |neg| neg.peer_asn != session.config.peer.local_asn,
             ),
             four_octet_as: session

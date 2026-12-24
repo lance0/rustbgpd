@@ -762,7 +762,7 @@ async fn parked_primary_read_allows_pending_registration_to_complete() {
     manager.handle_update(registration);
     assert!(manager.pending_initial_registrations.contains(&peer));
     assert!(!manager.can_receive_release_primary());
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     assert!(
         actor
             .as_mut()
