@@ -27,6 +27,7 @@ enum Event {
     Up,
     Announce {
         row: u8,
+        path_id: u32,
         preference: u32,
         community: u32,
     },
@@ -37,13 +38,15 @@ enum Event {
 
 fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) -> RibUpdate {
     let peer = peer_v4(source);
-    let (row, attributes) = match event {
+    let (row, id, attributes) = match event {
         Event::Announce {
             row,
+            path_id,
             preference,
             community,
         } => (
             row,
+            path_id,
             AttrSet::new(vec![
                 PathAttribute::Origin(Origin::Igp),
                 PathAttribute::LocalPref(preference),
@@ -87,6 +90,7 @@ fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) 
         ($message:ident, $route:expr) => {{
             let mut route = $route;
             route.attributes = attributes;
+            route.path_id = id;
             RibUpdate::$message {
                 session_id,
                 peer,
@@ -126,6 +130,7 @@ fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) 
                 evpn_announced.push(route);
             } else {
                 let mut route = make_flowspec_route(source);
+                route.path_id = id;
                 route.attributes = attributes;
                 route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
                     rustbgpd_wire::FlowSpecPrefix::V4(prefix(row.into())),
@@ -191,10 +196,11 @@ fn fresh_selection(manager: &RibManager) -> BTreeSet<String> {
             );
         }
         for route in rib.iter_flowspec() {
-            let key = route.key();
+            let key = route.selection_key();
+            let paths = ribs().flat_map(AdjRibIn::iter_flowspec);
             loc.recompute_flowspec(
-                route.selection_key(),
-                ribs().filter_map(|rib| rib.get_flowspec(&key)),
+                key.clone(),
+                paths.filter(|path| path.selection_key() == key),
             );
         }
         for route in rib.iter_rtc() {
@@ -328,6 +334,8 @@ impl Side {
 fn random_histories_of_every_family_match_a_fresh_selection() {
     let mut unchanged = [0_u32; FAMILIES.len()];
     for (index, family) in FAMILIES.into_iter().enumerate() {
+        // The other families have no received path IDs.
+        let add_path = matches!(family.1, Safi::MplsVpn | Safi::LabeledUnicast);
         for seed in 0..SEEDS {
             let mut rng = Rng(seed);
             let mut sides = [true, false].map(|full| Side::new(family, full));
@@ -349,6 +357,7 @@ fn random_histories_of_every_family_match_a_fresh_selection() {
                         4 => Event::LongLivedExpiry,
                         _ => Event::Announce {
                             row: rng.pick([1, 2]),
+                            path_id: if add_path { rng.pick([0, 0, 1]) } else { 0 },
                             preference: rng.pick([100, 100, 200]),
                             community: rng.pick([
                                 1,
@@ -405,4 +414,110 @@ fn random_histories_of_every_family_match_a_fresh_selection() {
     }
     eprintln!("flag changes that sent nothing: {unchanged:?}");
     assert!(unchanged.iter().all(|&count| count > 50), "{unchanged:?}");
+}
+
+/// A returning route skips selection only if nothing but its receive time and
+/// the restart flag differs from the stored one.
+#[test]
+fn a_returning_route_that_differs_is_selected_again() {
+    macro_rules! differs {
+        ($route:expr, $($field:ident = $value:expr),+ $(,)?) => {{
+            let new = $route;
+            let mut old = new.clone();
+            old.is_stale = true;
+            assert!(old.gr_refreshed_by(&new));
+            $(
+                let mut changed = new.clone();
+                changed.$field = $value;
+                assert!(!old.gr_refreshed_by(&changed), "{}", stringify!($field));
+            )+
+            old.is_llgr_stale = true;
+            assert!(!old.gr_refreshed_by(&new), "long-lived stale");
+        }};
+    }
+    let other = IpAddr::V4(OTHER);
+    let link_local = Some("fe80::1".parse().unwrap());
+    let scope = || {
+        Some(Box::new(crate::route::NextHopScope {
+            interface: "eth0".into(),
+            ifindex: 7,
+        }))
+    };
+    let attributes = || AttrSet::new(vec![PathAttribute::LocalPref(7)]);
+    let local = crate::route::RouteOrigin::Local;
+    differs!(
+        make_route(prefix(1), SOURCE),
+        prefix = Prefix::V4(prefix(2)),
+        path_id = 7,
+        next_hop = other,
+        link_local_next_hop = link_local,
+        next_hop_scope = scope(),
+        validation_state = rustbgpd_wire::RpkiValidation::Valid,
+        aspa_state = rustbgpd_wire::AspaValidation::Valid,
+        received_as_path = Some(Arc::new(None)),
+        aspa_context = crate::route::AspaContextId::UNRESOLVED,
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        make_vpn_rib_route(SOURCE, 1, 100, 100),
+        nlri = make_vpn_rib_route(SOURCE, 1, 200, 100).nlri,
+        path_id = 7,
+        next_hop = other,
+        link_local_next_hop = link_local,
+        next_hop_scope = scope(),
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        make_labeled_rib_route(SOURCE, 1, 100, 100),
+        nlri = make_labeled_rib_route(SOURCE, 1, 200, 100).nlri,
+        path_id = 7,
+        next_hop = other,
+        link_local_next_hop = link_local,
+        next_hop_scope = scope(),
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        super::super::evpn::make_evpn_macip(SOURCE, [1; 6], None, false),
+        route = super::super::evpn::make_evpn_macip(SOURCE, [2; 6], None, false).route,
+        next_hop = other,
+        link_local_next_hop = link_local,
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        make_flowspec_route(SOURCE),
+        path_id = 7,
+        received_as_path = Some(Arc::new(None)),
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        make_bgpls_route(SOURCE, 1, 100),
+        next_hop = other,
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
+    differs!(
+        make_rtc_rib_route(SOURCE, 1, 100),
+        next_hop = other,
+        peer = peer_v4(OTHER),
+        peer_router_id = OTHER,
+        origin_type = local,
+        attributes = attributes(),
+    );
 }
