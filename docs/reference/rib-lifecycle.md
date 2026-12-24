@@ -1759,7 +1759,7 @@ A larger table is still re-selected in one turn, and counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
 holds the slot (`slot_busy`), when a selection hold is pending or active for
 any family (`selection_release`), and as `ineligible_shape` in these cases:
-the source has routes of another family or in a unicast family that is not
+the source has routes that are not unicast or in a unicast family that is not
 retained; conditional advertisement or FlowSpec validation is configured; a
 new session registers before the old one has ended; or the restart timer ends
 after the source has returned.
@@ -1785,10 +1785,10 @@ holds is the same as for the restart, with these differences:
 
 The End-of-RIB of a larger table still takes one turn, and is counted, for the
 same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
-source has routes of another address family or when conditional advertisement
-or FlowSpec validation is configured. The End-of-RIB of any other address
-family always takes one turn, and so does a family that a new session no
-longer lists.
+source has routes of a family other than IPv4 and IPv6 unicast or when
+conditional advertisement or FlowSpec validation is configured. The End-of-RIB
+of any other address family always takes one turn, and so does a family that a
+new session no longer lists.
 
 Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
