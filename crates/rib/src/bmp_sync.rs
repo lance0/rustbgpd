@@ -854,6 +854,22 @@ mod tests {
 
     /// path-marking-05 §3.1: Loc-RIB payloads always carry Best
     /// (0x00000002); the GR/LLGR stale flag adds Stale (0x00000400).
+    /// Ordinary GR no longer lowers the rank, but monitoring still sees it.
+    #[test]
+    fn a_gr_stale_route_still_reports_stale() {
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+        let mut unicast = unicast_route(prefix, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
+        let mut vpn = vpn_route();
+        let fresh = loc_rib_path_status(false, None);
+        assert_eq!(unicast_path_status(&unicast, None), fresh);
+        assert_eq!(vpn_path_status(&vpn), fresh);
+        (unicast.is_stale, vpn.is_stale) = (true, true);
+        let stale = loc_rib_path_status(true, None);
+        assert_ne!(stale, fresh);
+        assert_eq!(unicast_path_status(&unicast, None), stale);
+        assert_eq!(vpn_path_status(&vpn), stale);
+    }
+
     #[test]
     fn loc_rib_path_status_bits() {
         let fresh = loc_rib_path_status(false, None);
