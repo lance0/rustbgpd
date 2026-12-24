@@ -1450,3 +1450,202 @@ fn changes_after_the_close_leave_no_route_that_the_member_lost() {
         }
     }
 }
+
+/// The close arrives `turns` turns into a resend to member 1, or without one.
+fn close_after(run: &mut Run, turns: Option<usize>, one_turn: bool) {
+    run.manager.initial_member_replays.min_routes = Some(1);
+    run.manager.initial_member_replays.resync_in_one_turn = one_turn;
+    if let Some(turns) = turns {
+        let (reply, mut accepted) = oneshot::channel();
+        run.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+            peer: receiver(1),
+            reply,
+            done: None,
+        });
+        accepted.try_recv().unwrap().unwrap();
+        for _ in 0..turns {
+            run.turn();
+        }
+    }
+    assert_eq!(run.replaying(), turns.is_some() && !one_turn);
+    let (reply, mut ack) = oneshot::channel();
+    run.manager.handle_update(RibUpdate::BeginClose { reply });
+    ack.try_recv().unwrap();
+}
+
+/// SOURCE restarts and sends every other row again.
+fn half_returns(run: &mut Run) {
+    run.manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![FAMILY],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    while run.manager.source_departure.is_some() {
+        run.manager.poll_source_departure_turn();
+        run.read();
+    }
+    drain_route_chunks(&mut run.manager);
+    register_test_peer(&mut run.manager, peer_v4(SOURCE), 2);
+    let rows = (0..ROWS)
+        .step_by(2)
+        .map(|n| input(prefixes(n)[0], SOURCE, PREFS[0], n % 3 == 0))
+        .collect();
+    run.manager
+        .handle_update(test_session_routes_received(peer_v4(SOURCE), 2, rows));
+    drain_route_chunks(&mut run.manager);
+    settle(&mut run.manager);
+    run.read();
+}
+
+// A source that leaves while the sessions drain departs in pages, through the
+// same view as a member without a resend: the routes the member holds, its
+// admission proof and, at the end, its count agree.
+#[test]
+fn a_source_that_leaves_after_the_close_leaves_no_route_behind() {
+    const PLAIN: Shape = Shape { rs: false, ..RS };
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Leaves {
+        Down,
+        EndOfRib,
+        // The writer takes nothing until the source has left.
+        Unread,
+    }
+    fn check(run: &mut Run, what: &str, settled: bool) {
+        run.read();
+        let peer = receiver(1);
+        let Some(proof) = run.manager.pending_group_admitted.get(&peer) else {
+            return;
+        };
+        let proof: BTreeSet<Prefix> = proof
+            .iter_with_checkpoint(|_| ())
+            .filter_map(|key| match key {
+                crate::update::ExactExportKey::Unicast(prefix, _) => Some(prefix),
+                _ => None,
+            })
+            .collect();
+        let held: BTreeSet<Prefix> = run.table.keys().copied().collect();
+        assert_eq!(proof.len(), held.len(), "{what}: proof and wire");
+        assert!(proof == held, "{what}: proof and wire keys");
+        // Between pages, the group is ahead of its members.
+        if !settled {
+            return;
+        }
+        let lens = run.manager.grouped_advertised_unicast_lens(peer).unwrap();
+        assert_eq!(lens[0] + lens[1], held.len(), "{what}: counts");
+    }
+    let run = |shape: Shape, turns: usize, leaves: Leaves, one_turn: bool| {
+        let what = format!("{shape:?} turns={turns} {leaves:?} one_turn={one_turn}");
+        let mut run = Run::start(false, shape);
+        settle(&mut run.manager);
+        run.read();
+        // Only SOURCE has the first half.
+        for source in [OTHER, THIRD] {
+            let mut update = test_session_routes_received(peer_v4(source), 0, vec![]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.extend((0..ROWS / 2).map(|n| (prefixes(n)[0], 0)));
+            run.manager.handle_update(update);
+            drain_route_chunks(&mut run.manager);
+            settle(&mut run.manager);
+            run.read();
+        }
+        if leaves == Leaves::EndOfRib {
+            half_returns(&mut run);
+        }
+        close_after(&mut run, Some(turns), one_turn);
+        run.manager.handle_update(if leaves == Leaves::EndOfRib {
+            RibUpdate::EndOfRib {
+                peer: peer_v4(SOURCE),
+                session_id: 2,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            }
+        } else {
+            RibUpdate::PeerDown {
+                peer: peer_v4(SOURCE),
+                session_id: 0,
+            }
+        });
+        let mut pages = 0;
+        while run.manager.source_departure.is_some() {
+            pages += 1_usize;
+            run.manager.poll_source_departure_turn();
+            if leaves != Leaves::Unread && (pages < 64 || pages.is_multiple_of(64)) {
+                check(&mut run, &what, false);
+            }
+        }
+        drain_route_chunks(&mut run.manager);
+        for _ in 0..64 {
+            run.turn();
+            run.manager.resync_dirty_peers_bounded();
+        }
+        check(&mut run, &what, true);
+        assert!(
+            leaves == Leaves::EndOfRib || pages > 8,
+            "{what}: {pages} pages"
+        );
+        run.table
+    };
+    // After a full writer missed a change, the close repairs withdrawals only:
+    // the member can keep the older attributes of a route it still has.
+    for shape in [PLAIN, PCB_RS] {
+        for leaves in [Leaves::Down, Leaves::EndOfRib, Leaves::Unread] {
+            let [stopped, reference] =
+                [false, true].map(|one_turn| run(shape, 2, leaves, one_turn));
+            if leaves == Leaves::Unread {
+                assert!(stopped.keys().eq(reference.keys()), "{shape:?} {leaves:?}");
+            } else {
+                assert!(stopped == reference, "{shape:?} {leaves:?}");
+            }
+        }
+    }
+}
+
+// Routes leave after the close while the writer is full, and it reads again
+// before its session ends. Without an earlier resend, the missed change is what
+// starts one, and the close has already stopped it.
+#[test]
+fn withdrawals_a_full_writer_missed_after_the_close_are_sent_when_it_reads() {
+    const PLAIN: Shape = Shape { rs: false, ..RS };
+    let run = |shape: Shape, turns: Option<usize>, one_turn: bool| {
+        let mut run = Run::start(false, shape);
+        settle(&mut run.manager);
+        run.read();
+        close_after(&mut run, turns, one_turn);
+        let leaving: Vec<Prefix> = run.table.keys().copied().step_by(8).take(100).collect();
+        for &prefix in &leaving {
+            for source in 0..3 {
+                Change {
+                    source,
+                    prefix,
+                    pref: None,
+                    suppress: false,
+                }
+                .apply(&mut run.manager);
+            }
+        }
+        assert!(run.manager.outbound_channel_full(receiver(1)));
+        for _ in 0..64 {
+            run.turn();
+            run.manager.resync_dirty_peers_bounded();
+        }
+        assert!(!run.manager.initial_member_replays.runnable());
+        leaving
+            .iter()
+            .filter(|key| run.table.contains_key(key))
+            .count()
+    };
+    for shape in SHAPES.into_iter().chain([PLAIN]) {
+        for turns in [None, Some(0), Some(3)] {
+            let kept = [false, true].map(|one_turn| run(shape, turns, one_turn));
+            assert_eq!(kept, [0, 0], "{shape:?} turns={turns:?}");
+        }
+    }
+}
