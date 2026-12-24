@@ -3557,6 +3557,25 @@ mod tests {
         );
     }
 
+    /// A route that arrived with `LLGR_STALE` keeps its attributes when the
+    /// long-lived time starts and ends. Only the local flag changes.
+    #[test]
+    fn recompute_labeled_long_lived_flag_triggers_change() {
+        let nlri = labeled_nlri([10, 0, 1, 0], 24, 100);
+        let key = nlri.key();
+        let mut route = make_labeled_route(nlri, 1, 100);
+        route.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ])]);
+        let mut loc = LocRib::new();
+        assert!(loc.recompute_labeled(key, [&route].into_iter()));
+        for stale in [true, false] {
+            route.is_llgr_stale = stale;
+            assert!(loc.recompute_labeled(key, [&route].into_iter()));
+            assert_eq!(loc.get_labeled(&key).unwrap().is_llgr_stale, stale);
+        }
+    }
+
     #[test]
     fn recompute_labeled_same_peer_relabel_triggers_change() {
         // The label stack is route data, not identity: a same-peer relabel of
