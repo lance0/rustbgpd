@@ -53,14 +53,14 @@ use rustbgpd_telemetry::BgpMetrics;
 use tracing::{error, info, warn};
 
 use crate::config::{
-    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, ExternalInputsIdentity, Neighbor,
-    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION,
-    TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
-    TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
-    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
-    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
-    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
-    diff_config_with, diff_neighbors, normalized_discard_path_attributes,
+    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
+    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION,
+    TRANSACTION_NEIGHBOR_ADD_SECTION, TRANSACTION_NEIGHBOR_DELETE_SECTION,
+    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
+    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
+    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
+    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors,
+    normalized_discard_path_attributes,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -1234,6 +1234,48 @@ impl ConfigTransactionController {
         }
     }
 
+    /// Refuse a confirmed transaction if a policy or dataset file differs from
+    /// the accepted one. A start in the confirm window restores `prior` only
+    /// with the accepted files. This runs before the journal is published, so
+    /// that a stop during the refusal does not leave the journal to such a start.
+    async fn refuse_changed_sources(
+        &self,
+        prior: &Arc<AcceptedConfigSnapshot>,
+        progress: &RuntimeConfigMutationProgress,
+    ) -> Result<(), ConfigTransactionApplyError> {
+        if !AcceptedConfigSnapshot::config_declares_external_sources(prior.config_ref()) {
+            return Ok(());
+        }
+        let (config_path, target) = self.rollback_config_source()?;
+        let prior = Arc::clone(prior);
+        let check = tokio::task::spawn_blocking(move || {
+            // If a file is missing or invalid, the candidate's load reports it.
+            AcceptedConfigSnapshot::load_retained_with_target(
+                prior.normalized_toml(),
+                &config_path,
+                target,
+            )
+            .map_or(Ok(()), |loaded| {
+                let accepted = crate::config_history::stored_manifest(&prior);
+                crate::config_history::verify_retained_sources(&loaded, &accepted)
+            })
+        });
+        before_pre_effect_deadline(progress.pre_effect_deadline(), check)
+            .await
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                ConfigTransactionApplyError::Unavailable(
+                    "the check of the policy and dataset files did not finish; nothing was applied"
+                        .to_string(),
+                )
+            })?
+            .map_err(|error| {
+                ConfigTransactionApplyError::FailedPrecondition(format!(
+                    "refusing confirmed apply: a restart could not undo this transaction, because the policy or dataset files are not the accepted ones ({error}); deploy files and apply via SIGHUP reload first"
+                ))
+            })
+    }
+
     /// The config file that a revert writes: the accepted one, or the running
     /// config if only the accepted one fails validation. An edit that waits for
     /// a restart can name a file that has disappeared since, and the edit is
@@ -1361,6 +1403,9 @@ impl ConfigTransactionController {
                     .to_string(),
             ));
         }
+
+        self.refuse_changed_sources(&prior_document, progress)
+            .await?;
 
         let timeout = Duration::from_secs(u64::from(confirmed.timeout_seconds));
         let authority_deadline_unix_seconds = SystemTime::now()
@@ -2949,12 +2994,8 @@ async fn apply_config_transaction_locked_with_preloaded(
     verify_external_inputs: bool,
     install: ImportPolicyInstall,
 ) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure> {
-    let (plan, candidate, preloaded_inputs) = if let Some(planned) = preloaded {
-        (
-            planned.plan,
-            planned.candidate,
-            Some(planned.external_inputs),
-        )
+    let (plan, candidate, typed_plan) = if let Some(planned) = preloaded {
+        (planned.plan, planned.candidate, true)
     } else {
         // The config-transaction path loads the candidate with external-source
         // capture so the typed plan below can verify identity against the
@@ -3001,7 +3042,7 @@ async fn apply_config_transaction_locked_with_preloaded(
                     .to_string(),
             )
         })??;
-        (plan, Box::new(candidate), None)
+        (plan, Box::new(candidate), false)
     };
 
     match plan.status {
@@ -3051,8 +3092,8 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
         })?
         .into_inner();
-    let (candidate, external_inputs) = if let Some(external_inputs) = preloaded_inputs {
-        (*candidate, external_inputs)
+    let candidate = if typed_plan {
+        *candidate
     } else {
         let typed = before_pre_effect_deadline(
             progress.pre_effect_deadline(),
@@ -3081,25 +3122,8 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
             .into());
         }
-        (*typed.candidate, typed.external_inputs)
+        *typed.candidate
     };
-    // A restart in the confirm window restores the prior config only with the
-    // accepted policy and dataset files. A `[[fib_tables]]` plan does not
-    // compare them, so do not start a window that such a restart cannot end.
-    if !request.confirm_id.is_empty()
-        && external_inputs == ExternalInputsIdentity::Unverified
-        && AcceptedConfigSnapshot::config_declares_external_sources(&candidate)
-    {
-        return Ok((
-            proto::ConfigTransactionApplyResponse {
-                human_text: format!(
-                    "Config transaction is not committable by v1.\nUnsupported sections:\n  - {TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION}\nA policy or dataset file differs from the accepted one, so a restart could not undo a confirmed transaction.\n"
-                ),
-                ..rejected_response(plan.runtime_snapshot_token)
-            },
-            SessionReport::default(),
-        ));
-    }
     let config_tx = deps.config_tx.clone().ok_or_else(|| {
         ConfigTransactionApplyError::FailedPrecondition(
             "config transactions are unavailable: this daemon is running without config \

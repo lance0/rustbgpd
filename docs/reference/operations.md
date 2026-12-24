@@ -638,8 +638,8 @@ of that config in the metadata first. If it stops before the undo ends, the
 next start uses the config file only if it has that digest. Its policy and
 dataset files must still match the journal, as for the raw prior: if one changed
 or is gone, the daemon refuses to start until you put back the earlier file. The
-error names the first file that differs. With the earlier files in place, it
-leaves the config file in place, saves no candidate, and says so in the boot
+error names the first file that differs, or says that the list of files differs.
+With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
 restored as above. An older release does not read metadata with
 this digest. If the daemon stopped between the removal of the locator and the

@@ -8,4 +8,5 @@
   transactions are unchanged. See
   [config transactions](../docs/reference/operations.md#config-diff-dry-run-reload).
 - If the daemon refuses to start during commit-confirm recovery because a policy
-  or dataset file changed, the error now names the first file that differs.
+  or dataset file changed, the error now names the first file that differs, or
+  says that the list of files differs.

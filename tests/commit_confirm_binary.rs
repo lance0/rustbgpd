@@ -2585,25 +2585,23 @@ fn a_confirmed_fib_change_needs_the_accepted_policy_files() {
     let dataset = lab.dir.join("v1/customers.list");
     let daemon = lab.spawn("first.stderr.log");
     let file = std::fs::read_to_string(&lab.config_path).unwrap();
-    let refused = |context: &str| {
+    let refused = |context: &str, first: &str| {
         let output = sources.apply(&CONFIRM);
-        assert_eq!(output.status.code(), Some(3), "{context}: {output:?}");
-        let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(answer["status"], "rejected", "{context}: {answer}");
-        let text = answer["human_text"].as_str().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{context}: {output:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
         assert!(
-            text.contains("deploy files and apply via SIGHUP"),
-            "{context}: {text}"
+            error.contains("deploy files and apply via SIGHUP") && error.contains(first),
+            "{context}: {error}"
         );
         assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);
         lab.assert_no_v3_authority(context);
         lab.assert_no_v3_residue_eventually(context);
     };
     std::fs::write(&dataset, "64602\n").unwrap();
-    refused("edited dataset");
+    refused("edited dataset", "v1/customers.list");
     std::fs::write(&dataset, "64601\n").unwrap();
     sources.move_to("v2");
-    refused("moved symlink");
+    refused("moved symlink", "v2/main.rpol");
 
     // A reload accepts the files of the other release.
     lab.edit_and_reload(&daemon, "metric = 200", "metric = 200 # v2", "complete");

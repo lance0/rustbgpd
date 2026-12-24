@@ -233,13 +233,14 @@ pub(crate) fn verify_retained_sources(
         .collect();
     // Name an edited file rather than one that its new text imports.
     changed.sort_by_key(|(path, ..)| !stored.iter().any(|(known, ..)| known == path));
-    let changed = changed.first().map(|(path, ..)| {
+    let changed = if let Some((path, ..)) = changed.first() {
         let path = String::from_utf8_lossy(&path.0);
-        format!(": {path:?} is the first file that differs")
-    });
+        format!("{path:?} is the first file that differs")
+    } else {
+        "the list of policy or dataset files differs".to_string()
+    };
     Err(format!(
-        "external-source manifest does not match the retained history snapshot{}",
-        changed.unwrap_or_default()
+        "external-source manifest does not match the retained history snapshot: {changed}"
     ))
 }
 
@@ -651,6 +652,22 @@ remote_asn = 65002
                  {path:?} is the first file that differs"
             )
         );
+        // No single file differs: a dataset now uses a file that another one
+        // used too, a source is gone, or only an import is bound elsewhere.
+        let mut moved = manifest.clone();
+        moved.datasets.push(manifest.datasets[0].clone());
+        moved.datasets[0].path.0.push(b'2');
+        let mut gone = manifest.clone();
+        gone.datasets.push(moved.datasets[0].clone());
+        let mut bound = manifest.clone();
+        bound.rpol_units[0].modules[0].imports.push(0);
+        for changed in [moved, gone, bound] {
+            let error = verify_retained_sources(&snapshot, &changed).unwrap_err();
+            assert!(
+                error.ends_with(": the list of policy or dataset files differs"),
+                "{error}"
+            );
+        }
         let mut changed_source = source_sha256;
         changed_source[0] ^= 0xff;
         assert!(

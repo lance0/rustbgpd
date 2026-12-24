@@ -374,10 +374,15 @@ impl PeerManager {
         &self,
         candidate: &mut Config,
     ) -> crate::config::ExternalInputsIdentity {
-        let identity = self.external_inputs_identity(candidate);
-        candidate.policy.external_sources_digest.0 = None;
-        if identity == crate::config::ExternalInputsIdentity::Unverified {
-            return identity;
+        let Some(candidate_digest) = candidate.policy.external_sources_digest.0.take() else {
+            return crate::config::ExternalInputsIdentity::Unverified;
+        };
+        let Some(accepted_rx) = &self.accepted_rx else {
+            return crate::config::ExternalInputsIdentity::Unverified;
+        };
+        let accepted = accepted_rx.borrow().clone();
+        if accepted.source_manifest().external_sources_sha256() != candidate_digest {
+            return crate::config::ExternalInputsIdentity::Unverified;
         }
         // Re-attach the running external state. A candidate whose declared
         // roster diverges from the running config is rejected by the
@@ -388,23 +393,7 @@ impl PeerManager {
             .rpol
             .reuse_unchanged_files_from(&self.current_config.policy.rpol);
         candidate.policy.dataset_bindings = self.current_config.policy.dataset_bindings.clone();
-        identity
-    }
-
-    /// The comparison of [`Self::verified_external_inputs`] alone.
-    pub(super) fn external_inputs_identity(
-        &self,
-        candidate: &Config,
-    ) -> crate::config::ExternalInputsIdentity {
-        let accepted = self.accepted_rx.as_ref().map(|accepted_rx| {
-            let accepted = accepted_rx.borrow();
-            accepted.source_manifest().external_sources_sha256()
-        });
-        if accepted.is_some() && accepted == candidate.policy.external_sources_digest.0 {
-            crate::config::ExternalInputsIdentity::VerifiedUnchanged
-        } else {
-            crate::config::ExternalInputsIdentity::Unverified
-        }
+        crate::config::ExternalInputsIdentity::VerifiedUnchanged
     }
 
     async fn config_transaction_plan_context(

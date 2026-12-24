@@ -190,7 +190,7 @@ fn owned_transaction_phase_boundaries_are_closed() {
     );
     assert!(
         apply
-            .find("let (plan, candidate, preloaded_inputs) = if let")
+            .find("let (plan, candidate, typed_plan) = if let")
             .unwrap()
             < apply.find("commit_apply_family(").unwrap()
     );
@@ -1956,11 +1956,7 @@ async fn fake_typed_transaction_manager_actor(
                 plan_calls += 1;
                 transaction_test_reply(
                     reply,
-                    Ok(PlannedTransactionConfig {
-                        plan,
-                        candidate,
-                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
-                    }),
+                    Ok(PlannedTransactionConfig { plan, candidate }),
                     fault,
                 )
                 .await;
@@ -1989,11 +1985,7 @@ async fn fake_typed_transaction_manager_actor(
                 plan_calls += 1;
                 transaction_test_reply(
                     reply,
-                    Ok(PlannedTransactionConfig {
-                        plan,
-                        candidate,
-                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
-                    }),
+                    Ok(PlannedTransactionConfig { plan, candidate }),
                     fault,
                 )
                 .await;
@@ -4415,6 +4407,31 @@ async fn v3_publication_failure_without_authority_is_failed_precondition() {
     std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
+/// The file check comes before the publication, so a stop during the refusal
+/// cannot leave a journal that the changed files make a start refuse.
+#[tokio::test]
+async fn changed_sources_refuse_a_confirmed_apply_before_the_journal_exists() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = v3_external_fence_harness(RuntimeConfigTransactionStatus::Rejected);
+    let source = harness.locator.with_file_name("policy.rpol");
+    std::fs::write(&source, "policy p { term rest { reject } }\n").unwrap();
+    // A publication would fail with another error.
+    let pending_dir = harness.journal.parent().unwrap();
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let request =
+        confirmed_dynamic_request(harness.current_toml.clone(), "native-changed-sources", 60);
+    let error = harness.controller.clone().apply(request).await.unwrap_err();
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+        panic!("{error:?}");
+    };
+    assert!(
+        message.contains(&format!("{source:?} is the first file that differs")),
+        "{message}"
+    );
+}
+
 #[tokio::test]
 async fn v3_activation_preserves_external_true_noop_exception() {
     // Destructive proof: reinstating the declaration fence rejects this
@@ -4570,11 +4587,7 @@ families = ["ipv4_unicast"]
                     response.runtime_snapshot_token =
                         expected_runtime_snapshot_token.unwrap_or_else(|| "kv1:old:1".to_string());
                     let plan = attach_committed_candidate(response, &candidate_toml);
-                    let _ = reply.send(Ok(PlannedTransactionConfig {
-                        plan,
-                        candidate,
-                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
-                    }));
+                    let _ = reply.send(Ok(PlannedTransactionConfig { plan, candidate }));
                 }
                 InternalCommand::PlanAcceptedTransactionConfig {
                     snapshot,
@@ -4595,11 +4608,7 @@ families = ["ipv4_unicast"]
                         expected_runtime_snapshot_token.unwrap_or_else(|| "kv1:new:2".to_string());
                     response.post_commit_runtime_snapshot_token = "kv1:rollback:3".to_string();
                     let plan = attach_committed_candidate(response, &candidate_toml);
-                    let _ = reply.send(Ok(PlannedTransactionConfig {
-                        plan,
-                        candidate,
-                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
-                    }));
+                    let _ = reply.send(Ok(PlannedTransactionConfig { plan, candidate }));
                 }
                 InternalCommand::StageTransactionConfig {
                     candidate,
@@ -12277,7 +12286,6 @@ async fn preloaded_plan_waits_for_public_barrier_and_carries_same_arc() {
         .send(Ok(PlannedTransactionConfig {
             plan: plan(RuntimeConfigTransactionStatus::Noop, Vec::new()),
             candidate: Box::new(received.config()),
-            external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
         }))
         .unwrap();
     assert_eq!(
