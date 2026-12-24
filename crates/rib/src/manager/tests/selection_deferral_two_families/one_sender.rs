@@ -659,6 +659,71 @@ async fn a_forced_resend_repeats_the_released_rows() {
     TEST_PAGE_ROWS.set(page);
 }
 
+/// Rows of both families change after any number of the client's turns, while
+/// its writer has one free slot, so the changed keys are only named. The turn
+/// after that can finish the sweep for removed rows before the scan comes to
+/// the named keys. It must leave them named.
+#[tokio::test(start_paused = true)]
+async fn a_change_named_beside_the_last_sweep_is_sent() {
+    let page = TEST_PAGE_ROWS.get();
+    let mut turns = 0;
+    loop {
+        TEST_PAGE_ROWS.set(16);
+        let mut t = filled(0, plain, |_, _| {});
+        for _ in 0..turns {
+            if t.m.is_initial_member_replay(t.client.peer) {
+                serve(&mut t.m, &mut t.client, 1);
+            }
+        }
+        if !t.m.is_initial_member_replay(t.client.peer) {
+            break;
+        }
+        // The whole sweep then fits into one turn.
+        TEST_PAGE_ROWS.set(1_024);
+        for (rows, source) in [(&mut t.rows, V6_WAITER), (&mut t.released, SOURCE)] {
+            rows[7] = with_pref(rows[7].clone(), 7);
+            let writer = t.m.outbound_peers[&t.client.peer].clone();
+            let taken = writer.try_reserve_many(writer.capacity() - 1).unwrap();
+            t.m.handle_update(update(source, vec![rows[7].clone()]));
+            drain_route_chunks(&mut t.m);
+            drop(taken);
+        }
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+        turns += 1;
+    }
+    assert!(turns > 10, "{turns}");
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A row changes before each of the client's turns and goes out beside the
+/// pages, so the writer has one slot left each time. The turn that finds only
+/// that current row sends End-of-RIB with this slot.
+#[tokio::test(start_paused = true)]
+async fn a_client_with_two_slots_ends_while_a_row_keeps_changing() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let mut t = filled(0, plain, |_, _| {});
+    let writer = t.m.outbound_peers[&t.client.peer].clone();
+    let taken = writer.try_reserve_many(writer.capacity() - 2).unwrap();
+    for pref in 0..200 {
+        t.rows[7] = with_pref(t.rows[7].clone(), pref % 2);
+        t.m.handle_update(update(V6_WAITER, vec![t.rows[7].clone()]));
+        drain_route_chunks(&mut t.m);
+        if !t.m.is_initial_member_replay(t.client.peer) {
+            break;
+        }
+        assert_eq!(writer.capacity(), 1);
+        t.m.wake_initial_member_replay();
+        assert!(t.m.service_initial_member_replay());
+        t.client.read(V4);
+    }
+    assert!(!t.m.is_initial_member_replay(t.client.peer));
+    t.rows.extend(t.released);
+    drop(taken);
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    TEST_PAGE_ROWS.set(page);
+}
+
 /// The client has the best route itself and gets the second one. A change of
 /// the second one alone changes only this client's row.
 #[tokio::test(start_paused = true)]

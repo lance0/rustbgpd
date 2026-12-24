@@ -1919,6 +1919,9 @@ impl RibManager {
             .changes
             .settle_coalesced(&reconciled);
         self.apply_initial_replay_page_policy(peer, gid, &keys);
+        // A page of current rows sends nothing. Its slot is then free for the
+        // marker: the changes of those rows may have taken every other one.
+        drop(operation);
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);
         }
