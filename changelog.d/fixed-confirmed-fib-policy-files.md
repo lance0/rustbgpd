@@ -1,7 +1,8 @@
 ### Fixed
 
 - A confirmed config transaction that changes only `[[fib_tables]]` is now
-  refused if a policy or dataset file differs from the accepted one. Before, it
+  refused if a policy or dataset file is missing, is invalid, or differs from the
+  accepted one. Before, it
   could commit after a dataset was edited, or after a symlink to these files was
   moved, without a reload. If the daemon then stopped before the confirmation,
   it refused to start. Reload with SIGHUP first, then apply. Unconfirmed

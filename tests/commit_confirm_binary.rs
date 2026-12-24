@@ -2590,7 +2590,7 @@ fn a_confirmed_fib_change_needs_the_accepted_policy_files() {
         assert_eq!(output.status.code(), Some(1), "{context}: {output:?}");
         let error = String::from_utf8_lossy(&output.stderr);
         assert!(
-            error.contains("deploy files and apply via SIGHUP") && error.contains(first),
+            error.contains("a restart could not undo") && error.contains(first),
             "{context}: {error}"
         );
         assert_eq!(std::fs::read_to_string(&lab.config_path).unwrap(), file);

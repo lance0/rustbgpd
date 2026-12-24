@@ -14,6 +14,7 @@
 pub(crate) mod v2;
 pub(crate) mod v3;
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -227,14 +228,14 @@ pub(crate) fn verify_retained_sources(
     if loaded.rpol_units == manifest.rpol_units && loaded.datasets == manifest.datasets {
         return Ok(());
     }
-    let stored: Vec<_> = sources(manifest).collect();
-    let mut changed: Vec<_> = sources(&loaded)
-        .filter(|source| !stored.contains(source))
-        .collect();
+    let stored: HashSet<_> = sources(manifest).collect();
+    let paths: HashSet<_> = stored.iter().map(|(path, ..)| *path).collect();
     // Name an edited file rather than one that its new text imports.
-    changed.sort_by_key(|(path, ..)| !stored.iter().any(|(known, ..)| known == path));
-    let changed = if let Some((path, ..)) = changed.first() {
-        let path = String::from_utf8_lossy(&path.0);
+    let changed = sources(&loaded)
+        .filter(|source| !stored.contains(source))
+        .min_by_key(|(path, ..)| !paths.contains(path));
+    let changed = if let Some((path, ..)) = changed {
+        let path = String::from_utf8_lossy(path);
         format!("{path:?} is the first file that differs")
     } else {
         "the list of policy or dataset files differs".to_string()
@@ -246,15 +247,15 @@ pub(crate) fn verify_retained_sources(
 
 /// Every policy module and dataset of `manifest`. The import indexes are left
 /// out: an edit of one module can move those of another.
-fn sources(manifest: &v2::Manifest) -> impl Iterator<Item = (&v2::LosslessPath, u64, [u8; 32])> {
+fn sources(manifest: &v2::Manifest) -> impl Iterator<Item = (&[u8], u64, [u8; 32])> {
     let modules = manifest.rpol_units.iter().flat_map(|unit| &unit.modules);
     modules
-        .map(|module| (&module.path, module.length, module.sha256))
+        .map(|module| (module.path.0.as_slice(), module.length, module.sha256))
         .chain(
             manifest
                 .datasets
                 .iter()
-                .map(|dataset| (&dataset.path, dataset.length, dataset.sha256)),
+                .map(|dataset| (dataset.path.0.as_slice(), dataset.length, dataset.sha256)),
         )
 }
 

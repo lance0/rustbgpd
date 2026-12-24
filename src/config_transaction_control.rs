@@ -1234,10 +1234,12 @@ impl ConfigTransactionController {
         }
     }
 
-    /// Refuse a confirmed transaction if a policy or dataset file differs from
-    /// the accepted one. A start in the confirm window restores `prior` only
-    /// with the accepted files. This runs before the journal is published, so
-    /// that a stop during the refusal does not leave the journal to such a start.
+    /// Refuse a confirmed transaction if a policy or dataset file is missing,
+    /// invalid, or differs from the accepted one. A start in the confirm window
+    /// restores `prior` only with the accepted files, even if the candidate no
+    /// longer uses them. This runs before the journal is published, so that a
+    /// stop during the refusal does not leave the journal to such a start. Like
+    /// [`Self::revertible_document`], it admits one check at a time.
     async fn refuse_changed_sources(
         &self,
         prior: &Arc<AcceptedConfigSnapshot>,
@@ -1247,18 +1249,24 @@ impl ConfigTransactionController {
             return Ok(());
         }
         let (config_path, target) = self.rollback_config_source()?;
+        let permit = Arc::clone(&self.document_check)
+            .try_acquire_owned()
+            .map_err(|_| {
+                ConfigTransactionApplyError::Unavailable(
+                    "an earlier check of the config files has not finished; nothing was applied"
+                        .to_string(),
+                )
+            })?;
         let prior = Arc::clone(prior);
         let check = tokio::task::spawn_blocking(move || {
-            // If a file is missing or invalid, the candidate's load reports it.
-            AcceptedConfigSnapshot::load_retained_with_target(
+            let _permit = permit;
+            let loaded = AcceptedConfigSnapshot::load_retained_for_api(
                 prior.normalized_toml(),
                 &config_path,
                 target,
-            )
-            .map_or(Ok(()), |loaded| {
-                let accepted = crate::config_history::stored_manifest(&prior);
-                crate::config_history::verify_retained_sources(&loaded, &accepted)
-            })
+            )?;
+            let accepted = crate::config_history::stored_manifest(&prior);
+            crate::config_history::verify_retained_sources(&loaded, &accepted)
         });
         before_pre_effect_deadline(progress.pre_effect_deadline(), check)
             .await
@@ -1271,7 +1279,7 @@ impl ConfigTransactionController {
             })?
             .map_err(|error| {
                 ConfigTransactionApplyError::FailedPrecondition(format!(
-                    "refusing confirmed apply: a restart could not undo this transaction, because the policy or dataset files are not the accepted ones ({error}); deploy files and apply via SIGHUP reload first"
+                    "refusing confirmed apply: a restart could not undo this transaction ({error}); put back the accepted policy and dataset files, or reload with SIGHUP first"
                 ))
             })
     }
