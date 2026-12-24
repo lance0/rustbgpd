@@ -11,6 +11,7 @@ use super::*;
 use crate::manager::slice_timing::group_work;
 use rustbgpd_rpki::{VrpEntry, VrpTable};
 
+mod families;
 mod limits;
 mod oracle;
 mod pages;
@@ -353,7 +354,7 @@ fn ranking_receivers_keep_their_paths_through_gr_and_replay() {
                 });
                 drain_source_departure(&mut manager);
             });
-            eprintln!("{receives:?}, {count} rows: [selected, staged] = {work:?}");
+            assert_eq!(work, [0, 0], "{receives:?}, {count} rows");
             assert_eq!(out.len(), 0, "{receives:?}, {count} rows");
             assert!((0..count).all(|row| {
                 let winner = best(&manager, row);
@@ -361,54 +362,6 @@ fn ranking_receivers_keep_their_paths_through_gr_and_replay() {
             }));
         }
     }
-}
-
-/// A receiver that ranks the losing routes keeps the full entry.
-#[test]
-fn receivers_that_rank_losers_keep_the_full_entry() {
-    for receives in [Receives::AddPath, Receives::ClientBest] {
-        let mut manager = new_manager();
-        let _plain = join(&mut manager, 0, Receives::Winner);
-        assert!(manager.receivers_export_only_winners());
-        let _ranks = join(&mut manager, 1, receives);
-        assert!(!manager.receivers_export_only_winners(), "{receives:?}");
-        announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
-        announce(&mut manager, OTHER, rows(OTHER, 8, 200));
-        let [selected, _] = entry_work(|| {
-            manager.handle_update(restart(SOURCE, 1, 120, 360));
-        });
-        assert_eq!(selected, 8, "{receives:?}");
-    }
-
-    // A per-client-best table can be left without a member, or still be
-    // private to its build.
-    let mut manager = new_manager();
-    let _ranks = join(&mut manager, 0, Receives::ClientBest);
-    manager.peer_per_client_best.clear();
-    assert!(!manager.receivers_export_only_winners(), "group table");
-    let mut manager = new_manager();
-    manager.loc_rib.start_registration_scan();
-    assert!(manager.receivers_export_only_winners());
-    manager.loc_rib.track_registration_candidates();
-    assert!(!manager.receivers_export_only_winners(), "private build");
-
-    let mut manager = new_manager();
-    let (tx, _rx) = mpsc::channel(16);
-    let mut up = test_peer_up(peer_v4(client(0)), 1, tx);
-    let RibUpdate::PeerUp {
-        orr_vantage,
-        is_ebgp,
-        route_reflector_client,
-        ..
-    } = &mut up
-    else {
-        unreachable!()
-    };
-    *orr_vantage = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)));
-    *is_ebgp = false;
-    *route_reflector_client = true;
-    manager.handle_update(up);
-    assert!(!manager.receivers_export_only_winners());
 }
 
 /// Loc-RIB monitoring reports the winner's staleness, so it keeps the full
@@ -769,5 +722,57 @@ fn a_promotion_that_keeps_every_route_reads_no_refusals() {
         for index in 0..4 {
             assert_eq!(manager.peer_unexportable[&peer_v4(client(index))], refused);
         }
+    }
+}
+
+/// A client that joins during a restart is sent rows that are stale then.
+/// Its listing must drop the flag when the routes are back, also when only
+/// one of the source's paths carries `LLGR_STALE`.
+#[test]
+fn a_client_that_joined_during_a_restart_lists_fresh_routes_afterwards() {
+    for receives in [Receives::Winner, Receives::AddPath, Receives::ClientBest] {
+        let mut manager = new_manager();
+        let paths = || {
+            let mut plain = make_route_with_lp(prefix(0), SOURCE, 200);
+            plain.path_id = 1;
+            let mut last = tagged(plain.clone(), rustbgpd_wire::COMMUNITY_LLGR_STALE);
+            last.path_id = 2;
+            vec![plain, last]
+        };
+        announce(&mut manager, SOURCE, paths());
+        manager.handle_update(restart(SOURCE, 1, 120, 360));
+        let _out = join(&mut manager, 0, receives);
+        let listed = |manager: &mut RibManager| {
+            let (reply, mut response) = oneshot::channel();
+            manager.handle_update(RibUpdate::QueryRoutesPage {
+                accept_releasing: false,
+                live: false,
+                scope: RouteQueryScope::Advertised {
+                    peer: peer_v4(client(0)),
+                },
+                filter: None,
+                after: None,
+                expected_version: None,
+                page_size: 10,
+                reply,
+            });
+            let page = response.try_recv().unwrap().unwrap();
+            page.routes
+                .iter()
+                .map(|route| route.is_stale)
+                .collect::<Vec<_>>()
+        };
+        // The path with the community is not sent: these clients lack LLGR.
+        assert_eq!(listed(&mut manager), [true], "{receives:?}");
+        manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+        manager.handle_update(received(SOURCE, 2, paths()));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(SOURCE),
+            session_id: 2,
+            afi: FAMILY.0,
+            safi: FAMILY.1,
+        });
+        assert_eq!(listed(&mut manager), [false], "{receives:?}");
     }
 }

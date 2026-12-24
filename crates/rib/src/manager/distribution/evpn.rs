@@ -96,6 +96,8 @@ impl RibManager {
         let evpn_refresh_active = active_refresh.contains(&(Afi::L2Vpn, Safi::Evpn));
         let mut affected: HashSet<rustbgpd_wire::EvpnRouteKey> = HashSet::new();
         let mut removed_stale_count = 0usize;
+        let replay = self.may_refresh_gr(peer);
+        let mut refreshed = Vec::new();
         let mut replaced = 0usize;
         let evpn_len = {
             let rib = self
@@ -105,7 +107,15 @@ impl RibManager {
             for mut route in evpn_announced {
                 debug!(%peer, route_type = route.route_type(), "evpn announced");
                 let key = route.key();
-                affected.insert(key);
+                if replay
+                    && rib
+                        .get_evpn(&key)
+                        .is_some_and(|old| old.gr_refreshed_by(&route))
+                {
+                    refreshed.push(key);
+                } else {
+                    affected.insert(key);
+                }
                 self.attr_intern.intern(&mut route.attributes);
                 replaced += usize::from(rib.insert_evpn(route));
                 // Enhanced Route Refresh: re-advertised key removes from
@@ -123,12 +133,22 @@ impl RibManager {
             .set_rib_prefixes("l2vpn_evpn", gauge_val(evpn_len));
         self.decrement_refresh_stale_count(peer, Afi::L2Vpn, Safi::Evpn, removed_stale_count);
         self.update_peer_refresh_metrics(peer);
+        if !refreshed.is_empty() && affected.is_empty() {
+            self.advance_table_pages_except_flowspec();
+        }
+        for key in refreshed {
+            if !affected.contains(&key) {
+                self.update_evpn_gr(&key, peer, false);
+            }
+        }
         if !affected.is_empty() {
             if paced {
                 self.recompute_and_distribute_evpn_paced(&affected);
             } else {
                 self.recompute_and_distribute_evpn(&affected);
             }
+        }
+        if replaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(replaced);
             self.sync_attr_intern_gauge();
         }
@@ -870,8 +890,80 @@ impl RibManager {
         }
     }
 
-    /// Recompute Loc-RIB best path and distribute changes for EVPN routes.
-    ///
+    /// Status changes belong in EVPN history and dataplane snapshots, but
+    /// have no wire representation and do not change Type 2 ordering.
+    pub(in crate::manager) fn update_evpn_gr(
+        &mut self,
+        key: &rustbgpd_wire::EvpnRouteKey,
+        peer: PeerId,
+        stale: bool,
+    ) {
+        if let Some(previous) = self.loc_rib.set_evpn_gr(key, peer, stale) {
+            self.publish_evpn_winner_change(key, Some(previous));
+            if rustbgpd_wire::is_dataplane_route_type(key.route_type()) {
+                self.evpn_dataplane_generation = self.evpn_dataplane_generation.wrapping_add(1);
+            }
+        }
+    }
+
+    fn publish_evpn_winner_change(
+        &mut self,
+        key: &rustbgpd_wire::EvpnRouteKey,
+        previous_best: Option<crate::route::EvpnRibRoute>,
+    ) {
+        let new_best = self.loc_rib.get_evpn(key).cloned();
+        let event_type = match (&previous_best, &new_best) {
+            (None, Some(_)) => crate::event::RouteEventType::Added,
+            (Some(_), None) => crate::event::RouteEventType::Withdrawn,
+            (Some(_), Some(_)) => crate::event::RouteEventType::BestChanged,
+            // recompute returned `did_change=true` so at least
+            // one side is `Some`. (None, None) shouldn't fire
+            // — guard with debug_assert and skip silently.
+            (None, None) => {
+                debug_assert!(false, "recompute_evpn returned changed but both sides None");
+                return;
+            }
+        };
+        let previous_peer = previous_best.as_ref().map(|r| r.peer.addr());
+        let peer = new_best.as_ref().map(|r| r.peer.addr());
+        let peer_interface = new_best
+            .as_ref()
+            .and_then(|route| route.peer.endpoint())
+            .and_then(|endpoint| endpoint.interface);
+        let previous_peer_interface = previous_best
+            .as_ref()
+            .and_then(|route| route.peer.endpoint())
+            .and_then(|endpoint| endpoint.interface);
+        if rustbgpd_wire::is_dataplane_route_type(key.route_type()) {
+            match (previous_best.is_some(), new_best.is_some()) {
+                (false, true) => {
+                    self.evpn_dataplane_route_count = self
+                        .evpn_dataplane_route_count
+                        .checked_add(1)
+                        .expect("EVPN dataplane route count overflow");
+                }
+                (true, false) => {
+                    self.evpn_dataplane_route_count = self
+                        .evpn_dataplane_route_count
+                        .checked_sub(1)
+                        .expect("EVPN dataplane route count underflow");
+                }
+                _ => {}
+            }
+        }
+        self.publish_evpn_route_event(crate::event::EvpnRouteEvent {
+            event_type,
+            key: *key,
+            best: new_best,
+            previous_best,
+            peer,
+            previous_peer,
+            peer_interface,
+            previous_peer_interface,
+            timestamp_unix_ms: crate::event::unix_time_ms_now(),
+        });
+    }
+
     /// Mirrors `recompute_and_distribute_flowspec`. For each affected key,
     /// gather candidates from all peer Adj-RIB-Ins, run best-path, and if
     /// the selection changed, stage announces/withdraws for each outbound
@@ -959,57 +1051,7 @@ impl RibManager {
             let previous_best: Option<EvpnRibRoute> = self.loc_rib.get_evpn(key).cloned();
             let did_change = self.loc_rib.recompute_evpn(*key, candidates.into_iter());
             if did_change {
-                let new_best: Option<EvpnRibRoute> = self.loc_rib.get_evpn(key).cloned();
-                let event_type = match (&previous_best, &new_best) {
-                    (None, Some(_)) => crate::event::RouteEventType::Added,
-                    (Some(_), None) => crate::event::RouteEventType::Withdrawn,
-                    (Some(_), Some(_)) => crate::event::RouteEventType::BestChanged,
-                    // recompute returned `did_change=true` so at least
-                    // one side is `Some`. (None, None) shouldn't fire
-                    // — guard with debug_assert and skip silently.
-                    (None, None) => {
-                        debug_assert!(false, "recompute_evpn returned changed but both sides None");
-                        continue;
-                    }
-                };
-                let previous_peer = previous_best.as_ref().map(|r| r.peer.addr());
-                let peer = new_best.as_ref().map(|r| r.peer.addr());
-                let peer_interface = new_best
-                    .as_ref()
-                    .and_then(|route| route.peer.endpoint())
-                    .and_then(|endpoint| endpoint.interface);
-                let previous_peer_interface = previous_best
-                    .as_ref()
-                    .and_then(|route| route.peer.endpoint())
-                    .and_then(|endpoint| endpoint.interface);
-                if rustbgpd_wire::is_dataplane_route_type(key.route_type()) {
-                    match (previous_best.is_some(), new_best.is_some()) {
-                        (false, true) => {
-                            self.evpn_dataplane_route_count = self
-                                .evpn_dataplane_route_count
-                                .checked_add(1)
-                                .expect("EVPN dataplane route count overflow");
-                        }
-                        (true, false) => {
-                            self.evpn_dataplane_route_count = self
-                                .evpn_dataplane_route_count
-                                .checked_sub(1)
-                                .expect("EVPN dataplane route count underflow");
-                        }
-                        _ => {}
-                    }
-                }
-                self.publish_evpn_route_event(crate::event::EvpnRouteEvent {
-                    event_type,
-                    key: *key,
-                    best: new_best,
-                    previous_best,
-                    peer,
-                    previous_peer,
-                    peer_interface,
-                    previous_peer_interface,
-                    timestamp_unix_ms: crate::event::unix_time_ms_now(),
-                });
+                self.publish_evpn_winner_change(key, previous_best);
                 changed_keys.insert(*key);
             }
         }

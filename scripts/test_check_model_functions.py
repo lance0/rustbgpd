@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import importlib.util
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -83,9 +85,10 @@ class CommandTests(unittest.TestCase):
         self.repo = Path(temporary.name)
         self.git("init", "-q")
         self.write("src/a.rs", "impl A { fn f() { one() } fn g() {} }")
-        self.first = self.commit()
         for name in ("one", "two"):
-            self.review(name, self.first)
+            self.write(f"formal/{name}/functions.txt", "reviewed:\nsrc/a.rs A::f\n")
+            self.run_check(0, "--renew", name)
+        self.commit()
 
     def git(self, *args: str) -> str:
         return subprocess.run(
@@ -103,56 +106,101 @@ class CommandTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
-    def review(self, model: str, commit: str) -> None:
-        self.write(f"formal/{model}/functions.txt", f"reviewed: {commit}\nsrc/a.rs A::f\n")
-
     def run_check(self, status: int, *args: str) -> str:
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--repo", str(self.repo), *args],
             check=False, capture_output=True, text=True,
+            env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.repo / "summary")},
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
 
-    def test_change_names_function_and_model_until_each_is_reviewed(self) -> None:
+    def test_change_names_function_and_model_until_each_is_renewed(self) -> None:
         self.write("src/a.rs", "impl A { fn f() { one() } fn g() { other() } }")
         self.run_check(0)
-        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.write("src/a.rs", "impl A {\n    fn f() {\n        // why\n        two()\n    }\n}")
         self.assertIn("src/a.rs: A::f changed", self.run_check(1))
-        second = self.commit()
+        self.commit()
         self.assertIn("formal/one", self.run_check(1))
-        self.review("one", second)
+        output = self.run_check(0, "--renew", "one")
+        self.assertRegex(output, r"(?m)^-fn f\(\) \{ one\(\) \}$")
+        self.assertRegex(output, r"(?m)^\+        two\(\)$")
+        self.assertIn("I read this diff against the model", output)
         output = self.run_check(1)
         self.assertNotIn("formal/one", output)
         self.assertIn("formal/two", output)
+        self.assertNotIn("+++", self.run_check(0, "--renew", "one"))
 
-    def test_since_replaces_every_reviewed_commit(self) -> None:
+    def test_diff_shows_the_change_and_renews_nothing(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.assertIn("+fn f() { two() }", self.run_check(1, "--diff", "one"))
+        self.assertIn("formal/one", self.run_check(1))
+        # Without the history there is no diff, but the check still names the function.
+        shutil.rmtree(self.repo / ".git")
+        self.assertIn("found no reviewed version of A::f", self.run_check(1, "--diff", "one"))
+        self.assertIn("src/a.rs: A::f changed", self.run_check(1))
+
+    def test_list_edited_by_hand_needs_a_renewal(self) -> None:
+        path = self.repo / "formal/one/functions.txt"
+        path.write_text(path.read_text(encoding="utf-8") + "src/a.rs A::g\n", encoding="utf-8")
+        output = self.run_check(1)
+        self.assertIn("src/a.rs: A::g was never reviewed", output)
+        self.assertIn("formal/one/functions.txt: the list changed without", output)
+        self.run_check(0, "--renew", "one")
+        self.run_check(0)
+        header, _, *rest = path.read_text(encoding="utf-8").splitlines()
+        path.write_text("\n".join([header, *rest]), encoding="utf-8")
+        self.assertIn("the list changed without", self.run_check(1))
+
+    def test_pull_request_gets_a_warning_and_a_summary(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.commit()
+        output = self.run_check(0, "--warn", "--since", "HEAD~1")
+        for model in ("one", "two"):
+            self.assertRegex(output, f"(?m)^::warning file=src/a.rs,title=Formal model {model}::"
+                             f"formal/{model}/.*%0A  src/a.rs: A::f changed%0A.*--renew {model}")
+        self.assertIn("A::f changed", (self.repo / "summary").read_text(encoding="utf-8"))
+
+    def test_pull_request_that_renews_gets_no_warning(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.run_check(0, "--renew", "one")
+        self.commit()
+        output = self.run_check(0, "--warn", "--since", "HEAD~1")
+        self.assertNotIn("formal/one", output)
+        self.assertIn("title=Formal model two", output)
+        self.run_check(0, "--renew", "two")
+        self.assertNotIn("::warning", self.run_check(0, "--warn", "--since", "HEAD"))
+
+    def test_pull_request_gets_no_warning_for_comments_or_older_changes(self) -> None:
         self.write("src/a.rs", "impl A { fn f() { two() } }")
         self.commit()
         self.run_check(1)
-        self.run_check(0, "--since", "HEAD")
-        self.assertIn("A::f changed", self.run_check(1, "--since", "HEAD~1"))
+        self.write("src/a.rs", "impl A { fn f() { /* why */ two() } } // more")
+        self.write("formal/one/README.md", "text")
+        self.commit()
+        output = self.run_check(0, "--warn", "--since", "HEAD~1")
+        self.assertEqual(output, "2 models: no listed function changed\n")
 
-    def test_new_moved_and_missing_functions_fail(self) -> None:
+    def test_error_is_no_warning(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() {")
+        for args in (("--since", "HEAD"), ("--since", "nowhere"), ()):
+            output = self.run_check(1, "--warn", *args)
+            self.assertNotRegex(output, "::warning|no listed function changed")
+
+    def test_moved_and_missing_functions_fail_and_cannot_be_renewed(self) -> None:
         self.write("src/a.rs", "")
         self.write("src/b.rs", "impl A { fn f() { one() } }")
         self.assertIn("A::f is gone; `fn f` is in src/b.rs", self.run_check(1))
+        self.assertIn("Nothing was renewed", self.run_check(1, "--renew", "one"))
+        self.assertIn("A::f is gone", self.run_check(0, "--warn", "--since", "HEAD"))
         self.write("src/b.rs", "")
         self.assertIn("is in no file", self.run_check(1))
-        self.git("commit", "-qam", "t")
-        self.write("src/a.rs", "impl A { fn f() { one() } }")
-        self.assertIn("A::f is new", self.run_check(1, "--since", "HEAD"))
-
-    def test_missing_commit_fails_with_a_hint(self) -> None:
-        self.review("one", "0" * 40)
-        self.assertIn("git fetch --unshallow", self.run_check(1))
-        self.assertIn("no commit nowhere", self.run_check(1, "--since", "nowhere"))
 
     def test_unreadable_input_fails(self) -> None:
         self.write("src/a.rs", "impl A { fn f() {")
         self.assertIn("cannot read as Rust", self.run_check(1))
-        for text in ("", "src/a.rs A::f\n", f"reviewed: {self.first[:9]}\nsrc/a.rs A::f\n",
-                     f"reviewed: {self.first}\n", f"reviewed: {self.first}\nA::f\n"):
+        self.assertIn("no formal/nowhere/functions.txt", self.run_check(1, "--renew", "nowhere"))
+        for text in ("", "src/a.rs A::f\n", "reviewed: x\n", "reviewed: x\nA::f\n"):
             self.write("formal/one/functions.txt", text)
             self.assertIn("expected `reviewed:", self.run_check(1))
 

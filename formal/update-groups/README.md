@@ -4,7 +4,7 @@
 
 That is not obvious, because the shared table changes before the messages are sent. When a client's queue is full, the table already holds routes that the client never got, and no longer holds routes that the client still has. The RIB keeps small records to make up for that: the prefixes that the client was sent, the group's withdrawals, and what the client held before it changed groups.
 
-Run it from the repository root. It needs Bash, GNU coreutils, Java and 5 GB of memory, takes about three minutes, and is an optional local check. The script downloads TLA+ tools 1.7.4 and verifies the pinned SHA-256; `TLA2TOOLS_JAR` names a local copy.
+Run it from the repository root. It needs Bash, GNU coreutils, Java and 9 GB of memory, takes 3 to 13 minutes depending on the machine, and is an optional local check. The script downloads TLA+ tools 1.7.4 and verifies the pinned SHA-256; `TLA2TOOLS_JAR` names a local copy.
 
 ## Model
 
