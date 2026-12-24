@@ -10,11 +10,13 @@
      `rbgp config effective` always prints it.
   3. Stop the daemon. If `<config file>.commit-confirm-locator.json` still
      exists, do not delete it. Start this release again so that it finishes the
-     undo, then repeat these steps.
+     undo, then repeat these steps. If it refuses to start because a policy or
+     dataset file changed or is gone, put the earlier file back first.
   4. Delete `commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json`
      from `runtime_state_dir` if they are there. Otherwise v0.89.1 can refuse
      every confirmed apply.
 - Known limits after you go back to v0.89.1: with `[policy] rpol_files` set, an
   abort or timeout of most confirmed transactions fails, and only a restart
-  restores the earlier config. A `rbgp config rollback` to an entry that
-  contains `retain_pre_policy` is refused.
+  restores the earlier config. That restart needs the earlier policy and
+  dataset files. A `rbgp config rollback` to an entry that contains
+  `retain_pre_policy` is refused.
