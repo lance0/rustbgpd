@@ -2118,13 +2118,6 @@ tears it down faster than the hold timer; recovery re-establishes. In **strict**
 mode both incoming and outgoing BGP connections wait for BFD to reach `Up`,
 except during a remote administrative shutdown.
 
-An Established session torn down by a BFD Down does not retain the peer's
-routes under Graceful Restart or LLGR. It sends Cease/BFD Down (Hard Reset
-when Notification GR is negotiated) and withdraws the peer's routes. In Idle,
-Connect or Active, BFD Down withdraws routes retained from the previous
-session without waiting for the stale timers. A strict BFD admission hold
-alone stops a new connection attempt but leaves those routes in place.
-
 A **remote `AdminDown`** — the peer *administratively disabling* BFD — is treated
 per RFC 5882 §4.1 as administrative, not a liveness failure: the BGP adjacency is
 **allowed in both modes**. An established session stays up; a withheld strict
@@ -2143,10 +2136,13 @@ until BFD reports `Up` or remote `AdminDown`.
 In non-strict mode, `rbgp neighbor PEER enable` also allows incoming and
 outgoing connections until the next BFD failure (`Up` followed by `Down`).
 
-A BFD failure also removes the routes that Graceful Restart or LLGR keeps for
-a static neighbor. If its BFD runs in the restarting process and times out, the
-restart is not graceful for those routes. Leave BFD off for a neighbor where
-keeping routes matters more than fast failure detection. The
+A BFD failure ends an Established session without Graceful Restart or LLGR
+retention. It also removes the routes that either keeps for a static neighbor
+whose session is already down, without waiting for the stale timers. If its BFD
+runs in the restarting process and times out, the restart is not graceful for
+those routes. Leave BFD off for a neighbor where keeping routes matters more
+than fast failure detection. A strict BFD admission hold alone stops a new
+connection attempt but leaves retained routes in place. The
 [RFC notes](rfc-notes.md#rfc-9384--bfd-down-cease-subcode) give the reason.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
@@ -2876,6 +2872,11 @@ While the route is stale, the stale flag stays set and `bgp_gr_stale_routes`
 counts it. Only LLGR-stale routes, and routes that arrive with
 `LLGR_STALE`, rank least preferred; see
 [Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
+
+If the neighbor never returns, its routes can keep attracting traffic until
+its Restart Time ends, even when another neighbor has a working path. To
+shorten that, run [BFD](#bfd-rfc-5880--5881--5882--5883) with the
+neighbor or lower `gr_peer_restart_time_max`.
 
 An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
 withdraws GR and LLGR routes if the peer could have sent them under the
