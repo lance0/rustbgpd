@@ -1705,39 +1705,33 @@ remains fails the registration over to the survivor
 routes stale, with a readiness checkpoint per table slot. It also deletes
 routes that an earlier restart left stale, unless the ended session signaled a
 graceful end. Ordinary GR changes neither a route's rank nor its equal-cost
-membership. The stored winner takes the stale flag, but a change to that
-flag alone sends no UPDATE. The RIB skips selection and staging for two
-kinds of unicast prefix:
+membership. The RIB copies the stale flag to the stored winner without
+selecting paths or preparing new advertisements. When the neighbor sends
+back the same path, the RIB clears the flag the same way. This applies to
+all families, including when a client receives more than one path.
 
-- The source has the only path. The stored best route is marked stale where
-  it is.
-- Another peer's path already wins, and no receiver uses per-client best,
-  Add-Path send or ORR. Those receivers can be sent a path that did not win,
-  so one of them anywhere in the receiver set turns this rule off for every
-  prefix.
+BMP Loc-RIB monitoring still needs the winner's status, and a pending or
+active selection hold must record which routes to reconsider at release.
+Both keep the full selection pass. During an RPKI or ASPA validation walk,
+a returning unicast route also goes through selection. Otherwise, the walk
+updates a retained route's verdict when it reaches that route.
 
-Every other retained prefix is re-selected and distributed: the source's path
-wins but another path exists, or the source has several paths. So are the
-prefixes of routes that entry deleted. All retained unicast prefixes are
-re-selected while BMP Loc-RIB monitoring is on, which reports the winner's
-staleness, and while a selection hold is pending or active for any family. A family that goes
-straight to long-lived staleness (restart time zero) is selected once, when
-its routes are promoted. Other address families re-select every retained key.
-A prefix that is not re-selected sends no best-changed route event. The FIB
-still reads its candidates again to pick up the new flags. During an RPKI or ASPA validation walk, a prefix that is not
-re-selected gets its new verdict when the walk reaches it, as every other
-untouched prefix does.
+The RIB still selects and distributes changes when entry deletes a path,
+when a path is missing at End-of-RIB, or when the restart timer expires.
+A unicast family that goes straight to long-lived staleness (restart time
+zero) needs selection at promotion, not at the preceding mark.
 
 For a source with at most 1,024 physical unicast slots, all of this happens
 in one turn. For a larger table, that turn only starts the departure job
 described below. The job goes through the source's table in prefix order, in
 pages of at most 1,024 paths. Each page marks its routes stale, deletes the
-ones an earlier restart left, re-selects its prefixes and is delivered before
-the next begins. A page takes whole prefixes, so one with more paths than that
-has a page of its own. No read sees a half-marked table, because reads of the
-family and of the neighbor's state wait for the last page, which also sets
-`bgp_gr_stale_routes`. Routes that go straight to long-lived staleness take
-that state, and leave if tagged `NO_LLGR`, in their page. The same pages
+ones an earlier restart left, selects the prefixes whose result changes and
+is delivered before the next begins. A page takes whole prefixes, so one with
+more paths than that has a page of its own. No read sees a half-marked table,
+because reads of the family and of the neighbor's state wait for the last
+page, which also sets `bgp_gr_stale_routes`. Routes that go straight to
+long-lived staleness take that state, and leave if tagged `NO_LLGR`, in
+their page. The same pages
 promote a table whose restart timer ends while the source is still away. What
 may run between two pages is listed under *What a live departure job holds*.
 In particular:
@@ -1755,7 +1749,7 @@ In particular:
   has a backup route for it, as it can when a session ends without a restart.
   The client never exceeds its limit, and gets the backup when a slot frees.
 
-A larger table is still re-selected in one turn, and counted once in
+A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
 holds the slot (`slot_busy`), when a selection hold is pending or active for
 any family (`selection_release`), and as `ineligible_shape` in these cases:

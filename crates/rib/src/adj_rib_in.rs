@@ -1404,11 +1404,6 @@ impl AdjRibIn {
             })
     }
 
-    /// Whether no unicast prefix holds a second (Add-Path) path.
-    pub(crate) fn has_one_path_per_unicast_prefix(&self) -> bool {
-        self.routes.len() == self.unicast_prefix_count()
-    }
-
     pub(crate) fn unicast_prefix_count(&self) -> usize {
         self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
     }
