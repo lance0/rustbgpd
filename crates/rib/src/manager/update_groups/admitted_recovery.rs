@@ -376,6 +376,12 @@ impl<'a> AdmittedKeyView<'a> {
         self.len() == 0
     }
 
+    /// Whether an empty record may still take its group's pool: it has not
+    /// joined a key list that fills in pages.
+    pub(in crate::manager) fn takes_group_pool(self) -> bool {
+        self.is_empty() && self.index.is_empty()
+    }
+
     fn contains_key(self, key: Key) -> bool {
         universe_position(self.universe, self.index, &key).is_some_and(|index| {
             self.words
@@ -2546,6 +2552,25 @@ impl AdmittedRecovery {
         table_rows: usize,
         shared: Option<SnapshotHandle>,
     ) -> Result<Option<SnapshotHandle>, Failure> {
+        let handle = self.join_key_list(peer, table_rows, shared, &mut |_| {})?;
+        if handle.is_some() {
+            let index = self.index(peer).expect("joined record");
+            self.records[index].initial_replay = true;
+        }
+        Ok(handle)
+    }
+
+    /// Give `peer`'s empty record one bit per key of the `shared` list, or of
+    /// a new list with room for `table_rows` keys if that one is gone. The
+    /// list is charged once and goes with the last record that uses it.
+    /// `None` when the record is not complete and empty.
+    pub(in crate::manager) fn join_key_list(
+        &mut self,
+        peer: PeerId,
+        table_rows: usize,
+        shared: Option<SnapshotHandle>,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<Option<SnapshotHandle>, Failure> {
         let Ok(index) = self.index(peer) else {
             return Ok(None);
         };
@@ -2559,7 +2584,7 @@ impl AdmittedRecovery {
         let rows = shared
             .and_then(|handle| self.replay_universe_capacity(handle))
             .unwrap_or(table_rows);
-        let handle = self.attach_snapshot_with_checkpoint(
+        self.attach_snapshot_with_checkpoint(
             index,
             shared,
             rows,
@@ -2567,10 +2592,28 @@ impl AdmittedRecovery {
             (rows, 0),
             None,
             true,
-            &mut |_| {},
-        )?;
-        self.records[index].initial_replay = handle.is_some();
-        Ok(handle)
+            checkpoint,
+        )
+    }
+
+    /// Every key any list holds, shared or a client's own.
+    #[cfg(test)]
+    pub(in crate::manager) fn stored_keys(&self) -> usize {
+        let shared: usize = self.snapshots.iter().map(|s| s.keys.len()).sum();
+        let own: usize = self.records.iter().map(|r| r.keys.0.len()).sum();
+        shared + own
+    }
+
+    /// Keys that a client notes itself although its shared list has them.
+    #[cfg(test)]
+    pub(in crate::manager) fn keys_noted_twice(&self) -> usize {
+        let twice = |record: &Record| {
+            let (list, index) = Self::universe(&self.snapshots, record.snapshot);
+            let own = record.keys.0.iter();
+            own.filter(|key| !index.is_empty() && universe_position(list, index, key).is_some())
+                .count()
+        };
+        self.records.iter().map(twice).sum()
     }
 
     /// Live replay universes.
@@ -2834,7 +2877,19 @@ impl AdmittedRecovery {
                     }),
             );
         }
-        let records = &self.records;
+        // Search only the overlays with a key inside this page.
+        let keys: Vec<_> = keys.collect();
+        let (first, last) = (keys.iter().min(), keys.iter().max());
+        let overlays: Vec<_> = overlays
+            .iter()
+            .map(|&index| {
+                let held = &self.records[index].keys.0[..];
+                let from = held.partition_point(|key| Some(key) < first);
+                let to = held.partition_point(|key| Some(key) <= last);
+                &held[from..to]
+            })
+            .filter(|held| !held.is_empty())
+            .collect();
         let Snapshot {
             keys: universe,
             slot_positions,
@@ -2845,9 +2900,11 @@ impl AdmittedRecovery {
                 break;
             }
             if universe.last().is_some_and(|last| key <= *last)
-                || overlays
-                    .iter()
-                    .any(|&index| records[index].keys.0.binary_search(&key).is_ok())
+                || overlays.iter().any(|held| {
+                    #[cfg(test)]
+                    crate::manager::slice_timing::record_work("overlay_searches", 1);
+                    held.binary_search(&key).is_ok()
+                })
             {
                 continue;
             }
@@ -3239,8 +3296,8 @@ impl AdmittedRecovery {
         paged: bool,
         checkpoint: &mut impl FnMut(bool),
     ) -> Option<usize> {
-        // Two repairs can be at opposite ends of the whole replay universe.
-        if paged {
+        // Two repairs can be at opposite ends of a whole shared key list.
+        if paged || !key_index.is_empty() {
             return universe_position(keys, key_index, &key);
         }
         let position = cursor.get_or_insert_with(|| {

@@ -878,7 +878,7 @@ fn unicast_release_inventory_charges_sparse_sources_and_duplicate_keys() {
     let mut inventory = manager.unicast_release_inventory(Afi::Ipv6);
     let (keys, done) = manager.next_unicast_release_batch(&mut inventory, 10);
     assert!(done);
-    assert_eq!(keys, HashSet::from([default_v6]));
+    assert_eq!(keys, BTreeSet::from([default_v6]));
 }
 
 #[test]
