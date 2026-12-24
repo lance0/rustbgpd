@@ -62,7 +62,7 @@ holds and a reader that resumes. It does not prove scheduling fairness.
 | `Exact`, `Withdrawn` | RFC 4271 §9.1.3, RFC 5291 §6 and RFC 4684 §6. That a `DEFER` filter applies to later changes at once: our own documentation only, [receive-side Prefix ORF](../../docs/reference/configuration.md#receive-side-prefix-orf-rfc-52915292) |
 | `Ordered` | RFC 4724 §4.2 for the table before End-of-RIB, RFC 7313 §4 for End-of-RIB before a refresh answer. That End-of-RIB to a helper waits for its outbound filter: our own [RFC notes](../../docs/reference/rfc-notes.md#rfc-5291--rfc-5292--outbound-route-filtering-address-prefix-orf) only, which derive it from RFC 4724 §4.2 |
 | `SeparateAnswer` | RFC 7313 §4: no BoRR before End-of-RIB. FRR 10.7.1 also keeps such a request and answers it after End-of-RIB |
-| `Completes` | RFC 4684 §6 for the limit of 60 seconds on Route Target membership. The same limit for an outbound filter: our own RFC notes only |
+| `Completes` | RFC 4684 §6: a wait for Route Target membership needs an upper bound, by default 60 seconds. That ours is always 60 seconds, and the same limit for an outbound filter: our own RFC notes only |
 
 ## Negative controls
 
