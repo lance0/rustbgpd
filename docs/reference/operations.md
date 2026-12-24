@@ -642,11 +642,16 @@ dataset files must still match the journal, as for the raw prior: if one changed
 or is gone, the daemon refuses to start until you put back the earlier file. It
 leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
-restored as above. An older release does not read metadata with
-this digest. If the daemon stopped between the removal of the locator and the
-cleanup, such a file can remain, and the older release then refuses every
-confirmed apply. If no locator is present, you can delete the two
-`commit-confirm-v3-*` files in `runtime_state_dir` before a downgrade.
+restored as above.
+
+An older release does not read metadata with this digest. While the locator
+exists, the older release refuses to start: start this release again so that it
+finishes the undo. If the daemon stopped between the removal of the locator and
+the cleanup, the metadata can remain without a locator. The older release then
+starts but refuses every confirmed apply, and starting this release does not
+remove the file. With the daemon stopped and no locator present, delete
+`commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json` from
+`runtime_state_dir` before a downgrade.
 
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
