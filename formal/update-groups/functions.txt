@@ -1,4 +1,4 @@
-reviewed: 6b37058f311dc974
+reviewed: 0d56467532b942db
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -24,8 +24,8 @@ crates/rib/src/manager/initial_member_replay.rs RibManager::reconcile_grouped_re
 crates/rib/src/manager/update_groups.rs RibManager::retain_selection_group_admission 8dd588d7f6fe79b6
 crates/rib/src/manager/update_groups.rs RibManager::retain_initial_group_admitted 3110e8314aea25d8
 crates/rib/src/manager/update_groups.rs RibManager::complete_initial_selection_replay 8edbe031e98ca559
-crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape 06cee1ace532b6c5
-crates/rib/src/manager/update_groups/membership.rs RibManager::held_beside_live_unicast e582f44a44afa24c
+crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape b9d091c0210b6ae9
+crates/rib/src/manager/update_groups/membership.rs RibManager::live_family_beside_empty_hold 162a87d8ade65ee2
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows 26d99c08891bf5c4
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_group_proof 126b011d3781097b
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof 716de189b4a780af
@@ -38,6 +38,9 @@ crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_polic
 crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release e9b5bee590013f1c
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page 5995d1d574e09619
 crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope ce7622be0864de7e
+crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
+crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
+crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 47bd4c8a83096b52
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
