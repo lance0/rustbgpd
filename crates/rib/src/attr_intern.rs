@@ -68,6 +68,7 @@ impl AttrInternTable {
     /// every affected route before distribution. That ordering invalidates any
     /// old pointer-keyed export memo before the transformed route is emitted.
     pub fn intern(&mut self, attrs: &mut Arc<AttrSet>) {
+        attrs.debug_check_cached();
         if let Some((existing, ())) = self.set.get_key_value(attrs) {
             *attrs = Arc::clone(existing);
         } else {

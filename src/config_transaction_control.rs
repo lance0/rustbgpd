@@ -1234,6 +1234,56 @@ impl ConfigTransactionController {
         }
     }
 
+    /// Refuse a confirmed transaction if a policy or dataset file is missing,
+    /// invalid, or differs from the accepted one. A start in the confirm window
+    /// restores `prior` only with the accepted files, even if the candidate no
+    /// longer uses them. This runs before the journal is published, so that a
+    /// stop during the refusal does not leave the journal to such a start. Like
+    /// [`Self::revertible_document`], it admits one check at a time.
+    async fn refuse_changed_sources(
+        &self,
+        prior: &Arc<AcceptedConfigSnapshot>,
+        progress: &RuntimeConfigMutationProgress,
+    ) -> Result<(), ConfigTransactionApplyError> {
+        if !AcceptedConfigSnapshot::config_declares_external_sources(prior.config_ref()) {
+            return Ok(());
+        }
+        let (config_path, target) = self.rollback_config_source()?;
+        let permit = Arc::clone(&self.document_check)
+            .try_acquire_owned()
+            .map_err(|_| {
+                ConfigTransactionApplyError::Unavailable(
+                    "an earlier check of the config files has not finished; nothing was applied"
+                        .to_string(),
+                )
+            })?;
+        let prior = Arc::clone(prior);
+        let check = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let loaded = AcceptedConfigSnapshot::load_retained_for_api(
+                prior.normalized_toml(),
+                &config_path,
+                target,
+            )?;
+            let accepted = crate::config_history::stored_manifest(&prior);
+            crate::config_history::verify_retained_sources(&loaded, &accepted)
+        });
+        before_pre_effect_deadline(progress.pre_effect_deadline(), check)
+            .await
+            .and_then(Result::ok)
+            .ok_or_else(|| {
+                ConfigTransactionApplyError::Unavailable(
+                    "the check of the policy and dataset files did not finish; nothing was applied"
+                        .to_string(),
+                )
+            })?
+            .map_err(|error| {
+                ConfigTransactionApplyError::FailedPrecondition(format!(
+                    "refusing confirmed apply: a restart could not undo this transaction ({error}); put back the accepted policy and dataset files, or reload with SIGHUP first"
+                ))
+            })
+    }
+
     /// The config file that a revert writes: the accepted one, or the running
     /// config if only the accepted one fails validation. An edit that waits for
     /// a restart can name a file that has disappeared since, and the edit is
@@ -1290,7 +1340,7 @@ impl ConfigTransactionController {
             confirm_id,
             error,
             dropped_edits = edits,
-            "the accepted config file no longer validates; a revert of this transaction writes the running config and drops these edits from the file"
+            "the accepted config file no longer validates, or its check did not finish; if this transaction is reverted, the revert writes the running config and drops these edits from the file"
         );
         Arc::clone(running)
     }
@@ -1361,6 +1411,9 @@ impl ConfigTransactionController {
                     .to_string(),
             ));
         }
+
+        self.refuse_changed_sources(&prior_document, progress)
+            .await?;
 
         let timeout = Duration::from_secs(u64::from(confirmed.timeout_seconds));
         let authority_deadline_unix_seconds = SystemTime::now()
@@ -3967,7 +4020,7 @@ async fn commit_static_neighbors_locked(
     }
 
     let mut applied = Vec::new();
-    let added = match resolve_static_neighbors(candidate, &neighbor_diff.added) {
+    let added = match resolve_static_neighbors(candidate, &neighbor_diff.added, scope) {
         Ok(added) => added,
         Err(error) => {
             progress.begin_settling();
@@ -3979,7 +4032,7 @@ async fn commit_static_neighbors_locked(
             .await);
         }
     };
-    let changed = match resolve_static_neighbors(candidate, &neighbor_diff.changed) {
+    let changed = match resolve_static_neighbors(candidate, &neighbor_diff.changed, scope) {
         Ok(changed) => changed,
         Err(error) => {
             progress.begin_settling();
@@ -4173,7 +4226,8 @@ async fn commit_peer_session_reshape_locked(
         stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
             .await?;
 
-    let targets = match resolve_peer_session_reshape_targets(rollback.previous(), candidate) {
+    let targets = match resolve_peer_session_reshape_targets(rollback.previous(), candidate, scope)
+    {
         Ok(targets) => targets,
         Err(error) => {
             progress.begin_settling();
@@ -4316,6 +4370,7 @@ struct PeerSessionReshapeTargets {
 fn resolve_peer_session_reshape_targets(
     previous: &Config,
     candidate: &Config,
+    scope: TransactionConfigScope,
 ) -> Result<PeerSessionReshapeTargets, ConfigTransactionApplyError> {
     let diff = diff_config_with(
         previous,
@@ -4416,7 +4471,7 @@ fn resolve_peer_session_reshape_targets(
             )));
         };
         let resolved = candidate
-            .resolve_neighbor(neighbor)
+            .resolve_transaction_neighbor(neighbor, scope == TransactionConfigScope::FullRestore)
             .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))?;
         targets
             .static_targets
@@ -4563,19 +4618,23 @@ fn runtime_added_neighbor_inbound_auth_error(
 fn resolve_static_neighbors(
     candidate: &Config,
     neighbors: &[Neighbor],
+    scope: TransactionConfigScope,
 ) -> Result<Vec<PeerManagerNeighborConfig>, ConfigTransactionApplyError> {
     // The candidate has already passed `Config::validate()` at plan/apply load
     // time, which catches every config-correctness error across the full
     // neighbor set (undefined peer groups, malformed families, policy chains).
     // Resolve only the touched static neighbors here instead of rebuilding every
-    // candidate peer. `resolve_neighbor` can still surface a per-neighbor error
+    // candidate peer. The resolver can still surface a per-neighbor error
     // (e.g. an IPv6 link-local interface-index lookup), which we map to
     // `InvalidArgument`.
     neighbors
         .iter()
         .map(|neighbor| {
             let resolved = candidate
-                .resolve_neighbor(neighbor)
+                .resolve_transaction_neighbor(
+                    neighbor,
+                    scope == TransactionConfigScope::FullRestore,
+                )
                 .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))?;
             Ok(crate::reload::build_peer_mgr_config(&resolved))
         })

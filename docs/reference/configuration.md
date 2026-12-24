@@ -1309,6 +1309,11 @@ including routes the peer already has. An edit does not cancel pending recovery.
 Until the peer's send queue accepts that resend, its usage and advertised
 routes show what it was actually sent. You can set a maximum again meanwhile:
 it is checked against that usage, and the rest of the resend obeys it.
+If you raise or remove a maximum during an Add-Path client's
+[paged initial table](rib-lifecycle.md#session-comes-up), the pages cover
+the change. If the maximum withheld routes, the scan starts over without
+resending unchanged paths. After a raise, the peer still shows as blocking
+until the scan finishes without withholding routes.
 
 When you add or lower a maximum, rustbgpd checks every affected live peer
 (static or accepted dynamic) against its new maximum after peer-group inheritance.
@@ -1487,9 +1492,10 @@ interface is not present yet is deferred with a warning rather than failing
 daemon startup, so other configured peers come up while that neighbor keeps
 retrying until the interface appears. A link-local neighbor with BFD enabled
 also starts: its IPv6 BFD socket is opened, a strict-BFD BGP session stays
-down, and the session begins when the interface appears. SIGHUP and
-`AddNeighbor` still require a resolvable interface for new or replaced
-sessions.
+down, and the session begins when the interface appears. The abort or timeout
+of a confirmed config transaction accepts a missing interface in the same way.
+SIGHUP, `AddNeighbor` and new config transactions still require a resolvable
+interface for new or replaced sessions.
 
 RFC 4007 §11.6 permits a default zone for an unscoped link-local address;
 rustbgpd does not assume one, so a selector keeps its meaning when another
@@ -2129,6 +2135,12 @@ changing its BFD settings, a BFD failure still holds BGP down in both modes
 until BFD reports `Up` or remote `AdminDown`.
 In non-strict mode, `rbgp neighbor PEER enable` also allows incoming and
 outgoing connections until the next BFD failure (`Up` followed by `Down`).
+
+A BFD failure also removes the routes that Graceful Restart or LLGR keeps for
+a static neighbor. If its BFD runs in the restarting process and times out, the
+restart is not graceful for those routes. Leave BFD off for a neighbor where
+keeping routes matters more than fast failure detection. The
+[RFC notes](rfc-notes.md#rfc-9384--bfd-down-cease-subcode) give the reason.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
@@ -3209,6 +3221,19 @@ it with a zero time leaves the original timer running until End-of-RIB or
 expiry. If both times are zero for that family and the session drops again
 before End-of-RIB, rustbgpd withdraws all its routes from that peer at once.
 
+If the session drops again before End-of-RIB, a family with a positive
+effective stale time keeps the routes that the peer has not sent again. The
+first `gr_stale_routes_time` deadline and a running long-lived timer stay as
+they are, so repeated drops extend neither. Without LLGR, the second drop
+removes those routes unless both sides support Notification GR (RFC 8538).
+
+Promotion also applies to a neighbor that is connected again. If it sends no
+End-of-RIB before `gr_stale_routes_time` ends, a family with LLGR does not lose
+the routes that the neighbor has not sent again. They become LLGR-stale and
+can stay for up to the effective LLGR stale time longer, until End-of-RIB or
+that timer removes them. Without LLGR they are removed when
+`gr_stale_routes_time` ends.
+
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
 If that timer expires during replay, rustbgpd removes unrefreshed routes.
 Refreshed routes stay usable, but another reset before the family synchronizes
@@ -3655,7 +3680,9 @@ same edit does not help, as refused paths count too.
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
 again, the accepted-prefix limits therefore allow for the routes accepted when
-the change came, on top of the limit. Without a received-prefix limit, paths
+the change came, on top of the limit. In that time a route over the limit can
+get in; if the count is still above the limit at the end, the session closes.
+Without a received-prefix limit, paths
 beyond `add_path.receive_max` wait until then too. More changes in that time
 can raise the allowance, but it ends five minutes after it began at the latest,
 or up to five seconds later if input is waiting for the RIB at that moment.
@@ -3671,9 +3698,13 @@ The allowance covers only routes that are evaluated from what the session
 keeps. When the daemon asks the peer for its routes instead, for example because
 a family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
-a session that is close to its limit. If the same change also lowered a limit,
-the routes already above it have five minutes to go. If some are still above it
-when the peer is done, the session closes at the end of that time, not before.
+a session that is close to its limit. An RPKI or ASPA change does not, as long as
+nothing is missing from what the session keeps: it then evaluates that as well,
+if an accepted-prefix limit or `add_path.receive_max` can close it. If routes are
+missing, it does so when the refresh that brings them ends. If the same change
+also lowered a limit, the routes already above it have five minutes to go. If
+some are still above it when the peer is done, the session closes at the end of
+that time, not before.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 
@@ -4508,10 +4539,14 @@ Each session keeps at most 65,536 live retained rejects. A session that exceeds 
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
-fallback. If the overflow interrupts queued work, the session requests the
-unicast replay immediately. FlowSpec import still sees the destination
-prefix's RPKI state and is not retained, so negotiated FlowSpec families keep
-Route Refresh. An import policy that starts depending on validation state
+fallback. If the overflow interrupts queued work, or drops a path that waited
+for room under the peer's limit on received paths, the session requests the
+unicast replay immediately. Such a path counts again only when the peer sends it
+again. If it is still over the limit then, `max_prefix_action = "shutdown"`
+closes the session. A peer without Route Refresh cannot be asked; the session
+logs a warning and goes on without the path. FlowSpec import still sees the
+destination prefix's RPKI state and is not retained, so negotiated FlowSpec
+families keep Route Refresh. An import policy that starts depending on validation state
 during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
 session resets. A peer whose import-policy Route Refresh failed and awaits retry also
@@ -6797,6 +6832,14 @@ If a read of the kernel's lists is incomplete, a port whose action it does
 not settle keeps its flags. Such a read never ends an earlier failure of the
 instance. If it does not show a port's flags, the last known ones count: a wrong
 flag, or one that the daemon has not managed to set, is still reported.
+
+### VNIs in the default election
+
+`default-modulo` uses the VNI as the Ethernet Tag of the
+[RFC 7432 §8.5](https://www.rfc-editor.org/rfc/rfc7432#section-8.5) election.
+RFC 8365 §8.1.5 permits that if the VNIs are configured consistently on all PEs
+of the segment. A PE that uses the VLAN ID instead can elect another forwarder
+for the same traffic.
 
 ### FRR all-active ES peers
 

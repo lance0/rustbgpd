@@ -92,10 +92,10 @@ pub(super) struct RetentionPages {
 }
 
 /// The mark of a restart: what happens to a route that is GR-stale already.
-#[derive(Clone, Copy)]
 pub(super) struct RetentionMark {
-    /// Keep it (RFC 8538 N bit). RFC 4724 §4.2 deletes it otherwise.
-    retain_gr_stale: bool,
+    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2). RFC 4724
+    /// §4.2 deletes it in the others.
+    keep_gr_stale: Vec<(Afi, Safi)>,
     /// File it under this supplier generation.
     inherit: Option<u32>,
 }
@@ -151,7 +151,7 @@ impl RetentionPages {
 }
 
 /// A peer's configured End-of-RIB wait and the upper bound on routes that
-/// have already survived a reset with the RFC 8538 N bit exchanged.
+/// have already survived a reset before End-of-RIB.
 #[derive(Default)]
 pub(super) struct GrStaleTimer {
     pub(super) seconds: u64,
@@ -524,13 +524,24 @@ impl RibManager {
             .then(|| self.paged_retention_refusal(peer, &retained))
             .flatten();
         let paged = large && refused.is_none();
+        let llgr_config = LlgrPeerConfig {
+            peer_llgr_capable,
+            peer_llgr_families,
+            local_llgr_stale_time: llgr_stale_time,
+            stale_routes_time,
+        };
+        let keep_gr_stale = if peer_notification_gr {
+            retained.clone()
+        } else {
+            llgr_config.kept_across_restarts(&retained)
+        };
 
         let original_rows = self.with_selection_readiness(|manager| {
             manager.mark_gr_retention_with_readiness(
                 peer,
                 &retained,
                 &llgr_only,
-                peer_notification_gr,
+                &keep_gr_stale,
                 inherit,
                 paged,
             )
@@ -548,12 +559,6 @@ impl RibManager {
         // paged entry's job is live by now, so it also frees these tables.
         self.clear_outbound_peer_state(peer);
 
-        let llgr_config = LlgrPeerConfig {
-            peer_llgr_capable,
-            peer_llgr_families,
-            local_llgr_stale_time: llgr_stale_time,
-            stale_routes_time,
-        };
         self.settle_ended_session_retention(
             peer,
             gr_families,
@@ -663,20 +668,20 @@ impl RibManager {
         peer: PeerId,
         retained: &[(Afi, Safi)],
         llgr_only: &[(Afi, Safi)],
-        retain_gr_stale: bool,
+        keep_gr_stale: &[(Afi, Safi)],
         inherit: Option<u32>,
         paged: bool,
     ) -> usize {
         const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
         // A second reset must not renew the End-of-RIB wait for previously
-        // stale routes (RFC 8538 §§4.1, 9). All GR families use the peer timer.
+        // stale routes (RFC 8538 §§4.1, 9), or a peer that keeps dropping would
+        // never reach the LLGR phase. All GR families use the peer timer.
         if let Some(timer) = self.gr_stale_timers.get_mut(&peer) {
-            timer.inherited_deadline = if retain_gr_stale
-                && self.ribs.get(&peer).is_some_and(|rib| {
-                    retained
-                        .iter()
-                        .any(|&family| rib.gr_stale_family_len(family) != 0)
-                }) {
+            timer.inherited_deadline = if self.ribs.get(&peer).is_some_and(|rib| {
+                keep_gr_stale
+                    .iter()
+                    .any(|&family| rib.gr_stale_family_len(family) != 0)
+            }) {
                 self.gr_stale_deadlines.get(&peer).copied()
             } else {
                 None
@@ -685,7 +690,7 @@ impl RibManager {
         if paged {
             self.stamp_received_write(peer);
             let mark = RetentionMark {
-                retain_gr_stale,
+                keep_gr_stale: keep_gr_stale.to_vec(),
                 inherit,
             };
             self.start_paged_retention(peer, Some(mark), llgr_only.to_vec());
@@ -729,9 +734,11 @@ impl RibManager {
         ];
 
         if let Some(rib) = self.ribs.get_mut(&peer) {
-            // Without N, withdraw keys already GR-stale at the preceding
-            // restart (RFC 4724 §4.2). LLGR keeps its own deadline in either case.
+            // Outside `keep_gr_stale`, withdraw keys already GR-stale at the
+            // preceding restart (RFC 4724 §4.2). LLGR-stale ones keep their
+            // own deadline in either case.
             for &family in retained {
+                let retain_gr_stale = keep_gr_stale.contains(&family);
                 extend_llgr_affected(
                     &mut affected,
                     rib.mark_stale_with_checkpoint(family, retain_gr_stale, inherit, &mut mark),
@@ -766,7 +773,11 @@ impl RibManager {
             if retained.contains(&EVPN) {
                 extend_llgr_affected(
                     &mut evpn_affected,
-                    rib.mark_stale_evpn_with_checkpoint(EVPN, retain_gr_stale, &mut mark),
+                    rib.mark_stale_evpn_with_checkpoint(
+                        EVPN,
+                        keep_gr_stale.contains(&EVPN),
+                        &mut mark,
+                    ),
                     &mut inventory,
                 );
             }
@@ -1172,10 +1183,11 @@ impl RibManager {
         let mut skipped = false;
         for prefix in page {
             visit();
-            let deleted = match (work.end_of_rib, work.mark) {
+            let deleted = match (work.end_of_rib, &work.mark) {
                 (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, visit),
                 (None, Some(mark)) => {
-                    rib.mark_prefix_stale(&prefix, mark.retain_gr_stale, mark.inherit, visit)
+                    let keep = mark.keep_gr_stale.contains(&prefix_family(&prefix));
+                    rib.mark_prefix_stale(&prefix, keep, mark.inherit, visit)
                 }
                 (None, None) => false,
             };
@@ -1868,14 +1880,10 @@ impl RibManager {
         // retention stays bounded by the FIRST promotion's deadline.
         let now = tokio::time::Instant::now();
         for &(afi, safi) in &llgr_families {
-            let peer_family_stale = llgr_config
-                .peer_llgr_families
-                .iter()
-                .filter(|f| (f.afi, f.safi) == (afi, safi))
-                .map(|f| f.stale_time)
-                .min()
-                .unwrap_or(llgr_config.local_llgr_stale_time);
-            let effective = peer_family_stale.min(llgr_config.local_llgr_stale_time);
+            let local = llgr_config.local_llgr_stale_time;
+            let effective =
+                crate::update::peer_stale_time(&llgr_config.peer_llgr_families, (afi, safi))
+                    .map_or(local, |peer| peer.min(local));
             if !self.llgr_stale_deadlines.contains_key(&(peer, afi, safi)) {
                 self.llgr_stale_deadlines.insert(
                     (peer, afi, safi),

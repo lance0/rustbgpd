@@ -244,8 +244,8 @@ impl ManagedPeerState {
 enum LinkLocalScopeAdmission {
     /// Require the configured interface to resolve now (reload, runtime API).
     Strict,
-    /// Allow a missing link-local interface at startup so the session defers
-    /// and follows the interface by name once it appears.
+    /// Allow a missing link-local interface (startup, undo) so the session
+    /// defers and follows the interface by name once it appears.
     DeferMissing,
 }
 
@@ -1965,9 +1965,11 @@ impl PeerManager {
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
         // only by `removed_peer_config`) was already admitted at startup and
-        // may still be awaiting a deferred link-local interface; forward
-        // reload/API additions stay strict.
-        let admission = if config.restore_admin_enabled.is_some() {
+        // may still be awaiting a deferred link-local interface. The undo of a
+        // transaction adds from configuration, which a start accepts too.
+        // Forward reload/API additions stay strict.
+        let admission = if config.restore_admin_enabled.is_some() || self.undoing_trial().is_some()
+        {
             LinkLocalScopeAdmission::DeferMissing
         } else {
             LinkLocalScopeAdmission::Strict

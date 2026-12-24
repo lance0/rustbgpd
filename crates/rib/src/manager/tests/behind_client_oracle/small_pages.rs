@@ -369,3 +369,62 @@ fn clients_whose_tables_go_out_in_pages_end_with_a_new_sessions_table() {
     // A default run that never finds a job between two pages checks nothing.
     assert!(histories < HISTORIES || reached.iter().all(|&turns| turns > 0));
 }
+
+/// A reload clears the export policy of a per-client-best member while its
+/// resync could go out in pages.
+#[test]
+fn a_resync_beside_a_policy_removal_reaches_a_per_client_best_member() {
+    let client = |capacity, rs, add_path, families, policy, limit| super::Client {
+        capacity,
+        rs,
+        per_client_best: rs,
+        add_path,
+        enhanced: true,
+        families,
+        withheld: !rs,
+        orr: false,
+        policy,
+        limit,
+        conditional: false,
+        role: None,
+    };
+    let config = Config {
+        clients: [
+            client(2, false, 8, 3, 3, 50),
+            super::Client {
+                role: Some(BgpRole::RouteServer),
+                ..client(1, false, 2, 3, 3, 10)
+            },
+            client(3, true, 0, 1, 3, 0),
+            super::Client {
+                conditional: true,
+                ..client(1, true, 0, 1, 0, 50)
+            },
+        ],
+        ibgp: false,
+        small_pages: true,
+        proof_limit: None,
+        paced_from: Some(1),
+        filler: false,
+        credit: Some(16),
+        settle_ms: 2500,
+    };
+    let update = |announce, body| super::Op::Update {
+        peer: 4,
+        fam: Fam::V4,
+        announce,
+        body,
+        withdraw: (0, 0),
+    };
+    let ops = [
+        update((0, 64), (3, 0)),
+        super::Op::Refresh(1),
+        super::Op::Limit(3, 0),
+        update((44, 8), (4, 34)),
+        super::Op::Paged(Op::Turns(7)),
+        update((55, 2), (2, 16)),
+        super::Op::Reload(0),
+        super::Op::Tick,
+    ];
+    run(config, &ops).unwrap();
+}

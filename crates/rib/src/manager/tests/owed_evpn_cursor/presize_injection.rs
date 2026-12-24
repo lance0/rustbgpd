@@ -184,9 +184,11 @@ fn an_rtc_restage_under_an_evpn_cursor_does_not_raise_the_rate() {
 
 thread_local! {
     /// (R, R's EVPN rows, R's own owed keys, whether R owes EVPN whole,
-    /// keys R's cursor has passed) after the last actor turn.
+    /// keys R's cursor has passed) after the last actor turn. The last is a
+    /// walk over every key, so it stops once the test clears `WATCH_CURSOR`.
     static R_STATE: RefCell<(Option<PeerId>, usize, usize, bool, usize)> =
         const { RefCell::new((None, 0, 0, false, 0)) };
+    static WATCH_CURSOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn watch_r(manager: &RibManager) {
@@ -199,7 +201,9 @@ fn watch_r(manager: &RibManager) {
                 .map_or(0, crate::adj_rib_out::AdjRibOut::evpn_len);
             state.2 = manager.owed_key_count(r, FAMILY);
             state.3 = manager.owes_whole(r, FAMILY);
-            state.4 = passed(manager, r, RESTAGE_ROWS);
+            if WATCH_CURSOR.get() {
+                state.4 = passed(manager, r, RESTAGE_ROWS);
+            }
         }
     });
 }
@@ -324,6 +328,7 @@ async fn actor_restage_under_a_cursor() -> (usize, [usize; 2]) {
     tx.send(evpn_routes(routes)).await.unwrap();
     run_ticks(&tx, &mut receivers, &[false, true], 3).await;
     let mut walked = 0;
+    WATCH_CURSOR.set(true);
     for _ in 0..200 {
         run_ticks(&tx, &mut receivers, &[true; 2], 1).await;
         walked = r_state().3;
@@ -332,6 +337,7 @@ async fn actor_restage_under_a_cursor() -> (usize, [usize; 2]) {
         }
     }
     assert!(walked != 0 && walked < 512, "walked {walked}");
+    WATCH_CURSOR.set(false);
     tx.send(membership_update(0, 200, None)).await.unwrap();
     barrier(&tx).await;
     assert!(r_state().1 > 0, "R's set restaged");

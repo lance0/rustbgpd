@@ -109,11 +109,13 @@ job fault forget-table stop-reads NoOrderStop
 job fault keep-dataset stop-dataset HoldEnds
 job fault no-room block-warning Exact
 job fault extra-awaited validation Bounded
-job fault capped-left stop-paths-marked NoOrderStop
+job fault capped-left stop-switch-paths NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
 job fault capped-switch stop-switch-paths NoOrderStop
 job fault deadline-paths stop-paths NoOrderStop
 job fault newest-table stop-validation NoOrderStop
+job fault late-data stop-set HoldEnds
+job fault swept-first stop-set HoldEnds
 job never starve steady Live Reaches
 job never peer-open stop-plain Live Ends
 job never renew stop-steady LiveTime Expires

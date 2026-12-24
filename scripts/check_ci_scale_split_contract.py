@@ -102,7 +102,7 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec",
 )
 # Every shard builds the full workspace test set and runs its own nextest
-# count partition; the steps nextest cannot run (the harness=false allocation
+# hash partition; the steps nextest cannot run (the harness=false allocation
 # binary, doc tests and the wire codec tests) and both rustdoc builds run once.
 # The binaries root tests start through a nested Cargo `run -p` build first,
 # one package per command, so no test compiles them inside its own timeout.
@@ -110,7 +110,7 @@ CORE_TESTS_COMMANDS = (
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
-    "cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2",
+    "cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/2",
     "cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation",
     "cargo test --locked --workspace --doc",
     "cargo test --locked -p rustbgpd-wire --features tokio-codec",

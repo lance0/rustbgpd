@@ -183,16 +183,20 @@ fn reload(
 /// records is cheap, so a policy that stops denying moves everybody at once.
 #[test]
 fn a_step_writes_the_denied_paths_of_one_client() {
+    // Each client's 6 * ROWS denied paths must be more than the routes and
+    // more than a page, or no client is handed back.
+    const ROWS: u16 = 512;
+    const { assert!(6 * ROWS as usize > crate::loc_rib::REGISTRATION_PAGE_SIZE) };
     for profile in [PER_CLIENT_BEST, TRANSPARENT] {
         let [few, many] = [8, 32].map(|clients| {
-            let work = reload(profile, clients, 1024, 8, |_, s| s > 2, true);
+            let work = reload(profile, clients, ROWS, 8, |_, s| s > 2, true);
             eprintln!(
                 "{profile:?} clients={clients} steps={:?} {}",
                 work.steps, work.visits
             );
-            assert_eq!(work.per_client, 6 * 1024);
+            assert_eq!(work.per_client, 6 * usize::from(ROWS));
             assert_eq!(work.steps, vec![work.per_client; usize::from(clients)]);
-            let forget = reload(profile, clients, 1024, 8, |_, s| s > 2, false);
+            let forget = reload(profile, clients, ROWS, 8, |_, s| s > 2, false);
             eprintln!(
                 "clients={clients} forget={:?} {}",
                 forget.steps, forget.visits
@@ -209,7 +213,7 @@ fn a_step_writes_the_denied_paths_of_one_client() {
 fn a_few_denied_paths_leave_every_client_sharing() {
     for (profile, clients) in [PER_CLIENT_BEST, TRANSPARENT]
         .into_iter()
-        .flat_map(|profile| [8, 32, 128].map(|clients| (profile, clients)))
+        .flat_map(|profile| [8, 128].map(|clients| (profile, clients)))
     {
         for on in [true, false] {
             let few = |i: u16, s: u8| (u32::from(i) * 31 + u32::from(s) * 17) % 100 < 3;

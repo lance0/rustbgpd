@@ -26,5 +26,8 @@ reject frozen-winner RemovedGone 's/Omit = "none"/Omit = "live-check"/'
 reject read-rule LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "protect"/'
 # Drop a learned rule because its source sent it again inside the hold.
 reject sent-again LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "sent-again"/'
+# Forget the selected rule when a second source stops selection again, after a
+# collision survivor's refresh had let it resume.
+reject second-hold LearnedKept 's/Focus = "unicast"/Focus = "flow"/;s/Omit = "none"/Omit = "again"/'
 # A stale carry must not withdraw a rule injected again while disconnected.
 reject reinjected InjectedKept 's/IF IsLocal(r.local\[k\]) THEN r.local\[k\]/IF IsLocal(r.local[k]) THEN IF k \\in p.carry THEN "absent" ELSE r.local[k]/'

@@ -14,6 +14,7 @@
 pub(crate) mod v2;
 pub(crate) mod v3;
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -224,12 +225,38 @@ pub(crate) fn verify_retained_sources(
     manifest: &v2::Manifest,
 ) -> Result<(), String> {
     let loaded = stored_manifest(snapshot);
-    if loaded.rpol_units != manifest.rpol_units || loaded.datasets != manifest.datasets {
-        return Err(
-            "external-source manifest does not match the retained history snapshot".to_string(),
-        );
+    if loaded.rpol_units == manifest.rpol_units && loaded.datasets == manifest.datasets {
+        return Ok(());
     }
-    Ok(())
+    let stored: HashSet<_> = sources(manifest).collect();
+    let paths: HashSet<_> = stored.iter().map(|(path, ..)| *path).collect();
+    // Name an edited file rather than one that its new text imports.
+    let changed = sources(&loaded)
+        .filter(|source| !stored.contains(source))
+        .min_by_key(|(path, ..)| !paths.contains(path));
+    let changed = if let Some((path, ..)) = changed {
+        let path = String::from_utf8_lossy(path);
+        format!("{path:?} is the first file that differs")
+    } else {
+        "the list of policy or dataset files differs".to_string()
+    };
+    Err(format!(
+        "external-source manifest does not match the retained history snapshot: {changed}"
+    ))
+}
+
+/// Every policy module and dataset of `manifest`. The import indexes are left
+/// out: an edit of one module can move those of another.
+fn sources(manifest: &v2::Manifest) -> impl Iterator<Item = (&[u8], u64, [u8; 32])> {
+    let modules = manifest.rpol_units.iter().flat_map(|unit| &unit.modules);
+    modules
+        .map(|module| (module.path.0.as_slice(), module.length, module.sha256))
+        .chain(
+            manifest
+                .datasets
+                .iter()
+                .map(|dataset| (dataset.path.0.as_slice(), dataset.length, dataset.sha256)),
+        )
 }
 
 /// Directory name under `runtime_state_dir`.
@@ -612,16 +639,36 @@ remote_asn = 65002
         );
         let mut changed_manifest = manifest.clone();
         changed_manifest.datasets[0].length += 1;
-        assert!(
+        let path = String::from_utf8(manifest.datasets[0].path.0.clone()).unwrap();
+        assert_eq!(
             verify_retained_snapshot(
                 &snapshot,
                 snapshot.normalized_toml(),
                 &changed_manifest,
                 source_sha256,
             )
-            .unwrap_err()
-            .contains("manifest")
+            .unwrap_err(),
+            format!(
+                "external-source manifest does not match the retained history snapshot: \
+                 {path:?} is the first file that differs"
+            )
         );
+        // No single file differs: a dataset now uses a file that another one
+        // used too, a source is gone, or only an import is bound elsewhere.
+        let mut moved = manifest.clone();
+        moved.datasets.push(manifest.datasets[0].clone());
+        moved.datasets[0].path.0.push(b'2');
+        let mut gone = manifest.clone();
+        gone.datasets.push(moved.datasets[0].clone());
+        let mut bound = manifest.clone();
+        bound.rpol_units[0].modules[0].imports.push(0);
+        for changed in [moved, gone, bound] {
+            let error = verify_retained_sources(&snapshot, &changed).unwrap_err();
+            assert!(
+                error.ends_with(": the list of policy or dataset files differs"),
+                "{error}"
+            );
+        }
         let mut changed_source = source_sha256;
         changed_source[0] ^= 0xff;
         assert!(
