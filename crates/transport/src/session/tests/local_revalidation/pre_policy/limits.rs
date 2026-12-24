@@ -6036,3 +6036,32 @@ async fn a_path_that_waits_under_block_costs_nothing_for_a_dataset() {
     f.ask_the_peer().await;
     assert!(!f.session.revalidation_pending());
 }
+
+/// The same for the other family: what waits for the peer is evaluated for each
+/// family that a limit can close.
+#[tokio::test]
+async fn a_table_change_before_the_peer_answers_for_ipv6_closes_nothing() {
+    let dataset = DatasetHandle::new("listed", DatasetKind::Asn, asns("65011\n"));
+    let dataset = Arc::new(dataset);
+    let route = |index| model_prefix(1, index);
+    let table = vrps(vec![roa(route(1), 65012)]);
+    let mut f = fixture_with(table, accept_origins_in(&dataset), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv6 = Some(2);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    for (index, origin) in (0..3).zip(65011..) {
+        let sent = from_origin(route(index), origin);
+        f.session.process_update(sent).await;
+    }
+    assert_eq!(f.session.known_unicast_v6, 2);
+    dataset.refresh(asns("64999\n")).unwrap();
+    f.replay(V6).await.unwrap();
+    let table = vrps(vec![roa(route(1), 65012), roa(route(2), 65013)]);
+    let delta = leading_to(&table, changed_vrps(vec![roa(route(2), 65013)]));
+    f.revalidate(table, delta).await;
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert_eq!(f.session.known_unicast_v6, 2);
+}
