@@ -7,6 +7,8 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod record_in_use;
+
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
