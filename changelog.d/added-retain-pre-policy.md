@@ -18,13 +18,16 @@
     [`ListPrePolicyRoutes`](../docs/reference/api.md#list-a-peers-pre-policy-routes)
     RPC list the kept routes. They also show whether each family is complete
     and, if not, how to complete it. Until then, a policy change asks the peer
-    for a route refresh as before.
+    for a route refresh as before. If only routes withheld by a limit are
+    missing, the import policy of a peer without Route Refresh can still change;
+    it runs over the kept routes.
   - `rbgp policy compare --direction import` compares an import policy before
     it is applied. `bgp_import_retained_routes{peer}` counts the kept routes.
   - Under `"block"`, a route that an accepted-prefix or path limit withholds is
-    kept too, and accepted once there is room. A new route that a
-    received-prefix limit withholds is not kept: raise the limit, and the route
-    comes back when the peer announces it again or its session resets.
+    kept too, and accepted once there is room. With a received-prefix limit, a
+    new route beyond that limit or beyond `add_path.receive_max` is not kept:
+    raise the limit that withheld it, and the route comes back when the peer
+    announces it again or its session resets.
   - Under `"shutdown"`, the accepted-prefix limits allow for the previously
     accepted routes until the kept routes have been evaluated again, for about
     five minutes at most. The received-prefix limit has no such allowance.
