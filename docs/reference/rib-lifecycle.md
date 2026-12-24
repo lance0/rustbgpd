@@ -1058,7 +1058,8 @@ a graceful shutdown resend. Until the resend finishes its first pass,
 the RIB also checks whether each retained route still fits the writer's
 message limit. It withdraws a route that the shutdown community makes
 too large. After the first pass, it checks only the routes that changed
-since the resend sent them. The comparison walks the member's saved keys,
+since the resend sent them, unless the resend restarted: then it checks
+every route again until that pass ends. The comparison walks the member's saved keys,
 including positions it no longer holds. No further resync pages start
 after the close flush, even if the writer returns credit. A route change
 that arrives while the sessions drain goes straight to the member's

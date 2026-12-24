@@ -15034,7 +15034,12 @@ impl RibManager {
                     let closing_rows = drain.as_deref().is_some_and(|drain| {
                         drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
                     });
-                    if self.is_initial_member_replay(peer) && !closing_rows {
+                    // The close stopped this resync, so no page of it sends a later
+                    // change. A clean member takes each one as any other member does.
+                    let stopped = self.resync_stopped(peer)
+                        && !self.dirty_peers.contains(&peer)
+                        && !self.force_outbound_peers.contains(&peer);
+                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -15055,7 +15060,7 @@ impl RibManager {
                             if self.recover_initial_member_replay(peer, cause) {
                                 break 'member;
                             }
-                        } else if !self.resync_stopped(peer) {
+                        } else {
                             // The replay scan delivers current winners and repairs against
                             // actual admission. The live pass owns its policy evaluations.
                             if let Some(gid) = member_of
