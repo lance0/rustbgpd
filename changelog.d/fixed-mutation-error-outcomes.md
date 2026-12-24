@@ -1,16 +1,16 @@
 ### Fixed
 
-- Config transactions, gNMI Set, policy edits and local withdrawals now
-  report the refusal status that occurred and leave read and metric state
-  untouched when nothing changed. A policy preflight refusal keeps
-  `FAILED_PRECONDITION` instead of `INTERNAL`, a failed or rolled-back
-  transaction does not advance the policy-generation timestamp, a
-  conditional advertisement that was installed and restored reports the
-  fully compensated outcome, an absent local withdrawal no longer fences
-  paged reads or creates empty local RIB or metric rows, and disabling a peer
-  whose session already exited still publishes `PeerDisabled` and releases an
-  unadmitted dynamic peer even though the stop cannot be delivered.
-  **Operator-visible:** automation can rely on the status code, the
-  generation timestamp advances only for accepted transactions, and disabling
-  a peer no longer drops the `PeerDisabled` event when its session has already
-  ended.
+- The reply and the metrics now match what happened when a config transaction,
+  gNMI `Set`, policy edit or local withdrawal is refused or undone:
+  - A policy check that refuses a change returns `FAILED_PRECONDITION` instead
+    of `INTERNAL`.
+  - A transaction that fails to apply no longer advances
+    `bgp_policy_generation_loaded_timestamp_seconds`.
+  - A conditional advertisement that was installed and then restored is
+    reported as fully undone.
+  - Withdrawing a local route that does not exist no longer interrupts paged
+    reads or creates empty RIB or metric rows.
+- Disabling a peer whose session has already ended still returns an error, but
+  now publishes the `PeerDisabled` event and releases a dynamic peer that was
+  not admitted yet. **Operator-visible:** the peer is disabled despite the
+  error.
