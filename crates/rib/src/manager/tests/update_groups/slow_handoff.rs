@@ -567,7 +567,7 @@ async fn joining_client_gets_a_replay_page_before_another_clients_retirement_fin
     let mut joining = join(&mut m, 3, vec![]);
     // Count only progress made while the actor owns both jobs.
     drain(&mut joining);
-    let mut actor = Box::pin(m.run_actor());
+    let mut actor = std::pin::pin!(m.run_actor());
     let mut replayed = false;
     for _ in 0..48 {
         take_retired_work();

@@ -1,6 +1,6 @@
 //! Statement-level chain attribution — explain-only.
 //!
-//! [`explain_chain_statements`](crate::engine::explain::explain_chain_statements)
+//! `explain_chain_statements`
 //! re-walks a policy chain the same way
 //! [`PolicyChain::evaluate_with_attribution`] does, but records *which
 //! statement* inside each policy decided (or that the policy fell
