@@ -903,8 +903,8 @@ class PrimerContractTests(unittest.TestCase):
 
     def test_lab_jobs_depend_on_the_primer(self):
         self.assert_red(
-            "interop.yml:m1: does not need prime_dev_image",
-            (INTEROP, "  m1:\n    needs: [prime_dev_image]\n", "  m1:\n"),
+            "interop.yml:m1_m13_m14_m15_m80: does not need prime_dev_image",
+            (INTEROP, "  m1_m13_m14_m15_m80:\n    needs: [prime_dev_image]\n", "  m1_m13_m14_m15_m80:\n"),
         )
         self.assert_red(
             "kernel-dataplane.yml:m43: does not need prime_dev_image",
@@ -913,17 +913,17 @@ class PrimerContractTests(unittest.TestCase):
 
     def test_lab_calls_run_their_own_topology_and_script(self):
         for old, new, expect in (
-            ("          label: M1\n", "", "interop.yml:m1: run-interop-test call missing label"),
-            ("label: M1\n", "label: M2\n", "interop.yml:m1: no run-interop-test call labelled M1"),
+            ("          label: M1\n", "", "interop.yml:m1_m13_m14_m15_m80: run-interop-test call missing label"),
+            ("label: M1\n", "label: M2\n", "interop.yml:m1_m13_m14_m15_m80: no run-interop-test call labelled M1"),
             (
                 "topology: tests/interop/m1-frr.clab.yml",
                 "topology: tests/interop/m13-policy-frr.clab.yml",
-                "interop.yml:m1: M1 topology drifted: tests/interop/m13-policy-frr.clab.yml",
+                "interop.yml:m1_m13_m14_m15_m80: M1 topology drifted: tests/interop/m13-policy-frr.clab.yml",
             ),
             (
                 "script: tests/interop/scripts/test-m1-frr.sh",
                 "script: tests/interop/scripts/test-m13-policy-frr.sh",
-                "interop.yml:m1: M1 script drifted: tests/interop/scripts/test-m13-policy-frr.sh",
+                "interop.yml:m1_m13_m14_m15_m80: M1 script drifted: tests/interop/scripts/test-m13-policy-frr.sh",
             ),
         ):
             with self.subTest(seam=old.strip()):
@@ -1069,7 +1069,7 @@ class PrimerContractTests(unittest.TestCase):
             ),
             (
                 "host-setup step loses its id",
-                f"{bundle}: has no host-setup step with id dev_image",
+                "interop.yml:m1_m13_m14_m15_m80: has no host-setup step with id dev_image",
                 [(INTEROP, "        id: dev_image\n", "")],
             ),
             (
@@ -1094,12 +1094,12 @@ class PrimerContractTests(unittest.TestCase):
             ),
             (
                 "report skipped after a failure",
-                f"{bundle}: does not end with its bundled scenario report",
+                "interop.yml:m1_m13_m14_m15_m80: does not end with its bundled scenario report",
                 [(INTEROP, report, "      - name: Report bundled scenario results\n")],
             ),
             (
                 "report guard adds success()",
-                f"{bundle}: does not end with its bundled scenario report",
+                "interop.yml:m1_m13_m14_m15_m80: does not end with its bundled scenario report",
                 [(INTEROP, report, "      - name: Report bundled scenario results\n        if: ${{ !cancelled() && success() }}\n")],
             ),
             (
@@ -1120,20 +1120,20 @@ class PrimerContractTests(unittest.TestCase):
 
     def new_lab_job(self):
         text = (ROOT / INTEROP).read_text()
-        m1 = text.split("\n  m1:\n", 1)[1].split("\n  m13:\n", 1)[0]
-        job = "\n  m999:\n" + m1.replace("M1", "M999").replace("m1-", "m999-") + "\n"
-        return (INTEROP, "\n  m13:\n", job + "  m13:\n")
+        m24 = text.split("\n  m24:\n", 1)[1].split("\n  m81:\n", 1)[0]
+        job = "\n  m999:\n" + m24.replace("M24", "M999").replace("m24-", "m999-") + "\n"
+        return (INTEROP, "\n  m81:\n", job + "  m81:\n")
 
     def test_every_job_is_in_the_aggregate(self):
         with self.subTest("lab job dropped from needs"):
             self.assert_red(
-                "interop.yml:check needs drifted: missing m1; extra -",
-                (INTEROP, "prime_dev_image, m1,\n", "prime_dev_image,\n"),
+                "interop.yml:check needs drifted: missing m1_m13_m14_m15_m80; extra -",
+                (INTEROP, "prime_dev_image, m1_m13_m14_m15_m80, m10,", "prime_dev_image, m10,"),
             )
         with self.subTest("lab job dropped from the runtime roster"):
             self.assert_red(
-                "interop.yml:check EXPECTED_JOBS drifted: missing m1; extra -",
-                (INTEROP, "        m1 m13 m80", "        m13 m80"),
+                "interop.yml:check EXPECTED_JOBS drifted: missing m1_m13_m14_m15_m80; extra -",
+                (INTEROP, "classify_changes prime_dev_image m1_m13_m14_m15_m80 m10", "classify_changes prime_dev_image m10"),
             )
         with self.subTest("new lab job not wired into the aggregate"):
             errors = self.assert_red(
@@ -1145,8 +1145,8 @@ class PrimerContractTests(unittest.TestCase):
                 [],
                 self.mutated_errors(
                     self.new_lab_job(),
-                    (INTEROP, "prime_dev_image, m1,\n", "prime_dev_image, m1, m999,\n"),
-                    (INTEROP, "        m1 m13 m80", "        m1 m999 m13 m80"),
+                    (INTEROP, "prime_dev_image, m1_m13_m14_m15_m80, m10,", "prime_dev_image, m1_m13_m14_m15_m80, m999, m10,"),
+                    (INTEROP, "classify_changes prime_dev_image m1_m13_m14_m15_m80 m10", "classify_changes prime_dev_image m1_m13_m14_m15_m80 m999 m10"),
                 ),
             )
         with self.subTest("aggregate stops running on failure"):
