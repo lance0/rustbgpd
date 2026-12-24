@@ -427,7 +427,7 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
     assert!(manager.marker_waits_for_distribution());
     assert_eq!(drain_markers(&mut receivers), 0);
 
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     let mut marked = BTreeSet::new();
     let mut polls = 0;
     let mut stalled_polls = 0;
