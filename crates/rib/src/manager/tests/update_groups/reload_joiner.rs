@@ -744,7 +744,7 @@ impl Run {
         lane.try_send(RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![peer],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         })
         .unwrap();

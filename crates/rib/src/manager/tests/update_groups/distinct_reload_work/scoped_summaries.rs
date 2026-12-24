@@ -110,7 +110,7 @@ fn assert_scoped_writers(restore: bool) {
                     .try_send(RibSummaryQuery::NeighborRibSnapshots {
                         peers: requested.to_vec(),
                         comparison: None,
-                        include_retained: false,
+                        include_retained: crate::RetainedRows::None,
                         reply,
                     })
                     .unwrap();
@@ -177,7 +177,7 @@ fn terminal_comparisons_use_consistent_memberships_and_group_keys() {
                 RibSummaryQuery::NeighborRibSnapshots {
                     peers: vec![left],
                     comparison: Some((left, right)),
-                    include_retained: false,
+                    include_retained: crate::RetainedRows::None,
                     reply,
                 },
                 response,
@@ -244,7 +244,7 @@ fn assert_unrelated_read_between_rows(
         RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![peer],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         },
     )));
@@ -498,7 +498,7 @@ fn reevaluation_freezes_target_group_while_unrelated_writer_is_live() {
                     .try_send(RibSummaryQuery::NeighborRibSnapshots {
                         peers: requested.to_vec(),
                         comparison: None,
-                        include_retained: false,
+                        include_retained: crate::RetainedRows::None,
                         reply,
                     })
                     .unwrap();

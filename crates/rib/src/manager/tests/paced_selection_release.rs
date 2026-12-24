@@ -3194,7 +3194,7 @@ async fn summary_reads_during_release(
             .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
                 peers: peers.clone(),
                 comparison: None,
-                include_retained: false,
+                include_retained: crate::RetainedRows::None,
                 reply,
             })
             .unwrap();

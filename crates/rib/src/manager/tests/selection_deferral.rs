@@ -2934,7 +2934,7 @@ fn overflow_fallback_sweeps_every_typed_loc_rib_store() {
             peers: Vec::new(),
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
         })
         .unwrap();
     let summary = Arc::new(Mutex::new(summary));

@@ -1158,7 +1158,7 @@ async fn a_fallback_resync_keeps_the_dirty_episode_start_in_neighbor_state() {
         .handle_update(RibUpdate::QueryNeighborRibSnapshots {
             peers: vec![peer],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         });
     let response = response.try_recv().expect("query replies");

@@ -2513,7 +2513,7 @@ fn assert_late_waiter_advertised_truth(
     manager.handle_update(RibUpdate::QueryNeighborRibSnapshots {
         peers: vec![observer],
         comparison: None,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
         reply,
     });
     let neighbors = neighbors.try_recv().unwrap();

@@ -4263,7 +4263,7 @@ async fn gr_retention_rows(
         peers: vec![peer],
         comparison: None,
         reply,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
     })
     .await
     .unwrap();
@@ -4332,7 +4332,7 @@ async fn neighbor_snapshot_reports_gr_retention_phase_and_remaining_time() {
         peers: vec![source, peer_v4(Ipv4Addr::new(10, 0, 0, 2))],
         comparison: None,
         reply,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
     })
     .await
     .unwrap();
@@ -4374,7 +4374,7 @@ async fn neighbor_snapshot_reports_gr_retention_phase_and_remaining_time() {
 async fn retained_query(
     tx: &mpsc::Sender<RibUpdate>,
     peers: Vec<PeerId>,
-    include_retained: bool,
+    include_retained: crate::RetainedRows,
 ) -> crate::update::NeighborRibSnapshotResponse {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryNeighborRibSnapshots {
@@ -4419,14 +4419,16 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
     .await
     .unwrap();
     assert_eq!(
-        retained_query(&tx, vec![listed], true).await.retained,
+        retained_query(&tx, vec![listed], crate::RetainedRows::All)
+            .await
+            .retained,
         Vec::new()
     );
 
     tx.send(gr_with_llgr(source, 120, ipv4_sendable(), vec![], 0))
         .await
         .unwrap();
-    let response = retained_query(&tx, vec![listed], true).await;
+    let response = retained_query(&tx, vec![listed], crate::RetainedRows::All).await;
     assert_eq!(response.snapshots.len(), 1);
     assert_eq!(response.snapshots[0].peer, listed);
     assert_eq!(response.retained.len(), 1, "{:?}", response.retained);
@@ -4447,7 +4449,7 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
             .unwrap();
     }
     replaced.supersede();
-    let rows = retained_query(&tx, vec![source, listed], true)
+    let rows = retained_query(&tx, vec![source, listed], crate::RetainedRows::All)
         .await
         .retained;
     assert_eq!(
@@ -4464,12 +4466,14 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
         .unwrap();
     }
     // A requested peer is never repeated as a retained row.
-    let response = retained_query(&tx, vec![source, listed], true).await;
+    let response = retained_query(&tx, vec![source, listed], crate::RetainedRows::All).await;
     assert_eq!(response.snapshots[0].gr_retention.len(), 1);
     assert_eq!(response.retained, Vec::new());
     // Without the flag the roster is not read.
     assert_eq!(
-        retained_query(&tx, vec![listed], false).await.retained,
+        retained_query(&tx, vec![listed], crate::RetainedRows::None)
+            .await
+            .retained,
         Vec::new()
     );
 
@@ -4477,12 +4481,47 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
     tokio::time::advance(Duration::from_secs(121)).await;
     tokio::task::yield_now().await;
     assert_eq!(
-        retained_query(&tx, vec![listed], true).await.retained,
+        retained_query(&tx, vec![listed], crate::RetainedRows::All)
+            .await
+            .retained,
         Vec::new()
     );
 
     drop(tx);
     handle.await.unwrap();
+}
+
+/// A read for one kept neighbor builds that neighbor's row only, so reading
+/// each of them once costs as many rows as there are neighbors.
+#[test]
+fn reading_each_kept_neighbor_builds_one_row_each() {
+    for kept in [8u8, 32] {
+        let (_tx, mut manager) = direct_manager(None);
+        let peers = (1..=kept).map(|i| peer_v4(Ipv4Addr::new(10, 0, 0, i)));
+        for peer in peers.clone() {
+            manager
+                .gr_peers
+                .insert(peer, ipv4_sendable().into_iter().collect());
+        }
+        let (rows, work) = crate::manager::grouped_move_work::measured(|| {
+            peers
+                .clone()
+                .flat_map(|peer| {
+                    let (reply, mut response) = oneshot::channel();
+                    manager.handle_update(RibUpdate::QueryNeighborRibSnapshots {
+                        peers: Vec::new(),
+                        comparison: None,
+                        reply,
+                        include_retained: crate::RetainedRows::At(peer.addr()),
+                    });
+                    response.try_recv().unwrap().retained
+                })
+                .map(|row| row.peer)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(work.total("neighbor rows built"), usize::from(kept));
+        assert_eq!(rows, peers.collect::<Vec<_>>());
+    }
 }
 
 /// A peer whose session is down has no outbound registration, so the frozen
@@ -4528,7 +4567,7 @@ async fn replacement_summary_view_keeps_down_peer_retention_row() {
                 peers: vec![peer],
                 comparison: None,
                 reply,
-                include_retained: false,
+                include_retained: crate::RetainedRows::None,
             })
             .unwrap();
         manager.replacement_checkpoint(true);
@@ -4544,7 +4583,7 @@ async fn replacement_summary_view_keeps_down_peer_retention_row() {
                 peers: Vec::new(),
                 comparison: None,
                 reply,
-                include_retained: true,
+                include_retained: crate::RetainedRows::All,
             })
             .unwrap();
         manager.replacement_checkpoint(true);

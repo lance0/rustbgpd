@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use rustbgpd_rib::{PeerId, RibSummaryQuery, RibUpdate};
+use rustbgpd_rib::{PeerId, RetainedRows, RibSummaryQuery, RibUpdate};
 use tokio::sync::{mpsc, oneshot};
 use tonic::Status;
 
@@ -156,12 +156,12 @@ async fn retained_rib_peer(
     let reply = rib_manager_read(rib, |reply| RibUpdate::QueryNeighborRibSnapshots {
         peers: Vec::new(),
         comparison: None,
-        include_retained: true,
+        include_retained: RetainedRows::At(address),
         reply,
     })
     .await?;
     let mut retained = reply.retained.iter().map(|snapshot| snapshot.peer);
-    Ok(retained.find(|peer| peer.addr() == address && peer.interface().as_deref() == interface))
+    Ok(retained.find(|peer| peer.interface().as_deref() == interface))
 }
 
 /// Send one read-only request to the RIB manager and await its reply.
@@ -222,13 +222,18 @@ pub(crate) fn mock_known_peer_queries(managed: IpAddr, retained: IpAddr) -> Know
     });
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            let RibUpdate::QueryNeighborRibSnapshots { reply, .. } = update else {
-                panic!("known-peer check sends only QueryNeighborRibSnapshots");
+            let RibUpdate::QueryNeighborRibSnapshots {
+                reply,
+                include_retained: RetainedRows::At(address),
+                ..
+            } = update
+            else {
+                panic!("known-peer check sends only QueryNeighborRibSnapshots for one address");
             };
             let row = crate::test_support::neighbor_rib_snapshot(PeerId::from_addr(retained));
             let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
                 snapshots: Vec::new(),
-                retained: vec![row],
+                retained: (address == retained).then_some(row).into_iter().collect(),
                 comparison: None,
             });
         }
@@ -333,7 +338,7 @@ mod tests {
                 peers: Vec::new(),
                 comparison: None,
                 reply,
-                include_retained: false,
+                include_retained: RetainedRows::None,
             }
         })
         .await

@@ -32,8 +32,8 @@ use crate::server::{
     stage_runtime_config_event_typed,
 };
 use rustbgpd_rib::{
-    EffectiveDistributionMode, NeighborRibSnapshot, NeighborRibSnapshotResponse, RibSummaryQuery,
-    RibUpdate, UpdateGroupComparisonDifference, UpdateGroupComparisonMembership,
+    EffectiveDistributionMode, NeighborRibSnapshot, NeighborRibSnapshotResponse, RetainedRows,
+    RibSummaryQuery, RibUpdate, UpdateGroupComparisonDifference, UpdateGroupComparisonMembership,
     UpdateGroupComparisonVerdict, UpdateGroupPeerComparison,
 };
 
@@ -468,7 +468,7 @@ async fn query_neighbor_rib_snapshots(
     summary_tx: Option<&mpsc::Sender<RibSummaryQuery>>,
     peers: Vec<PeerId>,
     comparison: Option<(PeerId, PeerId)>,
-    include_retained: bool,
+    include_retained: RetainedRows,
 ) -> Result<NeighborRibSnapshotResponse, Status> {
     tokio::time::timeout(
         RIB_SNAPSHOT_TIMEOUT,
@@ -1564,7 +1564,7 @@ impl NeighborService {
             self.rib_summary_tx.as_ref(),
             peers.clone(),
             None,
-            true,
+            RetainedRows::All,
         )
         .await?;
         if snapshots.snapshots.len() != peers.len() {
@@ -1934,14 +1934,12 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 self.rib_summary_tx.as_ref(),
                 Vec::new(),
                 None,
-                true,
+                RetainedRows::At(peer.address),
             )
             .await?
             .retained
             .into_iter()
-            .find(|snapshot| {
-                snapshot.peer.addr() == peer.address && !snapshot.gr_retention.is_empty()
-            })
+            .next()
             .ok_or_else(|| missing_peer(&peer))?;
             return Ok(Response::new(retention_only_neighbor(&snapshot)));
         };
@@ -1968,7 +1966,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             self.rib_summary_tx.as_ref(),
             vec![rib_peer],
             comparison_pair,
-            rib_peer == PeerId::UNASSIGNED,
+            if rib_peer == PeerId::UNASSIGNED {
+                RetainedRows::At(info.address)
+            } else {
+                RetainedRows::None
+            },
         )
         .await
         {
@@ -1991,10 +1993,10 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             .filter(|snapshot| snapshot.peer == rib_peer)
             .ok_or_else(|| Status::internal("RIB snapshot did not include requested neighbor"))?;
         // Asked for only before the neighbor's OPEN, as in `list_neighbors`.
-        let kept = snapshots.retained.iter().find(|kept| {
-            kept.peer.addr() == info.address
-                && kept.peer.interface().as_deref() == info.interface.as_deref()
-        });
+        let kept = snapshots
+            .retained
+            .iter()
+            .find(|kept| kept.peer.interface().as_deref() == info.interface.as_deref());
         apply_rib_snapshot(&mut state, kept.unwrap_or(&snapshot));
         if compare_peer.is_some() {
             let comparison = snapshots.comparison.ok_or_else(|| {
@@ -2732,7 +2734,7 @@ mod tests {
                 tx.send(RibSummaryQuery::NeighborRibSnapshots {
                     peers: Vec::new(),
                     comparison: None,
-                    include_retained: false,
+                    include_retained: RetainedRows::None,
                     reply,
                 })
                 .await
@@ -2821,7 +2823,7 @@ mod tests {
         let response = async {
             let Some(RibUpdate::QueryNeighborRibSnapshots {
                 reply,
-                include_retained: true,
+                include_retained: RetainedRows::All,
                 ..
             }) = rib_rx.recv().await
             else {
@@ -2863,7 +2865,7 @@ mod tests {
                             peers: Vec::new(),
                             comparison: None,
                             reply,
-                            include_retained: false,
+                            include_retained: RetainedRows::None,
                         })
                         .await
                         .unwrap();
@@ -5337,7 +5339,11 @@ mod tests {
             };
             assert_eq!(peers, vec![second, tenth, link_local, link_local]);
             assert!(comparison.is_none());
-            assert!(include_retained, "a neighbor list asks for retained peers");
+            assert_eq!(
+                include_retained,
+                RetainedRows::All,
+                "a neighbor list asks for retained peers"
+            );
             let link_local_snapshot = NeighborRibSnapshot {
                 peer: link_local,
                 advertised_count: 11,

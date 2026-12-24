@@ -517,6 +517,52 @@ async fn mutable_dataset_destination_uses_current_denials_on_the_synchronous_pat
     }
 }
 
+/// The summary view that a paged reload freezes at its start holds the kept
+/// neighbors of that moment. A read during the reload leaves out one that
+/// another speaker has replaced since, as a read of the live state does.
+#[tokio::test]
+async fn reload_summaries_leave_out_a_replaced_kept_neighbor() {
+    let mut reload = Reload::new();
+    let [kept, replaced] = [3, 4].map(|n| {
+        let endpoint = crate::PeerEndpoint::new(receiver(n).addr(), None);
+        let peer = PeerId::allocate(endpoint);
+        let (up, _rx) = registration(peer, 1, PRIOR);
+        reload.manager.handle_update(up);
+        finish(&mut reload.manager);
+        let families = [(Afi::Ipv4, Safi::Unicast)].into();
+        reload.manager.gr_peers.insert(peer, families);
+        peer
+    });
+    let (summary, summary_rx) = mpsc::channel(1);
+    reload.manager = reload.manager.with_summary_queries(summary_rx);
+    let _forward = reload.forward();
+    reload.accept();
+    let read = |manager: &mut RibManager, include_retained| {
+        let (reply, mut response) = oneshot::channel();
+        summary
+            .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
+                peers: Vec::new(),
+                comparison: None,
+                include_retained,
+                reply,
+            })
+            .unwrap();
+        manager.drain_general_queries_if_unfenced();
+        assert!(manager.accepted_reload_build(), "read during the reload");
+        let rows = response.try_recv().unwrap().retained;
+        rows.into_iter().map(|row| row.peer).collect::<Vec<_>>()
+    };
+    let (all, one) = (
+        crate::RetainedRows::All,
+        crate::RetainedRows::At(replaced.addr()),
+    );
+    assert_eq!(read(&mut reload.manager, all), [kept, replaced]);
+    assert_eq!(read(&mut reload.manager, one), [replaced]);
+    replaced.supersede();
+    assert_eq!(read(&mut reload.manager, all), [kept]);
+    assert_eq!(read(&mut reload.manager, one), []);
+}
+
 #[tokio::test]
 async fn reload_pages_freeze_affected_summaries_while_unrelated_rows_stay_live() {
     let mut reload = Reload::new();
@@ -593,7 +639,7 @@ async fn reload_pages_freeze_affected_summaries_while_unrelated_rows_stay_live()
         .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![mover, sibling, witness],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         })
         .unwrap();

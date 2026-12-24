@@ -95,6 +95,19 @@ pub enum RibReadinessQuery {
     },
 }
 
+/// The neighbors with GR/LLGR retention that a snapshot reports besides those
+/// it names: a down dynamic neighbor has left the neighbor inventory. Bounded
+/// by the number of kept neighbors; no per-route work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetainedRows {
+    /// No others.
+    None,
+    /// Every one.
+    All,
+    /// Those at one address; no row is built for another.
+    At(IpAddr),
+}
+
 /// Operator summaries served at synchronous export-policy checkpoints.
 /// Named peers and members of their source and destination update groups
 /// retain their command-entry rows. Other peers return current RIB state.
@@ -108,11 +121,9 @@ pub enum RibSummaryQuery {
         peers: Vec<PeerId>,
         /// Optional update-group comparison.
         comparison: Option<(PeerId, PeerId)>,
-        /// Also return a row for every peer the RIB retains GR/LLGR stale
-        /// routes for that `peers` does not name (a down dynamic neighbor
-        /// has left the neighbor inventory). Bounded by the retained-peer
-        /// count; no per-route work.
-        include_retained: bool,
+        /// Also return rows for neighbors with GR/LLGR retention that
+        /// `peers` does not name.
+        include_retained: RetainedRows,
         /// Response channel.
         reply: oneshot::Sender<NeighborRibSnapshotResponse>,
     },
@@ -3074,9 +3085,10 @@ pub struct NeighborRibSnapshotResponse {
     pub snapshots: Vec<NeighborRibSnapshot>,
     /// Optional update-group comparison requested with the primary snapshot.
     pub comparison: Option<UpdateGroupPeerComparison>,
-    /// With `include_retained`: peers the request did not name whose GR/LLGR
-    /// stale routes the RIB still retains, in address order. Every row has
-    /// a non-empty `gr_retention`.
+    /// The rows [`RetainedRows`] asked for: peers the request did not name
+    /// whose GR/LLGR stale routes the RIB still retains. Every row has a
+    /// non-empty `gr_retention`. An identity whose address another one has
+    /// taken has no row.
     pub retained: Vec<NeighborRibSnapshot>,
 }
 
@@ -4354,11 +4366,9 @@ pub enum RibUpdate {
         peers: Vec<PeerId>,
         /// Optional `(primary, comparison)` update-group comparison.
         comparison: Option<(PeerId, PeerId)>,
-        /// Also return a row for every peer the RIB retains GR/LLGR stale
-        /// routes for that `peers` does not name (a down dynamic neighbor
-        /// has left the neighbor inventory). Bounded by the retained-peer
-        /// count; no per-route work.
-        include_retained: bool,
+        /// Also return rows for neighbors with GR/LLGR retention that
+        /// `peers` does not name.
+        include_retained: RetainedRows,
         /// Response channel.
         reply: oneshot::Sender<NeighborRibSnapshotResponse>,
     },

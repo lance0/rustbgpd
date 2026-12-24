@@ -8542,7 +8542,7 @@ policy client-x {
                 peers: Vec::new(),
                 comparison: None,
                 reply,
-                include_retained: false,
+                include_retained: rustbgpd_rib::RetainedRows::None,
             })
             .unwrap();
         let (roster, _publication) = stats_roster();

@@ -1282,7 +1282,7 @@ fn a_vpn_dataset_reevaluation_serves_an_unrelated_neighbor_between_keys() {
     let request = std::sync::Mutex::new(Some(RibSummaryQuery::NeighborRibSnapshots {
         peers: vec![outside],
         comparison: None,
-        include_retained: false,
+        include_retained: crate::RetainedRows::None,
         reply,
     }));
     let response = std::sync::Mutex::new(Some(response));
