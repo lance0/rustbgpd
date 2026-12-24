@@ -4374,17 +4374,21 @@ running; `gr_awaiting_eor`: re-established, waiting for End-of-RIB before
 `gr_stale_routes_time` expires; `llgr`: long-lived stale), the time remaining
 until the RIB's next deadline for that family (GR expiry sweeps the routes or
 promotes them to LLGR; LLGR expiry sweeps them), and the stale-route count.
-If BFD holds the neighbor down while BGP is Idle, Connect or Active — a BFD
-failure on any coupled peer, or the strict-only configuration paths: an
-unacknowledged BFD reload, a link-local BFD scope move, or a reload that makes
-a peer strict or replaces a strict peer's BFD session (another profile or
-`multihop`) while BFD is not Up — rustbgpd withdraws the previous session's
-retained routes without waiting for either stale timer to expire. The
-withdrawal is owner-checked: if a newer session has taken over the retention
-by the time it is applied, the end is discarded and the newer session's rows
-stay.
-The count comes from counters the RIB maintains per family, so the neighbor
-list (`rbgp neighbor`, `--json` included) and `rbgp doctor` report it too
+
+In Idle, Connect or Active, BFD Down withdraws the previous session's
+retained routes without waiting for either stale timer. If a newer session
+has taken ownership, its routes stay. A BFD failure can trigger this
+withdrawal in either mode. In strict mode, an unacknowledged BFD reload
+or a link-local BFD scope move can also trigger it. So can a reload that
+enables strict mode or replaces a strict peer's BFD session (profile or
+`multihop` change) when BFD does not permit BGP.
+
+A strict admission hold alone stops a new connection attempt but preserves
+the previous session's retained routes. For example, this happens when the
+remote peer leaves `AdminDown` and BFD enters `Init`.
+
+The RIB tracks stale-route counts per family, so the neighbor list
+(`rbgp neighbor`, `--json` included) and `rbgp doctor` report them too
 without scanning any peer's received routes during a mass restart event. The
 row disappears once nothing is retained. A dynamic neighbor leaves the neighbor inventory when its
 session goes idle; while the RIB still retains its routes it stays listed as a
