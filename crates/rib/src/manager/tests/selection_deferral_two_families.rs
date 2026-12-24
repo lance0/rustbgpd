@@ -414,6 +414,10 @@ enum Stop {
 /// record alone names the rows that left and has no room for the resync, so
 /// it must not go before they are withdrawn. An IPv6 row also changes, whose
 /// key the release had sent.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one restart in order: two holds, two releases and what each client was sent"
+)]
 fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
     const ROWS: u32 = 5_000;
     const RECONNECTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
