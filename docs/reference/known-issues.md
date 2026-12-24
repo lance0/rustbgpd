@@ -491,8 +491,8 @@ resolved.
   path can also get lost; `rbgp neighbor ADDRESS refresh-in` asks for it again.
   With `retain_pre_policy`, routes above the limit can also get in for a short
   time. On v0.90.0, leave more room in the limits or set
-  `max_prefix_action = "block"` (not possible together with `max_prefixes`). A
-  closed session has `bgp_max_prefix_latched` = 1; bring it back with
+  `max_prefix_action = "block"` (not possible together with `max_prefixes` or
+  `max_prefix_restart_seconds`). A closed session has `bgp_max_prefix_latched` = 1; bring it back with
   `rbgp neighbor ADDRESS enable`.
 
 - **A dynamic neighbor could miss its timed restart after a prefix limit stop
