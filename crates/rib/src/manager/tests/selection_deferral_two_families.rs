@@ -320,3 +320,73 @@ async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
         }
     }
 }
+
+/// The release of a held family meets a client whose other family's table is
+/// still going out in pages, and its record of sent routes has no room for the
+/// released rows. The record alone names a paged row that has left since, so
+/// it must last until the resync has withdrawn that row.
+#[test]
+fn a_release_without_record_room_still_withdraws_a_paged_route() {
+    const ROWS: u32 = 5_000;
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = manager(rx);
+    manager.initial_member_replays.min_routes = Some(1);
+    let metrics = manager.metrics.clone();
+    for update in receive_only_waiter(peer_v4(V6_WAITER), 1, &[V6]) {
+        manager.handle_update(update);
+    }
+    manager.handle_update(update(SOURCE, v4_rows(ROWS)));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(SOURCE, V4));
+    drain_unicast_release(&mut manager);
+    let (up, mut client) = client_up(CLIENT, &[V4, V6]);
+    manager.handle_update(up);
+    let mut rows = BTreeSet::new();
+    let mut read = |rows: &mut BTreeSet<Prefix>| {
+        while let Ok(update) = client.try_recv() {
+            for (prefix, _) in update.unicast_withdrawals() {
+                rows.remove(prefix);
+            }
+            rows.extend(update.announce.iter().map(|route| route.prefix));
+        }
+    };
+    while rows.is_empty() {
+        assert!(manager.service_initial_member_replay());
+        read(&mut rows);
+    }
+    let left = *rows.first().unwrap();
+    assert!(rows.len() < ROWS as usize && manager.is_initial_member_replay(peer_v4(CLIENT)));
+
+    let mut withdrawal = update(SOURCE, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut withdrawal else {
+        unreachable!()
+    };
+    withdrawn.push((left, 0));
+    manager.handle_update(withdrawal);
+    let used = manager.pending_group_admitted.bytes();
+    manager.pending_group_admitted.set_test_peer_limit(used);
+    manager.handle_update(update(V6_WAITER, v6_rows(300)));
+    manager.handle_update(end_of_rib(V6_WAITER, V6));
+    drain_route_chunks(&mut manager);
+    drain_unicast_release(&mut manager);
+    for _ in 0..64 {
+        manager.service_initial_member_replay();
+        drain_resync_ticks(&mut manager);
+    }
+    read(&mut rows);
+
+    let refused = counter_metric_value(
+        &metrics,
+        "bgp_update_group_recovery_fallback_total",
+        &[("cause", "peer_limit")],
+    );
+    assert!(refused > 0.0, "the record had room");
+    assert!(
+        !rows.contains(&left),
+        "{left} left the RIB but not the client"
+    );
+    assert_eq!(rows.len(), ROWS as usize - 1 + 300);
+    assert!(!manager.dirty_peers.contains(&peer_v4(CLIENT)));
+}
+
+mod random;
