@@ -216,7 +216,9 @@ pub(crate) fn verify_retained_snapshot(
     Ok(())
 }
 
-/// The policy files and datasets of `snapshot`, without its TOML.
+/// Only the policy files and datasets of `snapshot`. A digest vouches for its
+/// TOML if an undo wrote it. A transaction cannot change these files, so the
+/// manifest of the prior config holds for that config too.
 pub(crate) fn verify_retained_sources(
     snapshot: &AcceptedConfigSnapshot,
     manifest: &v2::Manifest,
