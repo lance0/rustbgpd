@@ -54,6 +54,16 @@ fn flood(h: &InMemoryHandle, n: u32) -> usize {
 /// From the next dump on, no dump or lookup shows the rows of VNI 100, as on a
 /// kernel once its VLAN is not configured any more.
 async fn reload(h: &mut Harness, rows: &[(u32, u16)], macs: RemoteMacTable) {
+    let resume = reload_until_dump(h, rows, macs).await;
+    resume.send(()).unwrap();
+    wait_for_generation(h, 3).await;
+}
+
+async fn reload_until_dump(
+    h: &mut Harness,
+    rows: &[(u32, u16)],
+    macs: RemoteMacTable,
+) -> tokio::sync::oneshot::Sender<()> {
     for _ in 0..30 {
         h.handle.edit_next_dump(|dump| {
             for n in 0..10 {
@@ -66,8 +76,7 @@ async fn reload(h: &mut Harness, rows: &[(u32, u16)], macs: RemoteMacTable) {
     h.intent_tx.send(intent(3, instances(rows), macs)).unwrap();
     started.await.unwrap();
     h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
-    resume.send(()).unwrap();
-    wait_for_generation(h, 3).await;
+    resume
 }
 
 fn warnings(capture: &Capture) -> usize {
@@ -233,10 +242,19 @@ async fn stop_during_a_silent_removal_reaches_the_drain() {
     assert_eq!(unicast(&handle, 100) + flood(&handle, 100), 0);
 }
 
-/// A flood row has no VLAN, so it stays while only the VLAN changes.
+async fn installed_fixed(macs: RemoteMacTable) -> Harness {
+    let mut h = mapping_harness(false, false);
+    h.intent_tx
+        .send(intent(1, instances(&[(100, 10)]), macs))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h
+}
+
+/// A fixed device's flood row has no VLAN, so it stays while only the VLAN changes.
 #[tokio::test(start_paused = true)]
 async fn vlan_change_keeps_the_flood_row() {
-    let mut h = installed(&[(100, 10)], wanted(&[100], 5)).await;
+    let mut h = installed_fixed(wanted(&[100], 5)).await;
     let (started, resume) = h.handle.gate_next_snapshot();
     h.intent_tx
         .send(intent(2, instances(&[(100, 20)]), wanted(&[100], 5)))
@@ -247,6 +265,32 @@ async fn vlan_change_keeps_the_flood_row() {
     resume.send(()).unwrap();
     wait_for_generation(&mut h, 2).await;
     assert_eq!(unicast(&h.handle, 100), 5);
+    h.shutdown().await;
+}
+
+/// A partial read preserves a known binding but says nothing about a
+/// different VLAN on the same bridge. Check before the new probe can add
+/// the flood entry back.
+#[tokio::test(start_paused = true)]
+async fn a_vlan_change_does_not_inherit_the_old_ports_kind() {
+    let mut h = installed_fixed(wanted(&[100], 0)).await;
+    h.handle.set_links(std::collections::BTreeMap::new());
+    h.handle.set_link_dump_incomplete(true);
+    for (generation, vlan, kept) in [(2, 10, 1), (3, 20, 1), (4, 30, 0)] {
+        let (started, resume) = h.handle.gate_next_snapshot();
+        h.intent_tx
+            .send(intent(
+                generation,
+                instances(&[(100, vlan)]),
+                wanted(&[100], 0),
+            ))
+            .unwrap();
+        started.await.unwrap();
+        assert_eq!(flood(&h.handle, 100), kept, "generation {generation}");
+        resume.send(()).unwrap();
+        wait_for_generation(&mut h, generation).await;
+        assert_eq!(flood(&h.handle, 100), 1);
+    }
     h.shutdown().await;
 }
 
@@ -485,68 +529,338 @@ async fn other_instance_changes_do_not_prolong_a_removal() {
     assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
 }
 
-/// A shared VXLAN port that lost the mapping to the VNI still has its rows, and
-/// only the warning tells. With the device, they are gone too. The same goes
-/// for a row that was put back under a bridge row of unknown origin. Its record
-/// stays, but is not a reason to retry.
+/// A shared port can lose its mapping and a fixed port can leave its
+/// bridge. Both keep their entries.
 #[tokio::test(start_paused = true)]
 async fn row_of_a_lost_tunnel_mapping_is_not_left_silently() {
-    for (shared, repaired) in [(true, false), (false, false), (true, true), (false, true)] {
+    check_lost_mapping(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_mapping_after_an_incomplete_first_link_dump() {
+    check_lost_mapping(true).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Row {
+    Flood,
+    Unicast,
+    Repaired,
+    RepairedGroup,
+    Unconfirmed,
+    LostBeforeCheck,
+}
+
+async fn check_lost_mapping(incomplete: bool) {
+    for shared in [true, false] {
+        for row in [
+            Row::RepairedGroup,
+            Row::LostBeforeCheck,
+            Row::Flood,
+            Row::Unicast,
+            Row::Repaired,
+            Row::Unconfirmed,
+        ] {
+            check_lost_row(incomplete, shared, row).await;
+        }
+    }
+}
+
+fn mapping_harness(incomplete: bool, shared: bool) -> Harness {
+    let h = Harness::spawn(ReconcileActorConfig::for_tests());
+    let mut link = managed_link("br100", 5, true, vec![]);
+    if shared && !incomplete {
+        link.svd_vxlan_ports
+            .push(rustbgpd_evpn_linux::snapshot::KernelSvdVxlanInfo {
+                ifindex: 8,
+                up: true,
+                vnifilter: true,
+                local_ip: None,
+                learning_disabled: Some(true),
+            });
+    } else if !shared {
+        link.vxlan = Some(KernelVxlanInfo {
+            ifindex: 8,
+            up: true,
+            vni: 100,
+            local_ip: ipa("10.0.0.1"),
+            learning_disabled: Some(true),
+        });
+    }
+    h.handle.set_links([("br100".into(), link)].into());
+    let mut device = managed_vxlan_link("vx100", 8, vec![], 100);
+    if shared {
+        device.collect_metadata = true;
+        device.vni = None;
+    }
+    h.handle.set_vxlans([("vx100".into(), device)].into());
+    h.handle.set_link_dump_incomplete(incomplete);
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h
+}
+
+/// An incomplete list or an unknown initial binding cannot prove deletion.
+#[tokio::test(start_paused = true)]
+async fn a_detached_port_keeps_its_mac_but_a_deleted_device_does_not() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Change {
+        Detached,
+        Deleted,
+        PartialList,
+        DeletedAfterLostReply,
+    }
+    use Change::{Deleted, DeletedAfterLostReply, Detached, PartialList};
+    for (shared, incomplete, change) in [
+        (false, false, Detached),
+        (true, false, Detached),
+        (true, true, Detached),
+        (false, false, PartialList),
+        (false, false, Deleted),
+        (false, false, DeletedAfterLostReply),
+        (true, true, Deleted),
+    ] {
+        let deleted = change != Detached;
+        let partial = change == PartialList;
         let (capture, _guards) = capture_logs("message");
-        let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
-        let mut link = managed_link("br100", 5, true, vec![]);
-        if shared {
-            link.svd_vxlan_ports
-                .push(rustbgpd_evpn_linux::snapshot::KernelSvdVxlanInfo {
-                    ifindex: 8,
-                    up: true,
-                    vnifilter: true,
-                    local_ip: None,
-                    learning_disabled: Some(true),
-                });
-        }
-        h.handle.set_links([("br100".into(), link)].into());
-        h.handle.set_probe(vni(100), InstanceProbe::Ready);
-        let table = || {
-            let mut table = RemoteMacTable::builder();
-            if !repaired {
-                return wanted(&[100], 0);
-            }
-            let entry = entry("10.0.0.2", None);
-            table.insert(vni(100), numbered_mac(0), entry).unwrap();
-            table.build()
-        };
-        h.intent_tx
-            .send(intent(1, instances(&[(100, 10)]), table()))
+        let mut h = mapping_harness(incomplete, shared);
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), numbered_mac(0), entry("10.0.0.2", None))
             .unwrap();
-        wait_for_generation(&mut h, 1).await;
-        if repaired {
-            let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
-            master.vlan = Some(10);
-            master.dst = None;
-            h.handle.pre_load_fdb(vni(100), master);
-            h.intent_tx
-                .send(intent(2, instances(&[(100, 10)]), table()))
-                .unwrap();
-            wait_for_generation(&mut h, 2).await;
-            let kernel = h.handle.kernel_snapshot();
-            let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
-            assert!(row.unwrap().is_repaired_self());
-        } else {
-            assert_eq!(flood(&h.handle, 100), 1);
+        let macs = macs.build();
+        let active = |generation| intent(generation, instances(&[(100, 10)]), macs.clone());
+        if change == DeletedAfterLostReply {
+            h.handle.inject_lost_reply(
+                DataplaneOp::AddRemoteFdb {
+                    vni: vni(100),
+                    mac: numbered_mac(0),
+                    vlan: Some(10),
+                    dst: ipa("10.0.0.2"),
+                },
+                true,
+            );
         }
+        h.intent_tx.send(active(1)).unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert_eq!(unicast(&h.handle, 100), 1);
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.handle.set_link_dump_incomplete(partial);
+        h.handle.set_links(BTreeMap::new());
+        let mut devices = h.handle.kernel_snapshot().vxlans;
+        if deleted {
+            devices.clear();
+            h.handle
+                .force_remove_fdb(vni(100), Some(10), numbered_mac(0));
+        } else {
+            let device = devices.get_mut("vx100").unwrap();
+            device.bridge = None;
+            device.master = None;
+        }
+        h.handle.set_vxlans(devices);
         h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
-        reload(&mut h, &[], RemoteMacTable::new()).await;
-        let case = format!("shared {shared}, repaired {repaired}");
-        assert_eq!(warnings(&capture), usize::from(shared), "{case}");
-        let lookups = h.handle.remote_fdb_lookup_calls();
-        drain_reports_for(&mut h, 600).await;
-        // At most one for each periodic pass.
-        let lookups = h.handle.remote_fdb_lookup_calls() - lookups;
-        assert!(lookups <= 10, "{lookups} lookups, {case}");
-        assert_eq!(warnings(&capture), usize::from(shared), "{case}");
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "port detached".into(),
+            },
+        );
+        h.intent_tx.send(active(2)).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(!lost_write_warning(&capture), "{change:?}");
+        let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
+        assert_eq!(unicast(&h.handle, 100), usize::from(!deleted));
+        assert_eq!(
+            warnings(&capture),
+            usize::from(!deleted || partial || incomplete),
+            "shared {shared}, incomplete {incomplete}, deleted {deleted}, partial {partial}"
+        );
+        resume.send(()).unwrap();
+        wait_for_generation(&mut h, 3).await;
         h.shutdown().await;
     }
+}
+
+fn lost_write_warning(capture: &Capture) -> bool {
+    capture.lines.lock().unwrap().iter().any(|(level, line)| {
+        *level == tracing::Level::WARN
+            && line.contains("unconfirmed FDB write lost its VXLAN mapping")
+    })
+}
+
+/// The daemon stops before a pass can check a write that got no reply. Only the
+/// drain's own complete list can prove that the device was deleted meanwhile.
+#[tokio::test(start_paused = true)]
+async fn drain_takes_a_device_deletion_from_its_own_dump() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Dump {
+        Deleted,
+        Detached,
+        Partial,
+        Failed,
+        /// Deleted, but no dump ever showed which device carried the VNI.
+        UnknownDevice,
+    }
+    for dump in [
+        Dump::Deleted,
+        Dump::Detached,
+        Dump::Partial,
+        Dump::Failed,
+        Dump::UnknownDevice,
+    ] {
+        let (capture, _guards) = capture_logs("message");
+        let unknown = dump == Dump::UnknownDevice;
+        let mut h = mapping_harness(unknown, unknown);
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: numbered_mac(0),
+                vlan: Some(10),
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), numbered_mac(0), entry("10.0.0.2", None))
+            .unwrap();
+        h.intent_tx
+            .send(intent(1, instances(&[(100, 10)]), macs.build()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        h.handle.set_links(BTreeMap::new());
+        let mut devices = h.handle.kernel_snapshot().vxlans;
+        if dump == Dump::Detached {
+            let device = devices.get_mut("vx100").unwrap();
+            device.bridge = None;
+            device.master = None;
+        } else {
+            devices.clear();
+        }
+        h.handle.set_vxlans(devices);
+        h.handle.set_link_dump_incomplete(dump == Dump::Partial);
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        if dump == Dump::Failed {
+            h.handle.inject_snapshot_dump_failure();
+        }
+        let handle = h.handle.clone();
+        let (dumps, lookups) = (
+            handle.snapshot_dump_calls(),
+            handle.remote_fdb_lookup_calls(),
+        );
+        h.shutdown().await;
+        assert_eq!(handle.snapshot_dump_calls(), dumps + 1, "{dump:?}");
+        // Without a dump the drain checks nothing and says so itself.
+        let checked = dump != Dump::Failed;
+        assert_eq!(
+            handle.remote_fdb_lookup_calls() > lookups,
+            checked,
+            "{dump:?}"
+        );
+        let failed = (capture.lines.lock().unwrap().iter())
+            .any(|(_, line)| line.contains("shutdown snapshot dump failed"));
+        assert_eq!(failed, !checked, "{dump:?}");
+        let warned = !matches!(dump, Dump::Deleted | Dump::Failed);
+        assert_eq!(lost_write_warning(&capture), warned, "{dump:?}");
+    }
+}
+
+async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
+    let (capture, _guards) = capture_logs("message");
+    let mut h = mapping_harness(incomplete, shared);
+    let table = || {
+        if kind == Row::Flood {
+            return wanted(&[100], 0);
+        }
+        let mut table = RemoteMacTable::builder();
+        let entry = if kind == Row::RepairedGroup {
+            skipped_row_nhg_entry("10.0.0.2", "10.0.0.3")
+        } else {
+            entry("10.0.0.2", None)
+        };
+        table.insert(vni(100), numbered_mac(0), entry).unwrap();
+        table.build()
+    };
+    if matches!(kind, Row::Unconfirmed | Row::LostBeforeCheck) {
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: numbered_mac(0),
+                vlan: Some(10),
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+    }
+    h.intent_tx
+        .send(intent(1, instances(&[(100, 10)]), table()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    if matches!(kind, Row::Repaired | Row::RepairedGroup) {
+        let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
+        master.vlan = Some(10);
+        master.dst = None;
+        h.handle.pre_load_fdb(vni(100), master);
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let kernel = h.handle.kernel_snapshot();
+        let row = kernel
+            .find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10))
+            .unwrap();
+        assert!(row.is_repaired_self());
+        assert_eq!(row.nh_id.is_some(), kind == Row::RepairedGroup);
+    } else if kind == Row::Flood {
+        assert_eq!(flood(&h.handle, 100), 1);
+    } else {
+        assert_eq!(unicast(&h.handle, 100), 1);
+    }
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    if kind == Row::LostBeforeCheck {
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "mapping gone".into(),
+            },
+        );
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(
+            lost_write_warning(&capture),
+            "incomplete {incomplete}, shared {shared}"
+        );
+    }
+    h.handle.set_link_dump_incomplete(false);
+    // Inspect removal before the ordinary diff gets a second chance at flood rows.
+    let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
+    let case = format!("shared {shared}, {kind:?}, incomplete {incomplete}");
+    if kind == Row::Flood {
+        assert_eq!(flood(&h.handle, 100), 1, "{case}");
+    } else {
+        let kernel = h.handle.kernel_snapshot();
+        let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
+        if kind == Row::RepairedGroup {
+            assert!(row.is_some_and(|r| r.nh_id.is_some()), "{case}");
+        } else {
+            assert_eq!(row.and_then(|r| r.dst), Some(ipa("10.0.0.2")), "{case}");
+        }
+    }
+    let expected = usize::from(kind != Row::LostBeforeCheck);
+    assert_eq!(warnings(&capture), expected, "{case}");
+    resume.send(()).unwrap();
+    wait_for_generation(&mut h, 3).await;
+    let lookups = h.handle.remote_fdb_lookup_calls();
+    drain_reports_for(&mut h, 600).await;
+    // At most one for each periodic pass.
+    let lookups = h.handle.remote_fdb_lookup_calls() - lookups;
+    assert!(lookups <= 10, "{lookups} lookups, {case}");
+    assert_eq!(warnings(&capture), expected, "{case}");
+    h.shutdown().await;
 }
 
 /// One of two deleted instances comes back while the other one's delete is

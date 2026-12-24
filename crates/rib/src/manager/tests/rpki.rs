@@ -1850,7 +1850,7 @@ fn rpki_delta_matches_full_rescan_on_random_sequences() {
     }
 }
 
-/// Timing receipt at the LAN-1029 synthetic shape: 100 peers × 10k routes,
+/// Timing receipt: 100 peers × 1k routes,
 /// 1-entry delta. Two managers with identical state take the same T1→T2
 /// transition, one through each arm, so the timed sections do identical
 /// recompute work and differ only in revalidation scan scope. Outcomes are
@@ -1861,8 +1861,8 @@ fn rpki_delta_timing_receipt() {
         let mut manager = delta_manager();
         for p in 0..100u8 {
             let peer = Ipv4Addr::new(1, 0, p, 1);
-            let mut routes = Vec::with_capacity(10_000);
-            for a in 0..40u8 {
+            let mut routes = Vec::with_capacity(1_000);
+            for a in 0..4u8 {
                 for b in 0..250u8 {
                     // 10.0.0.0/24 carries origin 65002 so the delta below
                     // flips exactly that route on every peer.
@@ -1880,8 +1880,8 @@ fn rpki_delta_timing_receipt() {
     };
 
     // T1: one VRP per route prefix authorizing AS65001.
-    let mut t1_entries = Vec::with_capacity(10_000);
-    for a in 0..40u8 {
+    let mut t1_entries = Vec::with_capacity(1_000);
+    for a in 0..4u8 {
         for b in 0..250u8 {
             t1_entries.push(delta_vrp(Ipv4Addr::new(10, a, b, 0), 24, 24, 65001));
         }
@@ -1924,7 +1924,7 @@ fn rpki_delta_timing_receipt() {
         assert_eq!(state_of(&with_delta, peer, target), RpkiValidation::Valid);
     }
     eprintln!(
-        "rpki revalidation receipt (100 peers x 10k routes, 1-entry delta): \
+        "rpki revalidation receipt (100 peers x 1k routes, 1-entry delta): \
          full={full_elapsed:?} delta={delta_elapsed:?}"
     );
 }

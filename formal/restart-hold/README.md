@@ -20,9 +20,11 @@ single unread envelope, keep or discard its routes, then return. It can
 flap again before it reads the replay. A read returns credit and runs the
 next retry. The first client reads immediately whenever it has capacity.
 
-Selection can start after both clients have received routes. The last
-waiter or a timeout releases selection. A separate replay grace window
-can expire before or after release. It holds the marker but not the table.
+Selection can stop after both clients have received routes, when a startup
+source registers. It can resume while the marker still waits for a collision
+survivor's refresh, and stop again for another source. The last waiter or a
+timeout releases both. A separate replay grace window can expire before or
+after release. It holds the marker but not the table.
 The model checks three finite state spaces, with no limit on history length:
 
 - Vary the unicast route, leaving a FlowSpec rule injected throughout.
@@ -64,14 +66,20 @@ The script also requires counterexamples. It removes the withdrawal for a
 refused replacement, omits FlowSpec from the helper record, and forgets an
 unread replacement in each family. Other faults mistake a frozen winner
 for a live candidate, withdraw a learned replacement the helper read,
-drop a learned rule that is sent again, or skip a live injection on
-reconnect. A timeout or a different failure does
-not count.
+drop a learned rule that is sent again, forget the selected rule when a
+second source stops selection again, or skip a live injection on reconnect.
+A timeout or a different failure does not count.
 
 The two families share gate transitions and a marker in this model. It
 collapses a successful table pass into one envelope, assumes both clients
 can receive both keys, and stays below the helper record limit. A learned
 route has one source and one value, so a changed rule or a second source is
-left to the unit tests. It does
-not check Add-Path, policy filtering, ORF, lease ownership, packet encoding,
-or progress when a writer never drains.
+left to the unit tests. It does not check Add-Path, policy filtering, ORF,
+lease ownership, packet encoding, or progress when a writer never drains.
+
+The daemon sends the withdrawals that a returning client is owed in pages;
+here they are one step. Its marker also waits for route sources that may still
+send routes. The [End-of-RIB model](../eor-wait/README.md) covers that wait,
+and which sources owe a table at all. Not modeled: IPv4 withdrawals over a
+link-local session without Extended Next Hop have no encoding and wait for
+another session (`helper_withdrawal_mode`).

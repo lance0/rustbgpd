@@ -2557,6 +2557,79 @@ async fn stripped_llgr_stale_reannounces_both_transitions_in_every_family() {
     }
 }
 
+/// A client gets nothing when a source enters ordinary restart, sends the
+/// same route again and finishes, in the families without a paged table.
+#[tokio::test]
+async fn an_unchanged_route_is_not_sent_again_through_ordinary_restart() {
+    for (family, add_path) in [
+        ((Afi::Ipv4, Safi::LabeledUnicast), false),
+        ((Afi::Ipv4, Safi::LabeledUnicast), true),
+        ((Afi::Ipv4, Safi::FlowSpec), false),
+        ((Afi::BgpLs, Safi::BgpLs), false),
+        ((Afi::Ipv4, Safi::RtConstrain), false),
+    ] {
+        let (tx, rx) = mpsc::channel(64);
+        let cluster_id = Some(Ipv4Addr::new(10, 0, 0, 254));
+        let manager = RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+        let handle = tokio::spawn(manager.run());
+        let (out_tx, mut out_rx) = mpsc::channel(64);
+        let mut up = registration_with_sender(peer_v4(Ipv4Addr::new(10, 0, 0, 2)), 0, out_tx);
+        let RibUpdate::PeerUp {
+            sendable_families,
+            route_reflector_client,
+            add_path_send_families,
+            is_ebgp,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = vec![family];
+        *route_reflector_client = true;
+        *is_ebgp = false;
+        if add_path {
+            *add_path_send_families = add_path_limits([family], 2);
+        }
+        tx.send(up).await.unwrap();
+        drain_until_eor(&mut out_rx, family).await;
+
+        let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+        tx.send(registering_peer_up(source, 0)).await.unwrap();
+        tx.send(llgr_family_update(family, false)).await.unwrap();
+        let sent = tokio::time::timeout(Duration::from_secs(5), out_rx.recv()).await;
+        drop(delivered(sent.expect("the first route").unwrap()));
+        for update in [
+            RibUpdate::PeerGracefulRestart {
+                session_id: 0,
+                peer: source,
+                restart_time: 120,
+                stale_routes_time: 360,
+                gr_families: vec![family],
+                peer_notification_gr: false,
+                peer_llgr_capable: false,
+                peer_llgr_families: vec![],
+                llgr_stale_time: 0,
+            },
+            registering_peer_up(source, 0),
+            llgr_family_update(family, false),
+            RibUpdate::EndOfRib {
+                session_id: 0,
+                peer: source,
+                afi: family.0,
+                safi: family.1,
+            },
+        ] {
+            tx.send(update).await.unwrap();
+        }
+        drop(tx);
+        handle.await.unwrap();
+        assert!(
+            out_rx.recv().await.is_none(),
+            "{family:?} add_path={add_path}"
+        );
+    }
+}
+
 /// Transport also rewrites a route that is stale only because export policy
 /// added `LLGR_STALE`, so explain reports the same form: `LOCAL_PREF 0` and
 /// `NO_EXPORT` toward a non-LLGR iBGP peer, whatever the policy set.

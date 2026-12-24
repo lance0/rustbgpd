@@ -175,6 +175,15 @@ driver's flags. The recipes keep each driver's host lock, quiet gate, and
 thresholds. Receipts written before the recipes existed keep their original
 commands as history.
 
+`rustbgpd-rib/rib_ops` A/B builds use fixed function alignment on both sides
+through `bench/compare-criterion.sh`, so small-table cells do not depend on
+where the linker places a measured function. For a placement control,
+`--relink-control` compares a ref with a relinked copy of itself and requires
+the measured symbol addresses to move by a non-multiple of 64 bytes; it stops
+with an error if nothing moves. `--build-only` runs the applicable builds and
+symbol checks without timing. See `bench/README.md` for the commands and
+metadata fields.
+
 The headline refresh has one command for the whole multi-arm campaign:
 `just bench-headline <out-dir> v0730=v0.73.0 v0720=v0.72.0` builds each arm
 from its own tree, runs the IXP matrix S2 and S3 legs, the IRR reload roots,

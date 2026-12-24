@@ -274,7 +274,8 @@ impl RibManager {
     }
 
     pub(super) fn drain_summary_budget(&mut self, limit: usize) {
-        if self.unicast_release_partial() {
+        // `release_fences_read` would park it behind the whole batch.
+        if self.release_delivery_pending() {
             return;
         }
         for index in 0..limit {

@@ -25,7 +25,7 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 | Path identifier | Lower received Add-Path identifier |
 | Handle | For two live handles of one endpoint after the path identifier, lower immutable handle order |
 
-Ordinary graceful-restart stale state leaves the route in the normal tier, so it ties with a fresh route and reaches the same later tie-breaks. The stale flag stays on the route for retention, export gates and metrics. Locally LLGR-stale routes and routes carrying `LLGR_STALE` stay least preferred, and two least-preferred routes fall through to the remaining steps.
+Ordinary graceful-restart stale state leaves the route in the normal tier, so it ties with a fresh route and reaches the same later tie-breaks. The stale flag stays on the route for retention, export gates and metrics. Locally LLGR-stale routes and routes carrying `LLGR_STALE` stay least preferred, and two least-preferred routes fall through to the remaining steps. Other implementations [differ](../../docs/reference/rfc-notes.md#stale-ranking-placement) on ordinary stale routes.
 
 No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route that carries SRv6 service SIDs but no usable one is removed before the comparison.
 

@@ -2059,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    fn flowspec_same_advertisement_ignores_the_received_path() {
+    fn flowspec_same_advertisement_ignores_the_received_path_and_ordinary_restart() {
         let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::new(198, 51, 100, 1));
         let mut with_received = route.clone();
         with_received.received_as_path = Some(Arc::new(Some(rustbgpd_wire::AsPath {
@@ -2069,6 +2069,11 @@ mod tests {
             with_received.same_advertisement(&route),
             "receive-only provenance is not part of the advertised UPDATE"
         );
+        with_received.is_stale = true;
+        assert!(with_received.same_advertisement(&route), "ordinary restart");
+        with_received.is_llgr_stale = true;
+        assert!(!with_received.same_advertisement(&route), "long-lived");
+        with_received.is_llgr_stale = false;
         route.attributes = AttrSet::new(vec![PathAttribute::AsPath(rustbgpd_wire::AsPath {
             segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
         })]);

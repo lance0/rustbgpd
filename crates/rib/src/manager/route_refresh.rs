@@ -303,7 +303,8 @@ impl RibManager {
                     self.stamp_received_write(peer);
                     let family = (afi, safi);
                     let gr = is_gr_peer;
-                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr });
+                    let expiry = false;
+                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr, expiry });
                     return;
                 };
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
@@ -643,10 +644,15 @@ impl RibManager {
         }
     }
 
-    /// The last page of a paged End-of-RIB has reached every receiver.
+    /// The last page of a paged End-of-RIB, or of an LLST that ran out before
+    /// it, has reached every receiver.
     pub(super) fn finish_paged_end_of_rib(&mut self, peer: PeerId, sweep: EndOfRibSweep) {
         self.finish_paged_retention(peer);
-        self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        if sweep.expiry {
+            self.finish_llgr_expiry(peer, false);
+        } else {
+            self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        }
     }
 
     /// Lift the RFC 5291 §6 initial-advertisement gate for one family and
@@ -2168,6 +2174,20 @@ impl RibManager {
             // staged residue (per-peer refresh re-eval parity).
             self.apply_group_join_counters(peer, gid, Some(family));
         } else {
+            // Capacity recovery after the first scan is not a request to
+            // resend. Diff Add-Path against the same sent slots as a page.
+            // A dirty writer needs a full answer set for the withdrawal
+            // sweep below; that sweep also owns deferred ORF withdrawals.
+            let wire = self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view);
+            let add_path_view = if replay_kind == FamilyReplayKind::PrefixLimitRecovery
+                && !self.dirty_peers.contains(&peer)
+                && !self.force_outbound_peers.contains(&peer)
+                && orf_filter.is_none()
+            {
+                wire
+            } else {
+                &refresh_view
+            };
             // Pass-scoped export memo: one refresh is a single peer, but
             // routes sharing an inbound attribute set still share the
             // post-modification attributes and AS_PATH match string.
@@ -2187,8 +2207,8 @@ impl RibManager {
                     Self::distribute_multipath_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        &refresh_view,
-                        self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view),
+                        add_path_view,
+                        wire,
                         self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
                         self.peer_local_roles.get(&peer).copied().flatten(),
                         &self.peer_is_rr_client,
@@ -2218,7 +2238,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false, // route refresh re-emits all anyway via empty refresh_view
+                        false,
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,

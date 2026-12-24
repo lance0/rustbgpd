@@ -3082,7 +3082,7 @@ async fn an_expired_conditional_retry_does_not_spin_a_fenced_or_staged_owner_loo
         tokio::time::advance(Duration::from_secs(1)).await;
         let woken = Arc::new(Woken(std::sync::atomic::AtomicBool::new(true)));
         let waker = std::task::Waker::from(Arc::clone(&woken));
-        let mut owner = Box::pin(mgr.run());
+        let mut owner = std::pin::pin!(mgr.run());
         let mut idle = false;
         for _ in 0..100 {
             idle = !woken.0.swap(false, std::sync::atomic::Ordering::Relaxed);

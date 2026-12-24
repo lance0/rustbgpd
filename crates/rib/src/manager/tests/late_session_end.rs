@@ -1744,29 +1744,155 @@ async fn original_llst_while_down_preserves_another_familys_gr_timer() {
     );
 }
 
-/// Session 3 is back when the original LLST fires, registered or still
-/// waiting for its outbound registration. Its replay decides route 1,
-/// which session 2 refreshed; only the LLGR-stale route 2 goes.
+/// The original LLST ends while session 3 replays, registered or still waiting
+/// for its outbound registration. Only session 2 sent route 1 again, so it
+/// goes with the LLGR-stale route 2 (RFC 9494 §4.2). What session 3 sent
+/// stays, path by path, as do the other family and another neighbor.
+/// Mutation-red: a sweep of LLGR-stale routes alone keeps route 1.
 #[tokio::test(start_paused = true)]
-async fn original_llst_after_another_reconnect_leaves_gr_stale_routes_to_its_replay() {
+async fn original_llst_during_a_replay_ends_every_unrefreshed_route() {
+    let neighbor = peer_v4(Ipv4Addr::new(192, 0, 2, 77));
+    let with_path = |path_id| Route {
+        path_id,
+        ..make_route(
+            Ipv4Prefix::new(Ipv4Addr::new(10, 0, 3, 0), 24),
+            Ipv4Addr::new(192, 0, 2, 1),
+        )
+    };
     for deferred in [false, true] {
         let (tx, rx) = mpsc::channel(8);
         let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        register_test_peer(&mut m, neighbor, 1);
+        let mut route = make_route(
+            Ipv4Prefix::new(Ipv4Addr::new(10, 9, 0, 0), 24),
+            Ipv4Addr::new(192, 0, 2, 77),
+        );
+        set_peer(&mut route, neighbor);
+        let theirs = route.prefix;
+        let mut update = llgr_restart_end(1);
+        if let RibUpdate::PeerGracefulRestart { peer, .. } = &mut update {
+            *peer = neighbor;
+        }
+        m.handle_update(RibUpdate::RoutesReceived {
+            session_id: 1,
+            peer: neighbor,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut m);
+        m.handle_update(update);
+
         replay_before_expiry(&mut m, true).await;
-        m.handle_update(llgr_restart_end(2));
+        let v6 = ipv6_route_from_peer();
+        let v6_prefix = v6.prefix;
+        announce_routes(&mut m, 2, vec![with_path(0), with_path(7), v6]);
+        m.handle_update(restart_end_with(2, DUAL_STACK.to_vec(), [3600, 3600]));
         if deferred {
             register_deferred_test_peer(&mut m, &tx, peer(), 3);
         } else {
             peer_up(&mut m, 3);
         }
+        announce_routes(&mut m, 3, vec![with_path(7)]);
+        let wait = m.next_gr_deadline();
+        assert_eq!(held(&m, 1), Some((true, false, true)), "{deferred}");
+
         tokio::time::advance(Duration::from_secs(20)).await;
         m.sweep_expired_llgr_stale(tokio::time::Instant::now());
-        assert_eq!(held(&m, 1), Some((true, false, true)), "{deferred}");
-        assert_eq!(held(&m, 2), None, "{deferred}");
-        assert!(m.next_gr_deadline().is_some(), "{deferred}");
+        assert_eq!(held(&m, 1), None, "sent by session 2 only, {deferred}");
+        assert!(m.loc_rib.get(&v4(1)).is_none(), "{deferred}");
+        assert_eq!(held(&m, 2), None, "sent by session 1 only, {deferred}");
+        let paths = |m: &RibManager| {
+            let rib = &m.ribs[&peer()];
+            [0, 7].map(|path| rib.get(&v4(3), path).map(|route| route.is_stale))
+        };
+        assert_eq!(paths(&m), [None, Some(false)], "{deferred}");
+        assert!(m.loc_rib.get(&v6_prefix).unwrap().is_stale, "{deferred}");
+        assert!(m.loc_rib.get(&theirs).unwrap().is_stale, "{deferred}");
+        // The wait for End-of-RIB goes on, and finds nothing else to remove.
+        assert_eq!(m.next_gr_deadline(), wait, "{deferred}");
+        assert!(m.gr_peers[&peer()].contains(&DUAL_STACK[0]));
         end_of_rib(&mut m, 3);
-        assert_eq!(held(&m, 1), None, "{deferred}");
+        assert_eq!(paths(&m), [None, Some(false)], "{deferred}");
         assert!(!m.gr_peers[&peer()].contains(&DUAL_STACK[0]));
+    }
+}
+
+/// Session 3 no longer lists IPv4 in one of the two capabilities. Its OPEN
+/// ends that kind of stale route, and the original LLST only ends what LLGR
+/// still retains.
+#[tokio::test(start_paused = true)]
+async fn original_llst_during_a_replay_respects_the_new_open() {
+    let [v4_family, v6_family] = DUAL_STACK;
+    for (gr, llgr, left) in [
+        // Without LLGR no LLST is left. Route 1 waits for End-of-RIB.
+        (v4_family, v6_family, [Some((true, false, true)), None]),
+        (v6_family, v4_family, [None, Some((false, true, true))]),
+    ] {
+        let mut m = test_manager();
+        replay_before_expiry(&mut m, true).await;
+        m.handle_update(llgr_restart_end(2));
+        let mut listed = llgr_both();
+        listed.retain(|entry| (entry.afi, entry.safi) == llgr);
+        m.handle_update(reconnect_context(3, vec![gr], listed));
+        peer_up(&mut m, 3);
+        assert_eq!([1, 2].map(|octet| held(&m, octet)), left);
+        tokio::time::advance(Duration::from_secs(20)).await;
+        m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        assert_eq!(held(&m, 1), left[0]);
+        assert_eq!(held(&m, 2), None);
+    }
+}
+
+/// A family that session 3 has completed, by End-of-RIB or because the startup
+/// selection timer ended its wait, is not replaying when the original LLST
+/// would end.
+#[tokio::test(start_paused = true)]
+async fn original_llst_leaves_a_synchronized_session_alone() {
+    let mut m = test_manager();
+    replay_before_expiry(&mut m, true).await;
+    m.handle_update(llgr_restart_end(2));
+    peer_up(&mut m, 3);
+    announce(&mut m, 3, 3);
+    end_of_rib(&mut m, 3);
+    tokio::time::advance(Duration::from_secs(20)).await;
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    assert_eq!(held(&m, 3), Some((false, false, true)));
+    m.handle_update(llgr_restart_end(3));
+    assert_eq!(held(&m, 3), Some((true, false, true)), "a new restart");
+
+    for excluded in [false, true] {
+        let mut m = test_manager();
+        replay_before_expiry(&mut m, true).await;
+        m.handle_update(llgr_restart_end(2));
+        peer_up(&mut m, 3);
+        let mut m = m.with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: Duration::from_secs(5),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: peer().into(),
+                families: vec![DUAL_STACK[0]],
+            }],
+        });
+        let transitions = m.selection_deferral.as_mut().unwrap().classify_session(
+            peer(),
+            3,
+            excluded,
+            &HashSet::from([DUAL_STACK[0]]),
+            &m.metrics,
+        );
+        m.apply_selection_deferral_transitions(transitions, "reconnect");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        m.expire_selection_deferral();
+        drain_unicast_release(&mut m);
+        tokio::time::advance(Duration::from_secs(15)).await;
+        m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        // The timer synchronizes only a session it waited for.
+        assert_eq!(held(&m, 1), (!excluded).then_some((true, false, true)));
+        assert_eq!(held(&m, 2), None);
     }
 }
 
@@ -2455,5 +2581,210 @@ async fn ending_llst_only_retention_forgets_the_llgr_parameters() {
         m.sweep_gr_stale(peer());
         assert_eq!(held(&m, 1), None, "end_first={end_first}");
         assert_eq!(m.next_llgr_deadline(), None);
+    }
+}
+
+/// Session 2 refreshes route 2, not route 1, and drops before End-of-RIB.
+/// The peer never sends the N bit. With LLGR, route 1 stays until the
+/// Long-Lived Stale Time ends (RFC 9494 §4.2); without it, the second drop
+/// deletes it (RFC 4724 §4.2).
+#[tokio::test(start_paused = true)]
+async fn second_drop_before_eor_keeps_unrefreshed_routes_only_with_llgr() {
+    for llgr in [true, false] {
+        for end_first in [true, false] {
+            let case = format!("llgr={llgr}, end_first={end_first}");
+            let end = |id| {
+                if llgr {
+                    llgr_restart_end(id)
+                } else {
+                    restart_end(id)
+                }
+            };
+            let open = |id| {
+                let listed = if llgr { llgr_both() } else { vec![] };
+                reconnect_context(id, vec![DUAL_STACK[0]], listed)
+            };
+            let mut m = test_manager();
+            peer_up(&mut m, 1);
+            announce(&mut m, 1, 1);
+            announce(&mut m, 1, 2);
+            m.handle_update(end(1));
+            m.handle_update(open(2));
+            peer_up_superseding(&mut m, 2, Some(1));
+            announce(&mut m, 2, 2);
+            assert_eq!(held(&m, 1), Some((true, false, true)), "{case}");
+            assert_eq!(held(&m, 2), Some((false, false, true)), "{case}");
+
+            replace_session(&mut m, end(2), open(3), 2, end_first);
+            assert_eq!(held(&m, 2), Some((true, false, true)), "{case}");
+            assert_eq!(held(&m, 1), llgr.then_some((true, false, true)), "{case}");
+        }
+    }
+}
+
+/// The rule is per family, by the parameters of the session that ends: route
+/// 1 (IPv4) has a Long-Lived Stale Time there and the IPv6 route has none.
+/// With LLGR off locally, or a zero stale time, both are deleted.
+/// Mutation-red: keeping every retained family keeps the IPv6 route.
+#[tokio::test(start_paused = true)]
+async fn second_drop_before_eor_decides_each_family_by_the_ending_session() {
+    for (local, stale_time, kept) in [(3600, 3600, true), (0, 3600, false), (3600, 0, false)] {
+        for end_first in [true, false] {
+            let case = format!("local={local}, stale_time={stale_time}, end_first={end_first}");
+            let open = |id| {
+                let mut llgr = llgr_both();
+                llgr[0].stale_time = stale_time;
+                llgr[1].stale_time = 0;
+                let mut open = reconnect_context(id, DUAL_STACK.to_vec(), llgr);
+                if let RibUpdate::SetPeerGracefulRestartContext {
+                    local_llgr_stale_time,
+                    ..
+                } = &mut open
+                {
+                    *local_llgr_stale_time = local;
+                }
+                open
+            };
+            let mut m = test_manager();
+            peer_up(&mut m, 1);
+            announce(&mut m, 1, 1);
+            let v6 = ipv6_route_from_peer();
+            let v6_prefix = v6.prefix;
+            announce_routes(&mut m, 1, vec![v6]);
+            m.handle_update(restart_end_with(1, DUAL_STACK.to_vec(), [3600, 3600]));
+            m.handle_update(open(2));
+            peer_up_superseding(&mut m, 2, Some(1));
+            assert!(m.loc_rib.get(&v6_prefix).unwrap().is_stale, "{case}");
+
+            let mut end = restart_end_with(2, DUAL_STACK.to_vec(), [stale_time, 0]);
+            if let RibUpdate::PeerGracefulRestart {
+                llgr_stale_time, ..
+            } = &mut end
+            {
+                *llgr_stale_time = local;
+            }
+            replace_session(&mut m, end, open(3), 2, end_first);
+            assert_eq!(held(&m, 1), kept.then_some((true, false, true)), "{case}");
+            assert!(m.loc_rib.get(&v6_prefix).is_none(), "{case}");
+        }
+    }
+}
+
+/// The peer keeps dropping before End-of-RIB. The first End-of-RIB deadline
+/// and then the first Long-Lived Stale Time stay where they are, so route 1,
+/// sent once, goes when that time ends.
+/// Mutation-red: a new wait at each drop moves the first deadline.
+#[tokio::test(start_paused = true)]
+async fn repeated_drops_before_eor_extend_neither_deadline() {
+    for end_first in [true, false] {
+        let mut m = test_manager();
+        peer_up(&mut m, 1);
+        announce(&mut m, 1, 1);
+        m.handle_update(llgr_restart_end(1));
+        let open = |id| reconnect_context(id, vec![DUAL_STACK[0]], llgr_both());
+        m.handle_update(open(2));
+        peer_up_superseding(&mut m, 2, Some(1));
+        let promotion = m.next_gr_deadline().unwrap();
+        // Each session sends route 2 again and drops.
+        let drop_session = |m: &mut RibManager, id| {
+            announce(m, id, 2);
+            replace_session(m, llgr_restart_end(id), open(id + 1), id, end_first);
+        };
+        for id in 2..5 {
+            tokio::time::advance(Duration::from_secs(30)).await;
+            drop_session(&mut m, id);
+            assert_eq!(held(&m, 1), Some((true, false, true)), "{end_first} {id}");
+            assert_eq!(m.next_gr_deadline(), Some(promotion), "{end_first} {id}");
+        }
+        tokio::time::advance(promotion - tokio::time::Instant::now()).await;
+        m.sweep_gr_stale(peer());
+        // IPv6, listed for LLGR alone, has an earlier timer of its own.
+        let v4_key = (peer(), Afi::Ipv4, Safi::Unicast);
+        let expiry = m.llgr_stale_deadlines[&v4_key];
+        assert_eq!(expiry, promotion + Duration::from_secs(3600));
+        for id in 5..10 {
+            tokio::time::advance(Duration::from_secs(600)).await;
+            m.sweep_gr_stale(peer());
+            drop_session(&mut m, id);
+            assert_eq!(held(&m, 1), Some((false, true, true)), "{end_first} {id}");
+            assert_eq!(m.llgr_stale_deadlines[&v4_key], expiry, "{end_first} {id}");
+        }
+        tokio::time::advance(expiry - tokio::time::Instant::now()).await;
+        m.sweep_expired_llgr_stale(expiry);
+        assert_eq!(held(&m, 1), None, "{end_first}");
+    }
+}
+
+/// IPv4 has a Long-Lived Stale Time and IPv6 has none. Only the stale IPv6
+/// route was not sent again, and the second drop deletes it. No older route is
+/// left, so the first deadline does not shorten the wait for the refreshed one.
+/// Mutation-red: a stale route of any retained family keeps the first deadline.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_familys_stale_route_does_not_cap_the_next_wait() {
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    announce_routes(&mut m, 1, vec![ipv6_route_from_peer()]);
+    let end = |id| restart_end_with(id, DUAL_STACK.to_vec(), [3600, 0]);
+    let mut llgr = llgr_both();
+    llgr[1].stale_time = 0;
+    let wait = |m: &mut RibManager| m.next_gr_deadline().unwrap() - tokio::time::Instant::now();
+    m.handle_update(end(1));
+    let restart = wait(&mut m);
+    m.handle_update(reconnect_context(2, DUAL_STACK.to_vec(), llgr));
+    peer_up_superseding(&mut m, 2, Some(1));
+    announce(&mut m, 2, 1);
+    tokio::time::advance(wait(&mut m).saturating_sub(Duration::from_secs(1))).await;
+    m.handle_update(end(2));
+    assert_eq!(retention(&m).0, 1);
+    assert_eq!(wait(&mut m), restart);
+}
+
+/// The peer lists IPv4 twice for LLGR. The shorter Long-Lived Stale Time
+/// counts, so with a zero one the family has no LLGR: the second drop deletes
+/// route 1, and route 2 ends with the GR phase.
+/// Mutation-red: any positive entry keeps route 1 and promotes route 2.
+#[tokio::test(start_paused = true)]
+async fn the_shortest_of_a_familys_stale_times_decides_retention() {
+    for times in [[0, 3600], [3600, 0]] {
+        for end_first in [true, false] {
+            let case = format!("{times:?}, end_first={end_first}");
+            let listed = || {
+                times.map(|stale_time| rustbgpd_wire::LlgrFamily {
+                    stale_time,
+                    ..llgr_both()[0]
+                })
+            };
+            let open = |id| reconnect_context(id, vec![DUAL_STACK[0]], listed().to_vec());
+            let end = |id| {
+                let mut end = llgr_restart_end(id);
+                if let RibUpdate::PeerGracefulRestart {
+                    peer_llgr_families, ..
+                } = &mut end
+                {
+                    *peer_llgr_families = listed().to_vec();
+                }
+                end
+            };
+            let mut m = test_manager();
+            peer_up(&mut m, 1);
+            announce(&mut m, 1, 1);
+            m.handle_update(end(1));
+            m.handle_update(open(2));
+            peer_up_superseding(&mut m, 2, Some(1));
+            announce(&mut m, 2, 2);
+            replace_session(&mut m, end(2), open(3), 2, end_first);
+            assert_eq!(held(&m, 1), None, "{case}");
+            assert_eq!(held(&m, 2), Some((true, false, true)), "{case}");
+            m.sweep_gr_stale(peer());
+            assert_eq!(held(&m, 2), None, "{case}");
+            assert_eq!(m.next_llgr_deadline(), None, "{case}");
+        }
+        let listed = times.map(|stale_time| rustbgpd_wire::LlgrFamily {
+            stale_time,
+            ..llgr_both()[0]
+        });
+        let phases = crate::update::retention_phases(0, vec![], &listed, 3600);
+        assert_eq!(phases, (vec![], vec![]), "{times:?} without a GR phase");
     }
 }

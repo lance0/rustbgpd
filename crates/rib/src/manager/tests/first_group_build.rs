@@ -1758,7 +1758,7 @@ async fn actor_installs_an_unrelated_update_before_the_writer_and_the_session_en
         .try_send(RibUpdate::QueryLocRibCount { reply })
         .unwrap();
 
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     let mut founder_rx = receivers.pop().unwrap();
     let mut incumbent_rx = receivers.pop().unwrap();
     let (mut installed, mut replied, mut ended) = (false, false, false);
@@ -3255,29 +3255,28 @@ async fn repeated_shard_growth_does_not_seal_a_founder_without_a_waiter() {
 // own lag fallback holds input.
 #[tokio::test]
 async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() {
-    for rows in [2048, 4096, 16378] {
-        for session_end in [false, true] {
-            let seen =
-                waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
-            eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
-            let replied = seen.assert_handoff(0);
-            assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
-            if session_end {
-                assert!(
-                    seen.end_applied_turn
-                        .is_some_and(|turn| turn <= replied + 2),
-                    "x{rows}: {seen:?}"
-                );
-            }
-            // The founder's retry starts once the replay is over, within
-            // the busy turns of the message then in flight.
-            let message_turns = 2 * (rows.div_ceil(1024) as usize + 1);
+    // The session end only adds the turn that applies it.
+    for (rows, session_end) in [(2048, true), (4096, false), (16378, true)] {
+        let seen =
+            waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
+        eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
+        let replied = seen.assert_handoff(0);
+        assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
+        if session_end {
             assert!(
-                seen.restarted_turn
-                    .is_some_and(|turn| turn <= replied + message_turns + 4),
-                "x{rows} {session_end}: the founder's build did not start again: {seen:?}"
+                seen.end_applied_turn
+                    .is_some_and(|turn| turn <= replied + 2),
+                "x{rows}: {seen:?}"
             );
         }
+        // The founder's retry starts once the replay is over, within
+        // the busy turns of the message then in flight.
+        let message_turns = 2 * (rows.div_ceil(1024) as usize + 1);
+        assert!(
+            seen.restarted_turn
+                .is_some_and(|turn| turn <= replied + message_turns + 4),
+            "x{rows} {session_end}: the founder's build did not start again: {seen:?}"
+        );
     }
 }
 
@@ -3582,11 +3581,23 @@ async fn drain_until_expiry_may_fire(manager: &mut RibManager, timer: ExpiryTime
 }
 
 // A second restart before End-of-RIB deletes the routes still stale from the
-// first (RFC 4724). Run after the stale timer instead, they would first be
-// promoted to long-lived stale and then survive the restart.
+// first (RFC 4724), here because the second session has no LLGR. Run after the
+// stale timer instead, they would first be promoted to long-lived stale and
+// then survive the restart.
 #[tokio::test(start_paused = true)]
 async fn gr_expiry_waits_for_a_retained_second_restart_end() {
-    let (mut manager, primary, stale, restart) = restarted_source_behind_a_writer(true);
+    let (mut manager, primary, stale, mut restart) = restarted_source_behind_a_writer(true);
+    if let RibUpdate::PeerGracefulRestart {
+        peer_llgr_capable,
+        peer_llgr_families,
+        llgr_stale_time,
+        ..
+    } = &mut restart
+    {
+        *peer_llgr_capable = false;
+        peer_llgr_families.clear();
+        *llgr_stale_time = 0;
+    }
     let source = peer_v4(SOURCE);
     primary.try_send(restart).unwrap();
     let due = manager.gr_stale_deadlines[&source];

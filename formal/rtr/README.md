@@ -21,6 +21,8 @@ The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines ve
 
 The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except in a Prefix PDU. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
 
+Two rules are rustbgpd's own. The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless version 2 data is held. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time. See the [conformance table](../../docs/reference/aspa-conformance.md).
+
 ## What is checked
 
 A cache has a session, a serial and a table for each pair of them. It speaks version 2, or only version 1; then it answers a version 2 query with error 4, closes the connection or says nothing. It may publish a new serial, restart with a new session and another version, have no data for a while, go down, hang and come back. The connection may be cut or stall after any PDU, and a wrong-length Prefix PDU, a Cache Reset or error 0, 12 or 13 may cut into a table. The manager may fall behind and may lose an update to a panic.

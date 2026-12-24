@@ -391,10 +391,13 @@ fn interface_only_neighbors_discover_each_other_and_follow_an_address_change() {
     // NOTIFICATION), so when discovery is briefly unbound before the new
     // address's RA arrives, the old peer is released first and the new
     // address binds afresh; otherwise it is replaced as an address change.
-    let log = a.log();
-    assert!(
-        log.contains("peer_address_changed") || log.contains("binding_expired"),
-        "the old endpoint's retirement is logged"
+    a.wait(
+        "the old endpoint's retirement is logged",
+        RECOVERY_BOUND,
+        |a| {
+            let log = a.log();
+            log.contains("peer_address_changed") || log.contains("binding_expired")
+        },
     );
 }
 
@@ -497,6 +500,10 @@ fn an_ra_silent_gtsm_peer_is_learned_after_a_reload_enables_gtsm() {
         RECOVERY_BOUND,
         |a| a.established_with("fe80::b1"),
     );
+    a.wait("the learned address is logged", RECOVERY_BOUND, |a| {
+        a.log()
+            .contains("peer address learned from an inbound connection")
+    });
     assert!(
         a.log()
             .contains("peer address learned from an inbound connection"),
@@ -537,6 +544,10 @@ fn an_ra_silent_gtsm_peer_is_learned_from_its_inbound_connection() {
         RECOVERY_BOUND,
         |a| a.established_with("fe80::b1"),
     );
+    a.wait("the learned address is logged", RECOVERY_BOUND, |a| {
+        a.log()
+            .contains("peer address learned from an inbound connection")
+    });
     assert!(
         a.log()
             .contains("peer address learned from an inbound connection"),

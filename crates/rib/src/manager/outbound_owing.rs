@@ -123,6 +123,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi, VpnRouteKey};
@@ -983,6 +984,9 @@ pub(super) struct PeerOwing {
     /// Subset of `whole`: the walk sends rows again that the receiver
     /// already holds (a forced resync left to a first table's pages).
     resend: u16,
+    /// The forced walk still has pages to send. Once through, a capacity
+    /// repair sends only differences, but the change log still owes `resend`.
+    resend_pages: bool,
     /// Per cursor family ([`OwedFamily::CURSORS`]) owed whole: the
     /// [`OwedRows`] sequence drained up to.
     cursor: [u64; OwedFamily::CURSORS.len()],
@@ -1059,6 +1063,7 @@ impl PeerOwing {
             evpn: OwedKeys::default(),
             whole: 0,
             resend: 0,
+            resend_pages: false,
             cursor: Default::default(),
             marker: Default::default(),
             hold_cursor: Default::default(),
@@ -1611,6 +1616,20 @@ impl RibManager {
         }
     }
 
+    /// Start the open scan over without discarding queued keys or moving the
+    /// change-log cursors. On exhaustion the caller owes a whole resync.
+    pub(super) fn rewind_first_table(&mut self, peer: PeerId, cause: PacedFallbackCause) -> bool {
+        let limit = super::initial_member_replay::MAX_REARMS;
+        let Some(read) = self.loc_rib.restart_first_table(peer, limit) else {
+            self.end_first_table(peer, PacedFallbackCause::Lag);
+            return false;
+        };
+        if read {
+            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+        }
+        true
+    }
+
     /// Whether a resync of `peer` leaves its unicast rows to the pages of its
     /// first table. They start over, so that they carry what the resync is
     /// for: `force` sends the rows it already holds again. Otherwise the
@@ -1637,12 +1656,10 @@ impl RibManager {
         };
         // One that became sendable since the join is part of the table too. No
         // log has the changes that the client missed while it was dirty, so
-        // the rows it already holds of that family are owed by key: at most a
-        // page of them. A refresh behind its ORF gate can have sent more.
-        // A denied route that left while the client was dirty is not owed:
-        // its denial record stays, so a later denial of the same path
-        // publishes no second event. Finding it means reading the client's
-        // whole denial history in this turn.
+        // the rows it already holds of that family are owed by key, and so
+        // are its recorded denials and role blocks: one whose route left would
+        // otherwise stay and hide the next one of that path. At most a page
+        // of keys; a refresh behind its ORF gate can have left more.
         let mut held = Vec::new();
         for &family in &families {
             if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
@@ -1651,9 +1668,27 @@ impl RibManager {
             let (afi, _) = family.afi_safis()[0];
             let out = self.adj_ribs_out.get(&peer).into_iter();
             let prefixes = out.flat_map(|out| out.unicast_prefixes(afi));
+            let start = crate::update::route_query_start_prefix(None, Some(afi));
+            let start = (
+                start.map_or(Bound::Unbounded, Bound::Included),
+                Bound::Unbounded,
+            );
+            let of_family = |prefix: &Prefix| matches!(prefix, Prefix::V6(_)) == (afi == Afi::Ipv6);
+            let denied = self.policy_filtered_routes.get(&peer).into_iter();
+            let denied = denied
+                .flat_map(|history| history.range(start))
+                .map(|(&prefix, _)| prefix)
+                .take_while(of_family);
+            let blocked = self.peer_otc_blocked.get(&peer).into_iter();
+            let blocked = blocked
+                .flat_map(|blocked| blocked.range(start))
+                .map(|(&prefix, _)| prefix)
+                .take_while(of_family);
             let before = held.len();
             held.extend(
                 prefixes
+                    .chain(denied)
+                    .chain(blocked)
                     .take(REGISTRATION_PAGE_SIZE + 1)
                     .map(OwedKey::Unicast),
             );
@@ -1664,13 +1699,11 @@ impl RibManager {
         }
         // Resyncs that arrive faster than the pages end in one turn, as they
         // do for a grouped member's replay.
-        let limit = super::initial_member_replay::MAX_REARMS;
         // Before its first page the client holds nothing to send again.
         let resend = force && !self.first_table_waits(peer);
-        let Some(read) = self.loc_rib.restart_first_table(peer, limit) else {
-            self.end_first_table(peer, PacedFallbackCause::Lag);
+        if !self.rewind_first_table(peer, cause) {
             return false;
-        };
+        }
         for family in families {
             self.owe_whole_family(peer, family);
         }
@@ -1680,12 +1713,16 @@ impl RibManager {
             // scan and come back as it was behind it.
             let [ipv4, ipv6] = OwedFamily::UNICAST.map(OwedFamily::bit);
             owing.resend = owing.whole & (ipv4 | ipv6);
+            owing.resend_pages = true;
             self.put_owing(peer, owing);
         }
-        if read {
-            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
-        }
         true
+    }
+
+    /// A raise or removal must not restart a forced walk partway through:
+    /// it would send the earlier pages yet again.
+    pub(super) fn resending_first_table(&self, peer: PeerId) -> bool {
+        self.owing(peer).is_some_and(|owing| owing.resend_pages)
     }
 
     /// The unicast families of `peer`'s first table. `None` when an ORF or a
@@ -2755,10 +2792,33 @@ impl RibManager {
         {
             return false;
         }
+        if owing.resend_pages && !self.loc_rib.first_table_pages_left(peer) {
+            let mut owing = self.take_owing(peer).expect("open first table");
+            owing.resend_pages = false;
+            self.put_owing(peer, owing);
+            if self.peer_has_outbound_limit_recovery(peer) {
+                if !self.rewind_first_table(peer, PacedFallbackCause::PrefixLimit) {
+                    self.mark_outbound_dirty(peer);
+                }
+                return true;
+            }
+        }
         let starts = self.first_table_waits(peer);
         let Some(mut keys) = self.loc_rib.take_first_table_page(peer) else {
             return false;
         };
+        // Only the call after the last admitted page closes the scan. An
+        // aborted scan leaves the recovery to the resync that replaces it.
+        if keys.is_empty() && !self.loc_rib.first_table_open(peer) {
+            if self.peer_has_outbound_limit_recovery(peer) {
+                for (family, covered) in OwedFamily::UNICAST.into_iter().zip(whole) {
+                    if covered {
+                        self.settle_first_table_limit(peer, family.afi_safis()[0].0);
+                    }
+                }
+            }
+            return true;
+        }
         if starts && let Some(mut owing) = self.take_owing(peer) {
             // The scan reads every change logged while the client waited.
             for index in (0..2).filter(|&index| whole[index]) {
@@ -3308,7 +3368,9 @@ impl RibManager {
         let popped = keys.len();
         let budget = Self::owing_step_budget(family, popped, budget);
         let mut drain = OwingDrain::keyed(peer, family, budget, keys.clone());
-        drain.resend = self.owing(peer).is_some_and(|owing| owing.resends(family));
+        drain.resend = self.owing(peer).is_some_and(|owing| {
+            owing.resends(family) && (owing.resend_pages || !self.loc_rib.first_table_open(peer))
+        });
         self.distribute_owing_drain(&mut drain);
         match drain.outcome {
             Some(Ok(())) => {

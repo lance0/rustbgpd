@@ -965,8 +965,9 @@ async fn collect_query_routes(tx: &mpsc::Sender<RibUpdate>, scope: RouteQuerySco
             filter: None,
             after,
             expected_version,
-            // Keep migrated callers exercising continuation/version fencing.
-            page_size: 2,
+            // Keep migrated callers exercising continuation/version fencing,
+            // with one short page so that large tables take few queries.
+            page_size: if routes.is_empty() { 2 } else { 1000 },
             reply,
         })
         .await
@@ -2229,7 +2230,7 @@ pub(in crate::manager) fn run_shutdown(
     });
     let before = crate::manager::slice_timing::group_work();
     drop(tx);
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     let mut context = Context::from_waker(Waker::noop());
     for _ in 1..=MAX_TURNS {
         if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {

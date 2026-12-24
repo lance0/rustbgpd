@@ -578,7 +578,7 @@ async fn leased_unicast_keeps_answering_readiness_during_selection_deferral() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn startup_release_preserves_readiness_and_holds_replacement_summaries() {
+async fn startup_release_answers_readiness_and_summaries_between_batches() {
     let (tx, rx) = mpsc::channel(2);
     let (readiness_tx, readiness_rx) = mpsc::channel(2);
     let (summary_tx, summary_rx) = mpsc::channel(2);
@@ -621,15 +621,11 @@ async fn startup_release_preserves_readiness_and_holds_replacement_summaries() {
     tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
     assert!(manager.drain_ready_updates().await);
     assert_eq!(count.try_recv().unwrap(), 0);
-    assert!(matches!(
-        summary.try_recv(),
-        Err(oneshot::error::TryRecvError::Empty)
-    ));
+    manager.drain_queries(1);
+    assert!(summary.try_recv().is_ok());
 
     manager.set_owed_release_open(family, false);
     manager.release_readiness_count = None;
-    manager.drain_queries(1);
-    assert!(summary.try_recv().is_ok());
     let (reply, mut readiness) = oneshot::channel();
     manager.handle_readiness_query(
         RibReadinessQuery::LocRibCount {
@@ -766,7 +762,7 @@ async fn parked_primary_read_allows_pending_registration_to_complete() {
     manager.handle_update(registration);
     assert!(manager.pending_initial_registrations.contains(&peer));
     assert!(!manager.can_receive_release_primary());
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     assert!(
         actor
             .as_mut()
