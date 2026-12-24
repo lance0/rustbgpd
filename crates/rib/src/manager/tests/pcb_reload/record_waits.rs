@@ -966,3 +966,107 @@ async fn a_second_wait_does_not_make_up_for_the_commit_before_it() {
     assert_eq!(PHASE.get(), 4, "both reloads waited");
     assert!(TAKEN.get() > 0, "no input during the second wait");
 }
+
+/// While a reload waits for records, the API deletes a client with an outbound
+/// limit and adds it again, and the next limits are staged and committed. All
+/// of it ends as it does without the wait: the added client has no limit, and
+/// the other one the new limit.
+#[test]
+fn limits_behind_a_waiting_reload_apply_in_order() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    let run = |waits: bool| {
+        let (mut exchange, _) = moved(8, ROWS);
+        let [deleted, limited] = [exchange.members[1], exchange.members[2]];
+        let manager = &mut exchange.manager;
+        let old = limit_config(&[(deleted, Some(5), None), (limited, Some(5), None)], &[]);
+        prepare(manager, 1, old).unwrap();
+        apply(manager, 1, true).unwrap();
+        while !waits && manager.advance_denial_records() {}
+        let policy = community_chain(OLD + 7);
+        let (second, mut reloaded) = reload_command(&exchange.members, &policy);
+        manager.handle_update(second);
+        assert_eq!(manager.held_for_denial_records().is_some(), waits);
+
+        let (session, feed) = client_up(2, 1, &policy, PER_CLIENT_BEST);
+        let (reply, mut prepared) = oneshot::channel();
+        let (staged, mut stage) = oneshot::channel();
+        let (applied, mut commit) = oneshot::channel();
+        let ended = RibUpdate::PeerDown {
+            peer: deleted,
+            session_id: 0,
+        };
+        let removal = RibUpdate::ForgetOutboundPrefixLimit {
+            txn: 2,
+            owner: crate::OutboundPrefixLimitOwner::Neighbor(deleted.endpoint().unwrap()),
+        };
+        let limits = [
+            RibUpdate::PrepareOutboundPrefixLimits {
+                txn: 3,
+                config: limit_config(&[(limited, Some(9), None)], &[]),
+                reply,
+            },
+            RibUpdate::StageOutboundPrefixLimits {
+                txn: 3,
+                reply: staged,
+            },
+            RibUpdate::ApplyOutboundPrefixLimits {
+                txn: 3,
+                activate: true,
+                reply: applied,
+            },
+        ];
+        for message in [ended, removal].into_iter().chain(session).chain(limits) {
+            exchange.primary.try_send(message).unwrap();
+        }
+        exchange.read();
+        exchange.feeds[1] = feed;
+        exchange.wire[1].clear();
+        let mut quiet = 0;
+        while quiet < 8 {
+            let manager = &mut exchange.manager;
+            let next = manager.try_recv_primary();
+            let next = next.or_else(|| manager.take_first_group_deferred_intent());
+            if let Some(message) = next {
+                manager.handle_update(message);
+            } else if manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            } else if manager.optional_destination_retirement_active() {
+                manager.advance_optional_destination_retirement();
+            } else if manager.source_departure.is_some() {
+                manager.advance_source_departure();
+            } else if !manager.advance_denial_records() {
+                manager.advance_pending_initial_registration();
+                manager.resync_dirty_peers_bounded();
+                quiet += 1;
+                exchange.read();
+                continue;
+            }
+            quiet = 0;
+            exchange.read();
+        }
+        // Clients with a limit move on their own.
+        let pending = reloaded.try_recv().unwrap().unwrap();
+        assert_eq!(pending, [deleted, limited]);
+        finish_paced_replacements(&mut exchange.manager, pending, &policy);
+        exchange.read();
+        while exchange.manager.resync_tick_pending() {
+            exchange.manager.resync_dirty_peers_bounded();
+            exchange.read();
+        }
+        prepared.try_recv().unwrap().unwrap();
+        stage.try_recv().unwrap().unwrap();
+        commit.try_recv().unwrap().unwrap();
+        let limit = |peer| {
+            let rows = exchange.manager.outbound_prefix_limit_rows(peer);
+            rows.iter().find_map(|row| row.limit)
+        };
+        assert_eq!((limit(deleted), limit(limited)), (None, Some(9)));
+        exchange.wire.iter().map(Wire::len).collect::<Vec<_>>()
+    };
+    let all = usize::from(ROWS);
+    let expected = [all, all, 9, all, all, all, all, all];
+    assert_eq!(
+        (run(true), run(false)),
+        (expected.to_vec(), expected.to_vec())
+    );
+}

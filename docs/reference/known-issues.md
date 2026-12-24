@@ -452,6 +452,15 @@ resolved.
 
 ## Resolved
 
+- **After a policy reload, a route-server client's advertised count could be
+  too high (affected: v0.90.0).** This concerns clients with
+  `per_client_best` that use control communities. A reload can move some
+  clients of a group first and the others a moment later. If another client
+  tagged a route to withhold it between the two moves, a client that moved
+  later could be counted as having that route. For this, its own route had to
+  be the best one for the prefix. The count was one too high for each such
+  prefix until that prefix changed again. The routes sent were right.
+
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
   `[flowspec] validation = "rfc9117"`).** FlowSpec End-of-RIB could reach a

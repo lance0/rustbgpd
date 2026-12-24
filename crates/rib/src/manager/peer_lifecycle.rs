@@ -786,10 +786,6 @@ impl RibManager {
             pace_departure,
         );
         if pace_departure {
-            // Reselection may have evaluated this target again before deregistration.
-            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
-                private.add_denials(history);
-            }
             self.attach_private_departure(peer, private, had_input);
             if had_input
                 && self
@@ -2451,16 +2447,6 @@ impl RibManager {
         {
             record.held_policy_page = [None; 2];
         }
-        // A retained record that lacks what the last reload changed would hide
-        // denials from the next session's events. That one starts a new record.
-        if self.denial_record_pending(peer) {
-            if let Some(tables) = private.as_deref_mut()
-                && let Some(record) = self.policy_filtered_routes.remove(&peer)
-            {
-                tables.add_denials(record);
-            }
-            self.clear_policy_filtered_routes_for_peer(peer);
-        }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
         // Ordinary and GR session ends can detach the registered receiver.
         // A replacement or failover installs another writer in this turn.
@@ -2602,6 +2588,17 @@ impl RibManager {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);
                 }
             });
+        }
+        // A route denied to the ended session can leave before the next one.
+        // Its denial would then stay for good, hide the next one, and refuse
+        // every clean policy move of the peer's group. The record can also still
+        // lack what the last reload changed.
+        if let Some(tables) = private.as_deref_mut() {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                tables.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
         }
         self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);
