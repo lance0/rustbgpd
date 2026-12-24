@@ -35,22 +35,23 @@ fn held(rows: u32, clients: u8) -> (RibManager, Vec<mpsc::Receiver<OutboundRoute
     (manager, clients)
 }
 
+fn proof_visits() -> usize {
+    crate::manager::slice_timing::group_work()
+        .get("admitted_proof_visits")
+        .copied()
+        .unwrap_or(0)
+}
+
 #[test]
 fn early_client_proof_work_is_bounded_by_the_release_page() {
     let peaks = [4_096, 16_384].map(|rows| {
         let (mut manager, mut clients) = held(rows, 1);
         let mut wire = Wire::default();
-        let visits = || {
-            crate::manager::slice_timing::group_work()
-                .get("admitted_proof_visits")
-                .copied()
-                .unwrap_or(0)
-        };
         let mut peak = 0;
-        let mut before = visits();
+        let mut before = proof_visits();
         manager.handle_update(end_of_rib(SOURCE, V4));
         loop {
-            let after = visits();
+            let after = proof_visits();
             peak = peak.max(after - before);
             before = after;
             while let Ok(update) = clients[0].try_recv() {
@@ -162,4 +163,37 @@ fn early_clients_match_a_fresh_table_after_mid_release_changes() {
     let mut joined = Table::new();
     assert_eq!(receive(&mut late, &mut joined), 1);
     assert_eq!(joined, expected);
+}
+
+/// Half of the held routes are out when a new client connects. Its record
+/// starts with that half and grows by a page at a time after that.
+#[test]
+fn proof_work_of_a_client_joining_mid_release_is_bounded_by_the_page() {
+    let peaks = [4_096, 16_384].map(|rows| {
+        let (mut manager, mut clients) = held(rows, 1);
+        let mut early = Table::new();
+        manager.handle_update(end_of_rib(SOURCE, V4));
+        while early.len() < rows as usize / 2 || manager.release_delivery_pending() {
+            assert!(manager.unicast_release_runnable());
+            manager.advance_unicast_release();
+            receive(&mut clients[0], &mut early);
+        }
+        let (up, mut late) = client_up(early_client(1), &[V4]);
+        manager.handle_update(up);
+        let mut peak = 0;
+        while manager.unicast_release_runnable() {
+            let before = proof_visits();
+            manager.advance_unicast_release();
+            peak = peak.max(proof_visits() - before);
+        }
+        let mut joined = Table::new();
+        drain_resync_ticks(&mut manager);
+        receive(&mut clients[0], &mut early);
+        let markers = receive(&mut late, &mut joined);
+        assert_eq!((joined.len(), markers), (rows as usize, 1));
+        assert_eq!(joined, early);
+        peak
+    });
+    // Both clients take the page in one turn.
+    assert!(peaks[1] <= 2 * peaks[0], "record visits {peaks:?}");
 }
