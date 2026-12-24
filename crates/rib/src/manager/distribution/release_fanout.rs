@@ -743,6 +743,12 @@ impl RibManager {
             self.recover_missing_initial_proof(peer, PacedJob::ReleaseFanout);
             return;
         }
+        // The member pass handed this table to a full rescan. It resends
+        // even admitted rows, so filling gaps here would send them twice.
+        // A resync stopped by shutdown no longer sends pages.
+        if self.is_member_reconcile(peer) && !self.resync_stopped(peer) {
+            return;
+        }
         let Some(proof) = self.initial_group_admitted(peer) else {
             return;
         };

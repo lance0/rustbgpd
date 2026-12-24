@@ -646,8 +646,11 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   current row against what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   It also pages through the member's export-policy denials for routes that
-  left the table meanwhile. End-of-RIB still follows the complete table,
-  once. A replay that rewinds more than 8 times (repair-log overflows, or
+  left the table meanwhile. If one unicast family leaves the startup hold
+  while the other is still going out in pages, the rescan sends the released
+  routes instead of a separate pass at release. The client can still see
+  earlier pages of the other family again. End-of-RIB follows the complete
+  table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
   the join completes. A policy reload can redirect a partial unicast
