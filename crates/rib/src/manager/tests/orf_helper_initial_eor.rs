@@ -1369,7 +1369,7 @@ mod planned_restart_first_session {
             let pfx = announce_v4(&mut manager, src, 1, 113);
             send_eor(&mut manager, src, 1, V4);
 
-            tokio::time::advance(MARKER - Duration::from_secs(10)).await;
+            tokio::time::advance(Duration::from_secs(110)).await;
             manager.expire_eor_holds(tokio::time::Instant::now());
             let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
             tokio::time::advance(Duration::from_secs(20)).await;
