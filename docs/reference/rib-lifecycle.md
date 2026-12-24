@@ -544,10 +544,12 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       client's turns with repairs: 24 clients took no End-of-RIB at 60,000
       changes/s, and 100 clients none at 30,000. A client that the changes
       hold back now gets a catch-up turn, which sends up to eight pages
-      before the next change is read (see Initial table, below). Each client
-      then ends while the changes go on. Every catch-up turn delays the other
-      peers' updates by that much. The first build for another group takes
-      its turns between those of the clients.
+      before the next change is read (see Initial table, below). This lets
+      clients end while the changes go on, but with many of them the last
+      can still wait long: in two of five runs with 100 clients at 30,000
+      changes/s, some had no End-of-RIB after 110 s. Every catch-up turn
+      delays the other peers' updates by that much. The first build for
+      another group takes its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
       still force the RIB to rank a prefix again for the client. After
       discovery, a first member with no competing claim on the build slot
