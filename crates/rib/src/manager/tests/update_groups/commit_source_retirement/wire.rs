@@ -1278,18 +1278,9 @@ fn prepared_release(release_mid: bool) -> &'static str {
         response.try_recv().unwrap().unwrap(),
         crate::update::DestinationPreparation::Staged
     );
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: stale,
-        session_id: 7,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![RELEASE_FAMILY],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut manager, stale, 7);
+    for update in receive_only_waiter(stale, 7, &[RELEASE_FAMILY]) {
+        manager.handle_update(update);
+    }
     let held: Vec<_> = (0..4_096_u32)
         .map(|index| {
             let prefix = if index == 0 {

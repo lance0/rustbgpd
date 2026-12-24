@@ -3815,14 +3815,15 @@ pub enum RibUpdate {
         session_id: u64,
         /// Peer's RFC 4724 Restart State bit.
         peer_restart_state: bool,
-        /// The peer's OPEN carried a Graceful Restart capability, including
-        /// a helper-only capability that lists no family (RFC 4724 §3).
+        /// Both speakers advertised Graceful Restart. The peer may be
+        /// helper-only, with no listed families (RFC 4724 §3).
         peer_gr_helper: bool,
         /// Restart Time in the peer's GR capability (seconds). Zero skips
         /// the GR phase when this session is lost; the listed families
         /// still count as listed.
         peer_restart_time: u16,
-        /// Negotiated families present in the peer's GR capability.
+        /// Negotiated families in the peer's GR capability, for retaining
+        /// its stale routes on its restart, not for waiting on ours.
         peer_gr_families: Vec<(Afi, Safi)>,
         /// Peer negotiated both basic and enhanced route refresh (RFC 7313), so a
         /// collision-failback convergence wait on `BoRR`/`EoRR` is

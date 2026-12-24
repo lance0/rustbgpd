@@ -6,4 +6,4 @@
   `next_hop_ownership` is now refused before it has any effect. Before, the
   running session briefly judged routes by the new policy with the old
   settings. Reload the authentication change separately. The upgrade notes list
-  the exact combinations and the one exception.
+  the combinations.
