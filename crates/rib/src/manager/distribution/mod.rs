@@ -61,6 +61,7 @@ pub(in crate::manager) use evpn::PendingEvpnFanout;
 mod export_memo;
 mod flowspec;
 mod labeled;
+mod moved_sources;
 mod pcb_rank;
 pub(super) mod release_denials;
 mod release_fanout;
@@ -1879,6 +1880,8 @@ enum CleanPolicyTransitionPhase {
         /// session task encodes the shared inventory and the rest reuse the
         /// bytes (transport proves wire-equivalence before reusing).
         shared_encode: Arc<crate::update::SharedGroupEncode>,
+        /// Read from the pair by the first batch.
+        moved: Option<moved_sources::MovedSources>,
     },
 }
 
@@ -5236,6 +5239,7 @@ impl RibManager {
                     full_probe_count,
                     cursor: 0,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
+                    moved: None,
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
@@ -5247,6 +5251,7 @@ impl RibManager {
                 full_probe_count,
                 cursor,
                 shared_encode,
+                moved,
             } => {
                 // Validation happened once, in `Validate`; between these
                 // batches the actor fence admits the read-only readiness lane
@@ -5269,6 +5274,8 @@ impl RibManager {
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
+                let moved =
+                    moved.unwrap_or_else(|| manager.moved_sources(source, destination));
                 while !prepared.as_slice().is_empty() {
                     checkpoint();
                     // Whole members, charged for changed denials and keys
@@ -5298,6 +5305,7 @@ impl RibManager {
                             page_source,
                             pending.source_batch,
                         );
+                        manager.install_moved_sources(member.peer, &moved);
                         manager.record_session_export_policy(
                             member.peer,
                             None,
@@ -5384,6 +5392,7 @@ impl RibManager {
                         full_probe_count,
                         cursor: cursor + flushed,
                         shared_encode,
+                        moved: Some(moved),
                     });
                     return CleanPolicyTransitionAdvance::Continue(pending);
                 }
@@ -11381,6 +11390,7 @@ impl RibManager {
                 .expect("installed destination")
                 .tombstones = tombstones;
         }
+        let moved = self.moved_sources(source, destination);
         let mut shared_sources = None;
         for &peer in members.iter() {
             self.replacement_checkpoint(false);
@@ -11436,6 +11446,8 @@ impl RibManager {
                 // Re-flag into the destination's dirty set (the leave
                 // above dropped the source-side flag).
                 self.mark_outbound_dirty(peer);
+            } else if !held_peers.contains_key(&peer) {
+                self.install_moved_sources(peer, &moved);
             }
         }
         if shared_sources.is_some() {

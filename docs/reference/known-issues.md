@@ -483,6 +483,24 @@ resolved.
   these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
   routes again.
 
+- **After a planned restart, a deleted blackhole could stay at a client until
+  the wait for returning neighbors ended (affected: v0.90.0 and v0.88.0;
+  releases between them were not tested).** Three things had to come together.
+  A client was connected before the
+  [wait](configuration.md#planned-restart-wait-for-returning-neighbors) began
+  for its address family, such as a client without Graceful Restart. A policy
+  reload then sent it an injected blackhole that its old policy denied. The
+  blackhole was deleted, or its lease lapsed, during the wait. The withdrawal
+  went out only when the wait ended, at the latest with the restart window. If
+  the client's record of sent routes ran out of room during the wait, the
+  route could stay until the prefix was announced again or the session reset.
+  Until the withdrawal, the advertised count still had the route, but the
+  advertised route list and the export dispositions did not. A blackhole that
+  reached the client by its injection was withdrawn at once. FlowSpec rules
+  were not affected. In the opposite case, where reloads replaced a denied
+  blackhole by a learned route, the withdrawal of that route could go out
+  before the wait ended.
+
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
   `[flowspec] validation = "rfc9117"`).** FlowSpec End-of-RIB could reach a

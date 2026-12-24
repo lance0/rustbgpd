@@ -1777,7 +1777,7 @@ impl GroupRibOut {
 
     /// Visit each possible control exception once. Checkpoint duplicates
     /// too: the same key can appear in all three posting lists.
-    fn visit_rs_member_keys(
+    pub(in crate::manager) fn visit_rs_member_keys(
         &self,
         (rs, member): (u32, u32),
         mut checkpoint: impl FnMut(),
@@ -4514,6 +4514,15 @@ impl RibManager {
                 self.capture_group_admitted_keys(peer);
             }
             self.capture_frozen_group_locals(peer, &mut visits);
+            #[cfg(test)]
+            if self.grouped_member_of(peer).is_some()
+                && !self.dirty_peers.contains(&peer)
+                && !self.force_outbound_peers.contains(&peer)
+                && !self.pending_regroup_baseline.contains_key(&peer)
+                && self.held_policy_mask(peer) == 0
+            {
+                self.assert_local_sources_match_group(peer);
+            }
             self.retain_record_for_held_families(peer);
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);
@@ -5802,18 +5811,20 @@ impl RibManager {
     }
 
     fn leave_group_without_gauge_refresh(&mut self, gid: usize, peer: PeerId) {
-        if self.leave_group_keeping_table(gid, peer, false) {
+        if self.leave_group_keeping_table(gid, peer, false, false) {
             self.remove_group_with_readiness(gid);
         }
     }
 
     /// Leave `gid` and return whether its table is now memberless. The caller
-    /// owns the empty table's removal.
+    /// owns the empty table's removal. With `ledger_moved`, the group that
+    /// the peer joins already has this one's hold ledger.
     fn leave_group_keeping_table(
         &mut self,
         gid: usize,
         peer: PeerId,
         retire_with_table: bool,
+        ledger_moved: bool,
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         self.settle_denial_record(peer);
@@ -5821,7 +5832,8 @@ impl RibManager {
         // reached it; the member's own hold ledger keeps it for a flap after
         // the move. A session teardown has already deregistered the peer and
         // carried what it needs, so it skips the copy.
-        if self.outbound_peers.contains_key(&peer)
+        if !ledger_moved
+            && self.outbound_peers.contains_key(&peer)
             && let Some(group_ledger) = self
                 .hold_exempt_withdrawn
                 .get(&super::HoldWithdrawOwner::Group(gid))
@@ -5894,7 +5906,7 @@ impl RibManager {
                     .group_ribs
                     .get(&gid)
                     .is_some_and(|g| g.members.len() == 1);
-            if self.leave_group_keeping_table(gid, peer, last) {
+            if self.leave_group_keeping_table(gid, peer, last, false) {
                 if let Some(tables) = private
                     && !self.group_ribs[&gid].owns_evpn_routes()
                 {
