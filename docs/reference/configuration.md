@@ -70,7 +70,9 @@ taplo check --schema file://$PWD/docs/reference/rustbgpd.schema.json /etc/rustbg
 
 Note that the schema checks structure, types, and enum values; semantic
 rules (ASN/hold-time ranges, cross-field requirements, name references)
-are still enforced by `rustbgpd --check`. Run both for full coverage.
+are still enforced by `rustbgpd --check`. Run both for full coverage. To
+check import policy against recorded routes before a member connects, see
+[offline import check](../how-to/offline-import-check.md).
 
 Every table in the schema rejects unknown keys, and a typo'd key is
 diagnosed with the file/line/column, the enclosing table, and the
@@ -108,7 +110,8 @@ secrets before reusing a dump as a config file.
 
 Once submitted to [SchemaStore](https://github.com/SchemaStore/schemastore),
 editors pick the schema up automatically with no `#:schema` directive.
-The catalog entry to add to `src/api/json/catalog.json` in a PR there:
+The catalog entry to add to `src/api/json/catalog.json` in the SchemaStore
+repository:
 
 ```json
 {

@@ -21,6 +21,14 @@ TLC checks the model. It does not run the Rust code. The recipe also checks that
 
 The first five are invariants. The last three are temporal properties. A replay takes effect for `ReadsFollowBarriers` when its admission wait starts, not when it is acknowledged: the session answers reads during that wait on purpose, because the wait changes nothing they report. A mutation or close takes effect when it completes.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `ReadsFollowBarriers`, `BarriersInOrder` | Our own documentation only: [ADR-0132](../../docs/adr/0132-operator-read-path.md). Command channels are in order, and only canceled reads are dropped |
+| `NothingAfterClose` | RFC 4271 §4.5: the connection is closed right after a NOTIFICATION |
+| `CloseEndsOwnedWork`, `OnlyCloseEndsOwnedWork`, `OutboundProgress`, `ControlProgress`, `WaitsEnd` | Internal consistency; no outside source |
+
 ## Bounds and fairness
 
 `Fifo.cfg` checks the invariants with three slots each for the command channel and the held queue, one writer slot and two slices per envelope. `Liveness.cfg` checks the temporal properties with two slots each and without `change`: a withdrawn `restart` leaves the queue exactly as a mutation does, and all seven callers need more heap. The real limits are eight commands in each queue. Seven callers send one command kind each. A caller has at most one command outstanding and may send again as soon as it settles, so reads, mutations and envelopes can arrive forever. There is no state constraint and no limit on trace length.
