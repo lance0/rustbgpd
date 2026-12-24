@@ -2137,6 +2137,7 @@ fn a_denial_heavy_per_client_best_batch_is_staged_in_bounded_parts() {
 }
 
 mod per_client_best_release;
+mod retirement;
 
 #[tokio::test(start_paused = true)]
 async fn delivery_serves_independent_reads_but_not_a_partial_advertised_batch() {

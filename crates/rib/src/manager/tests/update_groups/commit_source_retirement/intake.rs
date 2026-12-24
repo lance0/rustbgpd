@@ -417,7 +417,8 @@ async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fif
 }
 
 #[tokio::test]
-async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_resumes() {
+async fn an_unrelated_eor_starts_selection_release_beside_optional_retirement() {
+    use crate::manager::selection_deferral::UnicastReleases;
     use crate::manager::tests::ShutdownSignal;
     use crate::manager::tests::selection_deferral_dirty_rtbh::connect;
     use std::future::Future;
@@ -425,7 +426,8 @@ async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_re
     for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
         let waiter = Ipv4Addr::new(192, 0, 2, 83);
         let family = (Afi::Ipv4, Safi::Unicast);
-        let (mut manager, peers, _receivers) = rs_fixture(32, 8);
+        // Few enough clients that enrollment leaves room for a walk step.
+        let (mut manager, peers, _receivers) = rs_fixture(30, 8);
         let old = one_prefix_chain(0xFDE8_2101);
         let new = one_prefix_chain(0xFDE8_2102);
         complete_prestage(&mut manager, peers[0], &new);
@@ -454,6 +456,7 @@ async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_re
         assert!(manager.unicast_release_runnable());
         assert!(manager.transition_source_retiring().is_some());
         let before = group_work();
+        UnicastReleases::start_step_capture();
         let mut actor = Box::pin(manager.run_actor());
         assert!(
             actor
@@ -461,7 +464,9 @@ async fn an_unrelated_eor_starts_selection_release_before_optional_retirement_re
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
-        assert_eq!(work_since(&before, "optional_retirement_pages"), 0);
+        // The first turn takes a release step and retires one source page.
+        assert_eq!(UnicastReleases::take_step_capture().len(), 1);
+        assert_eq!(work_since(&before, "optional_retirement_pages"), 1);
         assert!(matches!(
             pending.try_recv(),
             Err(oneshot::error::TryRecvError::Empty)

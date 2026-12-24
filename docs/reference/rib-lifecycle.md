@@ -1630,6 +1630,12 @@ for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
 
+The release runs ahead of the preparation of an export policy change, so
+the preparation can time out after 5 seconds. The RIB then frees the
+discarded table, at most one page of 1,024 rows for each release step
+outside a delivery. The policy change that follows waits for that cleanup,
+not for the whole family to finish releasing.
+
 A grouped client that connects before the first awaited source can
 receive End-of-RIB for an empty table before the hold starts. Another
 client can connect while the release is running. The RIB keeps a sorted
