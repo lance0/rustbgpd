@@ -36,7 +36,7 @@ accept() {
     local log=$work/$1/log untaken
     run_tlc "$1" "$2" || { cat "$log"; echo "$1: failed" >&2; exit 1; }
     untaken=$(sed -En 's/^<([A-Z][A-Za-z]*) line .*>: [0-9]+:0$/\1/p' "$log" | sort -u)
-    if [[ -n $untaken ]] || ! grep -q '^<Load line .*>: [0-9]*:[1-9]' "$log"; then
+    if [[ -n $untaken ]] || ! grep -q '^<Crash line .*>: [0-9]*:[1-9]' "$log"; then
         echo "$1: never taken:" "${untaken:-no coverage reported}" >&2
         exit 1
     fi
@@ -86,6 +86,21 @@ start drop own-copy Kept
 start drop fallback-invalid Allowed "$pending_checks"
 start drop fallback-unclear Allowed "$pending_checks"
 start drop matching-keeps-accepted Allowed "$pending_checks"
+
+# The second model: the files, the FIB service and the interface that an undo
+# depends on. A run in the background keeps the model that it started with.
+model=formal/config-transaction/Resources
+module=Resources
+start accept resources ''
+start drop prior-keeps-policy UndoWorks
+start drop undo-reads-no-files UndoWorks
+start drop window-refuses-reload UndoWorks
+start drop fib-remembers-start UndoWorks
+start drop first-table-needs-start TablesServed
+start drop undo-plans-without-link UndoWorks
+start drop undo-applies-without-link UndoWorks
+start drop confirmed-checks-sources Explained
+start drop start-checks-sources Restored
 
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit "$failed"

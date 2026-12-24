@@ -139,6 +139,16 @@ async fn unknown_outcome_rpc<T>(
     rpc_with_timeout(name, mutation_budget(budget), future)
         .await
         .map_err(|status| {
+            // A late session Stop can time out after the disable committed.
+            if name == "DisableNeighbor"
+                && status.code() == tonic::Code::DeadlineExceeded
+                && status
+                    .metadata()
+                    .get("rustbgpd-neighbor-outcome")
+                    .is_some_and(|value| value == "disabled")
+            {
+                return status;
+            }
             let Some((code, cause)) = no_outcome(&status) else {
                 return status;
             };

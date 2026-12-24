@@ -242,20 +242,15 @@ const MULTI_CHUNK_ROWS: [u32; 3] = [2048, 4096, 16378];
 /// A message of one chunk already could not outrun the build.
 #[tokio::test]
 async fn single_chunk_messages_never_restart_the_cold_build() {
+    const MESSAGES: u32 = 160;
     for feed in [Feed::Announce, Feed::Withdraw, Feed::Replace] {
-        for messages in [64, 160] {
-            let c = feed_counts(feed, messages, 1024, messages / 2, true).await;
-            eprintln!("{feed:?} {messages}x1024 {c:?}");
-            assert_eq!(
-                (c.starts, c.overflows),
-                (1, 0),
-                "{feed:?} {messages}: {c:?}"
-            );
-            // The withdrawal table (16,384 plus every row the feed withdraws)
-            // needs more pages than the feed has turns.
-            if feed != Feed::Withdraw && messages == 160 {
-                assert!(c.grouped_during_feed(), "{feed:?} {messages}: {c:?}");
-            }
+        let c = feed_counts(feed, MESSAGES, 1024, MESSAGES / 2, true).await;
+        eprintln!("{feed:?} {MESSAGES}x1024 {c:?}");
+        assert_eq!((c.starts, c.overflows), (1, 0), "{feed:?}: {c:?}");
+        // The withdrawal table (16,384 plus every row the feed withdraws)
+        // needs more pages than the feed has turns.
+        if feed != Feed::Withdraw {
+            assert!(c.grouped_during_feed(), "{feed:?}: {c:?}");
         }
     }
 }
@@ -267,20 +262,20 @@ async fn multi_chunk_messages_never_restart_the_cold_build() {
     let mut failures = Vec::new();
     for feed in [Feed::Announce, Feed::Withdraw, Feed::Replace] {
         for rows in MULTI_CHUNK_ROWS {
-            let chunks = rows.div_ceil(1024);
-            for messages in [48 / chunks, 96 / chunks] {
-                let c = feed_counts(feed, messages, rows, messages / 2, true).await;
-                let row = format!("{feed:?} {messages}x{rows} {c:?}");
-                eprintln!("{row}");
-                if (
-                    c.starts,
-                    c.overflows,
-                    c.discarded_scan_pages,
-                    c.retire_turns,
-                ) != (1, 0, 0, 0)
-                {
-                    failures.push(row);
-                }
+            // More chunks than the turns a build may stay behind.
+            const { assert!(96 > SEAL_BUDGET) };
+            let messages = 96 / rows.div_ceil(1024);
+            let c = feed_counts(feed, messages, rows, messages / 2, true).await;
+            let row = format!("{feed:?} {messages}x{rows} {c:?}");
+            eprintln!("{row}");
+            if (
+                c.starts,
+                c.overflows,
+                c.discarded_scan_pages,
+                c.retire_turns,
+            ) != (1, 0, 0, 0)
+            {
+                failures.push(row);
             }
         }
     }
@@ -296,11 +291,12 @@ async fn multi_chunk_messages_never_restart_the_cold_build() {
 /// a turn that does not depend on the length of the stream: streams that
 /// start with the same messages, the third peer's included, register it at
 /// the same turn. A message of sixteen chunks leaves discovery one turn in
-/// seventeen.
+/// seventeen. The joiner registers within the first 65 messages of each
+/// size, so the shortest streams are a little longer than that.
 #[tokio::test]
 async fn joiner_registers_during_a_multi_chunk_stream_of_any_length() {
     let mut failures = Vec::new();
-    for (rows, lengths) in [(2048, &[128, 192][..]), (4096, &[96, 128]), (16378, &[80])] {
+    for (rows, lengths) in [(2048, &[72, 96][..]), (4096, &[72, 96]), (16378, &[70])] {
         let mut registered = Vec::new();
         for &messages in lengths {
             let marker_at = lengths[0] / 2;

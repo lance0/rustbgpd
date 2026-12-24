@@ -280,21 +280,9 @@ fn frame_path(digest: &mut Sha256, path: &Path) {
     frame(digest, &bytes);
 }
 
-#[cfg(unix)]
 pub(crate) fn lossless_path_bytes(path: &Path) -> (&'static [u8], Vec<u8>) {
     use std::os::unix::ffi::OsStrExt;
     (b"unix-os-bytes", path.as_os_str().as_bytes().to_vec())
-}
-
-#[cfg(windows)]
-pub(crate) fn lossless_path_bytes(path: &Path) -> (&'static [u8], Vec<u8>) {
-    use std::os::windows::ffi::OsStrExt;
-    let bytes = path
-        .as_os_str()
-        .encode_wide()
-        .flat_map(u16::to_be_bytes)
-        .collect();
-    (b"windows-wide-be", bytes)
 }
 
 pub(crate) struct AcceptedConfigSnapshot {
@@ -334,7 +322,29 @@ impl AcceptedConfigSnapshot {
         config_path: &Path,
         target: Option<rustbgpd_policy::datasets::SourceFileTarget>,
     ) -> Result<Arc<Self>, String> {
-        Self::load_retained_with_authority(content, config_path, |_| Ok(target), || {})
+        Self::load_retained_with_authority(
+            content,
+            config_path,
+            |_| Ok(target),
+            || {},
+            super::SourceRules::OnDisk,
+        )
+    }
+
+    /// [`Self::load_retained_with_target`] for an API answer: its errors quote
+    /// no file text.
+    pub(crate) fn load_retained_for_api(
+        content: &str,
+        config_path: &Path,
+        target: Option<rustbgpd_policy::datasets::SourceFileTarget>,
+    ) -> Result<Arc<Self>, String> {
+        Self::load_retained_with_authority(
+            content,
+            config_path,
+            |_| Ok(target),
+            || {},
+            super::SourceRules::Api(None),
+        )
     }
 
     /// Load a retained document that the caller writes to the
@@ -369,6 +379,7 @@ impl AcceptedConfigSnapshot {
                     .map_err(|_| "accepted config target authority unavailable".to_string())
             },
             after_capture,
+            super::SourceRules::OnDisk,
         )
     }
 
@@ -380,6 +391,7 @@ impl AcceptedConfigSnapshot {
         )
             -> Result<Option<rustbgpd_policy::datasets::SourceFileTarget>, String>,
         after_capture: impl FnOnce(),
+        sources: super::SourceRules<'_>,
     ) -> Result<Arc<Self>, String> {
         let config_path = absolute_config_path(config_path)?;
         let mut capture = SourceCapture::default();
@@ -392,7 +404,7 @@ impl AcceptedConfigSnapshot {
             Some(&mut capture),
             None,
             None,
-            super::SourceRules::OnDisk,
+            sources,
         )?;
         config.source_file_target = target(&config_path)?.map(|target| target.fork());
         config.file_path = Some(config_path);
@@ -431,7 +443,7 @@ impl AcceptedConfigSnapshot {
         Ok(Self::config_declares_external_sources(&config))
     }
 
-    fn config_declares_external_sources(config: &Config) -> bool {
+    pub(crate) fn config_declares_external_sources(config: &Config) -> bool {
         !config.policy.rpol_files.is_empty() || !config.policy.datasets.is_empty()
     }
 

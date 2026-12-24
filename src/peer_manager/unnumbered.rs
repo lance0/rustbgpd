@@ -1976,8 +1976,20 @@ impl PeerManager {
             .retire_bound_peer(name, key, "neighbor_reconfigured", false)
             .await
         {
+            let first = self.sessions_before_commit;
+            let undone = self.undoing_trial().is_some();
             let port = self.port_mut(name);
             port.settings = None;
+            // A session can start with the old settings even after an undo is
+            // committed. Under a restored `admin_down` its stop is owed no
+            // countdown. Once the binding is gone, its settings are unknown.
+            if undone
+                && settings.is_some_and(|settings| settings.1.is_some())
+                && let Some(latch) = port.held.as_mut().and_then(|held| held.latch.as_mut())
+                && latch.source_session_id >= first
+            {
+                latch.deadline = None;
+            }
             // The working address, even when discovery has meanwhile seen
             // another router's RA: a settings edit never moves the peer.
             if let Some(endpoint) = endpoint {
@@ -3453,8 +3465,9 @@ impl PeerManager {
         let settings = self.current_config.bind_time_settings(&neighbor);
         let port = self.port_mut(name);
         port.rib_peer = port.rib_peer.or(Some(rib_peer));
-        port.bound = Some(key);
+        port.bound = Some(key.clone());
         port.settings = settings;
+        self.end_trial_disable(&key);
         self.publish_bound_address(name, endpoint.address);
         Ok(BindPortOutcome::Bound)
     }

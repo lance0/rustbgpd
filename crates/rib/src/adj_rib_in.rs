@@ -1758,7 +1758,7 @@ impl AdjRibIn {
     }
 
     /// Mark all routes matching the given address family as stale
-    /// (RFC 4724 §4.2, without the RFC 8538 N bit).
+    /// (RFC 4724 §4.2, with neither LLGR nor the RFC 8538 N bit).
     /// Returns the prefixes of previously GR-stale routes removed at this
     /// reset. LLGR-stale routes keep their original per-family deadline.
     pub fn mark_stale(&mut self, family: (Afi, Safi)) -> Vec<Prefix> {
@@ -2097,6 +2097,47 @@ impl AdjRibIn {
         changed
     }
 
+    /// Whether End-of-RIB still has unicast routes of `family` to remove:
+    /// LLGR-stale ones, or with `gr` GR-stale ones. A locally tagged route is
+    /// LLGR-stale: whatever ends that state also removes the tag.
+    pub(crate) fn owes_end_of_rib(&self, family: (Afi, Safi), gr: bool) -> bool {
+        self.retained_family_len(family, true) != 0
+            || (gr && self.retained_family_len(family, false) != 0)
+    }
+
+    /// End-of-RIB for one unicast prefix: remove its LLGR-stale and, with
+    /// `gr`, GR-stale paths, and clear the local LLGR tag of the others.
+    /// Returns whether any path changed.
+    pub(crate) fn finish_prefix_stale(
+        &mut self,
+        prefix: &Prefix,
+        gr: bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        let Some(paths) = self.prefix_index.get(prefix) else {
+            return false;
+        };
+        let (mut stale, mut tagged) = (Vec::new(), Vec::new());
+        for (path_id, handle) in paths.iter() {
+            checkpoint();
+            let Some(route) = self.routes.get(handle) else {
+                continue;
+            };
+            let key = (*prefix, path_id);
+            if route.is_llgr_stale || (gr && route.is_stale) {
+                stale.push(key);
+            } else if self.llgr_stale_local_tags.contains_key(&key) {
+                tagged.push(key);
+            }
+        }
+        for key in &stale {
+            self.llgr_stale_local_tags.remove(key);
+            self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
+        }
+        self.clear_local_llgr_stale_community(&tagged, checkpoint);
+        !stale.is_empty() || !tagged.is_empty()
+    }
+
     /// Promote GR-stale routes to LLGR-stale for the given family (RFC 9494).
     ///
     /// - Routes with `NO_LLGR` community are removed (must not enter LLGR).
@@ -2381,8 +2422,9 @@ impl AdjRibIn {
 
     /// Mark all EVPN routes as stale if `family == (L2Vpn, Evpn)`.
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_evpn(&mut self, family: (Afi, Safi)) -> Vec<EvpnRouteKey> {
         self.mark_stale_evpn_with_checkpoint(family, false, &mut || {})
     }
@@ -2669,8 +2711,9 @@ impl AdjRibIn {
     /// Mark BGP-LS routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_bgpls(&mut self, family: (Afi, Safi)) -> Vec<BgpLsRouteKey> {
         self.mark_stale_bgpls_with_checkpoint(family, false, &mut || {})
     }
@@ -3027,8 +3070,9 @@ impl AdjRibIn {
     /// Mark VPN routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_vpn(&mut self, family: (Afi, Safi)) -> Vec<VpnRibRouteKey> {
         self.mark_stale_vpn_with_checkpoint(family, false, &mut || {})
     }
@@ -3378,8 +3422,9 @@ impl AdjRibIn {
     /// Mark labeled routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_labeled(&mut self, family: (Afi, Safi)) -> Vec<LabeledRibRouteKey> {
         self.mark_stale_labeled_with_checkpoint(family, false, &mut || {})
     }
@@ -3705,8 +3750,9 @@ impl AdjRibIn {
     /// Mark all RTC routes as stale if `family == (Ipv4, RtConstrain)`
     /// (RFC 4724 §4.2 helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_rtc(&mut self, family: (Afi, Safi)) -> Vec<RtcRibRouteKey> {
         self.mark_stale_rtc_with_checkpoint(family, false, &mut || {})
     }
@@ -3933,8 +3979,9 @@ impl AdjRibIn {
 
     /// Mark `FlowSpec` routes matching the given address family as stale.
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_flowspec(&mut self, family: (Afi, Safi)) -> Vec<FlowSpecKey> {
         self.mark_stale_flowspec_with_checkpoint(family, false, &mut || {})
     }
@@ -6075,6 +6122,33 @@ mod tests {
         }
     }
 
+    /// End `family` one prefix at a time, as the pages of a large End-of-RIB
+    /// do, and compare with `whole`, where it ended at once.
+    fn assert_pages_finish_alike(
+        mut paged: AdjRibIn,
+        whole: &AdjRibIn,
+        family: (Afi, Safi),
+        changed: &[Prefix],
+    ) {
+        let mut prefixes: Vec<_> = (paged.routes.iter())
+            .filter(|route| route_matches_family(route, family))
+            .map(|route| route.prefix)
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let mut finish = |prefix: &Prefix| paged.finish_prefix_stale(prefix, true, &mut || {});
+        let mut first = prefixes.clone();
+        first.retain(&mut finish);
+        assert_eq!(first, changed, "{family:?}");
+        assert!(!prefixes.iter().any(finish), "a second pass is a no-op");
+        let rows = |rib: &AdjRibIn| {
+            let mut rows: Vec<_> = rib.iter().map(|route| format!("{route:?}")).collect();
+            rows.sort();
+            (rows, rib.llgr_stale_local_tags.len())
+        };
+        assert_eq!(rows(&paged), rows(whole), "{family:?}");
+    }
+
     #[test]
     fn finish_gr_family_matches_separate_sweeps_and_clear() {
         let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
@@ -6168,6 +6242,8 @@ mod tests {
                 actual.finish_gr_family(family).is_empty(),
                 "second EoR is a no-op"
             );
+            actual_changed.dedup();
+            assert_pages_finish_alike(setup(), &actual, family, &actual_changed);
         }
     }
 

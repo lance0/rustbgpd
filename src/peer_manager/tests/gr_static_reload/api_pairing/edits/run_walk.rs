@@ -1546,6 +1546,47 @@ fn random_histories_leave_every_neighbor_as_documented() {
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
 }
 
+/// Three routes exceed both limits. Ten seconds into the stop the same
+/// interval leaves 30 seconds, even when the undo replaces the session.
+#[test]
+fn a_trial_stop_keeps_its_deadline() {
+    for name in ["a", PORT] {
+        let edit = |field, confirm| {
+            Step::Change(Change {
+                kind: Kind::Transaction,
+                edits: vec![(name, field)],
+                fails: None,
+                confirm,
+                busy: None,
+                during: None,
+                unsaved: Vec::new(),
+            })
+        };
+        for (end, operator) in [
+            (End::Confirm, None),
+            (End::Expire, None),
+            (End::Abort, None),
+            (End::Abort, Some(Event::Disable)),
+            (End::Abort, Some(Event::Enable)),
+        ] {
+            let mut steps = vec![
+                edit(Field::Restart(Some(40)), false),
+                edit(Field::Limit(Some(1)), true),
+            ];
+            if end == End::Expire {
+                steps.push(Step::Pass(CONFIRM - 10));
+            }
+            steps.push(Step::Event((name, Event::Connect(3))));
+            if end != End::Expire {
+                steps.push(Step::Pass(10));
+            }
+            steps.extend(operator.map(|event| Step::Event((name, event))));
+            steps.extend([Step::End(end, None), Step::Pass(29), Step::Pass(1)]);
+            assert_eq!(walk(&steps, true, SETTLE), Ok(()), "{steps:?}");
+        }
+    }
+}
+
 /// `admin_down` set and cleared again after an operator's disable enables the
 /// neighbor, but not one without an address.
 #[test]
@@ -1567,5 +1608,134 @@ fn an_operator_disable_outlasts_admin_down_only_without_an_address() {
         steps.extend([edit(name, true), edit(name, false)]);
         steps.extend(lost.then_some(Step::Event((name, Event::Find))));
         assert_eq!(walk(&steps, false, SETTLE), Ok(()), "{name}, lost {lost}");
+    }
+}
+
+/// A transaction clears `admin_down`, and its limit then stops the neighbor.
+/// Once confirmed, that stop keeps its countdown when a later transaction is
+/// aborted. Aborting the first one sets `admin_down` again.
+#[test]
+fn a_stop_after_cleared_admin_down_is_owed_its_restart() {
+    let change = |kind, edits, confirm| {
+        Step::Change(Change {
+            kind,
+            edits,
+            fails: None,
+            confirm,
+            busy: None,
+            during: None,
+            unsaved: Vec::new(),
+        })
+    };
+    for (name, lost) in [("a", false), (PORT, false), (PORT, true)] {
+        for operator in [None, Some(Event::Disable)] {
+            let down = [
+                Field::Limit(Some(1)),
+                Field::Restart(Some(40)),
+                Field::Down(true),
+            ];
+            let down = down.map(|field| (name, field)).to_vec();
+            let mut first = vec![change(Kind::Reload, down, false)];
+            first.extend(operator.map(|event| Step::Event((name, event))));
+            first.extend(lost.then_some(Step::Event((name, Event::Lose))));
+            let up = vec![(name, Field::Down(false))];
+            first.push(change(Kind::Transaction, up, true));
+            first.extend(lost.then_some(Step::Event((name, Event::Find))));
+            first.push(Step::Event((name, Event::Connect(3))));
+
+            let mut aborted = first.clone();
+            aborted.extend([Step::End(End::Abort, None), Step::Pass(41)]);
+            assert_eq!(walk(&aborted, true, SETTLE), Ok(()), "{aborted:?}");
+
+            // The first replaces the session, the second cancels the countdown.
+            for field in [Field::Hold(60_000), Field::Restart(None)] {
+                let mut later = first.clone();
+                later.extend([
+                    Step::End(End::Confirm, None),
+                    change(Kind::Transaction, vec![(name, field)], true),
+                    Step::End(End::Abort, None),
+                    Step::Pass(41),
+                ]);
+                assert_eq!(walk(&later, true, SETTLE), Ok(()), "{later:?}");
+            }
+        }
+    }
+}
+
+/// A static session adopts the restored limit before publication. A port
+/// keeps the trial limit until the new binding can be committed.
+async fn refused_abort_limit(name: &'static str) {
+    let mut walk = Box::pin(Walk::new(false, Arc::default(), SETTLE)).await;
+    let info = async |walk: &Walk| {
+        let (reply, infos) = oneshot::channel();
+        walk.daemon
+            .peers
+            .send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        let address = walk.key(name).address;
+        let infos = infos.await.unwrap();
+        infos
+            .into_iter()
+            .find(|i| i.address == address || (name == PORT && i.interface_only.is_some()))
+            .unwrap()
+    };
+    let limit = |i: &rustbgpd_api::peer_types::PeerInfo| {
+        i.inbound_prefix_limits
+            .iter()
+            .find(|r| r.family == "ipv4_unicast")
+            .map(|r| r.limit)
+    };
+    let raise = Change {
+        kind: Kind::Transaction,
+        edits: vec![(name, Field::Limit(Some(3)))],
+        fails: None,
+        confirm: true,
+        busy: None,
+        during: None,
+        unsaved: Vec::new(),
+    };
+    walk.change(&raise).await.unwrap();
+    assert_eq!(limit(&info(&walk).await), Some(3));
+    let request = proto::AbortConfigTransactionRequest {
+        confirm_id: "walk".to_owned(),
+    };
+    let abort = tokio::spawn(walk.daemon.controller.clone().abort(request));
+    let Some(ConfigEvent::ConfigTransactionCommitted {
+        ack: Some(ConfigPersistAck::Staged { staged, commit }),
+        ..
+    }) = walk.daemon.persist.recv().await
+    else {
+        panic!("a rollback stages the prior file");
+    };
+    let _ = staged.send(Ok(()));
+    let publish = commit.await.unwrap();
+    let staged_limit = limit(&info(&walk).await);
+    assert_eq!(staged_limit, Some(if name == PORT { 3 } else { 2 }));
+    if name != PORT {
+        walk.start((name, Event::Connect(3)));
+        loop {
+            if info(&walk).await.admin_down_reason == Some(AdminDownReason::MaxPrefixLatched) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    let _ = publish.send(ConfigPersistCommitOutcome::NotPublished("refused".into()));
+    abort.await.unwrap().unwrap_err();
+    let end = info(&walk).await;
+    assert_eq!(limit(&end), Some(3));
+    assert!(end.enabled, "{name}: {:?}", end.admin_down_reason);
+    walk.daemon.rib_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_abort_restores_the_limit_on_static_and_interface_neighbors() {
+    for name in ["a", PORT] {
+        let (done, ended) = std::sync::mpsc::channel::<()>();
+        // Keep the paused clock from advancing the confirmation timeout.
+        tokio::task::spawn_blocking(move || ended.recv_timeout(Duration::from_secs(40)));
+        Box::pin(refused_abort_limit(name)).await;
+        drop(done);
     }
 }

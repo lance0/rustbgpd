@@ -109,6 +109,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Start`, `Finish`, `Retry` in `Datasets` | `consistent` in `crates/policy/src/datasets.rs`; `CompiledChain::pin_datasets` and `PinnedFrame::pin_group` in `crates/policy/src/eval.rs` |
 | `LoadPrior`, `LoadCurrent` in `Datasets` | `DatasetHandle::pin_at` in `crates/policy/src/datasets.rs` |
 
+## What this model assumes about others
+
+| Assumption | Evidence |
+|---|---|
+| A replaced session starts with nothing of ours at the neighbor (`ReplacePeer`, `Reconnect`). | None. A neighbor that keeps stale routes over a graceful restart holds the old ones until End-of-RIB. |
+| A dataset evaluation sees loads and stores whole and in the order of the steps (`Datasets`). | None. No test explores weaker memory orderings. |
+
 ## Left out
 
 - Routes, policy verdicts and wire bytes. A mixed tuple or import pair is reported even when it would export the same routes or admit the same prefixes.
@@ -119,4 +126,6 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Individual policy walks within one export. The RIB takes one dataset snapshot across the active `advertise_policy` predicates and the export chain before it evaluates any of them. `Datasets` models the shared read, not the number or order of predicates. Condition observation remains separate.
 - Memory ordering. `Datasets` makes every load and store atomic and visible at once; it checks the order of the steps, not the fences in the code.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
+- A dynamic member that gives way to a static neighbor added at its address. The code holds and pins it like a replaced session, and an undone reload leaves the router to connect again.
+- `retain_pre_policy`, which does not change what a session accepts or exports. A reload turns it off after its last step that can fail.
 - Time, and progress under a RIB that never replies.

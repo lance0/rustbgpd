@@ -28,6 +28,7 @@ use tracing::{info, warn};
 
 use super::RibManager;
 use super::helpers::prefix_family;
+use super::initial_member_replay::PacedFallbackCause;
 use crate::update::{
     OutboundPrefixLimitConfig, OutboundPrefixLimitFamilyState, OutboundPrefixLimitPair,
     OutboundPrefixLimitViolation,
@@ -46,6 +47,10 @@ pub(in crate::manager) fn family_label(afi: Afi) -> &'static str {
 }
 
 /// One unicast family's admission state for a peer.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "accounting after removal, admission proof, blocking and a paged recheck have distinct lifetimes"
+)]
 #[derive(Debug, Default)]
 pub(in crate::manager) struct FamilyAdmission {
     /// Cap on distinct advertised prefixes; `None` is unlimited. While
@@ -60,6 +65,10 @@ pub(in crate::manager) struct FamilyAdmission {
     /// clears it; ordinary updates can free capacity but cannot prove that
     /// no previously withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
+    /// A raised limit is being rechecked by the private first table. Keep
+    /// the episode visible until the last page, unless a fresh denial has
+    /// already proved the new limit still blocks.
+    rechecking: bool,
     /// A first limit installed without the receiver's sent keys. Until a
     /// complete replay, a blocked replacement can hide an old advertisement.
     pub(in crate::manager) rebuilding: bool,
@@ -69,6 +78,15 @@ impl FamilyAdmission {
     /// The maximum the running configuration sets; `None` once removed.
     pub(in crate::manager) fn configured_limit(&self) -> Option<NonZeroU32> {
         self.limit.filter(|_| !self.removed)
+    }
+
+    /// Preserve an open episode across edits. A second raise during a
+    /// recheck needs no further rewind until a page actually blocks.
+    fn install_limit(&mut self, limit: Option<NonZeroU32>, over_limit: bool, rewind: bool) {
+        self.limit = limit.or(Some(NonZeroU32::MAX));
+        self.removed = limit.is_none();
+        self.blocking = limit.is_some() && (self.blocking || over_limit);
+        self.rechecking = self.blocking && !over_limit && (rewind || self.rechecking);
     }
 }
 
@@ -611,11 +629,14 @@ impl OutboundPrefixLimits {
             // ordinary batch either opens the episode (once) or notices that
             // capacity became available and schedules that resync.
             let transition = if blocked == 0 {
-                (family.blocking && family_verdict.post_usage < family_verdict.limit)
+                (family.blocking
+                    && !family.rechecking
+                    && family_verdict.post_usage < family_verdict.limit)
                     .then_some(false)
             } else {
                 let started = !family.blocking;
                 family.blocking = true;
+                family.rechecking = false;
                 started.then_some(true)
             };
             episodes.push((family_verdict.afi, blocked, transition));
@@ -1259,6 +1280,8 @@ impl RibManager {
     ///
     /// A complete resync also sent what a removed maximum withheld, so it ends
     /// that family's recovery: the recovery would send the table a second time.
+    /// One that went out in pages is complete too: it rewinds when a maximum
+    /// that withheld routes is removed ([`Self::install_outbound_limit`]).
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
         if replay.is_none()
             && !self.selection_resync_held(peer)
@@ -1299,6 +1322,39 @@ impl RibManager {
         self.refresh_outbound_limit_gauges(peer);
     }
 
+    /// The private scan covered this family even if another family is held.
+    /// If the scan filled a reinstalled cap, only a later withdrawal or
+    /// limit change can make room. Keep the blocking episode open until then.
+    pub(super) fn settle_first_table_limit(&mut self, peer: PeerId, afi: Afi) {
+        if self
+            .outbound_limit_control
+            .recovery
+            .get(&peer)
+            .is_none_or(|owed| !owed.contains(&afi))
+            || self.outbound_limit_recovery_gated(peer, afi)
+        {
+            return;
+        }
+        if let Some(family) = self
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .and_then(|limits| limits.family_mut(afi))
+            && std::mem::take(&mut family.rechecking)
+        {
+            family.blocking = false;
+            self.refresh_outbound_limit_gauges(peer);
+        }
+        if !self.outbound_blocking(peer, afi) {
+            self.complete_outbound_limit_recovery(peer, afi);
+            report_limit_recovered(peer, afi);
+        } else if self
+            .compare_outbound_usage(peer, afi)
+            .is_some_and(std::cmp::Ordering::is_ge)
+        {
+            self.complete_outbound_limit_recovery(peer, afi);
+        }
+    }
+
     /// Install this registration's effective limits before its initial feed
     /// is built, so a reconnect starts empty and admits up to the cap
     /// instead of flooding and then discovering it is over one.
@@ -1315,6 +1371,7 @@ impl RibManager {
                     .expect("LIMITED_FAMILIES are limited families");
                 family.limit = limit;
                 family.removed = false;
+                family.rechecking = false;
                 if limit.is_none() {
                     let readiness = self.replacement_readiness.clone();
                     let entry = self
@@ -1397,14 +1454,25 @@ impl RibManager {
 
     /// Whether a queued recovery can run now.
     ///
-    /// The recovery of a removed maximum ends the record of what the peer was
-    /// sent. While the peer's resync still owes the withdrawal of a prefix the
-    /// group no longer has, that record is the only trace of the prefix, so
-    /// the recovery waits. The resync commits the withdrawals and the whole
-    /// family, and ends the recovery itself ([`Self::settle_limit_inventory`]).
+    /// The recovery of a removed maximum waits for a resync that a tick will
+    /// run or that is in the middle of its pages. That resync sends the whole
+    /// family and ends the recovery itself ([`Self::settle_limit_inventory`]),
+    /// so a recovery ahead of it would send the table twice. A dirty peer that
+    /// only waits for the selection hold of another family has no such resync:
+    /// [`Self::dirty_unit_due`] is what the tick selects by.
+    ///
+    /// A recovery would also end the record of what the peer was sent. While
+    /// a resync still owes the withdrawal of a prefix the group no longer has,
+    /// that record is the only trace of the prefix, so the recovery waits
+    /// whether the resync is due or not.
     fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
-        let waits = self.outbound_limit_removed(peer, afi)
-            && self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast);
+        // A private first table also owns recovery. Keep the replay parked
+        // even if the maximum is set again before the next page.
+        let waits = self.loc_rib.first_table_open(peer)
+            || (self.outbound_limit_removed(peer, afi)
+                && ((self.dirty_peers.contains(&peer) && self.dirty_unit_due(peer))
+                    || self.is_initial_member_replay(peer)
+                    || self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast)));
         !waits && !self.outbound_limit_recovery_gated(peer, afi)
     }
 
@@ -1581,6 +1649,14 @@ impl RibManager {
             self.release_family_admission(peer, afi);
             self.refresh_outbound_limit_gauges(peer);
         }
+        // A resync can take over an interrupted paged recheck.
+        if let Some(family) = self
+            .outbound_prefix_limits
+            .get_mut(&peer)
+            .and_then(|limits| limits.family_mut(afi))
+        {
+            family.rechecking = false;
+        }
         let remove_peer = self
             .outbound_limit_control
             .recovery
@@ -1614,7 +1690,10 @@ impl RibManager {
         // A raise can leave a family above its limit. It has no headroom to
         // recover, and a replay would end the blocking episode. A withdrawal
         // that brings usage below the limit schedules another recovery.
-        if self.outbound_limit_exceeded(peer, afi) {
+        if self
+            .compare_outbound_usage(peer, afi)
+            .is_some_and(std::cmp::Ordering::is_gt)
+        {
             self.complete_outbound_limit_recovery(peer, afi);
             return true;
         }
@@ -1642,18 +1721,12 @@ impl RibManager {
         true
     }
 
-    /// Whether `afi`'s known usage is above its installed limit. Unknown
-    /// usage (`usize::MAX`) does not count.
-    fn outbound_limit_exceeded(&self, peer: PeerId, afi: Afi) -> bool {
-        let grouped = self.grouped_member_of(peer).is_some();
-        let usage = self.outbound_family_usage(peer, afi, grouped);
-        usage != usize::MAX
-            && self
-                .outbound_prefix_limits
-                .get(&peer)
-                .and_then(|limits| limits.family(afi))
-                .and_then(|family| family.limit)
-                .is_some_and(|limit| usage > limit.get() as usize)
+    /// Compare known usage with the installed limit. Unknown usage is
+    /// not proof that a recovery has no room.
+    fn compare_outbound_usage(&self, peer: PeerId, afi: Afi) -> Option<std::cmp::Ordering> {
+        let limit = self.outbound_prefix_limits.get(&peer)?.family(afi)?.limit?;
+        let usage = self.outbound_family_usage(peer, afi, self.grouped_member_of(peer).is_some());
+        (usage != usize::MAX).then(|| usage.cmp(&(limit.get() as usize)))
     }
 
     pub(in crate::manager) fn outbound_blocking(&self, peer: PeerId, afi: Afi) -> bool {
@@ -2089,13 +2162,21 @@ impl RibManager {
     /// defer this family's delivery even when the peer isn't marked dirty.
     fn outbound_limit_recovery_unneeded(&self, peer: PeerId, afi: Afi) -> bool {
         let family = (afi, Safi::Unicast);
-        !self.outbound_blocking(peer, afi)
-            && !self
+        if self.outbound_blocking(peer, afi)
+            || self
                 .outbound_limit_control
                 .recovery
                 .get(&peer)
                 .is_some_and(|owed| owed.contains(&afi))
-            && self.group_capture_fresh(peer)
+        {
+            return false;
+        }
+        // A private join accounts for every sent path in Adj-RIB-Out.
+        // Nothing behind the scan was withheld, even in a forced walk.
+        if self.loc_rib.first_table_open(peer) {
+            return true;
+        }
+        self.group_capture_fresh(peer)
             && !self.force_outbound_peers.contains(&peer)
             && !self.retain_initial_group_admitted(peer)
             && !self.pending_regroup_baseline.contains_key(&peer)
@@ -2142,6 +2223,8 @@ impl RibManager {
     ///
     /// A removal that owes a recovery keeps the accounting until the recovery
     /// commits: a member's group already holds the routes the limit withheld.
+    /// A replay whose earlier pages may lack such routes starts over, so that
+    /// its last page ends the recovery.
     fn install_outbound_limit(
         &mut self,
         peer: PeerId,
@@ -2157,6 +2240,7 @@ impl RibManager {
             return;
         }
         let previous = family.and_then(|family| family.limit);
+        let blocked = family.is_some_and(|family| family.blocking && !family.rechecking);
         self.advance_export_settings();
         let grouped = self.grouped_member_of(peer).is_some();
         let incomplete = self.private_unicast_admission_incomplete(peer);
@@ -2244,14 +2328,13 @@ impl RibManager {
                 false,
             );
         };
+        let rewind = blocked && opens_capacity && self.loc_rib.first_table_open(peer);
         let entry = self.outbound_prefix_limits.entry(peer).or_default();
         let Some(family) = entry.family_mut(afi) else {
             return;
         };
-        family.limit = limit.or(Some(NonZeroU32::MAX));
-        family.removed = limit.is_none();
+        family.install_limit(limit, over_limit, rewind);
         family.rebuilding |= rebuilding;
-        family.blocking = limit.is_some() && (family.blocking || over_limit);
         if let Some(materialized) = materialized {
             entry.replace_grouped_with_checkpoint(materialized, &mut checkpoint);
         }
@@ -2259,9 +2342,25 @@ impl RibManager {
             report_limit_recovered(peer, afi);
         } else if opens_capacity {
             self.schedule_outbound_limit_recovery(peer, afi);
+            if rewind || (blocked && limit.is_none()) {
+                self.rewind_blocked_table(peer);
+            }
         }
         if over_limit && let Some(limit) = limit {
             warn_late_session_over_limit(peer, afi, seeded, limit);
+        }
+    }
+
+    /// Earlier pages can lack routes only if a limit blocked since the
+    /// join. The recovery that could clear that latch waits for the pages.
+    fn rewind_blocked_table(&mut self, peer: PeerId) {
+        if self.is_initial_member_replay(peer) {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::PrefixLimit);
+        } else if self.loc_rib.first_table_open(peer)
+            && !self.resending_first_table(peer)
+            && !self.rewind_first_table(peer, PacedFallbackCause::PrefixLimit)
+        {
+            self.mark_outbound_dirty(peer);
         }
     }
 

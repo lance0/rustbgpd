@@ -327,6 +327,17 @@ impl RibManager {
         self.initial_member_replays.members.contains_key(&peer)
     }
 
+    /// Whether the close stopped `peer`'s resync. Its scan sends no repairs,
+    /// so a later change goes straight to the writer.
+    pub(super) fn resync_stopped(&self, peer: PeerId) -> bool {
+        self.outbound_closing
+            && self
+                .initial_member_replays
+                .members
+                .get(&peer)
+                .is_some_and(|job| job.resync)
+    }
+
     /// A rider evicted from its cohort can be reconciling without a dirty
     /// episode, even while it still owes the initial End-of-RIB.
     pub(super) fn is_member_reconcile(&self, peer: PeerId) -> bool {
@@ -924,6 +935,8 @@ impl RibManager {
             | Cause::ChangeOutsideScan
             | Cause::ReleaseFanout
             | Cause::SelectionRelease
+            // A removed outbound limit withheld rows from earlier pages.
+            | Cause::PrefixLimit
             | Cause::AlreadyDirty => true,
             // The paged reconcile resends only unicast. A rule admitted
             // since registration also needs fresh wire attributes on GSHUT.
@@ -931,7 +944,7 @@ impl RibManager {
                 !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
             }
             _ => false,
-        } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
+        } && (!dirty || self.resync_reconcile_refusal(peer, Live, None).is_ok());
         let mut cause = cause;
         if reconcilable
             && self
@@ -1078,10 +1091,12 @@ impl RibManager {
     /// table below the pacing threshold, a selection hold, an owed-row cap
     /// eviction (counted as `owed_row_cap`), a selection-held rebuild, or a
     /// replay that already counted the fallback that made the member dirty.
+    /// `destination` is the group a policy move is about to put `peer` in.
     fn resync_reconcile_refusal(
         &self,
         peer: PeerId,
         entry: ReconcileEntry,
+        destination: Option<usize>,
     ) -> Result<usize, Option<PacedFallbackCause>> {
         use PacedFallbackCause as Cause;
         let live = entry == ReconcileEntry::Live;
@@ -1138,6 +1153,12 @@ impl RibManager {
             return Err(None);
         }
         let cause = if !self.paced_session_shape(record)
+            // The session record can already have the policy of a move that
+            // has not run. The pages come from the group's table.
+            || self
+                .group_ribs
+                .get(&destination.unwrap_or(gid))
+                .is_some_and(|group| group.per_client_best && group.export_chain.is_some())
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1205,7 +1226,7 @@ impl RibManager {
         {
             return false;
         }
-        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) {
+        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean, None) {
             Ok(gid) => gid,
             Err(cause) => {
                 // A direct force bypasses the dirty tick's fallback accounting.
@@ -1278,7 +1299,7 @@ impl RibManager {
                 return Ok(());
             }
         }
-        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty)?;
+        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty, None)?;
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
@@ -1301,7 +1322,7 @@ impl RibManager {
         } else {
             ReconcileEntry::Dirty
         };
-        let Ok(source) = self.resync_reconcile_refusal(peer, entry) else {
+        let Ok(source) = self.resync_reconcile_refusal(peer, entry, Some(destination)) else {
             return false;
         };
         // Don't transfer an unfinished proof universe or another writer's
@@ -1500,8 +1521,15 @@ impl RibManager {
             self.abort_initial_member_replay(peer);
             return;
         }
-        // A late rewind or regroup can put a stopped resync back on the queue.
-        if self.outbound_closing && job.resync {
+        // A late rewind, regroup or dirty tick can put a stopped resync on the
+        // queue. It sends no page, but a dirty tick took over a change that the
+        // full writer missed: withdraw what the member lost, once there is room.
+        if self.resync_stopped(peer) {
+            if self.outbound_channel_full(peer) {
+                self.initial_member_replays.blocked.push_back(peer);
+            } else {
+                self.flush_reconcile_withdrawals(peer);
+            }
             return;
         }
         let gid = job.gid;
@@ -1645,6 +1673,7 @@ impl RibManager {
         {
             self.clear_grouped_member_synced(peer);
         }
+        self.settle_limit_inventory(peer, None);
         self.retire_completed_initial_group_admitted(peer);
         self.settle_free_eor(peer);
         true
@@ -1843,11 +1872,15 @@ impl RibManager {
             .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
         let rs_control = self.rs_control_context(peer);
         // Until R1 finishes, adding GSHUT can make even an unchanged
-        // slot too large. A GR helper can retain it across our Cease.
+        // slot too large, and a change that the member missed before R1
+        // began, or whose record a restart dropped, is known only to R1.
+        // After it, only a recorded change can be too large. A GR helper
+        // can retain any of them across our Cease.
+        let all = job.forced || (job.swept.is_none() && !job.sweep_done);
         let encoder = self
             .peer_export_encoders
             .get(&peer)
-            .filter(|_| job.forced)
+            .filter(|_| all || job.changes.unsent())
             .map(|e| e.snapshot());
         let mut withdraw = Vec::new();
         let mut prior = FastSet::default();
@@ -1869,7 +1902,7 @@ impl RibManager {
                 if held[usize::from(matches!(prefix, Prefix::V6(_)))] {
                     continue;
                 }
-                if encoder.is_none() {
+                if encoder.is_none() || !(all || job.changes.coalesced(&prefix)) {
                     if !group.member_retains(peer, &prefix, id, rs_control) {
                         remove(prefix, id);
                     }
@@ -1905,7 +1938,7 @@ impl RibManager {
             }
             let (results, _) = super::distribution::probe_exact_export_announcements(
                 peer,
-                encoder.as_deref().expect("only forced rows need probes"),
+                encoder.as_deref().expect("only probed rows are candidates"),
                 &candidates,
                 &mut || self.replacement_checkpoint(false),
             );

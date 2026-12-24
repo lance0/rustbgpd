@@ -3869,6 +3869,12 @@ impl ConfigDiff {
         }
     }
 
+    /// A running FIB reconciler takes `[[fib_tables]]` live, also if the last
+    /// table was deleted before.
+    pub fn normalize_running_fib(&mut self, reconciler_running: bool) {
+        self.fib_tables_requires_restart &= !reconciler_running;
+    }
+
     /// Changes that require a full daemon restart.
     pub fn has_restart_required_changes(&self) -> bool {
         self.global_changed
@@ -5434,6 +5440,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     candidate: &mut Config,
     external_inputs: ExternalInputsIdentity,
     running_cluster_id: Option<Ipv4Addr>,
+    fib_reconciler_running: bool,
 ) -> Option<ConfigDiff> {
     let live_posture = live.rfc8212_posture();
     let candidate_posture = candidate.rfc8212_posture();
@@ -5469,6 +5476,7 @@ pub(crate) fn materialize_rfc8212_transaction_candidate(
     // classifying: on a reflecting daemon, a client re-add is not a mode
     // change, and this helper must not reject the candidate for it.
     operational_diff.normalize_running_cluster_id(running_cluster_id);
+    operational_diff.normalize_running_fib(fib_reconciler_running);
     let mutation = classify_config_transaction_v1(&operational_diff);
     candidate.config_epoch = candidate_raw.0;
     candidate.global.ebgp_requires_policy = candidate_raw.1;

@@ -10,6 +10,11 @@ Run `just check-route-request` from the repository root. This optional local
 check needs Bash, Java and GNU coreutils. The [runner](../tlc.sh) checks the
 pinned TLA+ tools 1.7.4 jar before use. Set `TLA2TOOLS_JAR` to use a local copy.
 
+The rules come from RFC 5291 §6 (outbound filters), RFC 4684 §6 (Route Target
+membership), RFC 7313 §4 (refresh markers) and RFC 4724 §4 (End-of-RIB). The
+[RFC notes](../../docs/reference/rfc-notes.md#rfc-5291--rfc-5292--outbound-route-filtering-address-prefix-orf)
+explain the order of an outbound filter and End-of-RIB.
+
 ## What the receiver sees
 
 The [model](RouteRequest.tla) has two eligible keys and one that export
@@ -99,4 +104,6 @@ encoding into key sets. It separates data from a refused initial marker but
 not packets within one admitted operation. It covers Enhanced Route Refresh,
 not legacy marker variants. It omits collisions, retained inbound RTC paths,
 the restarting peer's RTC exemption, Add-Path, overlapping families and
-resource limits beyond writer refusal. It does not model time in seconds.
+resource limits beyond writer refusal. It also omits the wait for route
+sources that may still send routes, which has [its own model](../eor-wait/README.md).
+It does not model time in seconds.

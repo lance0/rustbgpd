@@ -72,6 +72,8 @@ pub(super) enum AfterDeparture {
     Rebind(crate::PeerEndpoint),
     /// The source's routes stay, stale.
     Retention,
+    /// The source is connected, and one family's stale routes ended.
+    EndOfRib(super::graceful_restart::EndOfRibSweep),
     Replacement,
     Failback,
 }
@@ -85,6 +87,7 @@ impl AfterDeparture {
             }
             Self::Rebind(endpoint) => manager.finish_rebind_peer(peer, endpoint),
             Self::Retention => manager.finish_paged_retention(peer),
+            Self::EndOfRib(sweep) => manager.finish_paged_end_of_rib(peer, sweep),
             Self::Replacement => {
                 manager.register_active_session(peer, ActiveSessionRegistration::PeerUp);
             }
@@ -1400,8 +1403,8 @@ impl RibManager {
         let _ = peer.rebind(endpoint);
     }
 
-    /// RFC 4724 §4.2: a peer whose OPEN carried a Graceful Restart
-    /// capability keeps our routes stale after a clean session end and
+    /// RFC 4724 §4.2: a peer with which we exchanged Graceful Restart
+    /// capabilities keeps our routes stale after a clean session end and
     /// drops them only at our End-of-RIB. Mark the peer for its next
     /// session's End-of-RIB, and record the exempt keys the ending session
     /// may hold, so the next session can withdraw deleted ones while a
@@ -2558,7 +2561,9 @@ impl RibManager {
                     );
                 };
                 if let Some(mut blocked) = otc_blocked {
-                    crate::adj_rib_out::release_hash_map(&mut blocked, &mut checkpoint);
+                    while blocked.pop_last().is_some() {
+                        checkpoint();
+                    }
                 }
                 if let Some(mut pending) = pending_otc_blocked {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);
@@ -2734,8 +2739,9 @@ impl RibManager {
         // retention is the exception to the reset. A named, still-registered
         // session that this one supersedes has ended, but its end may still
         // be queued behind this `PeerUp` and will be discarded, so the
-        // consecutive-restart mark is applied here: routes already stale are
-        // deleted, its routes become stale, and this session's End-of-RIB or
+        // consecutive-restart mark is applied here: routes already GR-stale
+        // are deleted unless their family has a Long-Lived Stale Time, its
+        // routes become stale, and this session's End-of-RIB or
         // the stale timer removes what it does not re-announce. Only an
         // unnamed collision during retention leaves the routes untouched.
         // Before teardown can forget the old sender, distinguish a new
@@ -2831,8 +2837,9 @@ impl RibManager {
                 private = self.clear_replaced_input(peer);
             } else if retires_registered {
                 // RFC 4724 §4.2 consecutive restart; the mark keeps
-                // LLGR-stale routes (RFC 9494 §4.2). Deduplicated: a family
-                // marked twice would be deleted.
+                // LLGR-stale routes, and GR-stale ones of families with LLGR
+                // (RFC 9494 §4.2). Deduplicated: a family marked twice would
+                // be deleted.
                 // The retired session's OPEN decides what is retained, as at
                 // its own end: a family it completed is absent from the EoR
                 // waiters, and one it no longer retains can still be there.
@@ -2883,10 +2890,16 @@ impl RibManager {
                 let refused = self
                     .needs_paged_retention(peer)
                     .then_some(PacedFallbackCause::IneligibleShape);
+                // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
+                let keep_gr_stale = llgr_config.kept_across_restarts(&retained);
                 let original_rows = self.with_selection_readiness(|manager| {
-                    // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
                     manager.mark_gr_retention_with_readiness(
-                        peer, &retained, &llgr_only, false, inherit, false,
+                        peer,
+                        &retained,
+                        &llgr_only,
+                        &keep_gr_stale,
+                        inherit,
+                        false,
                     )
                 });
                 self.settle_ended_session_retention(
@@ -3164,6 +3177,26 @@ impl RibManager {
         let sendable_families = record.sendable_families.clone();
         let negotiated_orf_recv = record.negotiated_orf_recv.clone();
         let gr_context = record.gr_context.clone();
+        // RFC 4724 §§3–4.2: our startup rosters cover the families we
+        // advertise in GR. A helper owes us its whole negotiated table,
+        // including families withheld from export to it. Its own GR tuples
+        // govern stale retention below, not completion of that table.
+        let eor_families = if gr_context.as_ref().is_some_and(|open| open.peer_gr_helper)
+            && (self.eor_sources.is_some()
+                || self
+                    .selection_deferral
+                    .as_ref()
+                    .is_some_and(super::selection_deferral::SelectionDeferral::may_hold))
+        {
+            record
+                .sendable_families
+                .iter()
+                .copied()
+                .chain(record.withheld_families.iter().map(|&(family, _)| family))
+                .collect()
+        } else {
+            HashSet::new()
+        };
         let is_ebgp = record.is_ebgp;
         let route_reflector_client = record.route_reflector_client;
         let local_role = record.local_role;
@@ -3456,9 +3489,7 @@ impl RibManager {
         let previously_deferred = self.deferred_selection_families();
         let transitions = match registration {
             ActiveSessionRegistration::PeerUp => {
-                if let Some(gr_context) = gr_context {
-                    let peer_gr_families: HashSet<_> =
-                        gr_context.peer_gr_families.iter().copied().collect();
+                if let Some(gr_context) = &gr_context {
                     self.selection_deferral
                         .as_mut()
                         .map_or_else(Vec::new, |selection| {
@@ -3466,7 +3497,7 @@ impl RibManager {
                                 peer,
                                 session_id,
                                 gr_context.peer_restart_state,
-                                &peer_gr_families,
+                                &eor_families,
                                 &self.metrics,
                             )
                         })
@@ -3483,14 +3514,12 @@ impl RibManager {
                 // enhanced-refresh-capable for any family, so its waiters
                 // stay `AwaitingSession` (timer-bound).
                 let waiting = gr_context.as_ref().and_then(|gr_context| {
-                    let peer_gr_families: HashSet<_> =
-                        gr_context.peer_gr_families.iter().copied().collect();
                     self.selection_deferral.as_mut().and_then(|selection| {
                         selection.await_collision_failback_refresh(
                             peer,
                             session_id,
                             gr_context.peer_restart_state,
-                            &peer_gr_families,
+                            &eor_families,
                             gr_context.peer_enhanced_refresh,
                             &self.metrics,
                         )
@@ -3514,10 +3543,14 @@ impl RibManager {
             "all ordinary selection waiters satisfied or excluded",
         );
         self.reselect_newly_deferred_local(&previously_deferred);
-        self.eor_source_up(
-            peer,
-            matches!(registration, ActiveSessionRegistration::CollisionFailback),
-        );
+        if let Some(open) = &gr_context {
+            self.eor_source_up(
+                peer,
+                open,
+                &eor_families,
+                matches!(registration, ActiveSessionRegistration::CollisionFailback),
+            );
+        }
 
         // LAN-475: the initial table dump is a full O(table) staged pass on
         // the single-threaded RIB actor. A mass reconnect (e.g. tens of

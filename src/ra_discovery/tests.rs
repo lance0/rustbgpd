@@ -679,7 +679,6 @@ fn ra_on_an_unstarted_interface_is_ignored() {
 
 /// Wait for a `BindingChanged` to `want`, recording every event in `seen`.
 /// A closed stream or the timeout is an error, never a silent pass.
-#[cfg(target_os = "linux")]
 async fn wait_for_binding(
     events: &mut super::DiscoveryEvents,
     seen: &mut Vec<DiscoveryEvent>,
@@ -701,7 +700,6 @@ async fn wait_for_binding(
     found.unwrap_or(Err("timed out"))
 }
 
-#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn binding_wait_fails_when_the_stream_closes_or_times_out() {
     let (tx, mut rx) = super::event_channel();
@@ -738,7 +736,6 @@ async fn binding_wait_fails_when_the_stream_closes_or_times_out() {
 /// Privileged: two network namespaces joined by a veth pair, one discovery
 /// actor in each. Run through
 /// `crates/evpn-linux/tests/docker/run-netns-tests.sh ra_discovery`.
-#[cfg(target_os = "linux")]
 mod netns {
     use std::net::Ipv6Addr;
     use std::process::Command;

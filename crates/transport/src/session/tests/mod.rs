@@ -2301,6 +2301,82 @@ async fn real_establishment_shares_fsm_arc_until_transport_finishes_teardown() {
     assert!(weak.upgrade().is_none());
 }
 
+/// The startup roster predates the OPENs. We might have disabled local GR
+/// since then, and an IPv4 socket leaves negotiated IPv6 receive-only.
+#[tokio::test]
+async fn startup_eor_wait_uses_both_opens_before_export_suppression() {
+    use rustbgpd_rib::{RibManager, SelectionDeferralConfig, SelectionDeferralWaiterConfig};
+
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    for (local_gr, helper_only) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (mut session, mut registration) = make_test_session_with_metrics_and_identity(
+            BgpMetrics::new(),
+            SessionIdentity::primary(7),
+        );
+        session.config.peer.graceful_restart = local_gr;
+        session.config.peer.families.push(v6);
+        session.fsm = Session::new(session.config.peer.clone());
+        let (client, _server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        let mut open = notification_gr_open(helper_only);
+        open.capabilities.push(Capability::MultiProtocol {
+            afi: v6.0,
+            safi: v6.1,
+        });
+        session.drive_fsm(Event::ManualStart).await;
+        session.drive_fsm(Event::OpenReceived(open)).await;
+        session.drive_fsm(Event::KeepaliveReceived).await;
+        assert_eq!(session.fsm.state(), SessionState::Established);
+
+        let peer = session.rib_peer();
+        let source = SelectionDeferralWaiterConfig {
+            peer: peer.into(),
+            families: vec![v4, v6],
+        };
+        // Even if our source is excluded, the other neighbor is missing.
+        // Its absence must not hold a marker toward a non-helper.
+        let missing = SelectionDeferralWaiterConfig {
+            peer: PeerId::from_addr("192.0.2.9".parse().unwrap()).into(),
+            families: vec![v4, v6],
+        };
+        let (_tx, rx) = mpsc::channel(1);
+        let (_query_tx, queries) = mpsc::channel(1);
+        let start = tokio::time::Instant::now();
+        let timeout = Duration::from_mins(1);
+        let mut rib = RibManager::new(rx, queries, None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout,
+                waiters: vec![source.clone()],
+            })
+            .with_eor_source_wait([source, missing], start, start + timeout);
+        while let Ok(update) = registration.try_recv() {
+            if let RibUpdate::SetPeerGracefulRestartContext {
+                peer_gr_families, ..
+            } = &update
+            {
+                // The peer never offered stale retention for IPv6.
+                let listed = (!helper_only).then_some(v4);
+                assert_eq!(peer_gr_families.as_slice(), listed.as_slice());
+            }
+            rib.bench_timed_update(update);
+        }
+        rib.bench_complete_deferred_registrations();
+        let (reply, mut state) = oneshot::channel();
+        rib.bench_timed_update(RibUpdate::QueryPeerOutboundState { peer, reply });
+        let rows = state.try_recv().unwrap().selection_deferral;
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.active, local_gr, "{row:?}, helper only: {helper_only}");
+        }
+        let sent: Vec<_> = std::iter::from_fn(|| session.outbound_rx.try_recv().ok())
+            .flat_map(|update| update.end_of_rib)
+            .collect();
+        assert_eq!(sent.contains(&v4), !local_gr);
+        assert_eq!(sent.contains(&v6), !local_gr);
+    }
+}
+
 #[tokio::test]
 async fn restart_context_carries_refresh_and_restart_time() {
     for basic in [false, true] {

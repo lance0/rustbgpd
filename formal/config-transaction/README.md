@@ -1,6 +1,6 @@
 # Config transaction model
 
-Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate.
+Run `just check-config-transaction` from the repository root to check the [transaction model](Transaction.tla). It asks one question: whatever fails during a config transaction, a commit-confirm, or the start that recovers from one, do the running configuration, the config file and the last answer to the client still agree? This is a local check, not a CI gate. The recipe also checks [a second, small model](#files-tables-and-interfaces) of the things outside the configuration that an undo depends on.
 
 Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 2 GiB heap and a 300-second timeout. The whole recipe takes a few minutes on a machine with eight free cores.
 
@@ -10,7 +10,7 @@ A configuration has two parts: one that can change at run time and one that only
 
 The process can be killed at any step, also during a start. Power can fail at any step too, and then each directory keeps some prefix of its unsynced renames and unlinks.
 
-When a reload accepts a waiting edit, the accepted file can differ from the running configuration in its restart part. A confirmed transaction checks whether that accepted file still validates against the files it names. The model gives the waiting edit one outcome per edit: valid, invalid for a reason that differs from the running configuration's error, invalid for the same reason as running, or a check that does not finish. A different error or an unfinished check lets the journal and a restore use the running configuration instead; matching errors keep the accepted document. The check's time limit and its one-at-a-time permit are part of the unfinished-check outcome; files named by a config are not modelled. The outcome is chosen by an `Edit` only while no transaction is in flight, and stays through the confirm window, so a second check whose outcome changes during that window is not modelled.
+When a reload accepts a waiting edit, the accepted file can differ from the running configuration in its restart part. A confirmed transaction checks whether that accepted file still validates against the files it names. The model gives the waiting edit one outcome per edit: valid, invalid for a reason that differs from the running configuration's error, invalid for the same reason as running, or a check that does not finish. A different error or an unfinished check lets the journal and a restore use the running configuration instead; matching errors keep the accepted document. The check's time limit and its one-at-a-time permit are part of the unfinished-check outcome; their contents are in the [second model](#files-tables-and-interfaces). The outcome is chosen by an `Edit` only while no transaction is in flight, and stays through the confirm window, so a second check whose outcome changes during that window is not modelled.
 
 | Invariant | Meaning |
 |---|---|
@@ -59,7 +59,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Apply` | `apply_with_context`, `apply_locked` |
 | `Set` | `apply_gnmi_set_with_context`; `apply_transaction_to_config` in `src/gnmi_set_bridge.rs` |
 | `Crud` | `run_config_bridge_accepted` in `src/reload.rs`; `persist` in `src/config_persister.rs` |
-| `Confirmed` | `apply_confirmed_locked`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
+| `Confirmed` | `apply_confirmed_locked`, `refuse_changed_sources`, `accepted_prior_snapshot`, `revertible_document`, `check_revertible` |
 | `Confirm` | `confirm_locked` |
 | `Abort`, `Timeout` | `abort_locked`, `auto_revert`, `rollback_pending_locked`, `revertible_document` |
 | `Reload`, `Adopt`, `AdoptUnclear` | the SIGHUP path in `src/reload.rs`; `replace_ack` in `src/config_persister.rs` |
@@ -72,10 +72,48 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `DropLocator`, `SyncDrop`, `DropUnclear` | `cleanup_uncommitted_authority` |
 | `Refuse`, `Done` | the answers of the functions above; `mark_pending_rollback_failed` |
 | `Exit` | `RuntimeConfigFenceReason`; the [settlement contract](../../docs/how-to/settlement-watchdog.md) |
-| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started |
+| `Boot`, `Restore`, `SyncRestore`, `Clear`, `SyncClear` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; boot restores the journaled prior, which `revertible_document` chose when the transaction started. Outside this model, boot keeps the file of an undo that chose another document, if the journal metadata holds its digest |
 | `Save`, `SyncSave` | `save_candidate_aside` in `src/confirm_journal/v3.rs` |
 | `Load` | `main` in `src/main.rs` |
 | `Edit`, `Crash` | the operator, the kernel; `Edit` also selects the validation outcome when `PendingChecks` is on |
+
+## Files, tables and interfaces
+
+[`Resources.tla`](Resources.tla) looks inside a configuration: a neighbor on an interface, a list of FIB tables, and the version of each policy and dataset file that was compiled into it. The configuration file and the journal hold only the names of those files. So the old contents come from memory in an abort or a timeout, and from the files of the day in a start. Files and the interface change at any step, also between the plan of an undo and its effect, and the process can be killed at any step.
+
+| Invariant | Meaning |
+|---|---|
+| `UndoWorks` | No file, table or interface makes an abort or a timeout fail. |
+| `Restored` | After an undo, or a start that ends the confirm window, the earlier neighbor, tables and file contents run again. |
+| `Explained` | Such a start is refused only if a file changed after the daemon accepted the confirmed transaction. |
+| `TablesServed` | If the running configuration has tables, the FIB service runs. |
+
+The state is finite, so this model has no limit on edits, transactions or restarts: 19,236 distinct states in about a second.
+
+| Rule removed | Violates |
+|---|---|
+| `prior-keeps-policy`: the undo has the compiled policies of the earlier configuration | `UndoWorks` |
+| `undo-reads-no-files`: it does not compile the files again | `UndoWorks` |
+| `window-refuses-reload`: a reload waits for the end of the window | `UndoWorks` |
+| `fib-remembers-start`: deleting the last table does not stop the FIB service | `UndoWorks` |
+| `first-table-needs-start`: without the service, the first table waits for a restart | `TablesServed` |
+| `undo-plans-without-link`, `undo-applies-without-link`: neither step of an undo needs the interface | `UndoWorks` |
+| `confirmed-checks-sources`: a confirmed change of only the tables needs the accepted files too | `Explained` |
+| `start-checks-sources`: a start that ends the window compares the files with the journal | `Restored` |
+
+The daemon has broken `prior-keeps-policy`, `fib-remembers-start`, `confirmed-checks-sources` and both interface rules in the past.
+
+The rules come from [commit-confirm](../../docs/reference/operations.md#config-diff-dry-run-reload), [FIB tables](../../docs/reference/configuration.md#fib_tables), and the paragraph on a missing interface under [neighbors](../../docs/reference/configuration.md#neighbors).
+
+| Model action | Implementation |
+|---|---|
+| `Apply`, `Check`, `PlanUndo` | `verified_external_inputs`, `finish_config_transaction_plan` in `src/peer_manager/reconcile.rs`; `classify_config_transaction_v1`, `ConfigDiff::normalize_running_fib` in `src/config/mod.rs` |
+| `Check` | `apply_confirmed_locked`, `accepted_prior_snapshot`, `refuse_changed_sources` |
+| `Commit`, `Undo` | `Config::resolve_transaction_neighbor` in `src/config/resolution.rs`; `resolve_static_neighbors`, `resolve_peer_session_reshape_targets`; `rollback_pending_locked` |
+| `Reload` | `reject_if_pending` |
+| `Start` | `boot_revert_check_io_with` in `src/confirm_journal/v3.rs`; `verify_retained_sources` in `src/config_history.rs`; `fib_reconciler_running` in `PeerManager` |
+
+Left out: refused changes (they have no effect here), edits of the configuration file itself, an edit that waits for a restart, files that exist but do not load, a file that a changed configuration adds or stops naming, dynamic and interface-only neighbors (an interface-only neighbor needs no interface to be configured), kernel routes, and when a waiting neighbor connects.
 
 ## Left out
 
@@ -84,8 +122,11 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - A reload that stops partway and keeps the parts it applied, and a `Set` that touches the part that waits for a restart. In both cases a `Set` can match the running configuration and still have to change the file. The model has no such request. The [reload model](../reload/README.md) covers a failed generation.
 - Filesystems that reorder changes within one directory. If the unlink of a candidate can become durable without the link that saved it, a second failure during a start can leave only the saved copy and no config file.
 - An editor that does not sync its file, an edit during a start, and an edit between the last check and the rename.
+- A change that arrives before the configured neighbors are registered. The API layer refuses it before anything is saved (`startup_refusal` in `crates/api/src/authz_runtime/layer.rs`).
+- What a rollback does with neighbors that a prefix limit stopped. See the [neighbor model](../neighbor-run-state/README.md#config-transactions).
 - A saved name that is already taken by another file. The start refuses it and changes nothing.
 - The raw prior and its metadata are one journal step. The code writes and syncs them in turn, and only the locator makes them count.
 - Changes that arrive together. One coordinator serializes transactions, targeted calls and reloads, and the model takes that as given.
 - History entries, a second daemon on the same file, and time. A timeout may happen at any moment while a transaction waits.
-- A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout, and the files named by a config apart from the four outcomes. The model keeps one outcome for a waiting edit until the next edit; boot has only the journal and does not check again.
+- A policy or dataset file that changed or disappeared since it was accepted. The [second model](#files-tables-and-interfaces) has these.
+- A validation outcome that changes between the check when a confirmed transaction starts and the check at abort or timeout, and in this first model the files named by a config apart from the four outcomes. The model keeps one outcome for a waiting edit until the next edit; boot has only the journal and does not check again.

@@ -244,8 +244,8 @@ impl ManagedPeerState {
 enum LinkLocalScopeAdmission {
     /// Require the configured interface to resolve now (reload, runtime API).
     Strict,
-    /// Allow a missing link-local interface at startup so the session defers
-    /// and follows the interface by name once it appears.
+    /// Allow a missing link-local interface (startup, undo) so the session
+    /// defers and follows the interface by name once it appears.
     DeferMissing,
 }
 
@@ -548,17 +548,24 @@ struct ReplacedMember {
 impl ReplacedMember {
     /// Apply it to the neighbor about to start as `config`. As on a neighbor
     /// that is up, a disable also ends the countdown that would enable it.
-    fn carry_to(&self, config: &mut PeerManagerNeighborConfig, enabled: &mut bool) {
+    fn carry_to(&self, config: &mut PeerManagerNeighborConfig) {
         config.restore_graceful_shutdown |= self.drained;
         if self.disabled {
-            *enabled = false;
-            if let Some(incidents) = &mut config.restore_deleted_incidents
-                && let Some(latch) = &mut incidents.max_prefix_latch
-            {
-                latch.deadline = None;
-                latch.restart_owed = false;
-            }
+            set_saved_admin(config, false);
         }
+    }
+}
+
+/// Apply the same incident rules to a saved deletion as to a live neighbor.
+fn set_saved_admin(config: &mut PeerManagerNeighborConfig, enabled: bool) {
+    config.restore_admin_enabled = Some(enabled);
+    if enabled {
+        config.restore_deleted_incidents = None;
+    } else if let Some(incidents) = &mut config.restore_deleted_incidents
+        && let Some(latch) = &mut incidents.max_prefix_latch
+    {
+        latch.deadline = None;
+        latch.restart_owed = false;
     }
 }
 
@@ -859,7 +866,7 @@ impl PeerManager {
     /// A replayed rollback prior (`replay`) only puts back the countdown state
     /// it `carried`, and only while the latch still has the generation the
     /// replacement it undoes left: an enable, a disable or a new incident in
-    /// between wins. Any other replacement cancels the old incident's
+    /// between wins. A forward replacement cancels the old incident's
     /// countdown, which the replacement must not inherit. So does a prior that
     /// carried none and restores the peer to disabled: the countdown is from
     /// an incident since then and would start the peer again. `replay` is the
@@ -900,7 +907,19 @@ impl PeerManager {
             .max_prefix_latches
             .get(peer)
             .and_then(|latch| latch.deadline.map(|deadline| (latch.generation, deadline)));
-        self.invalidate_max_prefix_restart(peer);
+        // Abort and expiry rebuild from configuration, not a replayed
+        // prior. Keep a running timer live even while the restore waits
+        // for its save. Still carry it in case that save fails.
+        let keep = armed.is_some()
+            && replay.is_none()
+            && self.undoing_trial().is_some()
+            && self.peers.get(peer).is_some_and(|restored| {
+                restored.admin_down.is_none()
+                    && restored.max_prefix_restart_seconds == previous.max_prefix_restart_seconds
+            });
+        if !keep {
+            self.invalidate_max_prefix_restart(peer);
+        }
         previous.restore_max_prefix_countdown = armed.and_then(|(generation, deadline)| {
             Some(Box::new(RestoreMaxPrefixCountdown {
                 generation,
@@ -1930,15 +1949,27 @@ impl PeerManager {
         // First of all: neither the member's latches nor its presence may
         // stand in for the static neighbor's own below.
         if let Some(member) = Box::pin(self.end_replaced_dynamic_member(&peer_key)).await {
-            member.carry_to(&mut config, &mut enabled);
+            // The member is gone even if this add fails. A retried abort
+            // starts from the saved deletion, not this attempt's config.
+            if let Some(prior) = self
+                .limit_trial
+                .as_mut()
+                .and_then(|trial| trial.deleted.get_mut(&peer_key))
+            {
+                member.carry_to(prior);
+            }
+            member.carry_to(&mut config);
+            enabled &= !member.disabled;
         }
         let (restored_latch, restored_crashes) =
             self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
         // only by `removed_peer_config`) was already admitted at startup and
-        // may still be awaiting a deferred link-local interface; forward
-        // reload/API additions stay strict.
-        let admission = if config.restore_admin_enabled.is_some() {
+        // may still be awaiting a deferred link-local interface. The undo of a
+        // transaction adds from configuration, which a start accepts too.
+        // Forward reload/API additions stay strict.
+        let admission = if config.restore_admin_enabled.is_some() || self.undoing_trial().is_some()
+        {
             LinkLocalScopeAdmission::DeferMissing
         } else {
             LinkLocalScopeAdmission::Strict
@@ -2209,14 +2240,16 @@ impl PeerManager {
         }
 
         // ADR-0067 step 4b — strict BFD: create/store the peer but withhold BGP
-        // establishment until BFD is Up. Non-strict (the default) starts now
-        // only when the peer is administratively enabled.
+        // establishment until BFD is Up. A failure also holds a non-strict
+        // replacement while the same BFD session is down.
         // The handle is spawned Idle either way; `start()` is what begins the
         // FSM, so withholding is simply not sending it yet. Strict BFD is
         // level-triggered: always pre-hold on add/enable, then release when the
         // BFD actor confirms the current permitted state through a resync ack
         // or a fresh transition.
-        let withhold = enabled && self.bfd_should_withhold(&peer_key);
+        let withhold = enabled
+            && (self.bfd_should_withhold(&peer_key)
+                || self.bfd_failure_holds_replacement(&peer_key));
         let handle = match self
             .provision_new_peer_session(
                 &peer_key,
@@ -2304,6 +2337,7 @@ impl PeerManager {
                 },
             ),
         );
+        self.end_trial_disable(&peer_key);
         self.retain_neighbor_counters(&peer_key);
         self.register_session(session_id, &peer_key);
         self.sync_owned_session_metrics(&peer_key).await;
@@ -2317,16 +2351,14 @@ impl PeerManager {
         self.refresh_rfc8212_policy_metrics(&peer_key);
 
         if enabled {
-            // ADR-0067 step 4: (re-)arm this peer's BFD session. Critically
-            // covers the delete→add reconfigure cycle — a re-added BFD peer
-            // must clear its disabled mark so the actor restarts the session.
+            // Publish the enabled state without restarting an unchanged BFD session.
             // During reload, publication waits for the generation's BFD commit.
             self.set_bfd_peer_disabled(address, false);
-            // For a strict peer, mark it pre-held so the first BFD Up releases
-            // the withhold via the normal up→start path.
             if withhold {
                 self.mark_bfd_withheld(address);
-                info!(peer = %address, "strict BFD — withholding BGP establishment until BFD is Up");
+                info!(peer = %address, "BFD — withholding BGP establishment until BFD permits it");
+            } else {
+                self.bfd_start_admitted(&peer_key);
             }
         } else {
             // A disabled re-add is a live config object only; keep BGP stopped
@@ -2499,22 +2531,22 @@ impl PeerManager {
             }
             *remaining -= 1;
         }
-        // An armed max-prefix countdown belongs to the old incident: the
-        // replacement must not inherit it. Cancel it only where the
-        // replacement took effect or its restore is uncertain; a failure with
-        // no effect or a full compensation leaves the countdown as it was. A
-        // replayed rollback prior (only those carry `restore_admin_enabled`)
-        // puts back the countdown its replacement canceled.
+        // Settle the countdown only once the replacement takes effect.
+        // A failure with no effect or a full compensation leaves it alone.
         let carried = config.restore_max_prefix_countdown.take();
-        if config.restore_admin_enabled.is_some()
-            && let Some(enabled) = self.staged_operator_admin.get(&peer)
-        {
-            config.restore_admin_enabled = Some(*enabled);
-        }
-        let replay = config.restore_admin_enabled;
         let managed =
             (self.peers.get(&peer)).ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let was_enabled = managed.enabled;
+        if config.restore_admin_enabled.is_some() {
+            if let Some(enabled) = self.staged_operator_admin.get(&peer) {
+                config.restore_admin_enabled = Some(*enabled);
+            } else if carried.is_some() && was_enabled && self.undoing_trial().is_some() {
+                // The timer kept live during a failed abort restarted the
+                // neighbor. Its prior captured the stop, not a disable.
+                config.restore_admin_enabled = Some(true);
+            }
+        }
+        let replay = config.restore_admin_enabled;
         let graceful_shutdown = managed.advertise_graceful_shutdown;
         let enabled = (self.config_admin_enable(managed, &config)).unwrap_or(was_enabled);
         // No config change drains a neighbor or ends its drain, so the live
@@ -3087,11 +3119,19 @@ impl PeerManager {
         managed.transport_config.local_ipv6_nexthop = config.local_ipv6_nexthop;
         managed.transport_config.remove_private_as = config.remove_private_as;
         managed.transport_config.retain_pre_policy = config.retain_pre_policy;
+        // An opt-in acts at the next link change, but undoing an opt-out must
+        // also catch one from the meantime.
+        let owes_link_check = config.restore_admin_enabled.is_some()
+            && config.fast_external_failover
+            && !managed.transport_config.fast_external_failover;
         managed.transport_config.fast_external_failover = config.fast_external_failover;
         managed
             .transport_config
             .link_state
             .set_enabled(config.fast_external_failover);
+        if owes_link_check {
+            self.owe_link_check(&peer);
+        }
         self.publish_peer_info_metric(&peer);
         info!(%peer, stop_pending, "hot-applied neighbor config change in place (no session rebuild)");
         Ok(stop_pending)
@@ -3625,8 +3665,14 @@ impl PeerManager {
                 )
                 .await?;
             }
-            self.add_peer_with_admin_state(previous, false, was_enabled)
-                .await?;
+            if let Err(error) = self
+                .add_peer_with_admin_state(previous, false, was_enabled)
+                .await
+            {
+                // Neither the replacement nor the previous peer came back.
+                self.set_bfd_peer_disabled(peer.address, true);
+                return Err(error);
+            }
             self.apply_reconfigured_peer_state(peer, graceful_shutdown)
                 .await
         }
@@ -4179,13 +4225,13 @@ impl PeerManager {
             next_config,
             mut removed_config,
             reap_metric_series,
-            purge_earlier_retention,
+            purge_earlier_retention: replacement,
         }: DeleteSettlement,
         shutdown: PeerShutdownOutcome,
         purged: bool,
     ) -> PeerManagerNeighborConfig {
         let address = peer.address;
-        if purge_earlier_retention && !purged {
+        if replacement && !purged {
             self.end_unreached_replacement_retention(&peer);
         }
         if reap_metric_series {
@@ -4231,8 +4277,12 @@ impl PeerManager {
             self.replace_current_config(next_config);
         }
 
-        // ADR-0067 step 4: drain the deleted peer's BFD session.
-        self.set_bfd_peer_disabled(address, true);
+        // A BGP replacement is not a BFD disable. The add publishes the
+        // resulting admin state; draining here would erase a failure hold
+        // and start a fresh BFD session even for a hold-time edit.
+        if !replacement {
+            self.set_bfd_peer_disabled(address, true);
+        }
 
         // Operator rule: reap per-peer runtime/state metrics for
         // *deleted* peers only — never on a session flap (the session
@@ -4593,13 +4643,14 @@ impl PeerManager {
                     && source == EnableSource::Rollback
                     && error.is_cancelled()
                 {
-                    return Ok(());
+                    return Ok(true);
                 }
             }
             match commands {
                 Some(commands) => (commands.send(PeerCommand::Start).await)
+                    .map(|()| false)
                     .map_err(|_| PeerCommandError::SessionExited),
-                None => Ok(()),
+                None => Ok(false),
             }
         };
         let started = self
@@ -4612,18 +4663,18 @@ impl PeerManager {
         if let Some(late) = self.peers.late_stop_mut(&peer) {
             *late = late_stop.filter(|stop| !stop.is_finished());
         }
-        match started {
-            Ok(()) => {}
+        let retracted = match started {
+            Ok(retracted) => retracted,
             // An interface-only neighbor's stopped peer has no task to
             // start: the session that replaces it, at a new binding or
             // from an inbound connection, takes the enabled state.
-            Err(PeerCommandError::SessionExited) if stopped => {}
+            Err(PeerCommandError::SessionExited) if stopped => false,
             Err(e) => {
                 return Err(PeerLifecycleError::Internal(format!(
                     "failed to start peer: {e}"
                 )));
             }
-        }
+        };
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
@@ -4642,12 +4693,19 @@ impl PeerManager {
             SessionLifecycleEventType::PeerEnabled,
             format!("peer {address} enabled"),
         );
+        if retracted {
+            // The session never stopped, so a stop from elsewhere is still
+            // owed. BFD keeps its own retry (`set_bfd_peer_disabled`).
+            self.owe_link_check(&peer);
+        }
         // Re-arm this peer's BFD session in the desired set.
         self.set_bfd_peer_disabled(address, false);
         if withhold {
             // The session can still be up, with the disable's `Stop` queued.
             self.recheck_bfd_permission(address);
-            info!(peer = %address, "strict BFD — withholding BGP until BFD Up (re-enable)");
+            info!(peer = %address, "BFD — withholding BGP until BFD permits it (re-enable)");
+        } else if !retracted {
+            self.bfd_start_admitted(&peer);
         }
         info!(peer = %address, "peer enabled");
         Ok(())
@@ -4678,12 +4736,9 @@ impl PeerManager {
         &mut self,
         peer: &PeerKey,
         reason: Option<bytes::Bytes>,
-        wait_for_room: bool,
+        operator: bool,
     ) -> Result<bool, PeerLifecycleError> {
         let address = peer.address;
-        // Invalidate before any await: an already-due automatic restart must
-        // never overtake an explicit operator disable.
-        self.invalidate_max_prefix_restart(peer);
         let pending = {
             let managed = self
                 .peers
@@ -4693,8 +4748,13 @@ impl PeerManager {
             managed.operator_disabled = true;
             managed.pending_inbound.take()
         };
+        // Only a live peer took the disable. Commit it before any await:
+        // neither a late Stop nor a closed queue undoes the operator's choice.
+        self.invalidate_max_prefix_restart(peer);
+        if operator {
+            self.note_operator_admin(peer.clone(), false);
+        }
         self.publish_peer_admin_enabled_metric(peer, false);
-        // Admin state has committed even if either session fails to stop.
         // A staged reload publishes the final overlay at commit or rollback.
         self.set_bfd_peer_disabled(address, true);
         if let Some(pending) = pending {
@@ -4715,7 +4775,7 @@ impl PeerManager {
             .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let commands = managed.handle().commands_sender();
         let mut stop = Box::pin(async move { commands.send(PeerCommand::Stop { reason }).await });
-        let sent = if wait_for_room {
+        let sent = if operator {
             self.await_session_sweep(tokio::time::timeout(
                 PEER_LIFECYCLE_COMMAND_TIMEOUT,
                 &mut stop,
@@ -4883,6 +4943,13 @@ impl PeerManager {
             Some(peer) => {
                 if !self.peers.contains_key(&peer) {
                     return Err(SetGshutError::PeerNotFound(peer));
+                }
+                if let Some(prior) = self
+                    .limit_trial
+                    .as_mut()
+                    .and_then(|trial| trial.deleted.get_mut(&peer))
+                {
+                    prior.restore_graceful_shutdown = enabled;
                 }
                 vec![peer]
             }

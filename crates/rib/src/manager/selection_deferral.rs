@@ -799,7 +799,7 @@ impl SelectionDeferral {
         peer: PeerId,
         session_id: u64,
         peer_restart_state: bool,
-        peer_gr_families: &HashSet<(Afi, Safi)>,
+        eor_families: &HashSet<(Afi, Safi)>,
         metrics: &BgpMetrics,
     ) -> Vec<SelectionDeferralTransition> {
         self.bind_interface(peer);
@@ -818,7 +818,7 @@ impl SelectionDeferral {
             }
             gate.armed = true;
             metrics.set_selection_deferral_active(afi_safi_label(family.0, family.1), true);
-            if peer_restart_state || !peer_gr_families.contains(&family) {
+            if peer_restart_state || !eor_families.contains(&family) {
                 gate.waiters
                     .insert(peer, WaiterState::Excluded { session_id });
             } else {
@@ -879,7 +879,7 @@ impl SelectionDeferral {
     /// state was re-armed by the active session's teardown may take this path.
     ///
     /// The refresh wait applies the same OPEN gating as `classify_session`:
-    /// a Restart-State or non-GR family is excluded, and a survivor that did
+    /// Restart State or no expected `EoR` excludes the family. A survivor that did
     /// not negotiate enhanced route refresh (RFC 7313) is excluded too — it
     /// will never produce the `BoRR`/`EoRR` pair, so `AwaitingRefresh` would
     /// convergence-hold the family for the entire deferral window. A family
@@ -896,7 +896,7 @@ impl SelectionDeferral {
         peer: PeerId,
         session_id: u64,
         peer_restart_state: bool,
-        peer_gr_families: &HashSet<(Afi, Safi)>,
+        eor_families: &HashSet<(Afi, Safi)>,
         peer_enhanced_refresh: bool,
         metrics: &BgpMetrics,
     ) -> Option<Vec<SelectionDeferralTransition>> {
@@ -919,7 +919,7 @@ impl SelectionDeferral {
             gate.armed = true;
             metrics.set_selection_deferral_active(afi_safi_label(family.0, family.1), true);
             let state = if peer_restart_state
-                || !peer_gr_families.contains(&family)
+                || !eor_families.contains(&family)
                 || !peer_enhanced_refresh
                 || !crate::route::requests_route_refresh(family)
             {

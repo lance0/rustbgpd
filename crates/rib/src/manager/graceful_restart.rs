@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 
-use rustbgpd_wire::{Afi, Prefix, Safi};
+use rustbgpd_wire::{Afi, Ipv4Prefix, Prefix, Safi};
 use tracing::info;
 
 use super::helpers::{LlgrPeerConfig, gauge_val, prefix_family};
@@ -71,30 +71,43 @@ impl RetentionSkip {
     }
 }
 
-/// The mark, promotion and re-selection a source's retained unicast routes
-/// still owe. The departure job owns them, and no message or timer of the
-/// source runs meanwhile, so only the job's pages change the source's table.
+/// The mark, promotion, End-of-RIB sweep and re-selection a source's retained
+/// unicast routes still owe. The departure job owns them, and no message or
+/// timer of the source runs meanwhile, so only the job's pages change the
+/// source's table.
 pub(super) struct RetentionPages {
     /// How a page marks its routes stale. None if they are already.
     mark: Option<RetentionMark>,
-    /// Prefixes the source left in a page: the mark deleted every path, or
-    /// `NO_LLGR` did. Sorted, because the cursor moves in prefix order.
+    /// Prefixes the source left in a page: the mark, `NO_LLGR` or End-of-RIB
+    /// deleted every path. Sorted, because the cursor moves in prefix order.
     left: Vec<Prefix>,
     /// The last prefix of the source's table that has had its page.
     after: Option<Prefix>,
     /// Families whose GR-stale routes enter the LLGR phase in their page.
     promote: Vec<(Afi, Safi)>,
+    /// Set for an End-of-RIB, whose pages do nothing else.
+    end_of_rib: Option<EndOfRibSweep>,
     /// Every prefix has had its page. The last one may still be publishing.
     pub(super) done: bool,
 }
 
 /// The mark of a restart: what happens to a route that is GR-stale already.
-#[derive(Clone, Copy)]
 pub(super) struct RetentionMark {
-    /// Keep it (RFC 8538 N bit). RFC 4724 §4.2 deletes it otherwise.
-    retain_gr_stale: bool,
+    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2). RFC 4724
+    /// §4.2 deletes it in the others.
+    keep_gr_stale: Vec<(Afi, Safi)>,
     /// File it under this supplier generation.
     inherit: Option<u32>,
+}
+
+/// The unicast family an End-of-RIB resolves. Its LLGR-stale routes end.
+#[derive(Clone, Copy)]
+pub(super) struct EndOfRibSweep {
+    pub(super) family: (Afi, Safi),
+    /// The GR phase: GR-stale routes end too.
+    pub(super) gr: bool,
+    /// The original LLST ran out first. The wait for End-of-RIB goes on.
+    pub(super) expiry: bool,
 }
 
 impl RetentionPages {
@@ -104,8 +117,25 @@ impl RetentionPages {
             left: Vec::new(),
             after: None,
             promote,
+            end_of_rib: None,
             done: false,
         }
+    }
+
+    /// `owed` is whether the family has any route to resolve.
+    pub(super) fn for_end_of_rib(sweep: EndOfRibSweep, owed: bool) -> Self {
+        // IPv4 prefixes sort first.
+        let last_ipv4 = Prefix::V4(Ipv4Prefix::new(std::net::Ipv4Addr::BROADCAST, 32));
+        Self {
+            after: (sweep.family.0 == Afi::Ipv6).then_some(last_ipv4),
+            end_of_rib: Some(sweep),
+            done: !owed,
+            ..Self::new(None, Vec::new())
+        }
+    }
+
+    pub(super) fn end_of_rib(&self) -> Option<EndOfRibSweep> {
+        self.end_of_rib
     }
 
     #[cfg(test)]
@@ -123,7 +153,7 @@ impl RetentionPages {
 }
 
 /// A peer's configured End-of-RIB wait and the upper bound on routes that
-/// have already survived a reset with the RFC 8538 N bit exchanged.
+/// have already survived a reset before End-of-RIB.
 #[derive(Default)]
 pub(super) struct GrStaleTimer {
     pub(super) seconds: u64,
@@ -496,13 +526,24 @@ impl RibManager {
             .then(|| self.paged_retention_refusal(peer, &retained))
             .flatten();
         let paged = large && refused.is_none();
+        let llgr_config = LlgrPeerConfig {
+            peer_llgr_capable,
+            peer_llgr_families,
+            local_llgr_stale_time: llgr_stale_time,
+            stale_routes_time,
+        };
+        let keep_gr_stale = if peer_notification_gr {
+            retained.clone()
+        } else {
+            llgr_config.kept_across_restarts(&retained)
+        };
 
         let original_rows = self.with_selection_readiness(|manager| {
             manager.mark_gr_retention_with_readiness(
                 peer,
                 &retained,
                 &llgr_only,
-                peer_notification_gr,
+                &keep_gr_stale,
                 inherit,
                 paged,
             )
@@ -520,12 +561,6 @@ impl RibManager {
         // paged entry's job is live by now, so it also frees these tables.
         self.clear_outbound_peer_state(peer);
 
-        let llgr_config = LlgrPeerConfig {
-            peer_llgr_capable,
-            peer_llgr_families,
-            local_llgr_stale_time: llgr_stale_time,
-            stale_routes_time,
-        };
         self.settle_ended_session_retention(
             peer,
             gr_families,
@@ -635,20 +670,20 @@ impl RibManager {
         peer: PeerId,
         retained: &[(Afi, Safi)],
         llgr_only: &[(Afi, Safi)],
-        retain_gr_stale: bool,
+        keep_gr_stale: &[(Afi, Safi)],
         inherit: Option<u32>,
         paged: bool,
     ) -> usize {
         const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
         // A second reset must not renew the End-of-RIB wait for previously
-        // stale routes (RFC 8538 §§4.1, 9). All GR families use the peer timer.
+        // stale routes (RFC 8538 §§4.1, 9), or a peer that keeps dropping would
+        // never reach the LLGR phase. All GR families use the peer timer.
         if let Some(timer) = self.gr_stale_timers.get_mut(&peer) {
-            timer.inherited_deadline = if retain_gr_stale
-                && self.ribs.get(&peer).is_some_and(|rib| {
-                    retained
-                        .iter()
-                        .any(|&family| rib.gr_stale_family_len(family) != 0)
-                }) {
+            timer.inherited_deadline = if self.ribs.get(&peer).is_some_and(|rib| {
+                keep_gr_stale
+                    .iter()
+                    .any(|&family| rib.gr_stale_family_len(family) != 0)
+            }) {
                 self.gr_stale_deadlines.get(&peer).copied()
             } else {
                 None
@@ -657,7 +692,7 @@ impl RibManager {
         if paged {
             self.stamp_received_write(peer);
             let mark = RetentionMark {
-                retain_gr_stale,
+                keep_gr_stale: keep_gr_stale.to_vec(),
                 inherit,
             };
             self.start_paged_retention(peer, Some(mark), llgr_only.to_vec());
@@ -701,9 +736,11 @@ impl RibManager {
         ];
 
         if let Some(rib) = self.ribs.get_mut(&peer) {
-            // Without N, withdraw keys already GR-stale at the preceding
-            // restart (RFC 4724 §4.2). LLGR keeps its own deadline in either case.
+            // Outside `keep_gr_stale`, withdraw keys already GR-stale at the
+            // preceding restart (RFC 4724 §4.2). LLGR-stale ones keep their
+            // own deadline in either case.
             for &family in retained {
+                let retain_gr_stale = keep_gr_stale.contains(&family);
                 extend_llgr_affected(
                     &mut affected,
                     rib.mark_stale_with_checkpoint(family, retain_gr_stale, inherit, &mut mark),
@@ -738,7 +775,11 @@ impl RibManager {
             if retained.contains(&EVPN) {
                 extend_llgr_affected(
                     &mut evpn_affected,
-                    rib.mark_stale_evpn_with_checkpoint(EVPN, retain_gr_stale, &mut mark),
+                    rib.mark_stale_evpn_with_checkpoint(
+                        EVPN,
+                        keep_gr_stale.contains(&EVPN),
+                        &mut mark,
+                    ),
                     &mut inventory,
                 );
             }
@@ -1100,8 +1141,9 @@ impl RibManager {
         })
     }
 
-    /// Take one page of whole prefixes, mark them stale, promote those that
-    /// enter the LLGR phase, and return the ones to re-select.
+    /// Take one page of whole prefixes, mark them stale and promote those that
+    /// enter the LLGR phase, or end those that End-of-RIB left stale, and
+    /// return the ones to re-select.
     pub(super) fn retention_page(
         &mut self,
         peer: PeerId,
@@ -1127,6 +1169,12 @@ impl RibManager {
         work.done = true;
         for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
             visit();
+            if work
+                .end_of_rib
+                .is_some_and(|sweep| sweep.family != prefix_family(&prefix))
+            {
+                break;
+            }
             if !fits(paths) {
                 work.done = false;
                 break;
@@ -1137,9 +1185,14 @@ impl RibManager {
         let mut skipped = false;
         for prefix in page {
             visit();
-            let deleted = work.mark.is_some_and(|mark| {
-                rib.mark_prefix_stale(&prefix, mark.retain_gr_stale, mark.inherit, visit)
-            });
+            let deleted = match (work.end_of_rib, &work.mark) {
+                (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, visit),
+                (None, Some(mark)) => {
+                    let keep = mark.keep_gr_stale.contains(&prefix_family(&prefix));
+                    rib.mark_prefix_stale(&prefix, keep, mark.inherit, visit)
+                }
+                (None, None) => false,
+            };
             let promoted = work.promote.contains(&prefix_family(&prefix))
                 && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
             if deleted || promoted {
@@ -1151,6 +1204,10 @@ impl RibManager {
                     work.left.push(prefix);
                 }
                 affected.insert(prefix);
+                continue;
+            }
+            if work.end_of_rib.is_some() {
+                // It came back, and its UPDATE re-selected it.
                 continue;
             }
             let mut paths = rib.iter_prefix(&prefix);
@@ -1168,6 +1225,9 @@ impl RibManager {
             } else {
                 affected.insert(prefix);
             }
+        }
+        if let Some(sweep) = work.end_of_rib {
+            work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr);
         }
         if skipped {
             // Distribution wakes the FIB for any other key. A stale route
@@ -1822,14 +1882,10 @@ impl RibManager {
         // retention stays bounded by the FIRST promotion's deadline.
         let now = tokio::time::Instant::now();
         for &(afi, safi) in &llgr_families {
-            let peer_family_stale = llgr_config
-                .peer_llgr_families
-                .iter()
-                .filter(|f| (f.afi, f.safi) == (afi, safi))
-                .map(|f| f.stale_time)
-                .min()
-                .unwrap_or(llgr_config.local_llgr_stale_time);
-            let effective = peer_family_stale.min(llgr_config.local_llgr_stale_time);
+            let local = llgr_config.local_llgr_stale_time;
+            let effective =
+                crate::update::peer_stale_time(&llgr_config.peer_llgr_families, (afi, safi))
+                    .map_or(local, |peer| peer.min(local));
             if !self.llgr_stale_deadlines.contains_key(&(peer, afi, safi)) {
                 self.llgr_stale_deadlines.insert(
                     (peer, afi, safi),
@@ -1900,9 +1956,62 @@ impl RibManager {
                 .filter(|(_, d)| *d <= due)
                 .map(|&((_, afi, safi), _)| (afi, safi))
                 .collect();
+            // A family left out here is still due when the pages are done.
+            if let Some(&family) =
+                (families.iter()).find(|f| self.pages_live_expiry(peer, **f) == Some(Ok(())))
+            {
+                self.start_paged_llgr_expiry(peer, family);
+                return;
+            }
             self.sweep_llgr_stale(peer, &families);
             self.prune_stale_suppliers(peer);
         }
+    }
+
+    /// Whether the End-of-RIB pages can end the stale routes of `family`, whose
+    /// LLST ran out while `peer` replays a large table, or why they cannot.
+    /// `None` when the family has nothing for them.
+    fn pages_live_expiry(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> Option<Result<(), PacedFallbackCause>> {
+        if family.1 != Safi::Unicast
+            || self.current_session_id(peer).is_none()
+            || !self.needs_paged_retention(peer)
+        {
+            return None;
+        }
+        let rib = self.ribs.get(&peer)?;
+        rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
+            .then(|| self.detached_input_refusal(rib).map_or(Ok(()), Err))
+    }
+
+    fn start_paged_llgr_expiry(&mut self, peer: PeerId, family: (Afi, Safi)) {
+        let page_topology = self.orr_page_topology.take();
+        self.advance_all_route_pages();
+        info!(%peer, ?family, "LLGR timer expired during replay — sweeping stale routes");
+        let sweep = EndOfRibSweep {
+            family,
+            gr: self.llst_ends_gr_stale(peer, family),
+            expiry: true,
+        };
+        self.retire_expired_llst(peer, &[family], self.current_session_id(peer));
+        self.with_selection_readiness(|manager| {
+            manager.retire_page_topology(page_topology);
+            manager.stamp_received_write(peer);
+            manager.start_paged_end_of_rib(peer, sweep);
+        });
+    }
+
+    /// Whether the end of `family`'s original LLST also ends GR-stale paths:
+    /// those an earlier session sent and dropped before End-of-RIB. RFC 9494
+    /// §4.2 removes every stale path, with the peer away or replaying. A
+    /// family that the selection timer synchronized first keeps them.
+    fn llst_ends_gr_stale(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.current_session_id(peer)
+            .or_else(|| self.retention_owner.get(&peer).copied())
+            .is_none_or(|session| !self.selection_timer_synchronized(peer, session, family))
     }
 
     /// Sweep LLGR-stale routes for the given families of a peer whose LLGR
@@ -1925,22 +2034,16 @@ impl RibManager {
             page_topology
         };
         info!(%peer, ?families, "LLGR timer expired — sweeping stale routes");
-        // A second reset before End-of-RIB marked the refreshed paths
-        // GR-stale. With no session left to finish replay, the original
-        // LLST ends that family's GR wait too. Otherwise the next GR
-        // timeout could promote those paths for another full LLST. A family
-        // that the selection timer synchronized first keeps its GR wait.
         let ended: Vec<_> = families
             .iter()
             .copied()
-            .filter(|&family| {
-                self.current_session_id(peer).is_none()
-                    && !self.retention_owner.get(&peer).is_some_and(|&retired| {
-                        self.selection_timer_synchronized(peer, retired, family)
-                    })
-            })
+            .filter(|&family| self.llst_ends_gr_stale(peer, family))
             .collect();
+        // With no session left to finish replay, the original LLST ends the
+        // family's GR wait too. Otherwise the next GR timeout could promote
+        // its paths for another full LLST.
         if !ended.is_empty()
+            && self.current_session_id(peer).is_none()
             && let Some(awaiting) = self.gr_peers.get_mut(&peer)
         {
             awaiting.retain(|family| !ended.contains(family));
@@ -1963,10 +2066,13 @@ impl RibManager {
             self.finish_llgr_expiry(peer, true);
             return;
         }
+        let cause = (families.iter())
+            .find_map(|&family| self.pages_live_expiry(peer, family)?.err())
+            .unwrap_or(PacedFallbackCause::IneligibleShape);
         self.with_selection_readiness(|manager| {
             manager.retire_page_topology(page_topology);
             let session = manager.current_session_id(peer);
-            manager.sweep_llgr_stale_with_readiness(peer, families, &ended, session);
+            manager.sweep_llgr_stale_with_readiness(peer, families, &ended, session, cause);
         });
 
         self.prune_exact_export_rejections();
@@ -1993,40 +2099,23 @@ impl RibManager {
             return;
         }
         self.with_selection_readiness(|manager| {
-            manager.sweep_llgr_stale_with_readiness(peer, &omitted, &[], None);
+            let cause = PacedFallbackCause::IneligibleShape;
+            manager.sweep_llgr_stale_with_readiness(peer, &omitted, &[], None, cause);
         });
         self.prune_exact_export_rejections();
         self.finish_llgr_expiry(peer, false);
         self.prune_stale_suppliers(peer);
     }
 
-    /// Purge, recompute, distribute and clean up under the changing-count
-    /// readiness owner. Families in `ended` lose their GR-stale paths too.
-    /// Only actual timer expiry can fence a replay before synchronization.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "family-scoped sweeps and recomputes across all seven route tables"
-    )]
-    fn sweep_llgr_stale_with_readiness(
+    /// Forget the LLST of `families`. If it ran out in the replay of
+    /// `expired_session`, that replay starts no other retention for them.
+    fn retire_expired_llst(
         &mut self,
         peer: PeerId,
         families: &[(Afi, Safi)],
-        ended: &[(Afi, Safi)],
         expired_session: Option<u64>,
     ) {
-        let peer_label = Self::owned_label(peer);
-        let readiness = self.replacement_readiness.clone();
-        let mut inventory = || {
-            super::replacement_readiness_checkpoint_at(&readiness, "llgr_expiry_inventory", false);
-        };
-        let mut purge =
-            || super::replacement_readiness_checkpoint_at(&readiness, "llgr_expiry_purge", false);
-        let mut cleanup =
-            || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
-        inventory();
-
         for &(afi, safi) in families {
-            inventory();
             if let Some(id) = expired_session
                 && !self.selection_timer_synchronized(peer, id, (afi, safi))
             {
@@ -2047,9 +2136,38 @@ impl RibManager {
                 awaiting.remove(&(afi, safi));
             }
         }
-        // A live or synchronized session keeps its refreshed paths. An
-        // interrupted replay loses both kinds of stale path, only in the
-        // expired families.
+    }
+
+    /// Purge, recompute, distribute and clean up under the changing-count
+    /// readiness owner. Families in `ended` lose their GR-stale paths too.
+    /// Only actual timer expiry can fence a replay before synchronization.
+    /// `cause` is counted if this removes a route.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "family-scoped sweeps and recomputes across all seven route tables"
+    )]
+    fn sweep_llgr_stale_with_readiness(
+        &mut self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+        ended: &[(Afi, Safi)],
+        expired_session: Option<u64>,
+        cause: PacedFallbackCause,
+    ) {
+        let peer_label = Self::owned_label(peer);
+        let readiness = self.replacement_readiness.clone();
+        let mut inventory = || {
+            super::replacement_readiness_checkpoint_at(&readiness, "llgr_expiry_inventory", false);
+        };
+        let mut purge =
+            || super::replacement_readiness_checkpoint_at(&readiness, "llgr_expiry_purge", false);
+        let mut cleanup =
+            || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
+        inventory();
+
+        self.retire_expired_llst(peer, families, expired_session);
+        // Paths the current session sent are not stale. An unfinished replay
+        // loses both kinds of stale path, only in the expired families.
         let sweeps = families.iter().flat_map(|&family| {
             std::iter::once((family, true))
                 .chain(ended.contains(&family).then_some((family, false)))
@@ -2196,11 +2314,7 @@ impl RibManager {
             self.recompute_rtc_keys(&rtc_affected);
         }
         if had_any {
-            self.note_paced_fallback(
-                PacedJob::SourceDeparture,
-                PacedFallbackCause::IneligibleShape,
-                peer,
-            );
+            self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
             self.gc_attr_intern_with_checkpoint(&mut cleanup);
         }
         if had_rtc_swept {
@@ -2221,7 +2335,7 @@ impl RibManager {
 
     /// Publish the retention state after promotion or expiry, releasing
     /// the peer once no retention phase remains.
-    fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
+    pub(super) fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
         // Terminal only when no family retains an LLGR deadline: other
         // families with longer stale times keep their retention (and the
         // peer's config, needed for a later re-promotion) alive.

@@ -125,38 +125,10 @@ fn apply(
 fn connect_waiter(manager: &mut RibManager) {
     let peer = peer_v4(WAITER);
     let session_id = u64::from(WAITER.octets()[3]);
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer,
-        session_id,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY, FAMILY_V6],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    // A blocking waiter with no sendable families: the hold arms, but this
-    // peer is not an admitted-projection capture candidate.
-    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
-    manager.handle_update(RibUpdate::PeerUp {
-        supersedes: None,
-        peer,
-        session_id,
-        peer_asn: 65_000,
-        peer_router_id: WAITER,
-        outbound_tx,
-        export_policy: None,
-        sendable_families: vec![],
-        is_ebgp: false,
-        route_reflector_client: false,
-        orr_vantage: None,
-        per_client_best: false,
-        interpret_rfc1997: true,
-        add_path_send_families: vec![],
-        negotiated_orf_recv: vec![],
-        negotiated_llgr_families: vec![],
-    });
+    // The waiter must not be an admitted-projection capture candidate.
+    for update in receive_only_waiter(peer, session_id, &[FAMILY, FAMILY_V6]) {
+        manager.handle_update(update);
+    }
 }
 
 fn seed_dual_stack_old(manager: &mut RibManager) -> ([Prefix; 4], [Prefix; 2]) {

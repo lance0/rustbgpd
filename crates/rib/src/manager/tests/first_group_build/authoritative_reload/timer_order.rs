@@ -136,8 +136,9 @@ async fn during_delivery(timer: ExpiryTimer) {
     );
     m.first_group_build_min_routes = usize::MAX;
     m.test_force_ungrouped = true;
-    classify(&mut m, peer, family);
-    register_test_peer(&mut m, peer, 1);
+    for update in receive_only_waiter(peer, 1, &[family]) {
+        m.handle_update(update);
+    }
     let mut out = join(&mut m, receiver(1), 1, &[family]);
     let _witness = arm(&mut m, timer, 1);
     let rows = (0..ROWS)

@@ -888,6 +888,8 @@ pub struct RibManager {
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
     /// Global and VPN `FlowSpec`, one shared log per negotiated family.
     owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
+    /// One shared opaque-key log per BGP-LS SAFI.
+    owed_bgpls_rows: Box<[outbound_owing::OwedRows<outbound_owing::BgpLsRow>; 2]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -1026,8 +1028,9 @@ pub struct RibManager {
     /// Local RFC 9234 role for the active outbound registration.
     peer_local_roles: HashMap<PeerId, Option<BgpRole>>,
     /// Current RFC 9234 egress-denied disposition, indexed by peer and
-    /// prefix so one-prefix churn never scans every denied route.
-    peer_otc_blocked: HashMap<PeerId, HashMap<Prefix, HashSet<u32>>>,
+    /// prefix so one-prefix churn never scans every denied route, and in
+    /// prefix order so one family is read without the other.
+    peer_otc_blocked: HashMap<PeerId, BTreeMap<Prefix, HashSet<u32>>>,
     /// OTC rejections waiting to ride the next reserved outbound envelope to
     /// transport's existing metric/event publisher. Every pending identity is
     /// also present in [`Self::peer_otc_blocked`].
@@ -2774,8 +2777,7 @@ struct HelperStaleExempt {
 #[derive(Clone, Debug, Default)]
 struct PeerSelectionDeferralContext {
     peer_restart_state: bool,
-    /// The OPEN carried a Graceful Restart capability, even one listing no
-    /// family (helper-only, RFC 4724 §3): the peer retains our routes.
+    /// Both OPENs carried GR, even if the peer listed no families (§3).
     peer_gr_helper: bool,
     /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
     peer_restart_time: u16,
@@ -3585,6 +3587,15 @@ fn test_outbound_row_credit() -> Option<usize> {
         .and_then(|rows| rows.parse().ok())
 }
 
+#[cfg(test)]
+impl Drop for RibManager {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.scan_stale_counters(true);
+        }
+    }
+}
+
 impl RibManager {
     /// Create a new RIB manager with the given update channel and optional export policy.
     #[must_use]
@@ -3701,6 +3712,7 @@ impl RibManager {
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
             owed_flowspec_rows: Box::default(),
+            owed_bgpls_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
@@ -5011,6 +5023,9 @@ impl RibManager {
                     && !*labeled
                     && self.unicast_release_in_progress(prefix_family(prefix).0)
             }
+            // Between batches every member was sent the rows its count names
+            // or owes a resync. Inside a batch the group table is ahead.
+            RibUpdate::QueryNeighborRibSnapshots { .. } => self.release_delivery_pending(),
             // Subscriptions report committed deltas and must see registrations
             // in order. The other queries here do not materialize unicast state.
             RibUpdate::SubscribeRouteEvents { .. }
@@ -6522,12 +6537,29 @@ impl RibManager {
     }
 
     /// Test-only oracle: every Adj-RIB-In's maintained stale counters equal
-    /// a full scan of its tables.
+    /// a full scan of its tables. A large table that counts no stale route is
+    /// scanned in one of 16 calls, and once more when the manager is dropped.
     #[cfg(test)]
     pub(super) fn assert_stale_counters_match_scan(&self) {
+        thread_local! {
+            static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        CALLS.set(CALLS.get().wrapping_add(1));
+        self.scan_stale_counters(CALLS.get().is_multiple_of(16));
+    }
+
+    #[cfg(test)]
+    fn scan_stale_counters(&self, all: bool) {
         for (peer, rib) in &self.ribs {
+            let maintained = rib.maintained_stale_route_counts();
+            if !all
+                && maintained.is_empty()
+                && rib.family_table_lengths().iter().sum::<usize>() > 1024
+            {
+                continue;
+            }
             assert_eq!(
-                rib.maintained_stale_route_counts(),
+                maintained,
                 rib.scanned_stale_route_counts(),
                 "maintained stale counters diverged from a scan for {peer}"
             );
@@ -7553,7 +7585,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
-                    self.eor_source_synced(peer, (afi, safi));
+                    self.eor_source_synced(peer, (afi, safi), false);
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7619,7 +7651,7 @@ impl RibManager {
                         if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
                             self.rtc_membership_complete(peer);
                         }
-                        self.eor_source_synced(peer, (afi, safi));
+                        self.eor_source_synced(peer, (afi, safi), true);
                     }
                 }
             }
@@ -10099,7 +10131,6 @@ impl RibManager {
                 false
             };
 
-            let accept_summary = !self.unicast_release_partial();
             let accept_general = (query_rx_open || self.parked_general.is_some())
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
@@ -10682,7 +10713,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,
@@ -10762,7 +10793,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,

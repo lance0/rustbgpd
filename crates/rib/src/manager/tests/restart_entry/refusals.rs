@@ -95,6 +95,9 @@ async fn departure_reads(
     set_quiet_unit_costs(None);
     let manager = driven.end.unwrap();
     assert_eq!(manager.loc_rib.len(), stay as usize);
+    let sent: HashSet<_> = (first.max(refused)..first + count)
+        .map(|row| Prefix::V4(prefix(row)))
+        .collect();
     for index in 0..clients {
         let left: BTreeSet<_> = manager.peer_unexportable[&peer_v4(client(index))]
             .iter()
@@ -109,9 +112,7 @@ async fn departure_reads(
         assert_eq!(left, kept, "client {index}");
         while let Ok(update) = out[index as usize].try_recv().map(delivered) {
             for (gone, _) in update.unicast_withdrawals() {
-                assert!(
-                    (first.max(refused)..first + count).any(|row| Prefix::V4(prefix(row)) == *gone)
-                );
+                assert!(sent.contains(gone), "{gone:?}");
             }
         }
     }
@@ -138,7 +139,9 @@ async fn a_departure_reads_a_bounded_part_of_the_refusals_in_each_turn() {
         } else {
             2 * PAGE
         };
-        for (clients, refused, count) in [(32, 300, 2048), (32, 4096, 4096)] {
+        // All refusals of the larger case together are more than any limit here.
+        const { assert!(32 * 2560 > QUIET_PAGE_RECEIVER_KEYS) };
+        for (clients, refused, count) in [(32, 300, 2048), (32, 2560, 2560)] {
             let peak = departure_reads(receives, grouped, stays, clients, refused, count).await;
             read.push((
                 receives, grouped, stays, clients, refused, count, peak, limit,

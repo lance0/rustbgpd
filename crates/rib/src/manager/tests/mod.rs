@@ -633,6 +633,33 @@ fn ipv4_sendable() -> Vec<(Afi, Safi)> {
     vec![(Afi::Ipv4, Safi::Unicast)]
 }
 
+/// A startup waiter that negotiates `families` but takes no exports. Keep
+/// it out of the receiver set without erasing its inbound tables.
+fn receive_only_waiter(peer: PeerId, session_id: u64, families: &[(Afi, Safi)]) -> [RibUpdate; 3] {
+    [
+        RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: families.to_vec(),
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        },
+        RibUpdate::SetPeerWithheldFamilies {
+            peer,
+            session_id,
+            families: families
+                .iter()
+                .map(|&family| (family, crate::update::ExactExportErrorCode::Encoding))
+                .collect(),
+        },
+        registering_peer_up(peer, session_id),
+    ]
+}
+
 /// A `PeerUp` that registers `session_id` for `peer` and exports nothing to
 /// it. The RIB refuses data and session markers from a peer with no registered
 /// session, so a test that sends them registers first, as
@@ -938,8 +965,9 @@ async fn collect_query_routes(tx: &mpsc::Sender<RibUpdate>, scope: RouteQuerySco
             filter: None,
             after,
             expected_version,
-            // Keep migrated callers exercising continuation/version fencing.
-            page_size: 2,
+            // Keep migrated callers exercising continuation/version fencing,
+            // with one short page so that large tables take few queries.
+            page_size: if routes.is_empty() { 2 } else { 1000 },
             reply,
         })
         .await
@@ -2140,6 +2168,7 @@ mod selection_deferral_recording;
 mod selection_deferral_rtc_join;
 mod selection_deferral_startup;
 mod selection_deferral_startup_gate_edges;
+mod selection_deferral_two_families;
 mod selection_release_drain;
 mod session_export_policy;
 mod slice_timing;
