@@ -223,11 +223,12 @@ impl Client {
             for key in update.unicast_withdrawals() {
                 let old = self.rows.remove(key);
                 // A held route stays until the release, unless we injected it.
-                // Outside a hold, a client that is sent its whole table again
-                // may get withdrawals of routes that it does not have.
+                // A client that was away may get a withdrawal of an injected
+                // route that it no longer has, and so may, outside a hold, a
+                // client that is sent its whole table again.
                 assert!(
                     !self.quiet_rows[slot_of(&key.0)]
-                        || old.is_some_and(|row| row.starts_with(&PeerId::LOCAL.to_string())),
+                        || old.is_none_or(|row| row.starts_with(&PeerId::LOCAL.to_string())),
                     "{context}: client {} got a withdrawal of {key:?} while its family is held",
                     self.n
                 );
