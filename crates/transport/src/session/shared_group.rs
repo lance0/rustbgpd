@@ -836,9 +836,12 @@ impl PeerSession {
                 afi,
                 safi,
                 replay_retained,
+                validation,
                 reply,
             } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                let answer =
+                    self.answer_route_refresh(afi, safi, replay_retained, validation.as_ref());
+                let _ = reply.send(answer);
                 None
             }
             crate::PeerCommand::ExplainImportPolicy {

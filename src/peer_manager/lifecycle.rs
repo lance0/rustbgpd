@@ -5240,6 +5240,7 @@ impl PeerManager {
             commands: managed.handle().commands_sender(),
             configured_families: managed.transport_config.peer.families.clone(),
             replay_retained: true,
+            validation: None,
             keeps_input: managed.transport_config.retain_pre_policy,
         })
     }
@@ -5252,6 +5253,9 @@ pub(super) struct SoftResetTarget {
     commands: tokio::sync::mpsc::Sender<PeerCommand>,
     configured_families: Vec<(Afi, Safi)>,
     replay_retained: bool,
+    /// The change of a validation table this is for, if the session was not
+    /// told of it.
+    pub(super) validation: Option<rustbgpd_transport::ValidationDelta>,
     /// With `retain_pre_policy` each family may be replayed from kept input,
     /// so a peer without Route Refresh can refuse one and accept the next.
     keeps_input: bool,
@@ -5283,6 +5287,7 @@ impl SoftResetTarget {
                 *afi,
                 *safi,
                 self.replay_retained,
+                self.validation.clone(),
                 deadline.map_or(PEER_LIFECYCLE_COMMAND_TIMEOUT, |end| {
                     end.saturating_duration_since(tokio::time::Instant::now())
                 }),

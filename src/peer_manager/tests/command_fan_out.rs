@@ -12,7 +12,7 @@ use rustbgpd_api::peer_types::{
     PeerManagerReadinessQuery, PeerReconcileEffect, ReconcileFailureKind,
 };
 use rustbgpd_rib::PeerId;
-use rustbgpd_transport::PeerCommand;
+use rustbgpd_transport::{PeerCommand, ValidationDelta};
 use std::collections::HashSet;
 
 const WEDGED: [IpAddr; 4] = [
@@ -715,9 +715,7 @@ async fn rtr_delta_revalidates_wedged_dependents_in_one_window() {
     let (mut mgr, readiness_tx) = validation_dependents();
     let (result, mgr) = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
         let result = mgr
-            .revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(
-                None,
-            ))
+            .revalidate_import_validation_dependents(ValidationDelta::Rpki(None))
             .await;
         (result, mgr)
     })
@@ -741,7 +739,7 @@ async fn rtr_delta_probes_wedged_dependents_in_one_window() {
     let (result, mgr) =
         one_readiness_serving_window(&readiness_tx, PEER_QUERY_TIMEOUT, async move {
             let result = mgr
-                .soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .soft_reset_import_validation_dependents(ValidationDelta::Rpki(None))
                 .await;
             (result, mgr)
         })

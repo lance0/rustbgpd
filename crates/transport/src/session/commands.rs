@@ -391,12 +391,14 @@ impl PeerSession {
     /// changes nothing an outbound encode or replay reads, so owned work
     /// answers it inline when it reaches the head of the held commands.
     /// `replay_retained` lets kept input that covers the family stand in for
-    /// the peer; the run loop replays it.
+    /// the peer; the run loop replays it. `validation` is what changed, if
+    /// this is the only word of it.
     pub(super) fn answer_route_refresh(
         &mut self,
         afi: Afi,
         safi: Safi,
         replay_retained: bool,
+        validation: Option<&crate::ValidationDelta>,
     ) -> Result<(), PeerCommandError> {
         if self.fsm.state() != SessionState::Established {
             return Err(PeerCommandError::NotEstablished);
@@ -426,7 +428,7 @@ impl PeerSession {
         self.send_route_refresh(afi, safi)
             .map_err(PeerCommandError::SendFailed)?;
         if safi == Safi::Unicast {
-            self.import_replay_left_to_peer(afi);
+            self.import_replay_left_to_peer(afi, validation);
         }
         Ok(())
     }
@@ -2224,9 +2226,12 @@ impl PeerSession {
                 afi,
                 safi,
                 replay_retained,
+                validation,
                 reply,
             } => {
-                let _ = reply.send(self.answer_route_refresh(afi, safi, replay_retained));
+                let answer =
+                    self.answer_route_refresh(afi, safi, replay_retained, validation.as_ref());
+                let _ = reply.send(answer);
                 ControlFlow::Continue(())
             }
             PeerCommand::RevalidateImport { delta, reply } => {

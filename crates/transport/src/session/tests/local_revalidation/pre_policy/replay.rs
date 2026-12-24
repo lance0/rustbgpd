@@ -42,9 +42,16 @@ impl Fixture {
     }
 
     /// Ask for one family's replay, as it does second.
-    pub(super) async fn replay(
+    pub(super) async fn replay(&mut self, family: (Afi, Safi)) -> Result<(), PeerCommandError> {
+        self.replay_for(family, None).await
+    }
+
+    /// The same for a table the session was not told of otherwise, as without
+    /// `local_revalidation`.
+    pub(super) async fn replay_for(
         &mut self,
         (afi, safi): (Afi, Safi),
+        validation: Option<ValidationDelta>,
     ) -> Result<(), PeerCommandError> {
         let (reply, answer) = oneshot::channel();
         let _ = self
@@ -53,6 +60,7 @@ impl Fixture {
                 afi,
                 safi,
                 replay_retained: true,
+                validation,
                 reply,
             })
             .await;
@@ -222,7 +230,9 @@ async fn incomplete_input_asks_the_peer_and_touches_no_route() {
 
     let mut f = retaining(|_| {}).await;
     f.announce(VALID).await;
-    f.session.answer_route_refresh(V4.0, V4.1, false).unwrap();
+    f.session
+        .answer_route_refresh(V4.0, V4.1, false, None)
+        .unwrap();
     assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
     assert!(!f.session.revalidation_pending());
 }

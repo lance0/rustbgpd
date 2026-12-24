@@ -1779,7 +1779,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         }
         Drive::ValidationRefresh => {
             manager
-                .soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
+                .soft_reset_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
                 .await
         }
         Drive::LocalRevalidation => {

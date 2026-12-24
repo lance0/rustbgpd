@@ -1015,6 +1015,8 @@ struct FakePeerCounters {
     collision_dump: AtomicU32,
     query_state: AtomicU32,
     route_refresh: AtomicU32,
+    /// Those of them that name the validation change they are for.
+    route_refresh_for_table: AtomicU32,
     activate_max_prefix_metrics: AtomicU32,
     shutdown: AtomicU32,
     stop: AtomicU32,
@@ -1245,8 +1247,13 @@ fn fake_peer_handle_with_route_refresh_reply(
                         notification_idle_failures: 0,
                     });
                 }
-                PeerCommand::SendRouteRefresh { reply, .. } => {
+                PeerCommand::SendRouteRefresh {
+                    validation, reply, ..
+                } => {
                     counters.route_refresh.fetch_add(1, Ordering::SeqCst);
+                    counters
+                        .route_refresh_for_table
+                        .fetch_add(u32::from(validation.is_some()), Ordering::SeqCst);
                     if reply_to_route_refresh {
                         let _ = reply.send(Ok(()));
                     } else {

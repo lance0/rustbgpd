@@ -59,7 +59,7 @@
 //!
 //! | Value | Means | Set | Cleared |
 //! |---|---|---|---|
-//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change sets its table. A request to the peer sets the datasets, but no table: the session is told of each new one | Marked `unasked` by a change that is not queued here, until the request for it |
+//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change sets its table. A request to the peer sets the datasets, and the table it is for. One for a policy or a dataset sets no table: the session is told of each new one | Marked `unasked` by a change that is not queued here, until the request for it |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
 //! | `inherited` | What was accepted when a policy change came with a lower limit; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
 //! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance, which stays while the count is over an accepted limit |
@@ -329,6 +329,20 @@ pub(super) struct ImportInputs {
     datasets: Vec<u64>,
     /// Another change came, and neither happened for it yet.
     unasked: bool,
+}
+
+impl ImportInputs {
+    /// The session was told of the table `delta` leads to. A newer one may be in
+    /// use already, and the change that is yet to come for it finds what this
+    /// one does not.
+    fn tell(&mut self, delta: &ValidationDelta, now: &Self) {
+        match delta {
+            ValidationDelta::Rpki(None) => self.vrps.clone_from(&now.vrps),
+            ValidationDelta::Rpki(Some((_, table))) => self.vrps.clone_from(table),
+            ValidationDelta::Aspa(None) => self.aspas.clone_from(&now.aspas),
+            ValidationDelta::Aspa(Some((_, table))) => self.aspas.clone_from(table),
+        }
+    }
 }
 
 impl PartialEq for ImportInputs {
@@ -1027,17 +1041,10 @@ impl ValidationRetention {
         queued
     }
 
-    /// The session was told of the table `delta` leads to. A newer one may be in
-    /// use already, and the change that is yet to come for it finds what this
-    /// one does not.
+    /// [`ImportInputs::tell`] for both families.
     fn judge_table(&mut self, delta: &ValidationDelta, now: &ImportInputs) {
         for judged in self.judged.iter_mut().flatten() {
-            match delta {
-                ValidationDelta::Rpki(None) => judged.vrps.clone_from(&now.vrps),
-                ValidationDelta::Rpki(Some((_, table))) => judged.vrps.clone_from(table),
-                ValidationDelta::Aspa(None) => judged.aspas.clone_from(&now.aspas),
-                ValidationDelta::Aspa(Some((_, table))) => judged.aspas.clone_from(table),
-            }
+            judged.tell(delta, now);
         }
     }
 
@@ -1625,17 +1632,25 @@ impl PeerSession {
         }
     }
 
-    /// The peer was asked for the family, for a policy or a dataset. That does
+    /// The peer was asked for the family. For a policy or a dataset, that does
     /// not stand for a table: the session may have yet to be told of the one in
-    /// use. A policy that starts to read a table finds the kept routes not
-    /// evaluated with it, once. Under `shutdown`, a path over the path limit is
-    /// still evaluated here, or an outdated result would close the session.
-    pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
+    /// use. For a table, it stands for the one `validation` leads to. A policy
+    /// that starts to read a table finds the kept routes not evaluated with it,
+    /// once. Under `shutdown`, a path over the path limit is still evaluated
+    /// here, or an outdated result would close the session.
+    pub(super) fn import_replay_left_to_peer(
+        &mut self,
+        afi: Afi,
+        validation: Option<&ValidationDelta>,
+    ) {
         let shutdown = self.config.max_prefix_action == MaxPrefixAction::Shutdown;
         let mut inputs = self.import_inputs();
         if let Some(store) = self.validation_retention.as_mut()
             && let Some(judged) = &mut store.judged[family_index(afi)]
         {
+            if let Some(delta) = validation {
+                judged.tell(delta, &inputs);
+            }
             // One without an address is not there, or not read.
             if !inputs.vrps.ptr_eq(&Weak::new()) {
                 inputs.vrps.clone_from(&judged.vrps);

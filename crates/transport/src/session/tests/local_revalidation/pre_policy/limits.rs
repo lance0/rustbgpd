@@ -1964,7 +1964,9 @@ async fn an_operator_refresh_takes_over_policy_replay_only_when_it_begins() {
         f.install(deny(&[v4(ONE)])).await.unwrap();
         f.replay(V4).await.unwrap();
         f.replay(V6).await.unwrap();
-        f.session.answer_route_refresh(V4.0, V4.1, false).unwrap();
+        f.session
+            .answer_route_refresh(V4.0, V4.1, false, None)
+            .unwrap();
         assert_eq!(f.next_refresh_request().await, Some(V4.0));
         assert!(owed(&f.session));
         if begin {
@@ -3378,8 +3380,15 @@ impl World {
     }
 
     /// What the peer manager does for a change the session does not answer
-    /// itself. The run loop may take turns between two requests.
-    async fn replay_all(&mut self, data: bool, med: u32, context: &str) {
+    /// itself. The run loop may take turns between two requests. They name a
+    /// `table` the session was not told of.
+    async fn replay_all(
+        &mut self,
+        data: bool,
+        table: Option<&ValidationDelta>,
+        med: u32,
+        context: &str,
+    ) {
         for (family, name) in self.negotiated().into_iter().enumerate() {
             self.meanwhile(med, context).await;
             if !self.up() {
@@ -3398,7 +3407,7 @@ impl World {
                             .validation_retention
                             .as_ref()
                             .is_some_and(|store| store.gap(name.0).is_none()));
-            let answer = self.f.replay(name).await;
+            let answer = self.f.replay_for(name, table.cloned()).await;
             if covered {
                 answer.unwrap();
             } else {
@@ -3512,7 +3521,7 @@ impl World {
         if tables == 1 {
             deltas = self.use_new_tables();
         }
-        self.replay_all(false, step, context).await;
+        self.replay_all(false, None, step, context).await;
         self.untold = false;
         self.tell(deltas, step, context).await;
     }
@@ -3616,7 +3625,8 @@ impl World {
                     "{context}: nobody can re-evaluate {delta:?}"
                 );
                 self.told = self.f.validation.borrow().clone();
-                self.replay_all(true, med, context).await;
+                let table = self.restarted.then_some(&delta);
+                self.replay_all(true, table, med, context).await;
             }
         }
         self.told = self.f.validation.borrow().clone();
@@ -4563,4 +4573,91 @@ async fn an_overflow_ahead_of_a_waiting_path_does_not_close_the_session() {
             }
         }
     }
+}
+
+/// Without `local_revalidation` the session hears of a new table only by the
+/// request for its routes. The peer answers that while a refresh is open, or
+/// after a graceful restart. Then a route over the limit gets no allowance.
+#[tokio::test]
+async fn a_table_the_peer_was_only_asked_about_does_not_let_a_leak_in() {
+    let mut leaked = Vec::new();
+    for (local_revalidation, restarted) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let mut f = at_one_prefix(local_revalidation, restarted).await;
+        let table = vrps(covering(&[THREE]));
+        let delta = leading_to(&table, changed_vrps(covering(&[THREE])));
+        f.validation.send_replace(table);
+        if local_revalidation {
+            f.session.revalidate_import(&delta);
+        }
+        let only = (!local_revalidation).then_some(delta);
+        f.replay_for(V4, only).await.unwrap();
+        f.announce(ONE).await;
+        if !restarted {
+            f.session.end_refresh_accounting(V4.0, V4.1);
+            f.refresh_v4(&[ONE]).await;
+        }
+        f.drain().await;
+        f.survives(1, "within the limit");
+        f.rib_routes();
+        f.announce(TWO).await;
+        if !f.rib_routes().0.is_empty() {
+            leaked.push((local_revalidation, restarted));
+        }
+    }
+    assert_eq!(leaked, [], "(local_revalidation, restarted)");
+}
+
+/// The request is for one table, and a newer one is in use already. The first
+/// route is Invalid now, but has yet to be evaluated with it.
+#[tokio::test]
+async fn a_request_for_a_table_does_not_stand_for_a_newer_one() {
+    for restarted in [false, true] {
+        let mut f = at_one_prefix(false, restarted).await;
+        let asked = vrps(covering(&[THREE]));
+        let delta = leading_to(&asked, changed_vrps(covering(&[THREE])));
+        let newer = vrps(covering(&[ONE, THREE]));
+        f.validation.send_replace(newer.clone());
+        f.replay_for(V4, Some(delta)).await.unwrap();
+        f.announce(TWO).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        f.drain().await;
+        f.survives(1, "the newer table refuses the first route");
+        assert_eq!(f.retained(TWO), Some(true), "restarted {restarted}");
+    }
+}
+
+/// One route is accepted, and no other fits. The peer is asked for a change of
+/// data: a refresh is open, or it came back by graceful restart and owes the
+/// routes for a new policy.
+async fn at_one_prefix(local_revalidation: bool, restarted: bool) -> Fixture {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.local_revalidation = local_revalidation;
+        config.retain_pre_policy = true;
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+        config.peer.graceful_restart = restarted;
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    if !restarted {
+        f.announce(ONE).await;
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        return f;
+    }
+    let negotiated = Arc::make_mut(f.session.negotiated.as_mut().unwrap());
+    negotiated.peer_restart_state = true;
+    negotiated.peer_gr_families = [V4, V6]
+        .map(|(afi, safi)| rustbgpd_wire::GracefulRestartFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+        })
+        .to_vec();
+    assert!(f.session.rib_may_retain(V4));
+    f.announce(ONE).await;
+    f.install(invalid_or([223, 9, 9, 0])).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f
 }

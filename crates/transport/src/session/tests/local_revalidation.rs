@@ -729,6 +729,7 @@ async fn parked_validation_keeps_refresh_delivery(complete: bool) {
                     afi: family.0,
                     safi: family.1,
                     replay_retained: false,
+                    validation: None,
                     reply,
                 })
                 .await

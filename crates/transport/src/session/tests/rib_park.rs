@@ -1943,6 +1943,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            validation: None,
             reply,
         })
         .await
@@ -1963,6 +1964,7 @@ async fn rib_park_answers_route_refresh_without_releasing_held_input() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
+            validation: None,
             reply,
         })
         .await

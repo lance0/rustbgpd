@@ -876,6 +876,9 @@ pub enum PeerCommand {
         /// `retain_pre_policy` keeps through it again instead, if that covers
         /// the family. False asks the peer in any case.
         replay_retained: bool,
+        /// The change of a validation table this request is for, unless
+        /// [`PeerCommand::RevalidateImport`] told the session of it.
+        validation: Option<ValidationDelta>,
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
@@ -3983,6 +3986,7 @@ impl PeerHandle {
                 afi,
                 safi,
                 replay_retained: false,
+                validation: None,
                 reply: reply_tx,
             })
             .await
@@ -4043,12 +4047,13 @@ impl PeerHandle {
         safi: Safi,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
-        Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, deadline).await
+        Self::send_route_refresh_with(self.commands.clone(), afi, safi, false, None, deadline).await
     }
 
     /// Driver-side variant of [`Self::send_route_refresh_timeout`] that takes
     /// an owned command sender, so several sessions' requests can run at once.
-    /// `replay_retained` is that field of [`PeerCommand::SendRouteRefresh`].
+    /// `replay_retained` and `validation` are those fields of
+    /// [`PeerCommand::SendRouteRefresh`].
     ///
     /// # Errors
     ///
@@ -4058,6 +4063,7 @@ impl PeerHandle {
         afi: Afi,
         safi: Safi,
         replay_retained: bool,
+        validation: Option<ValidationDelta>,
         deadline: Duration,
     ) -> Result<(), PeerCommandError> {
         match tokio::time::timeout(deadline, async move {
@@ -4067,6 +4073,7 @@ impl PeerHandle {
                     afi,
                     safi,
                     replay_retained,
+                    validation,
                     reply: reply_tx,
                 })
                 .await
