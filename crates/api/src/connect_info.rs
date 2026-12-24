@@ -7,6 +7,7 @@ use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, Sleep, sleep_until};
 use tokio_rustls::rustls::pki_types::CertificateDer;
 use tokio_rustls::server::TlsStream;
 use tonic::transport::server::Connected;
@@ -72,6 +73,7 @@ impl RustbgpdTcpConnectInfo {
 pub(crate) struct RustbgpdTcpStream {
     inner: RustbgpdTcpStreamInner,
     info: RustbgpdTcpConnectInfo,
+    preface: Option<(Pin<Box<Sleep>>, usize)>,
 }
 
 #[derive(Debug)]
@@ -86,6 +88,7 @@ impl RustbgpdTcpStream {
         Self {
             inner: RustbgpdTcpStreamInner::Plain(inner),
             info,
+            preface: None,
         }
     }
 
@@ -102,9 +105,27 @@ impl RustbgpdTcpStream {
         Self {
             inner: RustbgpdTcpStreamInner::Tls(Box::new(inner)),
             info,
+            preface: None,
         }
     }
 
+    pub(crate) fn with_preface_deadline(mut self, deadline: Instant) -> Self {
+        // h2 validates the 24-byte client magic (RFC 9113 §3.4). Count only
+        // decrypted bytes delivered to it, not the following SETTINGS frame.
+        self.preface = Some((Box::pin(sleep_until(deadline)), 24));
+        self
+    }
+
+    // h2 flushes its own SETTINGS before it starts reading the client magic.
+    fn check_preface(&mut self, cx: &mut Context<'_>) -> io::Result<()> {
+        if let Some((timer, remaining)) = &mut self.preface
+            && timer.as_mut().poll(cx).is_ready()
+        {
+            tracing::debug!(remaining = *remaining, "gRPC HTTP/2 preface timed out");
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        Ok(())
+    }
     #[cfg(test)]
     pub(crate) fn nodelay(&self) -> io::Result<bool> {
         match &self.inner {
@@ -128,10 +149,19 @@ impl AsyncRead for RustbgpdTcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut self.inner {
+        self.check_preface(cx)?;
+        let before = buf.filled().len();
+        std::task::ready!(match &mut self.inner {
             RustbgpdTcpStreamInner::Plain(s) => Pin::new(s).poll_read(cx, buf),
             RustbgpdTcpStreamInner::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        })?;
+        if let Some((_, remaining)) = &mut self.preface {
+            *remaining = remaining.saturating_sub(buf.filled().len() - before);
+            if *remaining == 0 {
+                self.preface = None;
+            }
         }
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -141,6 +171,7 @@ impl AsyncWrite for RustbgpdTcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
+        self.check_preface(cx)?;
         match &mut self.inner {
             RustbgpdTcpStreamInner::Plain(s) => Pin::new(s).poll_write(cx, buf),
             RustbgpdTcpStreamInner::Tls(s) => Pin::new(s).poll_write(cx, buf),
@@ -148,6 +179,7 @@ impl AsyncWrite for RustbgpdTcpStream {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.check_preface(cx)?;
         match &mut self.inner {
             RustbgpdTcpStreamInner::Plain(s) => Pin::new(s).poll_flush(cx),
             RustbgpdTcpStreamInner::Tls(s) => Pin::new(s).poll_flush(cx),
@@ -173,6 +205,7 @@ impl AsyncWrite for RustbgpdTcpStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
+        self.check_preface(cx)?;
         match &mut self.inner {
             RustbgpdTcpStreamInner::Plain(s) => Pin::new(s).poll_write_vectored(cx, bufs),
             RustbgpdTcpStreamInner::Tls(s) => Pin::new(s).poll_write_vectored(cx, bufs),

@@ -232,6 +232,11 @@ bearer-token request failed authentication before tier details were disclosed.
 Tier-mode denials use `result="principal_unmapped"` when the authenticated
 principal has no role entry and `result="role_tier_denied"` when the principal's
 role is below the method tier.
+
+For dispatched calls, [gRPC metrics by method](operations.md#grpc-calls-by-method)
+track time to response headers and the number of calls in flight. A streaming
+RPC stays in flight after headers, until the response body ends or is dropped.
+
 Credential-bearing request summaries are masked before entering `grpc_authz`
 logs; `DiffRuntimeConfigRequest.candidate_toml`,
 `PlanConfigTransactionRequest.candidate_toml`, and
@@ -1077,6 +1082,15 @@ confirmed, or a restart boot-reverts from the retained journal. A gNMI
 `CommitSetRollbackDuration` re-arms the automatic rollback: status returns to
 `PENDING` at the new deadline, and a retry that fails again reports the failed
 status again.
+
+If a dynamic neighbor connects at a deleted static neighbor's address, the
+latest drain, disable or enable you apply there also takes effect when a
+rollback restores the static neighbor. An explicit enable clears its saved
+prefix-limit and session-crash holds. If a failed rollback lifts a prefix-limit
+stop, a later breach counts as a new stop when you retry the rollback.
+A disable that returns `NOT_FOUND` does not affect a neighbor that connects
+later at the same address.
+
 A rollback that moves import policy restores the prior chains rather than
 applying them as a new edit, so a peer that lost Route Refresh inside the
 confirm window does not block it: that one session is reset (Cease/Administrative
@@ -1307,7 +1321,7 @@ added at runtime.
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
-| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop. `INTERNAL` with `peer <addr> is disabled, but its session had already ended` means the peer is disabled, its session task was already gone, and `PeerDisabled` was still published |
+| `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The daemon marks this error with `rustbgpd-neighbor-outcome: disabled`. With that marker, `rbgp` reports the late stop without saying the outcome is unknown. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop. `INTERNAL` with `peer <addr> is disabled, but its session had already ended` means the peer is disabled, its session task was already gone, and `PeerDisabled` was still published |
 | `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
 | `RefreshOutbound` | Re-emit one peer's current exportable outbound inventory across all negotiated families, without resetting the session |
 | `ReplayOutbound` | Schedule one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs; outside the v1 contract |
@@ -3924,6 +3938,9 @@ For example, 64 watches and 64 gNMI `POLL` subscriptions leave no room for
 ordinary calls. A new call can wait for a free stream or hit its deadline
 before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
 separate connection for ordinary calls if you keep many streams open.
+
+The daemon closes TCP connections if the client does not send the 24-byte
+HTTP/2 preface within 10 seconds of accept or, for TLS, handshake completion.
 
 On TCP listeners the daemon sends an HTTP/2 PING on a connection that has sent
 no request data for 30 seconds. If the client does not answer within 20

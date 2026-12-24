@@ -588,13 +588,6 @@ impl Config {
         let Some(first) = neighbors.first() else {
             return Ok(());
         };
-        if !cfg!(target_os = "linux") {
-            return Err(invalid(
-                first,
-                "interface",
-                "interface-only neighbors need Linux (raw ICMPv6 Router Advertisement sockets)",
-            ));
-        }
         if self.global.listen_addresses.is_some() {
             return Err(ConfigError::InvalidListenAddresses {
                 reason: format!(

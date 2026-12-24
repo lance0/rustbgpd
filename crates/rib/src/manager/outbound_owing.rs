@@ -7,12 +7,13 @@
 //! credit returns, staging each from current state by diff against the
 //! peer's admitted Adj-RIB-Out, so superseded versions are never built.
 //!
-//! - A key is a prefix or NLRI identity, never an Add-Path path ID.
+//! - A key is a prefix or NLRI identity. BGP-LS keeps the opaque route key,
+//!   including its path ID.
 //! - Owing is sticky: while a family owes anything, ordinary passes only
 //!   mark its keys; the drain stages them.
 //! - A family whose set outgrows its byte cap θ, and every `FlowSpec`,
 //!   BGP-LS or RT-Constrain family, owes the whole family instead.
-//! - A unicast, labeled-unicast, VPN, EVPN or `FlowSpec` family owed whole is a row
+//! - A unicast, labeled-unicast, VPN, EVPN, BGP-LS or `FlowSpec` family owed whole is a row
 //!   cursor ([`OwedRows`]):
 //!   one list per family, shared by every receiver, of the keys passes
 //!   carried since the oldest debt began, in the order they last changed.
@@ -27,7 +28,7 @@
 //!   receiver (EVPN: an RT-Constrain restage, up to the table and what the
 //!   receiver holds; a fanout parked when the cursor started, one inbound
 //!   chunk), and so is not bounded at θ.
-//! - Any other family owed whole drains as one family-scoped resync under
+//! - RT-Constrain drains as one family-scoped resync under
 //!   an operation latch.
 //! - A refresh answer and a replay first absorb their family's owed keys
 //!   into their own operation, so none is left behind their markers. An
@@ -134,7 +135,30 @@ use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::outbound_credit::{CHUNK_ROWS, OutboundOperation, OutboundSlot};
-use crate::route::FlowSpecKey;
+use crate::route::{BgpLsFamily, BgpLsRouteKey, FlowSpecKey};
+
+/// Order the opaque identity for marker sweeps, without ordering public
+/// route keys or copying payload bytes into either index.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct BgpLsRow(BgpLsRouteKey);
+
+impl Ord for BgpLsRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let (a, b) = (&self.0, &other.0);
+        a.family
+            .cmp(&b.family)
+            .then_with(|| a.nlri.nlri_type.cmp(&b.nlri.nlri_type))
+            .then_with(|| a.nlri.route_distinguisher.cmp(&b.nlri.route_distinguisher))
+            .then_with(|| a.nlri.payload.cmp(&b.nlri.payload))
+            .then_with(|| a.path_id.cmp(&b.path_id))
+    }
+}
+
+impl PartialOrd for BgpLsRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
 
 /// AFI and SAFI are fixed by the list. Share the variable-length rule
 /// between the sequence and identity indexes, never per receiver.
@@ -628,6 +652,8 @@ enum RowCursor {
     Evpn,
     Vpnv4,
     Vpnv6,
+    BgpLs,
+    BgpLsVpn,
     Ipv4Flow,
     Ipv6Flow,
     Vpnv4Flow,
@@ -635,6 +661,16 @@ enum RowCursor {
 }
 
 impl RowCursor {
+    const BGP_LS: [Self; 2] = [Self::BgpLs, Self::BgpLsVpn];
+
+    fn bgpls_index(self) -> Option<usize> {
+        match self {
+            Self::BgpLs => Some(0),
+            Self::BgpLsVpn => Some(1),
+            _ => None,
+        }
+    }
+
     const FLOW: [Self; 4] = [
         Self::Ipv4Flow,
         Self::Ipv6Flow,
@@ -770,10 +806,10 @@ impl OwedFamily {
         (KeyedOwner::EvpnGroup, Some(RowCursor::Evpn)),
         (KeyedOwner::Peer, Some(RowCursor::Ipv4Flow)),
         (KeyedOwner::Peer, Some(RowCursor::Ipv6Flow)),
-        (KeyedOwner::Peer, None), // BGP-LS
+        (KeyedOwner::Peer, Some(RowCursor::BgpLs)),
         (KeyedOwner::Peer, None), // RT-Constrain
         (KeyedOwner::Peer, Some(RowCursor::Vpnv4Flow)),
-        (KeyedOwner::Peer, None), // BGP-LS VPN
+        (KeyedOwner::Peer, Some(RowCursor::BgpLsVpn)),
         (KeyedOwner::Peer, Some(RowCursor::Vpnv6Flow)),
     ];
 
@@ -787,10 +823,10 @@ impl OwedFamily {
     }
 
     /// Active families in physical slot order. Unicast slots retain their AFI index.
-    const CURSORS: [Self; 11] = Self::cursor_families(false);
+    const CURSORS: [Self; 13] = Self::cursor_families(false);
 
     /// Active cursor families that may owe private rows as group members.
-    pub(super) const GROUPED_CURSORS: [Self; 7] = Self::cursor_families(true);
+    pub(super) const GROUPED_CURSORS: [Self; 9] = Self::cursor_families(true);
 
     const fn cursor_families<const N: usize>(grouped_only: bool) -> [Self; N] {
         let mut families = [Self::IPV4_UNICAST; N];
@@ -927,6 +963,7 @@ enum SweepRange {
     Vpn((VpnRouteKey, VpnRouteKey)),
     Evpn((EvpnRouteKey, EvpnRouteKey)),
     Flow((FlowRow, FlowRow)),
+    BgpLs((BgpLsRow, BgpLsRow)),
 }
 
 /// Everything one peer owes, fenced to the session it was recorded for.
@@ -1401,6 +1438,7 @@ pub(super) struct OwingDrain {
     pub(super) vpn: FastSet<VpnRouteKey>,
     pub(super) evpn: HashSet<EvpnRouteKey>,
     pub(super) flowspec: HashSet<FlowSpecKey>,
+    pub(super) bgpls: HashSet<BgpLsRouteKey>,
     /// Keys the body left unstaged; they stay owed.
     pub(super) unstaged: Vec<OwedKey>,
     /// How the body ended: `Some(Ok)` committed or found nothing to send,
@@ -1423,6 +1461,7 @@ impl OwingDrain {
             vpn: FastSet::default(),
             evpn: HashSet::new(),
             flowspec: HashSet::new(),
+            bgpls: HashSet::new(),
             unstaged: Vec::new(),
             outcome: None,
         }
@@ -1770,6 +1809,7 @@ impl RibManager {
     fn owed_rows_head(&self, list: RowCursor) -> u64 {
         match list {
             RowCursor::Evpn => self.owed_evpn_rows.head(),
+            _ if let Some(i) = list.bgpls_index() => self.owed_bgpls_rows[i].head(),
             _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].head(),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => self.owed_vpn_rows[vpn_list(list)].head(),
             _ => self.owed_rows[list as usize].head(),
@@ -1779,6 +1819,7 @@ impl RibManager {
     fn owed_rows_starting(&mut self, list: RowCursor) -> &mut Vec<(PeerId, u64)> {
         match list {
             RowCursor::Evpn => &mut self.owed_evpn_rows.starting,
+            _ if let Some(i) = list.bgpls_index() => &mut self.owed_bgpls_rows[i].starting,
             _ if let Some(i) = list.flow_index() => &mut self.owed_flowspec_rows[i].starting,
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => &mut self.owed_vpn_rows[vpn_list(list)].starting,
             _ => &mut self.owed_rows[list as usize].starting,
@@ -1818,6 +1859,39 @@ impl RibManager {
         }
     }
 
+    /// Families without a per-peer set copy directly from the shared log.
+    /// A barrier takes the suffix in one operation but still serves readiness.
+    fn append_log_page<K: Clone + Ord>(
+        &self,
+        rows: &OwedRows<K>,
+        cursor: u64,
+        budget: usize,
+        mut add: impl FnMut(&K) -> usize,
+    ) -> (usize, u64) {
+        let mut read = 0usize;
+        let mut units = 0;
+        for (&sequence, key) in rows.order.range(cursor.saturating_add(1)..) {
+            read += 1;
+            units += add(key);
+            if budget == usize::MAX {
+                if read.is_multiple_of(CHUNK_ROWS) {
+                    #[cfg(test)]
+                    if let Some(observe) = &self.replacement_readiness_test_hook {
+                        observe("before_cursor_page_checkpoint");
+                    }
+                    self.replacement_checkpoint(false);
+                    #[cfg(test)]
+                    if let Some(observe) = &self.replacement_readiness_test_hook {
+                        observe("after_cursor_page_checkpoint");
+                    }
+                }
+            } else if units >= budget || read == CHUNK_ROWS {
+                return (read, sequence);
+            }
+        }
+        (read, rows.head())
+    }
+
     /// Append a charged page, or the whole remainder for a barrier. Fit
     /// variable-size rules in log order, before unordered diff staging.
     fn append_cursor(
@@ -1829,38 +1903,29 @@ impl RibManager {
     ) -> (usize, u64) {
         let barrier = drain.budget == usize::MAX;
         if let Some(i) = list.flow_index() {
-            let rows = &self.owed_flowspec_rows[i];
-            let mut units = 0;
-            let remainder = rows.order.range(cursor.saturating_add(1)..);
-            for (index, (&sequence, (rd, rule))) in remainder.enumerate() {
-                let key = FlowSpecKey {
-                    afi: drain.family.afi_safis()[0].0,
-                    rd: *rd,
-                    rule: rule.as_ref().clone(),
-                };
-                if !barrier {
-                    units += 1 + crate::outbound_credit::flowspec_extra(&key.rule);
-                }
-                drain.flowspec.insert(key);
-                if barrier {
-                    // Count copies, not distinct keys: the barrier drain can
-                    // already contain a rule. Keep the remainder in one operation.
-                    if (index + 1).is_multiple_of(CHUNK_ROWS) {
-                        #[cfg(test)]
-                        if let Some(observe) = &self.replacement_readiness_test_hook {
-                            observe("before_cursor_page_checkpoint");
-                        }
-                        self.replacement_checkpoint(false);
-                        #[cfg(test)]
-                        if let Some(observe) = &self.replacement_readiness_test_hook {
-                            observe("after_cursor_page_checkpoint");
-                        }
+            return self.append_log_page(
+                &self.owed_flowspec_rows[i],
+                cursor,
+                drain.budget,
+                |(rd, rule)| {
+                    drain.flowspec.insert(FlowSpecKey {
+                        afi: drain.family.afi_safis()[0].0,
+                        rd: *rd,
+                        rule: rule.as_ref().clone(),
+                    });
+                    if barrier {
+                        0
+                    } else {
+                        1 + crate::outbound_credit::flowspec_extra(rule)
                     }
-                } else if units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS {
-                    return (drain.flowspec.len(), sequence);
-                }
-            }
-            return (drain.flowspec.len(), rows.head());
+                },
+            );
+        }
+        if let Some(i) = list.bgpls_index() {
+            return self.append_log_page(&self.owed_bgpls_rows[i], cursor, drain.budget, |row| {
+                drain.bgpls.insert(row.0.clone());
+                1
+            });
         }
         let count = if barrier {
             usize::MAX
@@ -1917,6 +1982,17 @@ impl RibManager {
                 units >= drain.budget
             });
             return (read, resume.map(SweepRange::Flow));
+        }
+        if let Some(i) = list.bgpls_index() {
+            let after = after.map(|key| match key {
+                SweepRange::BgpLs(k) => k,
+                _ => unreachable!(),
+            });
+            let (read, resume) = self.owed_bgpls_rows[i].sweep(from, after, |row| {
+                drain.bgpls.insert(row.0.clone());
+                drain.bgpls.len() >= drain.budget
+            });
+            return (read, resume.map(SweepRange::BgpLs));
         }
         let count = self.owing_step_keys(drain.peer, drain.family, drain.budget);
         match list {
@@ -2252,9 +2328,9 @@ impl RibManager {
                 let head = self.owed_rows_head(list);
                 owing.start_cursor(list as usize, head);
                 // The caller's pass logs the keys next: a release's
-                // inventory, from one hash set. Unicast and FlowSpec
-                // tables are not presized.
-                if !family.is_unicast() && !family.is_flowspec() {
+                // inventory, from one hash set. Only sampled tables
+                // need a starting position for the presize estimate.
+                if self.walk_table_lens(peer, family).is_some() {
                     owing.walk_starting[list as usize] = true;
                     self.owed_rows_starting(list).push((peer, head));
                 }
@@ -2604,6 +2680,7 @@ impl RibManager {
     pub(super) fn owed_rows_trimming(&self) -> bool {
         self.owed_rows.iter().any(OwedRows::trimming)
             || self.owed_vpn_rows.iter().any(OwedRows::trimming)
+            || self.owed_bgpls_rows.iter().any(OwedRows::trimming)
             || self.owed_flowspec_rows.iter().any(OwedRows::trimming)
             || self.owed_evpn_rows.trimming()
     }
@@ -3297,6 +3374,9 @@ impl RibManager {
             let index = list as usize;
             match list {
                 RowCursor::Evpn => self.owed_evpn_rows.trim(floors[index]),
+                _ if let Some(i) = list.bgpls_index() => {
+                    self.owed_bgpls_rows[i].trim(floors[index]);
+                }
                 _ if let Some(i) = list.flow_index() => {
                     self.owed_flowspec_rows[i].trim(floors[index]);
                 }
@@ -3314,6 +3394,7 @@ impl RibManager {
         self.owing_peers.is_empty()
             && self.owed_rows.iter().all(|rows| rows.len() == 0)
             && self.owed_vpn_rows.iter().all(|rows| rows.len() == 0)
+            && self.owed_bgpls_rows.iter().all(|rows| rows.len() == 0)
             && self.owed_flowspec_rows.iter().all(|rows| rows.len() == 0)
             && self.owed_evpn_rows.len() == 0
     }
@@ -3359,6 +3440,35 @@ impl RibManager {
                 });
                 let rows = &mut self.owed_flowspec_rows[i];
                 rows.peak = rows.peak.max(table + keys);
+                self.cap_owed_rows_of(list);
+            }
+        }
+    }
+
+    /// As for `FlowSpec`, enroll every receiver before logging the pass once.
+    pub(super) fn log_owed_bgpls_rows(&mut self, keys: &HashSet<BgpLsRouteKey>) {
+        if self.owed_rows_idle() {
+            return;
+        }
+        let floors = self.trim_owed_rows();
+        let active = RowCursor::BGP_LS.map(|list| floors[list as usize].is_some());
+        if !active.contains(&true) {
+            return;
+        }
+        let mut carried = [0; 2];
+        for key in keys {
+            self.replacement_checkpoint(false);
+            let i = usize::from(key.family == BgpLsFamily::LinkStateVpn);
+            if active[i] {
+                self.owed_bgpls_rows[i].touch(BgpLsRow(key.clone()));
+                carried[i] += 1;
+            }
+        }
+        let table = self.loc_rib.family_lens().bgpls;
+        for (i, list) in RowCursor::BGP_LS.into_iter().enumerate() {
+            if carried[i] != 0 {
+                let rows = &mut self.owed_bgpls_rows[i];
+                rows.peak = rows.peak.max(table[i] + carried[i]);
                 self.cap_owed_rows_of(list);
             }
         }
@@ -3615,6 +3725,7 @@ impl RibManager {
         let family = OwedFamily::CURSORS[index];
         let cutoff = match list {
             RowCursor::Evpn => self.owed_evpn_rows.cutoff(),
+            _ if let Some(i) = list.bgpls_index() => self.owed_bgpls_rows[i].cutoff(),
             _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].cutoff(),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => self.owed_vpn_rows[vpn_list(list)].cutoff(),
             _ => self.owed_rows[index].cutoff(),
@@ -3643,6 +3754,7 @@ impl RibManager {
         self.trim_owed_rows();
         match list {
             RowCursor::Evpn => self.owed_evpn_rows.drop_over(cap),
+            _ if let Some(i) = list.bgpls_index() => self.owed_bgpls_rows[i].drop_over(cap),
             _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].drop_over(cap),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
                 self.owed_vpn_rows[vpn_list(list)].drop_over(cap);
@@ -3691,8 +3803,8 @@ impl RibManager {
             .any(|&pair| self.selection_deferred(pair))
     }
 
-    /// Paced unicast waits for the producer. An eviction waits for EVPN
-    /// and labeled selection because a held resync skips those tables.
+    /// Paced unicast waits for the producer. An eviction waits for EVPN,
+    /// BGP-LS and labeled selection because a held resync skips those tables.
     /// Unicast and VPN stay dirty by the selection-partial rule. `FlowSpec`
     /// still sends local rules and withdrawals during its hold.
     pub(super) fn resync_unit_held(&self, peer: PeerId) -> bool {
@@ -3736,6 +3848,12 @@ impl RibManager {
                             .adj_ribs_out
                             .get(&peer)
                             .is_some_and(|out| out.evpn_len() != 0))
+            }
+            OwedFamily::BGP_LS | OwedFamily::BGP_LS_VPN => {
+                self.cursor_selection_deferred(family)
+                    && self.adj_ribs_out.get(&peer).is_some_and(|out| {
+                        out.family_lens().bgpls[usize::from(family == OwedFamily::BGP_LS_VPN)] != 0
+                    })
             }
             OwedFamily::IPV4_LABELED | OwedFamily::IPV6_LABELED => {
                 self.cursor_selection_deferred(family)
@@ -3945,15 +4063,17 @@ impl RibManager {
             RowCursor::Evpn => {
                 self.copy_barrier_rows(&mut drain.evpn, &owing.evpn, &self.owed_evpn_rows, cursor);
             }
-            RowCursor::Ipv4Flow
+            RowCursor::BgpLs
+            | RowCursor::BgpLsVpn
+            | RowCursor::Ipv4Flow
             | RowCursor::Ipv6Flow
             | RowCursor::Vpnv4Flow
             | RowCursor::Vpnv6Flow => {
-                // FlowSpec starts at a cursor, with no explicit keys.
+                // These families start at a cursor, with no explicit keys.
                 self.append_cursor(
                     &mut drain,
                     list,
-                    cursor.expect("owed FlowSpec cursor"),
+                    cursor.expect("owed log cursor"),
                     DrainScope::All,
                 );
             }
@@ -4163,7 +4283,7 @@ impl RibManager {
     /// all of them once the channel has no room.
     fn sent_close_flush(&mut self, peer: PeerId, evicted: bool, dirty: bool) -> u16 {
         /// The families of each Adj-RIB-Out table, `IPv4` before `IPv6`.
-        const TABLES: [&[OwedFamily]; 5] = [
+        const TABLES: [&[OwedFamily]; 6] = [
             &[
                 OwedFamily::IPV4_FLOWSPEC,
                 OwedFamily::IPV6_FLOWSPEC,
@@ -4174,6 +4294,7 @@ impl RibManager {
             &[OwedFamily::IPV4_LABELED, OwedFamily::IPV6_LABELED],
             &[OwedFamily::VPNV4, OwedFamily::VPNV6],
             &[OwedFamily::EVPN],
+            &[OwedFamily::BGP_LS, OwedFamily::BGP_LS_VPN],
         ];
         let mut refused = 0;
         let tables = if evicted { &TABLES[..] } else { &TABLES[..1] };
@@ -4203,6 +4324,7 @@ impl RibManager {
                 OwedFamily::IPV4_LABELED => sent.labeled_len(),
                 OwedFamily::VPNV4 => sent.vpn_len(),
                 OwedFamily::EVPN => sent.evpn_len(),
+                OwedFamily::BGP_LS => sent.bgpls_len(),
                 _ => sent.flowspec_len(),
             };
             if rows == 0 {
@@ -4284,6 +4406,12 @@ impl RibManager {
                     drains[0].evpn.insert(route.key());
                 }
             }
+            OwedFamily::BGP_LS => {
+                for route in sent.iter_bgpls() {
+                    let index = usize::from(route.family == BgpLsFamily::LinkStateVpn);
+                    drains[index].bgpls.insert(route.key());
+                }
+            }
             _ => {
                 for route in sent.iter_flowspec() {
                     let index =
@@ -4297,6 +4425,7 @@ impl RibManager {
                 && drain.labeled.is_empty()
                 && drain.vpn.is_empty()
                 && drain.evpn.is_empty()
+                && drain.bgpls.is_empty()
                 && drain.flowspec.is_empty())
         });
         drains
@@ -5682,6 +5811,8 @@ mod family_tests {
                 F::EVPN,
                 F::VPNV4,
                 F::VPNV6,
+                F::BGP_LS,
+                F::BGP_LS_VPN,
                 F::IPV4_FLOWSPEC,
                 F::IPV6_FLOWSPEC,
                 F::VPNV4_FLOWSPEC,
@@ -5696,7 +5827,9 @@ mod family_tests {
                 F::EVPN,
                 F::IPV4_FLOWSPEC,
                 F::IPV6_FLOWSPEC,
+                F::BGP_LS,
                 F::VPNV4_FLOWSPEC,
+                F::BGP_LS_VPN,
                 F::VPNV6_FLOWSPEC
             ]
         );
@@ -5709,7 +5842,8 @@ mod family_tests {
             assert_eq!(
                 family.private_while_grouped(),
                 matches!(family, F::IPV4_LABELED | F::IPV6_LABELED | F::EVPN)
-                    || family.is_flowspec(),
+                    || family.is_flowspec()
+                    || matches!(family, F::BGP_LS | F::BGP_LS_VPN),
                 "{family:?}",
             );
         }

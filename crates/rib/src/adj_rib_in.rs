@@ -2104,6 +2104,47 @@ impl AdjRibIn {
         changed
     }
 
+    /// Whether End-of-RIB still has unicast routes of `family` to remove:
+    /// LLGR-stale ones, or with `gr` GR-stale ones. A locally tagged route is
+    /// LLGR-stale: whatever ends that state also removes the tag.
+    pub(crate) fn owes_end_of_rib(&self, family: (Afi, Safi), gr: bool) -> bool {
+        self.retained_family_len(family, true) != 0
+            || (gr && self.retained_family_len(family, false) != 0)
+    }
+
+    /// End-of-RIB for one unicast prefix: remove its LLGR-stale and, with
+    /// `gr`, GR-stale paths, and clear the local LLGR tag of the others.
+    /// Returns whether any path changed.
+    pub(crate) fn finish_prefix_stale(
+        &mut self,
+        prefix: &Prefix,
+        gr: bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
+        let Some(paths) = self.prefix_index.get(prefix) else {
+            return false;
+        };
+        let (mut stale, mut tagged) = (Vec::new(), Vec::new());
+        for (path_id, handle) in paths.iter() {
+            checkpoint();
+            let Some(route) = self.routes.get(handle) else {
+                continue;
+            };
+            let key = (*prefix, path_id);
+            if route.is_llgr_stale || (gr && route.is_stale) {
+                stale.push(key);
+            } else if self.llgr_stale_local_tags.contains_key(&key) {
+                tagged.push(key);
+            }
+        }
+        for key in &stale {
+            self.llgr_stale_local_tags.remove(key);
+            self.remove_route_entry_with_checkpoint(&key.0, key.1, checkpoint);
+        }
+        self.clear_local_llgr_stale_community(&tagged, checkpoint);
+        !stale.is_empty() || !tagged.is_empty()
+    }
+
     /// Promote GR-stale routes to LLGR-stale for the given family (RFC 9494).
     ///
     /// - Routes with `NO_LLGR` community are removed (must not enter LLGR).
@@ -6082,6 +6123,33 @@ mod tests {
         }
     }
 
+    /// End `family` one prefix at a time, as the pages of a large End-of-RIB
+    /// do, and compare with `whole`, where it ended at once.
+    fn assert_pages_finish_alike(
+        mut paged: AdjRibIn,
+        whole: &AdjRibIn,
+        family: (Afi, Safi),
+        changed: &[Prefix],
+    ) {
+        let mut prefixes: Vec<_> = (paged.routes.iter())
+            .filter(|route| route_matches_family(route, family))
+            .map(|route| route.prefix)
+            .collect();
+        prefixes.sort_unstable();
+        prefixes.dedup();
+        let mut finish = |prefix: &Prefix| paged.finish_prefix_stale(prefix, true, &mut || {});
+        let mut first = prefixes.clone();
+        first.retain(&mut finish);
+        assert_eq!(first, changed, "{family:?}");
+        assert!(!prefixes.iter().any(finish), "a second pass is a no-op");
+        let rows = |rib: &AdjRibIn| {
+            let mut rows: Vec<_> = rib.iter().map(|route| format!("{route:?}")).collect();
+            rows.sort();
+            (rows, rib.llgr_stale_local_tags.len())
+        };
+        assert_eq!(rows(&paged), rows(whole), "{family:?}");
+    }
+
     #[test]
     fn finish_gr_family_matches_separate_sweeps_and_clear() {
         let v4 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
@@ -6175,6 +6243,8 @@ mod tests {
                 actual.finish_gr_family(family).is_empty(),
                 "second EoR is a no-op"
             );
+            actual_changed.dedup();
+            assert_pages_finish_alike(setup(), &actual, family, &actual_changed);
         }
     }
 

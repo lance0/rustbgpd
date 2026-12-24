@@ -72,6 +72,8 @@ pub(super) enum AfterDeparture {
     Rebind(crate::PeerEndpoint),
     /// The source's routes stay, stale.
     Retention,
+    /// The source is connected, and one family's stale routes ended.
+    EndOfRib(super::graceful_restart::EndOfRibSweep),
     Replacement,
     Failback,
 }
@@ -85,6 +87,7 @@ impl AfterDeparture {
             }
             Self::Rebind(endpoint) => manager.finish_rebind_peer(peer, endpoint),
             Self::Retention => manager.finish_paged_retention(peer),
+            Self::EndOfRib(sweep) => manager.finish_paged_end_of_rib(peer, sweep),
             Self::Replacement => {
                 manager.register_active_session(peer, ActiveSessionRegistration::PeerUp);
             }
