@@ -180,22 +180,15 @@ impl LaunchIdentity {
         let recorded_target = path_from_wire(&locator_wire.config_target)?;
         verify_launch_target(&self.lexical_config, &recorded_target)?;
         let target = Entry::pin(&recorded_target)?;
-        if let Some(undo_sha256) = &metadata_wire.undo_sha256
-            && target.sha256_hex().is_ok_and(|found| found == *undo_sha256)
-        {
-            // The undo already wrote its config. The prior can name a file
-            // that is gone, so it must not be loaded again.
-            target.directory.file.sync_all()?;
-            locator.remove_matching(locator_identity)?;
-            locator.directory.file.sync_all()?;
-            let _ = cleanup_locator_absent_residue_pinned(&pending);
-            eprintln!(
-                "!! commit-confirm: transaction {:?} was already undone before the last shutdown; starting with the config file that the undo wrote.",
-                metadata_wire.confirm_id
-            );
-            return Ok(None);
-        }
-        let raw_toml = std::str::from_utf8(&raw_bytes).map_err(invalid)?;
+        // The undo may have written its config already. The prior can name a
+        // file that is gone, so these bytes then take its place.
+        let (undo_bytes, undo_file) = metadata_wire
+            .undo_sha256
+            .as_ref()
+            .and_then(|digest| target.read_config_with_digest(digest))
+            .unzip();
+        let raw_toml =
+            std::str::from_utf8(undo_bytes.as_ref().unwrap_or(&raw_bytes)).map_err(invalid)?;
         // `target.replace` below writes exactly `raw_toml`.
         let source_target = rustbgpd_policy::datasets::SourceFileTarget::from_parent(
             recorded_target.clone(),
@@ -208,7 +201,9 @@ impl LaunchIdentity {
                         "journaled prior sources are unavailable or changed: {error}"
                     ))
                 })?;
-        verify_snapshot(&accepted, raw_toml, &metadata_wire)?;
+        if undo_file.is_none() {
+            verify_snapshot(&accepted, raw_toml, &metadata_wire)?;
+        }
 
         super::refuse_retired_journal(&super::journal_path(
             &accepted.config_ref().runtime_state_dir(),
@@ -216,12 +211,20 @@ impl LaunchIdentity {
         .map_err(|_| invalid(RETIRED_LOCATOR_FREE_AUTHORITY))?;
 
         // Nothing above this point may touch the candidate or backup slot.
-        let backup_suffix = backup_suffix(&metadata_bytes);
-        let backup_name = append_name(&target.name, backup_suffix.as_bytes())?;
-        step(BootStep::CandidateSave)?;
-        save_candidate_aside(&target, &backup_name, &backup_suffix, raw_toml.as_bytes())?;
-        step(BootStep::ConfigRestore)?;
-        let (_, restored_file) = target.replace_retaining_file(raw_toml.as_bytes())?;
+        let (restored_file, backup_suffix) = if let Some(file) = undo_file {
+            // The file is in place, and no candidate is left to save. Moving
+            // it aside would lose it if the daemon stopped before the restore.
+            target.directory.file.sync_all()?;
+            (file, None)
+        } else {
+            let backup_suffix = backup_suffix(&metadata_bytes);
+            let backup_name = append_name(&target.name, backup_suffix.as_bytes())?;
+            step(BootStep::CandidateSave)?;
+            save_candidate_aside(&target, &backup_name, &backup_suffix, raw_toml.as_bytes())?;
+            step(BootStep::ConfigRestore)?;
+            let (_, file) = target.replace_retaining_file(raw_toml.as_bytes())?;
+            (file, Some(backup_suffix))
+        };
         accepted.record_published_file(restored_file);
 
         step(BootStep::LocatorUnlink)?;
@@ -474,8 +477,9 @@ pub(crate) struct BootRevert {
 pub(crate) struct BootRevertNotice {
     pub(crate) confirm_id: String,
     /// What the unconfirmed candidate's name gained when it was saved
-    /// beside the recorded target (`.unconfirmed-<16 hex digits>`).
-    pub(crate) backup_suffix: String,
+    /// beside the recorded target (`.unconfirmed-<16 hex digits>`). `None` if
+    /// an undo had already replaced the candidate.
+    pub(crate) backup_suffix: Option<String>,
     pub(crate) rollback_failed: bool,
     pub(crate) residue_cleanup_failed: bool,
 }
@@ -1081,13 +1085,17 @@ impl Entry {
         .map_err(errno)
     }
 
-    /// Digest of a file of any mode, such as the config file.
-    fn sha256_hex(&self) -> io::Result<String> {
+    /// The config file, if it has this digest. Its mode does not matter.
+    fn read_config_with_digest(&self, sha256_hex: &str) -> Option<(Vec<u8>, File)> {
+        let file = self.open_nofollow().ok()?;
         let mut bytes = Vec::new();
-        self.open_nofollow()?
-            .take(MAX_RAW_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        Ok(history_v2::encode_hex(&Sha256::digest(&bytes)))
+        rustbgpd_api::credential_file::read_bounded(
+            &file,
+            crate::config::MAX_CONFIG_FILE_BYTES,
+            &mut bytes,
+        )
+        .ok()?;
+        (history_v2::encode_hex(&Sha256::digest(&bytes)) == sha256_hex).then_some((bytes, file))
     }
 
     fn read_bounded(&self, cap: usize) -> io::Result<(Vec<u8>, FileIdentity)> {
@@ -1788,7 +1796,7 @@ log_format = "json"
         fs::write(&fixture.config, "candidate-reported").unwrap();
         let reverted = fixture.launch.boot_revert_check().unwrap().unwrap();
         let mut name = fixture.config.clone().into_os_string();
-        name.push(&reverted.notice.backup_suffix);
+        name.push(reverted.notice.backup_suffix.unwrap());
         assert_eq!(fs::read_to_string(&name).unwrap(), "candidate-reported");
 
         fixture
@@ -2611,6 +2619,71 @@ log_format = "json"
             (metadata_before.dev(), metadata_before.ino()),
             (metadata_after.dev(), metadata_after.ino())
         );
+    }
+
+    /// The undo wrote another config than the prior before the daemon stopped.
+    /// Boot starts with exactly that file and leaves it in place. If it changed
+    /// since, boot restores the prior. A retired journal refuses both.
+    #[test]
+    fn boot_accepts_only_the_exact_config_that_an_undo_wrote() {
+        for (changed, retired) in [(false, false), (true, false), (false, true), (true, true)] {
+            let case = format!("changed since the undo: {changed}, retired journal: {retired}");
+            let fixture = fixture();
+            fixture
+                .launch
+                .publish(&fixture.state, "undone", 9, &fixture.prior)
+                .unwrap()
+                .record_undo_document(&config_toml(65_077, &fixture.state))
+                .unwrap();
+            let on_disk = config_toml(if changed { 65_078 } else { 65_077 }, &fixture.state);
+            fs::write(&fixture.config, &on_disk).unwrap();
+            let journal = super::super::journal_path(&fixture.state);
+            if retired {
+                fs::write(&journal, b"retired pending authority\n").unwrap();
+            }
+            let paths = [
+                &fixture.config,
+                &fixture.launch.locator_path(),
+                &fixture.raw,
+                &fixture.metadata,
+            ];
+            let state = || {
+                paths.map(|path| {
+                    let inode = fs::metadata(path).ok()?.ino();
+                    Some((inode, fs::read(path).unwrap()))
+                })
+            };
+            let before = state();
+            let boot = fixture.launch.boot_revert_check();
+            let after = state();
+            let backups = unconfirmed_backups(&fixture.config);
+            if retired {
+                assert!(boot.err().unwrap().contains("left untouched"), "{case}");
+                assert_eq!(after, before, "{case}");
+                assert!(backups.is_empty(), "{case}");
+                continue;
+            }
+            let revert = boot.unwrap().unwrap();
+            assert_eq!(after[1..], [None, None, None], "{case}");
+            assert!(!revert.notice.residue_cleanup_failed, "{case}");
+            let restored: [u8; 32] = Sha256::digest(fs::read(&fixture.config).unwrap()).into();
+            assert_eq!(revert.accepted.read_sha256(), Some(restored), "{case}");
+            if changed {
+                assert_eq!(
+                    fs::read_to_string(&fixture.config).unwrap(),
+                    fixture.prior.normalized_toml(),
+                    "{case}"
+                );
+                assert_eq!(backups.len(), 1, "{case}");
+                assert_eq!(fs::read_to_string(&backups[0]).unwrap(), on_disk, "{case}");
+                assert!(revert.notice.backup_suffix.is_some(), "{case}");
+            } else {
+                assert_eq!(after[0], before[0], "{case}");
+                assert_eq!(revert.accepted.global.asn, 65_077, "{case}");
+                assert!(backups.is_empty(), "{case}");
+                assert!(revert.notice.backup_suffix.is_none(), "{case}");
+            }
+        }
     }
 
     #[test]

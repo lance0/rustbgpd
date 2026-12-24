@@ -5102,11 +5102,17 @@ async fn run<T>(
         // Boot-time revert of an unconfirmed commit-confirmed transaction
         // (ADR-0076 Decision 6). Loud on purpose: the operator's last change
         // was undone and its candidate saved aside.
-        if notice.redact_paths {
+        if notice.redact_paths && notice.backup_suffix.is_none() {
             error!(
                 confirm_id = %notice.confirm_id,
                 rollback_failed = notice.rollback_failed,
-                unconfirmed_candidate_suffix = %notice.backup_suffix,
+                "the daemon stopped while it undid a commit-confirmed transaction — booted from the running config that the undo had already written; edits that waited for a restart are dropped"
+            );
+        } else if notice.redact_paths {
+            error!(
+                confirm_id = %notice.confirm_id,
+                rollback_failed = notice.rollback_failed,
+                unconfirmed_candidate_suffix = notice.backup_suffix,
                 "commit-confirmed transaction was never confirmed before the last shutdown — verified and reverted to the pre-transaction config at boot; the unconfirmed candidate was saved beside its recorded target"
             );
         } else {
@@ -5130,10 +5136,15 @@ async fn run<T>(
                 "!! A live rollback of this transaction FAILED before the restart, so the pre-restart on-disk state was uncertain."
             );
         }
-        if notice.redact_paths {
+        if let Some(suffix) = &notice.backup_suffix
+            && notice.redact_paths
+        {
             eprintln!(
-                "!! Booted from the verified pre-transaction config; the unconfirmed candidate was saved beside its recorded target, with {:?} appended to its name.",
-                notice.backup_suffix
+                "!! Booted from the verified pre-transaction config; the unconfirmed candidate was saved beside its recorded target, with {suffix:?} appended to its name."
+            );
+        } else if notice.redact_paths {
+            eprintln!(
+                "!! Booted from the running config that an interrupted undo had already written; edits that waited for a restart are dropped."
             );
         } else {
             eprintln!(

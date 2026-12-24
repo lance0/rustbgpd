@@ -9936,13 +9936,25 @@ async fn revert_does_not_wait_for_a_hung_check_of_the_config_files() {
 /// The daemon stops while it undoes a confirmed transaction, so the journal is
 /// still there at the next start. If the undo already wrote the running config
 /// because a waiting edit names a file that is gone, that file must start the
-/// daemon. A candidate that the undo did not replace must never start.
+/// daemon. A candidate that the undo did not replace must never start, nor does
+/// a file that the journal does not know.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real transaction runs from its commit to the next start"
+)]
 async fn a_stop_during_an_undo_that_dropped_an_edit_does_not_block_the_next_start() {
     use std::os::unix::fs::PermissionsExt as _;
 
-    for (gone, undo_written) in [(false, true), (true, false), (true, true)] {
-        let case = format!("named file gone: {gone}, undo written: {undo_written}");
+    for (gone, undo_written, recorded) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let case = format!(
+            "named file gone: {gone}, undo written: {undo_written}, digest kept: {recorded}"
+        );
         let dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let config_path = dir.path().join("rustbgpd.toml");
@@ -10026,15 +10038,28 @@ async fn a_stop_during_an_undo_that_dropped_an_edit_does_not_block_the_next_star
         assert_eq!(undo_document.contains("token_file"), !gone, "{case}");
         assert!(launch.locator_path().exists(), "{case}");
 
+        let metadata = dir
+            .path()
+            .join(crate::confirm_journal::v3::METADATA_FILE_NAME);
+        let journal = std::fs::read_to_string(&metadata).unwrap();
+        assert_eq!(journal.contains("undo_sha256"), gone, "{case}");
+        if !recorded {
+            let (before, after) = journal.split_once("\"undo_sha256\":\"").unwrap();
+            let after = after.split_once("\",").unwrap().1;
+            std::fs::write(&metadata, format!("{before}{after}")).unwrap();
+        }
+
+        let before = std::fs::read_to_string(&config_path).unwrap();
         let boot = launch.boot_revert_check().map(|_| ());
         let on_disk = std::fs::read_to_string(&config_path).unwrap();
-        if undo_written {
+        if undo_written && recorded {
             assert_eq!(boot, Ok(()), "{case}");
             assert_snapshot_matches_config(&on_disk, &undo_document);
             assert!(!launch.locator_path().exists(), "{case}");
         } else {
-            assert!(boot.is_err(), "{case}: the candidate was not confirmed");
-            assert_eq!(on_disk, candidate, "{case}");
+            assert!(boot.is_err(), "{case}: nothing proves that this may start");
+            assert_eq!(on_disk, before, "{case}");
+            assert!(launch.locator_path().exists(), "{case}");
         }
         abort.abort();
     }
