@@ -610,7 +610,8 @@ impl RibManager {
             RibUpdate::ReobserveConditionalAdvertisements { .. }
             | RibUpdate::PrepareOutboundPrefixLimits { .. }
             | RibUpdate::StageOutboundPrefixLimits { .. }
-            | RibUpdate::ApplyOutboundPrefixLimits { .. } => true,
+            | RibUpdate::ApplyOutboundPrefixLimits { .. }
+            | RibUpdate::ForgetOutboundPrefixLimit { .. } => true,
             _ => ordered_peer(writer) == Some(peer),
         }
     }

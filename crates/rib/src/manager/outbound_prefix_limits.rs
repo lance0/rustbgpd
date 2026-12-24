@@ -432,18 +432,23 @@ impl OutboundLimitControl {
     }
 
     /// Drop the entry of a neighbor or peer group that a runtime delete
-    /// removed. No other change of the limits is prepared or staged then: the
-    /// daemon runs one configuration change at a time.
+    /// removed. The delete can wait for mailbox room while a reload prepares
+    /// and stages its limits. It is the older change, so it applies to the
+    /// tables from before that reload.
     pub(in crate::manager) fn forget(&mut self, owner: &OutboundPrefixLimitOwner) {
+        let config = match &mut self.staged {
+            Some(staged) => &mut staged.1,
+            None => &mut self.config,
+        };
         match owner {
             OutboundPrefixLimitOwner::Neighbor(endpoint) => {
-                self.config.neighbors.remove(endpoint);
+                config.neighbors.remove(endpoint);
             }
             OutboundPrefixLimitOwner::Interface(interface) => {
-                self.config.interfaces.remove(interface);
+                config.interfaces.remove(interface);
             }
             OutboundPrefixLimitOwner::Group(name) => {
-                self.config.groups.remove(name);
+                config.groups.remove(name);
             }
         }
     }
