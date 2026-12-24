@@ -7,7 +7,7 @@ source formal/tlc.sh
 
 # Request coverage on the clean run. TLC reports each action as new:generated.
 log=$work/model.log
-(cd "$work" && timeout 300s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC \
+(cd "$work" && timeout "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC \
     -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 2 -cleanup -coverage 60 \
     -config "$module.cfg" "$module") >"$log" 2>&1 || { cat "$log"; exit 1; }
 for action in Apply Save Refuse Abort Timeout Confirm Undo Again Resume Breach Enable Disable \

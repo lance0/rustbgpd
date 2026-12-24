@@ -1,21 +1,21 @@
-reviewed: 2f66b45ba65662bd35ae30011eb5da35edeedd00
-crates/evpn-linux/src/reconcile.rs ActorState::same_bum_port
-crates/evpn-linux/src/reconcile.rs ActorState::forget_moved_ports
-crates/evpn-linux/src/reconcile.rs ReconcileActor::prune_missing_bridge_port_permanent_failures
-crates/evpn-linux/src/reconcile.rs ReconcileActor::forget_refusals_of_other_port_states
-crates/evpn-linux/src/reconcile.rs ReconcileActor::bum_port_settled
-crates/evpn-linux/src/reconcile.rs ReconcileActor::record_vlan_bum
-crates/evpn-linux/src/reconcile.rs ReconcileActor::port_may_have_left_its_bridge
-crates/evpn-linux/src/reconcile.rs ReconcileActor::bum_ports_to_rewrite
-crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_ports
-crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_bum_ports
-crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_ac_ports
-crates/evpn-linux/src/enforcement.rs resolve_bum_enforcement
-crates/evpn-linux/src/enforcement.rs BumResolution::check_port
-crates/evpn-linux/src/enforcement.rs hidden_blocked_ports
-crates/evpn-linux/src/bum_filter.rs ObservedBumPortFlags::contradicts
-crates/evpn-linux/src/bum_filter.rs compute_flag_plan
-crates/evpn-linux/src/bum_filter.rs diff_flag_plans
-crates/evpn-linux/src/ac_gate.rs resolve_ac_gate_plan
-crates/evpn-linux/src/ac_gate.rs restore_ops
-crates/evpn-linux/src/snapshot.rs KernelSnapshot::shows_port
+reviewed: 72a1ea6ee8ab3243
+crates/evpn-linux/src/reconcile.rs ActorState::same_bum_port bc3bba824d5cfac0
+crates/evpn-linux/src/reconcile.rs ActorState::forget_moved_ports 61b9e9cde66a07c2
+crates/evpn-linux/src/reconcile.rs ReconcileActor::prune_missing_bridge_port_permanent_failures 277cec47fcc56cb3
+crates/evpn-linux/src/reconcile.rs ReconcileActor::forget_refusals_of_other_port_states 981e558fcb15f3f4
+crates/evpn-linux/src/reconcile.rs ReconcileActor::bum_port_settled 952ffed8678bd818
+crates/evpn-linux/src/reconcile.rs ReconcileActor::record_vlan_bum 5b6213d9bb9ded94
+crates/evpn-linux/src/reconcile.rs ReconcileActor::port_may_have_left_its_bridge cf36476652f9cb3a
+crates/evpn-linux/src/reconcile.rs ReconcileActor::bum_ports_to_rewrite 7a28ad7b6e654194
+crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_ports 5f479b77eca0f817
+crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_bum_ports 10e27fcaa527f50d
+crates/evpn-linux/src/reconcile.rs ReconcileActor::settle_unconfirmed_ac_ports 2bdafcb5046a4347
+crates/evpn-linux/src/enforcement.rs resolve_bum_enforcement 9c3106461378224a
+crates/evpn-linux/src/enforcement.rs BumResolution::check_port 13256152ea75665a
+crates/evpn-linux/src/enforcement.rs hidden_blocked_ports cf0aaf183d892112
+crates/evpn-linux/src/bum_filter.rs ObservedBumPortFlags::contradicts 0522740fc74c8122
+crates/evpn-linux/src/bum_filter.rs compute_flag_plan 97c6fce6e873ad71
+crates/evpn-linux/src/bum_filter.rs diff_flag_plans c7ef706793094e4c
+crates/evpn-linux/src/ac_gate.rs resolve_ac_gate_plan 97ea47e103340628
+crates/evpn-linux/src/ac_gate.rs restore_ops b8647f702b90557c
+crates/evpn-linux/src/snapshot.rs KernelSnapshot::shows_port 993208750b457c56
