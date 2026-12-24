@@ -1302,6 +1302,22 @@ impl RibManager {
         self.refresh_outbound_limit_gauges(peer);
     }
 
+    /// The private scan covered this family even if another family is held.
+    /// A reinstalled limit that never blocked also needs no further replay.
+    pub(super) fn settle_first_table_limit(&mut self, peer: PeerId, afi: Afi) {
+        if self
+            .outbound_limit_control
+            .recovery
+            .get(&peer)
+            .is_some_and(|owed| owed.contains(&afi))
+            && !self.outbound_blocking(peer, afi)
+            && !self.outbound_limit_recovery_gated(peer, afi)
+        {
+            self.complete_outbound_limit_recovery(peer, afi);
+            report_limit_recovered(peer, afi);
+        }
+    }
+
     /// Install this registration's effective limits before its initial feed
     /// is built, so a reconnect starts empty and admits up to the cap
     /// instead of flooding and then discovering it is over one.
@@ -1412,10 +1428,13 @@ impl RibManager {
     /// that record is the only trace of the prefix, so the recovery waits
     /// whether the resync is due or not.
     fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
-        let waits = self.outbound_limit_removed(peer, afi)
-            && ((self.dirty_peers.contains(&peer) && self.dirty_unit_due(peer))
-                || self.is_initial_member_replay(peer)
-                || self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast));
+        // A private first table also owns recovery. Keep the replay parked
+        // even if the maximum is set again before the next page.
+        let waits = self.loc_rib.first_table_open(peer)
+            || (self.outbound_limit_removed(peer, afi)
+                && ((self.dirty_peers.contains(&peer) && self.dirty_unit_due(peer))
+                    || self.is_initial_member_replay(peer)
+                    || self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast)));
         !waits && !self.outbound_limit_recovery_gated(peer, afi)
     }
 
@@ -2100,13 +2119,21 @@ impl RibManager {
     /// defer this family's delivery even when the peer isn't marked dirty.
     fn outbound_limit_recovery_unneeded(&self, peer: PeerId, afi: Afi) -> bool {
         let family = (afi, Safi::Unicast);
-        !self.outbound_blocking(peer, afi)
-            && !self
+        if self.outbound_blocking(peer, afi)
+            || self
                 .outbound_limit_control
                 .recovery
                 .get(&peer)
                 .is_some_and(|owed| owed.contains(&afi))
-            && self.group_capture_fresh(peer)
+        {
+            return false;
+        }
+        // A private join accounts for every sent path in Adj-RIB-Out.
+        // Nothing behind the scan was withheld, even in a forced walk.
+        if self.loc_rib.first_table_open(peer) {
+            return true;
+        }
+        self.group_capture_fresh(peer)
             && !self.force_outbound_peers.contains(&peer)
             && !self.retain_initial_group_admitted(peer)
             && !self.pending_regroup_baseline.contains_key(&peer)
@@ -2273,15 +2300,25 @@ impl RibManager {
             report_limit_recovered(peer, afi);
         } else if opens_capacity {
             self.schedule_outbound_limit_recovery(peer, afi);
-            // A replay starts without a limit, so its pages lack routes only
-            // if one has blocked since. The latch lasts as long as the limit:
-            // the recovery that could reset it waits for the replay.
-            if blocked && limit.is_none() && self.is_initial_member_replay(peer) {
-                self.recover_initial_member_replay(peer, PacedFallbackCause::PrefixLimit);
+            if blocked && limit.is_none() {
+                self.rewind_blocked_table(peer);
             }
         }
         if over_limit && let Some(limit) = limit {
             warn_late_session_over_limit(peer, afi, seeded, limit);
+        }
+    }
+
+    /// Earlier pages can lack routes only if a limit blocked since the
+    /// join. The recovery that could clear that latch waits for the pages.
+    fn rewind_blocked_table(&mut self, peer: PeerId) {
+        if self.is_initial_member_replay(peer) {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::PrefixLimit);
+        } else if self.loc_rib.first_table_open(peer)
+            && !self.resending_first_table(peer)
+            && !self.rewind_first_table(peer, PacedFallbackCause::PrefixLimit)
+        {
+            self.mark_outbound_dirty(peer);
         }
     }
 

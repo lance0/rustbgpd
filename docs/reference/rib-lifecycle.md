@@ -740,6 +740,12 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
   A client that waits for its first page cannot fall behind the change log.
+  Removing an outbound prefix limit set during the join leaves the pages
+  running. If the limit withheld routes, the scan starts over and skips
+  unchanged paths the client already has. This counts toward the same eight
+  restarts as an export-policy change. If an operator's outbound refresh
+  is already resending pages, it finishes that pass before the scan
+  starts over. The repair does not repeat the refresh.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends
