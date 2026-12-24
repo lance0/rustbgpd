@@ -10240,6 +10240,17 @@ impl RibManager {
             // A completed join may share the paged result only with the
             // same lag, writer and reservation checks as a ready member.
             let mut counted_refusal = false;
+            let exposed = self.held_policy_exposed(destination);
+            let unrecorded: Vec<PeerId> = members
+                .iter()
+                .copied()
+                .filter(|&peer| {
+                    self.held_policy_mask(peer) & exposed != 0
+                        && self.shared_capture_group(peer).is_some()
+                        && self.shared_policy_transition_member_ready(peer)
+                })
+                .collect();
+            self.record_before_held_move(&unrecorded);
             members.retain(|&peer| {
                 if self.shared_policy_transition_member_ready(peer)
                     && self.reload_session_member(peer, defer_retries.then_some(destination))
@@ -10253,6 +10264,10 @@ impl RibManager {
                             && let Some(cause) = self.admission_proof_refusal(peer)
                         {
                             cause.into()
+                        } else if self.held_policy_mask(peer) & exposed != 0
+                            && self.initial_group_admitted(peer).is_none()
+                        {
+                            PacedFallbackCause::MissingProof
                         } else if handback && self.policy_member_lagging(peer) {
                             PacedFallbackCause::AlreadyDirty
                         } else {
@@ -10597,6 +10612,21 @@ impl RibManager {
         });
     }
 
+    /// The source of each announced row by key.
+    fn announced_sources(&self, rows: &[crate::route::Route]) -> FastMap<(Prefix, u32), PeerId> {
+        self.replacement_checkpoint(true);
+        let mut index = FastMap::default();
+        index.reserve(rows.len());
+        self.replacement_checkpoint(true);
+        for row in rows {
+            self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::slice_timing::record_work("reserved_index", 1);
+            index.insert((row.prefix, row.path_id), row.peer);
+        }
+        index
+    }
+
     /// Retire only refusals covered by this member's reserved announcements.
     /// A shared winner is never advertised to its source. Its private lane, if
     /// changed, has a separate supplement with its own send reservation.
@@ -10619,19 +10649,8 @@ impl RibManager {
             cleared.push(key);
         };
         if records.capacity() < inventory.announce.len() {
-            let sources = shared_sources.get_or_insert_with(|| {
-                self.replacement_checkpoint(true);
-                let mut index = FastMap::default();
-                index.reserve(inventory.announce.len());
-                self.replacement_checkpoint(true);
-                for row in inventory.announce.iter() {
-                    self.replacement_checkpoint(false);
-                    #[cfg(test)]
-                    super::slice_timing::record_work("reserved_index", 1);
-                    index.insert((row.prefix, row.path_id), row.peer);
-                }
-                index
-            });
+            let sources =
+                shared_sources.get_or_insert_with(|| self.announced_sources(&inventory.announce));
             for key in records {
                 self.replacement_checkpoint(false);
                 #[cfg(test)]
@@ -10998,6 +11017,7 @@ impl RibManager {
         let mut held_inventory = [None, None, None];
         let mut held_sources = [None, None, None];
         let mut held_encode = [None, None, None];
+        let mut held_pools = [(); 3].map(|()| FastMap::default());
         // The 3 non-empty IPv4/IPv6 hold masks may coexist when a second
         // policy move lands between one member's release pages.
         let mut held_peers = HashMap::new();
@@ -11007,6 +11027,8 @@ impl RibManager {
         // turn. Further members take their own walk.
         let mut correction_visits =
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
+        // The same for the routes that records of sent routes gain.
+        let mut record_growth = correction_visits;
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11091,7 +11113,6 @@ impl RibManager {
                     self.held_policy_shared_payload(destination, mask, &inventory)
                 });
                 self.held_policy_member_payload(peer, destination, &inventory, view, mask);
-                held_peers.insert(peer, mask - 1);
                 (
                     &*view,
                     Some(&*held_encode[mask - 1].get_or_insert_with(|| {
@@ -11126,34 +11147,45 @@ impl RibManager {
                     &mut probe_cache,
                 )
             };
+            let mut new_keys = Vec::new();
+            if held && let Ok(envelopes) = &result {
+                new_keys = self.held_policy_new_keys(
+                    peer,
+                    envelopes.iter().map(|(_, update)| update),
+                    held_inventory[mask - 1].as_ref().expect("held projection"),
+                    members,
+                    &mut held_pools[mask - 1],
+                );
+                match record_growth.checked_sub(new_keys.len()) {
+                    Some(left) => record_growth = left,
+                    None if handback.is_some() => {
+                        result = Err((
+                            PacedFallbackCause::IneligibleShape,
+                            "the turn records no further member's new routes",
+                        ));
+                    }
+                    None => {}
+                }
+            }
             let mut growth_refusal = None;
             if held
-                && let Ok(envelopes) = &result
-                && let Err(failure) = self
-                    .reserve_held_policy_handoffs(peer, envelopes.iter().map(|(_, update)| update))
+                && result.is_ok()
+                && let Err(failure) = self.reserve_held_policy_handoffs(peer, &new_keys)
             {
-                drop(result);
-                if prior_old {
-                    // Even the unfiltered delta cannot replace the earlier
-                    // proof. Park a mover; a handback still owns its source.
+                if prior_old || !self.owe_held_withdrawals(peer, &inventory) {
+                    // Only its record names what the member still has to
+                    // withdraw. Park a mover; a handback owns its source.
                     if handback.is_none() {
                         self.record_group_recovery_refusal(peer, failure, false);
+                    } else if !prior_old {
+                        // It waits for its sweep as after a second move.
+                        self.enroll_held_policy_move(peer, mask);
                     }
                     receipt.held_list_growth_refused += 1;
-                    result = Err((failure.cause.into(), "earlier policy sweep still owes keys"));
+                    result = Err((failure.cause.into(), "a policy sweep still owes keys"));
                 } else {
-                    // On the first move, keep the proof until the original
-                    // payload has permits for all its withdrawals.
-                    result = self.prepare_batched_member_envelopes(
-                        peer,
-                        source,
-                        destination,
-                        &inventory,
-                        &inventory.withdraw,
-                        false,
-                        shared_encode.as_ref(),
-                        &mut probe_cache,
-                    );
+                    // Held rows stay as they are. The release finds no record
+                    // and resyncs the member, withdrawing what it owes.
                     growth_refusal = Some(failure);
                 }
             }
@@ -11168,12 +11200,16 @@ impl RibManager {
                         self.record_held_policy_handoffs(
                             peer,
                             envelopes.iter().map(|(_, u)| u),
+                            &new_keys,
                             growth_refusal,
                         );
                         proof_refusals.insert(peer);
                         receipt.held_list_growth_refused += 1;
                     }
                     prepared.insert(peer, envelopes);
+                    if held {
+                        held_peers.insert(peer, (mask - 1, new_keys));
+                    }
                     if first {
                         // After its own corrections, which it never loses.
                         anchored = true;
@@ -11287,9 +11323,7 @@ impl RibManager {
                 self.pending_extra_withdraws.insert(peer, extras);
             }
             if !self.peer_unexportable.is_empty() && prepared.contains_key(&peer) {
-                if let Some(&slot) = held_peers.get(&peer)
-                    && !proof_refusals.contains(&peer)
-                {
+                if let Some(&(slot, _)) = held_peers.get(&peer) {
                     self.clear_reserved_batch_refusals(
                         peer,
                         held_inventory[slot].as_ref().expect("held projection"),
@@ -11386,11 +11420,17 @@ impl RibManager {
             let Some(envelopes) = prepared.remove(&peer) else {
                 continue;
             };
-            if held_peers.contains_key(&peer) {
+            if let Some((slot, new_keys)) = held_peers.get(&peer) {
                 if !proof_refusals.remove(&peer) {
-                    self.record_held_policy_handoffs(peer, envelopes.iter().map(|(_, u)| u), None);
+                    let updates = envelopes.iter().map(|(_, u)| u);
+                    self.record_held_policy_handoffs(peer, updates, new_keys, None);
                 }
-                self.install_held_policy_sources(peer, envelopes.iter().map(|(_, u)| u));
+                self.install_held_policy_sources(
+                    peer,
+                    envelopes.iter().map(|(_, u)| u),
+                    held_inventory[*slot].as_ref().expect("held projection"),
+                    &mut held_sources[*slot],
+                );
             } else {
                 self.clear_uncounted_admitted_receipt(peer, true);
             }
@@ -13884,7 +13924,8 @@ impl RibManager {
         }
     }
 
-    pub(super) fn mark_selection_partial_recovery(&mut self, peer: PeerId) {
+    /// Keep `peer`'s record until the families held for it now are released.
+    pub(super) fn retain_record_for_held_families(&mut self, peer: PeerId) {
         let families = self.selection_receiver_held_families(peer);
         if let Some(session) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session)
@@ -13893,6 +13934,10 @@ impl RibManager {
                 *pending |= held;
             }
         }
+    }
+
+    pub(super) fn mark_selection_partial_recovery(&mut self, peer: PeerId) {
+        self.retain_record_for_held_families(peer);
         if self.dirty_peers.insert(peer) {
             self.dirty_since.insert(peer, super::DirtyEpisode::start());
         }
