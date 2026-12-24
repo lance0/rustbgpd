@@ -8,6 +8,11 @@ After a review, change the commit, to one on main: a squash merge drops others.
 
     check-model-functions.py                        compare with each reviewed commit
     check-model-functions.py --since origin/main    compare all with one commit
+    check-model-functions.py --warn --since HEAD^1  CI on a pull request
+
+The exit status is 1 for a changed function and for an error. With `--warn` a
+changed function is a GitHub warning and the status is 0, but an error still
+exits with 1. $GITHUB_STEP_SUMMARY gets the report too.
 
 Comments, formatting and lint attributes do not count. The reader is lexical. It
 does not expand macros or follow calls: a changed helper, constant or type is
@@ -21,6 +26,7 @@ file (`cfg` variants, two trait impls) count as one. Items under exactly
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -160,12 +166,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Check the functions that formal models describe.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
     parser.add_argument("--since", metavar="COMMIT", help="compare with COMMIT, not the reviewed one")
+    parser.add_argument("--warn", action="store_true", help="GitHub warnings instead of a failure")
     args = parser.parse_args()
     repo = args.repo.resolve()
     lists = sorted((repo / "formal").glob(f"*/{LIST}"))
     if not lists:
         raise SystemExit(f"no formal/*/{LIST} found")
-    failed = False
+    reports = []
     for path in lists:
         first, *lines = path.read_text(encoding="utf-8").splitlines() or [""]
         rows = [line.split() for line in lines]
@@ -173,7 +180,8 @@ def main() -> int:
         if not reviewed or not rows or any(len(row) != 2 for row in rows):
             raise SystemExit(f"{path}: expected `reviewed: <full commit>`, then lines of `path name`")
         commit = args.since or reviewed[1]
-        if git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}") is None:
+        short = git(repo, "rev-parse", "--verify", "--short=12", f"{commit}^{{commit}}")
+        if short is None:
             raise SystemExit(f"{path}: no commit {commit} here. A shallow clone needs "
                              "`git fetch --unshallow`; a squashed branch commit is gone.")
         problems = []
@@ -186,15 +194,22 @@ def main() -> int:
             elif new != old:
                 problems.append(f"{file}: {name} " + ("changed" if old else "is new"))
         if problems:
-            failed = True
             model = path.parent.relative_to(repo)
-            print(f"{model}/README.md describes functions that differ from {commit[:12]}:",
-                  *problems, sep="\n  ")
-            print(f"  Read the model again. If a rule changed, change the model and README and run\n"
-                  f"  {model}/check.sh. Then set `reviewed:` in {model}/{LIST}.")
-    if not failed:
-        print(f"{len(lists)} models: no listed function changed")
-    return int(failed)
+            reports.append("\n  ".join([
+                f"{model}/README.md describes functions that differ from {short.strip()}:", *problems,
+                "Read the model again. If a rule changed, change the model and README and run",
+                f"{model}/check.sh. Once the change is on main, set `reviewed:` in {model}/{LIST}",
+                "to that commit, and say in the commit message why the model holds.",
+            ]))
+            if args.warn:
+                message = reports[-1].replace("%", "%25").replace("\n", "%0A")
+                print(f"::warning file={problems[0].partition(':')[0]},title=Formal model {model.name}::{message}")
+    report = "\n".join(reports) or f"{len(lists)} models: no listed function changed"
+    print(report)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as file:
+            file.write(f"### Functions that formal models describe\n\n```text\n{report}\n```\n")
+    return int(bool(reports) and not args.warn)
 
 
 if __name__ == "__main__":

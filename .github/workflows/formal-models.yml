@@ -1,0 +1,65 @@
+name: Formal models
+
+# Every check under formal/, too slow for pull requests. A pull request gets
+# only a warning for the functions it changes, from public-docs-contract.yml.
+on:
+  schedule:
+    - cron: "23 3 * * 1" # Mondays at 03:23 UTC, Sunday night in US Eastern time
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Run only this model (a directory of formal/)
+        type: string
+        default: ""
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  functions:
+    if: github.repository == 'lance0/rustbgpd'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The commits at which the models were reviewed.
+          fetch-depth: 0
+      - name: Check that each model was reviewed against the current functions
+        run: python3 scripts/check-model-functions.py
+
+  models:
+    if: github.repository == 'lance0/rustbgpd'
+    name: models (${{ matrix.group }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150 # above the 90 minutes that the runner gives one check
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [code, tlc-1, tlc-2, tlc-3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (stable)
+        if: matrix.group == 'code'
+        with:
+          toolchain: stable
+      - name: Install pinned tools
+        shell: bash
+        env:
+          TOOLS: java ${{ matrix.group == 'code' && 'lean kani' || '' }}
+        run: |
+          read -ra tools <<<"$TOOLS"
+          .github/scripts/install-formal-tools.sh "$RUNNER_TEMP/formal" "${tools[@]}" | tee -a "$GITHUB_PATH"
+      - name: Run the models
+        shell: bash
+        env:
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          GROUP: ${{ matrix.group }}
+          MODEL: ${{ inputs.model }}
+          # Hosted runners are slower than the machines the checks were timed on.
+          # The largest check would start eight TLC runs at a time.
+          TLC_TIMEOUT: 30m
+          TLC_WORKERS: "4"
+        run: python3 scripts/run-formal-models.py --group "$GROUP" ${MODEL:+"$MODEL"}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -110,6 +111,7 @@ class CommandTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "--repo", str(self.repo), *args],
             check=False, capture_output=True, text=True,
+            env={**os.environ, "GITHUB_STEP_SUMMARY": str(self.repo / "summary")},
         )
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result.stdout + result.stderr
@@ -132,6 +134,31 @@ class CommandTests(unittest.TestCase):
         self.run_check(1)
         self.run_check(0, "--since", "HEAD")
         self.assertIn("A::f changed", self.run_check(1, "--since", "HEAD~1"))
+
+    def test_pull_request_gets_a_warning_and_a_summary(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.commit()
+        output = self.run_check(0, "--warn", "--since", "HEAD~1")
+        for model in ("one", "two"):
+            self.assertRegex(output, f"(?m)^::warning file=src/a.rs,title=Formal model {model}::"
+                             f"formal/{model}/.*%0A  src/a.rs: A::f changed%0A.*reviewed:")
+        self.assertIn("A::f changed", (self.repo / "summary").read_text(encoding="utf-8"))
+
+    def test_pull_request_gets_no_warning_for_comments_or_older_changes(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() { two() } }")
+        self.commit()
+        self.run_check(1)
+        self.write("src/a.rs", "impl A { fn f() { /* why */ two() } } // more")
+        self.write("formal/one/README.md", "text")
+        self.commit()
+        output = self.run_check(0, "--warn", "--since", "HEAD~1")
+        self.assertEqual(output, "2 models: no listed function changed\n")
+
+    def test_error_is_no_warning(self) -> None:
+        self.write("src/a.rs", "impl A { fn f() {")
+        for args in (("--since", "HEAD"), ("--since", "nowhere"), ()):
+            output = self.run_check(1, "--warn", *args)
+            self.assertNotRegex(output, "::warning|no listed function changed")
 
     def test_new_moved_and_missing_functions_fail(self) -> None:
         self.write("src/a.rs", "")
