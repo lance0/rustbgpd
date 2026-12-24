@@ -6,7 +6,8 @@
 # 0). Set M92_COMPLETENESS_NEGATIVE=1 for the separate load-bearing
 # proof that routes without GoBGP EoRs stop before snapshot/diff.
 # Five source routes enter each RS; baseline exports four (2v4+2v6),
-# and the mutant exports only the named fifth IPv6 control prefix.
+# and the mutant exports those four plus the named fifth IPv6 control
+# prefix.
 
 TOPO="m92-gobgp-v47-rs-differential"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

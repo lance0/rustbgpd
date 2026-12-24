@@ -1959,7 +1959,7 @@ fn stale_peer_graceful_restart_leaves_real_route_state_and_page_versions_unchang
 }
 
 #[test]
-fn accepted_peer_graceful_restart_advances_all_and_advertises_live_fallback() {
+fn accepted_peer_graceful_restart_advances_all_without_changing_the_winner() {
     let mut fixture = lifecycle_page_fixture(false);
     let before = route_page_versions(&fixture.manager);
 
@@ -1977,17 +1977,9 @@ fn accepted_peer_graceful_restart_advances_all_and_advertises_live_fallback() {
     );
     assert_eq!(
         best_peer(&fixture.manager, fixture.shared),
-        PeerId::from_addr(fixture.fallback)
+        PeerId::from_addr(fixture.departing)
     );
-    assert!(
-        drain_outbound(&mut fixture.target_rx)
-            .iter()
-            .flat_map(|update| update.announce.iter())
-            .any(|route| {
-                route.prefix == Prefix::V4(fixture.shared)
-                    && route.peer == PeerId::from_addr(fixture.fallback)
-            })
-    );
+    assert!(drain_outbound(&mut fixture.target_rx).is_empty());
 }
 
 #[test]

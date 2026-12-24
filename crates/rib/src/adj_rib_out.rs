@@ -1991,7 +1991,10 @@ impl AdjRibOut {
 
     #[cfg(test)]
     pub(crate) fn bench_vpn_capacities(&self) -> (usize, usize) {
-        (self.vpn_routes.capacity(), self.vpn_key_path_ids.capacity())
+        (
+            self.vpn_routes.allocated_capacity(),
+            self.vpn_key_path_ids.allocated_capacity(),
+        )
     }
 
     /// Remove every advertised route — unicast, `FlowSpec`, EVPN, BGP-LS,
@@ -2287,13 +2290,13 @@ impl AdjRibOut {
         self.evpn_bodies.len()
     }
 
-    /// Capacity of the EVPN index and of the slab's first segment, the
-    /// one whose growth copies routes.
+    /// Allocated capacity of the EVPN index and of the slab's first segment,
+    /// the one whose growth copies routes.
     #[cfg(test)]
     pub(crate) fn evpn_capacities(&self) -> (usize, usize) {
         let segments = self.evpn_bodies.segment_capacities();
         (
-            self.evpn_index.capacity(),
+            self.evpn_index.allocated_capacity(),
             segments.first().copied().unwrap_or(0),
         )
     }
@@ -2448,12 +2451,12 @@ impl AdjRibOut {
         self.labeled_key_path_ids.len()
     }
 
-    /// Capacity of the labeled route index and the prefix index.
+    /// Allocated capacity of the labeled route index and the prefix index.
     #[cfg(test)]
     pub(crate) fn labeled_capacities(&self) -> (usize, usize) {
         (
-            self.labeled_index.capacity(),
-            self.labeled_key_path_ids.capacity(),
+            self.labeled_index.allocated_capacity(),
+            self.labeled_key_path_ids.allocated_capacity(),
         )
     }
 

@@ -19,9 +19,9 @@
 //! with the same `(VNI, MAC)` only briefly during MAC mobility
 //! transitions, but the function tolerates it deterministically:
 //!
-//! 1. Fresh sticky beats non-sticky: a route with
-//!    [`ProjectedEvpnRoute::sticky`] set (RFC 7432 §15.2; callers set
-//!    this only for fresh routes) outranks any non-sticky contender
+//! 1. Sticky beats non-sticky: a route with
+//!    [`ProjectedEvpnRoute::sticky`] set (RFC 7432 §15.2; callers clear
+//!    it for long-lived stale routes) outranks any non-sticky contender
 //!    regardless of sequence number.
 //! 2. Higher [`ProjectedEvpnRoute::mobility_sequence`] wins. RFC 7432
 //!    §15 puts the higher seq in the more recent advertisement and
@@ -78,9 +78,9 @@ pub struct ProjectedEvpnRoute {
     /// carried a `MAC Mobility` extended community.
     pub mobility_sequence: Option<u32>,
     /// Effective static/sticky flag (RFC 7432 §7.7 / §15.2) from the
-    /// `MAC Mobility` extended community. Callers set this only for fresh
-    /// routes (never for GR-stale, LLGR-stale, or received `LLGR_STALE`
-    /// routes); `false` when no `MAC Mobility` extended community is present.
+    /// `MAC Mobility` extended community. Callers keep it for a GR-stale
+    /// route and clear it for one that is LLGR-stale or carries
+    /// `LLGR_STALE`; `false` when no `MAC Mobility` extended community is present.
     pub sticky: bool,
     /// Ethernet Segment Identifier carried on the Type 2 NLRI.
     /// `EthernetSegmentIdentifier::ZERO` for single-homed CEs;
@@ -443,7 +443,7 @@ impl ProjectedEvpnRoute {
     /// Total preference order between two Type 2 candidates for the same
     /// `(VNI, MAC)`; `Ordering::Greater` means `self` is preferred.
     ///
-    /// Fresh sticky routes (RFC 7432 §15.2) outrank any non-sticky route
+    /// Sticky routes (RFC 7432 §15.2) outrank any non-sticky route
     /// regardless of sequence. When both candidates share the same sticky
     /// bit, higher mobility sequence wins (RFC 7432 §15, `None` means
     /// zero), then the lower `next_hop` (RFC 7432 §15: lowest PE IP on

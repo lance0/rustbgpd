@@ -13,7 +13,8 @@
 #   5. Source withdrawal of one route removes exactly that route from
 #      rustbgpd and the sink; the other RD survives.
 #   6. Nothing is installed into any dataplane: the RR has no MPLS routes
-#      and no kernel routes derived from the VPN family.
+#      and its IPv4/IPv6 kernel tables lack the exact VPNv4/VPNv6 inner
+#      prefixes.
 # The same gate now proves VPNv6 with reused RDs, family/peer-scoped views,
 # same-path RFC 4456 attributes, family-independent withdrawals, and no exact
 # inner-prefix installation in either kernel family.
@@ -23,6 +24,10 @@
 #   - docker build -t gobgp:interop -f tests/interop/Dockerfile.gobgp tests/interop
 #   - containerlab deployed:
 #       containerlab deploy -t tests/interop/m74-vpnv4-reflection-gobgp.clab.yml
+#   - grpcurl and jq installed on the host
+#
+# Usage:
+#   bash tests/interop/scripts/test-m74-vpnv4-reflection-gobgp.sh
 
 TOPO="m74-vpnv4-reflection-gobgp"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

@@ -2230,7 +2230,7 @@ pub(in crate::manager) fn run_shutdown(
     });
     let before = crate::manager::slice_timing::group_work();
     drop(tx);
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     let mut context = Context::from_waker(Waker::noop());
     for _ in 1..=MAX_TURNS {
         if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {

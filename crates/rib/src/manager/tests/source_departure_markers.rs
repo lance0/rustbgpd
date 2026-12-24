@@ -402,7 +402,7 @@ async fn due_service_replies_and_expires_grace_at_the_first_departure_seam() {
         }
         manager.handle_update(down());
         assert!(manager.source_departure.is_some());
-        let mut actor = Box::pin(manager.run());
+        let mut actor = std::pin::pin!(manager.run());
         assert!(
             actor
                 .as_mut()

@@ -24,8 +24,8 @@
 # Addressing remains deliberately fixed: the CLIENT holds the LOWER address
 # (10.0.0.2)
 # so its fresh copies of the dual-originated blue/red RTC /96 NLRIs always
-# win the RR's best-path tiebreak. If the PE's copies were best, GR-stale
-# demotion at the kill would flip the best to the client's copy, the RR
+# win the RR's best-path tiebreak. If the PE's copies were best, LLGR-stale
+# demotion at promotion would flip the best to the client's copy, the RR
 # would withdraw the previously reflected PE copy from the client (RFC
 # 4456 — a client's own route is not reflected back), and GoBGP's
 # v4.6.0 processRTCMembership withdraw path would then withdraw the client's

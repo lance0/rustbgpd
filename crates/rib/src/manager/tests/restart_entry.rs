@@ -1,5 +1,4 @@
-//! Entering graceful restart leaves out the routes whose result cannot
-//! change: a prefix with one path, and one another peer already wins.
+//! Ordinary graceful restart leaves every retained path in its normal rank.
 //!
 //! `full_restart_entry` re-selects and distributes every retained key, which
 //! is the reference these tests compare with.
@@ -311,10 +310,10 @@ fn a_skipped_loser_is_ranked_with_its_current_state() {
     let (mut manager, mut out) = entered();
     manager.handle_update(restart(OTHER, 1, 120, 360));
     assert_eq!(table(&manager), (peer_v4(OTHER), true));
-    // A third, fresh route now beats both in spite of its low preference.
+    // Ordinary GR does not give a fresh, lower-preference path priority.
     announce(&mut manager, THIRD, rows(THIRD, 1, 50));
-    assert_eq!(table(&manager), (peer_v4(THIRD), false));
-    assert_eq!(sent(&mut out), Some(peer_v4(THIRD)));
+    assert_eq!(table(&manager), (peer_v4(OTHER), true));
+    assert_eq!(sent(&mut out), Some(peer_v4(OTHER)));
 
     // The restarted source returns with a better path.
     let (mut manager, mut out) = entered();
@@ -325,7 +324,46 @@ fn a_skipped_loser_is_ranked_with_its_current_state() {
     assert_eq!(sent(&mut out), Some(peer_v4(SOURCE)));
 }
 
-/// A receiver that ranks the losing routes needs them re-ranked.
+/// Ranking every path does not make a status-only change a new rank.
+#[test]
+fn ranking_receivers_keep_their_paths_through_gr_and_replay() {
+    for receives in [Receives::Winner, Receives::AddPath, Receives::ClientBest] {
+        for count in [8, 32, 2048] {
+            let mut manager = new_manager();
+            let mut out = join(&mut manager, 0, receives);
+            announce(&mut manager, SOURCE, rows(SOURCE, count, 200));
+            announce(&mut manager, OTHER, rows(OTHER, count, 100));
+            let mut announcements = 0;
+            while let Ok(update) = out.try_recv().map(delivered) {
+                announcements += update.announce.len();
+            }
+            assert!(announcements >= count as usize);
+            let work = entry_work(|| {
+                manager.handle_update(restart(SOURCE, 1, 120, 360));
+                drain_source_departure(&mut manager);
+                assert!((0..count).all(|row| best(&manager, row).is_stale));
+                manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+                manager.handle_update(received(SOURCE, 2, rows(SOURCE, count, 200)));
+                drain_route_chunks(&mut manager);
+                manager.handle_update(RibUpdate::EndOfRib {
+                    peer: peer_v4(SOURCE),
+                    session_id: 2,
+                    afi: FAMILY.0,
+                    safi: FAMILY.1,
+                });
+                drain_source_departure(&mut manager);
+            });
+            eprintln!("{receives:?}, {count} rows: [selected, staged] = {work:?}");
+            assert_eq!(out.len(), 0, "{receives:?}, {count} rows");
+            assert!((0..count).all(|row| {
+                let winner = best(&manager, row);
+                winner.peer == peer_v4(SOURCE) && !winner.is_stale
+            }));
+        }
+    }
+}
+
+/// A receiver that ranks the losing routes keeps the full entry.
 #[test]
 fn receivers_that_rank_losers_keep_the_full_entry() {
     for receives in [Receives::AddPath, Receives::ClientBest] {

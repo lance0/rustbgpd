@@ -57,7 +57,7 @@ reject() {
     done
     echo "Rejected: $mutation ($(sed -n 's/^\(.*\): checked .*differed \([1-9][0-9]*\).*/\1 \2/p' "$work/replay.log" | paste -sd, | sed 's/,/, /g'))"
 }
-# Each exchange of two neighboring decision steps, stale/RPKI to path ID/handle.
+# Each exchange of two neighboring decision steps, least-preferred/RPKI to path ID/handle.
 for step in {0..12}; do
     reject "swap:$step" "unicast pair"
 done

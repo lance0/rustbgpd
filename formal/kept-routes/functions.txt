@@ -1,4 +1,4 @@
-reviewed: 285a07b1c8188112
+reviewed: 28a201a05fe461e4
 crates/transport/src/session/validation_retention.rs ValidationRetention::gap 5f86a32924113fc5
 crates/transport/src/session/validation_retention.rs ValidationRetention::lacks_only_withheld 75d179fd810287b1
 crates/transport/src/session/validation_retention.rs ValidationRetention::covers_validation 70472cdf553e3953
@@ -21,8 +21,10 @@ crates/transport/src/session/validation_retention.rs PeerSession::retained_input
 crates/transport/src/session/validation_retention.rs PeerSession::retained_input_settles f3d0b31e4f0142e7
 crates/transport/src/session/validation_retention.rs PeerSession::hold_limits_for_replay 94c2cee486e4a943
 crates/transport/src/session/validation_retention.rs PeerSession::capped_during_replay a1a923b0c29f7483
-crates/transport/src/session/validation_retention.rs PeerSession::import_replay_left_to_peer 15d7d2d604bbeec6
+crates/transport/src/session/validation_retention.rs PeerSession::import_replay_left_to_peer 59eb38e43867501a
+crates/transport/src/session/validation_retention.rs PeerSession::accepted_routes_can_close da6a86e0728a90da
 crates/transport/src/session/validation_retention.rs PeerSession::evaluate_with_tables_in_use 5ab0a7c8c1cb6afa
+crates/transport/src/session/validation_retention.rs PeerSession::evaluate_left_to_peer c6247cefe6437688
 crates/transport/src/session/validation_retention.rs PeerSession::capped_family 324f8271f86cba85
 crates/transport/src/session/validation_retention.rs PeerSession::refresh_unicast_after_overflow 586a963176bf6b36
 crates/transport/src/session/validation_retention.rs PeerSession::inputs_before_first_route 686167319f03181f

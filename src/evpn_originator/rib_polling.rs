@@ -464,7 +464,8 @@ pub(super) fn build_remote_views(
             let (sticky, seq) = extract_mac_mobility_full(&r.attributes);
             // A higher sequence under another RD can hide this claim in
             // both mobility views. Do not change either winner for an alert.
-            if sticky && rustbgpd_rib::evpn_stale_rank(r) == 0 {
+            // A retained claim keeps its rank but is not fresh evidence.
+            if sticky && !r.is_stale && rustbgpd_rib::evpn_stale_rank(r) == 0 {
                 fresh_sticky.insert((vni, macip.mac));
             }
             Some((
