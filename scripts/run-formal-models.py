@@ -17,6 +17,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -40,19 +41,39 @@ def find_checks(repo: Path) -> dict[str, tuple[str, Path]]:
     return checks
 
 
+def end_session(leader: int) -> None:
+    """Wait for the leader to exit, then kill the rest of its session.
+
+    A `timeout` inside a check has a process group of its own, which the one
+    around the check does not reach. The leader is not reaped yet, so its number
+    cannot belong to another process.
+    """
+    os.waitid(os.P_PID, leader, os.WEXITED | os.WNOWAIT)
+    subprocess.run(["pkill", "-KILL", "-s", str(leader)], check=False)
+
+
 def run(repo: Path, path: Path, limit: str) -> tuple[str, int]:
     """Run one check, show its output and return its result and distinct states."""
     program = "bash" if path.suffix == ".sh" else sys.executable
     process = subprocess.Popen(
         ["timeout", "--kill-after=30s", limit, program, str(path.relative_to(repo))],
         cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+        start_new_session=True,
     )
     assert process.stdout is not None
+    # What is left may hold the pipe, so do not wait for its end first.
+    cleanup = threading.Thread(target=end_session, args=(process.pid,))
+    cleanup.start()
     states = 0
-    for line in process.stdout:
-        print(line, end="", flush=True)
-        found = re.search(r"([\d,]+) distinct states", line)
-        states += int(found[1].replace(",", "")) if found else 0
+    try:
+        for line in process.stdout:
+            print(line, end="", flush=True)
+            found = re.search(r"([\d,]+) distinct states", line)
+            states += int(found[1].replace(",", "")) if found else 0
+        cleanup.join()
+    except BaseException:  # Ctrl-C does not reach the new session
+        process.terminate()
+        raise
     status = process.wait()
     if status == 0:
         return "passed", states

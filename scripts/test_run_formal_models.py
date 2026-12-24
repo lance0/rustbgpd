@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from importlib import util
 from pathlib import Path
@@ -16,6 +17,14 @@ SPEC = util.spec_from_file_location("run_formal_models", SCRIPT)
 assert SPEC is not None and SPEC.loader is not None
 runner = util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
+
+
+def running(pid: int) -> bool:
+    """Whether the process exists and is more than an exit status to collect."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rpartition(")")[2].split()[0] not in "ZX"
+    except (FileNotFoundError, ProcessLookupError):
+        return False
 
 
 class RunnerTests(unittest.TestCase):
@@ -56,6 +65,18 @@ class RunnerTests(unittest.TestCase):
     def test_slow_check_is_stopped(self) -> None:
         self.check("b", "sleep 60")
         self.assertIn("| b | **over 0.2s** |", self.run_models(1, "b", "--timeout", "0.2s"))
+
+    def test_stopped_check_leaves_no_process(self) -> None:
+        # A `timeout` in a check has a process group of its own. The first one
+        # also holds the pipe that the runner reads.
+        self.check("b", "timeout 60 sleep 60 & echo $! >>pids\n"
+                        "timeout 60 sleep 60 >/dev/null 2>&1 & echo $! >>pids\nwait")
+        start = time.monotonic()
+        self.assertIn("| b | **over 1s** |", self.run_models(1, "b", "--timeout", "1s"))
+        self.assertLess(time.monotonic() - start, 30)
+        pids = (self.repo / "pids").read_text(encoding="utf-8").split()
+        self.assertEqual(len(pids), 2)
+        self.assertEqual([pid for pid in pids if running(int(pid))], [])
 
     def test_second_script_and_python_check_run(self) -> None:
         self.check("a", "exit 1", "check-limits.sh")
