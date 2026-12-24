@@ -73,10 +73,33 @@ frr_has_type2() {
     echo "$out" | grep -A1 -iF "$mac" | grep -F "$RUSTBGPD_IP" >/dev/null
 }
 
-# Does FRR list a Type 3 IMET route originating from rustbgpd?
+# Every Type 3 IMET NLRI key FRR learned, across tags, RDs and originators.
+# Fails if the query or parse fails.
+frr_type3_keys() {
+    local dump
+    dump=$(frr_vtysh_strict "show bgp l2vpn evpn route type multicast json") || return 1
+    printf '%s\n' "$dump" | jq -er '
+        [ to_entries[] | select(.value | type == "object") | .value
+          | to_entries[] | select(.value | type == "object" and has("paths"))
+          | select(.key | startswith("[3]:")) | .key ]
+    ' 2>/dev/null
+}
+
+# Number of Type 3 routes in FRR's EVPN table, whatever their origin/tag.
+frr_type3_count() {
+    local keys
+    keys=$(frr_type3_keys) || return 1
+    printf '%s\n' "$keys" | jq -er 'length' 2>/dev/null
+}
+
+# Does FRR list exactly one Type 3 IMET route, for tag 0 and rustbgpd's VTEP?
 frr_has_type3() {
-    frr_vtysh "show bgp l2vpn evpn route type multicast" \
-        | grep -F "$RUSTBGPD_IP" >/dev/null
+    local keys expected
+    keys=$(frr_type3_keys) || return 1
+    expected="[3]:[0]:[32]:[${RUSTBGPD_IP}]"
+    printf '%s\n' "$keys" | jq -e --arg expected "$expected" '
+        length == 1 and .[0] == $expected
+    ' >/dev/null 2>&1
 }
 
 # Absence checks succeed only when the FRR query itself succeeded AND the
@@ -90,9 +113,9 @@ frr_type2_absent() {
 }
 
 frr_type3_absent() {
-    local out
-    out=$(frr_vtysh_strict "show bgp l2vpn evpn route type multicast") || return 1
-    ! echo "$out" | grep -F "$RUSTBGPD_IP" >/dev/null
+    local count
+    count=$(frr_type3_count) || return 1
+    [ "$count" = 0 ]
 }
 
 # Inject a static MAC on the rustbgpd container's non-VXLAN bridge

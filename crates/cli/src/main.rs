@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![deny(clippy::all)]
 // The CLI calls no deprecated RPC: bounded page RPCs replace every deprecated
 // whole-table read. `forbid` would also refuse the `allow` that clap's derives
 // emit, so a test in `connection.rs` refuses a local `allow` or `expect`.

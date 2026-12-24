@@ -30,9 +30,8 @@
 #   - iproute2 bridge/fdb.c (NHID print path)
 #   - iproute2 ip/ipnexthop.c (group print path)
 #
-# Manual/local only — containerlab needs privileges CI doesn't
-# carry. M39's privileged-runner gate (ROADMAP follow-up) covers
-# this slot when it lands.
+# Runs in the kernel-dataplane workflow on GitHub-hosted ubuntu-latest;
+# setup-dataplane-host provides the privileges and kernel modules.
 
 TOPO="m40-evpn-aliasing-ecmp-frr"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
