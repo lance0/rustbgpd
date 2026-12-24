@@ -2046,8 +2046,8 @@ API remains responsive rather than blocking behind thousands of queued route
 updates.
 
 The July comparison-summary ranking is removed. Its historical raw rows remain
-in the table above. Latest comparative claims rest on the v0.84.0 campaign
-of 2026-11-22 (three shuffled repetitions,
+in the table above. The latest comparative claims rest on the v0.84.0
+campaign of 2026-11-22 (three shuffled repetitions,
 [receipt](perf/competitive-bgperf2-v0840-2026-11.md)) under
 [Results](#results). The counterbalanced v0.68.0 campaign there is the
 earlier record.
@@ -2151,7 +2151,7 @@ Measurement environment: AMD Ryzen Threadripper 7970X (32 cores /
 
 End-to-end system benchmarks use [bgperf2](https://github.com/netenglabs/bgperf2),
 a Docker-based BGP benchmarking harness. bgperf2 lives outside the rustbgpd repo.
-The latest v0.84.0 campaign ran 60 cells in three shuffled repetitions on
+The latest campaign (v0.84.0) ran 60 cells in three shuffled repetitions on
 [bgperf2 `68b7402`](https://github.com/lance0/bgperf2/commit/68b74022f73952ba2a112eb87b01ce0487b893bf);
 its [receipt](perf/competitive-bgperf2-v0840-2026-11.md) records the images,
 source revisions and seeds. The earlier v0.68.0 campaign pinned

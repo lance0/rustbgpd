@@ -3,10 +3,10 @@
 #
 # Inject a FlowSpec rule first so FRR has a steady-state, untagged
 # path. Then toggle NeighborService.SetGracefulShutdown on and off
-# without route churn. FRR 10.7.1's FlowSpec JSON/text views do not
-# expose standard communities, so the test captures the actual BGP
-# UPDATE bytes in the FRR container and checks for 0xffff0000 on the
-# wire. This proves the FlowSpec-specific outbound advertise path calls
+# without route churn. FRR's FlowSpec JSON/text views do not expose
+# standard communities (seen with FRR 10.3.1), so the test captures the
+# actual BGP UPDATE bytes in the FRR container and checks for 0xffff0000
+# on the wire. This proves the FlowSpec-specific outbound advertise path calls
 # attach_graceful_shutdown_if_enabled during force re-emit.
 
 set -euo pipefail
