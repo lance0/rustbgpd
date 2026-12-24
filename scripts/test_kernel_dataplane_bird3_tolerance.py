@@ -25,9 +25,9 @@ INSTALLER = ROOT / ".github" / "scripts" / "install-bird3.sh"
 
 EXPECTED_JOBS = """
 classify_changes bird3_archive prime_dev_image
-m36_m37_m37-ip_m38 m39
-m39b m48 m60 m61 m62 m40 m42_m50_m52_m58 m53 m51 m108 m43 m47
-m69 m70 m65 m71 m72 m66 m67 m68 m121 netns
+m36_m37_m37-ip_m38 m109_m117_m60_m62_m40 m53_m53b_m53c_m53d_m47
+m51_m51b_m108_m69_m70 m39_m39b_m110_m48_m61_m68 m65_m71_m72 m66_m67
+m42_m50_m52_m58 m43 m121 m123 netns
 """.split()
 
 EXCUSE = "m43=skipped (bird3 archive unavailable upstream)"
@@ -101,7 +101,7 @@ class Bird3ToleranceTests(unittest.TestCase):
         self.assertIn(f"{EXCUSE}\n", result.stdout)
         self.assertIn(f"::warning::{EXCUSE}", result.stdout)
         # Every other scenario keeps its ordinary roster entry.
-        self.assertIn("m47=success\n", result.stdout)
+        self.assertIn("m53_m53b_m53c_m53d_m47=success\n", result.stdout)
 
     def test_m43_running_and_failing_still_fails(self) -> None:
         result = run_aggregate(
@@ -173,7 +173,7 @@ class Bird3ToleranceTests(unittest.TestCase):
 
     def test_unavailable_excuses_only_m43(self) -> None:
         needs = needs_context(bird3_status="unavailable", m43_result="skipped")
-        needs["m51"] = {"result": "skipped"}
+        needs["m109_m117_m60_m62_m40"] = {"result": "skipped"}
         result = run_aggregate(needs)
         self.assertEqual(1, result.returncode, result.stdout)
 

@@ -1,27 +1,27 @@
-reviewed: 71c4e930105b77229389cb45782dd6069378ca6f
-src/config/mod.rs plan_reload_peer_actions
-src/config/mod.rs transport_session_change
-src/config/mod.rs PreparedDatasetGeneration::rebind
-src/config/mod.rs StagedDatasetCommit::commit
-src/config/mod.rs DatasetRollback::restore
-src/peer_manager/generation.rs PeerManager::dataset_change_needs_new_handles
-src/peer_manager/generation.rs PeerManager::apply_resolved_generation
-src/peer_manager/generation.rs PeerManager::set_export_reload_holds
-src/peer_manager/generation.rs PeerManager::fail_reload_generation
-src/peer_manager/generation.rs PeerManager::unwind_reload_generation
-src/peer_manager/unnumbered.rs PeerManager::binding_needs_replacement
-src/peer_manager/unnumbered.rs PeerManager::install_binding_gate
-src/peer_manager/inbound.rs ManagedPeerState::dynamic_policy_deferred
-src/peer_manager/policy.rs PeerManager::peer_group_hot_cohort
-src/peer_manager/lifecycle.rs PeerManager::hot_export_holds
-src/peer_manager/lifecycle.rs ImportLimitPair::for_install
-src/peer_manager/lifecycle.rs copy_import_limits
-src/peer_manager/conditional.rs PeerManager::conditional_set_with_bindings
-src/peer_manager/conditional.rs pair_gates
-src/peer_manager/notifications.rs PeerManager::handle_session_task_exit
-crates/rib/src/manager/outbound_credit.rs RibManager::export_reload_held
-crates/policy/src/datasets.rs consistent
-crates/policy/src/datasets.rs DatasetHandle::retirement_copy
-crates/policy/src/datasets.rs DatasetHandle::pin_at
-crates/policy/src/datasets.rs DatasetHandle::publish
-crates/policy/src/eval.rs PinnedFrame::pin_group
+reviewed: 03ce81e69a68ff48
+src/config/mod.rs plan_reload_peer_actions 5da76eebb213d8a9
+src/config/mod.rs transport_session_change 42647eb4e8208582
+src/config/mod.rs PreparedDatasetGeneration::rebind 19174dabff867814
+src/config/mod.rs StagedDatasetCommit::commit f3f6e45039e39f55
+src/config/mod.rs DatasetRollback::restore fb2431e3c5955c09
+src/peer_manager/generation.rs PeerManager::dataset_change_needs_new_handles 2dd066fc08988680
+src/peer_manager/generation.rs PeerManager::apply_resolved_generation b952524a0605dc5f
+src/peer_manager/generation.rs PeerManager::set_export_reload_holds 9b89db0c185959cd
+src/peer_manager/generation.rs PeerManager::fail_reload_generation 8eac7147772d738e
+src/peer_manager/generation.rs PeerManager::unwind_reload_generation aca93a2805c721ef
+src/peer_manager/unnumbered.rs PeerManager::binding_needs_replacement 9a9879b0641be7ad
+src/peer_manager/unnumbered.rs PeerManager::install_binding_gate 7298aca265fc2f73
+src/peer_manager/inbound.rs ManagedPeerState::dynamic_policy_deferred 60ab2208d005923d
+src/peer_manager/policy.rs PeerManager::peer_group_hot_cohort db5775df3784e669
+src/peer_manager/lifecycle.rs PeerManager::hot_export_holds 6c7b68eabda6f1ba
+src/peer_manager/lifecycle.rs ImportLimitPair::for_install e819cde10112258d
+src/peer_manager/lifecycle.rs copy_import_limits b9d83d3b4911e295
+src/peer_manager/conditional.rs PeerManager::conditional_set_with_bindings 731f5e9359dd0b69
+src/peer_manager/conditional.rs pair_gates e42ee83498e88372
+src/peer_manager/notifications.rs PeerManager::handle_session_task_exit e6874bbadde4afae
+crates/rib/src/manager/outbound_credit.rs RibManager::export_reload_held d22a06fd63697d73
+crates/policy/src/datasets.rs consistent 95871208bf0a4474
+crates/policy/src/datasets.rs DatasetHandle::retirement_copy da021679fdae153f
+crates/policy/src/datasets.rs DatasetHandle::pin_at 1a86a23a659e3aa3
+crates/policy/src/datasets.rs DatasetHandle::publish 46753e9fad015ae1
+crates/policy/src/eval.rs PinnedFrame::pin_group 4af7e4352ce81259

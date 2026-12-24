@@ -1,5 +1,7 @@
 //! A startup hold on one unicast family beside the other family's sessions.
 
+mod early_clients;
+
 use super::*;
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -410,7 +412,8 @@ enum Stop {
 /// `leaving_v6` rows of IPv6 leave again, then the pages stop. Before the
 /// resync runs, another IPv6 neighbor reconnects, which holds IPv6 again. The
 /// record alone names the rows that left and has no room for the resync, so
-/// it must not go before they are withdrawn.
+/// it must not go before they are withdrawn. An IPv6 row also changes, whose
+/// key the release had sent.
 fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
     const ROWS: u32 = 5_000;
     const RECONNECTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
@@ -438,14 +441,23 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
             (peer_v4(address), client, BTreeSet::new())
         })
         .collect();
-    let read = |clients: &mut Vec<(PeerId, mpsc::Receiver<_>, BTreeSet<Prefix>)>| {
-        for (_, client, rows) in clients {
+    let v6 = v6_rows(1_300);
+    let mut changed = v6[v6.len() - 1].clone();
+    changed.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Incomplete)]);
+    let mut has_change = BTreeSet::new();
+    let mut read = |clients: &mut Vec<(PeerId, mpsc::Receiver<_>, BTreeSet<Prefix>)>| {
+        for (peer, client, rows) in clients {
             while let Ok(update) = client.try_recv() {
                 let update: OutboundRouteUpdate = update;
                 for (prefix, _) in update.unicast_withdrawals() {
                     rows.remove(prefix);
                 }
                 rows.extend(update.announce.iter().map(|route| route.prefix));
+                if update.announce.iter().any(|route| {
+                    route.prefix == changed.prefix && route.attributes == changed.attributes
+                }) {
+                    has_change.insert(*peer);
+                }
             }
         }
     };
@@ -460,7 +472,6 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
     for update in v6_collision() {
         manager.handle_update(update);
     }
-    let v6 = v6_rows(1_300);
     manager.handle_update(v6_refresh().swap_remove(0));
     manager.handle_update(update(V6_WAITER, v6.clone()));
     drain_route_chunks(&mut manager);
@@ -534,6 +545,8 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
         manager.handle_update(update);
     }
     assert!(manager.selection_deferred(V6));
+    manager.handle_update(update(V6_WAITER, vec![changed.clone()]));
+    drain_route_chunks(&mut manager);
     let keys_read = || {
         let work = crate::manager::slice_timing::group_work();
         work.get("owed_record_keys").copied().unwrap_or(0)
@@ -591,6 +604,7 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
         assert_eq!(rows.len(), expected.len(), "{context}");
         assert!(!manager.dirty_peers.contains(peer), "{context}");
     }
+    assert_eq!(has_change.len(), clients.len(), "{context}: old attributes");
     for rows in &held {
         assert!(!rows.contains(&v4_left), "{context}: withdrawn late");
         assert_eq!(in_v6(rows), v6.len(), "{context}: held rows stay");
@@ -622,4 +636,5 @@ fn a_full_record_is_read_once_per_client() {
     stopped_tables_held_again(Stop::Lag, 1, 32);
 }
 
+mod one_sender;
 mod random;

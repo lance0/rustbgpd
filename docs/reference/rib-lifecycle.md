@@ -642,12 +642,22 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
-  of a one-turn resync: it rescans the table in pages, sending each key's
-  current row against what the member was sent, then sweeps the member's
+  of a one-turn resync: it starts its own pass through the group table in
+  prefix order, so neighboring routes with equal attributes can share an
+  UPDATE. The same page limit and rules for denied routes and table growth
+  apply as on the shared scan below, with one difference: when the denied
+  routes fit in one page, they follow the table as a list and the pass
+  skips the Loc-RIB. It checks each current row against
+  what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   It also pages through the member's export-policy denials for routes that
-  left the table meanwhile. End-of-RIB still follows the complete table,
-  once. A replay that rewinds more than 8 times (repair-log overflows, or
+  left the table meanwhile. If one unicast family leaves the startup hold
+  while the other is still going out in pages, the release sends the missing
+  routes first. For a family that started empty, the rescan skips those
+  announcements while their routes remain current. A change or a failed
+  delivery can require a resend. The client can still see earlier pages
+  of the other family again. End-of-RIB follows the complete
+  table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
   the join completes. A policy reload can redirect a partial unicast
@@ -1592,6 +1602,13 @@ check, such as a peer-group lookup. A queued change or a read waiting
 for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
+
+A grouped client that connects before the first awaited source can
+receive End-of-RIB for an empty table before the hold starts. Another
+client can connect while the release is running. The RIB keeps a sorted
+record of the routes each of them was sent, and merges each page of new
+keys into it. The merge uses only the slots already reserved for those
+keys.
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
