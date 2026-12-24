@@ -10605,6 +10605,12 @@ impl RibManager {
                 primary_run.clear();
                 release_primary_due = true;
                 self.advance_unicast_release();
+                // The next policy command can wait for a detached table to give
+                // up the build slot. Free a page even if this step opened a
+                // delivery: in an overflowed family every step can open one.
+                if self.optional_destination_retirement_active() {
+                    self.advance_optional_destination_retirement();
+                }
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
                     self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
