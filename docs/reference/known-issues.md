@@ -432,16 +432,6 @@ resolved.
   restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
   their family.
 
-- **A client can keep a route withdrawn during the End-of-RIB window
-  after a planned restart.** In v0.90.0 and v0.89.1, this can happen when
-  more than 64 clients are in one update group, a reload allows more
-  routes, and one of those routes is withdrawn in the short window while
-  End-of-RIB is still going out to the clients. A client can keep the
-  withdrawn route until its session resets. It has not been seen in 40
-  aimed restarts of the real daemon. Do not reload before End-of-RIB has
-  gone to all clients; if a client keeps a route after such a reload,
-  reset its session.
-
 - **The daemon can refuse to start after a confirmed `[[fib_tables]]`
   change.** In v0.90.0 and v0.89.1, a confirmed transaction that changes only
   `[[fib_tables]]` is accepted even if a dataset file was edited, or a symlink
@@ -469,8 +459,9 @@ resolved.
   on, or when a session with `add_path.receive_max` has more than 65,536
   rejected routes. In the last case a path can also get lost;
   `rbgp neighbor ADDRESS refresh-in` asks for it again. With
-  `retain_pre_policy`, routes above the limit can also get in for a short time. A closed session has `bgp_max_prefix_latched` = 1; bring it back
-  with `rbgp neighbor ADDRESS enable`. To avoid the close, leave more room in the
+  `retain_pre_policy`, routes above the limit can also get in for a short time.
+  A closed session has `bgp_max_prefix_latched` = 1; bring it back with
+  `rbgp neighbor ADDRESS enable`. To avoid the close, leave more room in the
   limits, or set `max_prefix_action = "block"`, which withholds routes above a
   limit instead (not possible together with `max_prefixes`).
 
@@ -494,6 +485,13 @@ resolved.
   [Remote MACs left in an old bridge VLAN](../how-to/evpn-vtep-troubleshooting.md#remote-macs-left-in-an-old-bridge-vlan).
 
 ## Resolved
+
+- **A client could keep a route withdrawn during the End-of-RIB window
+  after a planned restart.** Fixed in v0.90.0. In v0.89.1, this could happen
+  when many clients share one update group, a reload allows more routes, and
+  one of those routes is withdrawn in the short window while End-of-RIB is
+  still going out to the clients. If a client kept such a route, reset its
+  session.
 
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
