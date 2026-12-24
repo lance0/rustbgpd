@@ -519,3 +519,26 @@ async fn row_of_a_lost_tunnel_mapping_is_not_left_silently() {
         h.shutdown().await;
     }
 }
+
+/// One of two deleted instances comes back while the other one's delete is
+/// unanswered. The other one is still removed, without a further change.
+#[tokio::test(start_paused = true)]
+async fn restored_instance_does_not_drop_the_removal_of_another() {
+    let rows = [(100, 10), (200, 20)];
+    let mut h = installed(&rows, wanted(&[100, 200], 5)).await;
+    h.handle.set_silent_removals(Some((vni(200), false)));
+    h.intent_tx
+        .send(intent(2, instances(&[]), RemoteMacTable::new()))
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(h.handle.silent_waits().len(), 1);
+    assert!(unicast(&h.handle, 200) + flood(&h.handle, 200) > 0);
+    h.handle.set_silent_removals(None);
+    h.intent_tx
+        .send(intent(3, instances(&rows[..1]), wanted(&[100], 5)))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!((unicast(&h.handle, 200), flood(&h.handle, 200)), (0, 0));
+    assert_eq!((unicast(&h.handle, 100), flood(&h.handle, 100)), (5, 1));
+    h.shutdown().await;
+}

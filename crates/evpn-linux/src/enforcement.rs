@@ -64,11 +64,6 @@ fn enforced_ports<'a>(
                     })
                 })
         });
-    } else if bridge.vlan_filtering {
-        // No instance has a VLAN here. The row outlived its instance, or the
-        // instance names no VLAN and is not ready. The bridge's VLANs still
-        // need flooding.
-        ports.clear();
     } else if entry.drained {
         for other in intent.iter().filter(|other| {
             other.esi != entry.esi
@@ -191,7 +186,7 @@ pub(crate) fn resolve_bum_enforcement(
                         entry.bridge
                     ),
                 }
-            } else if link.vlan_filtering && ports.as_ref().is_ok_and(Vec::is_empty) {
+            } else if vlans.is_some() && ports.as_ref().is_ok_and(Vec::is_empty) {
                 BumEnforcementReadiness::NotReady {
                     reason: format!(
                         "bridge {} has no matching CE port for VNI {}",
@@ -519,15 +514,15 @@ mod tests {
         }
     }
 
-    /// The row of a deleted instance can stay for a moment. Without it no VLAN
-    /// of the bridge is configured, and the ones that are left keep flooding.
+    /// Remote VTEPs also flood to an instance without a `bridge_vlan` on a
+    /// VLAN-aware bridge. Its segment stays suppressed on all CE ports.
     #[test]
-    fn row_on_a_bridge_without_a_configured_vlan_suppresses_nothing() {
+    fn segment_without_a_configured_vlan_covers_all_ce_ports() {
         use crate::snapshot::{BumVlans, KernelBridgePortVlanInfo, KernelBridgeVlanInfo};
         for (filtering, configured, suppressed) in [
             (false, false, vec![10, 11]),
             (true, true, vec![10]),
-            (true, false, vec![]),
+            (true, false, vec![10, 11]),
         ] {
             let mut snapshot = two_port_bridge();
             let bridge = snapshot.links.get_mut("br0").unwrap();

@@ -2848,6 +2848,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             undecided,
             extra_vlans,
         } = crate::enforcement::resolve_bum_enforcement(&intent.bum_enforcement, &snapshot);
+        // The row of a deleted or moved instance can stay for a moment. On a
+        // VLAN-aware bridge without a configured VLAN it must not cut the
+        // other VLANs. A configured instance without a `bridge_vlan` stays
+        // suppressed: remote VTEPs still flood to it.
+        for row in &mut bum_enforcement {
+            let instance = intent.instances.get(row.vni);
+            if instance.is_none_or(|i| i.bridge.as_ref() != Some(&row.bridge))
+                && !snapshot.bum_vlans.contains_key(&row.bridge)
+                && (snapshot.links.get(&row.bridge)).is_some_and(|link| link.vlan_filtering)
+            {
+                row.ce_port_ifindexes.clear();
+                row.readiness = rustbgpd_evpn::BumEnforcementReadiness::NotReady {
+                    reason: format!("bridge {} has no instance for VNI {}", row.bridge, row.vni),
+                };
+            }
+        }
         if self.config.apply_bum_enforcement && !snapshot.link_dump_incomplete {
             for &(ifindex, vlan) in extra_vlans.difference(&self.state.warned_extra_vlans) {
                 tracing::warn!(
