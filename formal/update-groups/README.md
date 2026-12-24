@@ -37,9 +37,9 @@ The rules for the hold come from two texts, not from the code. RFC 4724, section
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,808,889 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 3,043,768 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,266,572 |
-| `hold-injected`: the same with injected routes that pass the hold, without moves | 2 | 4 | 1,903,390 |
+| `hold-injected`: the same with injected routes that pass the hold, without moves | 2 | 4 | 2,022,214 |
 
 An event is a route change, a session change, a move, giving up the pages, the start of a hold, or an injected route that comes or goes in it. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
@@ -60,7 +60,8 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | The same for a prepared move | `HoldsItsView` |
 | What a client was sent is recorded before the table changes | `HoldsItsView` |
 | If a shared move during a hold drops a client's record, the held withdrawals of the move are noted for its resync | `HoldsItsView` |
-| During a hold, a first table goes out in pages only if the held family has no selected route that has to wait | `NothingBeforeRelease` |
+| During a hold, the pages of a first table pass over the routes of the held family that have to wait | `NothingBeforeRelease` |
+| If they passed over one, the client's record stays until the release | `HoldsItsView` |
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
 | The two groups of a prepared move wait for route changes, so the prepared difference still fits | `HoldsItsView` |
@@ -91,8 +92,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
 | `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase with `CleanDelivery`, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
 | `Hold` | `retain_selection_group_admission` |
-| `Pages` | `paced_shape`, `held_beside_live_unicast`, `LocRib::holdable_unicast` |
-| `Inject`, `Passes` | `unicast_deferral_exempt` |
+| `Pages` | `paced_shape`, `held_beside_live_unicast` |
+| `Inject`, `Passes`; `pass` in `Page` | `unicast_deferral_exempt`; `AdvEntry::held_back` |
 | `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |

@@ -13338,6 +13338,11 @@ impl RibManager {
             })
     }
 
+    /// Whether a selection hold keeps back IPv4 and IPv6 unicast routes.
+    pub(in crate::manager) fn held_unicast(&self) -> [bool; 2] {
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)))
+    }
+
     /// `(rs_asn, peer_asn)` for a session that enforces RFC 7947 control
     /// communities, `None` otherwise.
     pub(in crate::manager) fn rs_control_context(&self, peer: PeerId) -> Option<(u32, u32)> {

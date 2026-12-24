@@ -1013,11 +1013,7 @@ impl GroupRibOut {
         release_hash_map(&mut self.visible_rejections, checkpoint);
         self.policy_filtered
             .release_with(checkpoint, |(_, paths), checkpoint| {
-                if self.per_client_best {
-                    paths.release(checkpoint);
-                } else {
-                    self.single_best_denials.retire_prefix(paths, checkpoint);
-                }
+                paths.release(checkpoint);
             });
         crate::adj_rib_out::release_sharded_map(&mut self.vpn_policy_denied, checkpoint);
         self.otc_blocked.retire_with(checkpoint);
@@ -1815,11 +1811,11 @@ impl GroupRibOut {
         let Some(new) = self.adv_entry_for(member, &prefix, path_id, Some(rs)) else {
             return old.map_or(SlotChange::Same, |_| SlotChange::Withdraw);
         };
-        let route = self.rewritten_entry_route(new, rs);
+        let route = self.rewritten_entry_route(new, Some(rs));
         if old.is_some_and(|old| {
             old.nh == new.nh
                 && old.local_source == new.local_source
-                && routes_equal(&source.rewritten_entry_route(old, rs), &route)
+                && routes_equal(&source.rewritten_entry_route(old, Some(rs)), &route)
         }) {
             return SlotChange::Same;
         }
@@ -2362,14 +2358,15 @@ impl GroupRibOut {
             .filter(|entry| !super::distribution::otc_egress_blocked(entry.route, self.local_role))
     }
 
+    /// RFC 7947: prepend from the source tags, scrub the post-policy route.
     pub(in crate::manager) fn rewritten_entry_route(
         &self,
         entry: AdvEntry<'_>,
-        rs: (u32, u32),
+        rs: Option<(u32, u32)>,
     ) -> Route {
         let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
         let mut route = entry.route.clone();
-        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, Some(rs));
+        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, rs);
         route
     }
 
@@ -2381,7 +2378,7 @@ impl GroupRibOut {
         rs: Option<(u32, u32)>,
         writer: &dyn crate::update::ExactExportSnapshot,
     ) -> bool {
-        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, rs));
+        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, Some(rs)));
         let route = rewritten.as_ref().unwrap_or(entry.route);
         writer
             .probe_announcement(crate::update::ExactExportCandidate::Unicast {
@@ -2773,7 +2770,8 @@ impl GroupRibOut {
                 if self.per_client_best {
                     denials.release(checkpoint);
                 } else {
-                    self.single_best_denials.retire_prefix(denials, checkpoint);
+                    self.single_best_denials
+                        .retire_prefix(prefix, denials, checkpoint);
                 }
             }
         }
@@ -2785,9 +2783,11 @@ impl GroupRibOut {
                 .insert((key.source_peer, key.path_id), label.clone());
             if !self.per_client_best {
                 if let Some(prior) = old {
-                    self.single_best_denials.remove(key.source_peer, prior);
+                    self.single_best_denials
+                        .remove(&key.prefix, key.source_peer, prior);
                 }
-                self.single_best_denials.add(key.source_peer, label.clone());
+                self.single_best_denials
+                    .add(&key.prefix, key.source_peer, label.clone());
             }
             #[cfg(test)]
             super::slice_timing::record_work("group_denials_written", 1);

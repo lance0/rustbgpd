@@ -218,6 +218,7 @@ impl RibManager {
                             .is_some_and(|keys| !keys.held.is_empty())
                 );
                 if pass.departure.is_none() {
+                    self.loc_rib.record_released_registration(&pass.prefixes);
                     self.invalidate_flowspec_dependencies(&pass.prefixes);
                     self.fib_candidate_changes_tx
                         .send_modify(|generation| *generation = generation.wrapping_add(1));

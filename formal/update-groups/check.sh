@@ -64,7 +64,7 @@ injected="$hold;$(events '"hold", "inject", "sessions", "pages"')"
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
     MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
-start accept hold-injected "$injected" Inject JoinInPagesWithInjected ChangeHeld Release Sweep ResyncInHold GiveUp
+start accept hold-injected "$injected" Inject JoinInPagesWithInjected JoinInPagesWithHeldRow ChangeHeld Release Sweep ResyncInHold GiveUp
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
 start accept three-clients "$three" MoveTogether Commit Refuse
@@ -90,7 +90,8 @@ start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alo
 # Made-up faults for the other rules.
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
 start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
-start reject pages-with-held-rows NothingBeforeRelease '"pages-beside-injected-only"' "$injected"
+start reject pages-with-held-rows NothingBeforeRelease '"pages-skip-held-rows"' "$injected"
+start reject passed-row-forgotten HoldsItsView '"passed-row-keeps-record"' "$injected"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"

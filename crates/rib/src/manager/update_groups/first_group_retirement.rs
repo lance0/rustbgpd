@@ -79,15 +79,19 @@ impl GroupRibOut {
         debug_assert!(
             self.rs_tagged.is_empty() && self.rs_named.is_empty() && self.rs_all.is_empty()
         );
-        match &mut self.policy_filtered {
+        let retired = match &mut self.policy_filtered {
             PolicyRows::Ordered(map) => PolicyRows::retire_ordered(map, &mut budget, |denials| {
-                self.single_best_denials.retire_prefix(denials, &mut || {});
+                denials.release(&mut || {});
             }),
             PolicyRows::Sharded(map) => {
                 debug_assert!(map.is_empty());
                 true
             }
+        };
+        if retired {
+            self.single_best_denials.labels.clear();
         }
+        retired
     }
 }
 

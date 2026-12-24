@@ -23,7 +23,7 @@ crates/rib/src/manager/update_groups.rs RibManager::complete_initial_selection_r
 crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape
 crates/rib/src/manager/update_groups/membership.rs RibManager::held_beside_live_unicast
 crates/rib/src/manager/helpers.rs unicast_deferral_exempt
-crates/rib/src/loc_rib.rs LocRib::holdable_unicast
+crates/rib/src/manager/update_groups/payload.rs AdvEntry::held_back
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_group_proof
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof

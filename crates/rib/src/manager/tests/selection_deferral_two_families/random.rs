@@ -771,14 +771,15 @@ impl World {
                 continue;
             }
             // The table of the live family brings the other one's injected
-            // routes that the hold lets pass. No route is from before the hold.
-            if self.injected && self.seen.restarted_holds == 0 {
+            // routes that the hold lets pass. No route is from before the hold,
+            // and no control community or OTC keeps one from a client.
+            if self.injected && self.seen.restarted_holds == 0 && !self.shape.blackholes {
                 for (&(prefix, _), row) in self.input.get(&LOCAL).into_iter().flatten() {
                     let hold = &self.holds[slot_of(&prefix)];
                     let family = BOTH[slot_of(&prefix)];
                     if !hold.holds_rows()
                         || !client.families.contains(&family)
-                        || !crate::manager::unicast_deferral_exempt(row)
+                        || !crate::manager::helpers::unicast_deferral_exempt(row)
                         || self.touched[&prefix] >= client.joined
                     {
                         continue;
@@ -887,7 +888,7 @@ impl World {
             attributes.push(PathAttribute::OnlyToCustomer(64_999));
         }
         row.attributes = AttrSet::new(attributes);
-        if n == LOCAL && crate::manager::unicast_deferral_exempt(&row) {
+        if n == LOCAL && crate::manager::helpers::unicast_deferral_exempt(&row) {
             self.ours.insert(prefix);
         }
         row
@@ -1014,7 +1015,8 @@ impl World {
             let held = usize::from(client.quiet_rows[1]);
             let injected = self.input.get(&LOCAL).is_some_and(|rows| {
                 rows.values().any(|row| {
-                    slot_of(&row.prefix) == held && crate::manager::unicast_deferral_exempt(row)
+                    slot_of(&row.prefix) == held
+                        && crate::manager::helpers::unicast_deferral_exempt(row)
                 })
             });
             self.seen.joins_beside_injected += usize::from(injected);
@@ -1626,7 +1628,8 @@ const LITTLE_ROOM: [u64; 8] = [21, 25, 322, 795, 871, 1024, 1191, 1235];
 /// Histories that found a planted defect no early history finds: a policy move
 /// that holds no rows back (64), or moves a client without a record of sent
 /// routes with the others (193 and 291), a paced table that ignores a release
-/// (328 and 666), and pages beside a held family that has routes (the rest).
+/// (328 and 666), and pages that send or forget a held family's routes (the
+/// rest).
 const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
 
 // A long run chooses the histories itself: HOLD_FIRST=1000 HOLD_SEEDS=3000
@@ -1647,6 +1650,15 @@ async fn random_holds_with_injected_routes() {
     let first = setting("HOLD_FIRST", 0);
     let seen = run(first..first + setting("HOLD_SEEDS", 60), None, false, true).await;
     assert!(seen.joins_beside_injected > 0 && seen.injected_rows > 0);
+}
+
+/// The same with the policies and controls of
+/// [`random_holds_with_route_controls`].
+#[tokio::test(start_paused = true)]
+async fn random_holds_with_injected_routes_and_controls() {
+    let first = setting("HOLD_FIRST", 0);
+    let seen = run(first..first + setting("HOLD_SEEDS", 60), None, true, true).await;
+    assert!(seen.joins_beside_injected > 0);
 }
 
 /// The same with room for only a few dozen routes in each client's record.

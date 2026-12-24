@@ -333,12 +333,9 @@ Depart(p) ==
     /\ \E r \in {No, "x1"}, lose \in Losses : s' = Pass(s, [s.best EXCEPT ![p] = r], Everywhere, lose)
     /\ Seen("Depart")
 
-\* Pages go out if no family may be held any more, or next to a held family that
-\* has no selected route except injected ones that pass the hold. The pages visit
-\* every selected route.
-Pages(S) ==
-    /\ S.may \subseteq S.held /\ S.held # Prefixes
-    /\ Rule("pages-beside-injected-only") => \A p \in S.held : S.best[p] = No \/ p \in Open(S)
+\* Pages go out if no family may be held any more, or next to a held family. They
+\* visit every selected route.
+Pages(S) == S.may \subseteq S.held /\ S.held # Prefixes
 \* The whole table and End-of-RIB in one message, or in pages. A held family
 \* waits. The RIB records what was sent only if it left out a row.
 Join(c) ==
@@ -359,6 +356,7 @@ Join(c) ==
                           !.cl[c].proof = Proof({})]
              /\ Seen(IF s.held = {} THEN "JoinInPages" ELSE "JoinInPagesInHold")
              /\ Open(s) # Live(s) => Seen("JoinInPagesWithInjected")
+             /\ omits => Seen("JoinInPagesWithHeldRow")
 
 \* The client reads one message.
 Drain(c) ==
@@ -424,11 +422,13 @@ Repair(c) ==
        /\ s' = [s EXCEPT !.cl[c].replay = "repair", !.cl[c].todo = Prefixes, !.cl[c].dirty = FALSE]
        /\ Seen("Repair")
 
-\* One prefix. The row comes from the table as it is now.
+\* One prefix. The row comes from the table as it is now. A row that the hold
+\* keeps back is passed over.
 Page(c, p) ==
     LET k == s.cl[c]
         row == Want(s, c)[p]
-        m == [ann |-> Only(Want(s, c), {p}), eor |-> {},
+        pass == row # No /\ p \notin Open(s) /\ Rule("pages-skip-held-rows")
+        m == [ann |-> IF pass THEN Blank ELSE Only(Want(s, c), {p}), eor |-> {},
               wd |-> IF row = No /\ p \in k.proof.keys THEN {p} ELSE {}]
     IN /\ k.on /\ k.replay # "off" /\ p \in k.todo /\ ~s.move.on
        /\ Empty(m) \/ Room(s.net[c])
@@ -437,9 +437,12 @@ Page(c, p) ==
                     !.cl[c].proof = Sent(k, m)]
        /\ Seen("Page")
 
-\* The pages are done, and so is every change that arrived meanwhile.
+\* The pages are done, and so is every change that arrived meanwhile. If they
+\* passed over a row, the record stays: only it says that the client lacks one
+\* that the group's table has.
 Finish(c) ==
     LET k == s.cl[c]
+        passed == Keys(Want(s, c)) \ Open(s) # {} /\ Rule("passed-row-keeps-record")
         m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup s.late)]
     IN /\ k.on /\ k.replay # "off" /\ ~s.move.on
        /\ k.todo = {} \/ (k.eor # {} /\ ~Rule("marker-last") /\ k.todo # Prefixes)
@@ -447,7 +450,8 @@ Finish(c) ==
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Want(s, c), TRUE),
                     !.cl[c] = IF k.todo # {} THEN [k EXCEPT !.eor = @ \ m.eor]
                               ELSE IF s.held \cup s.late = {} THEN Settle(k)
-                              ELSE [k EXCEPT !.replay = "off", !.eor = @ \ m.eor]]
+                              ELSE [k EXCEPT !.replay = "off", !.eor = @ \ m.eor,
+                                       !.proof = IF passed \/ s.late # {} THEN @ ELSE NoProof]]
        /\ Seen("Finish")
 
 \* The pages cannot go on. A normal resync takes over, with the same record.

@@ -1815,7 +1815,7 @@ impl RibManager {
         } else {
             group
                 .single_best_denials
-                .extend_counter_rows(peer, &mut rows);
+                .extend_counter_rows(peer, [false; 2], &mut rows);
             if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
                 // The verified OLD history contains no newly denied key.
                 // Remove only releases; insertions use the usual event publisher.

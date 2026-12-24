@@ -960,27 +960,24 @@ impl RibManager {
     }
 
     /// Whether a selection hold on `family` leaves this session's other
-    /// unicast family live and has no best route that it keeps back. Injected
-    /// routes that the hold lets pass go out with the pages. The release then
-    /// sends the rest of the held family's table, and its End-of-RIB stays
-    /// owed until that release.
+    /// unicast family live. The pages carry the injected routes that the hold
+    /// lets pass and skip the held family's other rows. The release then
+    /// sends the rest of that family's table, and its End-of-RIB stays owed
+    /// until that release.
     fn held_beside_live_unicast(
         &self,
         record: &super::super::LiveSessionRecord,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     ) -> bool {
         use rustbgpd_wire::{Afi, Safi};
-        let [v4, v6] = self.loc_rib.holdable_unicast();
-        let (other, rows) = match family {
-            (Afi::Ipv4, Safi::Unicast) => (Afi::Ipv6, v4),
-            (Afi::Ipv6, Safi::Unicast) => (Afi::Ipv4, v6),
+        let other = match family {
+            (Afi::Ipv4, Safi::Unicast) => Afi::Ipv6,
+            (Afi::Ipv6, Safi::Unicast) => Afi::Ipv4,
             _ => return false,
         };
-        rows == 0
-            && self.selection_deferral.as_ref().is_some_and(|state| {
-                state.selection_deferred(family) && !state.may_hold_family((other, Safi::Unicast))
-            })
-            && record.sendable_families.contains(&(other, Safi::Unicast))
+        self.selection_deferral.as_ref().is_some_and(|state| {
+            state.selection_deferred(family) && !state.may_hold_family((other, Safi::Unicast))
+        }) && record.sendable_families.contains(&(other, Safi::Unicast))
     }
 
     /// The Loc-RIB size from which an initial table is paced.
