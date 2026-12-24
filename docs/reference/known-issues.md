@@ -531,6 +531,15 @@ resolved.
   Bring the interface back and run `rbgp config abort ID` again, or restart the
   daemon, which starts with the earlier config.
 
+- **Raising an outbound prefix limit could leave a client above it for a moment
+  (fixed after v0.90.0).** In v0.88.0 to v0.90.0, this needs a slow client
+  whose sent routes rustbgpd could not record (`peer_limit`, `daemon_limit` or
+  `allocation_failure` in `bgp_update_group_recovery_fallback_total`), a first
+  `max_prefixes_out_*` for it, and a raise before the client caught up. The next
+  update to the client corrects it. On these versions, wait until
+  `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
+  limit.
+
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
   device is taken off its bridge before the reload that deletes or moves the

@@ -1055,12 +1055,7 @@ fn outbound_limit_transitions_mid_initial_replay() {
                     assert!(!paced.manager.drain_outbound_limit_recovery());
                     assert_eq!(paced.markers, 0);
                     paced.churn(0, 0, 0);
-                    // The replay covers what a removed limit withheld.
-                    assert_eq!(
-                        paced.manager.drain_outbound_limit_recovery(),
-                        next.is_some()
-                    );
-                    paced.read();
+                    // The pages sent what the raised or removed limit withheld.
                     assert!(!paced.manager.outbound_limit_recovery_pending());
                     let r = limit_row(&paced.manager, peer);
                     assert_eq!(paced.markers, 1, "{shape:?} {edit:?}");
@@ -1137,8 +1132,7 @@ fn delayed_recovery_and_operator_replay_across_initial_replay_outcomes() {
         match outcome {
             Outcome::Finished => {
                 paced.churn(0, 0, 0);
-                assert!(paced.manager.drain_outbound_limit_recovery());
-                paced.read();
+                // The pages filled the raised limit.
                 assert!(!paced.manager.outbound_limit_recovery_pending());
                 assert_eq!((paced.table.len(), paced.markers), (1_800, 1));
                 assert!(operator_replay(&mut paced.manager, peer, 1).0.is_ok());

@@ -1278,8 +1278,9 @@ impl RibManager {
     /// A committed resync covers all visible families. A single-family replay
     /// covers just that family, and only when no regroup withdrawals remain.
     ///
-    /// A complete resync also sent what a removed maximum withheld, so it ends
-    /// that family's recovery: the recovery would send the table a second time.
+    /// A complete resync also sent what a raised or removed maximum had
+    /// withheld, so it ends that family's recovery: the recovery would send the
+    /// table a second time.
     /// One that went out in pages is complete too: it rewinds when a maximum
     /// that withheld routes is removed ([`Self::install_outbound_limit`]).
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
@@ -1288,12 +1289,7 @@ impl RibManager {
             && !self.loc_rib.first_table_open(peer)
         {
             for afi in LIMITED_FAMILIES {
-                if self.outbound_limit_removed(peer, afi)
-                    && !self.outbound_limit_recovery_gated(peer, afi)
-                {
-                    self.complete_outbound_limit_recovery(peer, afi);
-                    report_limit_recovered(peer, afi);
-                }
+                self.settle_limit_recovery(peer, afi);
             }
         }
         let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
@@ -1322,10 +1318,11 @@ impl RibManager {
         self.refresh_outbound_limit_gauges(peer);
     }
 
-    /// The private scan covered this family even if another family is held.
-    /// If the scan filled a reinstalled cap, only a later withdrawal or
-    /// limit change can make room. Keep the blocking episode open until then.
-    pub(super) fn settle_first_table_limit(&mut self, peer: PeerId, afi: Afi) {
+    /// A private scan or a complete resync covered this family, even if another
+    /// family is held. If it filled a raised or reinstalled cap, only a later
+    /// withdrawal or limit change can make room. Keep the blocking episode
+    /// open until then.
+    pub(super) fn settle_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
         if self
             .outbound_limit_control
             .recovery
@@ -1464,15 +1461,25 @@ impl RibManager {
     /// A recovery would also end the record of what the peer was sent. While
     /// a resync still owes the withdrawal of a prefix the group no longer has,
     /// that record is the only trace of the prefix, so the recovery waits
-    /// whether the resync is due or not.
+    /// whether the resync is due or not. The recovery of a raised maximum
+    /// waits for it too while the set is rebuilt: the set does not count that
+    /// prefix, so the recovery would fill the maximum with others and leave
+    /// the peer above it.
     fn outbound_limit_recovery_ready(&self, peer: PeerId, afi: Afi) -> bool {
+        let removed = self.outbound_limit_removed(peer, afi);
+        let rebuilding = self
+            .outbound_prefix_limits
+            .get(&peer)
+            .and_then(|limits| limits.family(afi))
+            .is_some_and(|family| family.rebuilding);
         // A private first table also owns recovery. Keep the replay parked
         // even if the maximum is set again before the next page.
         let waits = self.loc_rib.first_table_open(peer)
-            || (self.outbound_limit_removed(peer, afi)
+            || (removed
                 && ((self.dirty_peers.contains(&peer) && self.dirty_unit_due(peer))
-                    || self.is_initial_member_replay(peer)
-                    || self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast)));
+                    || self.is_initial_member_replay(peer)))
+            || ((removed || rebuilding)
+                && self.refresh_waits_for_group_withdrawals(peer, Safi::Unicast));
         !waits && !self.outbound_limit_recovery_gated(peer, afi)
     }
 
