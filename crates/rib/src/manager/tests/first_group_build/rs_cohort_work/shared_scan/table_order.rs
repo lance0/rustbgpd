@@ -305,11 +305,12 @@ fn a_denial_during_the_walk_reaches_the_rider() {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
-// A member's denial history outlives its graceful restart. Meanwhile the
-// denied route is replaced by one that is not the policy's to deny, and the
-// group denies nothing. The new session clears the history it has.
+// A member's denials end with its session, also when it restarts gracefully.
+// Meanwhile the denied route is replaced by one that is not the policy's to
+// deny, and the group denies nothing. The new session starts without the old
+// denial and gets none from the shared scan.
 #[test]
-fn a_rejoin_clears_a_denial_the_group_no_longer_has() {
+fn a_rejoin_starts_without_a_denial_the_group_no_longer_has() {
     TEST_PAGE_ROWS.set(PAGE);
     let (handle, policy) = blocked_policy();
     let denied = prefixes(3)[0];
@@ -340,11 +341,7 @@ fn a_rejoin_clears_a_denial_the_group_no_longer_has() {
     );
     let gid = manager.grouped_member_of(receiver(200)).unwrap();
     assert!(!manager.group_ribs[&gid].has_policy_filtered_routes());
-    assert_eq!(
-        denials(&manager, 1),
-        sourced([denied]),
-        "the history is gone"
-    );
+    assert_eq!(denials(&manager, 1), BTreeSet::new());
     let mut riders = vec![Rider::new(1, policy_client(&mut manager, 1, None, &policy))];
     settle(&mut manager);
     assert!(manager.rides_cohort_scan(receiver(1)));
