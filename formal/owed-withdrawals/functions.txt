@@ -1,4 +1,4 @@
-reviewed: SET-TO-THE-LANDED-COMMIT
+reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate
 crates/rib/src/manager/outbound_owing.rs RibManager::mark_owed_inner
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered

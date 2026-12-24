@@ -1,4 +1,4 @@
-reviewed: SET-TO-THE-LANDED-COMMIT
+reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
 crates/rib/src/update.rs retention_phases
 crates/rib/src/update.rs peer_stale_time
 crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families

@@ -1,4 +1,4 @@
-reviewed: SET-TO-THE-LANDED-COMMIT
+reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
 src/config_transaction_control.rs check_revertible
 src/config_transaction_control.rs ConfigTransactionController::revertible_document
 src/config_transaction_control.rs ConfigTransactionController::refuse_changed_sources

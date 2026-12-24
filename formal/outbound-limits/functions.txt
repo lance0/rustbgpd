@@ -1,4 +1,4 @@
-reviewed: SET-TO-THE-LANDED-COMMIT
+reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
 crates/rib/src/manager/outbound_prefix_limits.rs admit_batch_into
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::enforce_outbound_prefix_limits
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_family_usage
