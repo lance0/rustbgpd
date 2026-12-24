@@ -266,6 +266,8 @@ async fn release_at(held: Family, when: Release) {
     m.handle_update(end_of_rib(CLIENT, held));
     drain_unicast_release(&mut m);
     if when == Release::Replace {
+        client.read(held);
+        assert_eq!(client.released, HELD);
         let old = client;
         m.handle_update(RibUpdate::PeerDown {
             peer: old.peer,
@@ -288,6 +290,29 @@ async fn release_at(held: Family, when: Release) {
     } else {
         assert_eq!(client.released, HELD, "{held:?} {when:?}");
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_replacement_at_a_released_key_reaches_the_writer_before_its_marker() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let (tx, rx) = mpsc::channel(8);
+    let (mut m, mut rows, mut released, _, _observer) = setup(rx, V4, false);
+    let mut client = Client::join(&mut m, 0, 1, 256);
+    while client.rows.is_empty() {
+        assert!(m.service_initial_member_replay());
+        client.read(V4);
+    }
+    m.handle_update(end_of_rib(CLIENT, V4));
+    drain_unicast_release(&mut m);
+    client.read(V4);
+    assert_eq!(client.released, HELD);
+    assert!(!client.markers.contains(&V4));
+    released[1].attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Incomplete)]);
+    m.handle_update(update(SOURCE, vec![released[1].clone()]));
+    drain_route_chunks(&mut m);
+    rows.extend(released);
+    finish(m, tx, std::slice::from_mut(&mut client), V4, &rows).await;
+    TEST_PAGE_ROWS.set(page);
 }
 
 #[tokio::test(start_paused = true)]

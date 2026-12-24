@@ -961,8 +961,8 @@ impl RibManager {
 
     /// Whether a selection hold on `family` leaves this session's other
     /// unicast family live and has no best route of its own a table walk
-    /// could send. At release a live replay takes over the held table;
-    /// otherwise the release sends it. End-of-RIB follows the table.
+    /// could send. The release fills the held table before the replay
+    /// resumes. End-of-RIB follows the table.
     fn held_beside_live_unicast(
         &self,
         record: &super::super::LiveSessionRecord,

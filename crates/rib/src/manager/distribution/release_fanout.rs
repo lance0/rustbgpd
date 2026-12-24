@@ -631,7 +631,7 @@ impl RibManager {
                     );
                     if pass.departure.is_none() {
                         for &peer in peers {
-                            self.admit_missing_release_rows(peer, scope);
+                            self.admit_missing_release_rows(peer, pass.afi, scope);
                         }
                     }
                     if let (Some(keys), Some(verdicts)) = (&mut pass.departure, rs_verdicts) {
@@ -732,7 +732,7 @@ impl RibManager {
     /// joined during the hold still lacks it. Its admitted proof, updated
     /// by the ordinary delta above, identifies only the missing rows. If that
     /// delta lost the proof, no later page may come to notice it.
-    fn admit_missing_release_rows(&mut self, peer: PeerId, prefixes: &HashSet<Prefix>) {
+    fn admit_missing_release_rows(&mut self, peer: PeerId, afi: Afi, prefixes: &HashSet<Prefix>) {
         if self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer) {
             return;
         }
@@ -741,12 +741,6 @@ impl RibManager {
         };
         if self.lacks_initial_group_proof(peer) {
             self.recover_missing_initial_proof(peer, PacedJob::ReleaseFanout);
-            return;
-        }
-        // The member pass handed this table to a full rescan. It resends
-        // even admitted rows, so filling gaps here would send them twice.
-        // A resync stopped by shutdown no longer sends pages.
-        if self.is_member_reconcile(peer) && !self.resync_stopped(peer) {
             return;
         }
         let Some(proof) = self.initial_group_admitted(peer) else {
@@ -761,9 +755,11 @@ impl RibManager {
             .copied()
             .zip(self.peer_asn.get(&peer).copied());
         let mut rows: UnicastDistributionResult = UnicastDistributionResult::default();
+        let mut revisited = false;
         for prefix in prefixes {
             for staged in group.table.iter_prefix(prefix) {
                 if proof.contains(&ExactExportKey::Unicast(*prefix, staged.path_id)) {
+                    revisited = true;
                     continue;
                 }
                 let Some(entry) = group.adv_entry_for(peer, prefix, staged.path_id, rs) else {
@@ -780,14 +776,18 @@ impl RibManager {
                 rows.next_hop_override.push(entry.nh.cloned());
             }
         }
-        if let Some(route) = rows.announce.first() {
-            let v6 = usize::from(matches!(route.prefix, Prefix::V6(_)));
+        let unicast_otc_prechecked = !group.per_client_best;
+        if revisited {
+            self.note_replay_release(peer, None);
+        }
+        if !rows.announce.is_empty() {
+            let v6 = usize::from(afi == Afi::Ipv6);
             let previous = self
                 .initial_group_admitted_counts(peer)
                 .map(|counts| counts[v6]);
             let batch = OutboundCommitBatch {
                 local_sources: rows.local_sources,
-                unicast_otc_prechecked: !group.per_client_best,
+                unicast_otc_prechecked,
                 ..OutboundCommitBatch::with_unicast(
                     rows.announce.into(),
                     rows.next_hop_override.into(),
@@ -809,6 +809,9 @@ impl RibManager {
                 && let Some(record) = self.newest_live_session_mut(peer, session)
             {
                 record.release_missing_admitted[v6] = true;
+                if previous == Some(0) {
+                    self.note_replay_release(peer, Some(afi));
+                }
             }
         }
     }
