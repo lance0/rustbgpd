@@ -25,7 +25,7 @@ run_tlc() {
     mkdir "$work/$1"
     sed "$2" "$model.cfg" >"$work/$1/UpdateGroups.cfg"
     cp "$model.tla" "$work/$1/"
-    (cd "$work/$1" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$1" -Xmx"${heap:-1g}" -XX:+UseParallelGC \
+    (cd "$work/$1" && timeout --foreground "${TLC_TIMEOUT:-900s}" java -Djava.io.tmpdir="$work/$1" -Xmx"${heap:-1g}" -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -config UpdateGroups.cfg UpdateGroups) >"$work/$1/log" 2>&1
 }
 # accept NAME CFG-EDIT [ACTION...] fails if an ACTION is never taken.
@@ -61,7 +61,7 @@ hold+=";s/Tagged = .*/Tagged = {\"p\", \"q\"}/;$(events '"hold", "sessions", "pa
 late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
-    MoveTogetherInHold MoveAlone GiveUp
+    PageAfterRelease MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
@@ -87,6 +87,7 @@ start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alo
 
 # Made-up faults for the other rules.
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
+start reject change-after-release HoldsItsView '"change-is-sent"' "$hold"
 start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"

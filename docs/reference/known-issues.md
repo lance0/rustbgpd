@@ -452,6 +452,27 @@ resolved.
 
 ## Resolved
 
+- **After a planned restart, neighbors could drop received FlowSpec rules for
+  a while (affected: v0.90.0 and older, only with
+  `[flowspec] validation = "rfc9117"`).** FlowSpec End-of-RIB could reach a
+  Graceful Restart helper before the received rules, because those are
+  checked against the unicast routes and these were not back yet. The helper
+  then deleted the rules it had kept and filtered nothing for them until
+  rustbgpd sent them again. FlowSpec End-of-RIB now waits for the unicast
+  routes and the check, at most until the
+  [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
+  ends.
+
+- **After a planned restart, a helper that uses Outbound Route Filtering could
+  lose its routes for a moment (affected: v0.90.0 and older).** With Outbound
+  Route Filtering (RFC 5291), rustbgpd sends no routes until the peer's first
+  ROUTE-REFRESH. End-of-RIB did not wait for that request on the helper's
+  first session after the restart. It could arrive before any route, and the
+  helper then deleted the routes it had kept. A helper that came back after
+  the [30-second wait](configuration.md#planned-restart-wait-for-returning-neighbors)
+  was affected most. End-of-RIB now follows the routes, or goes out 60 seconds
+  after the session comes up if no ROUTE-REFRESH arrives.
+
 - **A restarting neighbor's routes lost to every other route (fixed after
   v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
   all fresh routes, before LOCAL_PREF and AS_PATH are compared. If another

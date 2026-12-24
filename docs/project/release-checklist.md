@@ -53,9 +53,10 @@ applicable to the release diff actually ran before tagging.
       job runs the Rust tests that read a changed Markdown file, as listed in
       `.github/markdown-test-pins.json`.
 - [ ] **Embedding docs contract** — the `embedding-doc-contract` matrix job in
-      `.github/workflows/public-docs-contract.yml` is green. Its two
+      `.github/workflows/public-docs-contract.yml` is green. Its
       seconds-cheap Python checks now run unfiltered beside the public-docs
-      contract on every pull request and main-branch push.
+      contract on every pull request and main-branch push. It also names formal
+      models that describe a changed function, as a warning.
 - [ ] **Published-crate semver contract** — when `crates/wire/`, `crates/fsm/`,
       or `crates/rpki/` changed, `.github/workflows/semver-checks.yml` is green
       for the pull request, and its run for the release tag is green before

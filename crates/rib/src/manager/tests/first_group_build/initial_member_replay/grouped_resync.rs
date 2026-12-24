@@ -330,6 +330,50 @@ impl Lagged {
     }
 }
 
+#[test]
+fn private_rewind_repairs_both_sides_of_a_deleted_cursor() {
+    let mut lagged = Lagged::new(V4_ROWS, 2, 0);
+    let cursor = u16::try_from(REGISTRATION_PAGE_SIZE - 1).unwrap();
+    // The first untouched row beyond the edits has no queued repair.
+    // Skipping it on resume would leave the writer with its old attributes.
+    lagged.set(cursor + 3, SOURCE, Some(330));
+    assert_eq!(lagged.tick(), 0);
+    assert_eq!(lagged.turn(), REGISTRATION_PAGE_SIZE);
+    // Delete the cursor and its successor. The next survivor has new
+    // attributes, as does a row the writer already accepted.
+    lagged.set(cursor, SOURCE, None);
+    lagged.set(cursor + 1, SOURCE, None);
+    lagged.set(cursor + 2, OTHER, Some(310));
+    lagged.set(42, SOURCE, Some(320));
+    // The repair turn owns both edits, including the row that discovery
+    // could otherwise hide by finding it again on a later page.
+    lagged.turn();
+    assert!(!lagged.state.contains_key(&prefixes(cursor)[0]));
+    assert_eq!(lagged.state[&prefixes(42)[0]], (peer_v4(SOURCE), 320));
+    assert_eq!(
+        lagged.state[&prefixes(cursor + 2)[0]],
+        (peer_v4(OTHER), 310)
+    );
+    lagged.settle(|_, _| {});
+    lagged.assert_paced(&[]);
+}
+
+#[test]
+fn private_rewind_records_a_denial_missing_from_the_group_table() {
+    let mut lagged = Lagged::denying(V4_ROWS, 0, 0);
+    let denied = prefixes(42)[0];
+    lagged.set(42, OTHER, Some(300));
+    assert!(!lagged.denials().iter().any(|key| key.prefix == denied));
+    lagged.settle(|_, _| {});
+    lagged.assert_paced(&[]);
+    assert!(
+        lagged
+            .denials()
+            .iter()
+            .any(|key| key.prefix == denied && key.source_peer == peer_v4(OTHER))
+    );
+}
+
 // Churn between the reconcile's turns lands behind and ahead of its scan.
 // The member ends with the exact table, the read gate refuses its listing
 // until then, no whole-table unit runs and no End-of-RIB is sent.
@@ -406,7 +450,7 @@ fn a_grouped_resync_sends_one_page_per_turn_from_8_to_32_pages() {
             proof_peak <= 2 * REGISTRATION_PAGE_SIZE,
             "pages={pages}: proof peak {proof_peak}"
         );
-        // R1's bucket visits and R2's proof sweep, each about once per row.
+        // R1's table visits and R2's proof sweep, each about once per row.
         assert!(total <= 4 * usize::from(rows), "pages={pages}: {total}");
         lagged.assert_paced(&[]);
     }

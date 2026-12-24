@@ -56,9 +56,18 @@ fn partial() -> (RibManager, Vec<Feed>) {
     }
     f.full = false;
     f.read();
-    m.wake_initial_member_replay();
-    assert!(m.service_initial_member_replay());
-    f.read();
+    // The deny-all table is empty. Its ordered pass can finish without
+    // sending anything. Interrupt the replay at its first withdrawal page.
+    assert_eq!(f.sent[1], 0);
+    for _ in 0..4096 {
+        m.wake_initial_member_replay();
+        assert!(m.service_initial_member_replay());
+        f.read();
+        if f.sent[1] != 0 {
+            break;
+        }
+    }
+    assert!(m.is_initial_member_replay(f.peer));
     assert!((1..=crate::loc_rib::REGISTRATION_PAGE_SIZE).contains(&f.sent[1]));
     assert_eq!(
         m.pending_group_admitted.get(&f.peer).unwrap().len(),

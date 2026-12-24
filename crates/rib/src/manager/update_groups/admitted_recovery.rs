@@ -3504,11 +3504,42 @@ impl AdmittedRecovery {
             // re-sort per page would be quadratic over the join.
             if merge_tail && keys.capacity() - keys.len() >= keys.len() - old_len {
                 Self::merge_sorted_tail(keys, old_len, checkpoint);
+            } else if keys.len() - old_len <= crate::outbound_credit::CHUNK_ROWS {
+                Self::merge_page(keys, old_len, checkpoint);
             } else {
                 Self::sort_keys(keys, checkpoint);
             }
         }
         true
+    }
+
+    /// Merge at most a page of unsorted, unique new keys after `run` into the
+    /// sorted run before it, without spare slots. A selection release walks
+    /// prefixes in order, so its pages usually follow the run. Otherwise
+    /// settle both from the back: rotate each displaced segment of the run
+    /// once past the rest of the page. Only page keys can move more than once.
+    fn merge_page(keys: &mut [Key], mut run: usize, checkpoint: &mut impl FnMut(bool)) {
+        checkpoint(true);
+        keys[run..].sort_unstable_by(|left, right| {
+            checkpoint(false);
+            left.cmp(right)
+        });
+        debug_assert!(
+            keys[run..].is_sorted_by(|left, right| left != right),
+            "a page names each key once"
+        );
+        let mut end = keys.len();
+        while run > 0 && run < end && keys[run - 1] > keys[run] {
+            checkpoint(false);
+            end = run + keys[run..end].partition_point(|key| *key < keys[run - 1]);
+            let at = keys[..run].partition_point(|key| *key < keys[end - 1]);
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("proof_keys_shifted_by_announce", run - at);
+            keys[at..end].rotate_left(run - at);
+            end -= run - at;
+            run = at;
+        }
+        checkpoint(true);
     }
 
     /// Remove the sorted, unique `withdrawals` from sorted `keys`. Each one
@@ -5003,6 +5034,85 @@ mod tests {
         assert!(ledger.contains_key(&peer(1)));
         assert!(ledger.contains_key(&peer(2)));
         assert_eq!(ledger.bytes(), before);
+    }
+
+    #[test]
+    fn merging_a_page_matches_a_plain_sort() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from((state >> 11) % limit as u64).unwrap()
+        };
+        // Three families and three path IDs; the page may be on one side of
+        // the run, interleaved with it, or either may be empty.
+        let universe: Vec<Key> = (0..=255)
+            .map(key)
+            .chain((0..64_u8).flat_map(|n| {
+                (0..3).map(move |id| {
+                    let address = Ipv6Addr::new(0x2001, 0xdb8, n.into(), 0, 0, 0, 0, 0);
+                    Key::Unicast(Prefix::V6(Ipv6Prefix::new(address, 48)), id)
+                })
+            }))
+            .chain((0..64).map(|n| {
+                let nlri = VpnRouteKey {
+                    route_distinguisher: RouteDistinguisher([0, 0, 0, 1, 0, 0, 0, n % 3]),
+                    prefix: VpnPrefix::V4 {
+                        addr: Ipv4Addr::new(10, 0, n, 0),
+                        len: 24,
+                    },
+                };
+                Key::Vpn(nlri, 0)
+            }))
+            .collect();
+        for case in 0..4_000 {
+            let mut keys = universe.clone();
+            for index in (1..keys.len()).rev() {
+                keys.swap(index, below(index + 1));
+            }
+            keys.truncate(below(120));
+            if case % 4 == 0 {
+                keys.sort_unstable();
+            } else if case % 4 == 1 {
+                keys.sort_unstable_by(|left, right| right.cmp(left));
+            }
+            let run = below(keys.len() + 1);
+            keys[..run].sort_unstable();
+            let mut expected = keys.clone();
+            expected.sort_unstable();
+            AdmittedRecovery::merge_page(&mut keys, run, &mut |_| {});
+            assert_eq!(keys, expected, "case {case}, run {run}");
+        }
+    }
+
+    #[test]
+    fn interleaved_page_fits_the_exact_union_reservation() {
+        let who = peer(1);
+        let mut ledger = AdmittedRecovery::new();
+        capture(&mut ledger, who, &[key(2), key(4), key(5), key(7)]);
+        let page = [key(8), key(3), key(6), key(1)];
+        let needed = ledger.bytes() + size_of::<Keys>() + 8 * size_of::<Key>();
+        ledger.set_test_daemon_limit(needed - 1);
+        let mut refused = ledger.clone();
+        let error = refused.reserve_admitted(who, page.into_iter()).unwrap_err();
+        assert_eq!(error.cause, FailureCause::DaemonLimit);
+        assert_eq!(error.attempted_daemon_bytes, needed);
+        assert_retained_credit(&refused);
+
+        ledger.set_test_daemon_limit(needed);
+        ledger
+            .apply_admitted(who, page.into_iter(), [].into_iter())
+            .unwrap();
+        assert_eq!(ledger.peak_bytes(), needed);
+        assert!(
+            ledger
+                .get(&who)
+                .unwrap()
+                .iter()
+                .eq((1..=8).map(|n| key(n).into()))
+        );
+        assert_retained_credit(&ledger);
     }
 
     #[test]

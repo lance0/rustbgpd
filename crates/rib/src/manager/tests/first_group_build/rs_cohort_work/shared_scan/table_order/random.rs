@@ -1,7 +1,8 @@
-//! Random joins, flaps, full writers, policy, dataset and route changes on a
-//! small table in small pages. Each client ends with the table and the
+//! Random joins, flaps, restarts, full writers, policy, dataset and route
+//! changes on a small table in small pages. Each client ends with the table and the
 //! denials that a one-turn join of the same client gives.
 use super::*;
+use crate::manager::initial_member_replay::PacedFallbackCause::ChangeOutsideScan;
 
 /// Dual-stack rows per family. A page holds a few of them.
 const KEYS: u16 = 48;
@@ -9,7 +10,7 @@ const CLIENTS: u8 = 6;
 /// Keys that [`World::wave`] adds and takes away together.
 const WAVE: u16 = 40;
 const STEPS: usize = 100;
-const SEEDS: u64 = 80;
+const SEEDS: u64 = 160;
 /// The first of the communities that the clients' own policies add.
 const OWN_TAG: u32 = 0xfde9_0100;
 
@@ -84,7 +85,8 @@ impl World {
             wave: None,
             rng: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15),
         };
-        let page = 2 + world.next(8);
+        // A few rows, or enough that a page can hold every denied key.
+        let page = [2 + world.next(8), 8 + world.next(40)][world.next(2)];
         TEST_PAGE_ROWS.set(page);
         for index in 0..KEYS {
             for key in prefixes(index) {
@@ -217,13 +219,18 @@ impl World {
         self.read();
     }
 
-    /// One random event. `replace` lets clients get a policy of their own.
-    fn step(&mut self, replace: bool) {
+    /// One random event. `replace` lets clients get a policy of their own, and
+    /// `restart` makes some start over on a scan of their own.
+    fn step(&mut self, replace: bool, restart: bool) {
         let n = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
         let index = self.clients.iter().position(|client| client.n == n);
         let source = [SOURCE, OTHER][self.next(2)];
         let registered =
             |world: &Self, n: u8| world.manager.outbound_peers.contains_key(&receiver(n));
+        if restart && self.manager.is_initial_member_replay(receiver(n)) && self.next(8) == 0 {
+            self.manager
+                .recover_initial_member_replay(receiver(n), ChangeOutsideScan);
+        }
         match self.next(17) {
             0..=7 => self.turn(),
             8 | 9 => {
@@ -270,7 +277,7 @@ impl World {
                         reply,
                     });
             }
-            16 => self.wave(),
+            16 if self.next(3) == 0 => self.wave(),
             _ => {}
         }
         self.read();
@@ -305,17 +312,19 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         work("cohort_shared_rows"),
         work("cohort_scan_pages"),
         work("cohort_scan_cuts"),
+        work("initial_replay_reconciles"),
     ];
     for seed in 0..SEEDS {
         let mut world = World::start(seed);
         let context = format!("seed={seed} {:?}", world.shape);
         let replace = seed % 5 == 4;
+        let restart = seed & 4 != 0;
         for _ in 0..STEPS {
-            world.step(replace);
+            world.step(replace, restart);
         }
         world.finish();
-        // A client that gets another policy leaves its group's scan.
-        if !replace {
+        // Only another policy or a restart takes a client off its group's scan.
+        if !replace && !restart {
             crate::manager::tests::assert_paced_fallbacks_where(
                 &world.manager.metrics,
                 |job| job == "initial_replay",
@@ -356,9 +365,10 @@ fn random_joins_and_changes_end_with_the_table_of_a_one_turn_join() {
         work("cohort_shared_rows"),
         work("cohort_scan_pages"),
         work("cohort_scan_cuts"),
+        work("initial_replay_reconciles"),
     ];
     eprintln!(
-        "{compared} tables compared; buckets, shared rows, pages, cuts: {start:?} to {end:?}"
+        "{compared} tables compared; buckets, shared rows, pages, cuts, restarts: {start:?} to {end:?}"
     );
     assert!(start.iter().zip(&end).all(|(start, end)| start < end));
 }
