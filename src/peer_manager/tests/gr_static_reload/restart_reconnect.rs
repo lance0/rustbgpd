@@ -190,6 +190,70 @@ async fn graceful_restart_reconnect_replaces_the_established_session() {
     fixture.rib_task.abort();
 }
 
+/// RFC 9494 §4.1: a peer that lists no family for the ordinary phase still
+/// has its routes kept, so its reconnect ends the old session too. The routes
+/// start in the long-lived phase, for the 300 s the peer gave them.
+#[tokio::test]
+async fn long_lived_only_reconnect_replaces_the_established_session() {
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.llgr_stale_time = 3600;
+    let open = graceful_open_llgr(SOURCE_ASN);
+    let (mut fixture, mut old) = established_source(config, open.clone()).await;
+
+    let (mut new, candidate) = reconnect_with(&mut fixture.mgr, open).await;
+
+    assert_eq!(
+        fixture.mgr.peers[&key(SOURCE)].session_id(),
+        candidate,
+        "the new connection is retained"
+    );
+    let sent = read_to_close(&mut old).await;
+    assert!(
+        !sent.iter().any(|m| matches!(m, Message::Notification(_))),
+        "the old connection closes without a NOTIFICATION: {sent:?}"
+    );
+    let retention = await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    let remaining = retention
+        .next_deadline
+        .expect("the RIB arms the long-lived timer")
+        .saturating_duration_since(tokio::time::Instant::now());
+    assert!(
+        remaining > Duration::from_secs(280) && remaining <= Duration::from_secs(300),
+        "long-lived timer {remaining:?}"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+
+    send_bgp_message(&mut new, &Message::Keepalive).await;
+    await_source_established(&mut fixture.mgr).await;
+    send_bgp_message(&mut new, &peer_update([198, 51, 100, 0], None)).await;
+    send_bgp_message(&mut new, &end_of_rib()).await;
+    await_retention(&fixture.rib_tx, fixture.source_peer, 0).await;
+    await_loc_rib_count(&fixture.rib_tx, 1).await;
+    fixture.rib_task.abort();
+}
+
+/// With long-lived restart, or the whole helper, off on this side, nothing of
+/// that peer would be kept: the old session stays and the new connection is
+/// closed at accept.
+#[tokio::test]
+async fn long_lived_only_reconnect_is_refused_when_it_is_off_on_this_side() {
+    for (graceful_restart, llgr_stale_time) in [(true, 0), (false, 3600)] {
+        let mut config = make_config(SOURCE, SOURCE_ASN);
+        config.graceful_restart = graceful_restart;
+        config.llgr_stale_time = llgr_stale_time;
+        let (mut fixture, _old) = established_source(config, graceful_open_llgr(SOURCE_ASN)).await;
+        let session = fixture.mgr.peers[&key(SOURCE)].session_id();
+
+        let mut new = accept_reconnect(&mut fixture.mgr).await;
+
+        assert_eq!(read_to_close(&mut new).await, []);
+        assert_eq!(fixture.mgr.peers[&key(SOURCE)].session_id(), session);
+        assert!(fixture.mgr.peers[&key(SOURCE)].pending_inbound.is_none());
+        await_source_established(&mut fixture.mgr).await;
+        fixture.rib_task.abort();
+    }
+}
+
 /// The takeover's RIB outcome equals a lost connection's: the same rows held
 /// stale under the same restart timer.
 #[tokio::test]

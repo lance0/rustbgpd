@@ -1459,8 +1459,10 @@ arrives in Established when the session negotiated the capability with at
 least one family. When the Established session negotiated GR for a family and
 local `graceful_restart` is on, an inbound connection becomes a collision
 candidate instead of being dropped, and its OPEN is read on the candidate's
-own task. If that OPEN carries the GR capability, the old connection is closed
-without a NOTIFICATION through the same transport-failure path as a lost
+own task. The same applies when the peer lists families only for long-lived
+restart (RFC 9494 §4.1) and local `llgr_stale_time` is nonzero too. If that
+OPEN carries the GR capability, the old connection is closed without a
+NOTIFICATION through the same transport-failure path as a lost
 connection, so the RIB marks the routes stale under the old session's restart
 time, and the candidate becomes the session. The Restart State bit is not
 required: neither §4.2 nor §5 tests it. An OPEN without the capability is an
