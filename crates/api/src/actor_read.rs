@@ -74,8 +74,8 @@ impl KnownPeerQueries {
     ///
     /// Known means a managed peer — a configured neighbor or an accepted
     /// dynamic peer, the `HasPeerAddress` answer —
-    /// or a peer whose Adj-RIB-In still retains GR/LLGR-stale routes after its
-    /// session (and, for a dynamic peer, its managed entry) went away. The
+    /// or a peer the RIB still retains for GR/LLGR after its session (and, for
+    /// a dynamic peer, its managed entry) went away, as `ListNeighbors`. The
     /// synthetic peer that owns locally injected routes is always known, even
     /// with nothing injected. Callers ask only when a peer-scoped result is
     /// empty, so a result with rows is never delayed. The whole check, both
@@ -94,16 +94,7 @@ impl KnownPeerQueries {
                 |reply| PeerManagerOperatorQuery::HasPeerAddress { address, reply },
             )
             .await?;
-            if managed {
-                return Ok(true);
-            }
-            let peer = neighbor_rib_peer(&self.rib, self.roster.as_ref(), address, None).await?;
-            let retained = rib_manager_read(&self.rib, |reply| RibUpdate::QueryPeerRetainedStale {
-                peer,
-                reply,
-            })
-            .await?;
-            Ok::<_, Status>(retained > 0)
+            Ok::<_, Status>(managed || retained_rib_peer(&self.rib, address, None).await?.is_some())
         })
         .await
         .map_err(|_| Status::deadline_exceeded("known-peer check timed out"))??;
@@ -152,6 +143,16 @@ pub(crate) async fn neighbor_rib_peer(
     if peer != PeerId::UNASSIGNED {
         return Ok(peer);
     }
+    let retained = retained_rib_peer(rib, address, interface).await?;
+    Ok(retained.unwrap_or(PeerId::UNASSIGNED))
+}
+
+/// The identity the RIB retains for GR/LLGR at `address`.
+async fn retained_rib_peer(
+    rib: &mpsc::Sender<RibUpdate>,
+    address: IpAddr,
+    interface: Option<&str>,
+) -> Result<Option<PeerId>, Status> {
     let reply = rib_manager_read(rib, |reply| RibUpdate::QueryNeighborRibSnapshots {
         peers: Vec::new(),
         comparison: None,
@@ -160,9 +161,7 @@ pub(crate) async fn neighbor_rib_peer(
     })
     .await?;
     let mut retained = reply.retained.iter().map(|snapshot| snapshot.peer);
-    Ok(retained
-        .find(|peer| peer.addr() == address && peer.interface().as_deref() == interface)
-        .unwrap_or(PeerId::UNASSIGNED))
+    Ok(retained.find(|peer| peer.addr() == address && peer.interface().as_deref() == interface))
 }
 
 /// Send one read-only request to the RIB manager and await its reply.
@@ -223,13 +222,14 @@ pub(crate) fn mock_known_peer_queries(managed: IpAddr, retained: IpAddr) -> Know
     });
     tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
-            let RibUpdate::QueryPeerRetainedStale { peer, reply } = update else {
-                panic!("known-peer check sends only QueryPeerRetainedStale");
+            let RibUpdate::QueryNeighborRibSnapshots { reply, .. } = update else {
+                panic!("known-peer check sends only QueryNeighborRibSnapshots");
             };
-            let _ = reply.send(if peer == rustbgpd_rib::PeerId::from_addr(retained) {
-                3
-            } else {
-                0
+            let row = crate::test_support::neighbor_rib_snapshot(PeerId::from_addr(retained));
+            let _ = reply.send(rustbgpd_rib::NeighborRibSnapshotResponse {
+                snapshots: Vec::new(),
+                retained: vec![row],
+                comparison: None,
             });
         }
     });

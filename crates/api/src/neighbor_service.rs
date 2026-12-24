@@ -7355,16 +7355,22 @@ mod tests {
         );
     }
 
-    /// A neighbor whose routes a graceful restart keeps, over a real RIB: it
-    /// is down, then connected with its OPEN still to come. In both, the
-    /// neighbor list has it once, on each page, and the route reads show its
-    /// kept route.
+    /// A neighbor that a graceful restart keeps, with a route or without one,
+    /// over a real RIB: it is down, then connected with its OPEN still to
+    /// come. In both, the neighbor list has it once, on each page, and the
+    /// route reads know it and show its kept route.
     #[tokio::test]
+    async fn neighbor_and_route_reads_agree_on_a_returning_neighbor() {
+        for kept in [1, 0] {
+            check_reads_of_a_returning_neighbor(kept).await;
+        }
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one retained neighbor is read through every service in both states"
     )]
-    async fn neighbor_and_route_reads_agree_on_a_returning_neighbor() {
+    async fn check_reads_of_a_returning_neighbor(kept: usize) {
         use proto::rib_service_server::RibService as RibServiceRpc;
 
         const FAMILY: (rustbgpd_wire::Afi, rustbgpd_wire::Safi) =
@@ -7410,7 +7416,7 @@ mod tests {
             RibUpdate::RoutesReceived {
                 peer,
                 session_id: 1,
-                announced: vec![route],
+                announced: std::iter::repeat_n(route, kept).collect(),
                 withdrawn: vec![],
                 flowspec_announced: vec![],
                 flowspec_withdrawn: vec![],
@@ -7518,7 +7524,10 @@ mod tests {
             }
             assert_eq!(
                 listed,
-                [(addr.to_string(), Some(1)), (other.to_string(), None)],
+                [
+                    (addr.to_string(), Some(kept as u64)),
+                    (other.to_string(), None)
+                ],
                 "connected: {connected}"
             );
             let state = neighbors
@@ -7541,7 +7550,7 @@ mod tests {
                 )
             };
             let page = received(addr).await.unwrap().into_inner();
-            assert_eq!(page.routes.len(), 1, "connected: {connected}");
+            assert_eq!(page.routes.len(), kept, "connected: {connected}");
             let unknown = received("192.0.2.30".parse().unwrap()).await;
             assert_eq!(unknown.unwrap_err().code(), tonic::Code::NotFound);
         }

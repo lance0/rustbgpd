@@ -4437,6 +4437,32 @@ async fn include_retained_reports_unlisted_peer_until_sweep() {
     assert_eq!(row.gr_retention[0].phase, GrRestart);
     assert_eq!(row.gr_retention[0].remaining_secs, Some(120));
     assert_eq!(row.gr_retention[0].stale_routes, 1);
+    // The address went to another speaker: only its own row is left.
+    let endpoint = crate::PeerEndpoint::new(source.addr(), None);
+    let replaced = PeerId::allocate(endpoint.clone());
+    let speaker = PeerId::allocate(endpoint);
+    for peer in [replaced, speaker] {
+        tx.send(gr_with_llgr(peer, 120, ipv4_sendable(), vec![], 0))
+            .await
+            .unwrap();
+    }
+    replaced.supersede();
+    let rows = retained_query(&tx, vec![source, listed], true)
+        .await
+        .retained;
+    assert_eq!(
+        rows.iter().map(|row| row.peer).collect::<Vec<_>>(),
+        [speaker]
+    );
+    for peer in [replaced, speaker] {
+        tx.send(RibUpdate::PeerDeleted {
+            peer,
+            label: None,
+            keep_series: false,
+        })
+        .await
+        .unwrap();
+    }
     // A requested peer is never repeated as a retained row.
     let response = retained_query(&tx, vec![source, listed], true).await;
     assert_eq!(response.snapshots[0].gr_retention.len(), 1);

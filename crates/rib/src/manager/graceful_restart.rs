@@ -295,13 +295,16 @@ impl RibManager {
 
     /// Every peer that may hold GR/LLGR retention, from the same three maps
     /// [`Self::gr_retention_snapshot`] reads. Map keys only: bounded by the
-    /// retained peer-family count, never by routes.
+    /// retained peer-family count, never by routes. A superseded identity,
+    /// whose deletion is on its way, is left out: its label, and the reads
+    /// that name it by address, are the newer identity's.
     pub(super) fn gr_retention_peers(&self) -> std::collections::BTreeSet<PeerId> {
         self.gr_peers
             .keys()
             .chain(self.llgr_peers.keys())
             .chain(self.llgr_stale_deadlines.owners())
             .copied()
+            .filter(|peer| !peer.is_superseded())
             .collect()
     }
 

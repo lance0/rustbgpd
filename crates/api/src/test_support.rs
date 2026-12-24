@@ -53,6 +53,23 @@ pub(crate) fn unicast_route(prefix: Prefix, peer: IpAddr) -> rustbgpd_rib::Route
     }
 }
 
+pub(crate) fn neighbor_rib_snapshot(peer: PeerId) -> rustbgpd_rib::NeighborRibSnapshot {
+    rustbgpd_rib::NeighborRibSnapshot {
+        peer,
+        advertised_count: 0,
+        policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
+        outbound: rustbgpd_rib::PeerOutboundState {
+            update_group: String::new(),
+            effective_distribution_mode: rustbgpd_rib::EffectiveDistributionMode::SingleBest,
+            selection_deferral: Vec::new(),
+            outbound_prefix_limits: Vec::new(),
+        },
+        remote_asn: None,
+        gr_retention: Vec::new(),
+        outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
+    }
+}
+
 pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
     PeerInfo {
         address,
