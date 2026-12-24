@@ -73,7 +73,7 @@ published wire crate, so depend on the wire version this release pairs with:
 
 ```toml
 [dependencies]
-rustbgpd-rpki = "0.12.1"
+rustbgpd-rpki = "0.12.2"
 rustbgpd-wire = "0.30.1"
 ```
 

@@ -1958,7 +1958,11 @@ running daemon, not the file on disk.
    delete one only after proving the transaction terminal and the current
    config intended. v0.65.0 and every later release otherwise refuse boot and
    leave the authority untouched.
-3. Stop the running daemon cleanly, then confirm it is down:
+3. A runtime `rbgp neighbor <addr> disable` or `rbgp gshut` does not survive
+   the restart. Set `admin_down = true` in the config for every neighbor that
+   must stay down.
+
+   Stop the running daemon cleanly, then confirm it is down:
 
    ```sh
    sudo systemctl stop rustbgpd
@@ -1975,6 +1979,11 @@ running daemon, not the file on disk.
    F=1 under the [role rules](../reference/rfc-notes.md#3--graceful-restart-capability).
    This is not a forwarding-continuity guarantee; use a drained route-server
    pair when traffic continuity matters.
+
+   If a configured Graceful Restart neighbor does not come back, End-of-RIB
+   toward helpers
+   [waits up to 30 seconds](../reference/configuration.md#planned-restart-wait-for-returning-neighbors)
+   after daemon start.
 
    If a controller injects routes that must survive the restart at a GR
    helper (for example blackholes), consider
@@ -2037,7 +2046,8 @@ running daemon, not the file on disk.
 ### Rollback
 
 A rollback is another compatibility migration, not merely a package command.
-Read the target version's release notes. Extract the old package as above and
+Read the release notes of both versions; the newer one lists the steps and
+limits for going back. Extract the old package as above and
 run its `rustbgpd --check --strict` against the intended rollback config before
 stopping the current daemon. If the old binary rejects the current config,
 restore a version-controlled config known to that release, preflight that exact
@@ -2059,7 +2069,9 @@ the intended rollback config (or `rbgp config status`) and finish a pending conf
 transaction with `rbgp config confirm <id>` or `rbgp config abort <id>`. Do not
 delete a live locator to force the downgrade. Once the transaction is terminal,
 verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
-locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
+locator-free `commit-confirm-journal.json` are absent. Check again after the
+stop. If the locator exists then, start the current release once more so that
+it finishes the undo, then repeat these steps. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
 those commit-confirm v3-only names. Delete both after stopping the daemon:
@@ -2101,6 +2113,8 @@ above, and install the selected older package:
 ```sh
 previous_pkg=/path/to/rustbgpd_W.X.Y_amd64.deb # or the .rpm
 sudo systemctl stop rustbgpd
+# Delete commit-confirm-v3-prior.toml and commit-confirm-v3-metadata.json from
+# runtime_state_dir here, after checking that no locator exists.
 # Preserve and move config-history/ aside here if the target cannot read it.
 sudo apt-get install -y --allow-downgrades "$previous_pkg" # Debian / Ubuntu
 sudo dnf install -y "$previous_pkg"                       # RHEL / Rocky / Alma

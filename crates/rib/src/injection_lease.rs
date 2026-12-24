@@ -1,10 +1,10 @@
 //! Owner-scoped leases on controller-injected routes (ADR-0141).
 //!
-//! One daemon-wide [`InjectionLeases`](crate::injection_lease::InjectionLeases)
+//! One daemon-wide `InjectionLeases`
 //! table is shared by every `InjectionService` instance, the RIB manager and
 //! the expiry task. It holds only bounded owner-level state: each owner's
 //! lease and the pending-expiry queue, at most
-//! [`MAX_LIVE_OWNERS`](crate::injection_lease::MAX_LIVE_OWNERS) live
+//! `MAX_LIVE_OWNERS` live
 //! entries. Which local keys an owner holds is indexed in the RIB actor, so
 //! sweeping a large owner's routes never holds this lock. Renewal and lease
 //! listing touch only this table, never the RIB actor, so a backlogged RIB
@@ -14,7 +14,7 @@
 //! across an `.await`.
 //!
 //! Guarded `FlowSpec` owners (ADR-0144) also hold mutation windows here, at
-//! most [`MAX_LIVE_WINDOWS`](crate::injection_lease::MAX_LIVE_WINDOWS) live.
+//! most `MAX_LIVE_WINDOWS` live.
 //! A guarded add or renewal checks its window, and caps the deadline at the
 //! window's expiry, under the same lock and clock read as the admission.
 

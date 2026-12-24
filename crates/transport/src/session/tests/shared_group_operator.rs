@@ -226,7 +226,7 @@ async fn encode_checkpoint_answers_state_after_both_operator_reads() {
         .unwrap();
 
     let update = shared_envelope(&member);
-    let mut delivery = Box::pin(member.handle_outbound_route_update(update));
+    let mut delivery = std::pin::pin!(member.handle_outbound_route_update(update));
     assert!(poll_once(delivery.as_mut()).is_pending());
     assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
     explain.expect(

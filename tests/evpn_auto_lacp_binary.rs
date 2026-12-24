@@ -311,11 +311,7 @@ fn auto_lacp_segment_follows_lacp_partner_without_restart() {
     daemon.wait_for(&grpc_addr, "NotReady with no routes", |segments, type4| {
         segments.is_empty() && type4.is_empty()
     });
-    let stderr = daemon.stderr();
-    assert!(
-        stderr.contains("auto-lacp Ethernet Segment not ready") && stderr.contains("no_partner"),
-        "NotReady reason must be observable:\n{stderr}"
-    );
+    daemon.wait_for_log(&["auto-lacp Ethernet Segment not ready", "no_partner"]);
 
     // The CE adopts the peer port and LACP converges: Ready, no restart.
     ce_adopts_peer_port();
