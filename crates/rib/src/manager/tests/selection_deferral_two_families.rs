@@ -141,3 +141,96 @@ fn a_second_family_hold_adds_no_work_to_the_first_familys_release() {
         }
     }
 }
+
+const CLIENT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
+
+fn v6_rows(rows: u16) -> Vec<Route> {
+    (0..rows)
+        .map(|n| {
+            let mut route = make_v6_route(
+                Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, n, 0, 0, 0, 0, 0), 48),
+                Ipv6Addr::LOCALHOST,
+            );
+            set_peer(&mut route, peer_v4(V6_WAITER));
+            route
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum V6Release {
+    AfterTheTable,
+    DuringTheTable,
+}
+
+/// A client with both families joins while only IPv6 is held. Its IPv4 table
+/// goes out in pages with the IPv4 marker, and the IPv6 release sends the rest.
+#[tokio::test(start_paused = true)]
+async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
+    const ROWS: u32 = 5_000;
+    for release in [V6Release::AfterTheTable, V6Release::DuringTheTable] {
+        let (tx, rx) = mpsc::channel(64);
+        let mut manager = manager(rx);
+        manager.initial_member_replays.min_routes = Some(1);
+        let metrics = manager.metrics.clone();
+        for update in receive_only_waiter(peer_v4(V6_WAITER), 1, &[V6]) {
+            manager.handle_update(update);
+        }
+        manager.handle_update(update(SOURCE, v4_rows(ROWS)));
+        drain_route_chunks(&mut manager);
+        manager.handle_update(end_of_rib(SOURCE, V4));
+        drain_unicast_release(&mut manager);
+        assert!(!manager.selection_convergence_held(V4) && manager.selection_deferred(V6));
+
+        let (up, mut client) = client_up(CLIENT, &[V4, V6]);
+        let mut wire = Wire::default();
+        manager.handle_update(up);
+        assert!(
+            manager.is_initial_member_replay(peer_v4(CLIENT)),
+            "{release:?}: the IPv4 table went out in one turn"
+        );
+        let actor = tokio::spawn(manager.run_actor());
+        let v6 = [update(V6_WAITER, v6_rows(300)), end_of_rib(V6_WAITER, V6)];
+        tokio::time::timeout(Duration::from_secs(20), async {
+            if matches!(release, V6Release::AfterTheTable) {
+                while wire.markers.is_empty() {
+                    wire.take(&client.recv().await.unwrap());
+                }
+                assert_eq!(wire.markers, [V4]);
+                assert_eq!(wire.rows.len(), usize::try_from(ROWS).unwrap());
+            }
+            for update in v6 {
+                tx.send(update).await.unwrap();
+            }
+            while wire.markers.len() < 2 {
+                wire.take(&client.recv().await.unwrap());
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{release:?}: markers {:?}", wire.markers));
+        drop(tx);
+        let manager = actor.await.unwrap();
+        while let Ok(update) = client.try_recv() {
+            wire.take(&update);
+        }
+        assert_eq!(wire.markers.len(), 2, "{release:?}: {:?}", wire.markers);
+        assert!(wire.markers.contains(&V4) && wire.markers.contains(&V6));
+        assert_eq!(
+            wire.rows.len(),
+            usize::try_from(ROWS).unwrap() + 300,
+            "{release:?}"
+        );
+        assert!(wire.largest <= 1024, "{release:?}: {} rows", wire.largest);
+        assert!(!manager.dirty_peers.contains(&peer_v4(CLIENT)));
+        // A release that meets the running table starts it again, in pages.
+        match release {
+            V6Release::AfterTheTable => {
+                assert_eq!(wire.repeats, 0);
+                assert_paced_fallbacks(&metrics, &[]);
+            }
+            V6Release::DuringTheTable => {
+                assert_paced_fallbacks(&metrics, &[("initial_replay", "release_fanout", 1.0)]);
+            }
+        }
+    }
+}
