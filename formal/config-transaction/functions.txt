@@ -1,4 +1,4 @@
-reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
+reviewed: 4cb465b36e04cbd69829acf6205379f45a949c89
 src/config_transaction_control.rs check_revertible
 src/config_transaction_control.rs ConfigTransactionController::revertible_document
 src/config_transaction_control.rs ConfigTransactionController::accepted_prior_snapshot
@@ -25,3 +25,11 @@ src/confirm_journal/v3.rs PendingFiles::remove_locator_authority
 src/confirm_journal/v3.rs Entry::publish_with
 src/confirm_journal/v3.rs save_candidate_aside
 src/gnmi_set_bridge.rs apply_transaction_to_config
+src/config/mod.rs ConfigDiff::normalize_running_fib
+src/peer_manager/reconcile.rs PeerManager::verified_external_inputs
+src/peer_manager/reconcile.rs PeerManager::finish_config_transaction_plan
+src/config_transaction_control.rs ConfigTransactionController::apply_confirmed_locked
+src/config/mod.rs classify_config_transaction_v1
+src/config_transaction_control.rs resolve_static_neighbors
+src/config_transaction_control.rs resolve_peer_session_reshape_targets
+src/config_history.rs verify_retained_sources
