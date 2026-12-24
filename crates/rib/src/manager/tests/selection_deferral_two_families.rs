@@ -159,8 +159,59 @@ fn v6_rows(rows: u16) -> Vec<Route> {
 
 #[derive(Clone, Copy, Debug)]
 enum V6Release {
-    AfterTheTable,
-    DuringTheTable,
+    After,
+    During,
+    /// A second session of the IPv6 source replaced the first and dropped, so
+    /// only a refresh finishes the family.
+    Collision,
+    /// An injected blackhole, which the hold lets through, comes first.
+    Blackhole,
+}
+
+/// The first session of the IPv6 source outlives a second one. Its own
+/// End-of-RIB does not finish the family.
+fn v6_collision() -> Vec<RibUpdate> {
+    let mut updates = Vec::from(receive_only_waiter(peer_v4(V6_WAITER), 2, &[V6]));
+    updates.push(RibUpdate::PeerDown {
+        peer: peer_v4(V6_WAITER),
+        session_id: 2,
+    });
+    updates.push(end_of_rib(V6_WAITER, V6));
+    updates
+}
+
+fn v6_refresh() -> Vec<RibUpdate> {
+    let (peer, session_id, (afi, safi)) = (peer_v4(V6_WAITER), 1, V6);
+    vec![
+        RibUpdate::BeginRouteRefresh {
+            peer,
+            session_id,
+            afi,
+            safi,
+        },
+        update(V6_WAITER, v6_rows(300)),
+        RibUpdate::EndRouteRefresh {
+            peer,
+            session_id,
+            afi,
+            safi,
+        },
+    ]
+}
+
+fn v6_blackhole() -> Route {
+    let mut route = make_v6_route(
+        Ipv6Prefix::new(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1), 128),
+        Ipv6Addr::LOCALHOST,
+    );
+    set_peer(&mut route, crate::PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+    ]);
+    route
 }
 
 /// A client with both families joins while only IPv6 is held. Its IPv4 table
@@ -168,7 +219,12 @@ enum V6Release {
 #[tokio::test(start_paused = true)]
 async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
     const ROWS: u32 = 5_000;
-    for release in [V6Release::AfterTheTable, V6Release::DuringTheTable] {
+    for release in [
+        V6Release::After,
+        V6Release::During,
+        V6Release::Collision,
+        V6Release::Blackhole,
+    ] {
         let (tx, rx) = mpsc::channel(64);
         let mut manager = manager(rx);
         manager.initial_member_replays.min_routes = Some(1);
@@ -190,9 +246,18 @@ async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
             "{release:?}: the IPv4 table went out in one turn"
         );
         let actor = tokio::spawn(manager.run_actor());
-        let v6 = [update(V6_WAITER, v6_rows(300)), end_of_rib(V6_WAITER, V6)];
+        let mut v6 = vec![update(V6_WAITER, v6_rows(300)), end_of_rib(V6_WAITER, V6)];
+        let blackhole = usize::from(matches!(release, V6Release::Blackhole));
+        if blackhole != 0 {
+            let route = v6_blackhole();
+            let reply = oneshot::channel().0;
+            v6.insert(0, RibUpdate::InjectRoute { route, reply });
+        }
+        if matches!(release, V6Release::Collision) {
+            v6.splice(1.., v6_collision());
+        }
         tokio::time::timeout(Duration::from_secs(20), async {
-            if matches!(release, V6Release::AfterTheTable) {
+            if matches!(release, V6Release::After) {
                 while wire.markers.is_empty() {
                     wire.take(&client.recv().await.unwrap());
                 }
@@ -201,6 +266,19 @@ async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
             }
             for update in v6 {
                 tx.send(update).await.unwrap();
+            }
+            if matches!(release, V6Release::Collision) {
+                while wire.markers.is_empty() {
+                    wire.take(&client.recv().await.unwrap());
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                while let Ok(update) = client.try_recv() {
+                    wire.take(&update);
+                }
+                assert_eq!(wire.markers, [V4], "the survivor owes a refresh");
+                for update in v6_refresh() {
+                    tx.send(update).await.unwrap();
+                }
             }
             while wire.markers.len() < 2 {
                 wire.take(&client.recv().await.unwrap());
@@ -217,18 +295,26 @@ async fn a_client_with_a_held_family_gets_the_live_familys_table_in_pages() {
         assert!(wire.markers.contains(&V4) && wire.markers.contains(&V6));
         assert_eq!(
             wire.rows.len(),
-            usize::try_from(ROWS).unwrap() + 300,
+            usize::try_from(ROWS).unwrap() + 300 + blackhole,
             "{release:?}"
         );
         assert!(wire.largest <= 1024, "{release:?}: {} rows", wire.largest);
         assert!(!manager.dirty_peers.contains(&peer_v4(CLIENT)));
         // A release that meets the running table starts it again, in pages.
         match release {
-            V6Release::AfterTheTable => {
+            V6Release::After => {
                 assert_eq!(wire.repeats, 0);
                 assert_paced_fallbacks(&metrics, &[]);
             }
-            V6Release::DuringTheTable => {
+            // So does the withdrawal of the replaced session's rows.
+            V6Release::Collision => assert_paced_fallbacks(
+                &metrics,
+                &[
+                    ("initial_replay", "release_fanout", 1.0),
+                    ("source_departure", "ineligible_shape", 1.0),
+                ],
+            ),
+            V6Release::During | V6Release::Blackhole => {
                 assert_paced_fallbacks(&metrics, &[("initial_replay", "release_fanout", 1.0)]);
             }
         }
