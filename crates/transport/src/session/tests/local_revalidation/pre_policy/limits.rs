@@ -8,7 +8,7 @@ use rustbgpd_policy::rpol::{RpolFile, parse_dataset_text};
 use rustbgpd_policy::sets::SetStore;
 
 use super::replay::{deny, owed};
-use super::sweep::nth;
+use super::sweep::{fill, nth};
 use super::*;
 use crate::PeerCommandError;
 use crate::handle::{ImportLimits, ImportPolicyInstall};
@@ -4894,6 +4894,85 @@ async fn a_family_without_routes_opens_no_allowance() {
         }
         f.rib_routes();
         f.announce(TWO).await;
+        if !f.rib_routes().0.is_empty() {
+            leaked.push(how);
+        }
+    }
+    assert_eq!(leaked, [""; 0]);
+}
+
+/// Every IPv4 route has gone when a table changes. The next one is the first
+/// kept route again and was evaluated with the new table, so nothing waits and
+/// the third is over the limit. It does not matter whether the ended routes
+/// were removed already, nor whether the change came while the kept input was
+/// incomplete and the end of a refresh completes it.
+#[tokio::test]
+async fn the_first_route_after_a_whole_table_was_evaluated_with_the_tables_in_use() {
+    let mut leaked = Vec::new();
+    for how in [
+        "ended by a refresh",
+        "ended and removed",
+        "withdrawn in its own update",
+        "turned on live",
+    ] {
+        let live = how == "turned on live";
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.local_revalidation = false;
+            config.retain_pre_policy = !live;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes = Some(2);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        let table = vrps(covering(&[[198, 18, 9, 0]]));
+        if how == "withdrawn in its own update" {
+            let gone = [198, 18, 8, 0];
+            f.announce(gone).await;
+            f.validation.send_replace(table);
+            let mut update = announce_from(ONE, vec![65002]);
+            let Prefix::V4(prefix) = v4(gone) else {
+                unreachable!()
+            };
+            let withdrawal = ipv4_withdraw(prefix, 0, false);
+            update.withdrawn_routes = withdrawal.withdrawn_routes;
+            f.session.process_update(update).await;
+        } else {
+            if live {
+                f.session.set_retain_pre_policy(true);
+                f.session.begin_refresh_accounting(V4.0, V4.1);
+                f.announce(THREE).await;
+            }
+            fill(&mut f.session, V4.0, 0..2 * REPLAY_CHUNK);
+            f.announce(THREE).await;
+            if live {
+                f.session.end_refresh_accounting(V4.0, V4.1);
+            }
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+            f.session.end_refresh_accounting(V4.0, V4.1);
+            if how == "ended and removed" {
+                f.finish_sweep().await;
+            }
+            f.validation.send_replace(table);
+            f.announce(ONE).await;
+        }
+        assert_eq!(
+            f.session.validation_retention.as_ref().unwrap().held(V4.0),
+            1,
+            "{how}"
+        );
+        if live {
+            assert!(!f.session.holds_import_limits());
+            f.session.begin_refresh_accounting(V6.0, V6.1);
+            f.session.end_refresh_accounting(V6.0, V6.1);
+        }
+        if f.session.holds_import_limits() {
+            leaked.push(how);
+            continue;
+        }
+        f.announce(TWO).await;
+        assert_eq!(f.session.known_prefix_count(), 2, "{how}");
+        f.rib_routes();
+        f.announce(THREE).await;
         if !f.rib_routes().0.is_empty() {
             leaked.push(how);
         }

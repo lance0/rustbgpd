@@ -8,3 +8,7 @@
 - When `retain_pre_policy` has just been turned on, an RPKI or ASPA change during
   the route refresh that follows no longer closes a session that is within its
   prefix limit once that refresh has ended.
+- With the same settings, a neighbor no longer gets extra routes in over its
+  prefix limit when an RPKI or ASPA table changed after all its routes of a
+  family had gone. The first route it announced then counted as evaluated with
+  the older table.

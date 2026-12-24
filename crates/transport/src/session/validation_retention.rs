@@ -1610,7 +1610,17 @@ impl PeerSession {
     /// what its routes never saw.
     pub(super) fn inputs_before_first_route(&self, parsed: &ParsedUpdate) -> Option<ImportInputs> {
         let store = self.validation_retention.as_ref()?;
-        let first = |afi| store.retains(afi) && store.routes[family_index(afi)].is_empty();
+        // Withdrawals in the same UPDATE go first and can take the last ones.
+        let first = |afi| {
+            let unreach = parsed.attributes.iter().map(|attr| match attr {
+                PathAttribute::MpUnreachNlri(mp) if mp.afi == afi && mp.safi == Safi::Unicast => {
+                    mp.withdrawn.len()
+                }
+                _ => 0,
+            });
+            let body = usize::from(afi == Afi::Ipv4) * parsed.withdrawn.len();
+            store.retains(afi) && store.held(afi) <= body + unreach.sum::<usize>()
+        };
         let mut announced = parsed.attributes.iter().filter_map(|attr| match attr {
             PathAttribute::MpReachNlri(mp) if mp.safi == Safi::Unicast => Some(mp.afi),
             _ => None,
@@ -2064,8 +2074,7 @@ impl PeerSession {
             return;
         }
         let first = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
-            store.routes[family_index(afi)].is_empty()
-                && evaluated.iter().any(|(key, _)| prefix_afi(key.0) == afi)
+            store.held(afi) == 0 && evaluated.iter().any(|(key, _)| prefix_afi(key.0) == afi)
         });
         let ceilings = (store.rule == RetentionRule::All).then(|| self.insert_ceilings());
         let Some(store) = self.validation_retention.as_mut() else {
