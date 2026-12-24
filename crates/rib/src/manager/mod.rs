@@ -7464,6 +7464,9 @@ impl RibManager {
                 activate,
                 reply,
             } => self.handle_apply_outbound_prefix_limits(txn, LimitStep::Finish(activate), reply),
+            RibUpdate::ForgetOutboundPrefixLimit { txn, owner } => {
+                self.outbound_limit_control.forget(txn, &owner);
+            }
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
                 expected_registration,
