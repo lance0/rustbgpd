@@ -14,6 +14,10 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_tr
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row
 crates/rib/src/manager/initial_member_replay.rs RibManager::complete_initial_member_replay
 crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay
+crates/rib/src/manager/initial_member_replay.rs RibManager::note_replay_release
+crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind
+crates/rib/src/manager/initial_member_replay.rs RibManager::send_initial_member_page
+crates/rib/src/manager/initial_member_replay/changes.rs RibManager::record_initial_replay_changes
 crates/rib/src/manager/initial_member_replay.rs RibManager::sweep_initial_member_page
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member
 crates/rib/src/manager/initial_member_replay.rs RibManager::reconcile_grouped_resync
