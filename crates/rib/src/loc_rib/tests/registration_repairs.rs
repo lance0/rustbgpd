@@ -336,7 +336,8 @@ fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
     let start = WALKED.get();
     let first = loc.take_member_replay_page(peer, &table, false);
     assert_eq!(first.keys.len(), REGISTRATION_PAGE_SIZE);
-    let mut seen: FastSet<_> = first.keys.into_iter().collect();
+    let first: FastSet<_> = first.keys.into_iter().collect();
+    let mut seen = first.clone();
     for n in u32::try_from(REGISTRATION_PAGE_SIZE).unwrap()..u32::try_from(rows).unwrap() {
         for offset in [1, 2] {
             let route = registration_route(4 * n + offset);
@@ -351,6 +352,8 @@ fn private_rewind_cuts_a_growing_table_without_losing_its_suffix() {
         let page = loc.take_member_replay_page(peer, &table, false);
         assert!(page.bucket_visits + page.repairs <= REGISTRATION_PAGE_SIZE);
         assert!(WALKED.get() - before <= page.bucket_visits);
+        // The buckets do not repeat what the table part sent.
+        assert!(page.keys.iter().all(|key| !first.contains(key)));
         seen.extend(page.keys);
         if loc.member_replay_scan_status(peer) == RegistrationScanStatus::Ready {
             assert_eq!(
@@ -873,4 +876,147 @@ fn a_member_sees_every_unchanged_key_whichever_passes_are_cut() {
         assert_eq!(passes_with([12_000, 24_000], denied), [true, true]);
         assert_eq!(passes_with([24_000, 12_000], denied), [true, true]);
     }
+}
+
+/// A Loc-RIB and its group table, with the version of each live row.
+struct Churned {
+    loc: LocRib,
+    table: AdjRibOut,
+    live: std::collections::BTreeMap<u32, u32>,
+    version: u32,
+    denials: bool,
+}
+
+fn churned_key(n: u32) -> Prefix {
+    if n.is_multiple_of(3) {
+        Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+            std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (u128::from(n) << 64)),
+            64,
+        ))
+    } else {
+        registration_route(n).prefix
+    }
+}
+
+impl Churned {
+    fn denied(&self, n: u32) -> bool {
+        self.denials && n.is_multiple_of(5)
+    }
+
+    fn set(&mut self, n: u32, keep: bool) {
+        let mut route = registration_route(n);
+        route.prefix = churned_key(n);
+        if keep {
+            self.version += 1;
+            route.attributes =
+                crate::attr_set::AttrSet::new(vec![rustbgpd_wire::PathAttribute::LocalPref(
+                    self.version,
+                )]);
+            assert!(self.loc.recompute(route.prefix, [&route].into_iter()));
+            self.live.insert(n, self.version);
+            if !self.denied(n) {
+                self.table.insert(route);
+            }
+        } else if self.live.remove(&n).is_some() {
+            assert!(self.loc.recompute(route.prefix, std::iter::empty()));
+            self.table.withdraw(&route.prefix, 0);
+        }
+    }
+}
+
+/// Random changes of the Loc-RIB and the group table between the pages of one
+/// client's own scan. At its end the client has read every row as it is now,
+/// and with `denials` every other Loc-RIB key too. No page reads more keys
+/// than it may.
+#[test]
+fn random_changes_between_private_pages_reach_the_client() {
+    use crate::loc_rib::TEST_PAGE_ROWS;
+    use crate::prefix_map::WALKED;
+    use std::collections::BTreeMap;
+
+    let setting = |name: &str, default| {
+        std::env::var(name).map_or(default, |value| value.parse::<u64>().unwrap())
+    };
+    let peer = PeerId::LOCAL;
+    let page_rows = TEST_PAGE_ROWS.get();
+    let first = setting("SCAN_FIRST", 0);
+    for seed in first..first + setting("SCAN_SEEDS", 300) {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
+        let mut next = |bound: u32| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((rng >> 33) % u64::from(bound)).unwrap()
+        };
+        let limit = 1 + next(8) as usize;
+        TEST_PAGE_ROWS.set(limit);
+        let space = [40, 400, 3_000][next(3) as usize];
+        let names: BTreeMap<Prefix, u32> = (0..space).map(|n| (churned_key(n), n)).collect();
+        let mut state = Churned {
+            loc: LocRib::new(),
+            table: AdjRibOut::new(peer),
+            live: BTreeMap::new(),
+            version: 0,
+            denials: next(2) == 0,
+        };
+        // A small table that grows is cut before the scan has read it all.
+        let grows = next(3) == 0;
+        for _ in 0..next(if grows { 20 } else { space }) {
+            state.set(next(space), true);
+        }
+        state.loc.start_member_replay_scan(peer, None);
+        let mut read: BTreeMap<u32, u32> = BTreeMap::new();
+        let (mut pages, mut cursor) = (0, None);
+        let busy = 1 + next(6);
+        while state.loc.member_replay_scan_status(peer) != RegistrationScanStatus::Ready {
+            pages += 1;
+            assert!(pages < 60_000, "seed {seed}: the scan never ends");
+            let before = WALKED.get();
+            let page = state
+                .loc
+                .take_member_replay_page(peer, &state.table, state.denials);
+            assert!(page.bucket_visits + page.repairs <= limit, "seed {seed}");
+            assert!(WALKED.get() - before <= limit, "seed {seed}");
+            assert!(page.keys.len() <= limit, "seed {seed}");
+            for prefix in page.keys {
+                let n = names[&prefix];
+                let now = state.live.get(&n).copied().unwrap_or(0);
+                read.insert(n, now);
+                cursor = Some(prefix);
+            }
+            if pages > 400 {
+                continue;
+            }
+            if grows {
+                for _ in 0..next(20) {
+                    state.set(next(space), true);
+                }
+            }
+            for _ in 0..next(busy) {
+                // At the cursor, just ahead of it, or anywhere.
+                let at = match (next(3), cursor) {
+                    (0, Some(prefix)) => names[&prefix],
+                    (1, Some(prefix)) => {
+                        let mut ahead = names.range(prefix..).skip(1);
+                        ahead
+                            .find(|(_, n)| state.live.contains_key(*n))
+                            .map_or(0, |(_, n)| *n)
+                    }
+                    _ => next(space),
+                };
+                let keep = next(5) > 1;
+                state.set(at, keep);
+            }
+        }
+        for (n, version) in &state.live {
+            assert_eq!(
+                read.get(n),
+                Some(version),
+                "seed {seed}: {n} {:?} denied {}",
+                churned_key(*n),
+                state.denied(*n)
+            );
+        }
+    }
+    TEST_PAGE_ROWS.set(page_rows);
 }
