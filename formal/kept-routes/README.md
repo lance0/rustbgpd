@@ -33,7 +33,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `stop-edit-marked` | An edit of the limit alone while the peer has yet to answer a policy change |
 | `stop-marked`, `stop-plain`, `stop-restart`, `stop-set` | `"shutdown"` when the peer has to send some of the routes again |
 | `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
-| `stop-switch` | `"block"` becomes `"shutdown"` with the policy |
+| `stop-switch`, `stop-switch-paths` | `"block"` becomes `"shutdown"` with the policy. The second one has a limit on paths, and an open refresh |
 | `stop-validation` | `"shutdown"` with only `local_revalidation`. The data may change again before the session is told of the first change |
 | `stop-dataset`, `stop-dataset-paths` | `"shutdown"` when a dataset changes as well as the data, and the peer has to send the routes again. The second one has a limit on paths |
 | `stop-reads` | `"shutdown"` when only the second policy reads the validation data |
@@ -75,7 +75,9 @@ A limit with `"shutdown"`:
 - `FairStop`: no session stops while its accepted count is within the limit.
   Nor does one whose kept paths all have room under the limit on paths.
 - `NoOrderStop`: no session stops if all that the policy and data accept fits.
-  This has three exceptions. The deadline passed before the replay was done.
+  This has three exceptions. The deadline passed before the replay was done. For
+  a kept path over the limit on paths that is no reason: only the end of the
+  replay counts.
   The store lacks routes that a change of data needs. Or the accepted routes fit
   only without those that wait for the peer to send them again. A route that
   only validation data refuse, which the session has yet to be told of, is not
@@ -140,6 +142,8 @@ limits were being built, and expects each to fail:
 | `extra-awaited` | Accepted routes that a replay refused during a refresh went over the bound on rejected routes |
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 | `capped-data` | The same for a new dataset |
+| `capped-switch` | The same for a policy that brought `"shutdown"`, as nothing held the limits yet |
+| `deadline-paths` | After the deadline a kept path stopped the session when its turn came, although a later turn would have made room |
 
 These remove a rule in the same way: `partial` (an incomplete family is not
 replayed), `replay-waiting` (a route that waits to be re-sent is skipped),
@@ -190,7 +194,8 @@ It leaves out:
   with many routes
 - the grace period of the deadline while input waits for the RIB
 - a received-prefix limit with `"shutdown"`, and what `"warning"` reports
-- an edit that adds, removes or changes a received-prefix limit
+- an edit that adds, removes or changes a received-prefix limit, and one
+  together with a limit on paths, which then counts refused paths as well
 - an action that an edit of the limits alone changes from `"block"` to
   `"shutdown"`, or to `"warning"` and back, while a path or route waits
 - a limit per family for both families at once, and one that counts other

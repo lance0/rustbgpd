@@ -198,6 +198,16 @@ The recipes intentionally expose their direct commands:
   [outbound limit model](formal/outbound-limits/README.md) with TLC: a client
   whose prefix limit changes while it is behind. It is optional, requires Java
   and takes about half a minute.
+- `just check-model-functions` names the models whose listed functions changed
+  since somebody last compared the two. `formal/<model>/functions.txt` holds
+  that commit (`reviewed:`) and the functions. After comparing them again, set
+  the commit to one on main. For a branch, use
+  `just check-model-functions --since $(git merge-base origin/main HEAD)`. List
+  only functions that decide what the model states. The check reads names and
+  text, not calls, so it cannot see a changed helper or a wrong assumption about
+  a neighbor. The `aspa`, `bestpath`, `fsm`, `kani`, `rs-control` and `wire`
+  checks run the Rust code itself and need no list. All other models describe
+  the code by hand and have one.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

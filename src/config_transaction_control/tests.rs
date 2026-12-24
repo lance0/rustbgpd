@@ -1109,23 +1109,35 @@ async fn accepted_prior_snapshot_keeps_one_provenance_generation_across_await() 
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("policy.rpol");
     let config_path = dir.path().join("rustbgpd.toml");
-    std::fs::write(&source, "policy p { term rest { accept } }\n").unwrap();
+    let customers = dir.path().join("customers.list");
+    std::fs::write(&customers, "64500\n").unwrap();
+    std::fs::write(
+        &source,
+        "dataset asn-set customers\n\
+         policy p { term rest { if route.origin-as in customers { accept } } }\n",
+    )
+    .unwrap();
     std::fs::write(
         &config_path,
         base_toml(&format!(
-            "[policy]\nrpol_files = [{:?}]\n",
-            source.display().to_string()
+            "[policy]\nrpol_files = [{source:?}]\nimport_chain = [\"p\"]\n\n\
+             [policy.datasets.customers]\npath = {customers:?}\n"
         )),
     )
     .unwrap();
     let prior = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
-    std::fs::write(&source, "policy p { term rest { reject } }\n").unwrap();
+    std::fs::write(
+        &source,
+        "dataset asn-set customers\npolicy p { term rest { reject } }\n",
+    )
+    .unwrap();
     let replacement = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
     assert_ne!(prior.source_sha256(), replacement.source_sha256());
 
     let runtime_toml = prior.normalized_toml().to_string();
     let runtime_rpol_files = prior.config_ref().policy.rpol_files.clone();
     let runtime_rpol = prior.config_ref().policy.rpol.clone();
+    let expected_rpol = runtime_rpol.clone();
     let prior_source_sha256 = prior.source_sha256();
     let replacement_source_sha256 = replacement.source_sha256();
     let (accepted_tx, accepted_rx) = watch::channel(prior);
@@ -1149,7 +1161,15 @@ async fn accepted_prior_snapshot_keeps_one_provenance_generation_across_await() 
         accepted_rx,
     );
 
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&customers).unwrap();
     let (document, runtime) = controller.accepted_prior_snapshot().await.unwrap();
+    // An undo restores this config, so it holds the policies that run now.
+    assert_eq!(runtime.config_ref().policy.rpol, expected_rpol);
+    runtime
+        .config_ref()
+        .validate()
+        .expect("the running config is valid without a read of its policy files");
     for snapshot in [document, runtime] {
         assert_eq!(snapshot.source_sha256(), prior_source_sha256);
         assert_ne!(snapshot.source_sha256(), replacement_source_sha256);
@@ -1488,8 +1508,8 @@ peer_group = "edge"
         .expect("target neighbor must exist")
         .clone();
 
-    let resolved =
-        resolve_static_neighbors(&candidate, &[touched]).expect("target neighbor must resolve");
+    let resolved = resolve_static_neighbors(&candidate, &[touched], TransactionConfigScope::Full)
+        .expect("target neighbor must resolve");
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].address.to_string(), "10.0.0.3");
@@ -2620,7 +2640,8 @@ peer_group = "{group}"
 fn resolved_static_peer_configs(toml: &str) -> Vec<PeerManagerNeighborConfig> {
     let config = Config::load_toml_with_diagnostics(toml, "peer reshape test config")
         .expect("test config must load");
-    resolve_static_neighbors(&config, &config.neighbors).expect("test config peers must resolve")
+    resolve_static_neighbors(&config, &config.neighbors, TransactionConfigScope::Full)
+        .expect("test config peers must resolve")
 }
 
 fn peer_session_reshape_plan() -> RuntimeConfigTransactionPlan {
@@ -4385,6 +4406,56 @@ async fn v3_publication_failure_without_authority_is_failed_precondition() {
         "expected FailedPrecondition, got: {error:?}"
     );
     std::fs::set_permissions(&pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// The file check comes before the publication, so a stop during the refusal
+/// cannot leave a journal that the changed files make a start refuse.
+#[tokio::test]
+async fn changed_sources_refuse_a_confirmed_apply_before_the_journal_exists() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let harness = v3_external_fence_harness(RuntimeConfigTransactionStatus::Rejected);
+    let source = harness.locator.with_file_name("policy.rpol");
+    // A publication would fail with another error.
+    let pending_dir = harness.journal.parent().unwrap();
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let refusal = || async {
+        let request = confirmed_dynamic_request(harness.current_toml.clone(), "changed", 60);
+        harness.controller.clone().apply(request).await.unwrap_err()
+    };
+    let edited = "policy p { term rest { reject } }\n";
+    let first = format!("{source:?} is the first file that differs");
+    for (text, expected) in [
+        (Some(edited), first.as_str()),
+        (Some("policy p { secret-text }\n"), "policy.rpol"),
+        (None, "policy.rpol"),
+    ] {
+        match text {
+            Some(text) => std::fs::write(&source, text).unwrap(),
+            None => std::fs::remove_file(&source).unwrap(),
+        }
+        let error = refusal().await;
+        let ConfigTransactionApplyError::FailedPrecondition(message) = error else {
+            panic!("{text:?}: {error:?}");
+        };
+        assert!(
+            message.contains("a restart could not undo") && message.contains(expected),
+            "{text:?}: {message}"
+        );
+        assert!(!message.contains("secret-text"), "{message}");
+    }
+    // A check that hangs keeps its slot, so a retry starts no second one.
+    let hung = Arc::clone(&harness.controller.document_check)
+        .try_acquire_owned()
+        .unwrap();
+    let error = refusal().await;
+    assert!(
+        matches!(&error, ConfigTransactionApplyError::Unavailable(message)
+            if message.contains("has not finished")),
+        "{error:?}"
+    );
+    drop(hung);
+    std::fs::set_permissions(pending_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[tokio::test]
@@ -7421,13 +7492,21 @@ fn session_reshape_targets_require_missing_interface_resolution() {
         diff.effective_neighbor_impact[0].kind,
         EffectiveNeighborImpactKind::SessionReshape
     );
-    let error = resolve_peer_session_reshape_targets(&previous, &candidate)
-        .err()
-        .expect("a replacement must resolve a fresh interface before mutation");
-    let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
-        panic!("unexpected reshape error: {error:?}");
-    };
-    assert!(reason.contains("rbgp-missing"), "{reason}");
+    let forward = TransactionConfigScope::Full;
+    for error in [
+        resolve_peer_session_reshape_targets(&previous, &candidate, forward).err(),
+        resolve_static_neighbors(&candidate, &candidate.neighbors, forward).err(),
+    ] {
+        let error = error.expect("a replacement must resolve a fresh interface before mutation");
+        let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
+            panic!("unexpected reshape error: {error:?}");
+        };
+        assert!(reason.contains("rbgp-missing"), "{reason}");
+    }
+    // An undo accepts what a start with that config accepts.
+    let undo = TransactionConfigScope::FullRestore;
+    assert!(resolve_peer_session_reshape_targets(&previous, &candidate, undo).is_ok());
+    assert!(resolve_static_neighbors(&candidate, &candidate.neighbors, undo).is_ok());
 }
 
 /// `fe80::5` on a missing interface (group `core`) and on `lo` (group
@@ -7474,9 +7553,12 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
         .collect::<Vec<_>>();
     assert_eq!(scoped, [(Some("lo"), PolicyAction::Deny)]);
 
-    let reshape =
-        resolve_peer_session_reshape_targets(&previous, &same_address_policy_config("permit", 180))
-            .unwrap();
+    let reshape = resolve_peer_session_reshape_targets(
+        &previous,
+        &same_address_policy_config("permit", 180),
+        TransactionConfigScope::Full,
+    )
+    .unwrap();
     let reshaped = reshape
         .static_targets
         .iter()
@@ -9930,6 +10012,138 @@ async fn revert_does_not_wait_for_a_hung_check_of_the_config_files() {
         assert_eq!(document.contains("token_file"), !hung, "{id}: {document}");
         assert!(!document.contains("192.0.2.0/24"), "{id}: {document}");
         assert!(!snapshot_toml.lock().await.contains("192.0.2.0/24"), "{id}");
+    }
+}
+
+/// The daemon stops while it undoes a confirmed transaction, so the journal is
+/// still there at the next start. If the undo already wrote the running config
+/// because a waiting edit names a file that is gone, that file must start the
+/// daemon. A candidate that the undo did not replace must never start, nor does
+/// a file that the journal does not know.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one real transaction runs from its commit to the next start"
+)]
+async fn a_stop_during_an_undo_that_dropped_an_edit_does_not_block_the_next_start() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (gone, undo_written, recorded) in [
+        (false, true, true),
+        (true, false, true),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let case = format!(
+            "named file gone: {gone}, undo written: {undo_written}, digest kept: {recorded}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let config_path = dir.path().join("rustbgpd.toml");
+        let token = dir.path().join("token");
+        let accepted_toml = waiting_listener_toml(&token);
+        std::fs::write(&config_path, &accepted_toml).unwrap();
+        let accepted = Config::load_toml_with_diagnostics(&accepted_toml, "accepted").unwrap();
+        let (_accepted_tx, accepted_rx) =
+            watch::channel(AcceptedConfigSnapshot::from_config_for_test(accepted));
+        let dynamic_plan = || {
+            plan(
+                RuntimeConfigTransactionStatus::Committable,
+                vec!["[[dynamic_neighbors]]".to_string()],
+            )
+        };
+        let snapshot_toml = Arc::new(Mutex::new(base_toml("")));
+        let (peer_tx, peer_rx) = mpsc::channel(8);
+        tokio::spawn(fake_snapshot_peer_manager(
+            peer_rx,
+            dynamic_plan(),
+            snapshot_toml.clone(),
+            Arc::new(Mutex::new(Vec::new())),
+        ));
+        // The first write is the candidate. The second is the undo, which gets
+        // no answer: the daemon stops there.
+        let (stopped_tx, stopped) = oneshot::channel();
+        let (config_tx, mut config_rx) = mpsc::channel(8);
+        let written_path = config_path.clone();
+        tokio::spawn(async move {
+            let mut stopped_tx = Some(stopped_tx);
+            let mut undo = false;
+            while let Some(ConfigEvent::ConfigTransactionCommitted {
+                candidate_toml,
+                ack: Some(ConfigPersistAck::Staged { staged, commit }),
+                ..
+            }) = config_rx.recv().await
+            {
+                let _ = staged.send(Ok(()));
+                let Ok(reply) = commit.await else { continue };
+                if !undo || undo_written {
+                    std::fs::write(&written_path, &candidate_toml).unwrap();
+                }
+                if undo {
+                    let _ = stopped_tx.take().unwrap().send((candidate_toml, reply));
+                    return;
+                }
+                undo = true;
+                let _ = reply.send(ConfigPersistCommitOutcome::PublishedDurable);
+            }
+        });
+        let mut deps = deps_value(None, peer_tx, Some(config_tx), Vec::new());
+        deps.confirm_journal_path = Some(dir.path().join("commit-confirm-journal.json"));
+        let launch = crate::confirm_journal::v3::LaunchIdentity::resolve(&config_path).unwrap();
+        let controller = with_test_preloaded_plan(
+            ConfigTransactionController::new_accepted(deps, BgpMetrics::new(), accepted_rx)
+                .with_confirm_v3_launch(launch.clone()),
+            dynamic_plan(),
+            snapshot_toml,
+        );
+        controller
+            .clone()
+            .apply(confirmed_dynamic_request(
+                dynamic_candidate_toml(),
+                "deploy-1",
+                60,
+            ))
+            .await
+            .unwrap();
+        let candidate = std::fs::read_to_string(&config_path).unwrap();
+        assert!(candidate.contains("192.0.2.0/24"), "{case}");
+        if gone {
+            std::fs::remove_file(&token).unwrap();
+        }
+        let abort = tokio::spawn(controller.abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "deploy-1".to_string(),
+        }));
+        let (undo_document, _unanswered) = tokio::time::timeout(Duration::from_secs(30), stopped)
+            .await
+            .expect("the undo must reach its config write")
+            .unwrap();
+        assert_eq!(undo_document.contains("token_file"), !gone, "{case}");
+        assert!(launch.locator_path().exists(), "{case}");
+
+        let metadata = dir
+            .path()
+            .join(crate::confirm_journal::v3::METADATA_FILE_NAME);
+        let journal = std::fs::read_to_string(&metadata).unwrap();
+        assert_eq!(journal.contains("undo_sha256"), gone, "{case}");
+        if !recorded {
+            let (before, after) = journal.split_once("\"undo_sha256\":\"").unwrap();
+            let after = after.split_once("\",").unwrap().1;
+            std::fs::write(&metadata, format!("{before}{after}")).unwrap();
+        }
+
+        let before = std::fs::read_to_string(&config_path).unwrap();
+        let boot = launch.boot_revert_check().map(|_| ());
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        if undo_written && recorded {
+            assert_eq!(boot, Ok(()), "{case}");
+            assert_snapshot_matches_config(&on_disk, &undo_document);
+            assert!(!launch.locator_path().exists(), "{case}");
+        } else {
+            assert!(boot.is_err(), "{case}: nothing proves that this may start");
+            assert_eq!(on_disk, before, "{case}");
+            assert!(launch.locator_path().exists(), "{case}");
+        }
+        abort.abort();
     }
 }
 

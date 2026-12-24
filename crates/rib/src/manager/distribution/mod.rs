@@ -6239,7 +6239,12 @@ impl RibManager {
         // Also cover ordinary sends after selection opens, and a CURRENT
         // page while the other family is still sweeping OLD. A withdrawal
         // alone does not grow the record.
-        let protect_old = self.held_policy_needs_old(peer);
+        // Likewise while a client's first table goes out in pages: the record
+        // alone names the rows they sent, and the release of its other family
+        // is an ordinary send.
+        let protect_old = self.held_policy_needs_old(peer)
+            || (batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
+                && self.is_initial_member_replay(peer));
         if (protect_old
             || (self.selection_resync_held(peer)
                 && !batch.held_policy_release_page

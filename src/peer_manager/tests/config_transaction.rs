@@ -2184,6 +2184,41 @@ async fn transaction_readd_after_deleting_the_last_rr_client_is_not_rejected() {
     );
 }
 
+/// The FIB reconciler starts only with a table in the startup config. If it
+/// runs, a table can come back after the last one was deleted; if not, the
+/// first table needs a restart. A diff says the same as a plan.
+#[tokio::test]
+async fn first_fib_table_needs_a_restart_only_without_a_reconciler() {
+    use rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::{Committable, Rejected};
+
+    let empty = load_test_config(RR_TRANSACTION_TOML);
+    let mut with_table = empty.clone();
+    with_table.fib_tables = vec![crate::test_support::basic_fib_table("edge", 1000)];
+    let candidate = toml::to_string_pretty(&with_table).unwrap();
+    for (startup, running) in [(&with_table, true), (&empty, false)] {
+        let mut mgr = derived_rr_transaction_manager_with(startup.clone());
+        mgr.current_config = empty.clone();
+        let diff = mgr.diff_runtime_config(&candidate).unwrap();
+        assert_eq!(diff.has_restart_required_changes, !running);
+        for restore in [false, true] {
+            let plan = if restore {
+                mgr.plan_preloaded_config_transaction(&mut with_table.clone(), None, true)
+                    .await
+            } else {
+                mgr.plan_config_transaction(&candidate, None, true).await
+            }
+            .unwrap();
+            let expected = if running { Committable } else { Rejected };
+            assert_eq!(plan.status, expected, "undo: {restore}");
+            assert_eq!(
+                plan.restart_required_sections.is_empty(),
+                running,
+                "undo: {restore}"
+            );
+        }
+    }
+}
+
 /// A genuine explicit `[global].cluster_id` edit stays restart-required.
 #[tokio::test]
 async fn transaction_explicit_cluster_id_change_is_still_restart_required() {

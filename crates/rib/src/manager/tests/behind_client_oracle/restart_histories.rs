@@ -319,11 +319,11 @@ impl World {
         }
     }
 
-    fn arrives(&mut self, peer: usize, gr: u8, restarting: bool) {
+    fn arrives(&mut self, peer: usize, negotiated: u8, gr: &Gr) {
         self.clock();
-        let listed = fams(gr);
+        let tables = fams(negotiated);
         for (fam, waiting) in &mut self.awaited {
-            if restarting || !listed.contains(fam) {
+            if !gr.helper || gr.restarting || !tables.contains(fam) {
                 waiting.remove(&peer);
             } else if let Some(up) = waiting.get_mut(&peer) {
                 *up = true;
@@ -593,7 +593,7 @@ impl World {
             }
             self.send(update).await;
         }
-        self.arrives(client, opts.gr, opts.restarting);
+        self.arrives(client, opts.families, &gr);
         let model = &mut self.clients[client];
         let kept = fams(opts.families);
         if opts.restarting || !opts.helper {
@@ -913,7 +913,7 @@ impl World {
                 self.send(context(peer, session_id, &gr, self.times)).await;
                 self.send(up).await;
                 self.sources[source] = session;
-                self.arrives(peer, gr.families, restarting);
+                self.arrives(peer, 63, &gr);
                 for fam in FAMS {
                     let table: Vec<_> = (0..fam.keys())
                         .filter(|index| resend != 0 && index % resend == 0)

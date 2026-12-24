@@ -245,18 +245,9 @@ fn deferred_selection(timeout: Duration) -> (RibManager, mpsc::Sender<RibUpdate>
                 families: vec![V4],
             }],
         });
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: source,
-        session_id: 11,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![V4],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut manager, source, 11);
+    for update in receive_only_waiter(source, 11, &[V4]) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(V4));
     (manager, tx)
 }

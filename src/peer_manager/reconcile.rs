@@ -276,6 +276,7 @@ impl PeerManager {
         let candidate = candidate.as_ref().map_err(Clone::clone)?;
         let mut diff = self.live_rotation_diff(candidate);
         diff.normalize_running_cluster_id(self.cluster_id);
+        diff.normalize_running_fib(self.fib_reconciler_running);
         runtime_config_diff_from_config_diff(&diff, None).map_err(RuntimeConfigDiffError::Internal)
     }
 
@@ -313,6 +314,7 @@ impl PeerManager {
             candidate,
             external_inputs,
             self.cluster_id,
+            self.fib_reconciler_running,
         );
         self.finish_config_transaction_plan(
             candidate,
@@ -350,6 +352,7 @@ impl PeerManager {
             candidate,
             external_inputs,
             self.cluster_id,
+            self.fib_reconciler_running,
         );
         self.finish_config_transaction_plan(
             candidate,
@@ -449,7 +452,8 @@ impl PeerManager {
     }
 
     /// The committed and RFC 8212-materialized transaction diffs, with the
-    /// derived-cluster-id entry normalized against the running RR mode.
+    /// derived-cluster-id entry normalized against the running RR mode and
+    /// `[[fib_tables]]` against the running FIB reconciler.
     fn normalized_transaction_diffs(
         &self,
         candidate: &Config,
@@ -471,6 +475,7 @@ impl PeerManager {
             }
         }
         for diff in std::iter::once(&mut committed).chain(&mut materialization) {
+            diff.normalize_running_fib(self.fib_reconciler_running);
             diff.expect_transaction_resets();
         }
         (committed, materialization)
@@ -555,9 +560,11 @@ impl PeerManager {
             .collect();
         for neighbor in &candidate.neighbors {
             if fresh_targets.contains(&(neighbor.address.as_str(), neighbor.interface.as_deref())) {
-                candidate.resolve_neighbor(neighbor).map_err(|error| {
-                    RuntimeConfigTransactionPlanError::InvalidCandidate(error.to_string())
-                })?;
+                candidate
+                    .resolve_transaction_neighbor(neighbor, restore)
+                    .map_err(|error| {
+                        RuntimeConfigTransactionPlanError::InvalidCandidate(error.to_string())
+                    })?;
             }
         }
         let update_group_impact = self

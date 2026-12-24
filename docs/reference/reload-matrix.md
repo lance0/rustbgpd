@@ -347,7 +347,9 @@ that add or replace a session, including an interface-name change, still require
 fresh interface resolution before any reload effects. Configuration impact
 planning and policy-only transactions also retain the scoped peer in their
 policy targets without requiring a fresh interface lookup. Transaction edits
-that rebuild sessions still require fresh scope resolution during planning.
+that rebuild sessions still require fresh scope resolution during planning. The
+abort or timeout of a confirmed transaction does not: the restored neighbor
+waits for its interface, as at startup.
 
 ### Inbound limits and import policy
 

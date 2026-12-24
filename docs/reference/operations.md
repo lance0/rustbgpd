@@ -546,19 +546,31 @@ neighbor, its router can reconnect enabled until you retry the abort; the retry
 puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
-restores the prior import policy and resets each Established session whose
-peer did not negotiate Route Refresh, so the peer resends its routes under
-that policy. `rbgp config abort` and `rbgp config status` name each reset peer,
-and the rollback logs a warning with them. A policy restore that fails partway
-is not undone back to the candidate: the daemon fences and exits 70, and the
-restart boot-reverts from the retained journal (see the
-[settlement watchdog guide](../how-to/settlement-watchdog.md)). A
-rollback failure therefore points at the apply path itself — persistence
-unavailable, or the prior snapshot no longer committable — and the abort error
-and the daemon log carry the reason. A confirmed apply that itself fails without proof of a
-terminal outcome (lost persistence acknowledgement, post-persist finalization
-failure, or compound rollback failure) likewise retains the journal and blocks
-all config mutations until a restart boot-reverts.
+restores the prior import policy and applies it to the routes that the session
+kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
+for each address family. An Established session is reset only if one of its
+families needs a resend and the peer did not negotiate Route Refresh. `rbgp
+config abort` and `rbgp config status` name each reset peer, and the rollback
+logs a warning with them. A policy restore that fails partway is not undone
+back to the candidate: the daemon fences and exits 70, and the restart
+boot-reverts from the retained journal (see the [settlement watchdog
+guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
+at the apply path itself — persistence unavailable, or the prior snapshot no
+longer committable — and the abort error and the daemon log carry the reason. A
+confirmed apply that itself fails without proof of a terminal outcome (lost
+persistence acknowledgement, post-persist finalization failure, or compound
+rollback failure) likewise retains the journal and blocks all config mutations
+until a restart boot-reverts.
+
+An abort or timer rollback restores the `.rpol` policies that ran before the
+transaction from memory and keeps the live datasets. It does not read their
+files, so it also works if one was edited or deleted inside the window. The next
+SIGHUP reads the files. A restart inside the window does need them: the boot
+revert refuses to start if a policy or dataset file changed or is gone, until
+you put back the earlier file.
+
+The timer runs once. After `auto_revert_failed` the daemon does not retry on its
+own.
 
 A neighbor the transaction deleted comes back from an abort or timer rollback
 with the runtime state it had when it was deleted: a runtime
@@ -619,6 +631,28 @@ paths and digests. A damaged,
 unsafe, oversized, or
 mismatched locator, metadata, or raw prior refuses boot before candidate
 contents are opened and before candidate or backup mutation.
+
+One case does not restore the raw prior. If the accepted config no longer
+validates, for example because a file that it names is gone, or if that check
+does not finish in time, an abort or timeout writes the running config instead
+and drops the edits that waited for a restart. The daemon records the SHA-256
+of that config in the metadata first. If it stops before the undo ends, the
+next start uses the config file only if it has that digest. Its policy and
+dataset files must still match the journal, as for the raw prior: if one changed
+or is gone, the daemon refuses to start until you put back the earlier file. The
+error names the first file that differs, or says that the list of files differs.
+With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
+banner. A config file with another digest is not used, and the raw prior is
+restored as above.
+
+An older release does not read metadata with this digest. While the locator
+exists, the older release refuses to start: start this release again so that it
+finishes the undo. If the daemon stopped between the removal of the locator and
+the cleanup, the metadata can remain without a locator. The older release then
+starts but refuses every confirmed apply, and starting this release does not
+remove the file. With the daemon stopped and no locator present, delete
+`commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json` from
+`runtime_state_dir` before a downgrade.
 
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
@@ -799,12 +833,20 @@ every declared external file at plan and apply time and compares its identity
 snapshot before admitting any full-candidate change. Any drift — an edited
 dataset, a touched `.rpol` module, even a comment-only rewrite — rejects the
 transaction without mutation, and a missing or unreadable file fails the
-candidate load. Changed external content still deploys the old way: update the
+candidate load. An abort or timer rollback of a confirmed transaction does not
+read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
-whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`; a pure `[[fib_tables]]` transaction with unchanged external inputs
-remains safe and committable because it stages only the FIB table set.
+whenever they are present, even unchanged. A candidate without a config change
+still returns `NOOP`, with one exception: a direct `ApplyConfigTransaction` call
+with a `confirm_id` gets `FAILED_PRECONDITION` if a policy or dataset file is not
+the accepted one. `rbgp config apply` plans first, so after an edit of such a
+file it still prints `noop`. A transaction that changes only `[[fib_tables]]`
+stages only the FIB table set, so it commits even if a dataset has other
+contents than the accepted one. With `--confirm-id` it needs the accepted files like every other
+transaction, because a restart in the confirm window checks them. The plan does
+not know about the confirmation, so it can still say `committable`; the apply
+is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run
@@ -1511,7 +1553,9 @@ table add / remove / edit **hot-applies** on SIGHUP, with the in-memory
 snapshot advancing only after the reconciler acks the new desired set. Only
 *starting* the FIB subsystem from an empty config (0→N) still requires a
 restart — surfaced under "Restart-required" in `--diff` as `[[fib_tables]]
-(start FIB from an empty config)`.
+(start FIB from an empty config)`. Deleting the last table does not stop the
+reconciler, so a table can come back live. `rustbgpd --diff` compares only files
+and still reports a restart then; `rbgp config diff` asks the daemon.
 
 Use `rustbgpd --diff` to preview changes before reloading; the diff
 buckets the changes by Reload-applied / Restart-required and surfaces
@@ -2476,6 +2520,10 @@ result is `status`, and `note` gives the reason in words:
 | `session_down` | The session is not Established; `count` is absent | no | no |
 | `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
 | `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
+
+The state of the session comes first. A neighbor without a limit shows
+`no_limit` only once its session has been up for 5 minutes. Until then it shows
+`just_established`, `session_down` or `unavailable`.
 
 The daemon reports the limit in force, not where it was set. A limit inherited
 from a peer group or taken from arouteserver's general limit is judged like any

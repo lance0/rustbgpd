@@ -695,6 +695,35 @@ async fn runtime_add_of_a_same_address_neighbor_is_refused_while_bmp_runs() {
     }
 }
 
+/// The undo of a transaction adds or replaces a neighbor whose interface is
+/// missing, as startup does. A forward change is refused, also during a trial.
+#[tokio::test]
+async fn only_an_undo_adds_a_neighbor_with_a_missing_interface() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    let mut mgr = test_peer_manager();
+    let mut missing = scoped_config("rbgp-missing", 0);
+    missing.scope_id = None;
+    let config = mgr.current_config.clone();
+    mgr.configured_owner_publication(Publication::Begin)
+        .await
+        .unwrap();
+    for scope in [Full, FullRestore] {
+        mgr.stage_transaction_config(config.clone(), scope)
+            .await
+            .unwrap();
+        mgr.finish_snapshot_stage();
+        let added = mgr.add_peer(missing.clone(), false).await;
+        assert_eq!(added.is_ok(), scope == FullRestore, "{scope:?}: {added:?}");
+    }
+    missing.hold_time = Some(45);
+    mgr.reconfigure_peer(missing).await.unwrap();
+    for (_, managed) in mgr.peers.drain() {
+        let _ = managed.into_parts().0.shutdown().await;
+    }
+}
+
 /// Every neighbor on a shared link-local address is known by that address,
 /// and operations on one reach that neighbor's own RIB handle, never its
 /// sibling's: an outbound refresh for eth1 names eth1's handle.
