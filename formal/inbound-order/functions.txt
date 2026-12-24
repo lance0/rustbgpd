@@ -1,4 +1,4 @@
-reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
+reviewed: 2d502293e71566fc4bc1842365774c47119bf703
 crates/rib/src/manager/parked_primaries.rs classify
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass
 crates/rib/src/manager/parked_primaries.rs Ahead::passes

@@ -36,3 +36,22 @@ control mutual cycle NoCycle
 control mutual receiver NoCycle
 control host carry RemovedGone
 control rule carry RemovedGone
+
+model=formal/eor-wait/EorFlowSpec
+module=${model##*/}
+cp "$model".{cfg,tla} "$work/"
+for run in flowspec mutual-flowspec; do
+    echo "End-of-RIB wait: $run"
+    sed "s/Run = .*/Run = \"$run\"/" "$model.cfg" >"$work/$module.cfg"
+    check_model 120s 2
+done
+control flowspec fs-unicast RoutesFirst
+control flowspec fs-val RoutesFirst
+control flowspec wake-sel Eventually
+control flowspec wake-src Eventually
+control flowspec wake-val Eventually
+control flowspec wake-deadline Eventually
+control flowspec timeout Eventually
+control mutual-flowspec cycle NoCycle
+control mutual-flowspec receiver NoCycle
+control mutual-flowspec fs-receiver NoCycle

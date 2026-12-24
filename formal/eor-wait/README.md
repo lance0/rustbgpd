@@ -69,6 +69,8 @@ writer at a time: no receiver can read another receiver's outbound markers.
 | `refresh` | A dual-stack source and an added helper, with or without a missing IPv4 source. Either family can finish first. The writer can refuse data and the helper can request both tables again. |
 | `mutual` | Two speakers return with Restart State set. Each also has a missing neighbor. Neither should need a timer to send to the other. |
 | `host`, `rule` | A helper can read an injected host route or FlowSpec rule, disconnect, and return after deletion or reinjection. Replay grace can end before or after the source wait. |
+| `flowspec` | `[flowspec] validation = "rfc9117"` (`EorFlowSpec.tla`): a unicast source, a FlowSpec source (with or without unicast in the startup roster), and a FlowSpec-only client (helper or plain). Covers unicast coupling, async validation, withdrawals, cover loss, and explicit marker wakeups. |
+| `mutual-flowspec` | Two speakers return with Restart State set while both validate FlowSpec under RFC 9117, exchanging unicast and FlowSpec with an optional missing source and pending local validation. Neither may need a timer to send either marker. |
 
 - `RoutesFirst` checks the receiver's fresh rows immediately before the
   marker. It also catches a later announcement from a still-awaited source
@@ -116,8 +118,13 @@ at 30 seconds, skip data, repeat a marker, ignore the restart deadline, wait
 on a restarting peer in each direction, and lose each kind of carried
 deletion. Two more prune a family at reload and make every dirty peer wait
 for resync before answering a refresh, even when only its sibling family is
-held. Each must violate its named invariant with TLC exit 12. A timeout or a
-different error fails the check.
+held. In `EorFlowSpec.tla`, ten more controls drop the unicast coupling
+(`fs-unicast`), drop the pending-validation hold (`fs-val`), leave out each
+marker wakeup (`wake-sel`, `wake-src`, `wake-val`, `wake-deadline`), ignore
+the restart deadline (`timeout`), or wait on a restarting peer in selection,
+route sources, or validation (`cycle`, `receiver`, `fs-receiver`). Each must
+violate its named invariant with TLC exit 12. A timeout or a different error
+fails the check.
 
 ## Replay in the RIB
 
@@ -184,7 +191,8 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 | `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
 | `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
 | `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs` and `await_collision_failback_refresh` in `selection_deferral.rs`. |
-| `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
+| `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, `expire_eor_holds`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
+| `ValidateDone`, `WithdrawFlow`, `WakeFlow` | `flowspec_validation.rs` (`flowspec_validation_pending_for`, `flowspec_validation_eor_held`, `release_settled_flowspec_validation_eor`, `sync_flowspec_validation`, `process_flowspec_validation_chunk`), `eor_hold.rs::flowspec_validation_unicast_family`, `selection_deferral.rs::complete_selection_family`, `selection_deferral/unicast_release.rs::begin_release_markers`, `eor_sources.rs::change_eor_sources`, and `mod.rs::expire_eor_holds`. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
 
 A service stands for ordered delivery, not one actor turn or TCP write. The
