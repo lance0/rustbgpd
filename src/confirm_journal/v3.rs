@@ -2749,6 +2749,8 @@ log_format = "json"
             }
             let error = fixture.launch.boot_revert_check().err().expect(&case);
             assert!(error.contains("interrupted undo wrote"), "{case}: {error}");
+            let name = path.file_name().unwrap().to_str().unwrap();
+            assert!(error.contains(name), "{case}: {error}");
             assert_eq!(state(), before, "{case}");
             assert!(unconfirmed_backups(&fixture.config).is_empty(), "{case}");
             fs::write(path, original).unwrap();

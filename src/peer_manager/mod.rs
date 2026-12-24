@@ -525,6 +525,8 @@ impl TransactionConfigRollbackToken {
 pub(crate) struct PlannedTransactionConfig {
     pub(crate) plan: rustbgpd_api::peer_types::RuntimeConfigTransactionPlan,
     pub(crate) candidate: Box<Config>,
+    /// Whether the candidate's policy and dataset files are the accepted ones.
+    pub(crate) external_inputs: crate::config::ExternalInputsIdentity,
 }
 
 pub(crate) use generation::{ReloadGenerationOutcome, dynamic_group_changed};
@@ -4104,6 +4106,7 @@ impl PeerManager {
                                 crate::config::ExternalSourcesDigest(Some(
                                     snapshot.source_manifest().external_sources_sha256(),
                                 ));
+                            let external_inputs = self.external_inputs_identity(&candidate);
                             let result = {
                                 let planning = self.plan_preloaded_config_transaction(
                                     &mut candidate,
@@ -4120,6 +4123,7 @@ impl PeerManager {
                                 .map(|plan| PlannedTransactionConfig {
                                     plan,
                                     candidate: Box::new(candidate),
+                                    external_inputs,
                                 });
                             let _ = reply.send(result);
                         }
@@ -4128,6 +4132,7 @@ impl PeerManager {
                             expected_runtime_snapshot_token,
                             mut reply,
                         }) => {
+                            let external_inputs = self.external_inputs_identity(&candidate);
                             let result = {
                                 let planning = self.plan_preloaded_config_transaction(
                                     &mut candidate,
@@ -4141,7 +4146,11 @@ impl PeerManager {
                                     result = &mut planning => result,
                                 }
                             }
-                                .map(|plan| PlannedTransactionConfig { plan, candidate });
+                                .map(|plan| PlannedTransactionConfig {
+                                    plan,
+                                    candidate,
+                                    external_inputs,
+                                });
                             let _ = reply.send(result);
                         }
                         Some(InternalCommand::StageTransactionConfig {

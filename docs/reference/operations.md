@@ -637,7 +637,8 @@ and drops the edits that waited for a restart. The daemon records the SHA-256
 of that config in the metadata first. If it stops before the undo ends, the
 next start uses the config file only if it has that digest. Its policy and
 dataset files must still match the journal, as for the raw prior: if one changed
-or is gone, the daemon refuses to start until you put back the earlier file. It
+or is gone, the daemon refuses to start until you put back the earlier file. The
+error names the first file that differs. With the earlier files in place, it
 leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
 restored as above. An older release does not read metadata with
@@ -830,8 +831,12 @@ read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
 whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`; a pure `[[fib_tables]]` transaction with unchanged external inputs
-remains safe and committable because it stages only the FIB table set.
+`NOOP`. A transaction that changes only `[[fib_tables]]` stages only the FIB
+table set, so it commits even if a dataset has other contents than the accepted
+one. With `--confirm-id` it needs the accepted files like every other
+transaction, because a restart in the confirm window checks them. The plan does
+not know about the confirmation, so it can still say `committable`; the apply
+is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run

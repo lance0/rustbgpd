@@ -419,7 +419,7 @@ impl AcceptedConfigSnapshot {
         Ok(Self::config_declares_external_sources(&config))
     }
 
-    fn config_declares_external_sources(config: &Config) -> bool {
+    pub(crate) fn config_declares_external_sources(config: &Config) -> bool {
         !config.policy.rpol_files.is_empty() || !config.policy.datasets.is_empty()
     }
 

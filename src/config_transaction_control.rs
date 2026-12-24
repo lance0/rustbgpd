@@ -53,14 +53,14 @@ use rustbgpd_telemetry::BgpMetrics;
 use tracing::{error, info, warn};
 
 use crate::config::{
-    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, Neighbor,
-    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION,
-    TRANSACTION_NEIGHBOR_ADD_SECTION, TRANSACTION_NEIGHBOR_DELETE_SECTION,
-    TRANSACTION_NEIGHBOR_MODIFY_SECTION, TRANSACTION_PEER_GROUP_CATALOG_SECTION,
-    TRANSACTION_POLICY_DEFINITIONS_SECTION, TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION,
-    TRANSACTION_POLICY_LIVE_IMPACT_SECTION, TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION,
-    TRANSACTION_SESSION_RESHAPE_SECTION, diff_config_with, diff_neighbors,
-    normalized_discard_path_attributes,
+    AcceptedConfigSnapshot, Config, EffectiveNeighborImpactKind, ExternalInputsIdentity, Neighbor,
+    TRANSACTION_DYNAMIC_SECTION, TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION,
+    TRANSACTION_FIB_SECTION, TRANSACTION_INTERFACE_ONLY_SECTION, TRANSACTION_NEIGHBOR_ADD_SECTION,
+    TRANSACTION_NEIGHBOR_DELETE_SECTION, TRANSACTION_NEIGHBOR_MODIFY_SECTION,
+    TRANSACTION_PEER_GROUP_CATALOG_SECTION, TRANSACTION_POLICY_DEFINITIONS_SECTION,
+    TRANSACTION_POLICY_GLOBAL_CHAINS_SECTION, TRANSACTION_POLICY_LIVE_IMPACT_SECTION,
+    TRANSACTION_POLICY_NEIGHBOR_SETS_SECTION, TRANSACTION_SESSION_RESHAPE_SECTION,
+    diff_config_with, diff_neighbors, normalized_discard_path_attributes,
 };
 use crate::fib_table_control::{
     FibTableControlDeps, FibTransactionReplaceOutcome, read_current_tables,
@@ -2949,8 +2949,12 @@ async fn apply_config_transaction_locked_with_preloaded(
     verify_external_inputs: bool,
     install: ImportPolicyInstall,
 ) -> Result<(proto::ConfigTransactionApplyResponse, SessionReport), ApplyFailure> {
-    let (plan, candidate, typed_plan) = if let Some(planned) = preloaded {
-        (planned.plan, planned.candidate, true)
+    let (plan, candidate, preloaded_inputs) = if let Some(planned) = preloaded {
+        (
+            planned.plan,
+            planned.candidate,
+            Some(planned.external_inputs),
+        )
     } else {
         // The config-transaction path loads the candidate with external-source
         // capture so the typed plan below can verify identity against the
@@ -2997,7 +3001,7 @@ async fn apply_config_transaction_locked_with_preloaded(
                     .to_string(),
             )
         })??;
-        (plan, Box::new(candidate), false)
+        (plan, Box::new(candidate), None)
     };
 
     match plan.status {
@@ -3047,8 +3051,8 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
         })?
         .into_inner();
-    let candidate = if typed_plan {
-        *candidate
+    let (candidate, external_inputs) = if let Some(external_inputs) = preloaded_inputs {
+        (*candidate, external_inputs)
     } else {
         let typed = before_pre_effect_deadline(
             progress.pre_effect_deadline(),
@@ -3077,8 +3081,25 @@ async fn apply_config_transaction_locked_with_preloaded(
             )
             .into());
         }
-        *typed.candidate
+        (*typed.candidate, typed.external_inputs)
     };
+    // A restart in the confirm window restores the prior config only with the
+    // accepted policy and dataset files. A `[[fib_tables]]` plan does not
+    // compare them, so do not start a window that such a restart cannot end.
+    if !request.confirm_id.is_empty()
+        && external_inputs == ExternalInputsIdentity::Unverified
+        && AcceptedConfigSnapshot::config_declares_external_sources(&candidate)
+    {
+        return Ok((
+            proto::ConfigTransactionApplyResponse {
+                human_text: format!(
+                    "Config transaction is not committable by v1.\nUnsupported sections:\n  - {TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION}\nA policy or dataset file differs from the accepted one, so a restart could not undo a confirmed transaction.\n"
+                ),
+                ..rejected_response(plan.runtime_snapshot_token)
+            },
+            SessionReport::default(),
+        ));
+    }
     let config_tx = deps.config_tx.clone().ok_or_else(|| {
         ConfigTransactionApplyError::FailedPrecondition(
             "config transactions are unavailable: this daemon is running without config \

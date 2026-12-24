@@ -224,12 +224,37 @@ pub(crate) fn verify_retained_sources(
     manifest: &v2::Manifest,
 ) -> Result<(), String> {
     let loaded = stored_manifest(snapshot);
-    if loaded.rpol_units != manifest.rpol_units || loaded.datasets != manifest.datasets {
-        return Err(
-            "external-source manifest does not match the retained history snapshot".to_string(),
-        );
+    if loaded.rpol_units == manifest.rpol_units && loaded.datasets == manifest.datasets {
+        return Ok(());
     }
-    Ok(())
+    let stored: Vec<_> = sources(manifest).collect();
+    let mut changed: Vec<_> = sources(&loaded)
+        .filter(|source| !stored.contains(source))
+        .collect();
+    // Name an edited file rather than one that its new text imports.
+    changed.sort_by_key(|(path, ..)| !stored.iter().any(|(known, ..)| known == path));
+    let changed = changed.first().map(|(path, ..)| {
+        let path = String::from_utf8_lossy(&path.0);
+        format!(": {path:?} is the first file that differs")
+    });
+    Err(format!(
+        "external-source manifest does not match the retained history snapshot{}",
+        changed.unwrap_or_default()
+    ))
+}
+
+/// Every policy module and dataset of `manifest`. The import indexes are left
+/// out: an edit of one module can move those of another.
+fn sources(manifest: &v2::Manifest) -> impl Iterator<Item = (&v2::LosslessPath, u64, [u8; 32])> {
+    let modules = manifest.rpol_units.iter().flat_map(|unit| &unit.modules);
+    modules
+        .map(|module| (&module.path, module.length, module.sha256))
+        .chain(
+            manifest
+                .datasets
+                .iter()
+                .map(|dataset| (&dataset.path, dataset.length, dataset.sha256)),
+        )
 }
 
 /// Directory name under `runtime_state_dir`.
@@ -612,15 +637,19 @@ remote_asn = 65002
         );
         let mut changed_manifest = manifest.clone();
         changed_manifest.datasets[0].length += 1;
-        assert!(
+        let path = String::from_utf8(manifest.datasets[0].path.0.clone()).unwrap();
+        assert_eq!(
             verify_retained_snapshot(
                 &snapshot,
                 snapshot.normalized_toml(),
                 &changed_manifest,
                 source_sha256,
             )
-            .unwrap_err()
-            .contains("manifest")
+            .unwrap_err(),
+            format!(
+                "external-source manifest does not match the retained history snapshot: \
+                 {path:?} is the first file that differs"
+            )
         );
         let mut changed_source = source_sha256;
         changed_source[0] ^= 0xff;

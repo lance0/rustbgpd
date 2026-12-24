@@ -2576,7 +2576,7 @@ pub(crate) const TRANSACTION_SESSION_RESHAPE_SECTION: &str = "effective neighbor
 /// Interface-only `[[neighbors]]`: staged with the full candidate snapshot and
 /// reconciled by the peer manager once the commit clears the stage.
 pub(crate) const TRANSACTION_INTERFACE_ONLY_SECTION: &str = "[[neighbors]] interface-only";
-const TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION: &str =
+pub(crate) const TRANSACTION_EXTERNAL_POLICY_INPUTS_SECTION: &str =
     "[policy] external inputs (rpol_files / datasets; deploy files and apply via SIGHUP reload)";
 
 /// Detect retired config syntax in a TOML document that failed typed

@@ -190,7 +190,7 @@ fn owned_transaction_phase_boundaries_are_closed() {
     );
     assert!(
         apply
-            .find("let (plan, candidate, typed_plan) = if let")
+            .find("let (plan, candidate, preloaded_inputs) = if let")
             .unwrap()
             < apply.find("commit_apply_family(").unwrap()
     );
@@ -1956,7 +1956,11 @@ async fn fake_typed_transaction_manager_actor(
                 plan_calls += 1;
                 transaction_test_reply(
                     reply,
-                    Ok(PlannedTransactionConfig { plan, candidate }),
+                    Ok(PlannedTransactionConfig {
+                        plan,
+                        candidate,
+                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
+                    }),
                     fault,
                 )
                 .await;
@@ -1985,7 +1989,11 @@ async fn fake_typed_transaction_manager_actor(
                 plan_calls += 1;
                 transaction_test_reply(
                     reply,
-                    Ok(PlannedTransactionConfig { plan, candidate }),
+                    Ok(PlannedTransactionConfig {
+                        plan,
+                        candidate,
+                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
+                    }),
                     fault,
                 )
                 .await;
@@ -4562,7 +4570,11 @@ families = ["ipv4_unicast"]
                     response.runtime_snapshot_token =
                         expected_runtime_snapshot_token.unwrap_or_else(|| "kv1:old:1".to_string());
                     let plan = attach_committed_candidate(response, &candidate_toml);
-                    let _ = reply.send(Ok(PlannedTransactionConfig { plan, candidate }));
+                    let _ = reply.send(Ok(PlannedTransactionConfig {
+                        plan,
+                        candidate,
+                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
+                    }));
                 }
                 InternalCommand::PlanAcceptedTransactionConfig {
                     snapshot,
@@ -4583,7 +4595,11 @@ families = ["ipv4_unicast"]
                         expected_runtime_snapshot_token.unwrap_or_else(|| "kv1:new:2".to_string());
                     response.post_commit_runtime_snapshot_token = "kv1:rollback:3".to_string();
                     let plan = attach_committed_candidate(response, &candidate_toml);
-                    let _ = reply.send(Ok(PlannedTransactionConfig { plan, candidate }));
+                    let _ = reply.send(Ok(PlannedTransactionConfig {
+                        plan,
+                        candidate,
+                        external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
+                    }));
                 }
                 InternalCommand::StageTransactionConfig {
                     candidate,
@@ -12261,6 +12277,7 @@ async fn preloaded_plan_waits_for_public_barrier_and_carries_same_arc() {
         .send(Ok(PlannedTransactionConfig {
             plan: plan(RuntimeConfigTransactionStatus::Noop, Vec::new()),
             candidate: Box::new(received.config()),
+            external_inputs: ExternalInputsIdentity::VerifiedUnchanged,
         }))
         .unwrap();
     assert_eq!(
