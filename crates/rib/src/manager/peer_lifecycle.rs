@@ -2114,8 +2114,8 @@ impl RibManager {
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
     /// family: a selection gate is unreleased, a replay grace window covers
-    /// the peer, or a route source is awaited. None of them, and no carry or
-    /// ledger is kept for it.
+    /// the peer, a route source is awaited, or `FlowSpec` validation can hold
+    /// it. None of them, and no carry or ledger is kept for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2125,6 +2125,7 @@ impl RibManager {
                 .any(|afi| self.release_marker_pending(peer, (afi, Safi::Unicast)))
             || self.eor_grace_covers(peer, None)
             || self.eor_sources_awaited(None)
+            || self.flowspec_validation_window_open()
     }
 
     /// [`Self::helper_stale_may_hold`] for any peer.
@@ -2135,6 +2136,7 @@ impl RibManager {
             || self.release_markers_active()
             || self.eor_grace_open()
             || self.eor_sources_awaited(None)
+            || self.flowspec_validation_window_open()
     }
 
     /// [`Self::helper_stale_may_hold`] for one family.
@@ -2145,6 +2147,15 @@ impl RibManager {
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
             || self.eor_sources_awaited(Some(family))
+            || self
+                .flowspec_validation_unicast_family(family)
+                .is_some_and(|unicast| {
+                    self.flowspec_validation_window_open()
+                        || self
+                            .selection_deferral
+                            .as_ref()
+                            .is_some_and(|selection| selection.may_hold_family(unicast))
+                })
     }
 
     /// A hold source went away (a selection family released, or a grace
@@ -3259,6 +3270,19 @@ impl RibManager {
             // RFC 5291 §6: the new session opens its family gates via refresh.
             self.peer_orf_pending
                 .insert(peer, negotiated_orf_recv.into_iter().collect());
+            // Until the planned-restart window ends, a helper can also hold
+            // routes from the previous process. Marked once, not asked again:
+            // the window may end before the refresh or the initial dump.
+            if gr_context
+                .as_ref()
+                .is_some_and(|open| open.peer_gr_helper && !open.peer_restart_state)
+                && self
+                    .selection_deferral
+                    .as_ref()
+                    .is_some_and(|state| tokio::time::Instant::now() < state.restart_deadline())
+            {
+                self.peer_may_hold_stale.insert(peer);
+            }
             if self.peer_may_hold_stale.contains(&peer) {
                 self.orf_eor_hold
                     .insert(peer, tokio::time::Instant::now() + super::ORF_EOR_HOLD_CAP);

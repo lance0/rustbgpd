@@ -1605,6 +1605,13 @@ for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
 
+A grouped client that connects before the first awaited source can
+receive End-of-RIB for an empty table before the hold starts. Another
+client can connect while the release is running. The RIB keeps a sorted
+record of the routes each of them was sent, and merges each page of new
+keys into it. The merge uses only the slots already reserved for those
+keys.
+
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
 call may finish one prefix beyond that budget. The extra work depends on the
