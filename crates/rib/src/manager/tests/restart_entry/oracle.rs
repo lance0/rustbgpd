@@ -11,10 +11,10 @@ const PREFIXES: u64 = 10;
 const SEEDS: u64 = 48;
 
 /// splitmix64.
-struct Rng(u64);
+pub(super) struct Rng(pub(super) u64);
 
 impl Rng {
-    fn below(&mut self, bound: u64) -> u64 {
+    pub(super) fn below(&mut self, bound: u64) -> u64 {
         self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -22,7 +22,7 @@ impl Rng {
         (z ^ (z >> 31)) % bound
     }
 
-    fn pick<T: Copy, const N: usize>(&mut self, from: [T; N]) -> T {
+    pub(super) fn pick<T: Copy, const N: usize>(&mut self, from: [T; N]) -> T {
         from[usize::try_from(self.below(N as u64)).unwrap()]
     }
 
@@ -87,6 +87,8 @@ struct Side {
     wires: BTreeMap<Ipv4Addr, (mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
     /// A client with an outbound prefix limit, and its unlimited twin.
     limited: Option<Limited>,
+    /// The session of the source that replays.
+    replaying: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -186,6 +188,7 @@ impl Side {
             fib,
             wires: BTreeMap::new(),
             limited: None,
+            replaying: 2,
         }
     }
 

@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 mod end_of_rib;
+mod llst_model;
 
 /// One row more than a table that is still re-selected in one turn.
 const LARGE: u32 = 1025;
