@@ -27,8 +27,8 @@ fn aspa_preference(v: AspaValidation) -> bool {
     v != AspaValidation::Invalid
 }
 
-/// Three-tier stale ranking shared by every family's ranker: fresh (0) >
-/// GR-stale (1) > least preferred (2). Lower value = more preferred.
+/// RFC 9494 §4.2: ordinary GR does not change preference. Keep the
+/// existing rank numbers for normal (0) and least preferred (2).
 ///
 /// Least preferred (RFC 9494 §4.3/§4.4) is a route this speaker holds
 /// LLGR-stale **or** any route carrying the `LLGR_STALE` community, which
@@ -38,14 +38,13 @@ fn aspa_preference(v: AspaValidation) -> bool {
 /// here and fall through to normal tie-breaking.
 #[inline]
 pub(crate) fn stale_tier(
-    is_stale: bool,
     is_llgr_stale: bool,
     has_llgr_stale_community: impl FnOnce() -> bool,
 ) -> u8 {
     if is_llgr_stale || has_llgr_stale_community() {
         2
     } else {
-        u8::from(is_stale)
+        0
     }
 }
 
@@ -54,17 +53,17 @@ pub(crate) fn stale_tier(
 /// preferred only because it carries a received `LLGR_STALE` community,
 /// otherwise [`BestPathReason::StalePreference`]. A loser that is locally
 /// GR-stale and also carries the community reports `LlgrStaleCommunity`:
-/// the community alone moves it from tier 1 to tier 2.
-pub(crate) fn stale_tier_reason(loser_tier: u8, loser_is_llgr_stale: bool) -> BestPathReason {
-    if loser_tier == 2 && !loser_is_llgr_stale {
-        BestPathReason::LlgrStaleCommunity
-    } else {
+/// the community alone makes it least preferred.
+pub(crate) fn stale_tier_reason(loser_is_llgr_stale: bool) -> BestPathReason {
+    if loser_is_llgr_stale {
         BestPathReason::StalePreference
+    } else {
+        BestPathReason::LlgrStaleCommunity
     }
 }
 
 pub(crate) fn stale_rank(route: &Route) -> u8 {
-    stale_tier(route.is_stale, route.is_llgr_stale, || {
+    stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -148,7 +147,7 @@ fn bgp_identity(route: &Route) -> (RouteOrigin, Option<Ipv4Addr>, Ipv4Addr) {
 pub enum BestPathReason {
     /// RFC 9252 §7: no valid applicable `SRv6` service SID.
     Srv6SidInvalid,
-    /// Step 0: non-stale preferred over stale (RFC 4724 / RFC 9494).
+    /// Step 0: a locally LLGR-stale route is least preferred (RFC 9494).
     StalePreference,
     /// Step 0: the less preferred route carries an `LLGR_STALE` community
     /// it was received with, so it is least preferred (RFC 9494 §4.3/§4.4).
@@ -236,12 +235,8 @@ pub fn best_path_cmp_with_reason(a: &Route, b: &Route) -> (Ordering, BestPathRea
     let (tier_a, tier_b) = (stale_rank(a), stale_rank(b));
     let cmp = tier_a.cmp(&tier_b);
     if cmp != Ordering::Equal {
-        let (loser_tier, loser) = if cmp == Ordering::Less {
-            (tier_b, b)
-        } else {
-            (tier_a, a)
-        };
-        return (cmp, stale_tier_reason(loser_tier, loser.is_llgr_stale));
+        let loser = if cmp == Ordering::Less { b } else { a };
+        return (cmp, stale_tier_reason(loser.is_llgr_stale));
     }
 
     let cmp = rpki_preference(b.validation_state).cmp(&rpki_preference(a.validation_state));
@@ -409,8 +404,8 @@ fn cmp_symbol<T: Ord>(a: &T, b: &T) -> &'static str {
 /// Operator-facing name for a route's stale tier (see [`stale_rank`]).
 fn stale_tier_name(route: &Route) -> &'static str {
     match stale_rank(route) {
+        0 if route.is_stale => "gr_stale",
         0 => "fresh",
-        1 => "gr_stale",
         _ => "llgr_stale",
     }
 }
@@ -579,8 +574,8 @@ pub fn multipath_eligibility(best: &Route, other: &Route) -> MultipathEligibilit
 /// Compare two routes for best-path selection.
 ///
 /// The preferred route sorts `Less`. Decision steps (RFC 4271 §9.1.2):
-/// 0. Non-stale preferred over stale (RFC 4724 / RFC 9494 three-tier); a
-///    route carrying `LLGR_STALE` is least preferred (RFC 9494 §4.3/§4.4)
+/// 0. Locally LLGR-stale routes and routes carrying `LLGR_STALE` rank last
+///    (RFC 9494 §4.2–4.4). Ordinary GR does not break ties.
 /// 0.5. RPKI validation: Valid > `NotFound` > Invalid (RFC 6811)
 /// 0.7. ASPA path verification: Valid = Unknown > Invalid
 /// 1. Highest `LOCAL_PREF` (default 100)
@@ -639,9 +634,7 @@ fn cmp_chain(
     rank_b: u8,
     orr_costs: Option<(Option<u64>, Option<u64>)>,
 ) -> Ordering {
-    // 0. Three-tier stale demotion: fresh > GR-stale > LLGR-stale, where
-    //    LLGR-stale includes a received LLGR_STALE community (RFC 4724 +
-    //    RFC 9494 §4.3/§4.4)
+    // 0. LLGR only (RFC 9494 §4.2–4.4).
     let cmp = rank_a.cmp(&rank_b);
     if cmp != Ordering::Equal {
         return cmp;
@@ -1105,22 +1098,33 @@ mod tests {
     }
 
     #[test]
-    fn non_stale_beats_stale() {
-        let a = base_route(Ipv4Addr::new(1, 0, 0, 1));
+    fn ordinary_gr_keeps_the_identifier_tie_break_and_ecmp() {
+        let mut a = base_route(Ipv4Addr::new(1, 0, 0, 2));
         let mut b = base_route(Ipv4Addr::new(1, 0, 0, 1));
-        b.is_stale = true;
-        // Non-stale (a) preferred over stale (b)
-        assert_eq!(best_path_cmp(&a, &b), Ordering::Less);
-        assert_eq!(best_path_cmp(&b, &a), Ordering::Greater);
+        a.peer_router_id = Ipv4Addr::new(192, 0, 2, 1);
+        b.peer_router_id = Ipv4Addr::new(192, 0, 2, 2);
+        for stale in [false, true] {
+            a.is_stale = stale;
+            assert_eq!(
+                best_path_cmp_with_reason(&a, &b),
+                (Ordering::Less, BestPathReason::LowerBgpIdentifier)
+            );
+            assert!(multipath_equal(&a, &b, false));
+        }
+        a.is_stale = false;
+        a.is_llgr_stale = true;
+        assert!(!multipath_equal(&a, &b, true));
     }
 
     #[test]
-    fn stale_demotion_beats_local_pref() {
-        // A stale route with higher LOCAL_PREF should lose to a non-stale route
+    fn ordinary_gr_keeps_local_pref() {
         let mut a = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 1)), 200);
         a.is_stale = true;
         let b = with_local_pref(base_route(Ipv4Addr::new(1, 0, 0, 2)), 100);
-        assert_eq!(best_path_cmp(&a, &b), Ordering::Greater);
+        assert_eq!(
+            best_path_cmp_with_reason(&a, &b),
+            (Ordering::Less, BestPathReason::HigherLocalPref)
+        );
     }
 
     #[test]
@@ -1520,11 +1524,11 @@ mod tests {
     }
 
     #[test]
-    fn stale_beats_rpki() {
-        // Stale demotion (step 0) takes precedence over RPKI (step 0.5)
+    fn llgr_demotion_precedes_rpki() {
+        // LLGR demotion (step 0) takes precedence over RPKI (step 0.5)
         let mut a = base_route(Ipv4Addr::new(1, 0, 0, 1));
         a.validation_state = RpkiValidation::Valid;
-        a.is_stale = true;
+        a.is_llgr_stale = true;
         let mut b = base_route(Ipv4Addr::new(1, 0, 0, 2));
         b.validation_state = RpkiValidation::Invalid;
         b.is_stale = false;
@@ -1577,13 +1581,13 @@ mod tests {
 
     #[test]
     fn stale_tier_fresh_gr_llgr() {
-        // Three-tier stale demotion: fresh > GR-stale > LLGR-stale.
+        // GR is metadata; LLGR changes preference.
         let fresh = base_route(Ipv4Addr::new(1, 0, 0, 1));
         let mut gr = base_route(Ipv4Addr::new(1, 0, 0, 1));
         gr.is_stale = true;
         let mut llgr = base_route(Ipv4Addr::new(1, 0, 0, 1));
         llgr.is_llgr_stale = true;
-        assert_eq!(best_path_cmp(&fresh, &gr), Ordering::Less);
+        assert_eq!(best_path_cmp(&fresh, &gr), Ordering::Equal);
         assert_eq!(best_path_cmp(&gr, &llgr), Ordering::Less);
         assert_eq!(best_path_cmp(&fresh, &llgr), Ordering::Less);
     }
@@ -1781,7 +1785,7 @@ mod tests {
         let p2 = Ipv4Addr::new(1, 0, 0, 2);
 
         let mut stale_a = base_route(p1);
-        stale_a.is_stale = true;
+        stale_a.is_llgr_stale = true;
         let mut rpki_a = base_route(p1);
         rpki_a.validation_state = RpkiValidation::Invalid;
         let mut aspa_a = base_route(p1);
@@ -2117,10 +2121,10 @@ mod tests {
         let p2 = Ipv4Addr::new(1, 0, 0, 2);
 
         let mut stale = base_route(p1);
-        stale.is_stale = true;
+        stale.is_llgr_stale = true;
         assert_eq!(
             best_path_reason_detail(BestPathReason::StalePreference, &stale, &base_route(p2)),
-            "stale_tier gr_stale vs fresh"
+            "stale_tier llgr_stale vs fresh"
         );
 
         let mut rpki = base_route(p1);
@@ -2760,7 +2764,12 @@ mod proptests {
                     route.path_id = 0;
                 }
                 prop_assume!(!carries_llgr_stale(&a) && !carries_llgr_stale(&b));
-                prop_assert_eq!(best_path_cmp(&a, &b), legacy_best_path_cmp(&a, &b));
+                // The frozen comparator demotes GR; compare its normal-rank
+                // equivalents without changing the live inputs.
+                let actual = best_path_cmp(&a, &b);
+                a.is_stale = false;
+                b.is_stale = false;
+                prop_assert_eq!(actual, legacy_best_path_cmp(&a, &b));
             }
 
             /// The same equivalence over pairs that tie down to the tail, so
@@ -2780,7 +2789,12 @@ mod proptests {
                     route.path_id = 0;
                 }
                 prop_assume!(!carries_llgr_stale(&a) && !carries_llgr_stale(&b));
-                prop_assert_eq!(best_path_cmp(&a, &b), legacy_best_path_cmp(&a, &b));
+                // The frozen comparator demotes GR; compare its normal-rank
+                // equivalents without changing the live inputs.
+                let actual = best_path_cmp(&a, &b);
+                a.is_stale = false;
+                b.is_stale = false;
+                prop_assert_eq!(actual, legacy_best_path_cmp(&a, &b));
             }
 
             /// The two hand-maintained ladders must agree on the steps the

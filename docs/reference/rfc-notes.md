@@ -24,7 +24,7 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 | eBGP default policy | RFC 8212 | `ebgp_requires_policy`, on by default under `config_epoch = 2` and opt-in for epoch-less and `config_epoch = 1` configs: an eBGP direction with no explicit operator policy runs a reserved internal deny |
 | Route reflection | RFC 4456, RFC 9107 (ORR, ADR-0095) | Per-client best paths via BGP-LS-sourced SPF |
 | Route server (IXP) | RFC 7947 (ADR-0039/0101), RFC 8195 | Transparent redistribution, §2.3.2 per-client best-path, member-set control communities (per-target announce/prepend steering, scrubbed on egress) |
-| Graceful restart | RFC 4724 (GR helper), RFC 9494 (LLGR) | Stale retention across all RR families; role-derived forwarding-state bits |
+| Graceful restart | RFC 4724 (GR helper), RFC 9494 (LLGR) | Stale retention across all RR families; ordinary GR keeps normal best-path rank, LLGR-stale and received `LLGR_STALE` are least preferred; role-derived forwarding-state bits |
 | VPN / MPLS families (RR / controller-feed only, ADR-0077) | RFC 4364/4659 VPNv4/v6 (SAFI 128), RFC 4684 RT-Constrain (SAFI 132), RFC 8277 labeled-unicast (SAFI 4), RFC 9552 BGP-LS (SAFI 71/72) | RD/label/next-hop/RT preserved verbatim (a received IPv6 link-local next hop only toward its own link; for BGP-LS only the global IPv6 next hop is kept, displayed and sent); routes with more than one label are not reflected (no RFC 8277 Multiple Labels Capability); no VRF import, no MPLS FIB, no local BGP-LS production |
 | EVPN (Types 1–5 reflection scoped RR-only v1; Type 6 and Linux/VXLAN VTEP alpha) | RFC 7432, RFC 9135/9136 (symmetric IRB), RFC 9012/8365 (VXLAN encap), RFC 9251 (SMET relay) | Route types 1–6; Type 6 SMET relay only; RR + VTEP + multi-homing building blocks; RFC 9721 §5.1/§6.2 local-move cascade (partial) |
 | Origin / path security | RFC 6811 + RFC 8210 (RPKI/RTR), RFC 9324 (opt-in), ASPA, RFC 9234 (Roles + OTC, ADR-0071) | Origin validation, AS-path verification, leak prevention; local VRP/ASPA re-evaluation without Route Refresh when `[rpki] local_revalidation` is set |
@@ -1498,9 +1498,15 @@ as stale (not just those with `forwarding_preserved=true`). The
 retention. Routes for negotiated families NOT in the peer's GR capability
 are withdrawn immediately.
 
-**Stale route demotion:** `Route.is_stale` flag. Best-path step 0 (before
-LOCAL_PREF) prefers non-stale over stale. This is more aggressive than the
-RFC suggestion (step 7 or later) but matches GoBGP and FRR behavior.
+**Stale route ranking:** `Route.is_stale` records GR retention. Ordinary
+GR-stale routes keep their normal best-path rank, including ECMP grouping,
+Add-Path and per-client ordering, and EVPN Type 2 sticky selection. RFC 9494
+§4.2 has the helper leave route preference unchanged while the GR procedures
+are in effect. Only routes this speaker holds LLGR-stale or that carry
+`LLGR_STALE` rank least preferred; see
+[RFC 9494 §4.3/§4.4](#rfc-9494-4344--llgr_stale-routes-are-least-preferred)
+below. The stale flag stays set, and `bgp_gr_stale_routes` still counts the
+retained routes.
 
 **Two-phase timer:**
 1. Initial timer = `restart_time` (peer's advertised value). This is the
@@ -1533,9 +1539,11 @@ Restart Capability is not received in the re-established session at all", and
 rustbgpd removes them at `PeerUp`. The Forwarding State bit in the new
 capability is not checked (see All GR Families Retained below).
 
-**End-of-RIB:** Clears stale flag for the indicated address family.
-Recomputes best paths (previously-demoted routes may now win). If all
-families have received EoR, GR completes and state is cleaned up.
+**End-of-RIB:** Clears stale flag for the indicated address family and
+removes any routes still stale for it. Best paths are recomputed when those
+removals change selection; clearing the flag on a surviving route does not
+move its rank. If all families have received EoR, GR completes and state is
+cleaned up.
 
 **Timer expiry:** Remaining stale routes are swept as withdrawals. GR
 state is cleaned up. `bgp_gr_timer_expired_total` metric incremented.
@@ -1629,13 +1637,18 @@ behind release selection and the existing convergence and refresh gates.
 [ADR-0141 unicast amendment](../adr/0141-injection-owner-lease.md#amendment-limit-unicast-deferral-bypass-to-rtbh-2026-10-27)
 for the temporary-winner and helper stale-path tradeoffs.
 
-### Stale Demotion Placement
+### Stale Ranking Placement
 
-RFC 4724 suggests demotion "in its decision process" without specifying
-where. rustbgpd places it at step 0 (before LOCAL_PREF), meaning a stale
-route always loses to any non-stale alternative regardless of other
-attributes. This matches GoBGP and FRR and is the safest behavior for a
-receiving speaker.
+RFC 4724 defines no rank for routes kept during the normal restart window,
+and RFC 9494 §4.2 has the helper leave route preference unchanged while the
+GR procedures are in effect. rustbgpd keeps every ordinary GR-stale route at
+its normal best-path rank. It applies the RFC 9494 least-preferred tier at
+step 0, before RPKI validation and `LOCAL_PREF`, to a route this speaker
+holds LLGR-stale or that carries `LLGR_STALE`. A GR-stale and a fresh route
+compare by the remaining steps; the GR flag does not break a tie, so two
+otherwise equal routes use the same peer, path-ID and handle tie-breakers as
+two fresh routes. All family rankers, Add-Path and per-client ordering,
+equal-cost grouping, and EVPN Type 2 sticky selection use this rank.
 
 ### RFC 9494 §4.3/§4.4 — `LLGR_STALE` Routes Are Least Preferred
 
@@ -1650,12 +1663,15 @@ normal tiebreaking applies."
 
 Every family's ranker (unicast and each route-reflection family) places a
 route in the least-preferred tier when this speaker holds it LLGR-stale or
-when it carries the `LLGR_STALE` community, at the same step 0 as GR stale
-demotion (see Stale Demotion Placement above). Two least-preferred routes,
-including one tagged on receipt and one tagged locally, compare by the
-remaining steps. Best-path explain reports `llgr_stale_community` when the
-losing route is least preferred only because of a received community, and
-`stale_preference` for local GR or LLGR stale state.
+when it carries the `LLGR_STALE` community, at step 0 (see Stale Ranking
+Placement above). Ordinary GR-stale routes are not least preferred; they
+compare by the normal steps. Two least-preferred routes, including one
+tagged on receipt and one tagged locally, compare by the remaining steps.
+Best-path explain reports `llgr_stale_community` when the losing route is
+least preferred only because of a received community, and `stale_preference`
+for local LLGR-stale state. A GR-stale route that also carries `LLGR_STALE`
+is least preferred because of the community and reports
+`llgr_stale_community` unless this speaker also holds it LLGR-stale.
 
 The rule applies whether or not this speaker advertised LLGR to the neighbor
 the route came from. §4.3 mandates the behavior when LLGR was advertised and
@@ -2191,8 +2207,8 @@ or finite.
   Report the cache sends, Cache Shutdown (code 13) included. A received code
   0 is handled as a Cache Reset, because StayRTR reports a restarted session
   that way.
-- Best-path step 0.5: Valid > NotFound > Invalid (between stale demotion
-  and LOCAL_PREF).
+- Best-path step 0.5: Valid > NotFound > Invalid (between the least-preferred
+  stale tier and LOCAL_PREF).
 - `match_rpki_validation` in policy.
 - draft-ietf-sidrops-avoid-rpki-state-in-bgp-12 (BCP, RFC Editor queue):
   the daemon does not automatically encode RPKI- or ASPA-derived validation
@@ -2525,7 +2541,10 @@ or finite.
   correctly bypasses the receiver's Notification GR handling: a link BFD has
   declared dead must not leave the peer holding our routes as stale. The
   encapsulated tuple is not an administrative one, so no shutdown
-  communication is read out of it either.
+  communication is read out of it either. On this speaker the same teardown
+  skips GR and LLGR retention: an Established session sends the Cease and
+  withdraws the peer's routes, and a BFD Down in Idle, Connect or Active
+  withdraws routes retained from the previous session.
 - **Operator impact:** automation that classified BFD-driven teardowns by
   Cease subcode 2 must re-classify. From v0.67.0 the observed subcode is 10,
   or 9 wrapping it when Notification GR was negotiated.
@@ -2616,9 +2635,11 @@ or finite.
   fall back to hex.
 - `EvpnRoute` carries full wire payload (for reflection); `EvpnRouteKey`
   is the hashable identity used as RIB key.
-- **Best-path §15.1:** Type 2 routes run a MAC Mobility head (sticky
-  preserved against displacement by non-sticky; higher sequence wins)
-  before the standard BGP preference chain. Absence of the MAC Mobility
+- **Best-path §15.1:** The stale tier runs first. A route this speaker holds
+  LLGR-stale or that carries `LLGR_STALE` is least preferred; ordinary
+  GR-stale routes keep normal rank. Type 2 routes then run a MAC Mobility
+  head (sticky preserved against displacement by non-sticky; higher sequence
+  wins) before the standard BGP preference chain. Absence of the MAC Mobility
   community → `(sticky=false, seq=0)` per §7.7.
 - **Route reflection:** RFC 4456 rules (`ORIGINATOR_ID`, `CLUSTER_LIST`,
   split-horizon) reuse the existing unicast `should_suppress_ibgp_inner`
@@ -2629,13 +2650,14 @@ or finite.
   branches emit a proper EVPN withdrawal toward the looping peer
   (rather than silently dropping the route in the Adj-RIB-Out), so a
   client that previously received the route observes a clean retract.
-- **Best-path tie-break:** the EVPN best-path chain runs the same
-  ordering as the unicast decision process after the MAC Mobility head —
-  stale flag → LOCAL_PREF → AS_PATH length → ORIGIN → MED → eBGP over
-  iBGP → lowest effective BGP Identifier → shortest CLUSTER_LIST →
-  lowest peer address, then the stable peer handle for two live handles of
-  one endpoint — so a reflector with multiple equal-AS paths
-  converges deterministically. The identifier step compares
+- **Best-path tie-break:** the EVPN best-path chain runs the least-preferred
+  stale tier (see Stale Ranking Placement above), then the Type 2 MAC
+  Mobility head, then the same ordering as the unicast decision process:
+  LOCAL_PREF → AS_PATH length → ORIGIN → MED → eBGP over iBGP → lowest
+  effective BGP Identifier → shortest CLUSTER_LIST → lowest peer address,
+  then the stable peer handle for two live handles of one endpoint, so a
+  reflector with multiple equal-AS paths converges deterministically. The
+  identifier step compares
   ORIGINATOR_ID when present and otherwise the advertising peer's BGP
   Identifier (RFC 4456 §9), the same substitution the unicast, VPN,
   labeled-unicast, FlowSpec, BGP-LS, and RT-Constrain chains apply (see

@@ -2112,6 +2112,12 @@ tears it down faster than the hold timer; recovery re-establishes. In **strict**
 mode both incoming and outgoing BGP connections wait for BFD to reach `Up`,
 except during a remote administrative shutdown.
 
+An Established session torn down by a BFD Down does not retain the peer's
+routes under Graceful Restart or LLGR. It sends Cease/BFD Down (Hard Reset
+when Notification GR is negotiated) and withdraws the peer's routes. When BFD
+holds the neighbor down in Idle, Connect or Active, it also withdraws routes
+retained from the previous session without waiting for the stale timers.
+
 A **remote `AdminDown`** — the peer *administratively disabling* BFD — is treated
 per RFC 5882 §4.1 as administrative, not a liveness failure: the BGP adjacency is
 **allowed in both modes**. An established session stays up; a withheld strict
@@ -2850,6 +2856,14 @@ wire range. After the peer reconnects, `gr_stale_routes_time` bounds the wait
 for its per-family End-of-RIB markers. The cap inherits from a peer group and a
 neighbor value overrides the group.
 
+GR-stale routes keep their normal best-path rank, including ECMP grouping,
+Add-Path and per-client ordering, and EVPN Type 2 sticky selection. A
+restarting neighbor whose routes return unchanged therefore causes no routing
+churn. The stale flag stays set, and `bgp_gr_stale_routes` still counts the
+retained routes. Only LLGR-stale routes, and routes that arrive with
+`LLGR_STALE`, rank least preferred; see
+[Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
+
 An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
 withdraws GR and LLGR routes if the peer could have sent them under the
 discarded policy. A live peer must replay under the restored policy before
@@ -3229,9 +3243,13 @@ llgr_stale_time = 3600    # seconds (0 = disabled, max 16777215)
 
 To disable LLGR for a specific peer, set `llgr_stale_time = 0` (the default).
 
-Best-path selection uses three-tier stale ranking: fresh > GR-stale > LLGR-stale,
-applied at step 0 (before LOCAL_PREF). LLGR-stale routes are least preferred but
-still participate in best-path selection until the LLGR timer expires.
+Best-path selection leaves ordinary GR-stale routes at normal rank. A route
+this speaker holds LLGR-stale, or any route that carries `LLGR_STALE`, is
+least preferred at step 0 (before RPKI validation and `LOCAL_PREF`), in every
+address family. LLGR-stale routes still participate in best-path selection
+until the LLGR timer expires. Two least-preferred routes compare by the
+remaining steps. ECMP grouping uses the same rank, so an LLGR-stale route
+leaves an equal-cost set that a fresh route keeps.
 
 See [ADR-0024](../adr/0024-graceful-restart.md) for the two-phase timer design.
 

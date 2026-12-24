@@ -346,6 +346,57 @@ impl AspaContexts {
     }
 }
 
+// A replay can skip selection only if receive time and the ordinary GR
+// flag are the only changes. Exhaustive patterns force a decision for new
+// fields, including those used by validation, reflection and forwarding.
+macro_rules! gr_replay {
+    ($ty:ident, $($field:ident),+) => {
+        impl $ty {
+            pub(crate) fn gr_refreshed_by(&self, new: &Self) -> bool {
+                let Self { is_stale, is_llgr_stale, received_at: _, peer,
+                    origin_type, peer_router_id, attributes, $($field),+ } = self;
+                *is_stale && !*is_llgr_stale && !new.is_stale && !new.is_llgr_stale
+                    && *peer == new.peer && *origin_type == new.origin_type
+                    && *peer_router_id == new.peer_router_id && *attributes == new.attributes
+                    $(&& *$field == new.$field)+
+            }
+        }
+    };
+}
+
+gr_replay!(
+    Route,
+    prefix,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope,
+    validation_state,
+    aspa_state,
+    received_as_path,
+    aspa_context
+);
+gr_replay!(FlowSpecRoute, rule, afi, rd, path_id, received_as_path);
+gr_replay!(EvpnRibRoute, route, next_hop, link_local_next_hop);
+gr_replay!(
+    VpnRibRoute,
+    nlri,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope
+);
+gr_replay!(
+    LabeledRibRoute,
+    nlri,
+    path_id,
+    next_hop,
+    link_local_next_hop,
+    next_hop_scope
+);
+gr_replay!(BgpLsRibRoute, family, nlri, path_id, next_hop);
+gr_replay!(RtcRibRoute, nlri, path_id, next_hop);
+
 /// A single route stored in the Adj-RIB-In.
 #[derive(Debug, Clone)]
 pub struct Route {

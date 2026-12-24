@@ -136,11 +136,13 @@ Expected signals:
 The RIB selects one best path per EVPN route key, and the key includes the
 RD. When several best Type 2 routes still carry the same MAC in one VNI (for
 example the same MAC under two RDs, or from two VTEPs), the dataplane
-projection keeps one of them: a fresh sticky route (RFC 7432 §15.2) outranks
-any non-sticky contender regardless of sequence (GR-stale, LLGR-stale, and
-received `LLGR_STALE` routes do not win on stickiness); otherwise the higher
-MAC Mobility sequence number wins, then the lower next hop (RFC 7432 §15.1),
-then the lowest RD, ESI, Ethernet Tag, host IP, and label, in that order.
+projection keeps one of them: a sticky route (RFC 7432 §15.2) outranks a
+non-sticky contender regardless of sequence when its sticky bit applies.
+Ordinary GR-stale routes keep their normal rank, so they can win on
+stickiness; LLGR-stale and received `LLGR_STALE` routes cannot. Otherwise
+the higher MAC Mobility sequence number wins, then the lower next hop
+(RFC 7432 §15.1), then the lowest RD, ESI, Ethernet Tag, host IP, and label,
+in that order.
 The remote-MAC FDB row, peer-sync FDB selection, and overlay-index gateway
 lookup all follow that order, whatever order the RIB returns the routes in.
 Separately, the originator's remote MAC/IP views continue to track the highest

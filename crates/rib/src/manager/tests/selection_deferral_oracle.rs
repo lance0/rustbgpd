@@ -1252,18 +1252,9 @@ impl Harness {
         }
     }
 
-    /// Best first: a fresh path before a GR-stale one (RFC 4724 tier,
-    /// `best_path::stale_rank`), then higher `LOCAL_PREF`.
-    fn rank(&self, injection: usize) -> (bool, std::cmp::Reverse<u32>) {
-        let stale = self.source_gr.as_ref().is_some_and(|gr| {
-            gr.stale
-                .iter()
-                .any(|key| self.received.get(key) == Some(&injection))
-        });
-        (
-            stale,
-            std::cmp::Reverse(self.injections[injection].preference),
-        )
+    /// Ordinary GR keeps the same preference. This model has no LLGR.
+    fn rank(&self, injection: usize) -> std::cmp::Reverse<u32> {
+        std::cmp::Reverse(self.injections[injection].preference)
     }
 
     /// The source's route for injection `injection` at `(index, path)`.

@@ -63,9 +63,17 @@ structure Route where
 
 namespace Route
 
-/-- Fresh, then GR-stale, then least preferred (RFC 9494 sections 4.3, 4.4). -/
-def staleTier (r : Route) : Nat :=
-  if r.llgrStale || r.llgrCommunity then 2 else if r.stale then 1 else 0
+/-- A path is least preferred when this speaker holds it LLGR-stale or when it
+carries the received `LLGR_STALE` community (RFC 9494 sections 4.3, 4.4).
+Ordinary GR-stale state does not affect rank; its flag remains on the route for
+retention, export gates and metrics. -/
+def leastPreferred (r : Route) : Bool :=
+  r.llgrStale || r.llgrCommunity
+
+/-- Least-preferred paths rank below every other path; all other paths share
+the normal tier, including ordinary GR-stale paths. -/
+def leastPreferredTier (r : Route) : Nat :=
+  if r.leastPreferred then 1 else 0
 
 /-- An `AS_SET` counts as one AS (RFC 4271 section 9.1.2.2). -/
 def asPathLen (r : Route) : Nat :=
@@ -82,7 +90,7 @@ def id (r : Route) : Nat × Nat := (r.handle, r.pathId)
 end Route
 
 inductive Step
-  | stale | rpki | aspa | localPref | asPath | origin | med | ebgp
+  | leastPreferred | rpki | aspa | localPref | asPath | origin | med | ebgp
   | orrCost | identifier | clusterList | peer | pathId | handle
   deriving DecidableEq, Repr
 
@@ -96,7 +104,7 @@ def Endpoint.key (e : Endpoint) : Key :=
     | some name => 0 :: name.map Int.ofNat
 
 def Route.key (r : Route) : Step → Key
-  | .stale => [r.staleTier]
+  | .leastPreferred => [r.leastPreferredTier]
   | .rpki => [match r.rpki with | .valid => 0 | .notFound => 1 | .invalid => 2]
   | .aspa => [match r.aspa with | .valid | .unknown => 0 | .invalid => 1]
   | .localPref => [-(r.localPref.getD 100 : Nat)]
@@ -120,7 +128,7 @@ def Route.key (r : Route) : Step → Key
 /-- The decision order. There is no configuration knob: `orr` is true only when
 ranking for a route-reflector client with a resolved `orr_vantage`. -/
 def order (f : Family) (orr : Bool) : List Step :=
-  .stale :: (if f = .unicast then [.rpki, .aspa] else []) ++
+  .leastPreferred :: (if f = .unicast then [.rpki, .aspa] else []) ++
     [.localPref, .asPath, .origin, .med, .ebgp] ++
     (if orr then [.orrCost] else []) ++
     [.identifier, .clusterList, .peer, .pathId, .handle]

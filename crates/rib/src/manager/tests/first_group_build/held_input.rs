@@ -627,8 +627,16 @@ async fn a_stale_sweep_that_passes_a_waiting_session_end_leaves_the_same_tables(
         primary.try_send(end_of_rib(V4)).unwrap();
         while manager.drain_ready_updates().await {}
         assert_eq!(waiting(&manager), 1);
-        assert_eq!(manager.loc_rib.get(&shared).unwrap().peer, client);
-        // The reload's own build holds the End-of-RIB until its commit.
+        // The reload holds End-of-RIB until commit, so the retained path
+        // still wins on LOCAL_PREF. Otherwise the sweep removed it.
+        assert_eq!(
+            manager.loc_rib.get(&shared).unwrap().peer,
+            if owner == Owner::Reload {
+                other
+            } else {
+                client
+            }
+        );
         assert_eq!(
             manager.loc_rib.get(&stale).is_some(),
             owner == Owner::Reload

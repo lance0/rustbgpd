@@ -58,7 +58,7 @@ releases rather than carried forward from older measurements.
 | Capability negotiation (RFC 5492) | Yes | Yes | |
 | TCP collision detection (RFC 4271 §6.8) | Yes | Yes | |
 | Graceful Restart (RFC 4724) | Yes | Yes | GoBGP v4.11.0 added restarting-speaker route-advertisement deferral per peer and family with `deferral-time` (360 s default; [release](https://github.com/osrg/gobgp/releases/tag/v4.11.0), [docs](https://github.com/osrg/gobgp/blob/v4.12.0/docs/sources/graceful-restart.md#L152-L174)); API ordering still prevents pre-establishment deferral setup ([osrg/gobgp#3433](https://github.com/osrg/gobgp/issues/3433), [osrg/gobgp#3797](https://github.com/osrg/gobgp/issues/3797)). rustbgpd: helper mode + restarting-speaker `R=1`; per-family F=1 for control-plane-only roles, F=0 for configured kernel installers |
-| Long-Lived GR (RFC 9494) | Yes | Yes | Two-phase timer, three-tier best-path demotion, `LLGR_STALE`/`NO_LLGR` communities, per-AFI family scoping. For receivers without LLGR, rustbgpd withdraws stale routes over eBGP. Over iBGP it retains `LLGR_STALE`, adds `NO_EXPORT` and sets `LOCAL_PREF` to zero ([RFC 9494 §§4.3, 4.6](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.3)) |
+| Long-Lived GR (RFC 9494) | Yes | Yes | Two-phase timer, least-preferred ranking for LLGR-stale routes, `LLGR_STALE`/`NO_LLGR` communities, per-AFI family scoping. For receivers without LLGR, rustbgpd withdraws stale routes over eBGP. Over iBGP it retains `LLGR_STALE`, adds `NO_EXPORT` and sets `LOCAL_PREF` to zero ([RFC 9494 §§4.3, 4.6](https://www.rfc-editor.org/rfc/rfc9494.html#section-4.3)) |
 | Notification GR (RFC 8538) | Yes | Yes | N-bit (RFC 8538 §2), Cease/Hard Reset bypass |
 | Route Refresh (RFC 2918) | Yes | Yes | |
 | Enhanced Route Refresh (RFC 7313) | Yes | Yes | `BoRR` / `EoRR` demarcation; inbound replacement semantics on `SoftResetIn` |
@@ -206,7 +206,7 @@ releases rather than carried forward from older measurements.
 | CLUSTER_LIST length | No | Yes | RFC 4456 §9; GoBGP v4.12.0 checks it for loops, but its [path comparison](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L440-L540) does not read it |
 | ORIGINATOR_ID | No | Yes | RFC 4456 §9; the GoBGP router-ID step compares the advertising peer's ID |
 | Lowest peer tiebreaker | Yes | Yes | |
-| Stale route demotion | LLGR only | Yes | Step 0; rustbgpd also ranks ordinary GR-stale routes below fresh ones |
+| Stale route demotion | LLGR only | LLGR only | Step 0. rustbgpd and GoBGP rank only locally LLGR-stale routes or routes carrying `LLGR_STALE` least preferred; ordinary GR-stale routes keep normal rank. GoBGP checks only the community in [`Path.Compare`](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/path.go#L1469-L1475) and [`compareByLLGRStaleCommunity`](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L718-L727). Ordinary GR-stale and fresh paths can share an ECMP set on both sides; GoBGP groups paths by `Path.Compare` equality in its [multipath filter](https://github.com/osrg/gobgp/blob/v4.12.0/internal/pkg/table/destination.go#L1048-L1058) |
 | RPKI preference | No | Yes | Step 0.5: Valid > NotFound > Invalid; GoBGP applies RPKI state through policy conditions |
 | Optimal Route Reflection (RFC 9107) | No | **Yes** | Per-client interior-cost tiebreak from a configured vantage, SPF over the BGP-LS-sourced topology (ADR-0095, M76) |
 | AIGP | No | No | GoBGP carries the attribute but does not compare it |
@@ -229,7 +229,7 @@ A first-class target deployment. Weighted toward what matters:
 - **Route server client mode:** transparent eBGP with unicast NEXT_HOP preservation and FlowSpec AS_PATH transparency
 - **BMP exporter:** the full RFC 7854 + 8671 + 9069 trio streaming to collectors, reconnect replay with Loc-RIB table sync, periodic Stats Report, optional BMPv4
 - **MRT dump:** RFC 6396 TABLE_DUMP_V2 periodic + on-demand with gzip
-- **LLGR (RFC 9494):** two-phase timer, three-tier best-path demotion, per-AFI — critical for large IXes
+- **LLGR (RFC 9494):** two-phase timer, least-preferred ranking, per-AFI — critical for large IXes
 - **Config persistence + SIGHUP reload:** gRPC mutations survive restart; live neighbor reconciliation
 - **Operator packaging:** systemd unit, example configs, operations guide, release checklist, container image CI
 

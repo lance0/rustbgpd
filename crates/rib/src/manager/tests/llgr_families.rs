@@ -45,12 +45,11 @@ async fn llgr_target_peer_up(
 
 /// GR-timer expiry with IPv6/MPLS-VPN LLGR negotiated promotes GR-stale `VPNv6`
 /// routes to LLGR-stale: flag flip, locally-injected `LLGR_STALE` community,
-/// and a DEEPER tiebreak demotion — an LLGR-stale candidate loses to a
+/// and a preference change — an LLGR-stale candidate loses to a
 /// GR-stale one regardless of `LOCAL_PREF` (RFC 9494 §4.3).
 #[tokio::test]
 async fn vpn_llgr_gr_timer_promotes_to_llgr_stale() {
     tokio::time::pause();
-
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let handle = tokio::spawn(manager.run());

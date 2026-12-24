@@ -101,14 +101,14 @@ pub fn loc_rib_path_status(is_stale: bool, reason: Option<BestPathReason>) -> Bm
 /// internal inference, not a separate LLGR bit defined by Path Marking.
 #[must_use]
 pub(crate) fn unicast_path_status(route: &Route, reason: Option<BestPathReason>) -> BmpPathStatus {
-    loc_rib_path_status(stale_rank(route) != 0, reason)
+    loc_rib_path_status(route.is_stale || stale_rank(route) != 0, reason)
 }
 
-/// Internal status for a selected VPN route, using the same stale tier as
-/// VPN best-path selection. Path Marking is still omitted from BMPv3/v4.
+/// Ordinary GR remains stale for monitoring even though it keeps its rank.
+/// Path Marking is still omitted from BMPv3/v4.
 #[must_use]
 pub(crate) fn vpn_path_status(route: &VpnRibRoute) -> BmpPathStatus {
-    loc_rib_path_status(vpn_stale_rank(route) != 0, None)
+    loc_rib_path_status(route.is_stale || vpn_stale_rank(route) != 0, None)
 }
 
 fn empty_mp_reach(afi: Afi, safi: Safi, next_hop: IpAddr) -> MpReachNlri {
