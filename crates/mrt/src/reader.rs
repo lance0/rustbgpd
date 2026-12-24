@@ -17,11 +17,11 @@
 //! surfaces as a typed [`ReadError`] (never a panic), and hard caps
 //! bound the work done per file:
 //!
-//! - [`MAX_RECORD_LEN`](crate::reader::MAX_RECORD_LEN): a single record
+//! - `MAX_RECORD_LEN`: a single record
 //!   payload may not exceed 16 MiB.
-//! - [`MAX_TOTAL_ENTRIES`](crate::reader::MAX_TOTAL_ENTRIES): at most
+//! - `MAX_TOTAL_ENTRIES`: at most
 //!   2^28 RIB entries per file.
-//! - [`MAX_DECOMPRESSED_LEN`](crate::reader::MAX_DECOMPRESSED_LEN):
+//! - `MAX_DECOMPRESSED_LEN`:
 //!   gzip input may not inflate past 4 GiB.
 use crate::codec::{
     PEER_INDEX_TABLE, RIB_GENERIC, RIB_IPV4_UNICAST, RIB_IPV4_UNICAST_ADDPATH, RIB_IPV6_UNICAST,
