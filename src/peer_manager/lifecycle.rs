@@ -4023,6 +4023,14 @@ impl PeerManager {
             self.publish_bmp_excluded_metric();
         }
         let removed_config = Self::removed_peer_config(&peer, &managed);
+        // A graceful-shutdown mark saved for the dynamic neighbor that had this
+        // address earlier ends with the static neighbor that replaced it. An
+        // aborted transaction puts things back as they were, mark included.
+        if reap_metric_series && !managed.is_dynamic && self.undoing_trial().is_none() {
+            self.dead_lettered_pending.remove(&peer.address);
+            self.dead_lettered_pending_order
+                .retain(|address| *address != peer.address);
+        }
         if !reap_metric_series {
             // The cell is shared with the actor: it is final once the actor
             // has joined, and the re-add reads it before starting. A

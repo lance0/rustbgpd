@@ -998,6 +998,30 @@ async fn dead_lettered_gshut_survives_dynamic_peer_auto_removal_and_re_establish
     drop(next_client_stream);
 }
 
+/// A static neighbor that had the address in between ends the mark saved for
+/// the dynamic neighbor: its next session starts without `GRACEFUL_SHUTDOWN`.
+/// (`dead_lettered_gshut_survives_dynamic_peer_auto_removal_and_re_establish`
+/// is the case without one.)
+#[tokio::test]
+async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    mgr.add_peer(make_config(peer_addr, 65099), true)
+        .await
+        .unwrap();
+    assert!(mgr.dead_lettered_pending[&peer_addr].graceful_shutdown);
+    mgr.delete_peer_runtime(key(peer_addr), true).await.unwrap();
+    assert!(mgr.dead_lettered_pending_order.is_empty());
+
+    let (returned, _client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_eq!(returned, peer_addr);
+    assert_no_dead_lettered_intent(&mgr, peer_addr);
+}
+
 /// An all-peers graceful-shutdown clear also clears the intent dead-lettered
 /// for a dynamic neighbor between sessions, so its reconnect, which reads
 /// the dead letter when it spawns the new session, does not bring
