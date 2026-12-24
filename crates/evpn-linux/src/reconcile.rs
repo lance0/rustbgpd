@@ -1482,8 +1482,8 @@ struct ActorState {
 }
 
 impl ActorState {
-    /// An interrupted list can show a port, but cannot rule out a shared
-    /// port by omission. Keep prior evidence only for the same binding.
+    /// Only an observed target proves the port kind. Even a complete list
+    /// can omit a detached shared port that still holds its SELF rows.
     fn observe_vxlan_ports(&mut self, snapshot: &KernelSnapshot) {
         for instance in self.bound_instances.iter() {
             let id = instance.id;
@@ -1499,8 +1499,7 @@ impl ActorState {
                 (Some(link), None) if link.vxlan.as_ref().is_some_and(|p| p.vni == id.as_u32()) => {
                     true
                 }
-                _ if snapshot.link_dump_incomplete => continue,
-                _ => link.is_none_or(|link| link.svd_vxlan_ports.is_empty()),
+                _ => continue,
             };
             if fixed {
                 self.fixed_vxlan.insert(id);

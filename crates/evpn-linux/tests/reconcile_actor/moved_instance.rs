@@ -242,10 +242,19 @@ async fn stop_during_a_silent_removal_reaches_the_drain() {
     assert_eq!(unicast(&handle, 100) + flood(&handle, 100), 0);
 }
 
-/// A flood row has no VLAN, so it stays while only the VLAN changes.
+async fn installed_fixed(macs: RemoteMacTable) -> Harness {
+    let mut h = mapping_harness(false, false);
+    h.intent_tx
+        .send(intent(1, instances(&[(100, 10)]), macs))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h
+}
+
+/// A fixed device's flood row has no VLAN, so it stays while only the VLAN changes.
 #[tokio::test(start_paused = true)]
 async fn vlan_change_keeps_the_flood_row() {
-    let mut h = installed(&[(100, 10)], wanted(&[100], 5)).await;
+    let mut h = installed_fixed(wanted(&[100], 5)).await;
     let (started, resume) = h.handle.gate_next_snapshot();
     h.intent_tx
         .send(intent(2, instances(&[(100, 20)]), wanted(&[100], 5)))
@@ -264,7 +273,8 @@ async fn vlan_change_keeps_the_flood_row() {
 /// the flood entry back.
 #[tokio::test(start_paused = true)]
 async fn a_vlan_change_does_not_inherit_the_old_ports_kind() {
-    let mut h = installed(&[(100, 10)], wanted(&[100], 0)).await;
+    let mut h = installed_fixed(wanted(&[100], 0)).await;
+    h.handle.set_links(std::collections::BTreeMap::new());
     h.handle.set_link_dump_incomplete(true);
     for (generation, vlan, kept) in [(2, 10, 1), (3, 20, 1), (4, 30, 0)] {
         let (started, resume) = h.handle.gate_next_snapshot();
@@ -581,6 +591,47 @@ fn mapping_harness(incomplete: bool, shared: bool) -> Harness {
     h.handle.set_link_dump_incomplete(incomplete);
     h.handle.set_probe(vni(100), InstanceProbe::Ready);
     h
+}
+
+/// The port leaves the bridge before the instance is deleted. The next
+/// complete list cannot tell us what happened to its remote MAC.
+#[tokio::test(start_paused = true)]
+async fn a_complete_dump_after_detach_preserves_the_last_port_kind() {
+    for (incomplete, shared) in [(false, false), (false, true), (true, true)] {
+        let (capture, _guards) = capture_logs("message");
+        let mut h = mapping_harness(incomplete, shared);
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), numbered_mac(0), entry("10.0.0.2", None))
+            .unwrap();
+        let macs = macs.build();
+        let active = |generation| intent(generation, instances(&[(100, 10)]), macs.clone());
+        h.intent_tx.send(active(1)).unwrap();
+        wait_for_generation(&mut h, 1).await;
+        assert_eq!(unicast(&h.handle, 100), 1);
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.handle.set_link_dump_incomplete(false);
+        h.handle.set_links(std::collections::BTreeMap::new());
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "port detached".into(),
+            },
+        );
+        h.intent_tx.send(active(2)).unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
+        assert_eq!(unicast(&h.handle, 100), 1);
+        assert_eq!(
+            warnings(&capture),
+            usize::from(shared),
+            "shared {shared}, incomplete {incomplete}"
+        );
+        resume.send(()).unwrap();
+        wait_for_generation(&mut h, 3).await;
+        h.shutdown().await;
+    }
 }
 
 async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
