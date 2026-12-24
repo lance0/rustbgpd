@@ -474,32 +474,41 @@ Redirect(c, to) ==
 For(c, m, old) == [ann |-> IF Rule("skip-source") THEN View(c, m.ann) ELSE m.ann, wd |-> m.wd \cap Keys(View(c, old)), eor |-> {}]
 
 \* At once. Clients that are behind, or have no room, are resynced later. A held
-\* family waits, which needs a record of what the client was sent. A client without
-\* one moves alone if the new table has a row to hold back.
+\* family waits, which needs a record of what the client was sent. If the new
+\* table has a row to hold back, a client without a record gets one first, from
+\* the old table, or moves alone. `tight`: there is no room for that record, or
+\* for the held withdrawals of a client whose record cannot grow.
 MoveTogether(who, from, to) ==
     /\ who # {} /\ who \subseteq Members(s, from) /\ ~s.move.on
     /\ \A c \in who : s.cl[c].replay = "off"
-    /\ \E lose \in Losses :
+    /\ \E lose \in Losses, tight \in IF s.held = {} THEN {FALSE} ELSE Losses :
        LET old == s.tab[from]
            new == Table(s, to)
            m == Diff(old, new)
            later(c) == s.held \cup s.cl[c].waits
-           recorded(c) == later(c) # {} /\ s.cl[c].proof.k = "keys"
            exposed == s.held \cap (Keys(new) \cup Keys(Rows(to, s.best))) # {}
+           \* The client, with the record that it may get now.
+           was(c) == IF exposed /\ s.cl[c].proof.k = "none" /\ ~tight
+                     THEN [s.cl[c] EXCEPT !.proof = Proof(Keys(View(c, old)))] ELSE s.cl[c]
+           recorded(c) == later(c) # {} /\ was(c).proof.k = "keys"
            shares(c) == \/ s.held = {} \/ recorded(c)
                         \/ s.cl[c].proof.k = "none" /\ (~exposed \/ ~Rule("unrecorded-moves-alone"))
            part(c) == IF recorded(c) THEN Part(For(c, m, old), Prefixes \ later(c)) ELSE For(c, m, old)
-           full(c) == recorded(c) /\ Refused(s.cl[c], part(c).ann, lose)
-           sent(c) == IF full(c) THEN For(c, m, old) ELSE part(c)
+           full(c) == recorded(c) /\ Refused(was(c), part(c).ann, lose)
+           sent(c) == IF full(c) /\ ~Rule("full-record-holds") THEN For(c, m, old) ELSE part(c)
+           \* The held withdrawals, for the resync after the release.
+           owes(c) == IF Rule("full-record-owes") THEN m.wd \cap later(c) \cap was(c).proof.keys ELSE {}
            lag(c) == \/ s.cl[c].dirty \/ (s.cl[c].waits # {} /\ ~s.cl[c].old)
                      \/ (~Empty(sent(c)) /\ ~Room(s.net[c]))
-                     \/ full(c) /\ (s.cl[c].old \/ Rule("full-record-waits"))
+                     \/ full(c) /\ (s.cl[c].old \/ tight)
            moved(c) ==
-             LET k == s.cl[c]
+             LET k == was(c)
              IN IF ~lag(c) /\ ~recorded(c) THEN [k EXCEPT !.policy = to, !.home = to]
+                ELSE IF ~lag(c) /\ full(c)
+                THEN [k EXCEPT !.policy = to, !.home = to, !.proof = Lost, !.extras = @ \cup owes(c)]
                 ELSE IF ~lag(c)
                 THEN [k EXCEPT !.policy = to, !.home = to, !.waits = later(c), !.old = TRUE,
-                        !.proof = IF full(c) THEN Lost ELSE Sent(k, part(c))]
+                        !.proof = Sent(k, part(c))]
                 ELSE [k EXCEPT !.policy = to, !.home = to, !.dirty = TRUE, !.waits = {},
                         !.extras = @ \cup (IF Rule("batch-withdrawals") THEN s.tomb[from] ELSE {}),
                         !.proof = Record(k, Keys(View(c, old)), lose)]

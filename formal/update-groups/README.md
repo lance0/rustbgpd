@@ -36,7 +36,7 @@ The rules for the hold come from two texts, not from the code. RFC 4724, section
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,800,275 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,808,889 |
 
 An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
@@ -51,9 +51,10 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | A withdrawal goes only to a client that was sent the route | `WithdrawsWhatWasSent` |
 | A resync that has no routes to send still sends End-of-RIB | `OneEndOfRib` |
 | A release keeps the record of a client that still gets its other family in pages, even without room for the released route | `HoldsItsView` |
-| During a hold, a client without a record does not take part in a shared move to a table that has a held route | `NothingBeforeRelease` |
-| During a hold, a client whose record has no room for the other family waits for the resync | `NothingBeforeRelease` |
+| During a hold, a client takes part in a shared move to a table that has a held route only with a record of what it was sent. If it has none, it gets one first | `NothingBeforeRelease` |
+| During a hold, a client whose record has no room for the other family still gets nothing of the held one in a shared move | `NothingBeforeRelease` |
 | What a client was sent is recorded before the table changes | `HoldsItsView` |
+| If a shared move during a hold drops a client's record, the held withdrawals of the move are noted for its resync | `HoldsItsView` |
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
 | The two groups of a prepared move wait for route changes, so the prepared difference still fits | `HoldsItsView` |
@@ -62,8 +63,6 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | End-of-RIB waits for the last page | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
-
-The model has the intended behavior for the last two of these nine. At the commit in [functions.txt](functions.txt) the code still differs: `apply_batched_group_transition` sends the held family with the shared move when a client has no record, and also when a valid record cannot grow for the other family. A test in [double_move.rs](../../crates/rib/src/manager/tests/update_groups/held_policy/double_move.rs) expects the second. Remove this paragraph when both are fixed.
 
 ## Action map
 
@@ -91,7 +90,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
 | `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |
 | `Resync` in a hold | `filter_deferred_unicast_recovery`, `frozen_unicast_withdraw`, `selection_resync_held` |
-| `MoveTogether` in a hold | `held_policy_mask`, `apply_batched_group_transition`, `filter_held_policy_release` |
+| `MoveTogether` in a hold | `held_policy_mask`, `held_policy_exposed`, `record_before_held_move`, `owe_held_withdrawals`, `apply_batched_group_transition`, `filter_held_policy_release` |
 | `Drain` | the client's session, and the client |
 
 The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.

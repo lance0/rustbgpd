@@ -27,6 +27,9 @@ crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_
 crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof
 crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_needs_old
 crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_mask
+crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_exposed
+crates/rib/src/manager/distribution/held_policy.rs RibManager::record_before_held_move
+crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_held_withdrawals
 crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_policy_move
 crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page

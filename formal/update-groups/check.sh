@@ -79,10 +79,11 @@ start reject withdrawal-of-unsent WithdrawsWhatWasSent '"only-what-was-sent"' "$
 start reject no-marker OneEndOfRib '"empty-resync-marker"' "$sessions"
 start reject release-forgets-record HoldsItsView '"release-keeps-record"' "$hold"
 start reject held-to-unrecorded NothingBeforeRelease '"unrecorded-moves-alone"' "$hold"
-start reject held-to-full-record NothingBeforeRelease '"full-record-waits"' "$hold"
+start reject held-to-full-record NothingBeforeRelease '"full-record-holds"' "$hold"
 
 # Made-up faults for the other rules.
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
+start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"
