@@ -1070,6 +1070,10 @@ flooding, planned restarts and gRPC clients over TCP.
   traffic for them can be lost. Before you restart, set `admin_down = true` or
   `graceful_restart = false` on neighbors that you know are away, or delete
   them.
+- With `[policy] rpol_files` set, `rbgp config abort` can fail on v0.89.1
+  before the upgrade. Confirm the transaction if you want to keep it.
+  Otherwise restart v0.89.1 once, with the policy and dataset files unchanged:
+  it restores the earlier config at start. Then upgrade.
 - Blackhole routes that an older version left in the kernel and no longer
   tracked stay after the upgrade. List them, compare them with
   `rbgp rib blackholes`, and delete the ones that are not wanted. Another
