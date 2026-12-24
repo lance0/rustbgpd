@@ -509,9 +509,10 @@ fn restarted_after(pages: usize) -> (Published, mpsc::Receiver<OutboundRouteUpda
         turn(manager);
         assert_eq!(receive(&mut rx, &mut wire), (0, false));
     }
-    // Both scans run in prefix order. Change the winner at the start of
+    // Both scans run in prefix order. Change the winner at the end of
     // every other remaining page so the client receives those rows early.
-    let repairs: Vec<_> = (pages * PAGE..ROWS)
+    // A limit then drops new rows of a page ahead of a row it holds.
+    let repairs: Vec<_> = (pages * PAGE + PAGE - 1..ROWS)
         .step_by(2 * PAGE)
         .map(|i| route(prefixes(u16::try_from(i).unwrap())[0], OTHER, 200))
         .collect();
