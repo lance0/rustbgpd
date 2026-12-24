@@ -1,4 +1,4 @@
-reviewed: 7ba11f288eb6ed37265bd87a5bdb2cac13d9cf97
+reviewed: 3210a0115c71470c242eaab3c846470e924cc9bd
 crates/transport/src/session/validation_retention.rs ValidationRetention::gap
 crates/transport/src/session/validation_retention.rs ValidationRetention::lacks_only_withheld
 crates/transport/src/session/validation_retention.rs ValidationRetention::covers_validation
@@ -22,7 +22,9 @@ crates/transport/src/session/validation_retention.rs PeerSession::retained_input
 crates/transport/src/session/validation_retention.rs PeerSession::hold_limits_for_replay
 crates/transport/src/session/validation_retention.rs PeerSession::capped_during_replay
 crates/transport/src/session/validation_retention.rs PeerSession::import_replay_left_to_peer
+crates/transport/src/session/validation_retention.rs PeerSession::accepted_routes_can_close
 crates/transport/src/session/validation_retention.rs PeerSession::evaluate_with_tables_in_use
+crates/transport/src/session/validation_retention.rs PeerSession::evaluate_left_to_peer
 crates/transport/src/session/validation_retention.rs PeerSession::capped_family
 crates/transport/src/session/validation_retention.rs PeerSession::refresh_unicast_after_overflow
 crates/transport/src/session/validation_retention.rs PeerSession::inputs_before_first_route

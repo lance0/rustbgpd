@@ -35,7 +35,7 @@ for focus in steady steady-families; do job shape "$focus" "$(lasts Live Reaches
 job shape stop-plain "$(lasts Live Ends)"
 job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
-for focus in local families stop-dataset stop-validation stop-paths-marked marked switch-marked \
+for focus in local families stop-dataset stop-dataset-first stop-validation stop-paths-marked marked switch-marked \
     stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths stop-forgets \
     validation switch block block-plain block-set block-paths block-warning block-return block-stop block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
@@ -116,6 +116,7 @@ job fault short-end block-return EpisodeRight
 job fault capped-left stop-switch-paths NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
 job fault paths-only stop-dataset NoOrderStop
+job fault stay-left stop-dataset-first NoOrderStop
 job fault capped-switch stop-switch-paths NoOrderStop
 job fault deadline-paths stop-paths NoOrderStop
 job fault newest-table stop-validation NoOrderStop

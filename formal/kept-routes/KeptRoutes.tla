@@ -167,6 +167,12 @@ Shape == CASE Focus = "local" ->
                 [Default EXCEPT !.refresh = "marked", !.rule = "validation", !.acts = Stop,
                    !.routes = {"a", "d", "e"}, !.caps = <<1, 1>>,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.val = 1, !.ds = 1, !.old = 1]]
+           \* The data of one family change before the peer has answered for a
+           \* dataset that both families read.
+           [] Focus = "stop-dataset-first" ->
+                [Default EXCEPT !.fams = <<1, 2>>, !.agg = TRUE, !.refresh = "marked", !.rule = "validation",
+                   !.acts = Stop, !.routes = {"c", "d"}, !.caps = <<1, 1>>,
+                   !.budget = [@ EXCEPT !.in = 1, !.val = 1, !.ds = 1, !.old = 1]]
            \* They change while a path waits for room.
            [] Focus = "stop-dataset-paths" ->
                 [Default EXCEPT !.pfx = <<1, 1>>, !.refresh = "marked", !.rule = "validation",
@@ -338,7 +344,8 @@ Keep(x, k, r, v) ==
                  ELSE Held(x, f) = {}
         y == [x EXCEPT !.kept[k] = Empty,
                 !.jud[f] = IF first THEN "now" ELSE @,
-                !.wait = IF first THEN @ \ {f} ELSE @]
+                !.wait = IF first THEN @ \ {f} ELSE @,
+                !.unrun = IF first THEN @ \ {f} ELSE @]
         new == x.kept[k].m \in (IF Fault = "revived" THEN {"gone"} ELSE {"gone", "dead"})
         room == IF Fault = "extra-reject" THEN Shape.rejects + 1 ELSE Shape.rejects
     IN IF ~x.has THEN x
@@ -383,10 +390,13 @@ Inherit(x, n) ==
 Reduce(x) == IF ~x.al.on THEN x
              ELSE LET n == IF x.al.inh # 0 /\ Used(x) > x.cap THEN Least(x.al.inh, Used(x)) ELSE 0
                   IN IF n = 0 /\ x.al.inh = 0 /\ Holds(x) THEN x ELSE Inherit(x, n)
-\* hold_import_limits, and hold_limits_for_queued_replay
+\* hold_import_limits, and hold_limits_for_queued_replay. From here on the end
+\* of the hold has every kept route evaluated here, if the store can: `stay`
+\* excuses no stop then.
 Hold(x) == IF \/ x.act # "stop" \/ x.al.exp \/ (Holds(x) /\ Fault = "first-hold")
               \/ (Fault = "switch-hold" /\ Shape.acts[3 - x.pol] = "block") THEN x
-           ELSE [x EXCEPT !.al = [NewAl(@) EXCEPT !.held = Most(@, x.cap + Used(x))]]
+           ELSE [x EXCEPT !.al = [NewAl(@) EXCEPT !.held = Most(@, x.cap + Used(x))],
+                          !.stay = IF CoversData(x) THEN {} ELSE @]
 HoldQueued(x) == IF Pending(x) THEN Hold(x) ELSE x
 \* hold_limits_for_replay and judge_again. `jud` names the data that the routes
 \* of a family were judged with, or will be: those in use ("now") or older ones.
@@ -397,13 +407,14 @@ Unjudged(x) == {f \in Families : /\ x.jud[f] # "now" \/ f \in x.wait
                                  /\ Held(x, f) # {}}
 Waits(x) == CoversData(x) /\ (Unjudged(x) # {} \/ (~Holds(x) /\ Pending(x)))
 Told(x, fams, data) == IF ~Limit THEN x
-    ELSE [x EXCEPT !.wait = @ \ fams,
+    ELSE [x EXCEPT !.wait = @ \ fams, !.unrun = @ \ fams,
                    !.jud = [f \in Families |-> IF f \in fams THEN data ELSE @[f]]]
+\* accepted_routes_can_close
+CanClose(x, f) == Limit /\ x.act = "stop" /\ (Shape.agg \/ f = 1 \/ Shape.paths < 9)
 \* evaluate_with_tables_in_use: if a limit can close the session, the kept
 \* routes are evaluated with the newest data once the peer is asked for them,
 \* and when the end of a refresh makes the store complete.
-Unseen(x, f) == /\ Limit /\ x.act = "stop" /\ x.jud[f] # "now" /\ CoversData(x)
-               /\ (Shape.agg \/ f = 1 \/ Shape.paths < 9)
+Unseen(x, f) == CanClose(x, f) /\ x.jud[f] # "now" /\ CoversData(x)
 InUse(x, f) == IF Unseen(x, f) THEN HoldQueued(Told(Walk(x, f), {f}, "now")) ELSE x
 HoldForReplay(x) ==
     LET fams == Unjudged(x)
@@ -464,9 +475,21 @@ Final(x) ==
 \* waited for a peer, which may not answer, or not say that it did.
 Unfinished(x) == Work(x) \/ (/\ Fault = "peer-open" /\ All(x) /\ x.has
                              /\ \E f \in Families : ~Paid(x.debt[f]))
+\* evaluate_left_to_peer: a family is in `unrun` (`left` in the code) when the
+\* peer was asked for a change that its kept routes did not go through here.
+\* The four older defects at a request need its absence too: it would make up for
+\* them at the end of the replay.
+EvaluateLeft(x) ==
+    LET fams == {f \in x.unrun : CanClose(x, f)}
+        one == IF 1 \in fams THEN Walk(x, 1) ELSE x
+        both == IF 2 \in fams THEN Walk(one, 2) ELSE one
+    IN IF fams = {} \/ ~CoversData(x)
+          \/ Fault \in {"stay-left", "capped-left", "capped-data", "capped-switch", "paths-only"} THEN x
+       ELSE HoldQueued(Told(both, fams, "now"))
 \* settle_import_replay and settle_import_allowance, before each turn.
-SettleReplay(x) ==
-    IF ~Holds(x) \/ Unfinished(x) THEN x
+SettleReplay(o) ==
+    LET x == IF ~Holds(o) \/ Unfinished(o) THEN o ELSE EvaluateLeft(o)
+    IN IF ~Holds(x) \/ Unfinished(x) THEN x
     ELSE LET y == [x EXCEPT !.late = @ /\ x.act = "stop",
                             !.al = [@ EXCEPT !.held = -1, !.exp = FALSE,
                                              !.inh = IF Owed(x) THEN @ ELSE 0]]
@@ -493,12 +516,12 @@ Settle(x) ==
 Unjudge(x) == IF Limit THEN [x EXCEPT !.wait = Families] ELSE x
 \* If the peer is asked during a replay that holds the limits, or a path is over
 \* the path limit, the kept routes are evaluated here as well.
-Recap(x, f) == HoldQueued(
-    IF /\ Limit /\ x.act = "stop" /\ Fault # "capped-left"
-       /\ (Fault = "capped-data" => x.mgr.op # "data")
-       /\ (Fault = "capped-switch" => Holds(x))
-       /\ \/ \E k \in Out(x, "cap") : Fams[k] = f
-          \/ Holds(x) /\ Fault # "paths-only" THEN Walk(x, f) ELSE x)
+Recaps(x, f) == /\ CanClose(x, f) /\ Fault # "capped-left"
+                /\ (Fault = "capped-data" => x.mgr.op # "data")
+                /\ (Fault = "capped-switch" => Holds(x))
+                /\ \/ \E k \in Out(x, "cap") : Fams[k] = f
+                   \/ Holds(x) /\ Fault # "paths-only"
+Recap(x, f) == HoldQueued(IF Recaps(x, f) THEN Walk(x, f) ELSE x)
 
 \* walk_capped, when the limits changed from those of `old`
 RECURSIVE Widened(_, _, _)
@@ -674,8 +697,8 @@ Down(x, keep) ==
           !.rib = [k \in Keys |-> IF kept /\ y.rib[k].m # "gone"
                                   THEN [y.rib[k] EXCEPT !.m = "gr"] ELSE Gone],
           !.debt = [f \in Families |-> "no"], !.told = {}, !.stay = {},
-          !.blocked = FALSE, !.al = NoAl, !.jud = [f \in Families |-> "now"], !.wait = {}, !.rec = {}, !.late = FALSE,
-          !.age = 0, !.chg = FALSE, !.walked = 1, !.base = 0]
+          !.blocked = FALSE, !.al = NoAl, !.jud = [f \in Families |-> "now"], !.wait = {}, !.unrun = {},
+          !.rec = {}, !.late = FALSE, !.age = 0, !.chg = FALSE, !.walked = 1, !.base = 0]
 
 Use(x, b) == [x EXCEPT !.left[b] = IF @ < 0 THEN @ ELSE @ - 1]
 Can(b) == s.left[b] # 0
@@ -790,7 +813,7 @@ Tell(x, fly) ==
         z == IF Fault = "early-table" \/ (here /\ fly.full) THEN told
              ELSE IF ~here THEN Unjudge(y)
              ELSE IF Fault = "stale-table" \/ data = "old" THEN y
-             ELSE [told EXCEPT !.wait = y.wait]
+             ELSE [told EXCEPT !.wait = y.wait, !.unrun = y.unrun]
     IN IF here THEN HoldQueued(Enqueue(z, [fams |-> fly.fams, full |-> fly.full]))
        ELSE [z EXCEPT !.mgr = Manage("data", 0)]
 Request ==
@@ -808,7 +831,9 @@ Request ==
                   THEN Told(asked, {f}, "now")
                   ELSE IF Unseen(x, f) THEN InUse(Ask(x, {f}), f)
                   ELSE IF Fault = "keep-dataset" /\ x.mgr.op = "data" THEN asked
-                  ELSE [asked EXCEPT !.wait = @ \ {f}]
+                  ELSE [asked EXCEPT !.wait = @ \ {f},
+                          !.unrun = IF ~Limit \/ Held(x, f) = {} \/ Recaps(x, f) THEN @ \ {f}
+                                   ELSE @ \cup {f}]
            walk == [Walk(told, f) EXCEPT !.chg = Limit,
                           !.debt[f] = IF Paid(@) THEN @ ELSE IF Held(x, f) = {} THEN "no" ELSE "local"]
            \* A family without routes is done at once, maybe as the last one owed:
@@ -901,8 +926,8 @@ Table(adj) ==
      swin |-> {}, win |-> {}, walk |-> [f \in Families |-> NoWalk],
      scan |-> NoScan, pend |-> <<>>, off |-> {}, lost |-> FALSE,
      sweep |-> FALSE, walked |-> 1, held |-> <<>>, debt |-> [f \in Families |-> "no"],
-     blocked |-> FALSE, al |-> NoAl, jud |-> [f \in Families |-> "now"], wait |-> {}, rec |-> {}, late |-> FALSE, age |-> 0,
-     chg |-> FALSE, base |-> 0, stop |-> None, told |-> {}, stay |-> {}, fly |-> NoFly,
+     blocked |-> FALSE, al |-> NoAl, jud |-> [f \in Families |-> "now"], wait |-> {}, unrun |-> {},
+     rec |-> {}, late |-> FALSE, age |-> 0, chg |-> FALSE, base |-> 0, stop |-> None, told |-> {}, stay |-> {}, fly |-> NoFly,
      mgr |-> Idle, due |-> Quiet, left |-> Shape.budget]
 Init == \E adj \in [Keys -> {None} \cup Shape.routes] :
     LET x == Table(adj)
