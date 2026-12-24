@@ -617,7 +617,12 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
     );
     assert!(riders[0].markers == 0 && riders[0].table.len() < ROWS);
 
+    riders[1].read();
+    assert!((1..ROWS).contains(&riders[1].rows.len()));
+    riders[1].rows.clear();
     run(&mut manager, &mut riders, &[], complete);
+    assert_eq!(riders[1].rows.len(), ROWS);
+    assert!(riders[1].rows.is_sorted(), "laggard lost prefix order");
     for rider in &riders {
         assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);
     }
@@ -628,6 +633,61 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
         &[("initial_replay", "cohort_lag", 1.0)],
     );
     assert_eq!(manager.cohort_scan_riders(), Vec::new());
+}
+
+// Hold every writer after one page, then rewind each one. The shared
+// discovery is over: each private pass owes exactly one visit per live
+// prefix and one sweep of that writer's admission proof.
+#[test]
+fn private_rewind_work_per_live_row_is_flat_from_8_to_32_clients() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+
+    let expected = table_from(SOURCE, ROWS);
+    for count in [8, 32] {
+        let mut published = published();
+        let manager = &mut published.manager;
+        let mut riders: Vec<_> = (1..=count).map(|n| Rider::join(manager, n, 1)).collect();
+        let parked: Vec<_> = (1..=count).collect();
+        run(manager, &mut riders, &parked, |_, riders| {
+            riders.iter().all(|rider| !rider.rx.is_empty())
+        });
+        for rider in &mut riders {
+            rider.read();
+            assert!((1..ROWS).contains(&rider.rows.len()));
+            rider.rows.clear();
+            assert!(manager.recover_initial_member_replay(
+                receiver(rider.n),
+                PacedFallbackCause::ChangeOutsideScan,
+            ));
+        }
+        let visits = || work("initial_member_replay_visits");
+        let units = || work("initial_member_replay_units");
+        let start = (visits(), units(), buckets());
+        let mut peak = 0;
+        for _ in 0..100_000 {
+            let before = (visits(), units());
+            turn(manager);
+            peak = peak.max(visits() - before.0).max(units() - before.1);
+            for rider in &mut riders {
+                rider.read();
+            }
+            if complete(manager, &riders) {
+                break;
+            }
+        }
+        assert!(complete(manager, &riders));
+        let live = usize::from(count) * ROWS;
+        let total = (visits() - start.0, units() - start.1);
+        eprintln!("clients={count} rows={live} visits/units={total:?} peak={peak}");
+        assert_eq!(total, (2 * live, 2 * live));
+        assert_eq!(buckets(), start.2);
+        assert!(peak <= REGISTRATION_PAGE_SIZE);
+        for rider in riders {
+            assert_eq!(rider.rows.len(), ROWS);
+            assert!(rider.rows.is_sorted());
+            assert_eq!(rider.table, expected, "rider {}", rider.n);
+        }
+    }
 }
 
 // One rider starts the proof walk before the others register. More than

@@ -31,6 +31,7 @@ const CLIENTS: u8 = 6;
 const PEERS: u8 = 8;
 const LOCAL: u8 = 0;
 const KEYS: usize = 14 * 16;
+const CONTROL_ASN: u32 = 64_999;
 const BOTH: [Family; 2] = [V4, V6];
 
 fn address(n: u8) -> Ipv4Addr {
@@ -295,6 +296,8 @@ struct Shape {
     threshold: usize,
     build: usize,
     page: usize,
+    /// Clients act on route-server control communities, and some rows have them.
+    control: bool,
     /// Route-server control communities, OTC, a client that cannot carry some
     /// routes, and policies that deny some.
     blackholes: bool,
@@ -468,6 +471,13 @@ fn registration(
         }
     }
     let mut messages = vec![context];
+    if shape.control {
+        messages.push(RibUpdate::SetPeerRsControl {
+            peer: id(n),
+            session_id,
+            rs_control_asn: Some(CONTROL_ASN),
+        });
+    }
     if shape.rs && n != 4 {
         messages.push(RibUpdate::SetPeerRsControl {
             peer: id(n),
@@ -513,6 +523,11 @@ type Wanted = (u8, Vec<Family>, Option<PolicyChain>);
 
 /// The tables of `clients` in a new manager that never held anything.
 fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
+    let (_, clients) = reference_manager(input, shape, clients);
+    clients.iter().map(Client::table).collect()
+}
+
+fn reference_manager(input: &Input, shape: Shape, clients: &[Wanted]) -> (RibManager, Vec<Client>) {
     let page = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = new_manager(rx, shape);
@@ -549,18 +564,30 @@ fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
         }
     }
     TEST_PAGE_ROWS.set(page);
-    out.into_iter()
-        .map(|mut client| {
-            client.read("reference");
-            client.table()
-        })
-        .collect()
+    for client in &mut out {
+        client.read("reference");
+    }
+    (manager, out)
 }
 
 impl World {
     /// `record_limit` caps one client's record of sent routes, in bytes.
     /// `controls` adds what the last five fields of [`Shape`] say.
     fn new(seed: u64, record_limit: Option<usize>, controls: bool) -> Self {
+        Self::shaped(seed, record_limit, |shape, _| {
+            shape.blackholes = controls;
+            shape.rs = controls && seed.is_multiple_of(3) && !shape.reflector;
+            shape.otc = controls && seed % 5 == 1 && !shape.reflector;
+            shape.reject = controls && seed % 7 == 2;
+            shape.deny = controls && seed % 4 != 3;
+        })
+    }
+
+    fn shaped(
+        seed: u64,
+        record_limit: Option<usize>,
+        adjust: impl FnOnce(&mut Shape, &mut dyn FnMut(usize) -> usize),
+    ) -> Self {
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
         let mut pick = |bound: usize| {
             rng = rng
@@ -576,7 +603,7 @@ impl World {
             Kind::PerClientBest,
             Kind::Reflected,
         ];
-        let shape = Shape {
+        let mut shape = Shape {
             kinds: [Kind::Plain, kinds[pick(6)], kinds[pick(6)]],
             reflector: pick(4) == 0,
             local: pick(4) == 0,
@@ -586,17 +613,14 @@ impl World {
             threshold: [1, 1, 40][pick(3)],
             build: [1, 1, 60, usize::MAX][pick(4)],
             page: 2 + pick(16),
-            blackholes: controls,
-            rs: controls && seed.is_multiple_of(3),
-            otc: controls && seed % 5 == 1,
-            reject: controls && seed % 7 == 2,
-            deny: controls && seed % 4 != 3,
+            control: false,
+            blackholes: false,
+            rs: false,
+            otc: false,
+            reject: false,
+            deny: false,
         };
-        let shape = Shape {
-            rs: shape.rs && !shape.reflector,
-            otc: shape.otc && !shape.reflector,
-            ..shape
-        };
+        adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);
         let waiters: Vec<_> = (1..=PEERS)
             .filter(|n| !roster(*n).is_empty())
@@ -803,12 +827,25 @@ impl World {
         set_peer(&mut row, id(n));
         let pref = 50 + 10 * u32::try_from(self.next(12)).unwrap();
         let tag = 0x0001_0000 + u32::try_from(self.next(4)).unwrap();
-        row.attributes = AttrSet::new(vec![
+        let mut attributes = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath { segments: vec![] }),
             PathAttribute::LocalPref(pref),
             PathAttribute::Communities(vec![tag]),
-        ]);
+        ];
+        if self.shape.control && self.next(2) == 0 {
+            // Withhold the row from every client or one, or none.
+            let to = [0, 1 + self.next(CLIENTS.into())][self.next(2)];
+            let to = if to == 0 {
+                0
+            } else {
+                64_600 + u32::try_from(to).unwrap()
+            };
+            attributes.push(PathAttribute::LargeCommunities(vec![
+                rustbgpd_wire::LargeCommunity::new(CONTROL_ASN, 0, to),
+            ]));
+        }
+        row.attributes = AttrSet::new(attributes);
         if n == LOCAL {
             row.origin_type = crate::route::RouteOrigin::Local;
             if self.shape.blackholes && self.next(4) != 0 {
@@ -1796,6 +1833,298 @@ async fn a_policy_move_in_a_hold_stays_shared() {
         }
         world.finish().await;
         world.compare();
+    }
+}
+
+impl World {
+    /// Connect a client and leave its first table waiting.
+    async fn start_first_table(&mut self, n: u8) {
+        self.clock += 1;
+        self.sessions += 1;
+        let policy = (self.next(2) == 0).then(|| community_chain(0x0002_0000));
+        let policy = policy.filter(|_| self.shape.kind(n) == Kind::Plain);
+        let (out, rx) = mpsc::channel([1, 2, 64, 64][self.next(4)]);
+        let mut client = Client::new(n, self.sessions, rx, &BOTH);
+        client.policy.clone_from(&policy);
+        client.joined = self.clock;
+        self.session_up(n, &BOTH, false);
+        self.settle_holds();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            client.quiet_rows[slot] = hold.holds_rows();
+            client.quiet_marker[slot] = hold.holds_marker();
+            client.waited[slot] = hold.holds_marker();
+        }
+        self.clients.push(client);
+        for message in registration(n, self.sessions, out, self.shape, &BOTH, policy, true) {
+            self.send(message).await;
+        }
+        for family in BOTH {
+            self.end_of_rib(n, family).await;
+        }
+    }
+
+    /// One family is out, the other is held, and clients connect. The hold
+    /// ends while their first tables are still going out in pages, and rows of
+    /// both families keep changing before, between and behind those pages.
+    async fn release_beside_first_tables(&mut self) {
+        let held = self.next(2);
+        self.context = format!("{} held {held}", self.context);
+        for n in [7, 8] {
+            self.join(n).await;
+            self.end_of_rib(n, BOTH[1 - held]).await;
+        }
+        for _ in 0..6 {
+            for n in [7, 8] {
+                self.announce(n, 60).await;
+            }
+        }
+        // The groups' tables are there before the clients that matter.
+        for n in [5, 6] {
+            let policy = (n == 6).then(|| community_chain(0x0002_0000));
+            let policy = policy.filter(|_| self.shape.kind(n) == Kind::Plain);
+            self.connect(n, &BOTH, policy).await;
+        }
+        for n in [1, 2, 3, 4] {
+            self.start_first_table(n).await;
+        }
+        for n in [1, 2, 3, 4] {
+            let count = [0, 3, 30][self.next(3)];
+            self.announce(n, count).await;
+        }
+        for _ in 0..self.next(20) {
+            self.poll().await;
+        }
+        // Without a failback the hold ends here. With one its rows go out, a
+        // second one stops the release, and later its rows go out again.
+        let again = self.next(3) == 0;
+        if again {
+            self.end_of_rib(8, BOTH[held]).await;
+            self.failback(7).await;
+        } else {
+            for n in [7, 8] {
+                self.end_of_rib(n, BOTH[held]).await;
+            }
+        }
+        let busy = 1 + self.next(8);
+        for step in 0..60 {
+            if again && step == 2 {
+                self.failback(8).await;
+            } else if again && step == 20 {
+                for n in [7, 8] {
+                    self.end_refresh(n, BOTH[held]).await;
+                }
+            }
+            for _ in 0..=self.next(6) {
+                self.poll().await;
+            }
+            if self.next(8) >= busy {
+                continue;
+            }
+            let n = 7 + u8::try_from(self.next(2)).unwrap();
+            let client = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            match self.next(16) {
+                0..=6 => {
+                    let count = [1, 1, 2, 20][self.next(4)];
+                    self.announce(n, count).await;
+                }
+                7..=9 => {
+                    let count = [1, 1, 3, 20][self.next(4)];
+                    self.withdraw(n, count).await;
+                }
+                10 => self.announce(client, 10).await,
+                11 => self.withdraw(client, 1).await,
+                12 => {
+                    if let Some(client) = self.clients.iter_mut().find(|c| c.n == client) {
+                        client.parked ^= true;
+                        client.was_parked = true;
+                    }
+                }
+                13 if self.next(2) == 0 => {
+                    let (reply, _) = oneshot::channel();
+                    self.send(RibUpdate::RefreshPeerOutbound {
+                        peer: id(client),
+                        reply,
+                        done: None,
+                    })
+                    .await;
+                }
+                14 if self.next(3) == 0 && !self.shape.kinds.contains(&Kind::PerClientBest) => {
+                    self.reload(Some(client)).await;
+                }
+                15 if !again && self.next(3) == 0 => {
+                    self.leave(n, false).await;
+                    self.join(n).await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_releases_beside_a_first_table_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 60) {
+        let limit = [None, None, None, Some(4_000)][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, limit, |shape, pick| {
+            shape.kinds = match pick(3) {
+                0 => [Kind::Plain; 3],
+                1 => [Kind::PerClientBest; 3],
+                _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
+            };
+            shape.control = pick(3) == 0;
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = [1, usize::MAX][pick(2)];
+            shape.page = 2 + pick(6);
+        });
+        world.release_beside_first_tables().await;
+        world.finish().await;
+        world.compare();
+    }
+}
+
+impl World {
+    /// The denied routes the manager keeps for each client, too.
+    async fn compare_denials(&mut self) {
+        self.tx = mpsc::channel(1).0;
+        let manager = tokio::time::timeout(Duration::from_secs(9), &mut self.actor).await;
+        let manager = manager.expect("the actor ends with its input");
+        let clients: Vec<_> = self
+            .clients
+            .iter()
+            .map(|client| (client.n, client.families.clone(), client.policy.clone()))
+            .collect();
+        let (expected, _) = reference_manager(&self.input, self.shape, &clients);
+        for (n, ..) in clients {
+            assert_eq!(
+                retained_policy_rejection_keys(&manager, id(n)),
+                retained_policy_rejection_keys(&expected, id(n)),
+                "{}: denied routes of client {n}",
+                self.context
+            );
+        }
+    }
+
+    /// `count` neighboring prefixes of `n`'s table, the lowest ones half the
+    /// time: those the next pages start with.
+    async fn withdraw_run(&mut self, n: u8, count: usize) {
+        self.clock += 1;
+        let held: Vec<_> = self.input.entry(n).or_default().keys().copied().collect();
+        let at = [0, self.next(held.len().max(1))][self.next(2)];
+        let gone: Vec<_> = held.into_iter().skip(at).take(count).collect();
+        for key in &gone {
+            self.input.get_mut(&n).unwrap().remove(key);
+            self.touched.insert(key.0, self.clock);
+        }
+        let session = self.session(n).unwrap();
+        self.send(routes(n, session, vec![], gone)).await;
+    }
+
+    /// Clients whose whole table goes out again, or whose first one starts
+    /// again, while rows come, change and go on both sides of the pages.
+    async fn resend_beside_churn(&mut self) {
+        for n in [7, 8] {
+            self.join(n).await;
+            for family in BOTH {
+                self.end_of_rib(n, family).await;
+            }
+        }
+        for n in [7, 8] {
+            let count = [5, 20, 60][self.next(3)];
+            self.announce(n, count).await;
+        }
+        let deny = self.next(3);
+        for n in 1..=CLIENTS {
+            self.clock += 1;
+            self.sessions += 1;
+            // A per-client-best table with a policy does not go out in pages.
+            let policy = (self.shape.kind(n) == Kind::Plain).then(|| {
+                let mut policy = community_chain(0x0002_0000).policies[0].policy.clone();
+                if deny != 0 {
+                    let mut entry = policy.entries[0].clone();
+                    entry.action = rustbgpd_policy::PolicyAction::Deny;
+                    entry.match_local_pref_le = Some([0, 60, 110][deny]);
+                    policy.entries.insert(0, entry);
+                }
+                PolicyChain::new(vec![policy])
+            });
+            let (out, rx) = mpsc::channel([1, 2, 64][self.next(3)]);
+            let families = [&BOTH[..], &BOTH[..], &BOTH[..1]][self.next(3)];
+            let mut client = Client::new(n, self.sessions, rx, families);
+            client.policy.clone_from(&policy);
+            client.joined = self.clock;
+            self.session_up(n, families, false);
+            self.settle_holds();
+            self.clients.push(client);
+            for message in registration(n, self.sessions, out, self.shape, families, policy, true) {
+                self.send(message).await;
+            }
+            for family in BOTH {
+                self.end_of_rib(n, family).await;
+            }
+        }
+        for step in 0..80 {
+            for _ in 0..self.next(6) {
+                self.poll().await;
+            }
+            let n = 7 + u8::try_from(self.next(2)).unwrap();
+            let client = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            match self.next(12) {
+                0..=2 => {
+                    let count = [1, 3, 30, 60][self.next(4)];
+                    self.announce(n, count).await;
+                }
+                3..=5 => {
+                    let count = [1, 4, 12, 40][self.next(4)];
+                    self.withdraw_run(n, count).await;
+                }
+                6 => self.announce(client, 6).await,
+                7 => self.withdraw_run(client, 2).await,
+                8 => {
+                    let client = &mut self.clients[usize::from(client - 1)];
+                    client.parked ^= true;
+                    client.was_parked = true;
+                }
+                9 if self.shape.limits && step % 3 == 0 => {
+                    let limit = [None, Some(20), Some(200)][self.next(3)];
+                    self.limit(BTreeMap::from([(client, [limit; 2])])).await;
+                }
+                _ => {
+                    let (reply, _) = oneshot::channel();
+                    self.send(RibUpdate::RefreshPeerOutbound {
+                        peer: id(client),
+                        reply,
+                        done: None,
+                    })
+                    .await;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_resends_beside_churn_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 60) {
+        let limit = [None, None, Some(1_000), Some(4_000)][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, limit, |shape, pick| {
+            shape.kinds = match pick(3) {
+                0 => [Kind::Plain; 3],
+                1 => [Kind::PerClientBest; 3],
+                _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
+            };
+            shape.control = pick(3) == 0;
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = [1, usize::MAX][pick(2)];
+            shape.page = 2 + pick(5);
+        });
+        world.resend_beside_churn().await;
+        world.finish().await;
+        world.compare();
+        world.compare_denials().await;
     }
 }
 

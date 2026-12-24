@@ -232,8 +232,9 @@ impl RibManager {
         // may have been cut before the change and lack a key the table gained.
         let preparing = matches!(replay.phase, Phase::PrepareProof);
         let ahead = preparing && !matches!(self.ride(peer), Some((_, Some(_), _)));
-        // A pending rewind revisits every key.
-        if ahead || replay.rewind {
+        let rescan = ahead || replay.rewind;
+        let mut released = replay.released;
+        if rescan && released.is_none() {
             return Ok(());
         }
         let gid = replay.gid;
@@ -266,7 +267,25 @@ impl RibManager {
                         .chain(stage.rs_priors.iter().map(|(prefix, _)| *prefix))
                         .filter(|_| rs_control),
                 );
+            // Even a pending rewind must notice a replacement at a key
+            // already filled by the release. Its proof records no attributes.
             for prefix in keys {
+                if released
+                    .is_some_and(|afi| super::super::helpers::prefix_family(&prefix).0 == afi)
+                {
+                    self.initial_member_replays
+                        .members
+                        .get_mut(&peer)
+                        .expect("active replay")
+                        .released = None;
+                    released = None;
+                }
+                if rescan {
+                    if released.is_none() {
+                        break;
+                    }
+                    continue;
+                }
                 if !self.record_replay_scan_change(peer, prefix) {
                     return Err(PacedFallbackCause::ScanRepairLimit);
                 }
