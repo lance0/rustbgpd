@@ -976,6 +976,11 @@ impl InMemoryDataplane {
                 "injected unanswered SELF check for {mac}"
             )));
         }
+        if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
+            return Err(DataplaneError::LinkNotFound {
+                name: format!("VXLAN target for VNI {vni}"),
+            });
+        }
         let observed = state.kernel.find_fdb_in_vlan(vni, mac, vlan).cloned();
         let action = plan_self_leg(vni, mac, observed.as_ref(), expected, desired)?;
         if matches!(action, SelfLegAction::Create(_)) {
