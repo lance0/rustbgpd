@@ -4,6 +4,8 @@
 # enough to share that stronger trigger instead of recreating path filters.
 # The markdown-pinned-tests lane runs the Rust tests that read a changed
 # Markdown file, and compiles nothing when a change touches none of them.
+# The embedding lane also warns about formal models that describe a function
+# changed by the pull request; formal-models.yml runs the models once a week.
 name: Public docs contract
 
 on:
@@ -107,6 +109,17 @@ jobs:
         run: |
           python3 -m unittest -v scripts/test_check_embedding_crate_map.py
           python3 scripts/check_embedding_crate_map.py
+      - name: Test the scripts for the formal models
+        if: matrix.contract == 'embedding'
+        run: python3 -m unittest -v scripts/test_check_model_functions.py scripts/test_run_formal_models.py
+      # Changed functions are warnings and never fail the job; an error does.
+      # HEAD is the merge of the pull request into its base, so its first parent
+      # leaves out what was already different on main.
+      - name: Warn if a formal model describes a function that changed
+        if: matrix.contract == 'embedding' && github.event_name == 'pull_request'
+        run: |
+          git rev-parse --verify --quiet HEAD^2
+          python3 scripts/check-model-functions.py --warn --since HEAD^1
       - name: Check emitted metrics have a shipped consumer
         if: matrix.contract == 'public'
         run: |

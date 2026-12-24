@@ -26,7 +26,7 @@ run_tlc() {
     mkdir "$work/$2"
     sed "$3" "formal/reload/$1.cfg" >"$work/$2/$1.cfg"
     sed "$4" "formal/reload/$1.tla" >"$work/$2/$1.tla"
-    (cd "$work/$2" && timeout --foreground 300s java -Djava.io.tmpdir="$work/$2" -Xmx768m -XX:+UseParallelGC \
+    (cd "$work/$2" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$2" -Xmx768m -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -coverage 60 -config "$1.cfg" "$1") \
         >"$work/$2/log" 2>&1
 }
