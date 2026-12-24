@@ -40,6 +40,8 @@ enum Job {
     Restart,
     /// End-of-RIB of session 2, which sent half the rows again.
     EndOfRib,
+    /// The LLST of session 1 in the replay of session 3.
+    Expiry,
 }
 
 const AT_END_OF_RIB: [Event; 19] = [
@@ -278,33 +280,34 @@ impl Side {
         }
     }
 
-    /// An event of the source's session 2.
+    /// An event of the source's session that replays.
     async fn returned_source(&mut self, event: Event, long_lived: bool) {
+        let id = self.replaying;
         match event {
             Event::SourceDown => {
                 self.send(RibUpdate::PeerDown {
                     peer: peer_v4(SOURCE),
-                    session_id: 2,
+                    session_id: id,
                 })
                 .await;
                 self.wires.remove(&SOURCE);
             }
             Event::SourceEndsAgain { returns } => {
-                self.send(ended(SOURCE, 2, long_lived, returns)).await;
+                self.send(ended(SOURCE, id, long_lived, returns)).await;
                 self.wires.remove(&SOURCE);
                 if returns {
-                    self.returns(3, long_lived).await;
+                    self.returns(id + 1, long_lived).await;
                 }
             }
             Event::SourceReplaced => {
-                let mut session = Session::new(SOURCE, 3, long_lived, Receives::Winner);
-                session.replaces = Some(2);
+                let mut session = Session::new(SOURCE, id + 1, long_lived, Receives::Winner);
+                session.replaces = Some(id);
                 self.up(session).await;
             }
             Event::SourceUpdates => {
                 // Two missing rows come late, and two that came back go.
                 let routes = source_rows().into_iter().skip(1).step_by(50).collect();
-                let mut update = received(SOURCE, 2, routes);
+                let mut update = received(SOURCE, id, routes);
                 let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
                     unreachable!()
                 };
@@ -314,15 +317,15 @@ impl Side {
             Event::SourceRefreshes => {
                 self.send(RibUpdate::RouteRefreshRequest {
                     peer: peer_v4(SOURCE),
-                    session_id: 2,
+                    session_id: id,
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
                     queued: Arc::default(),
                 })
                 .await;
             }
-            Event::SecondEndOfRib => self.end_of_rib(2, Afi::Ipv4).await,
-            Event::OtherFamilyEndsOfRib => self.end_of_rib(2, Afi::Ipv6).await,
+            Event::SecondEndOfRib => self.end_of_rib(id, Afi::Ipv4).await,
+            Event::OtherFamilyEndsOfRib => self.end_of_rib(id, Afi::Ipv6).await,
             other => unreachable!("{other:?}"),
         }
     }
@@ -373,6 +376,41 @@ async fn check(
             side.outcome().await;
             before = PAGE_TURNS.get()[0];
             side.end_of_rib(2, Afi::Ipv4).await;
+        }
+        if job == Job::Expiry {
+            // Session 2 sends half and drops with a restart time, session 3
+            // sends a quarter. Then the time of session 1 is over.
+            side.half_returns(2, long_lived).await;
+            tokio::time::sleep(settled).await;
+            let mut end = ended(SOURCE, 2, true, false);
+            if let RibUpdate::PeerGracefulRestart {
+                restart_time,
+                gr_families,
+                ..
+            } = &mut end
+            {
+                *restart_time = 60;
+                *gr_families = ipv4_sendable();
+            }
+            side.send(end).await;
+            side.wires.remove(&SOURCE);
+            side.up(Session::new(SOURCE, 3, long_lived, Receives::Winner))
+                .await;
+            let routes = source_rows().into_iter().step_by(4).collect();
+            side.send(received(SOURCE, 3, routes)).await;
+            tokio::time::sleep(settled).await;
+            side.outcome().await;
+            side.replaying = 3;
+            before = PAGE_TURNS.get()[0];
+            tokio::time::advance(Duration::from_secs(10)).await;
+            if matches!(entry, Entry::Paged(_)) {
+                let mut spins = 0;
+                while PAGE_TURNS.get()[0] == before {
+                    tokio::task::yield_now().await;
+                    spins += 1;
+                    assert!(spins < 10_000, "no page");
+                }
+            }
         }
         for _ in 0..turns {
             tokio::task::yield_now().await;
@@ -437,6 +475,18 @@ async fn every_event_between_end_of_rib_pages_ends_like_the_full_sweep() {
             }
         }
         assert_eq!(met, 18, "{event:?} always leaves pages behind it");
+    }
+}
+
+/// The LLST of session 1 ends in the replay of session 3.
+#[tokio::test(start_paused = true)]
+async fn every_event_between_expiry_pages_ends_like_the_full_sweep() {
+    let ranks = [Receives::Winner, Receives::AddPath, Receives::ClientBest];
+    for (event, ranks) in AT_END_OF_RIB.into_iter().zip(ranks.into_iter().cycle()) {
+        for turns in [0, 4] {
+            let met = check(Job::Expiry, event, true, ranks, turns, None).await;
+            assert!(met, "{event:?} leaves pages behind it");
+        }
     }
 }
 

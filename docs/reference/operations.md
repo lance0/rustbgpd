@@ -2773,7 +2773,8 @@ page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
-`ineligible_shape` when they synchronously remove routes. Cleanup of an empty
+`ineligible_shape` when they synchronously remove routes, with the exceptions
+below. Cleanup of an empty
 peer adds zero.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
@@ -2796,7 +2797,8 @@ adds zero. An outbound prefix limit does not refuse these pages either, with
 the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
 after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
-cannot use them.
+cannot use them. The same holds when a long-lived stale time ends while the
+neighbor replays such a table.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both

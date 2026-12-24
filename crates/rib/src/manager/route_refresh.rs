@@ -303,7 +303,8 @@ impl RibManager {
                     self.stamp_received_write(peer);
                     let family = (afi, safi);
                     let gr = is_gr_peer;
-                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr });
+                    let expiry = false;
+                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr, expiry });
                     return;
                 };
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
@@ -641,10 +642,15 @@ impl RibManager {
         }
     }
 
-    /// The last page of a paged End-of-RIB has reached every receiver.
+    /// The last page of a paged End-of-RIB, or of an LLST that ran out before
+    /// it, has reached every receiver.
     pub(super) fn finish_paged_end_of_rib(&mut self, peer: PeerId, sweep: EndOfRibSweep) {
         self.finish_paged_retention(peer);
-        self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        if sweep.expiry {
+            self.finish_llgr_expiry(peer, false);
+        } else {
+            self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        }
     }
 
     /// Lift the RFC 5291 §6 initial-advertisement gate for one family and

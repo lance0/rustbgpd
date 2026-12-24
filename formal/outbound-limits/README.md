@@ -102,10 +102,12 @@ A row is a prefix: the model has no attributes, paths or second family. The
 client reads an admitted message at once. A page holds one prefix. A client that
 left its group and caught up stays readable and stays out; the
 [owed withdrawal model](../owed-withdrawals/README.md) covers private tables and
-moves between groups. Left out are selection deferral, a pending ORF, sessions
-that come up between the check and the commit of an edit, and the undo of an
-edit, which is an edit in the other direction. The model checks the client's
-prefixes, not duplicate messages.
+moves between groups. The paged first table of a client that never joins a
+group is left out: `rewind_blocked_table` starts it over when a limit that
+withheld a prefix is raised or removed. Also left out are selection deferral, a
+pending ORF, sessions that come up between the check and the commit of an edit,
+and the undo of an edit, which is an edit in the other direction. The model
+checks the client's prefixes, not duplicate messages.
 
 ## What this model assumes about others
 

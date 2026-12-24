@@ -973,3 +973,73 @@ async fn a_restored_admin_down_ends_the_countdown_of_a_late_trial_session() {
         }
     }
 }
+
+/// One undo restores a port's `admin_down`, which an operator then overrides,
+/// and brings back a deleted link-local neighbor whose interface is missing
+/// (`gone`) or present (`lo`). Both countdowns stay.
+#[tokio::test(start_paused = true)]
+async fn one_undo_keeps_both_countdowns() {
+    for interface in ["lo", "rbgp-missing"] {
+        let config = |more: &str, neighbor: bool| {
+            let limits = "max_prefixes = 1\nmax_prefix_restart_seconds = 60\n";
+            let port = port_stanza("swp1", &format!("{limits}{more}"));
+            let scoped = format!(
+                "\n[[neighbors]]\naddress = \"fe80::5\"\ninterface = \"{interface}\"\n\
+                 remote_asn = 65005\n{limits}"
+            );
+            config_with(&(port + if neighbor { &scoped } else { "" }))
+        };
+        let old = config("admin_down = true\n", true);
+        let mut h = harness(&[], &[("swp1", 7, true)]);
+        h.reload(old.clone()).await;
+        h.bind("swp1", Some(endpoint(2, 7))).await;
+        let port = swp1_key(2);
+        let scoped = PeerKey::new("fe80::5".parse().unwrap(), Some(interface.to_owned()));
+        let mut neighbor = make_config(scoped.address, 65005);
+        neighbor.interface = Some(interface.to_owned());
+        neighbor.scope_id = (interface == "lo").then_some(1);
+        neighbor.max_prefixes = Some(1);
+        neighbor.max_prefix_restart_seconds = Some(60);
+        let mut started = neighbor.clone();
+        started.restore_admin_enabled = Some(true);
+        h.mgr.add_peer(started, false).await.unwrap();
+        let stop = |h: &Harness, peer: &PeerKey| SessionNotification::MaxPrefixExceeded {
+            session_id: h.session(peer),
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: peer.address,
+            count: 2,
+            bound: 1,
+            family: None,
+            received: false,
+            path_limit: false,
+        };
+        let notice = stop(&h, &scoped);
+        h.mgr.handle_session_notification(notice).await;
+        assert!(h.mgr.max_prefix_latches[&scoped].deadline.is_some());
+
+        let trial = begin(&mut h, config("hold_time = 45\n", false)).await;
+        let prior = h.mgr.delete_peer(scoped.clone(), false).await.unwrap();
+        h.mgr.note_trial_deletion(&prior);
+        assert!(!h.mgr.peers.contains_key(&scoped));
+
+        let staged = h.mgr.stage_transaction_config(old, FullRestore).await;
+        staged.unwrap();
+        let restored = h.mgr.with_trial_deletion(neighbor);
+        h.mgr.add_peer(restored, false).await.unwrap();
+        commit_stage(&mut h).await;
+        assert!(!h.mgr.peers[&port].enabled, "{interface}");
+        h.mgr.enable_peer(port.clone()).await.unwrap();
+        let notice = stop(&h, &port);
+        h.mgr.handle_session_notification(notice).await;
+        let _ = Box::pin(h.mgr.finish_limit_trial(trial, true)).await;
+        for peer in [&port, &scoped] {
+            let latch = &h.mgr.max_prefix_latches[peer];
+            assert!(latch.deadline.is_some(), "{interface}: {peer:?}");
+        }
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        h.mgr.handle_due_max_prefix_restarts().await;
+        for peer in [&port, &scoped] {
+            assert!(h.mgr.peers[peer].enabled, "{interface}: {peer:?}");
+        }
+    }
+}

@@ -3111,22 +3111,31 @@ enum Client {
     PerClientBest,
     /// Also negotiates IPv6, which stays held throughout.
     HeldSibling,
+    AddPath,
+    AddPathHeldSibling,
 }
 
 /// Startup release to `groups` clients that each have their own export
 /// policy, plus one writer that stops reading. A summary read is always
 /// queued. Returns the reads answered before the last batch, the most actor
 /// turns any read waited and the turns of the whole release.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one release with every kind of client"
+)]
 async fn summary_reads_during_release(
     batches: u32,
     groups: u8,
     client: Client,
 ) -> (usize, usize, usize) {
     let routes = batches * 1_024;
+    let add_path = matches!(client, Client::AddPath | Client::AddPathHeldSibling);
     let (tx, rx) = mpsc::channel(16);
     let (summary_tx, summary_rx) = mpsc::channel(1);
     let families = match client {
-        Client::HeldSibling => vec![FAMILY, (Afi::Ipv6, Safi::Unicast)],
+        Client::HeldSibling | Client::AddPathHeldSibling => {
+            vec![FAMILY, (Afi::Ipv6, Safi::Unicast)]
+        }
         _ => vec![FAMILY],
     };
     // One source for each family; only the IPv4 one sends End-of-RIB.
@@ -3152,6 +3161,7 @@ async fn summary_reads_during_release(
                 sendable_families,
                 export_policy,
                 per_client_best,
+                add_path_send_families,
                 ..
             } = &mut registration
             else {
@@ -3159,10 +3169,13 @@ async fn summary_reads_during_release(
             };
             sendable_families.clone_from(&families);
             *per_client_best = matches!(client, Client::PerClientBest);
+            if add_path {
+                *add_path_send_families = add_path_limits([FAMILY], 2);
+            }
             // Each denied row also proves that the count leaves refusals out.
             *export_policy = Some(deny_prefixes_chain(&[table[usize::from(n)].prefix]));
             manager.handle_update(registration);
-            assert!(manager.grouped_member_of(peer).is_some());
+            assert_eq!(manager.grouped_member_of(peer).is_none(), add_path);
             (peer, reads, rows, BTreeSet::new())
         })
         .collect();
@@ -3186,7 +3199,8 @@ async fn summary_reads_during_release(
             })
             .unwrap();
         let mut turns = 0;
-        let snapshots = loop {
+        let (snapshots, before) = loop {
+            let before: Vec<_> = clients.iter().map(|client| client.3.len()).collect();
             assert!(actor.as_mut().poll(&mut cx).is_pending());
             // Rows beside a held family arrive on resync ticks.
             tokio::time::advance(Duration::from_millis(1)).await;
@@ -3198,14 +3212,24 @@ async fn summary_reads_during_release(
                 }
             }
             if let Ok(answer) = answer.try_recv() {
-                break answer.snapshots;
+                break (answer.snapshots, before);
             }
         };
         longest = longest.max(turns);
         total += turns;
-        for (row, (peer, reads, _, held)) in snapshots.iter().zip(&clients) {
+        for ((row, (peer, reads, _, held)), before) in snapshots.iter().zip(&clients).zip(&before) {
             assert_eq!(row.peer, *peer);
-            if *reads {
+            if *reads && add_path {
+                // An ungrouped client gets rows later in the same poll that
+                // answers the read.
+                assert!(
+                    (*before..=held.len()).contains(&row.advertised_count),
+                    "{client:?} {peer}: {} of {before}..={}",
+                    row.advertised_count,
+                    held.len()
+                );
+                assert!(!row.outbound_resync.advertised_count_pending);
+            } else if *reads {
                 assert_eq!(
                     row.advertised_count,
                     held.len(),
@@ -3221,6 +3245,16 @@ async fn summary_reads_during_release(
             return (during, longest, total);
         }
         during += usize::from(snapshots[0].advertised_count > 0);
+    }
+}
+
+/// A client with a table of its own is sent several batches in one poll, so
+/// only its counts are checked, not how soon they come.
+#[tokio::test(start_paused = true)]
+async fn add_path_clients_count_what_they_were_sent_between_release_batches() {
+    for client in [Client::AddPath, Client::AddPathHeldSibling] {
+        let (during, ..) = summary_reads_during_release(9, 4, client).await;
+        assert!(during >= 8, "{client:?}: {during}");
     }
 }
 
