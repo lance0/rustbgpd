@@ -415,6 +415,20 @@ resolved.
 
 ## Resolved
 
+- **A client could keep a withdrawn route after a planned restart (fixed after
+  v0.90.0).** In v0.90.0 this can happen to a client with both IPv4 and IPv6
+  that connects while one family still waits for End-of-RIB. The daemon must
+  run out of space to record what it sent to the client while the client's
+  first table is still going out, and a neighbor of the waiting family must
+  connect again at that moment. The daemon-wide limit of 512 MiB is reached
+  with about 70 such clients and 400,000 routes. A route withdrawn while the
+  table was going out can then stay at the client until its session resets.
+  On v0.90.0, if
+  `bgp_update_group_recovery_fallback_total{cause="daemon_limit"}` or
+  `{cause="peer_limit"}` rose during the restart, compare a client's table with
+  `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
+  client that has more routes. Versions before v0.90.0 are not affected.
+
 - **A new client could receive routes from before a dataset refresh
   (fixed in v0.89.0).** From v0.85.0 through v0.88.0, this
   could happen when a dataset changed after the RIB finished a shared

@@ -2601,7 +2601,10 @@ During a restart hold, if a client's sent-route record cannot grow after an
 export policy change, an update that needs more space waits as a unit, including
 any withdrawals in it. The wait can last for the remaining selection window
 (`gr_restart_time`, 120 seconds by default), then the paged sweep of the old
-routes, subject to writer availability. Look for
+routes, subject to writer availability. The same applies to a client whose
+paged first table stopped for lack of space and which still has more than 1,024
+routes to withdraw in the held family; its withdrawals in the other family go
+out at once. Look for
 `bgp_update_group_recovery_fallback_total` by cause and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
 
@@ -2681,7 +2684,9 @@ withdraw routes the new policy denies. A new RTBH host route that needs
 space in the record, or an RTBH withdrawal in the same update as an
 announcement that needs space, can wait until the hold ends and the RIB
 finishes sweeping the old routes. A standalone withdrawal needs no extra
-space. Check `bgp_update_group_recovery_fallback_total` and
+space. The same wait can apply if a paged first table stopped for lack of space
+and more than 1,024 routes of the held family still have to be withdrawn. Check
+`bgp_update_group_recovery_fallback_total` and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 
 If a peer reconnects outside an update group during deferral and then joins
