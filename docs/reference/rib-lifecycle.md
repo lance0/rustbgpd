@@ -750,9 +750,9 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   starts over. The repair does not repeat the refresh. If the pages fill
   a limit set again during the join, the client stays at that limit without
   another resend after End-of-RIB. Once the scan has finished, a raise or
-  removal can still require a one-turn replay. For an up-to-date Add-Path
-  session without an outbound route filter, that replay skips unchanged
-  paths whether End-of-RIB is pending or already sent.
+  removal can still require a one-turn replay. For a family sent with
+  Add-Path on an up-to-date session without an outbound route filter, that
+  replay skips unchanged paths whether End-of-RIB is pending or already sent.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends
