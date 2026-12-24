@@ -4,7 +4,7 @@ Run `just check-aspa` from the repository root to check the proofs about [ASPA p
 
 Use [elan](https://github.com/leanprover/elan), Bash, GNU coreutils, awk and the workspace Rust toolchain. `lean-toolchain` pins Lean 4.36.0, which elan downloads once. The project uses only the core library. Set `ASPA_SEED` to a number to replay another set of cases.
 
-## Model
+## Where the rules come from
 
 The spec is written from the text of [draft-ietf-sidrops-aspa-verification-34](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-34), not from the Rust code:
 
@@ -17,7 +17,7 @@ The spec is written from the text of [draft-ietf-sidrops-aspa-verification-34](h
 | 5.5, 5.6 steps 4 to 6 | `verifyRamps`: Invalid if the maximum ramps are shorter than the path together, Unknown if the minimum ramps are, otherwise Valid. The down-ramps are 0 for an upstream path |
 | 5.5, 5.6 | `Relation.direction`: downstream for a route from a provider, upstream for all others |
 
-Two things are rustbgpd's and not the draft's. `invalidHop` is the pair of ASes that rustbgpd reports for an Invalid path. A session without a configured BGP Role uses the upstream procedure and checks the neighbor AS.
+Two things are not in the draft. They are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#validation-procedures-draft-ietf-sidrops-aspa-verification-34). `invalidHop` is the pair of ASes that rustbgpd reports for an Invalid path. A session without a configured BGP Role uses the upstream procedure and checks the neighbor AS.
 
 ## Proofs
 

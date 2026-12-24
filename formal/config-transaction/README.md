@@ -50,6 +50,18 @@ The recipe then removes one rule at a time and checks only the named invariant. 
 
 The daemon has broken five of these rules in the past: `set-on-file` and `prior-is-file` (an edit that waited for a restart was lost from the file), `unread-edit`, `own-copy` and `sync-before-tidy`. The last one was found with this model. `prior-is-file` still catches accidental loss of a valid waiting edit; the three fallback rules separate the intended fallback to running from that loss.
 
+## Where the rules come from
+
+No RFC defines these rules. Every source here is our own documentation, for both models.
+
+| Rule | Source |
+|---|---|
+| `Agrees`, `Allowed`, `Refused`, `Undoable` | [ADR-0076](../../docs/adr/0076-config-transaction-model.md) and its amendments |
+| `Starts`, `Kept` | ADR-0076 and [ADR-0121](../../docs/adr/0121-config-history-external-policy-provenance.md#10-commit-confirm-uses-the-same-immutable-provenance). ADR-0076 compares the undo at a start with RFC 6241 §8.4, where a lost session cancels a confirmed commit |
+| An unknown outcome gets no answer, and the process exits | The [settlement contract](../../docs/how-to/settlement-watchdog.md) |
+| `UndoWorks`, `Restored`, `Explained` | [Commit-confirm](../../docs/reference/operations.md#config-diff-dry-run-reload), and the paragraph on a missing interface under [neighbors](../../docs/reference/configuration.md#neighbors) |
+| `TablesServed` | [FIB tables](../../docs/reference/configuration.md#fib_tables) |
+
 ## Action map
 
 TLC checks the model, not the Rust code. This table is a mapping made by hand from reading the code, and nothing checks it. Review it when these functions change. Functions without a file are in `src/config_transaction_control.rs`.
@@ -102,8 +114,6 @@ The state is finite, so this model has no limit on edits, transactions or restar
 | `start-checks-sources`: a start that ends the window compares the files with the journal | `Restored` |
 
 The daemon has broken `prior-keeps-policy`, `fib-remembers-start`, `confirmed-checks-sources` and both interface rules in the past.
-
-The rules come from [commit-confirm](../../docs/reference/operations.md#config-diff-dry-run-reload), [FIB tables](../../docs/reference/configuration.md#fib_tables), and the paragraph on a missing interface under [neighbors](../../docs/reference/configuration.md#neighbors).
 
 | Model action | Implementation |
 |---|---|

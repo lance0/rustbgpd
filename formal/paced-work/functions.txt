@@ -1,4 +1,4 @@
-reviewed: 170d6f29ec5b1e39
+reviewed: 876aacc1e35e0486
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for c93df2f5f37bdd45
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -9,7 +9,7 @@ crates/rib/src/manager/first_group_build.rs RibManager::authoritative_registrati
 crates/rib/src/manager/first_group_build.rs RibManager::first_group_outrun aa1add7a2bb29e01
 crates/rib/src/manager/first_group_build.rs RibManager::pcb_burst_due 93844c2f64b3be02
 crates/rib/src/manager/first_group_build.rs RibManager::commit_authoritative_reload 2e33e7f52753b526
-crates/rib/src/manager/first_group_build.rs RibManager::retire_reload_build 4f98078467c5c36b
+crates/rib/src/manager/first_group_build.rs RibManager::retire_reload_build b09aa0aef73aab17
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::advance cc23b1b0551274c6
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::finish_turn ba54a22bd2a4e96c
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::install_outbound_limit 5d47a8cf78a64eae
@@ -26,3 +26,7 @@ crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::take_orde
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::push c0c2126ee7aebe03
 crates/rib/src/manager/source_departure.rs SourceDeparture::classify 625ac45338000ce4
 crates/rib/src/manager/source_departure.rs RibManager::poll_source_departure_unit 89667d2bc577a619
+crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::walked 618603b0403aeb26
+crates/rib/src/manager/update_groups/reload_comparison.rs RibManager::reload_comparison_settled 2838f48dd290dbad
+crates/rib/src/manager/denial_records.rs RibManager::queue_denial_records 4e731ebb4dabc734
+crates/rib/src/manager/denial_records.rs RibManager::next_denied_prefixes 0a1a355ff2be31fe

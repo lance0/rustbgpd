@@ -4,7 +4,9 @@
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::manager::helpers::prefix_family;
-use crate::manager::tests::update_groups::community_chain;
+use crate::manager::tests::update_groups::{
+    batch_replacements, community_chain, finish_paced_replacements,
+};
 
 type Family = (Afi, Safi);
 const LIVE: usize = 96;
@@ -721,6 +723,44 @@ async fn a_client_with_two_slots_ends_while_a_row_keeps_changing() {
     t.rows.extend(t.released);
     drop(taken);
     finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A reload built in pages moves the client before and during the rescan. The
+/// released rows went out under the old policy, so the client gets them again:
+/// in pages, or in one resync when the release sent more than a page of them.
+#[tokio::test(start_paused = true)]
+async fn a_paged_reload_repeats_the_released_rows() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    for (turns, rows) in [(0, 16), (3, 16), (0, 32), (3, 32)] {
+        TEST_PAGE_ROWS.set(16);
+        let mut t = filled(turns, plain, |_, _| {});
+        assert_eq!(t.client.released, HELD, "{turns} {rows}");
+        TEST_PAGE_ROWS.set(rows);
+        t.client.tag = 0xfde8_0100;
+        let policy = community_chain(t.client.tag);
+        t.m.first_group_build_min_routes = 1;
+        let (reply, mut response) = oneshot::channel();
+        let peers = [peer_v4(Ipv4Addr::new(192, 0, 2, 5)), t.client.peer];
+        t.m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&peers, &policy),
+            reply,
+        });
+        assert!(t.m.first_group_build.is_some(), "{turns} {rows}");
+        while t.m.first_group_build.is_some() {
+            t.m.advance_first_group_build();
+        }
+        let pending = response.try_recv().unwrap().unwrap();
+        assert_eq!(pending, [t.client.peer], "{turns} {rows}");
+        finish_paced_replacements(&mut t.m, pending, &policy);
+        assert!(
+            t.m.is_initial_member_replay(t.client.peer),
+            "{turns} {rows}"
+        );
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+        assert_eq!(t.client.released, 2 * HELD, "{turns} {rows}");
+    }
     TEST_PAGE_ROWS.set(page);
 }
 

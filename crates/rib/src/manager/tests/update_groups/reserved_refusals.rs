@@ -459,7 +459,7 @@ fn denied_refusal_waits_for_the_full_members_withdrawal() {
 }
 
 #[test]
-fn denied_ipv6_refusal_work_follows_denials_not_table_size() {
+fn denied_ipv6_refusal_work_follows_refusals_not_table_size() {
     for k in [8, 32] {
         for n in [1, 128] {
             let (_tx, rx) = mpsc::channel(1);
