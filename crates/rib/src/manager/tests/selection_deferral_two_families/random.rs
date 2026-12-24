@@ -358,6 +358,16 @@ impl Wake for Flag {
     }
 }
 
+/// What a history has besides the usual changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extra {
+    Nothing,
+    /// Injected routes that change all the time.
+    Injected,
+    /// Some policies deny routes.
+    Denials,
+}
+
 struct World {
     actor: Pin<Box<dyn Future<Output = RibManager>>>,
     tx: mpsc::Sender<RibUpdate>,
@@ -383,14 +393,12 @@ struct World {
     context: String,
     seen: Seen,
     trace: bool,
-    injected: bool,
+    extra: Extra,
     /// The routes that we injected so far, and those before each client left.
     ours: BTreeSet<Prefix>,
     kept: BTreeMap<u8, BTreeSet<Prefix>>,
     /// Turns without a message after which nothing more is expected.
     quiet: usize,
-    /// Some policies deny routes.
-    denying: bool,
 }
 
 impl Drop for World {
@@ -691,11 +699,10 @@ impl World {
             context: format!("seed={seed} {shape:?}"),
             seen: Seen::default(),
             trace: setting("HOLD_TRACE", 0) != 0,
-            injected: false,
+            extra: Extra::Nothing,
             ours: BTreeSet::new(),
             kept: BTreeMap::new(),
             quiet: 400,
-            denying: false,
         }
     }
 
@@ -806,7 +813,10 @@ impl World {
             // The table of the live family brings the other one's injected
             // routes that the hold lets pass. No route is from before the hold,
             // and no control community or OTC keeps one from a client.
-            if self.injected && self.seen.restarted_holds == 0 && !self.shape.blackholes {
+            if self.extra == Extra::Injected
+                && self.seen.restarted_holds == 0
+                && !self.shape.blackholes
+            {
                 for (&(prefix, _), row) in self.input.get(&LOCAL).into_iter().flatten() {
                     let hold = &self.holds[slot_of(&prefix)];
                     let family = BOTH[slot_of(&prefix)];
@@ -900,7 +910,8 @@ impl World {
         row.attributes = AttrSet::new(attributes);
         if n == LOCAL {
             row.origin_type = crate::route::RouteOrigin::Local;
-            if (self.shape.blackholes && self.next(4) != 0) || (self.injected && self.next(2) == 0)
+            if (self.shape.blackholes && self.next(4) != 0)
+                || (self.extra == Extra::Injected && self.next(2) == 0)
             {
                 let tags = vec![tag, rustbgpd_wire::COMMUNITY_BLACKHOLE];
                 let mut attributes = row.attributes.to_vec();
@@ -1233,7 +1244,7 @@ impl World {
             tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
         };
         let policy = policy.map(|chain| {
-            if self.denying {
+            if self.extra == Extra::Denials {
                 self.deny_some(chain)
             } else {
                 chain
@@ -1434,7 +1445,6 @@ impl World {
 
     /// One family goes live, the other one waits with only injected routes.
     async fn start_injected(&mut self) {
-        self.injected = true;
         let before = self.next(3);
         for _ in 0..before {
             self.local().await;
@@ -1458,7 +1468,7 @@ impl World {
     }
 
     async fn step(&mut self) {
-        if self.injected && self.next(4) == 0 {
+        if self.extra == Extra::Injected && self.next(4) == 0 {
             self.local().await;
         }
         let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
@@ -1705,8 +1715,8 @@ const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
 async fn random_holds_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
     match setting("HOLD_SEEDS", 0) {
-        0 => run((0..60).chain(FOUND), None, false, false).await,
-        count => run(first..first + count, None, false, false).await,
+        0 => run((0..60).chain(FOUND), None, false, Extra::Nothing).await,
+        count => run(first..first + count, None, false, Extra::Nothing).await,
     };
 }
 
@@ -1715,7 +1725,13 @@ async fn random_holds_match_a_new_manager() {
 #[tokio::test(start_paused = true)]
 async fn random_holds_with_injected_routes() {
     let first = setting("HOLD_FIRST", 0);
-    let seen = run(first..first + setting("HOLD_SEEDS", 60), None, false, true).await;
+    let seen = run(
+        first..first + setting("HOLD_SEEDS", 60),
+        None,
+        false,
+        Extra::Injected,
+    )
+    .await;
     assert!(seen.joins_beside_injected > 0 && seen.injected_rows > 0);
 }
 
@@ -1724,7 +1740,13 @@ async fn random_holds_with_injected_routes() {
 #[tokio::test(start_paused = true)]
 async fn random_holds_with_injected_routes_and_controls() {
     let first = setting("HOLD_FIRST", 0);
-    let seen = run(first..first + setting("HOLD_SEEDS", 60), None, true, true).await;
+    let seen = run(
+        first..first + setting("HOLD_SEEDS", 60),
+        None,
+        true,
+        Extra::Injected,
+    )
+    .await;
     assert!(seen.joins_beside_injected > 0);
 }
 
@@ -1736,7 +1758,7 @@ async fn random_holds_with_little_record_room() {
     let first = setting("HOLD_FIRST", 0);
     let limit = usize::try_from(setting("HOLD_LIMIT", 3_000)).unwrap();
     let seeds = first..first + setting("HOLD_SEEDS", 20);
-    run(seeds.chain(LITTLE_ROOM), Some(limit), false, false).await;
+    run(seeds.chain(LITTLE_ROOM), Some(limit), false, Extra::Nothing).await;
 }
 
 /// The same with policies that deny routes. A client can still owe records of
@@ -1744,12 +1766,11 @@ async fn random_holds_with_little_record_room() {
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
-    run_with(
+    run(
         first..first + setting("HOLD_SEEDS", 40),
         None,
         false,
-        false,
-        true,
+        Extra::Denials,
     )
     .await;
 }
@@ -1762,24 +1783,14 @@ async fn random_holds_with_route_controls() {
     let first = setting("HOLD_FIRST", 0);
     let limit = usize::try_from(setting("HOLD_LIMIT", 0)).unwrap();
     let seeds = first..first + setting("HOLD_SEEDS", 60);
-    run(seeds, (limit > 0).then_some(limit), true, false).await;
+    run(seeds, (limit > 0).then_some(limit), true, Extra::Nothing).await;
 }
 
 async fn run(
     seeds: impl Iterator<Item = u64>,
     record_limit: Option<usize>,
     controls: bool,
-    injected: bool,
-) -> Seen {
-    run_with(seeds, record_limit, controls, injected, false).await
-}
-
-async fn run_with(
-    seeds: impl Iterator<Item = u64>,
-    record_limit: Option<usize>,
-    controls: bool,
-    injected: bool,
-    denying: bool,
+    extra: Extra,
 ) -> Seen {
     let steps = setting("HOLD_STEPS", 160);
     let work = |name: &str| {
@@ -1801,9 +1812,9 @@ async fn run_with(
     for seed in seeds {
         count += 1;
         let mut world = World::new(seed, record_limit, controls);
-        world.denying = denying;
+        world.extra = extra;
         // Some routes arrive before the first hold, some clients inside it.
-        if injected {
+        if extra == Extra::Injected {
             world.start_injected().await;
         } else {
             world.start().await;
@@ -1814,7 +1825,7 @@ async fn run_with(
         world.finish().await;
         world.compare();
         world.fallbacks(&mut causes);
-        if !denying {
+        if extra != Extra::Denials {
             world.empty().await;
         }
         let seen = std::mem::take(&mut world.seen);
@@ -1831,7 +1842,7 @@ async fn run_with(
         all.rows += seen.rows;
         all.received += seen.received;
         all.undone += seen.undone;
-        if denying {
+        if extra == Extra::Denials {
             all.denials += world.compare_denials().await;
         }
     }
@@ -1841,7 +1852,7 @@ async fn run_with(
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
-    if denying {
+    if extra == Extra::Denials {
         assert!(all.denials > 0 && did[3].1 > 0);
     }
     all
