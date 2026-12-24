@@ -3443,7 +3443,10 @@ impl PeerManager {
                 let result = if self.local_revalidation() {
                     self.revalidate_import_validation_dependents(delta).await
                 } else {
-                    self.soft_reset_import_validation_dependents(delta).await
+                    self.soft_reset_import_validation_dependents(policy::validation_dependency(
+                        &delta,
+                    ))
+                    .await
                 };
                 let _ = reply.send(result);
             }

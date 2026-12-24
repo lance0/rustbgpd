@@ -1,7 +1,7 @@
 ### Fixed
 
-- With `retain_pre_policy` and `max_prefix_action = "shutdown"`, and without
-  `[rpki] local_revalidation`, a neighbor over its prefix limit no longer gets
-  extra routes in for a short time after an RPKI or ASPA change. This happened
-  once per change if the change was answered by a route refresh because the
-  session could not use the routes it keeps.
+- With `retain_pre_policy` and `max_prefix_action = "shutdown"`, a neighbor over
+  its prefix limit no longer gets extra routes in for a short time long after an
+  RPKI or ASPA change. This could happen once per change that a route refresh
+  answered. If a limit can close the session, it now evaluates the routes it
+  keeps as soon as it asks the neighbor for them.

@@ -1964,9 +1964,7 @@ async fn an_operator_refresh_takes_over_policy_replay_only_when_it_begins() {
         f.install(deny(&[v4(ONE)])).await.unwrap();
         f.replay(V4).await.unwrap();
         f.replay(V6).await.unwrap();
-        f.session
-            .answer_route_refresh(V4.0, V4.1, false, None)
-            .unwrap();
+        f.session.answer_route_refresh(V4.0, V4.1, false).unwrap();
         assert_eq!(f.next_refresh_request().await, Some(V4.0));
         assert!(owed(&f.session));
         if begin {
@@ -3380,15 +3378,8 @@ impl World {
     }
 
     /// What the peer manager does for a change the session does not answer
-    /// itself. The run loop may take turns between two requests. They name a
-    /// `table` the session was not told of.
-    async fn replay_all(
-        &mut self,
-        data: bool,
-        table: Option<&ValidationDelta>,
-        med: u32,
-        context: &str,
-    ) {
+    /// itself. The run loop may take turns between two requests.
+    async fn replay_all(&mut self, data: bool, med: u32, context: &str) {
         for (family, name) in self.negotiated().into_iter().enumerate() {
             self.meanwhile(med, context).await;
             if !self.up() {
@@ -3407,7 +3398,7 @@ impl World {
                             .validation_retention
                             .as_ref()
                             .is_some_and(|store| store.gap(name.0).is_none()));
-            let answer = self.f.replay_for(name, table.cloned()).await;
+            let answer = self.f.replay(name).await;
             if covered {
                 answer.unwrap();
             } else {
@@ -3521,7 +3512,7 @@ impl World {
         if tables == 1 {
             deltas = self.use_new_tables();
         }
-        self.replay_all(false, None, step, context).await;
+        self.replay_all(false, step, context).await;
         self.untold = false;
         self.tell(deltas, step, context).await;
     }
@@ -3625,8 +3616,7 @@ impl World {
                     "{context}: nobody can re-evaluate {delta:?}"
                 );
                 self.told = self.f.validation.borrow().clone();
-                let table = self.restarted.then_some(&delta);
-                self.replay_all(true, table, med, context).await;
+                self.replay_all(true, med, context).await;
             }
         }
         self.told = self.f.validation.borrow().clone();
@@ -4596,8 +4586,7 @@ async fn a_table_the_peer_was_only_asked_about_does_not_let_a_leak_in() {
         if local_revalidation {
             f.session.revalidate_import(&delta);
         }
-        let only = (!local_revalidation).then_some(delta);
-        f.replay_for(V4, only).await.unwrap();
+        f.replay(V4).await.unwrap();
         f.announce(ONE).await;
         if !restarted {
             f.session.end_refresh_accounting(V4.0, V4.1);
@@ -4612,25 +4601,6 @@ async fn a_table_the_peer_was_only_asked_about_does_not_let_a_leak_in() {
         }
     }
     assert_eq!(leaked, [], "(local_revalidation, restarted)");
-}
-
-/// The request is for one table, and a newer one is in use already. The first
-/// route is Invalid now, but has yet to be evaluated with it.
-#[tokio::test]
-async fn a_request_for_a_table_does_not_stand_for_a_newer_one() {
-    for restarted in [false, true] {
-        let mut f = at_one_prefix(false, restarted).await;
-        let asked = vrps(covering(&[THREE]));
-        let delta = leading_to(&asked, changed_vrps(covering(&[THREE])));
-        let newer = vrps(covering(&[ONE, THREE]));
-        f.validation.send_replace(newer.clone());
-        f.replay_for(V4, Some(delta)).await.unwrap();
-        f.announce(TWO).await;
-        assert_eq!(f.session.fsm.state(), SessionState::Established);
-        f.drain().await;
-        f.survives(1, "the newer table refuses the first route");
-        assert_eq!(f.retained(TWO), Some(true), "restarted {restarted}");
-    }
 }
 
 /// One route is accepted, and no other fits. The peer is asked for a change of
@@ -4665,4 +4635,199 @@ async fn at_one_prefix(local_revalidation: bool, restarted: bool) -> Fixture {
     f.install(invalid_or([223, 9, 9, 0])).await.unwrap();
     f.replay(V4).await.unwrap();
     f
+}
+
+/// The kept routes went through the newest table when a limit was crossed. Then
+/// the request for the one before comes: the next route over the limit is over
+/// it, and gets no allowance again.
+#[tokio::test]
+async fn a_late_request_does_not_undo_a_finished_evaluation() {
+    for local_revalidation in [false, true] {
+        let mut f = at_one_prefix(local_revalidation, false).await;
+        let older = vrps(covering(&[THREE]));
+        let delta = leading_to(&older, changed_vrps(covering(&[THREE])));
+        f.validation.send_replace(vrps(covering(&[ONE, THREE])));
+        f.announce(TWO).await;
+        f.drain().await;
+        f.survives(1, "the newest table refuses the first route");
+        if local_revalidation {
+            f.session.revalidate_import(&delta);
+        } else {
+            f.replay(V4).await.unwrap();
+        }
+        f.drain().await;
+        f.survives(1, "nothing changed");
+        f.rib_routes();
+        let more = [198, 18, 7, 0];
+        f.announce(more).await;
+        assert_eq!(f.rib_routes().0, [], "local {local_revalidation}: a leak");
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle);
+    }
+}
+
+/// The peer was asked for a table that refuses the first route, and announces
+/// another route before it answers. The session is within its limit.
+#[tokio::test]
+async fn a_route_ahead_of_the_answer_for_a_table_does_not_close_the_session() {
+    for restarted in [false, true] {
+        for policy in [false, true] {
+            let mut f = at_one_prefix(false, restarted).await;
+            let refused = if policy { THREE } else { ONE };
+            let table = vrps(covering(&[refused]));
+            if policy {
+                // Its own request is yet to come.
+                f.install(invalid_or(ONE)).await.unwrap();
+            }
+            f.validation.send_replace(table);
+            f.replay(V4).await.unwrap();
+            f.announce(TWO).await;
+            f.drain().await;
+            f.survives(1, &format!("restarted {restarted}, policy {policy}"));
+            assert_eq!(f.retained(TWO), Some(true));
+        }
+    }
+}
+
+/// The request for a new table never came, and a plain one comes later.
+#[tokio::test]
+async fn a_later_plain_refresh_evaluates_a_table_the_session_was_not_asked_for() {
+    for restarted in [false, true] {
+        let mut f = at_one_prefix(false, restarted).await;
+        f.validation.send_replace(vrps(covering(&[ONE])));
+        f.session.answer_route_refresh(V4.0, V4.1, false).unwrap();
+        assert!(f.session.revalidation_pending(), "restarted {restarted}");
+        f.announce(TWO).await;
+        f.drain().await;
+        f.survives(1, "the new table refuses the first route");
+        assert_eq!(f.retained(TWO), Some(true), "restarted {restarted}");
+    }
+}
+
+/// A full change does not say which table it leads to. The session cannot answer
+/// it, and the refresh that makes the family complete ends after the request.
+/// The first route came before the change and is Invalid now.
+#[tokio::test]
+async fn a_full_change_the_session_cannot_answer_stands_for_no_table() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    f.announce(ONE).await;
+    f.session.set_retain_pre_policy(true);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.announce(ONE).await;
+    f.validation.send_replace(vrps(covering(&[ONE])));
+    let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
+    assert_eq!(answer, ImportRevalidation::Incomplete);
+    f.replay(V4).await.unwrap();
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    f.finish_sweep().await;
+    f.announce(TWO).await;
+    f.drain().await;
+    f.survives(1, "only the second route is accepted");
+    assert_eq!(f.retained(TWO), Some(true));
+}
+
+/// A second table comes while the kept routes are evaluated with the first, and
+/// refuses some that went through already. The session may not hear of it. Each
+/// turn takes one page.
+#[tokio::test]
+async fn a_table_that_changes_during_the_evaluation_has_it_run_again() {
+    let routes = 2 * REPLAY_CHUNK;
+    let evaluated = |f: &Fixture| {
+        let counters = &f.session.config.neighbor_counters;
+        counters.import_policy_routes_permitted() + counters.import_policy_routes_denied()
+    };
+    for asked in [false, true] {
+        for after in [false, true] {
+            let context = format!("asked {asked}, a route after it {after}");
+            let mut f = at_one_prefix(false, false).await;
+            set_limits(&mut f.session, |config| {
+                config.max_prefixes_ipv4 = Some(u32::try_from(routes).unwrap());
+            })
+            .await;
+            for index in 1..routes {
+                let sent = Sent {
+                    med: 1,
+                    origin: 65010,
+                };
+                let message = sent_message(nth(Afi::Ipv4, index), sent, false);
+                f.session.process_update(message).await;
+                f.rib_routes();
+            }
+            f.survives(routes, &context);
+            f.validation.send_replace(vrps(covering(&[THREE])));
+            f.replay(V4).await.unwrap();
+            f.session.advance_retention(true).await;
+            assert!(f.session.revalidation_pending(), "{context}");
+            // A /24 over the first of them: 255 are kept.
+            f.validation
+                .send_replace(vrps(covering(&[[16, 0, 0, 0], THREE])));
+            if asked {
+                f.replay(V4).await.unwrap();
+            }
+            if after {
+                f.drain().await;
+            }
+            f.announce(TWO).await;
+            while f.session.begin_retention_turn().0 {
+                let before = evaluated(&f);
+                f.session.advance_retention(true).await;
+                let page = evaluated(&f) - before;
+                assert!(page <= REPLAY_CHUNK as u64, "{context}: {page} in a turn");
+                f.session.settle_import_replay().await;
+            }
+            f.survives(routes - 255 + 1, &context);
+            assert_eq!(f.retained(TWO), Some(true), "{context}");
+        }
+    }
+}
+
+/// Only a session that a limit can close evaluates what it asks the peer for.
+#[tokio::test]
+async fn a_request_for_a_table_costs_nothing_without_a_limit_that_can_close() {
+    type Change = fn(&mut TransportConfig);
+    let cases: [(&str, bool, Change); 7] = [
+        ("IPv4 limit", true, |_| {}),
+        ("no limit", false, |config| config.max_prefixes_ipv4 = None),
+        ("block", false, |config| {
+            config.max_prefix_action = MaxPrefixAction::Block;
+        }),
+        ("warning", false, |config| {
+            config.max_prefix_action = MaxPrefixAction::Warning;
+        }),
+        ("IPv6 limit", false, |config| {
+            config.max_prefixes_ipv4 = None;
+            config.max_prefixes_ipv6 = Some(1);
+        }),
+        ("aggregate limit", true, |config| {
+            config.max_prefixes_ipv4 = None;
+            config.max_prefixes = Some(1);
+        }),
+        ("path limit without Add-Path", false, |config| {
+            config.max_prefixes_ipv4 = None;
+            config.peer.paths_limit_receive_max = 1;
+        }),
+    ];
+    for (name, evaluates, change) in cases {
+        let mut f = at_one_prefix(false, false).await;
+        change(&mut f.session.config);
+        f.validation.send_replace(vrps(covering(&[THREE])));
+        f.replay(V4).await.unwrap();
+        assert_eq!(f.session.revalidation_pending(), evaluates, "{name}");
+        assert_eq!(f.session.holds_import_limits(), evaluates, "{name}");
+    }
+
+    let mut f = limited(MaxPrefixAction::Shutdown, 1, deny_invalid(true)).await;
+    f.session.config.max_prefixes_ipv4 = None;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    f.announce_path((v4(ONE), 1), 1).await;
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.validation.send_replace(vrps(covering(&[ONE])));
+    f.replay(V4).await.unwrap();
+    assert!(f.session.revalidation_pending(), "path limit");
 }

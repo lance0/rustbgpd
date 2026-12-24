@@ -3638,7 +3638,9 @@ same edit does not help, as refused paths count too.
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
 again, the accepted-prefix limits therefore allow for the routes accepted when
-the change came, on top of the limit. Without a received-prefix limit, paths
+the change came, on top of the limit. In that time a route over the limit can
+get in; if the count is still above the limit at the end, the session closes.
+Without a received-prefix limit, paths
 beyond `add_path.receive_max` wait until then too. More changes in that time
 can raise the allowance, but it ends five minutes after it began at the latest.
 Then the limits apply as configured, and an evaluation that is not done by then
@@ -3653,7 +3655,10 @@ The allowance covers only routes that are evaluated from what the session
 keeps. When the daemon asks the peer for its routes instead, for example because
 a family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
-a session that is close to its limit. If the same change also lowered a limit,
+a session that is close to its limit. An RPKI or ASPA change does not, as long as
+nothing is missing from what the session keeps: it then evaluates that as well,
+if an accepted-prefix limit or `add_path.receive_max` can close it. If the same
+change also lowered a limit,
 the routes already above it have five minutes to go. If some are still above it
 when the peer is done, the session closes at the end of that time, not before.
 The allowance does not wait for a peer that was asked, whether or not it

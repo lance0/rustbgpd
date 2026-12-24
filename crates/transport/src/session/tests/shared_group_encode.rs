@@ -4214,7 +4214,6 @@ async fn shared_group_elected_encoder_answers_route_refresh_before_stream_termin
                     afi: Afi::Ipv4,
                     safi: Safi::Unicast,
                     replay_retained: false,
-                    validation: None,
                     reply,
                 })
                 .unwrap();
@@ -4323,7 +4322,6 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
-            validation: None,
             reply,
         })
         .unwrap();

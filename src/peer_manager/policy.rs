@@ -6340,9 +6340,8 @@ impl PeerManager {
     )]
     pub(super) async fn soft_reset_import_validation_dependents(
         &mut self,
-        delta: rustbgpd_transport::ValidationDelta,
+        dependency: ImportValidationDependency,
     ) -> Result<(), String> {
-        let dependency = validation_dependency(&delta);
         let candidates = self.import_validation_candidates(dependency);
 
         let mut refreshed = 0usize;
@@ -6356,11 +6355,9 @@ impl PeerManager {
         let mut peers = Vec::with_capacity(candidates.len());
         let mut passes = Vec::with_capacity(candidates.len());
         for peer_key in &candidates {
-            let Ok(mut target) = self.soft_reset_target(peer_key) else {
+            let Ok(target) = self.soft_reset_target(peer_key) else {
                 continue;
             };
-            // Only the request tells the session which table its answer is for.
-            target.validation = Some(delta.clone());
             let commands = self.peers[peer_key].handle().commands_sender();
             let peer = peer_key.clone();
             passes.push(async move {

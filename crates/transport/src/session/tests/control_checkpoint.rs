@@ -338,7 +338,6 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
-            validation: None,
             reply,
         })
         .await;
@@ -354,7 +353,6 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv4,
             safi: Safi::Unicast,
             replay_retained: false,
-            validation: None,
             reply,
         })
         .await;
@@ -367,7 +365,6 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
             afi: Afi::Ipv6,
             safi: Safi::Unicast,
             replay_retained: false,
-            validation: None,
             reply,
         })
         .await;
@@ -390,7 +387,6 @@ async fn route_refresh_is_one_priority_frame_and_keeps_errors() {
         afi: Afi::Ipv4,
         safi: Safi::Unicast,
         replay_retained: false,
-        validation: None,
         reply,
     });
     member.serve_deferred_reads();
@@ -736,7 +732,6 @@ async fn a_close_drain_that_encodes_for_its_group_serves_no_later_command() {
                 afi: Afi::Ipv4,
                 safi: Safi::Unicast,
                 replay_retained: false,
-                validation: None,
                 reply,
             })
             .unwrap();

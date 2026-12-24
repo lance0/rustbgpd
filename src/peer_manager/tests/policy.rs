@@ -1,6 +1,5 @@
 use super::*;
 use rustbgpd_rib::PeerId;
-use rustbgpd_transport::ValidationDelta;
 
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 
@@ -1727,17 +1726,12 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
         .unwrap()
         .import_policy = Some(validation_policy_chain(ImportValidationDependency::Rpki));
 
-    mgr.soft_reset_import_validation_dependents(ValidationDelta::Rpki(None))
+    mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki)
         .await
         .unwrap();
 
     assert_eq!(rpki.query_state.load(Ordering::SeqCst), 1);
     assert_eq!(rpki.route_refresh.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        rpki.route_refresh_for_table.load(Ordering::SeqCst),
-        1,
-        "the request is all the session hears of the change"
-    );
     assert_eq!(
         idle_rpki.query_state.load(Ordering::SeqCst),
         1,
@@ -1756,7 +1750,7 @@ async fn validation_cache_refresh_targets_matching_established_import_policies()
         "peers without validation-state import predicates are not queried"
     );
 
-    mgr.soft_reset_import_validation_dependents(ValidationDelta::Aspa(None))
+    mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Aspa)
         .await
         .unwrap();
 
@@ -1793,17 +1787,16 @@ async fn aspa_changes_leave_ibgp_peers_alone() {
     assert_eq!(mgr.local_asn, 65001);
     // An unknown installed chain may read either cache, but still sees only
     // `unknown` for ASPA.
-    for (delta, install_unknown, refreshes) in [
-        (ValidationDelta::Aspa(None), false, 0),
-        (ValidationDelta::Aspa(None), true, 0),
-        (ValidationDelta::Rpki(None), false, 1),
-        (ValidationDelta::Rpki(None), true, 2),
+    for (dependency, install_unknown, refreshes) in [
+        (ImportValidationDependency::Aspa, false, 0),
+        (ImportValidationDependency::Aspa, true, 0),
+        (ImportValidationDependency::Rpki, false, 1),
+        (ImportValidationDependency::Rpki, true, 2),
     ] {
-        let dependency = crate::peer_manager::policy::validation_dependency(&delta);
         let managed = mgr.peers.get_mut(&key(peer)).unwrap();
         managed.import_policy = (!install_unknown).then(|| validation_policy_chain(dependency));
         managed.import_install_unknown = install_unknown;
-        mgr.soft_reset_import_validation_dependents(delta)
+        mgr.soft_reset_import_validation_dependents(dependency)
             .await
             .unwrap();
         assert_eq!(
@@ -1837,7 +1830,7 @@ async fn validation_cache_refresh_times_out_unresponsive_route_refresh() {
 
     let result = tokio::time::timeout(
         PEER_POLICY_UPDATE_TIMEOUT * 3,
-        mgr.soft_reset_import_validation_dependents(ValidationDelta::Rpki(None)),
+        mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki),
     )
     .await
     .expect("outer timeout: cache refresh helper should return after its per-peer timeout");
@@ -1863,7 +1856,7 @@ async fn validation_cache_state_timeout_fails_and_arms_pending_refresh() {
     mgr.peers.get_mut(&key(peer)).unwrap().import_policy =
         Some(validation_policy_chain(ImportValidationDependency::Rpki));
 
-    let refresh = mgr.soft_reset_import_validation_dependents(ValidationDelta::Rpki(None));
+    let refresh = mgr.soft_reset_import_validation_dependents(ImportValidationDependency::Rpki);
     let advance = async {
         tokio::time::advance(PEER_QUERY_TIMEOUT + Duration::from_millis(1)).await;
     };
@@ -3179,7 +3172,7 @@ async fn local_revalidation_refreshes_only_incomplete_sessions() {
         observed.push((revalidate, refresh));
     }
 
-    mgr.revalidate_import_validation_dependents(ValidationDelta::Rpki(None))
+    mgr.revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
         .await
         .unwrap();
 
@@ -3284,7 +3277,7 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
     assert!(mgr.peers[&key(addr)].pending_refresh);
     assert!(refreshed.lock().unwrap().is_empty());
 
-    mgr.revalidate_import_validation_dependents(ValidationDelta::Rpki(None))
+    mgr.revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
         .await
         .unwrap();
 
@@ -3297,7 +3290,7 @@ async fn local_revalidation_refreshes_a_peer_with_an_unfired_policy_refresh() {
     assert_validation_import_refresh_metric(&mgr, "rpki", "fallback_refresh", 1.0);
     assert!(!mgr.peers[&key(addr)].pending_refresh);
 
-    mgr.revalidate_import_validation_dependents(ValidationDelta::Rpki(None))
+    mgr.revalidate_import_validation_dependents(rustbgpd_transport::ValidationDelta::Rpki(None))
         .await
         .unwrap();
 
