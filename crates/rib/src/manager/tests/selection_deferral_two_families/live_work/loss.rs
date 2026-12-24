@@ -65,6 +65,45 @@ async fn the_last_waiters_own_table_is_still_removed_before_release() {
     }
 }
 
+/// Its loss ends the hold in the same turn, even if it only had live routes.
+#[tokio::test(start_paused = true)]
+async fn the_last_waiter_with_live_routes_is_removed_before_release() {
+    let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
+    let mut tables = initial(&mut outputs);
+    let rows = (ROWS..2 * ROWS).map(|n| make_indexed_route(n, V6_WAITER));
+    m.handle_update(update(V6_WAITER, rows.collect()));
+    drain_route_chunks(&mut m);
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(V6_WAITER),
+        session_id: 1,
+        announced: vec![],
+        withdrawn: v6_rows(7).iter().map(|r| (r.prefix, r.path_id)).collect(),
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut m);
+    let metrics = m.metrics.clone();
+    let mut actor = std::pin::pin!(m.run_actor());
+    finish(
+        Event::Leave,
+        tx,
+        actor.as_mut(),
+        &mut outputs,
+        &mut tables,
+        ROWS,
+        None,
+    )
+    .await;
+    assert_paced_fallbacks_where(
+        &metrics,
+        |job| job == "source_departure",
+        &[("source_departure", "selection_release", 1.0)],
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn loss_finishes_before_the_waiting_familys_release() {
     for event in [

@@ -2,8 +2,10 @@
 use super::super::exportability::ReusableExactExportEncoder;
 use super::super::update_groups::community_chain;
 use super::*;
+use crate::manager::distribution::CleanPolicyTransitionAdvance;
 use crate::manager::slice_timing;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
 use std::task::{Context, Waker};
 
 mod loss;
@@ -210,7 +212,9 @@ async fn finish(
             ));
             next = None;
         }
-        if next.is_none() && tables.iter().all(|t| t.markers.contains(&V6)) {
+        // The timer can release the family before a reload commits.
+        let done = |t: &Table| t.markers.contains(&V6) && t.rows == want.rows;
+        if next.is_none() && tables.iter().all(done) {
             break;
         }
         tokio::task::yield_now().await;
@@ -373,33 +377,117 @@ async fn two_attribute_moves_keep_the_live_record_until_release() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn authoritative_build_keeps_the_marker_behind_a_queued_release() {
-    let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
-    let mut tables = initial(&mut outputs);
-    m.first_group_build_min_routes = 1;
-    let (reply, mut response) = oneshot::channel();
-    m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-        replacements: replacements(CLIENTS, TAG),
-        reply,
-    });
-    assert!(m.accepted_reload_build());
-    m.advance_first_group_build();
-    assert!(m.accepted_reload_build());
-    for (t, rx) in tables.iter_mut().zip(&mut outputs) {
-        t.read(rx, true);
-    }
-    let mut actor = std::pin::pin!(m.run_actor());
-    finish(
+async fn authoritative_build_keeps_the_marker_behind_the_release() {
+    for event in [
         Event::End,
-        tx,
-        actor.as_mut(),
-        &mut outputs,
-        &mut tables,
-        ROWS,
-        Some(TAG),
-    )
-    .await;
-    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+        Event::Deadline,
+        Event::Leave,
+        Event::ChangeAgain,
+    ] {
+        let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
+        approach_deadline(&m, event).await;
+        let mut tables = initial(&mut outputs);
+        m.first_group_build_min_routes = 1;
+        let (reply, mut response) = oneshot::channel();
+        m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: replacements(CLIENTS, TAG),
+            reply,
+        });
+        assert!(m.accepted_reload_build());
+        m.advance_first_group_build();
+        assert!(m.accepted_reload_build());
+        for (t, rx) in tables.iter_mut().zip(&mut outputs) {
+            t.read(rx, true);
+        }
+        let mut actor = std::pin::pin!(m.run_actor());
+        finish(
+            event,
+            tx,
+            actor.as_mut(),
+            &mut outputs,
+            &mut tables,
+            ROWS,
+            Some(TAG),
+        )
+        .await;
+        assert_eq!(response.try_recv().unwrap().unwrap(), [], "{event:?}");
+    }
+}
+
+/// Take a policy change through its phases without the actor, with
+/// `before_commit` in front of the last check. Gives the cause of a refusal.
+fn move_directly(
+    m: &mut RibManager,
+    policy: &PolicyChain,
+    before_commit: impl Fn(&mut RibManager),
+) -> Option<PacedFallbackCause> {
+    let mut replacements = replacements(CLIENTS, TAG);
+    for replacement in &mut replacements {
+        replacement.export_policy = Some(policy.clone());
+    }
+    m.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements,
+        reply: oneshot::channel().0,
+    });
+    loop {
+        let pending = m.pending_clean_policy_transition.take().unwrap();
+        if pending.phase_name() == "validate" {
+            before_commit(m);
+        }
+        match m.advance_clean_policy_transition(pending) {
+            CleanPolicyTransitionAdvance::Continue(next) => {
+                m.pending_clean_policy_transition = Some(next);
+            }
+            CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
+                failed.discard_uncommitted_transition(m).unwrap();
+                return Some(cause);
+            }
+            CleanPolicyTransitionAdvance::Committed(_) => return None,
+        }
+    }
+}
+
+/// The actor keeps input back until the commit, but the commit does not rely
+/// on that. A route of the waiting family after the walk refuses the move.
+#[test]
+fn the_commit_checks_the_waiting_family_again() {
+    let (mut m, _tx, mut outputs) = setup(CLIENTS, 32);
+    let mut tables = initial(&mut outputs);
+    let cause = move_directly(&mut m, &community_chain(TAG), |m| {
+        m.handle_update(RibUpdate::InjectRoute {
+            route: v6_blackhole(),
+            reply: oneshot::channel().0,
+        });
+    });
+    assert!(matches!(cause, Some(PacedFallbackCause::SelectionRelease)));
+    let old = fresh(32, None, false);
+    for (t, rx) in tables.iter_mut().zip(&mut outputs) {
+        t.read(rx, false);
+        t.rows.retain(|prefix, _| matches!(prefix, Prefix::V4(_)));
+        assert_eq!((&t.rows, &t.markers[..]), (&old.rows, &[V4][..]));
+    }
+}
+
+/// A shared move does not write to the records of sent routes, so one that
+/// adds or removes routes leaves clients with such a record alone.
+#[test]
+fn a_move_that_denies_a_route_leaves_recorded_clients_alone() {
+    let (mut m, _tx, mut outputs) = recorded_clients();
+    let mut tables = initial(&mut outputs);
+    let mut policy = community_chain(TAG).policies;
+    let mut deny = policy[0].policy.entries[0].clone();
+    deny.action = rustbgpd_policy::PolicyAction::Deny;
+    deny.modifications = rustbgpd_policy::RouteModifications::default();
+    deny.prefix = Some(v4_rows(1)[0].prefix);
+    policy[0].policy.entries.insert(0, deny);
+    let cause = move_directly(&mut m, &PolicyChain::from_named(policy), |_| ());
+    for (i, (t, rx)) in tables.iter_mut().zip(&mut outputs).enumerate() {
+        t.read(rx, true);
+        let peer = peer_v4(client(u8::try_from(i).unwrap()));
+        assert_eq!(m.initial_group_admitted(peer).unwrap().len(), t.rows.len());
+    }
+    assert!(matches!(cause, Some(PacedFallbackCause::IneligibleShape)));
 }
 
 #[tokio::test(start_paused = true)]
