@@ -64,9 +64,10 @@ mapping is manual. The overtake tests live in `tests/inbound_overtake.rs`.
 ## Bounds and exceptions
 
 Two unicast senders, one possible BGP-LS supplier and one stable client.
-Two visible prefixes. Fresh paths beat stale paths; A wins ties except at
-the client when the supplier makes B closer. Five starts cover one path,
-a stale path, competing paths, topology and a selection gate that can arm
+Two visible prefixes. Long-lived stale paths lose to all others; a path kept
+in an ordinary restart keeps its rank. A wins ties except at the client when
+the supplier makes B closer. Six starts cover one path, an ordinary and a
+long-lived stale path, competing paths, topology and a selection gate that can arm
 on A's return. TLC explores up to three arrivals from `Inputs` and four
 six-message orders with arbitrary service between arrivals. They cover
 repeated passes of one head, reconnect, partial replay and stale sweep.

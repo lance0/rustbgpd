@@ -471,6 +471,9 @@ impl LocRib {
             let previous = self.routes.get(&prefix);
             let changed = previous.is_none_or(|(old, _)| {
                 best_path_cmp(old, &new_best) != std::cmp::Ordering::Equal
+                    // A full pass also publishes retention status (BMP and hold release).
+                    || old.is_stale != new_best.is_stale
+                    || old.is_llgr_stale != new_best.is_llgr_stale
                     // Valid and Unknown tie, but export policy can distinguish them.
                     || old.aspa_state != new_best.aspa_state
                     || old.next_hop != new_best.next_hop
@@ -526,18 +529,76 @@ impl LocRib {
         }
     }
 
-    /// Copy a selected route's staleness to its stored winner when nothing
-    /// else about the selection changed. As in [`Self::recompute`], a flag
-    /// that leaves the preference tier alone is not a change.
+    /// Ordinary GR does not change the winner, including among Add-Path
+    /// siblings. Keep the selected copy current without replacing its age.
     pub(crate) fn copy_winner_staleness(&mut self, route: &Route) {
         if let Some((best, _)) = self.routes.get_mut(&route.prefix)
             && best.peer == route.peer
             && best.path_id == route.path_id
-            && stale_rank(best) != stale_rank(route)
         {
             best.is_stale = route.is_stale;
-            best.is_llgr_stale = route.is_llgr_stale;
         }
+    }
+
+    pub(crate) fn copy_flowspec_staleness(&mut self, route: &FlowSpecRoute) {
+        if let Some(best) = self.flowspec_routes.get_mut(&route.selection_key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_vpn_staleness(&mut self, route: &VpnRibRoute) {
+        if let Some((best, _)) = self.vpn_routes.get_mut(&route.nlri.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_labeled_staleness(&mut self, route: &LabeledRibRoute) {
+        if let Some(best) = self.labeled_routes.get_mut(&route.nlri.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_bgpls_staleness(&mut self, route: &BgpLsRibRoute) {
+        if let Some(best) = self.bgpls_routes.get_mut(&route.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_rtc_staleness(&mut self, route: &RtcRibRoute) {
+        if let Some(best) = self.rtc_routes.get_mut(&route.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    /// EVPN event history needs both versions of a changed winner.
+    pub(crate) fn set_evpn_gr(
+        &mut self,
+        key: &EvpnRouteKey,
+        peer: PeerId,
+        stale: bool,
+    ) -> Option<EvpnRibRoute> {
+        let best = self.evpn_routes.get_mut(key)?;
+        if best.peer != peer || best.is_stale == stale || best.is_llgr_stale {
+            return None;
+        }
+        let previous = best.clone();
+        best.is_stale = stale;
+        Some(previous)
     }
 
     pub(crate) fn start_registration_scan(&mut self) {
@@ -1561,38 +1622,27 @@ impl LocRib {
         key: FlowSpecKey,
         candidates: impl Iterator<Item = &'a FlowSpecRoute>,
     ) -> bool {
-        let best = candidates.min_by(|a, b| flowspec_tiebreak(a, b)).cloned();
-        match best {
-            Some(new_best) => {
-                // Same-peer attribute churn must count as change: a FlowSpec
-                // action lives in the extended communities (rate-limit,
-                // redirect, ...), so a peer updating only the action keeps
-                // `peer`/`path_id` identical. Comparing those two alone
-                // would silently swallow the new action. Mirrors the
-                // `recompute_evpn` payload comparison below.
-                let changed = self.flowspec_routes.get(&key).is_none_or(|old| {
-                    old.peer != new_best.peer
-                        || old.path_id != new_best.path_id
-                        || old.is_stale != new_best.is_stale
-                        || old.is_llgr_stale != new_best.is_llgr_stale
-                        || old.peer_router_id != new_best.peer_router_id
-                        || old.attributes != new_best.attributes
-                });
-                if changed {
-                    let (v6, vpn) = (key.afi == Afi::Ipv6, key.rd.is_some());
-                    let added = self.flowspec_routes.insert(key, new_best).is_none();
-                    track(&mut self.second_family.flowspec, v6 && !vpn, added, false);
-                    track(
-                        &mut self.second_family.flowspec_vpn[usize::from(v6)],
-                        vpn,
-                        added,
-                        false,
-                    );
-                }
-                changed
-            }
-            None => self.remove_flowspec(&key),
+        let Some(best) = candidates.min_by(|a, b| flowspec_tiebreak(a, b)) else {
+            return self.remove_flowspec(&key);
+        };
+        // Keep ordinary GR status visible without sending the same rule
+        // again. A change to the action in extended communities still counts.
+        if let Some(old) = self.flowspec_routes.get_mut(&key)
+            && old.same_advertisement(best)
+        {
+            old.is_stale = best.is_stale;
+            return false;
         }
+        let (v6, vpn) = (key.afi == Afi::Ipv6, key.rd.is_some());
+        let added = self.flowspec_routes.insert(key, best.clone()).is_none();
+        track(&mut self.second_family.flowspec, v6 && !vpn, added, false);
+        track(
+            &mut self.second_family.flowspec_vpn[usize::from(v6)],
+            vpn,
+            added,
+            false,
+        );
+        true
     }
 
     /// Look up the best `FlowSpec` route for a rule.
@@ -2080,12 +2130,11 @@ impl LocRib {
     }
 }
 
-/// Three-tier stale ranking for EVPN: fresh (0) > GR-stale (1) > LLGR-stale (2),
-/// matching unicast `stale_tier` (a received `LLGR_STALE` community ranks 2).
-/// Lower value = more preferred.
+/// EVPN uses the same ranks as unicast: fresh and GR-stale (0), then
+/// locally LLGR-stale or carrying `LLGR_STALE` (2).
 #[must_use]
 pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -2117,29 +2166,20 @@ pub(crate) fn evpn_cmp_with_reason(
     b: &EvpnRibRoute,
 ) -> (Ordering, crate::best_path::BestPathReason) {
     use crate::best_path::BestPathReason as R;
-    // 0. Three-tier freshness: fresh (0) > GR-stale (1) > LLGR-stale (2)
-    //    per RFC 4724 §4.2 / RFC 9494 §4.3/§4.4; a received LLGR_STALE
-    //    community ranks as LLGR-stale. LLGR promotion clears
-    //    `is_stale` and sets `is_llgr_stale` (see AdjRibIn::promote_evpn_to_llgr_stale),
-    //    so a single rank function avoids the inversion that two independent
-    //    bool comparisons would cause when the bools are not nested.
-    //
-    //    Runs BEFORE the Type 2 MAC Mobility head — otherwise a stale route
-    //    with a higher MAC Mobility sequence (or sticky bit) would beat a
-    //    fresh alternative inside the head and skip this check entirely.
+    // LLGR precedes Type 2 sticky and sequence, ordinary GR does not.
     let (tier_a, tier_b) = (evpn_stale_rank(a), evpn_stale_rank(b));
     match tier_a.cmp(&tier_b) {
         Ordering::Equal => {}
         Ordering::Less => {
             return (
                 Ordering::Less,
-                crate::best_path::stale_tier_reason(tier_b, b.is_llgr_stale),
+                crate::best_path::stale_tier_reason(b.is_llgr_stale),
             );
         }
         Ordering::Greater => {
             return (
                 Ordering::Greater,
-                crate::best_path::stale_tier_reason(tier_a, a.is_llgr_stale),
+                crate::best_path::stale_tier_reason(a.is_llgr_stale),
             );
         }
     }
@@ -2220,12 +2260,12 @@ pub(crate) fn evpn_reason_detail(
     use crate::best_path::BestPathReason as R;
     match reason {
         R::StalePreference => format!(
-            "freshness rank {} versus {} (fresh=0, GR-stale=1, LLGR-stale=2)",
+            "freshness rank {} versus {} (fresh/GR-stale=0, LLGR-stale=2)",
             evpn_stale_rank(a),
             evpn_stale_rank(b)
         ),
         R::LlgrStaleCommunity => format!(
-            "freshness rank {} versus {} (fresh=0, GR-stale=1, LLGR-stale=2; \
+            "freshness rank {} versus {} (fresh/GR-stale=0, LLGR-stale=2; \
              received LLGR_STALE community)",
             evpn_stale_rank(a),
             evpn_stale_rank(b)
@@ -2288,12 +2328,8 @@ fn extract_mac_mobility(route: &EvpnRibRoute) -> (bool, u32) {
     (false, 0)
 }
 
-/// Three-tier stale ranking for `FlowSpec`: fresh (0) > GR-stale (1) > LLGR-stale (2).
-/// Lower value = more preferred. Same shape as `evpn_stale_rank` and
-/// unicast `best_path::stale_rank` — separate `is_stale` / `is_llgr_stale`
-/// comparisons would invert because LLGR promotion clears `is_stale`.
 fn flowspec_stale_rank(route: &FlowSpecRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         crate::best_path::carries_llgr_stale(route.communities())
     })
 }
@@ -2305,8 +2341,6 @@ fn flowspec_stale_rank(route: &FlowSpecRoute) -> u8 {
 /// `AS_PATH` length → ORIGIN → MED → eBGP>iBGP → effective BGP Identifier →
 /// `CLUSTER_LIST` length → peer address → inbound Add-Path path identifier.
 fn flowspec_tiebreak(a: &FlowSpecRoute, b: &FlowSpecRoute) -> Ordering {
-    // 0. Three-tier freshness: fresh > GR-stale > LLGR-stale
-    //    (RFC 4724 §4.2 / RFC 9494 §4.7).
     let cmp = flowspec_stale_rank(a).cmp(&flowspec_stale_rank(b));
     if cmp != Ordering::Equal {
         return cmp;
@@ -2414,7 +2448,7 @@ fn bgpls_tiebreak(a: &BgpLsRibRoute, b: &BgpLsRibRoute) -> Ordering {
 }
 
 fn bgpls_stale_rank(route: &BgpLsRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -2598,7 +2632,7 @@ fn vpn_cmp_chain_legacy(
 }
 
 pub(crate) fn vpn_stale_rank(route: &VpnRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -2815,7 +2849,7 @@ fn labeled_cmp_chain_legacy(
 }
 
 fn labeled_stale_rank(route: &LabeledRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -2909,7 +2943,7 @@ fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
 }
 
 fn rtc_stale_rank(route: &RtcRibRoute) -> u8 {
-    crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
+    crate::best_path::stale_tier(route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
     })
 }
@@ -3390,7 +3424,7 @@ mod tests {
     }
 
     #[test]
-    fn recompute_vpn_stale_demoted_despite_higher_local_pref() {
+    fn vpn_gr_keeps_higher_local_pref() {
         let nlri = vpn_nlri([10, 0, 1, 0], 24, 100);
         let key = nlri.key();
         let mut r_stale = make_vpn_route(nlri.clone(), 1, 200);
@@ -3401,8 +3435,8 @@ mod tests {
         loc.recompute_vpn(key, [&r_stale, &r_fresh].into_iter());
         assert_eq!(
             loc.get_vpn(&key).unwrap().peer,
-            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-            "fresh route wins over a stale route with higher LOCAL_PREF"
+            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            "ordinary GR preserves LOCAL_PREF"
         );
     }
 
@@ -3633,7 +3667,7 @@ mod tests {
     }
 
     #[test]
-    fn recompute_labeled_stale_demoted_despite_higher_local_pref() {
+    fn labeled_gr_keeps_higher_local_pref() {
         let nlri = labeled_nlri([10, 0, 1, 0], 24, 100);
         let key = nlri.key();
         let mut r_stale = make_labeled_route(nlri.clone(), 1, 200);
@@ -3644,9 +3678,28 @@ mod tests {
         loc.recompute_labeled(key, [&r_stale, &r_fresh].into_iter());
         assert_eq!(
             loc.get_labeled(&key).unwrap().peer,
-            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-            "fresh route must beat GR-stale despite lower LOCAL_PREF"
+            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            "ordinary GR preserves LOCAL_PREF"
         );
+    }
+
+    /// A route that arrived with `LLGR_STALE` keeps its attributes when the
+    /// long-lived time starts and ends. Only the local flag changes.
+    #[test]
+    fn recompute_labeled_long_lived_flag_triggers_change() {
+        let nlri = labeled_nlri([10, 0, 1, 0], 24, 100);
+        let key = nlri.key();
+        let mut route = make_labeled_route(nlri, 1, 100);
+        route.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ])]);
+        let mut loc = LocRib::new();
+        assert!(loc.recompute_labeled(key, [&route].into_iter()));
+        for stale in [true, false] {
+            route.is_llgr_stale = stale;
+            assert!(loc.recompute_labeled(key, [&route].into_iter()));
+            assert_eq!(loc.get_labeled(&key).unwrap().is_llgr_stale, stale);
+        }
     }
 
     #[test]
@@ -4114,7 +4167,7 @@ mod tests {
     }
 
     #[test]
-    fn recompute_rtc_stale_demoted_despite_higher_local_pref() {
+    fn rtc_gr_keeps_higher_local_pref() {
         let nlri = rtc_test_nlri(100);
         let key = RtcRibRouteKey { nlri, path_id: 0 };
         let mut r_stale = make_rtc_route(nlri, 1, 200);
@@ -4125,8 +4178,8 @@ mod tests {
         loc.recompute_rtc(key.clone(), [&r_stale, &r_fresh].into_iter());
         assert_eq!(
             loc.get_rtc(&key).unwrap().peer,
-            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))),
-            "fresh route wins over a stale route with higher LOCAL_PREF"
+            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            "ordinary GR preserves LOCAL_PREF"
         );
     }
 
@@ -4627,7 +4680,7 @@ mod tests {
     }
 
     #[test]
-    fn flowspec_stale_demoted() {
+    fn flowspec_gr_keeps_higher_local_pref() {
         let rule = make_flowspec_rule();
         let mut r_stale =
             make_flowspec_route(1, 1, vec![PathAttribute::LocalPref(200)], RouteOrigin::Ebgp);
@@ -4638,10 +4691,9 @@ mod tests {
 
         loc.recompute_flowspec(flowspec_key(&rule), [&r_stale, &r_fresh].into_iter());
         let best = loc.get_flowspec(&flowspec_key(&rule)).unwrap();
-        // Fresh route wins despite lower LOCAL_PREF
         assert_eq!(
             best.peer,
-            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
+            PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
         );
     }
 
@@ -4651,7 +4703,7 @@ mod tests {
     /// `is_stale=true, is_llgr_stale=false`; LLGR-stale carries
     /// `is_stale=false, is_llgr_stale=true`. Two independent boolean
     /// comparisons would invert this; the single rank function
-    /// gives the correct three-tier ordering.
+    /// keeps ordinary GR ahead of LLGR.
     #[test]
     fn flowspec_gr_stale_beats_llgr_stale() {
         let rule = make_flowspec_rule();
@@ -4806,14 +4858,14 @@ mod tests {
             label1: MplsLabel::new(10_000),
             label2: None,
         });
-        let mut attrs: Vec<PathAttribute> = vec![PathAttribute::LocalPref(100)];
-        attrs.extend(extra_attrs);
+        // An omitted LOCAL_PREF already defaults to 100. Prepending it
+        // would mask the explicit value in the comparison fixtures.
         EvpnRibRoute {
             route: mac_ip,
             next_hop: IpAddr::V4(peer),
             link_local_next_hop: None,
             peer: PeerId::from_addr(IpAddr::V4(peer)),
-            attributes: AttrSet::new(attrs),
+            attributes: AttrSet::new(extra_attrs),
             received_at: Instant::now(),
             origin_type: RouteOrigin::Ibgp,
             peer_router_id: peer,
@@ -4971,7 +5023,7 @@ mod tests {
             // Keep the identifier step tied unless it is the intended discriminator.
             other.peer_router_id = winner.peer_router_id;
             AttrSet::edit(&mut other.attributes, |attributes| match reason {
-                R::HigherLocalPref => attributes[0] = PathAttribute::LocalPref(50),
+                R::HigherLocalPref => attributes.push(PathAttribute::LocalPref(50)),
                 R::ShorterAsPath => attributes.push(PathAttribute::AsPath(AsPath {
                     segments: vec![AsPathSegment::AsSequence(vec![65001])],
                 })),
@@ -5333,19 +5385,14 @@ mod tests {
         assert!(!loc.recompute_evpn(key, [&r2].into_iter()));
     }
 
-    /// Regression: a GR-stale EVPN route must NOT beat a fresh alternative
-    /// on local-pref or `AS_PATH`. Prior to the fix the EVPN tie-break ran
-    /// `LocalPref` first without consulting `is_stale`, so a stale route
-    /// with pref=200 would displace a fresh pref=100 — exactly backwards
-    /// from the RFC 4724 intent.
     #[test]
-    fn evpn_fresh_beats_stale_even_with_lower_localpref() {
+    fn evpn_gr_keeps_higher_localpref() {
         let mut fresh = make_evpn_type2(2, vec![PathAttribute::LocalPref(100)]);
         let mut stale = make_evpn_type2(3, vec![PathAttribute::LocalPref(200)]);
         fresh.is_stale = false;
         stale.is_stale = true;
-        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Less);
-        assert_eq!(evpn_tiebreak_simple(&stale, &fresh), Ordering::Greater);
+        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Greater);
+        assert_eq!(evpn_tiebreak_simple(&stale, &fresh), Ordering::Less);
     }
 
     /// Regression: GR-stale outranks LLGR-stale (RFC 9494 §4.7).
@@ -5357,7 +5404,7 @@ mod tests {
     /// comparisons would invert this ordering — both routes were
     /// previously checked sequentially and `is_stale` short-circuited
     /// the wrong way for LLGR. The single `evpn_stale_rank` function
-    /// gives the correct three-tier ordering.
+    /// keeps ordinary GR ahead of LLGR.
     #[test]
     fn evpn_gr_stale_beats_llgr_stale() {
         // LLGR-stale carries higher LocalPref to prove rank, not LP, decides.
@@ -5517,14 +5564,8 @@ mod tests {
         );
     }
 
-    /// Regression: a GR-stale Type 2 route with a HIGHER MAC Mobility
-    /// sequence must still lose to a fresh non-stale alternative. Prior
-    /// to the fix the Type 2 head returned on the sequence comparison
-    /// before the stale check fired, so any MAC that had ever moved
-    /// (i.e. carried a MAC Mobility ext-community) would let staleness
-    /// win during the GR window — exactly opposite to RFC 4724 §4.2.
     #[test]
-    fn evpn_fresh_beats_stale_with_higher_mac_mobility_sequence() {
+    fn evpn_gr_keeps_higher_mac_mobility_sequence() {
         let stale_high = PathAttribute::ExtendedCommunities(vec![
             rustbgpd_wire::ExtendedCommunity::mac_mobility(false, 100),
         ]);
@@ -5535,16 +5576,12 @@ mod tests {
         let mut fresh = make_evpn_type2(3, vec![fresh_low]);
         stale.is_stale = true;
         fresh.is_stale = false;
-        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Less);
-        assert_eq!(evpn_tiebreak_simple(&stale, &fresh), Ordering::Greater);
+        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Greater);
+        assert_eq!(evpn_tiebreak_simple(&stale, &fresh), Ordering::Less);
     }
 
-    /// Regression: a stale sticky Type 2 route must still lose to a
-    /// fresh non-sticky alternative. Same root cause as the sequence
-    /// case — the sticky branch in the Type 2 head was returning
-    /// before the stale check ran.
     #[test]
-    fn evpn_fresh_non_sticky_beats_stale_sticky() {
+    fn evpn_gr_keeps_sticky_preference() {
         let stale_sticky = PathAttribute::ExtendedCommunities(vec![
             rustbgpd_wire::ExtendedCommunity::mac_mobility(true, 1),
         ]);
@@ -5555,7 +5592,7 @@ mod tests {
         let mut fresh = make_evpn_type2(3, vec![fresh_non_sticky]);
         stale.is_stale = true;
         fresh.is_stale = false;
-        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Less);
+        assert_eq!(evpn_tiebreak_simple(&fresh, &stale), Ordering::Greater);
     }
 
     /// Regression: among otherwise-equal candidates, shorter `CLUSTER_LIST`

@@ -127,6 +127,128 @@ theorem lower_handle_wins {f : Family} {orr : Bool} {a b : Route}
     Int.compare_eq_lt.mpr (by omega)
   simp [hh]
 
+
+/-! ## Ordinary GR staleness does not affect rank -/
+
+theorem key_stale_neutral (s : Step) (r : Route) (b : Bool) :
+    ({ r with stale := b } : Route).key s = r.key s := by
+  cases s <;>
+    simp [Route.key, Route.leastPreferred, Route.leastPreferredTier,
+      Route.asPathLen, Route.identifier]
+
+theorem cmp_key_eq {a a' b b' : Route} (ss : List Step)
+    (ha : ∀ s, a'.key s = a.key s) (hb : ∀ s, b'.key s = b.key s) :
+    cmp ss a' b' = cmp ss a b := by
+  induction ss with
+  | nil => rfl
+  | cons s ss ih =>
+    simp only [cmp, ha s, hb s, ih]
+
+/-- Changing either route's ordinary GR-stale flag leaves every comparison
+unchanged, including when the flag is set on only one side. -/
+theorem cmp_stale_neutral (f : Family) (orr : Bool) (a b : Route) (sa sb : Bool) :
+    cmp (order f orr) { a with stale := sa } { b with stale := sb } =
+      cmp (order f orr) a b :=
+  cmp_key_eq (order f orr) (fun s => key_stale_neutral s a sa)
+    (fun s => key_stale_neutral s b sb)
+
+theorem best_stale_neutral (f : Family) (orr : Bool) (l : List Route) (b : Bool) :
+    best (order f orr) (l.map fun r => { r with stale := b }) =
+      (best (order f orr) l).map fun r => { r with stale := b } := by
+  have fold : ∀ (rs : List Route) (x : Route),
+      (rs.map fun r => { r with stale := b }).foldl
+          (fun acc r => if cmp (order f orr) r acc = .lt then r else acc)
+          { x with stale := b } =
+        { (rs.foldl
+          (fun acc r => if cmp (order f orr) r acc = .lt then r else acc) x)
+          with stale := b } := by
+    intro rs
+    induction rs with
+    | nil => intro x; rfl
+    | cons y rs ih =>
+      intro x
+      simp only [List.map_cons, List.foldl_cons]
+      have hcmp : cmp (order f orr) { y with stale := b } { x with stale := b } =
+          cmp (order f orr) y x :=
+        cmp_stale_neutral f orr y x b b
+      rw [hcmp]
+      by_cases h : cmp (order f orr) y x = .lt
+      · simp only [h, ite_true]
+        exact ih y
+      · simp only [h, ite_false]
+        exact ih x
+  cases l with
+  | nil => simp [best]
+  | cons x rs =>
+    simp only [best, List.map_cons]
+    rw [fold rs x]
+    rfl
+
+/-- Two routes that are not least preferred tie at the first step, whatever
+their ordinary GR-stale flags. -/
+theorem not_least_preferred_key_eq {a b : Route} (ha : ¬ a.leastPreferred)
+    (hb : ¬ b.leastPreferred) :
+    a.key .leastPreferred = b.key .leastPreferred := by
+  simp [Route.key, Route.leastPreferredTier, ha, hb]
+
+/-- A GR-stale route and a fresh route that tie on every earlier step reach the
+same endpoint, path identifier and handle tie-break as two fresh routes. -/
+theorem stale_tie_break_matches_fresh {f : Family} {orr : Bool} {a b : Route}
+    (ha : ¬ a.leastPreferred) (hb : ¬ b.leastPreferred)
+    (h : ∀ s ∈ order f orr, s ≠ .leastPreferred → s ≠ .peer → s ≠ .pathId →
+      s ≠ .handle → a.key s = b.key s) :
+    cmp (order f orr) a b =
+      (compare a.endpoint.key b.endpoint.key).then
+        ((compare (a.pathId : Int) b.pathId).then (compare (a.handle : Int) b.handle)) := by
+  apply final_tie_break
+  intro s hs hp hi hh
+  by_cases hl : s = .leastPreferred
+  · subst hl
+    exact not_least_preferred_key_eq ha hb
+  · exact h s hs hl hp hi hh
+
+/-! ## LLGR stale paths remain least preferred -/
+
+/-- A locally LLGR-stale path and a path carrying the received `LLGR_STALE`
+community are both least preferred. -/
+theorem llgr_stale_least_preferred (r : Route) (h : r.llgrStale) : r.leastPreferred := by
+  simp [Route.leastPreferred, h]
+
+theorem llgr_community_least_preferred (r : Route) (h : r.llgrCommunity) :
+    r.leastPreferred := by
+  simp [Route.leastPreferred, h]
+
+/-- A least-preferred path loses at the first comparison step to a path that is
+not least preferred. -/
+theorem least_preferred_loses {f : Family} {orr : Bool} {a b : Route}
+    (ha : a.leastPreferred) (hb : ¬ b.leastPreferred) :
+    cmp (order f orr) b a = .lt := by
+  have h01 : compare (0 : Int) 1 = .lt := by decide
+  simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb, h01]
+
+/-- A locally LLGR-stale path loses at the first comparison step to a path that
+is neither locally LLGR-stale nor carrying `LLGR_STALE`. -/
+theorem llgr_stale_loses {f : Family} {orr : Bool} {a b : Route}
+    (ha : a.llgrStale) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
+    cmp (order f orr) b a = .lt :=
+  least_preferred_loses (llgr_stale_least_preferred a ha)
+    (by simp [Route.leastPreferred, hb, hc])
+
+/-- A path carrying only the received `LLGR_STALE` community loses at the first
+comparison step to a path without least-preferred state. -/
+theorem llgr_community_loses {f : Family} {orr : Bool} {a b : Route}
+    (ha : a.llgrCommunity) (hb : ¬ b.llgrStale) (hc : ¬ b.llgrCommunity) :
+    cmp (order f orr) b a = .lt :=
+  least_preferred_loses (llgr_community_least_preferred a ha)
+    (by simp [Route.leastPreferred, hb, hc])
+
+/-- When both paths are least preferred, normal tie-breaking decides between
+them. -/
+theorem least_preferred_tie_falls_through {f : Family} {orr : Bool} {a b : Route}
+    (ha : a.leastPreferred) (hb : b.leastPreferred) :
+    cmp (order f orr) a b = cmp ((order f orr).tail) a b := by
+  simp [order, cmp, Route.key, Route.leastPreferredTier, ha, hb]
+
 /-! ## Selection returns a minimum, whatever the arrival order -/
 
 def IsBest (ss : List Step) (l : List Route) (b : Route) : Prop :=

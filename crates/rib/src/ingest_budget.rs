@@ -15,15 +15,15 @@
 //! sessions answer at once (a Route Refresh sent to every member after an
 //! import-policy reload, a mass re-announcement), their messages queue ahead
 //! of an unrelated peer's small UPDATE for as long as the RIB takes to apply
-//! them all. [`FleetIngest`](crate::ingest_budget::FleetIngest) bounds the
+//! them all. `FleetIngest` bounds the
 //! route envelopes queued across all sessions in units: each paid envelope
 //! takes at least
-//! [`FLEET_BYPASS_ROWS`](crate::ingest_budget::FLEET_BYPASS_ROWS) units, so
+//! `FLEET_BYPASS_ROWS` units, so
 //! at most 1,024 can be queued, plus
-//! [`FLEET_FREE_ENVELOPES`](crate::ingest_budget::FLEET_FREE_ENVELOPES) free
+//! `FLEET_FREE_ENVELOPES` free
 //! small envelopes per session epoch (2,424 envelopes at 700 epochs). Its
 //! permit travels in the same
-//! [`IngestPermit`](crate::ingest_budget::IngestPermit), so it returns on
+//! `IngestPermit`, so it returns on
 //! exactly the same paths.
 
 use std::future::Future;

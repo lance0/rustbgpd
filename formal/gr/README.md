@@ -36,7 +36,7 @@ When a session ends that gave a family a zero Restart Time (or left it out of GR
 
 `ConsecutiveRestart` joins three rules. RFC 4724 §4.2: after consecutive restarts, "a route (from the peer) previously marked as stale MUST be deleted". [RFC 8538](https://www.rfc-editor.org/rfc/rfc8538) §4.1 lifts that with the N bit. RFC 9494 §4.2 lifts it with LLGR: "the previously marked stale routes MUST NOT be deleted before the timer for the Long-Lived Stale Time expires". When a replacement arrives before the old session's end, that end is unknown, so the model and the code do not apply N there.
 
-The long-lived timer follows RFC 9494 §4.2: a running one is never started again. One rule is rustbgpd's own. If a connected peer sends no End-of-RIB before the GR timer ends, its unrefreshed paths in a family with a positive LLST become LLGR-stale. RFC 9494 §4.2 applies the RFC 4724 procedures after a reconnect. There such a timer is optional and ends the retention, so the paths would be deleted. The [configuration reference](../../docs/reference/configuration.md) describes the effect.
+The long-lived timer follows RFC 9494 §4.2: a running one is never started again, and when it ends during a replay, "any stale routes that the peer has not refreshed are removed". One rule is rustbgpd's own. If a connected peer sends no End-of-RIB before the GR timer ends, its unrefreshed paths in a family with a positive LLST become LLGR-stale. RFC 9494 §4.2 applies the RFC 4724 procedures after a reconnect. There such a timer is optional and ends the retention, so the paths would be deleted. The [configuration reference](../../docs/reference/configuration.md) describes the effect.
 
 ## Seeded bugs
 
@@ -51,6 +51,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 | Replace an existing LLST on a zero listing, or promote GR-stale paths on that listing | `OriginalDeadline` |
 | Shipped: the last End-of-RIB cleared the gauges while an earlier LLST still ran | `GaugesMatch` |
 | Shipped: an LLST that ran out while the peer was down left GR-stale paths | `StaleBounded` |
+| Shipped: an LLST that ran out during a replay left the GR-stale paths of an earlier session | `StaleBounded` |
 | Shipped: an LLST that ran out during a replay could be started again | `Released` |
 | When a new session arrived before the old one's end, and only an LLST held retention, the new GR wait got no timer | `StaleBounded` |
 | In the same arrival order, LLGR waiters, not only the old session's OPEN, decided what was kept | `OmittedGone` |
@@ -90,7 +91,7 @@ Functions are in `crates/rib/src/manager/`.
 | `Settle` | `graceful_restart.rs`: `settle_ended_session_retention`, `arm_llgr_deadlines`; `helpers.rs`: `promoted_families` |
 | `EnterLlgr`, `Arm` | `graceful_restart.rs`: `enter_llgr_phase_with_readiness`, `arm_llgr_deadlines`; for a large table `start_paged_retention` (`source_departure.rs`) and `retention_page` |
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
-| `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |
+| `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `llst_ends_gr_stale`, `retire_expired_llst`, `sweep_llgr_stale_with_readiness`; for a large table `start_paged_llgr_expiry` |
 | `FinishExpiry`, `ReleaseIfDeparted` | `graceful_restart.rs`: `finish_llgr_expiry`, `release_peer_state_if_departed` |
 | `EndOfRib`, `Resolve` | `route_refresh.rs`: `handle_end_of_rib`, `remove_unrefreshed_stale_family_with`, `resolve_end_of_rib_with_readiness`; for a large table `start_paged_end_of_rib`, `retention_page` (`graceful_restart.rs`) and `settle_resolved_family` |
 | `Announce`, `Withdraw`, `PublishIfMoved` | `mod.rs`: `handle_update`; `graceful_restart.rs`: `republish_gr_stale_routes_if_moved` |

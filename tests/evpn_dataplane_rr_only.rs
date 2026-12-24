@@ -91,6 +91,24 @@ impl Daemon {
         )
     }
 
+    /// Wait for a line the running daemon's writer thread may not have
+    /// flushed yet.
+    fn wait_for_log(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let logs = self.structured_logs();
+            if logs.contains(needle) {
+                return;
+            }
+            self.assert_still_running();
+            assert!(
+                Instant::now() < deadline,
+                "daemon log never contained {needle:?}\n{logs}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn shutdown(mut self, grpc_addr: &str) {
         let _ = rbgp(
             grpc_addr,
@@ -222,6 +240,7 @@ fn rr_only_deployment_does_not_spawn_evpn_dataplane_actor() {
     // emits one line per record; we look for the marker substring
     // rather than parsing each record so the assertion stays resilient
     // to surrounding fields.
+    daemon.wait_for_log("no EVPN L2 instances, IP-VRFs, or managed netdevs configured");
     let logs = daemon.structured_logs();
     assert!(
         logs.contains("no EVPN L2 instances, IP-VRFs, or managed netdevs configured"),

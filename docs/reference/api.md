@@ -2779,9 +2779,9 @@ Each route event arrives as a `BgpEvent` whose `route` payload is the same
 `RouteEvent` message that `ListRouteEvents` returns. Event types: `ROUTE_EVENT_TYPE_ADDED`, `ROUTE_EVENT_TYPE_WITHDRAWN`,
 `ROUTE_EVENT_TYPE_BEST_CHANGED`, and `ROUTE_EVENT_TYPE_POLICY_FILTERED`.
 A best-changed event can repeat the same winner when the route's attributes
-or staleness changed. It is not a record of staleness: when a peer enters
-graceful restart, a prefix with no other path sends no event. Read
-`stale` from the route instead.
+or staleness changed. It is not a record of staleness: a peer that enters
+graceful restart, or sends an unchanged route again afterwards, usually
+causes no event. Read `stale` from the route instead.
 Policy-filtered events are route-level export-policy denials: `peer_address`
 is the source route peer, `target_peer_address` is the outbound peer whose
 export policy denied the route, and `reason` is currently `policy_denied`.
@@ -3418,10 +3418,12 @@ same distinctions as the text output:
 | `selection_deferred` | EVPN selection is currently deferred; the installed best may differ from fresh selection or be absent. |
 | `export` | Export decision for `advertised_to`, or `null` if no destination was requested. |
 
-Selection uses the live EVPN comparator: freshness ranks precede Type 2 sticky
-and MAC Mobility sequence preferences, followed by the remaining BGP criteria.
-A fresh comparison can still select a stale route if that is the best retained
-candidate. Missing input is not an import rejection explanation: historical
+Selection uses the live EVPN comparator: the least-preferred stale tier
+(local LLGR-stale or received `LLGR_STALE`) precedes Type 2 sticky and MAC
+Mobility sequence preferences, followed by the remaining BGP criteria.
+Ordinary GR-stale routes keep normal rank. A fresh comparison can still
+select a stale route if that is the best retained candidate. Missing input is
+not an import rejection explanation: historical
 EVPN import rejection details are not retained, and absence does not prove
 that a peer never sent this key.
 

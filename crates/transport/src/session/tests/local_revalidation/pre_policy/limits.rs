@@ -2476,9 +2476,8 @@ async fn a_refresh_request_does_not_stand_for_a_table_the_session_has_yet_to_hea
 
 /// A policy that refuses the origins in a dataset.
 pub(super) fn deny_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
-    let mut bindings = DatasetBindings::new();
-    bindings.insert(Arc::clone(dataset));
-    let compiled = RpolFile::parse(
+    reading(
+        dataset,
         "dataset asn-set refused\n\
          policy ingress { \
            term listed { if route.origin-as in refused { reject } } \
@@ -2486,10 +2485,29 @@ pub(super) fn deny_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
            term other { accept } \
          }",
     )
-    .unwrap()
-    .compile_policy_bound("ingress", &[], &mut SetStore::new(), &bindings)
-    .unwrap()
-    .unwrap();
+}
+
+/// A policy that only accepts the origins in a dataset and what is Valid.
+fn accept_origins_in(dataset: &Arc<DatasetHandle>) -> PolicyChain {
+    reading(
+        dataset,
+        "dataset asn-set listed\n\
+         policy ingress { \
+           term listed { if route.origin-as in listed { accept } } \
+           term valid { if route.rpki == valid { accept } } \
+           term other { reject } \
+         }",
+    )
+}
+
+fn reading(dataset: &Arc<DatasetHandle>, source: &str) -> PolicyChain {
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(dataset));
+    let compiled = RpolFile::parse(source)
+        .unwrap()
+        .compile_policy_bound("ingress", &[], &mut SetStore::new(), &bindings)
+        .unwrap()
+        .unwrap();
     PolicyChain::from_named(vec![NamedPolicy::from_rpol(
         "ingress".into(),
         Arc::new(compiled),
@@ -5112,4 +5130,938 @@ async fn a_request_for_a_table_costs_nothing_without_a_limit_that_can_close() {
     f.validation.send_replace(vrps(covering(&[ONE])));
     f.replay(V4).await.unwrap();
     assert!(f.session.revalidation_pending(), "path limit");
+}
+
+/// VRPs that make `route` Invalid.
+fn refusing(route: Prefix) -> ValidationSnapshot {
+    vrps(vec![roa(route, HOLDER)])
+}
+
+fn roa(route: Prefix, origin_asn: u32) -> VrpEntry {
+    let (prefix, prefix_len) = match route {
+        Prefix::V4(p) => (IpAddr::V4(p.addr), p.len),
+        Prefix::V6(p) => (IpAddr::V6(p.addr), p.len),
+    };
+    VrpEntry {
+        prefix,
+        prefix_len,
+        max_len: prefix_len,
+        origin_asn,
+    }
+}
+
+fn plain(route: Prefix) -> UpdateMessage {
+    model_announce((route, 0), Announcement::default(), false)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Limit {
+    Family,
+    Aggregate,
+    /// Of the family, with one on received prefixes.
+    Received,
+}
+
+/// A limit of one, and a new table that swaps which of two routes is Invalid.
+/// The one that is Valid now comes while the other waits for its evaluation,
+/// so both are accepted.
+async fn swapping(routes: [Prefix; 2], limit: Limit, retain: bool, enhanced: bool) -> Fixture {
+    let mut f = fixture_with(refusing(routes[0]), deny_invalid(true), |config| {
+        config.retain_pre_policy = retain;
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        if matches!(limit, Limit::Aggregate) {
+            config.max_prefixes = Some(1);
+        } else {
+            config.max_prefixes_ipv4 = Some(1);
+            config.max_prefixes_ipv6 = Some(1);
+        }
+        if matches!(limit, Limit::Received) {
+            config.max_prefixes_received_ipv4 = Some(2);
+            config.max_prefixes_received_ipv6 = Some(2);
+        }
+    })
+    .await;
+    negotiate(&mut f.session, enhanced, false);
+    for route in routes {
+        f.session.process_update(plain(route)).await;
+    }
+    assert_eq!(f.session.known_prefix_count(), 1);
+    let table = refusing(routes[1]);
+    let delta = leading_to(&table, ValidationDelta::Rpki(None));
+    f.validation.send_replace(table);
+    f.session.revalidate_import(&delta);
+    f.session.process_update(plain(routes[0])).await;
+    assert_eq!(f.session.known_prefix_count(), 2);
+    f
+}
+
+/// Then a policy comes that reads no table, so what is kept for one goes. It
+/// may be taken back. One route fits the limit in the end, and until the peer
+/// has sent its routes again both may stay.
+#[tokio::test]
+async fn a_policy_that_reads_no_table_during_a_replay_keeps_the_session() {
+    let cases = [Limit::Family, Limit::Aggregate, Limit::Received]
+        .map(|limit| [0, 1].map(|family| (0..32).map(move |bits: u32| (limit, family, bits))));
+    for (limit, family, bits) in cases.into_iter().flatten().flatten() {
+        let [retain, enhanced, undone, with_limits, turn] =
+            [0, 1, 2, 3, 4].map(|b| bits >> b & 1 == 1);
+        let case = format!(
+            "{limit:?}, family {family}, retain {retain}, enhanced {enhanced}, undone {undone}, \
+             with limits {with_limits}, turn {turn}"
+        );
+        let routes = [0, 1].map(|index| model_prefix(family, index));
+        let mut f = swapping(routes, limit, retain, enhanced).await;
+        let mut installs = vec![(deny(&[routes[1]]), ImportPolicyInstall::Change)];
+        if undone {
+            installs.push((deny_invalid(true), ImportPolicyInstall::Restore));
+        }
+        for (chain, install) in installs {
+            let limits = with_limits.then(|| Box::new(ImportLimits::from(&f.session.config)));
+            let (reply, answer) = oneshot::channel();
+            let _ = f
+                .session
+                .handle_command(PeerCommand::UpdateImportPolicy {
+                    policy: Some(Box::new(chain)),
+                    limits,
+                    install,
+                    reply,
+                })
+                .await;
+            answer.await.unwrap().unwrap();
+            if turn {
+                // Before the peer is asked.
+                f.session.settle_import_replay().await;
+            }
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        f.finish().await;
+        let (afi, safi) = [V4, V6][family];
+        f.session.begin_refresh_accounting(afi, safi);
+        for route in routes {
+            f.session.process_update(plain(route)).await;
+        }
+        f.session.end_refresh_accounting(afi, safi);
+        f.finish_sweep().await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        assert_eq!(f.session.known_prefix_count(), 1, "{case}");
+        assert!(deadline(&f.session).is_none(), "{case}");
+        let leak = plain(model_prefix(family, 2));
+        f.session.process_update(leak).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}: a leak");
+    }
+}
+
+/// Such a session still closes over a third route, or if the peer has not
+/// answered at the deadline of the replay.
+#[tokio::test]
+async fn a_policy_that_reads_no_table_does_not_hide_a_leak_or_move_the_deadline() {
+    for leak in [false, true] {
+        let mut f = swapping([v4(ONE), v4(TWO)], Limit::Family, false, true).await;
+        let end = deadline(&f.session).unwrap();
+        f.install(deny(&[v4(TWO)])).await.unwrap();
+        f.finish().await;
+        assert_eq!(deadline(&f.session), Some(end), "leak {leak}");
+        if leak {
+            f.announce(THREE).await;
+        } else {
+            f.session.expire_import_allowance().await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "leak {leak}");
+    }
+}
+
+/// `"block"` becomes `"warning"` and `"block"` again before the withheld route
+/// has its turn, with or without a policy. The episode is reported while the
+/// route is withheld, also if a received-prefix limit left another one out.
+#[tokio::test]
+async fn a_return_to_block_reports_the_route_it_still_withholds() {
+    for bits in 0..8 {
+        let [with_policy, refresh, received] = [0, 1, 2].map(|bit| bits >> bit & 1 == 1);
+        let case = format!("policy {with_policy}, refresh {refresh}, received {received}");
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+        if refresh {
+            negotiate(&mut f.session, true, false);
+        }
+        if received {
+            set_limits(&mut f.session, |c| c.max_prefixes_received_ipv4 = Some(2)).await;
+        }
+        for route in [ONE, TWO, THREE] {
+            f.announce(route).await;
+        }
+        let blocks = |f: &Fixture| f.session.max_prefix_scope_blocking(MaxPrefixScope::Ipv4);
+        for action in [MaxPrefixAction::Warning, MaxPrefixAction::Block] {
+            assert_ne!(blocks(&f), action == MaxPrefixAction::Block, "{case}");
+            if with_policy {
+                let mut limits = ImportLimits::from(&f.session.config);
+                limits.max_prefix_action = action;
+                let chain = deny(&[v4([10, 9, 9, 0])]);
+                f.install_with(chain, limits).await.unwrap();
+            } else {
+                set_limits(&mut f.session, |c| c.max_prefix_action = action).await;
+            }
+        }
+        assert!(blocks(&f), "{case}: at once");
+        f.drain().await;
+        assert_eq!(f.session.known_unicast_v4, 1, "{case}");
+        assert!(blocks(&f), "{case}: once all is evaluated");
+        for route in [ONE, TWO, THREE] {
+            f.session
+                .process_update(model_withdraw((v4(route), 0), false))
+                .await;
+            f.drain().await;
+        }
+        assert!(!blocks(&f), "{case}: nothing is left");
+    }
+}
+
+/// The limit goes while more routes are withheld than one turn evaluates. That
+/// ends the episode: none starts again until the last one is evaluated, and a
+/// peer that has to send others again is asked once.
+#[tokio::test]
+async fn removing_a_blocking_limit_ends_its_episode_once() {
+    for received in [Some(9_000), None] {
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+        negotiate(&mut f.session, false, false);
+        if received.is_some() {
+            set_limits(&mut f.session, |c| c.max_prefixes_received_ipv4 = received).await;
+            assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+        }
+        for index in 0..9_001_u16 {
+            let [high, low] = index.to_be_bytes();
+            f.announce([10, high, low, 0]).await;
+        }
+        let blocked = |f: &Fixture| {
+            let families = f.session.metrics.registry().gather();
+            let of_v4 = families
+                .iter()
+                .filter(|family| family.name() == "bgp_max_prefix_blocked_total")
+                .flat_map(prometheus::proto::MetricFamily::get_metric)
+                .filter(|metric| {
+                    let labels = metric.get_label();
+                    labels.iter().any(|label| label.value() == "ipv4_unicast")
+                        && labels.iter().any(|label| label.value() == "accepted")
+                });
+            of_v4
+                .map(|metric| metric.get_counter().get_value())
+                .sum::<f64>()
+        };
+        assert!((blocked(&f) - 1.0).abs() < 0.1, "received {received:?}");
+        set_limits(&mut f.session, |c| c.max_prefixes_ipv4 = None).await;
+        let mut requests = 0;
+        loop {
+            f.session.settle_import_replay().await;
+            let more = f.session.begin_retention_turn().0;
+            f.session.advance_retention(true).await;
+            let read = read_single_bgp_message(&mut f.server);
+            if let Ok(message) = tokio::time::timeout(Duration::from_millis(100), read).await {
+                assert!(matches!(message, Message::RouteRefresh(_)));
+                requests += 1;
+            }
+            if !more {
+                break;
+            }
+        }
+        assert_eq!(
+            requests,
+            i32::from(received.is_some()),
+            "received {received:?}"
+        );
+        assert!(
+            (blocked(&f) - 1.0).abs() < 0.1,
+            "received {received:?}: started again"
+        );
+    }
+}
+
+/// Two routes fit the limit of two in the end: the new policy refuses the third.
+/// Before the peer has sent its routes again that must not close the session,
+/// also if the policy still reads the table, or if `retain_pre_policy` was just
+/// turned off.
+#[tokio::test]
+async fn a_policy_during_a_replay_waits_for_the_peer() {
+    let mut closed = Vec::new();
+    for off in [false, true] {
+        for reads in [false, true] {
+            for retain in [false, true] {
+                let [one, two, three] = [v4(ONE), v4(TWO), v4(THREE)];
+                let mut f = fixture_with(refusing(one), deny_invalid(true), |config| {
+                    config.retain_pre_policy = retain;
+                    config.max_prefix_action = MaxPrefixAction::Shutdown;
+                    config.max_prefixes_ipv4 = Some(2);
+                })
+                .await;
+                negotiate(&mut f.session, true, false);
+                for route in [one, two, three] {
+                    f.session.process_update(plain(route)).await;
+                }
+                let entry = |route: Prefix| {
+                    let Prefix::V4(p) = route else { unreachable!() };
+                    VrpEntry {
+                        prefix: IpAddr::V4(p.addr),
+                        prefix_len: p.len,
+                        max_len: p.len,
+                        origin_asn: HOLDER,
+                    }
+                };
+                let table = refusing(two);
+                let delta = leading_to(&table, changed_vrps(vec![entry(one), entry(two)]));
+                f.validation.send_replace(table);
+                f.session.revalidate_import(&delta);
+                f.session.process_update(plain(one)).await;
+                assert_eq!(f.session.known_unicast_v4, 3);
+                if off {
+                    f.session.set_retain_pre_policy(false);
+                }
+                let mut entries = vec![PolicyStatement {
+                    prefix: Some(three),
+                    match_rpki_validation: None,
+                    ..deny_invalid_statement(true)
+                }];
+                if reads {
+                    entries.push(PolicyStatement {
+                        prefix: Some(v4([10, 77, 0, 0])),
+                        ..deny_invalid_statement(true)
+                    });
+                }
+                f.install(import_chain(entries)).await.unwrap();
+                f.session.settle_import_replay().await;
+                f.replay(V4).await.unwrap();
+                f.drain().await;
+                let case = format!("off {off} reads {reads} retain {retain}");
+                if f.session.fsm.state() != SessionState::Established {
+                    closed.push(case);
+                    continue;
+                }
+                f.session.begin_refresh_accounting(V4.0, V4.1);
+                for route in [one, two, three] {
+                    f.session.process_update(plain(route)).await;
+                }
+                f.session.end_refresh_accounting(V4.0, V4.1);
+                f.finish_sweep().await;
+                f.drain().await;
+                f.survives(2, &case);
+            }
+        }
+    }
+    assert!(closed.is_empty(), "closed: {closed:#?}");
+}
+
+/// Two routes stay over a limit of one under the new policy. The session closes
+/// when it has evaluated them itself. If the peer is to send them again it has
+/// until the deadline, also if it is done before.
+#[tokio::test]
+async fn a_policy_during_a_replay_that_keeps_too_many_closes_the_session() {
+    let limits = [Limit::Family, Limit::Aggregate, Limit::Received];
+    for (limit, bits) in limits
+        .map(|l| (0..8).map(move |bits| (l, bits)))
+        .into_iter()
+        .flatten()
+    {
+        let [family, reads, retain] = [0, 1, 2].map(|bit| bits >> bit & 1);
+        let case = format!("{limit:?}, family {family}, reads {reads}, retain {retain}");
+        let routes = [0, 1].map(|index| model_prefix(family, index));
+        let mut f = swapping(routes, limit, retain == 1, true).await;
+        let end = deadline(&f.session);
+        let elsewhere = PolicyStatement {
+            prefix: Some(v4([10, 77, 0, 0])),
+            ..deny_invalid_statement(true)
+        };
+        let chain = if reads == 1 {
+            import_chain(vec![elsewhere])
+        } else {
+            deny(&[])
+        };
+        f.install(chain).await.unwrap();
+        // Before the daemon asks for the routes.
+        f.session.settle_import_replay().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        f.finish().await;
+        if retain == 0 {
+            let (afi, safi) = [V4, V6][family];
+            f.session.begin_refresh_accounting(afi, safi);
+            for route in routes {
+                f.session.process_update(plain(route)).await;
+            }
+            f.session.end_refresh_accounting(afi, safi);
+            f.finish_sweep().await;
+            f.drain().await;
+            assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+            assert_eq!(f.session.known_prefix_count(), 2, "{case}");
+            assert_eq!(deadline(&f.session), end, "{case}");
+            f.session.expire_import_allowance().await;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}");
+    }
+}
+
+/// An aggregate limit lowered alone below the count acts at the next UPDATE. A
+/// policy that comes in between gives no more time: nothing was being evaluated.
+#[tokio::test]
+async fn a_policy_without_a_replay_allows_nothing_over_a_limit() {
+    for retain in [false, true] {
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.retain_pre_policy = retain;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes = Some(2);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.announce(TWO).await;
+        set_limits(&mut f.session, |config| config.max_prefixes = Some(1)).await;
+        assert_eq!(f.session.fsm.state(), SessionState::Established);
+        f.install(deny(&[])).await.unwrap();
+        assert!(f.session.import_allowance.is_none(), "retain {retain}");
+        f.announce(ONE).await;
+        // What the session keeps is evaluated with the new policy first.
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "retain {retain}");
+    }
+}
+
+/// The kept routes of both families are evaluated here, and the empty one is
+/// asked for once the other is done. The new policy leaves the count over the
+/// aggregate limit: that closes the session then, not at the deadline.
+#[tokio::test]
+async fn an_empty_family_last_does_not_leave_the_aggregate_open() {
+    for refresh in [false, true] {
+        let routes = [v4(ONE), v4(TWO)];
+        let mut f = swapping(routes, Limit::Aggregate, true, true).await;
+        if !refresh {
+            let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
+            negotiated.peer_route_refresh = false;
+            negotiated.peer_enhanced_route_refresh = false;
+            install_test_negotiated_session(&mut f.session, negotiated);
+        }
+        f.install(deny(&[])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.drain().await;
+        // Refused if the session closed already.
+        let _ = f.replay(V6).await;
+        f.drain().await;
+        assert!(
+            !f.session
+                .gr_retained_connection
+                .import_replay_owed(|_| true)
+        );
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Idle,
+            "refresh {refresh}"
+        );
+    }
+}
+
+fn asns(list: &str) -> rustbgpd_policy::datasets::DatasetData {
+    parse_dataset_text(list, DatasetKind::Asn).unwrap()
+}
+
+fn from_origin(route: Prefix, origin: u32) -> UpdateMessage {
+    sent_message((route, 0), Sent { med: 1, origin }, false)
+}
+
+/// Three routes, from origins 65011 to 65013, and a limit of two for each
+/// family or for both. The first one is accepted because its origin is in the
+/// dataset, the second because it is Valid. Then a new table makes the third
+/// Valid in its place, and that one comes before the second has its turn.
+async fn swapping_beside_a_dataset(
+    routes: [Prefix; 3],
+    aggregate: bool,
+) -> (Fixture, Arc<DatasetHandle>) {
+    let dataset = DatasetHandle::new("listed", DatasetKind::Asn, asns("65011\n"));
+    let dataset = Arc::new(dataset);
+    let [second, third] = [roa(routes[1], 65012), roa(routes[2], 65013)];
+    let table = vrps(vec![second.clone()]);
+    let mut f = fixture_with(table, accept_origins_in(&dataset), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        if aggregate {
+            config.max_prefixes = Some(2);
+        } else {
+            config.max_prefixes_ipv4 = Some(2);
+            config.max_prefixes_ipv6 = Some(2);
+        }
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    for (route, origin) in routes.into_iter().zip(65011..) {
+        f.session.process_update(from_origin(route, origin)).await;
+    }
+    assert_eq!(f.session.known_prefix_count(), 2);
+    let table = vrps(vec![third.clone()]);
+    let delta = leading_to(&table, changed_vrps(vec![second, third]));
+    f.validation.send_replace(table);
+    f.session.revalidate_import(&delta);
+    let sent = from_origin(routes[2], 65013);
+    f.session.process_update(sent).await;
+    assert_eq!(f.session.known_prefix_count(), 3);
+    (f, dataset)
+}
+
+/// Meanwhile the dataset changes, and the peer is asked for its routes. The
+/// session closes only over the result: when it has evaluated what it keeps, and
+/// not before the peer has answered over routes that the dataset refuses now.
+#[tokio::test]
+async fn a_dataset_change_during_a_replay_closes_only_over_the_result() {
+    let families = [[0, 0, 0], [1, 1, 1], [0, 1, 0], [1, 0, 1]];
+    for (families, bits) in families
+        .into_iter()
+        .flat_map(|families| (0..8).map(move |bits| (families, bits)))
+    {
+        let [fits, before, between] = [0, 1, 2].map(|bit| bits >> bit & 1 == 1);
+        let case = format!(
+            "{families:?}, fits {fits}, evaluated before the requests {before}, \
+             between them {between}"
+        );
+        let mut index = 0;
+        let routes = families.map(|family| {
+            index += 1;
+            model_prefix(family, index)
+        });
+        let aggregate = families[0] != families[1];
+        let (mut f, dataset) = swapping_beside_a_dataset(routes, aggregate).await;
+        let list = if fits { "65012\n" } else { "65011\n65012\n" };
+        dataset.refresh(asns(list)).unwrap();
+        if before {
+            f.drain().await;
+        } else {
+            f.replay(V4).await.unwrap();
+            if between {
+                f.drain().await;
+            }
+            if fits || !between {
+                f.replay(V6).await.unwrap();
+                assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+            }
+        }
+        f.drain().await;
+        if !fits {
+            assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}");
+            continue;
+        }
+        assert_eq!(f.session.fsm.state(), SessionState::Established, "{case}");
+        assert_eq!(f.session.known_prefix_count(), 2, "{case}");
+        assert!(deadline(&f.session).is_none(), "{case}");
+        let leak = from_origin(model_prefix(families[0], 4), 65012);
+        f.session.process_update(leak).await;
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{case}: a leak");
+    }
+}
+
+/// An operator asks for the routes again and again while kept ones wait. That
+/// changes nothing here: no route is evaluated once more and no limit rises, so
+/// a leak closes the session at the same route.
+#[tokio::test]
+async fn repeated_soft_resets_during_a_replay_allow_no_more() {
+    for (resets, leaks) in [(0, false), (3, false), (0, true), (3, true)] {
+        let case = format!("{resets} resets, leaks {leaks}");
+        let routes = [ONE, TWO, THREE].map(v4);
+        let (mut f, _dataset) = swapping_beside_a_dataset(routes, false).await;
+        let end = deadline(&f.session);
+        let before = evaluations(&f);
+        let mut leaked = 0;
+        while f.session.fsm.state() == SessionState::Established {
+            for _ in 0..resets {
+                f.ask_the_peer().await;
+            }
+            assert_eq!(deadline(&f.session), end, "{case}");
+            if !leaks {
+                break;
+            }
+            leaked += 1;
+            let leak = from_origin(model_prefix(0, leaked), 65011);
+            f.session.process_update(leak).await;
+            f.rib_routes();
+        }
+        if leaks {
+            // Two over the limit, for two that were accepted when the work began.
+            assert_eq!(leaked, 2, "{case}");
+        } else {
+            f.drain().await;
+            f.survives(2, &case);
+            assert_eq!(
+                evaluations(&f) - before,
+                2,
+                "{case}: the two that the table names"
+            );
+        }
+    }
+}
+
+/// A dataset that keeps changing has the kept routes evaluated again each time,
+/// but only until the deadline of the first change.
+#[tokio::test]
+async fn repeated_dataset_changes_do_not_move_the_deadline() {
+    tokio::time::pause();
+    let routes = [ONE, TWO, THREE].map(v4);
+    let (mut f, dataset) = swapping_beside_a_dataset(routes, false).await;
+    let end = deadline(&f.session).unwrap();
+    for change in 0..4 {
+        tokio::time::advance(Duration::from_mins(1)).await;
+        let list = ["65011\n65012\n", "65011\n"][change % 2];
+        dataset.refresh(asns(list)).unwrap();
+        f.replay(V4).await.unwrap();
+        assert!(!expire(&mut f.session).await, "change {change}");
+        assert!(f.session.revalidation_pending(), "change {change}");
+        assert_eq!(deadline(&f.session), Some(end), "change {change}");
+    }
+    tokio::time::advance(Duration::from_mins(1)).await;
+    assert!(expire(&mut f.session).await);
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+}
+
+/// Every new table for four routes, of which two are accepted and two fill the
+/// bound on rejects. The replay may overflow, but then no more are accepted
+/// than before: each further reject was accepted until then.
+#[tokio::test]
+async fn an_overflow_in_a_replay_of_one_family_is_within_the_limit() {
+    let routes = [0, 1, 2, 3].map(|index| model_prefix(0, index));
+    let table = |refused: u32| {
+        let refused = (0..4).filter(|bit| refused >> bit & 1 == 1);
+        vrps(refused.map(|bit| roa(routes[bit], HOLDER)).collect())
+    };
+    let mut overflows = 0;
+    for old in (0..16_u32).filter(|old| old.count_ones() == 2) {
+        for new in 0..16_u32 {
+            let case = format!("refused {old:04b}, then {new:04b}");
+            let mut f = fixture_with(table(old), deny_invalid(true), |config| {
+                config.max_prefix_action = MaxPrefixAction::Shutdown;
+                config.max_prefixes_ipv4 = Some(2);
+            })
+            .await;
+            negotiate(&mut f.session, true, false);
+            let store = f.session.validation_retention.as_mut().unwrap();
+            store.set_reject_limit(2);
+            // A message each, so that they are evaluated one by one.
+            for (med, route) in (0..).zip(routes) {
+                let sent = Sent { med, origin: 65010 };
+                let message = sent_message((route, 0), sent, false);
+                f.session.process_update(message).await;
+            }
+            assert_eq!(f.session.known_unicast_v4, 2, "{case}");
+            f.revalidate(table(new), ValidationDelta::Rpki(None)).await;
+            f.drain().await;
+            let up = f.session.fsm.state() == SessionState::Established;
+            if new.count_ones() < 2 {
+                assert!(!up, "{case}: too many routes");
+                continue;
+            }
+            assert!(up, "{case}");
+            assert!(f.session.known_unicast_v4 <= 2, "{case}");
+            if coverage(&f.session, Afi::Ipv4) == Coverage::Overflowed {
+                overflows += 1;
+            }
+        }
+    }
+    assert!(overflows > 0);
+}
+
+/// What import policy was asked for since the session began.
+fn evaluations(f: &Fixture) -> u64 {
+    let counters = &f.session.config.neighbor_counters;
+    counters.import_policy_routes_permitted() + counters.import_policy_routes_denied()
+}
+
+/// Four routes, from origins 65011 to 65014. The first is accepted for its
+/// origin, the second because it is Valid.
+async fn two_accepted_of_four(
+    change: impl FnOnce(&mut TransportConfig),
+) -> (Fixture, Arc<DatasetHandle>) {
+    let dataset = DatasetHandle::new("listed", DatasetKind::Asn, asns("65011\n"));
+    let dataset = Arc::new(dataset);
+    let table = vrps(vec![roa(model_prefix(0, 1), 65012)]);
+    let mut f = fixture_with(table, accept_origins_in(&dataset), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(2);
+        change(config);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    f.send_four().await;
+    assert_eq!(f.session.known_unicast_v4, 2);
+    (f, dataset)
+}
+
+impl Fixture {
+    /// Ask the peer for its IPv4 routes, whatever is kept.
+    async fn ask_the_peer(&mut self) {
+        let (reply, answer) = oneshot::channel();
+        let command = PeerCommand::SendRouteRefresh {
+            afi: V4.0,
+            safi: V4.1,
+            replay_retained: false,
+            reply,
+        };
+        let _ = self.session.handle_command(command).await;
+        answer.await.unwrap().unwrap();
+    }
+
+    async fn send_four(&mut self) {
+        for (index, origin) in (0..4).zip(65011..) {
+            let sent = from_origin(model_prefix(0, index), origin);
+            self.session.process_update(sent).await;
+        }
+    }
+
+    /// What can happen between a request to the peer and its answer. It ends as
+    /// it began, with a limit of two that closes the session.
+    async fn pass_time(&mut self, between: &str, dataset: &DatasetHandle) {
+        match between {
+            "no first limit" => {
+                set_limits(&mut self.session, |config| {
+                    config.max_prefixes_ipv4 = Some(2);
+                })
+                .await;
+            }
+            "a soft reset" => self.replay(V4).await.unwrap(),
+            "the same dataset for the second time" => {
+                dataset.refresh(asns("64998\n")).unwrap();
+                self.replay(V4).await.unwrap();
+            }
+            "a table that changes nothing" => self.tell_valid(&[1]),
+            "a limit that another table change did not find" => {
+                set_limits(&mut self.session, |config| config.max_prefixes_ipv4 = None).await;
+                self.tell_valid(&[1]);
+                self.drain().await;
+                set_limits(&mut self.session, |config| {
+                    config.max_prefixes_ipv4 = Some(2);
+                })
+                .await;
+            }
+            "another action that another table change did not find" => {
+                let action =
+                    |action| move |config: &mut TransportConfig| config.max_prefix_action = action;
+                set_limits(&mut self.session, action(MaxPrefixAction::Warning)).await;
+                self.tell_valid(&[1]);
+                self.drain().await;
+                set_limits(&mut self.session, action(MaxPrefixAction::Shutdown)).await;
+            }
+            "the answer of the peer" => {
+                self.session.begin_refresh_accounting(V4.0, V4.1);
+                self.send_four().await;
+                self.session.end_refresh_accounting(V4.0, V4.1);
+                self.finish_sweep().await;
+            }
+            "a full table" => {
+                assert!(matches!(
+                    self.session.revalidate_import(&ValidationDelta::Rpki(None)),
+                    ImportRevalidation::Local { .. }
+                ));
+            }
+            "a new start of the family" => {
+                for index in 0..4 {
+                    let gone = model_withdraw((model_prefix(0, index), 0), false);
+                    self.session.process_update(gone).await;
+                }
+                self.send_four().await;
+            }
+            _ => {}
+        }
+    }
+
+    /// A partial change to a table in which these of the four are Valid. It
+    /// names the last three.
+    fn tell_valid(&mut self, valid: &[u32]) {
+        let entry = |&index: &u32| roa(model_prefix(0, index), 65011 + index);
+        let table = vrps(valid.iter().map(entry).collect());
+        let changed = [1, 2, 3].iter().map(entry).collect();
+        let delta = leading_to(&table, changed_vrps(changed));
+        self.validation.send_replace(table);
+        self.session.revalidate_import(&delta);
+    }
+}
+
+/// A dataset or the policy changes while nothing is evaluated here, so that is
+/// left to the peer. Then a table changes, and in the end two routes fit the
+/// limit of two. The first of the four, which only the earlier change refuses,
+/// closes nothing, whatever happens in between. Without a full evaluation in
+/// between, all four are evaluated once more, and only for the first table.
+#[tokio::test]
+async fn a_table_change_before_the_peer_answers_closes_nothing() {
+    for (between, again) in [
+        ("nothing", 4),
+        ("no first limit", 4),
+        ("a new policy", 4),
+        ("a soft reset", 4),
+        ("the same dataset for the second time", 4),
+        ("a table that changes nothing", 0),
+        ("a limit that another table change did not find", 4),
+        ("another action that another table change did not find", 4),
+        // Nothing records that the peer is done.
+        ("the answer of the peer", 4),
+        ("a full table", 0),
+        ("a new start of the family", 0),
+    ] {
+        let unlisted = DatasetHandle::new("listed", DatasetKind::Asn, asns("64999\n"));
+        let unlisted = Arc::new(unlisted);
+        let (mut f, dataset) = two_accepted_of_four(|config| {
+            if between == "no first limit" {
+                config.max_prefixes_ipv4 = None;
+            }
+        })
+        .await;
+        if between == "a new policy" {
+            let valid_first = reading(
+                &unlisted,
+                "dataset asn-set listed\n\
+                 policy ingress { \
+                   term valid { if route.rpki == valid { accept } } \
+                   term listed { if route.origin-as in listed { accept } } \
+                   term other { reject } \
+                 }",
+            );
+            f.install(valid_first).await.unwrap();
+        } else {
+            dataset.refresh(asns("64999\n")).unwrap();
+        }
+        f.replay(V4).await.unwrap();
+        f.drain().await;
+        f.pass_time(between, &dataset).await;
+        f.drain().await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Established,
+            "{between}"
+        );
+        for (valid, again) in [([2, 3], again), ([1, 2], 0)] {
+            let before = evaluations(&f);
+            f.tell_valid(&valid);
+            f.drain().await;
+            f.survives(2, between);
+            assert_eq!(evaluations(&f) - before, 3 + again, "{between}: {valid:?}");
+        }
+        // What the peer still owes lets no leak in.
+        for dataset in [&dataset, &unlisted] {
+            dataset.refresh(asns("64997\n")).unwrap();
+        }
+        f.replay(V4).await.unwrap();
+        f.session
+            .process_update(from_origin(model_prefix(0, 9), 64997))
+            .await;
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Idle,
+            "{between}: a leak"
+        );
+        let store = f.session.validation_retention.as_ref().unwrap();
+        assert!(store.judged.iter().all(Option::is_none), "{between}");
+    }
+}
+
+/// The table changes while the peer answers. The routes that it has yet to send
+/// again and that were refused wait for that. The accepted ones do not.
+#[tokio::test]
+async fn a_table_change_while_the_peer_answers_closes_nothing() {
+    for sent in 0..=4 {
+        let (mut f, dataset) = two_accepted_of_four(|_| {}).await;
+        dataset.refresh(asns("64999\n")).unwrap();
+        f.replay(V4).await.unwrap();
+        f.drain().await;
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        for (step, index) in [3, 2, 1, 0].into_iter().enumerate() {
+            if step == sent {
+                f.tell_valid(&[2, 3]);
+                f.drain().await;
+            }
+            let route = from_origin(model_prefix(0, index), 65011 + index);
+            f.session.process_update(route).await;
+        }
+        if sent == 4 {
+            f.tell_valid(&[2, 3]);
+        }
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.drain().await;
+        f.survives(2, &format!("{sent} sent before the table change"));
+    }
+}
+
+/// Only a limit that can close the session has the kept routes evaluated for a
+/// change that the peer answers, whether a table changed before it or after.
+#[tokio::test]
+async fn a_dataset_change_costs_nothing_without_a_limit_that_can_close() {
+    type Change = fn(&mut TransportConfig);
+    let cases: [(&str, u64, Change); 5] = [
+        ("IPv4 limit", 4, |_| {}),
+        ("no limit", 0, |config| config.max_prefixes_ipv4 = None),
+        ("block", 0, |config| {
+            config.max_prefix_action = MaxPrefixAction::Block;
+        }),
+        ("warning", 0, |config| {
+            config.max_prefix_action = MaxPrefixAction::Warning;
+        }),
+        ("IPv6 limit", 0, |config| {
+            config.max_prefixes_ipv4 = None;
+            config.max_prefixes_ipv6 = Some(1);
+        }),
+    ];
+    for (name, all, change) in cases {
+        for table_first in [false, true] {
+            let case = format!("{name}, table first {table_first}");
+            let (mut f, dataset) = two_accepted_of_four(change).await;
+            let before = evaluations(&f);
+            if table_first {
+                f.tell_valid(&[1]);
+            }
+            dataset.refresh(asns("64999\n")).unwrap();
+            f.replay(V4).await.unwrap();
+            if !table_first {
+                assert!(!f.session.revalidation_pending(), "{case}");
+                f.tell_valid(&[1]);
+            }
+            f.drain().await;
+            // A family that is queued as a whole takes in what was queued of it.
+            let named = if table_first && all > 0 { 0 } else { 3 };
+            assert_eq!(evaluations(&f) - before, named + all, "{case}");
+        }
+    }
+}
+
+/// A path over the path limit is kept, and the peer is asked for a dataset. Only
+/// `shutdown` could close the session over it.
+#[tokio::test]
+async fn a_path_that_waits_under_block_costs_nothing_for_a_dataset() {
+    let refused = |asn| parse_dataset_text(asn, DatasetKind::Asn).unwrap();
+    let dataset = DatasetHandle::new("refused", DatasetKind::Asn, refused("65098\n"));
+    let dataset = Arc::new(dataset);
+    let mut f = limited(MaxPrefixAction::Block, 10, deny_origins_in(&dataset)).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for path_id in [1, 2] {
+        f.announce_path((v4(ONE), path_id), 1).await;
+    }
+    f.drain().await;
+    assert_eq!(f.retained_path(ONE, 2), Some(false), "it waits");
+    dataset.refresh(refused("65097\n")).unwrap();
+    f.ask_the_peer().await;
+    assert!(!f.session.revalidation_pending());
+}
+
+/// The same for the other family: what waits for the peer is evaluated for each
+/// family that a limit can close.
+#[tokio::test]
+async fn a_table_change_before_the_peer_answers_for_ipv6_closes_nothing() {
+    let dataset = DatasetHandle::new("listed", DatasetKind::Asn, asns("65011\n"));
+    let dataset = Arc::new(dataset);
+    let route = |index| model_prefix(1, index);
+    let table = vrps(vec![roa(route(1), 65012)]);
+    let mut f = fixture_with(table, accept_origins_in(&dataset), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv6 = Some(2);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    for (index, origin) in (0..3).zip(65011..) {
+        let sent = from_origin(route(index), origin);
+        f.session.process_update(sent).await;
+    }
+    assert_eq!(f.session.known_unicast_v6, 2);
+    dataset.refresh(asns("64999\n")).unwrap();
+    f.replay(V6).await.unwrap();
+    let table = vrps(vec![roa(route(1), 65012), roa(route(2), 65013)]);
+    let delta = leading_to(&table, changed_vrps(vec![roa(route(2), 65013)]));
+    f.revalidate(table, delta).await;
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert_eq!(f.session.known_unicast_v6, 2);
 }

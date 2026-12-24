@@ -303,7 +303,8 @@ impl RibManager {
                     self.stamp_received_write(peer);
                     let family = (afi, safi);
                     let gr = is_gr_peer;
-                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr });
+                    let expiry = false;
+                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr, expiry });
                     return;
                 };
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
@@ -357,9 +358,9 @@ impl RibManager {
             awaiting.remove(&family);
         }
 
-        // Collect the affected keys BEFORE the sweep below removes the
-        // non-readvertised ones, so the recompute both withdraws swept keys
-        // downstream and re-promotes the retained ones.
+        // A replay already replaced the received row. Only paths still
+        // marked for this sweep can change selection at End-of-RIB.
+        let swept = |stale: bool, long: bool| (gr && stale) || (!keep_llgr_stale && long);
         let rib = self.ribs.get(&peer);
         let bound = |len: fn(&AdjRibIn) -> usize, applies: bool| {
             if applies { rib.map_or(0, len) } else { 0 }
@@ -386,42 +387,44 @@ impl RibManager {
             HashSet::with_capacity(bound(AdjRibIn::rtc_len, safi == Safi::RtConstrain));
         inventory();
         if let Some(rib) = rib {
-            // FlowSpec selection keys are AFI-scoped: every rule of this AFI
-            // is re-selected whatever the End-of-RIB's SAFI.
             for route in rib.iter_flowspec().inspect(|_| inventory()) {
-                if route.afi == afi {
+                if route.family() == family && swept(route.is_stale, route.is_llgr_stale) {
                     fs_affected.insert(route.selection_key());
                 }
             }
             if family == (Afi::L2Vpn, Safi::Evpn) {
                 for route in rib.iter_evpn().inspect(|_| inventory()) {
-                    evpn_affected.insert(route.key());
+                    if swept(route.is_stale, route.is_llgr_stale) {
+                        evpn_affected.insert(route.key());
+                    }
                 }
             }
             if safi == Safi::MplsVpn {
                 for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
-                    if route.afi_safi() == family {
+                    if route.afi_safi() == family && swept(route.is_stale, route.is_llgr_stale) {
                         vpn_affected.insert(route.key());
                     }
                 }
             }
             if safi == Safi::LabeledUnicast {
                 for route in rib.iter_labeled_slots().inspect(|_| inventory()).flatten() {
-                    if route.afi_safi() == family {
+                    if route.afi_safi() == family && swept(route.is_stale, route.is_llgr_stale) {
                         labeled_affected.insert(route.key());
                     }
                 }
             }
             if let Some(bgpls_family) = bgpls_family {
                 for route in rib.iter_bgpls().inspect(|_| inventory()) {
-                    if route.family == bgpls_family {
+                    if route.family == bgpls_family && swept(route.is_stale, route.is_llgr_stale) {
                         bgpls_affected.insert(route.key());
                     }
                 }
             }
             if safi == Safi::RtConstrain {
                 for route in rib.iter_rtc().inspect(|_| inventory()) {
-                    rtc_affected.insert(route.key());
+                    if swept(route.is_stale, route.is_llgr_stale) {
+                        rtc_affected.insert(route.key());
+                    }
                 }
             }
         }
@@ -641,10 +644,15 @@ impl RibManager {
         }
     }
 
-    /// The last page of a paged End-of-RIB has reached every receiver.
+    /// The last page of a paged End-of-RIB, or of an LLST that ran out before
+    /// it, has reached every receiver.
     pub(super) fn finish_paged_end_of_rib(&mut self, peer: PeerId, sweep: EndOfRibSweep) {
         self.finish_paged_retention(peer);
-        self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        if sweep.expiry {
+            self.finish_llgr_expiry(peer, false);
+        } else {
+            self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
+        }
     }
 
     /// Lift the RFC 5291 §6 initial-advertisement gate for one family and

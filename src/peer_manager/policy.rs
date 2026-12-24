@@ -7343,17 +7343,15 @@ impl PeerManager {
         // whole convergence and an undelivered one is fatal. A down peer with
         // nothing retained owes no refresh, so the guard below must not fire
         // for it.
-        let rfc8212_refresh_required = if rfc8212_fatal_transition {
-            self.qualify_rfc8212_import_transition(
-                &peer_key,
-                rib_budget.as_deref_mut(),
-                operator_reads,
-                None,
-            )
-            .await?
-        } else {
-            false
-        };
+        let rfc8212_refresh_required = rfc8212_fatal_transition
+            && self
+                .qualify_rfc8212_import_transition(
+                    &peer_key,
+                    rib_budget.as_deref_mut(),
+                    operator_reads,
+                    None,
+                )
+                .await?;
 
         let Some((handle, managed)) = self.peers.get_mut_with_handle(&peer_key) else {
             return Ok(());
