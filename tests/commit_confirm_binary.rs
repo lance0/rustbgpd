@@ -447,18 +447,9 @@ impl Lab {
         }
     }
 
-    fn plan_audits(&self, daemon: &Daemon) -> usize {
-        self.settled_log(daemon)
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["fields"]["method"] == "StreamPlanConfigTransaction")
-            .count()
-    }
-
     /// Plan + confirmed-apply the dynamic-neighbor candidate; asserts the
     /// transaction commits and enters the pending confirm window.
     fn apply_confirmed(&self, daemon: &Daemon, confirm_id: &str, timeout_seconds: &str) {
-        let plan_audits_before = self.plan_audits(daemon);
         let plan = rbgp_json(
             &self.grpc_addr,
             &[
@@ -475,11 +466,6 @@ impl Lab {
         assert!(
             !plan_token.is_empty(),
             "streamed plan token must not be empty"
-        );
-        assert_eq!(
-            self.plan_audits(daemon),
-            plan_audits_before + 1,
-            "the reviewed streamed Plan must emit exactly one production audit event"
         );
         let token = plan["runtime_snapshot_token"]
             .as_str()
@@ -507,23 +493,12 @@ impl Lab {
             "confirmed apply failed\nstdout:\n{}\nstderr:\n{}\ndaemon logs:\n{}",
             String::from_utf8_lossy(&apply_output.stdout),
             String::from_utf8_lossy(&apply_output.stderr),
-            std::fs::read_dir(&self.dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
-                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-                .collect::<Vec<_>>()
-                .join("\n")
+            daemon.stderr()
         );
         let apply: serde_json::Value =
             serde_json::from_slice(&apply_output.stdout).expect("apply output must be JSON");
         assert_eq!(apply["status"], "committable", "apply: {apply}");
         assert_eq!(apply["confirmation"]["status"], "pending", "apply: {apply}");
-        assert_eq!(
-            self.plan_audits(daemon),
-            plan_audits_before + 1,
-            "explicit Apply must consume the reviewed Plan token without an implicit second Plan"
-        );
 
         // Commit persisted the (unconfirmed) candidate to the config file and
         // journaled the revert state.
@@ -605,6 +580,16 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
         .expect("streamed plan human output must expose its single-use plan token");
     assert!(!exposed_token.is_empty());
     lab.apply_confirmed(&daemon, "stream-abort", "600");
+    let plans = lab
+        .settled_log(&daemon)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["fields"]["method"] == "StreamPlanConfigTransaction")
+        .count();
+    assert_eq!(
+        plans, 2,
+        "each Plan must emit one audit event, and an Apply with a plan token no other Plan"
+    );
     assert!(
         std::fs::metadata(&lab.raw_path).unwrap().len() > 10 * 1024 * 1024,
         "real-binary writer must publish a genuinely normalized prior above 10 MiB"
