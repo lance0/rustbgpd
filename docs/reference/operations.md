@@ -2294,6 +2294,11 @@ a session reset. With `retain_pre_policy` and no received-prefix bound, the
 session keeps the withheld unicast ID and evaluates it again when its prefix
 has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
 off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
+While the session evaluates
+[kept routes](configuration.md#keep-pre-policy-routes-retain_pre_policy) again,
+an over-limit unicast ID it keeps waits for the result instead. It counts as an
+attempt also if there is room for it in the end. Evaluating a kept over-limit ID
+again is no further attempt.
 Under `"warning"`, the excess is admitted and counted as a warning only
 below a hard ceiling of `max(receive_max, 1024)` path IDs per prefix; at the
 ceiling it is withheld and counted as `"block"`. So `"warning"` warns only
