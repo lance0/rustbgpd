@@ -3453,8 +3453,9 @@ impl PeerManager {
         let settings = self.current_config.bind_time_settings(&neighbor);
         let port = self.port_mut(name);
         port.rib_peer = port.rib_peer.or(Some(rib_peer));
-        port.bound = Some(key);
+        port.bound = Some(key.clone());
         port.settings = settings;
+        self.end_trial_disable(&key);
         self.publish_bound_address(name, endpoint.address);
         Ok(BindPortOutcome::Bound)
     }

@@ -1653,10 +1653,14 @@ rename.
   and the edit stays on disk.
   - A config transaction (`rbgp config apply`, rollback, gNMI `Set`)
     compensates its runtime change and returns `FAILED_PRECONDITION`.
-  - A neighbor, policy, peer-group or FIB-table RPC cannot undo its runtime
-    change. It returns `INTERNAL` and the daemon
-    [fences and exits 70](#runtime-config-settlement-fail-stop). The
-    supervisor restarts it from the edited file.
+  - A neighbor, policy, or peer-group RPC cannot undo its runtime change.
+    The daemon [fences and exits 70](#runtime-config-settlement-fail-stop),
+    so the call ends without a gRPC status. The supervisor restarts the
+    daemon from the edited file.
+  - A FIB-table RPC restores its previous table set and returns
+    `FAILED_PRECONDITION` (`FIB candidate was not published: …`); the
+    daemon keeps running. If that restoration cannot be proven, the daemon
+    fences and exits 70 in the same way.
 
 A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
 the accepted config file's `[[fib_tables]]` differ from the running FIB
@@ -3005,7 +3009,7 @@ The telemetry HTTP listener exposes these read-only paths:
 
 | Path | Success | Failure |
 |------|---------|---------|
-| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render exceeds 5 s (the render itself keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
+| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render slot plus the render itself exceeds 5 s (the render keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
 | `/livez` | `200 ok` once the listener accepts connections | No actor checks. While all 64 connections are in use, the listener closes connections that have not sent their request line within 250 ms of being accepted, oldest first, so idle or slow-sending clients cannot keep `/livez` and `/readyz` waiting for a connection |
 | `/readyz` | `200 ready` when PeerManager and RIB respond within 200 ms total and the gRPC server is not being restarted | `503 not ready: <reason>`; `gRPC server is restarting` between an unexpected gRPC server exit and its restart |
 | `/dp-readyz` (opt-in alpha) | `200 dataplane workers ready` after each configured FIB/EVPN worker has completed an initial attempt and continues making progress | `404` when disabled; `503` when not configured, starting, unavailable, closed, stale, or an EVPN L3 write remains unresolved for more than two dump intervals (`evpn kernel held L3 write`) |
@@ -5330,7 +5334,10 @@ an incomplete list. A query with `--path-id` still resolves that one path.
 `--direction export` runs the
 [export dry run](#explain-an-export-decision-why-diddidnt-route-x-go-to-peer-y)
 under the same verb (identical to `rbgp rib --prefix <cidr> advertised <peer>
---explain` without RD, labeled, or source flags); it needs no configuration.
+--explain` without RD, labeled, or source flags); it needs no
+`[policy.explain]` configuration, but the peer must be registered for outbound
+updates (a configured peer that is down or not yet registered returns
+`NOT_FOUND`).
 
 The address family is inferred from the prefix (IPv4 / IPv6 unicast).
 Each result reports an outcome:
@@ -6011,6 +6018,11 @@ rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.2 --explain --labeled
 # JSON for scripting
 rbgp --json rib --prefix 203.0.113.0/24 advertised 10.0.0.2 --explain
 ```
+
+The target peer must be registered for outbound updates. A configured peer
+that is down or whose outbound registration is still pending fails with
+`NOT_FOUND` (`not found: peer not registered for outbound updates`) rather
+than returning a ladder.
 
 The gate ladder, in live evaluation order (unicast single-best):
 `best_route` (Loc-RIB best exists) -> `split_horizon` (not sent back to
