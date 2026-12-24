@@ -110,7 +110,7 @@ CORE_TESTS_COMMANDS = (
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
-    "cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2",
+    "cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/2",
     "cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation",
     "cargo test --locked --workspace --doc",
     "cargo test --locked -p rustbgpd-wire --features tokio-codec",

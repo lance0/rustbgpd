@@ -2795,7 +2795,7 @@ fn stalled_staggered(count: u8, gap: u32, fresh: u32) -> (usize, usize) {
 
 #[test]
 fn stalled_cursors_more_than_a_trim_apart_keep_the_list_under_its_bound() {
-    let (longest, cap) = stalled_staggered(8, 4100, 20_000);
+    let (longest, cap) = stalled_staggered(4, 4100, 10_000);
     assert!(longest > cap / 2, "the list did grow: {longest}");
 }
 

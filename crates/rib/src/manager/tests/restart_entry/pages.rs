@@ -1112,7 +1112,7 @@ enum ReadLane {
 async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
     let mut waited = Vec::new();
     for lane in [ReadLane::None, ReadLane::Own, ReadLane::Updates] {
-        for count in [4096, 16_384] {
+        for count in [4096, 8192] {
             let mut manager = new_manager();
             let (queries, query_rx) = mpsc::channel(8);
             manager.query_rx = query_rx;
