@@ -3703,15 +3703,16 @@ The allowance covers only routes that are evaluated from what the session keeps.
 When the daemon asks the peer for its routes instead, for example because a
 family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
-a session that is close to its limit. An RPKI or ASPA change does not, nor does
-a dataset that changes while kept routes are still being evaluated, as long as
-nothing is missing from what the session keeps: it then evaluates that as well,
-if an accepted-prefix limit or `add_path.receive_max` can close it. If routes
-are missing, it does so when the refresh that brings them ends. If a policy
-change also lowered a limit, the routes already above it have five minutes to
-go. If it came while kept routes were still being evaluated, the routes above a
-limit have what is left of the five minutes. If some are still above the limit
-when the peer is done, the session closes at the end of that time, not at once.
+a session that is close to its limit. An RPKI or ASPA change does not, also
+before the peer has answered for an earlier change, nor does a dataset that
+changes while kept routes are still being evaluated, as long as nothing is
+missing from what the session keeps: it then evaluates that as well, if an
+accepted-prefix limit or `add_path.receive_max` can close it. If routes are
+missing, it does so when the refresh that brings them ends. If a policy change
+also lowered a limit, the routes already above it have five minutes to go. If it
+came while kept routes were still being evaluated, the routes above a limit have
+what is left of the five minutes. If some are still above the limit when the
+peer is done, the session closes at the end of that time, not at once.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 
