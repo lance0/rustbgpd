@@ -214,6 +214,113 @@ fn a_denial_lifted_during_the_walk_leaves_the_buckets_out() {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
+/// Start `rider` over on a scan of its own, once it holds rows.
+fn start_over(manager: &mut RibManager, rider: &mut Rider) {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ChangeOutsideScan;
+
+    run(manager, std::slice::from_mut(rider), &[], |_, riders| {
+        !riders[0].rows.is_empty()
+    });
+    rider.rows.clear();
+    assert!(manager.recover_initial_member_replay(receiver(rider.n), ChangeOutsideScan));
+}
+
+// Clients that start over read a few denied keys as a list behind the group's
+// table: one more turn for each client, and no pass over the Loc-RIB buckets.
+#[test]
+fn a_few_denied_routes_cost_a_client_that_starts_over_one_turn() {
+    const ROWS: usize = 40 * PAGE + PAGE / 2;
+    TEST_PAGE_ROWS.set(PAGE);
+    let mut clean = 0;
+    for denied in [0, 1, 20] {
+        let blocked: Vec<_> = (0..denied).map(|n| prefixes(n * 100 + 7)[0]).collect();
+        let (handle, policy) = blocked_policy();
+        handle.refresh(prefix_dataset(blocked.iter().copied()));
+        let (mut published, mut riders) = published_under(ROWS, None, &policy);
+        let manager = &mut published.manager;
+        for n in 2..=8 {
+            riders.push(Rider::new(n, policy_client(manager, n, None, &policy)));
+        }
+        for rider in &mut riders {
+            start_over(manager, rider);
+        }
+        let visits = || work("initial_member_replay_visits");
+        let read = buckets();
+        let (mut turns, mut peak) = (0, 0);
+        while !complete(manager, &riders) {
+            let before = visits();
+            turn(manager);
+            turns += 1;
+            assert!(turns < 10_000);
+            peak = peak.max(visits() - before);
+            riders.iter_mut().for_each(Rider::read);
+        }
+        eprintln!("{denied} denied: {turns} turns");
+        assert_eq!(buckets(), read, "{denied} denied");
+        assert!(peak <= PAGE, "{denied} denied: {peak}");
+        if denied == 0 {
+            clean = turns;
+        }
+        assert!(turns <= clean + riders.len(), "{turns} over {clean}");
+        let mut expected = table_from(SOURCE, ROWS);
+        expected.retain(|key, _| !blocked.contains(key));
+        for rider in &riders {
+            assert_eq!(rider.table, expected, "rider {}", rider.n);
+            assert_eq!(rider.rows.len(), expected.len(), "rider {}", rider.n);
+            let found = denials(manager, rider.n);
+            assert_eq!(found, sourced(blocked.iter().copied()));
+        }
+    }
+}
+
+// What is denied changes before each turn of a client that starts over: in
+// the table, before, at and behind the list or the buckets, and in the sweep.
+#[test]
+fn denials_that_change_before_any_turn_reach_a_client_that_starts_over() {
+    TEST_PAGE_ROWS.set(PAGE);
+    let [low, high] = [3, 200].map(|n| prefixes(n)[0]);
+    let few = |keys: &[Prefix]| keys.iter().copied().collect::<BTreeSet<_>>();
+    let changes = [
+        (few(&[low]), few(&[])),
+        (few(&[]), few(&[low])),
+        (few(&[]), few(&[high])),
+        (few(&[low]), few(&[high])),
+        (few(&[high]), few(&[low, high])),
+        (few(&[low]), fifths()),
+        (fifths(), few(&[high])),
+    ];
+    for (old, new) in changes {
+        let mut at = 0;
+        loop {
+            let (handle, policy) = blocked_policy();
+            handle.refresh(prefix_dataset(old.iter().copied()));
+            let (mut published, mut riders) = published_under(SMALL, None, &policy);
+            let manager = &mut published.manager;
+            start_over(manager, &mut riders[0]);
+            for _ in 0..at {
+                turn(manager);
+                riders[0].read();
+            }
+            if complete(manager, &riders) {
+                break;
+            }
+            block(manager, &handle, new.iter().copied(), &[200, 1]);
+            run(manager, &mut riders, &[], |manager, riders| {
+                complete(manager, riders) && !manager.dirty_peers.contains(&receiver(1))
+            });
+            settle(manager);
+            riders[0].read();
+            let mut expected = table_from(SOURCE, SMALL);
+            expected.retain(|key, _| !new.contains(key));
+            let context = format!("{} to {} denied at turn {at}", old.len(), new.len());
+            assert_eq!(riders[0].table, expected, "{context}");
+            assert_eq!(denials(manager, 1), sourced(new.clone()), "{context}");
+            at += 1;
+        }
+        assert!(at > 2 * SMALL / PAGE, "{at} turns");
+    }
+}
+
 /// After a client's first page, every round withdraws the lowest page of
 /// routes and adds one behind the highest, so the table keeps its size and
 /// its end moves as fast as the client's scan. With `anchored`, further

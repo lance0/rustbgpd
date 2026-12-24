@@ -14,7 +14,7 @@ mod observation;
 #[cfg(feature = "bench-internals")]
 pub use observation::BenchReplayEvent;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use changes::ReplayChanges;
@@ -2173,11 +2173,20 @@ impl RibManager {
             };
             keys
         } else {
-            let page = self.loc_rib.take_member_replay_page(
-                peer,
-                &self.group_ribs[&gid].table,
-                self.replay_reconciles_denials(peer, gid),
-            );
+            let denials = self.replay_reconciles_denials(peer, gid);
+            let group = &self.group_ribs[&gid];
+            let history = self.policy_filtered_routes.get(&peer);
+            let page = self
+                .loc_rib
+                .take_member_replay_page(peer, &group.table, denials, || {
+                    let old = history.map_or(0, BTreeMap::len);
+                    let limit = registration_page_rows().checked_sub(old)?;
+                    let mut keys: Vec<_> = group.list_policy_filtered(limit)?.collect();
+                    keys.extend(history.into_iter().flat_map(BTreeMap::keys));
+                    keys.sort_unstable();
+                    keys.dedup();
+                    Some(keys)
+                });
             #[cfg(test)]
             super::slice_timing::record_work(
                 "initial_member_replay_visits",
