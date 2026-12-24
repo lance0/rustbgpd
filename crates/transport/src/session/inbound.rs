@@ -4827,6 +4827,7 @@ impl PeerSession {
         } else {
             Vec::new()
         };
+        let mut new_attempts = Vec::new();
         let mut path_admission = self.path_receive_admission(
             otc_rejected_unicast
                 .iter()
@@ -4847,8 +4848,10 @@ impl PeerSession {
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
             // One that waits already is no new attempt when it is evaluated again.
             let exceeded = admission.exceeded.iter();
-            self.record_path_receive_attempts(
-                exceeded.filter(|path| from_wire || !self.waits_over_path_limit(path)),
+            new_attempts.extend(
+                exceeded
+                    .filter(|path| from_wire || !self.waits_over_path_limit(path))
+                    .copied(),
             );
         }
         // LAN-472: an explicit withdrawal clears any retained reject for
@@ -5142,10 +5145,17 @@ impl PeerSession {
             import_policy_routes_permitted,
             import_policy_routes_denied,
         );
+        // One the peer is asked for counts when it is sent.
+        if from_wire || !self.asks_for_lost_paths() {
+            self.record_path_receive_attempts(&new_attempts);
+        }
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
         if !exceeded_paths.is_empty() && self.capped_during_replay(from_wire) {
             // Only a path that is kept can be judged later.
             exceeded_paths.retain(|path| !self.waits_over_path_limit(path));
+            if !from_wire {
+                self.ask_for_lost_paths(&mut exceeded_paths);
+            }
         }
         self.record_path_receive_attempts(&vpn_labeled_exceeded);
         exceeded_paths.append(&mut vpn_labeled_exceeded);

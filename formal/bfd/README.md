@@ -19,6 +19,8 @@ The rules come from RFC 5880.
 | After a detection time without packets, an end forgets the other's discriminator and its requested interval. | §6.8.1, §6.8.18 |
 | After a shutdown an end sends AdminDown for the other's detection time. | §6.8.16 |
 
+One rule is stricter than the RFC. An end in Init or Up accepts a zero Your Discriminator only with the My Discriminator that it already knows. RFC 5880 §6.8.6 does not ask for that; it keeps a forged packet from taking the session down.
+
 ## What is checked
 
 Both ends follow `rustbgpd-bfd`. The second one may also do what rustbgpd never does itself, because a peer may: change its timers while Up, hold the session down with a requested interval of zero, take the passive role, and use Demand mode.

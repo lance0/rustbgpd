@@ -25,6 +25,8 @@ The model covers IPv4 and IPv6 unicast, VPN and labeled unicast. Each step maps 
 | Path identifier | Lower received Add-Path identifier |
 | Handle | For two live handles of one endpoint after the path identifier, lower immutable handle order |
 
+Ranking GR-stale routes below fresh ones is rustbgpd's own choice. RFC 4724 defines no such step, and other implementations [differ](../../docs/reference/rfc-notes.md#stale-demotion-placement).
+
 No configuration option changes this order. There is no `always-compare-med` or deterministic-MED option because MED is always compared. A unicast or VPN route that carries SRv6 service SIDs but no usable one is removed before the comparison.
 
 ## Proofs

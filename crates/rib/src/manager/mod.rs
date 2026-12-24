@@ -1028,8 +1028,9 @@ pub struct RibManager {
     /// Local RFC 9234 role for the active outbound registration.
     peer_local_roles: HashMap<PeerId, Option<BgpRole>>,
     /// Current RFC 9234 egress-denied disposition, indexed by peer and
-    /// prefix so one-prefix churn never scans every denied route.
-    peer_otc_blocked: HashMap<PeerId, HashMap<Prefix, HashSet<u32>>>,
+    /// prefix so one-prefix churn never scans every denied route, and in
+    /// prefix order so one family is read without the other.
+    peer_otc_blocked: HashMap<PeerId, BTreeMap<Prefix, HashSet<u32>>>,
     /// OTC rejections waiting to ride the next reserved outbound envelope to
     /// transport's existing metric/event publisher. Every pending identity is
     /// also present in [`Self::peer_otc_blocked`].

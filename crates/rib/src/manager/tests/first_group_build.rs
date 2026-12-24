@@ -3581,11 +3581,23 @@ async fn drain_until_expiry_may_fire(manager: &mut RibManager, timer: ExpiryTime
 }
 
 // A second restart before End-of-RIB deletes the routes still stale from the
-// first (RFC 4724). Run after the stale timer instead, they would first be
-// promoted to long-lived stale and then survive the restart.
+// first (RFC 4724), here because the second session has no LLGR. Run after the
+// stale timer instead, they would first be promoted to long-lived stale and
+// then survive the restart.
 #[tokio::test(start_paused = true)]
 async fn gr_expiry_waits_for_a_retained_second_restart_end() {
-    let (mut manager, primary, stale, restart) = restarted_source_behind_a_writer(true);
+    let (mut manager, primary, stale, mut restart) = restarted_source_behind_a_writer(true);
+    if let RibUpdate::PeerGracefulRestart {
+        peer_llgr_capable,
+        peer_llgr_families,
+        llgr_stale_time,
+        ..
+    } = &mut restart
+    {
+        *peer_llgr_capable = false;
+        peer_llgr_families.clear();
+        *llgr_stale_time = 0;
+    }
     let source = peer_v4(SOURCE);
     primary.try_send(restart).unwrap();
     let due = manager.gr_stale_deadlines[&source];
