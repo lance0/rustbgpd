@@ -1,0 +1,15 @@
+reviewed: c6dfe7c95c0a2d38a593ac7f4278626bd79a2f2d
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session
+crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery
+crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_unicast_prefix
+crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row
+crates/rib/src/manager/peer_lifecycle.rs RibManager::advertises_exempt_row
+crates/rib/src/manager/peer_lifecycle.rs RibManager::record_hold_exempt_withdrawn
+crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned
+crates/rib/src/manager/peer_lifecycle.rs RibManager::flush_ready_helper_stale_exempt
+crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_exempt_ready
+crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_exempt_current
+crates/rib/src/manager/peer_lifecycle.rs RibManager::recheck_helper_stale_flowspec
+crates/rib/src/manager/peer_lifecycle.rs insert_bounded
+crates/rib/src/manager/eor_hold.rs RibManager::eor_retry_precedes_data

@@ -1,0 +1,17 @@
+reviewed: 1758ab07057319ad2ca39dc4eb15e376ea30924a
+crates/rib/src/manager/mod.rs RibManager::set_rt_membership
+crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete
+crates/rib/src/manager/mod.rs RibManager::expire_eor_holds
+crates/rib/src/manager/mod.rs RibManager::release_orf_eor_hold
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies
+crates/rib/src/manager/eor_hold.rs RibManager::rt_membership_completed_while_deferred
+crates/rib/src/manager/eor_hold.rs RibManager::publish_rebuilt_rt_memberships
+crates/rib/src/manager/eor_hold.rs RibManager::settle_eor_as
+crates/rib/src/manager/update_groups.rs RibManager::handle_peer_family_sendable
+crates/rib/src/manager/update_groups.rs RibManager::apply_rtc_membership_delta_to_grouped_member
+crates/rib/src/manager/distribution/mod.rs RibManager::handle_peer_orf_update
+crates/rib/src/manager/route_refresh.rs RibManager::lift_orf_gate
+crates/rib/src/manager/route_refresh.rs RibManager::resume_registration_unicast_refresh
+crates/rib/src/manager/route_refresh.rs RibManager::defer_refresh_answer
+crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_marker_peer
+crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_refresh
