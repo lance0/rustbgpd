@@ -2787,8 +2787,9 @@ go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
-re-select the retained routes in pages of the same job. A table that cannot
-use the pages is re-selected in one turn and counts once, even if it keeps
+mark the retained routes, and re-select those whose result can change, in
+pages of the same job. A table that cannot use the pages takes one turn and
+counts once, even if it keeps
 every route: `slot_busy` and `selection_release` as above, and
 `ineligible_shape` also when a unicast family with routes is not retained,
 when a new session replaces the old one before it ended, and when the restart
@@ -2814,7 +2815,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
+| `source_departure` | Withdrawals and replacements after a source session ends, marking and re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
