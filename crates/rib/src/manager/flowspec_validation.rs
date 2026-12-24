@@ -116,6 +116,13 @@ impl DependencyScan {
     }
 }
 
+/// Index of a prefix's family in the per-family [`ValidationState`] fields.
+fn family_index(prefix: Prefix) -> usize {
+    #[cfg(test)]
+    tests::FAMILIES_READ.set(tests::FAMILIES_READ.get() + 1);
+    usize::from(matches!(prefix, Prefix::V6(_)))
+}
+
 pub(super) fn prefix_covers(cover: Prefix, prefix: Prefix) -> bool {
     match (cover, prefix) {
         (Prefix::V4(cover), Prefix::V4(prefix)) => {
@@ -136,7 +143,8 @@ pub(super) struct ValidationState {
     candidates: HashMap<FlowSpecKey, HashMap<(PeerId, u32), Candidate>>,
     revision: u64,
     unicast_revision: u64,
-    changes: HashMap<DependencyScope, Change>,
+    /// One map per family, so that asking about one never reads the other.
+    changes: [HashMap<DependencyScope, Change>; 2],
     change_queue: VecDeque<DependencyScope>,
     dependency: Option<DependencyScan>,
     queues: [VecDeque<CandidateId>; 2],
@@ -202,7 +210,8 @@ impl ValidationState {
     }
 
     fn enqueue_dependency(&mut self, scope: DependencyScope, revision: u64) {
-        if let Some(change) = self.changes.get_mut(&scope) {
+        let changes = &mut self.changes[family_index(scope.prefix)];
+        if let Some(change) = changes.get_mut(&scope) {
             // Several affected prefixes in one atomic ingest batch are one
             // invalidation, not evidence of repeated changes during a scan.
             change.repeated |= change.revision != revision;
@@ -212,9 +221,13 @@ impl ValidationState {
                 .dependency
                 .as_ref()
                 .is_some_and(|scan| scan.scope == scope);
-            self.changes.insert(scope, Change { revision, repeated });
+            changes.insert(scope, Change { revision, repeated });
             self.change_queue.push_back(scope);
         }
+    }
+
+    fn has_changes(&self) -> bool {
+        self.changes.iter().any(|changes| !changes.is_empty())
     }
 
     fn next_revision(&mut self) -> u64 {
@@ -415,7 +428,7 @@ impl ValidationState {
                 }
             }
             if self.candidates.is_empty() {
-                self.changes.clear();
+                self.changes.iter_mut().for_each(HashMap::clear);
                 self.change_queue.clear();
                 self.dependency = None;
             }
@@ -609,7 +622,7 @@ impl RibManager {
                 state.origin != RouteOrigin::Local
                     && (state.pending
                         || self.flowspec_validation.dependency.is_some()
-                        || !self.flowspec_validation.changes.is_empty()
+                        || self.flowspec_validation.has_changes()
                         || !self.pending_route_batches.is_empty()),
             )
         } else {
@@ -652,22 +665,13 @@ impl RibManager {
             return false;
         }
         let family_idx = usize::from(afi == Afi::Ipv6);
-        let prefix_matches = |prefix: Prefix| {
-            matches!(
-                (prefix, afi),
-                (Prefix::V4(_), Afi::Ipv4) | (Prefix::V6(_), Afi::Ipv6)
-            )
-        };
         !state.queues[family_idx].is_empty()
             || state.active.as_ref().is_some_and(|job| job.id.0.afi == afi)
             || state
                 .dependency
                 .as_ref()
-                .is_some_and(|scan| prefix_matches(scan.scope.prefix))
-            || state
-                .changes
-                .keys()
-                .any(|scope| prefix_matches(scope.prefix))
+                .is_some_and(|scan| family_index(scan.scope.prefix) == family_idx)
+            || !state.changes[family_idx].is_empty()
     }
 
     /// The IPv4 and IPv6 answers, for the planned-restart window only: outside
@@ -833,7 +837,8 @@ impl RibManager {
                 let Some(scope) = self.flowspec_validation.change_queue.pop_front() else {
                     break;
                 };
-                let Some(change) = self.flowspec_validation.changes.remove(&scope) else {
+                let changes = &mut self.flowspec_validation.changes[family_index(scope.prefix)];
+                let Some(change) = changes.remove(&scope) else {
                     continue;
                 };
                 self.flowspec_validation.dependency = Some(DependencyScan {
@@ -877,7 +882,7 @@ impl RibManager {
         self.flowspec_validation.local_as.is_some()
             && self.pending_route_batches.is_empty()
             && (self.flowspec_validation.dependency.is_some()
-                || !self.flowspec_validation.changes.is_empty()
+                || self.flowspec_validation.has_changes()
                 || self
                     .flowspec_validation
                     .has_runnable_job(self.flowspec_held_families()))
@@ -896,7 +901,7 @@ impl RibManager {
                 .iter()
                 .all(VecDeque::is_empty)
             && self.flowspec_validation.dependency.is_none()
-            && self.flowspec_validation.changes.is_empty()
+            && !self.flowspec_validation.has_changes()
         {
             return false;
         }
@@ -1091,6 +1096,12 @@ mod tests {
         PathAttribute::AsPath(AsPath {
             segments: vec![AsPathSegment::AsSequence(vec![asn])],
         })
+    }
+
+    thread_local! {
+        /// Prefixes [`family_index`] was asked for.
+        pub(super) static FAMILIES_READ: std::cell::Cell<usize> =
+            const { std::cell::Cell::new(0) };
     }
 
     fn fixture() -> (RibManager, mpsc::Sender<RibUpdate>, FlowSpecRoute, Route) {
@@ -1785,9 +1796,7 @@ mod tests {
         manager.invalidate_flowspec_dependencies(&changed);
         assert_eq!(manager.flowspec_validation.change_queue.len(), 1);
         assert!(
-            !manager
-                .flowspec_validation
-                .changes
+            !manager.flowspec_validation.changes[0]
                 .values()
                 .next()
                 .unwrap()
@@ -1797,16 +1806,64 @@ mod tests {
         manager.invalidate_flowspec_dependencies(&changed);
         assert_eq!(manager.flowspec_validation.change_queue.len(), 1);
         assert!(
-            manager
-                .flowspec_validation
-                .changes
+            manager.flowspec_validation.changes[0]
                 .values()
                 .next()
                 .unwrap()
                 .repeated
         );
         drain(&mut manager);
-        assert!(manager.flowspec_validation.changes.is_empty());
+        assert!(!manager.flowspec_validation.has_changes());
+    }
+
+    /// The most prefixes one turn asks for their family while a drain with
+    /// changes in IPv4 only runs in the restart window.
+    fn families_read_per_turn(rules: u32) -> usize {
+        use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix};
+
+        let (mut manager, _tx, flow, _cover) = fixture();
+        let destination =
+            |offset: u32| Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000_u32 + (offset << 8)), 24);
+        let mut affected = HashSet::new();
+        for offset in 0..rules {
+            let mut rule = flow.clone();
+            rule.rule.components = vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V4(
+                destination(offset),
+            ))];
+            affected.insert(rule.selection_key());
+            let rib = manager.ribs.get_mut(&flow.peer).unwrap();
+            rib.insert_flowspec(rule);
+        }
+        manager.recompute_and_distribute_flowspec(&affected);
+        drain(&mut manager);
+        manager.planned_restart_deadline =
+            Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        let changed = (0..rules)
+            .map(|offset| Prefix::V4(destination(offset)))
+            .collect();
+        manager.invalidate_flowspec_dependencies(&changed);
+        assert_eq!(
+            manager.flowspec_validation.change_queue.len(),
+            usize::try_from(rules).unwrap()
+        );
+        assert_eq!(manager.flowspec_validation_pending(), [true, false]);
+        let mut most = 0;
+        loop {
+            FAMILIES_READ.set(0);
+            if !manager.process_flowspec_validation_chunk() {
+                break;
+            }
+            most = most.max(FAMILIES_READ.get());
+        }
+        assert_eq!(manager.flowspec_validation_pending(), [false; 2]);
+        most
+    }
+
+    #[test]
+    fn flowspec_validation_of_one_family_does_not_read_changes_of_the_other() {
+        let (small, large) = (families_read_per_turn(64), families_read_per_turn(512));
+        assert_eq!(small, large);
+        assert!(small <= 2 * DEPENDENCY_RULES_PER_TURN, "{small}");
     }
 
     #[test]
