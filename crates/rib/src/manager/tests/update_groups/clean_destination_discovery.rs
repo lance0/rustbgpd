@@ -808,7 +808,7 @@ async fn retired_inventory_does_not_take_another_turn_ahead_of_an_update() {
         let route = make_route_with_lp(overlap_prefix(5000), OVERLAP_SOURCE, 100);
         tx.try_send(test_routes_received(peer_v4(OVERLAP_SOURCE), vec![route]))
             .unwrap();
-        let mut actor = Box::pin(manager.run_actor());
+        let mut actor = std::pin::pin!(manager.run_actor());
         assert!(
             actor
                 .as_mut()

@@ -939,7 +939,7 @@ async fn service_fires_an_unattached_settle_during_precommit_only_with_fifo_auth
         let policy = super::update_groups::community_chain(0xFDE8_6200);
         let mut committed =
             super::update_groups::start_clean_transition(&mut manager, &peers, &policy);
-        let mut actor = Box::pin(manager.run());
+        let mut actor = std::pin::pin!(manager.run());
         assert!(
             actor
                 .as_mut()

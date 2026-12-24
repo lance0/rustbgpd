@@ -260,7 +260,7 @@ async fn rostered_waiter_rearms_between_staged_and_terminal_release() {
     c.order.clear();
 
     let tx = mailbox(&mut fleet.manager);
-    let mut actor = Box::pin(fleet.manager.run_actor());
+    let mut actor = std::pin::pin!(fleet.manager.run_actor());
     tx.try_send(RibUpdate::PeerDown {
         peer: peer_v4(FIRST),
         session_id: 12,
@@ -358,7 +358,7 @@ async fn ending_the_displaced_writer_releases_its_proof_without_canceling_the_su
     assert!(!m.pending_group_admitted.parked_policy_proof(peer, 0));
     assert!(m.pending_group_admitted.bytes() < bytes);
     let tx = mailbox(m);
-    let mut actor = Box::pin(fleet.manager.run_actor());
+    let mut actor = std::pin::pin!(fleet.manager.run_actor());
     tx.try_send(eor(FIRST, 83, FAMILY)).unwrap();
     let mut b = Client::default();
     for _ in 0..POLLS {
@@ -379,17 +379,17 @@ async fn ending_the_displaced_writer_releases_its_proof_without_canceling_the_su
 
 #[tokio::test(start_paused = true)]
 async fn collision_survivor_receives_its_table_and_marker_after_release_on_the_other_session() {
-    collision_failback(false, false).await;
+    Box::pin(collision_failback(false, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn collision_survivor_loses_its_newly_denied_old_route_before_its_marker() {
-    collision_failback(true, false).await;
+    Box::pin(collision_failback(true, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn collision_survivor_restores_its_permitted_routes_before_its_marker() {
-    collision_failback(true, true).await;
+    Box::pin(collision_failback(true, true)).await;
 }
 
 fn apply_survivor_policy(
@@ -442,7 +442,7 @@ async fn collision_failback(deny_old_route: bool, restore: bool) {
     a.read(&mut fleet.receivers[0]);
     assert!(a.order.iter().all(|&(_, p, _)| matches!(p, Prefix::V6(_))));
     let tx = mailbox(&mut fleet.manager);
-    let mut actor = Box::pin(fleet.manager.run_actor());
+    let mut actor = std::pin::pin!(fleet.manager.run_actor());
     // B is concurrent, not an explicit supersession of A. B receives its
     // own IPv4 table and marker; A's registration becomes current again later.
     let (up, mut b_rx) = session(peer, 2, &[FAMILY], Some(community_chain(OLD)));
@@ -610,7 +610,7 @@ async fn a_drained_writer_retries_before_another_same_family_replay_finishes() {
     }
     fill(&fleet.manager, fleet.members[0]);
     let tx = mailbox(&mut fleet.manager);
-    let mut actor = Box::pin(fleet.manager.run_actor());
+    let mut actor = std::pin::pin!(fleet.manager.run_actor());
     tx.try_send(eor(FIRST, 83, FAMILY)).unwrap();
     for _ in 0..POLLS {
         turn(actor.as_mut()).await;
