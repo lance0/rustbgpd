@@ -123,6 +123,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
+use std::ops::Bound;
 use std::sync::Arc;
 
 use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi, VpnRouteKey};
@@ -1637,12 +1638,10 @@ impl RibManager {
         };
         // One that became sendable since the join is part of the table too. No
         // log has the changes that the client missed while it was dirty, so
-        // the rows it already holds of that family are owed by key: at most a
-        // page of them. A refresh behind its ORF gate can have sent more.
-        // A denied route that left while the client was dirty is not owed:
-        // its denial record stays, so a later denial of the same path
-        // publishes no second event. Finding it means reading the client's
-        // whole denial history in this turn.
+        // the rows it already holds of that family are owed by key, and so
+        // are its recorded denials: one whose route left would otherwise stay
+        // and hide the next denial of that path. At most a page of keys; a
+        // refresh behind its ORF gate can have left more.
         let mut held = Vec::new();
         for &family in &families {
             if self.owing(peer).is_some_and(|owing| owing.is_whole(family)) {
@@ -1651,9 +1650,17 @@ impl RibManager {
             let (afi, _) = family.afi_safis()[0];
             let out = self.adj_ribs_out.get(&peer).into_iter();
             let prefixes = out.flat_map(|out| out.unicast_prefixes(afi));
+            let start = crate::update::route_query_start_prefix(None, Some(afi));
+            let start = start.map_or(Bound::Unbounded, Bound::Included);
+            let history = self.policy_filtered_routes.get(&peer).into_iter();
+            let denied = history
+                .flat_map(|history| history.range((start, Bound::Unbounded)))
+                .map(|(&prefix, _)| prefix)
+                .take_while(|prefix| matches!(prefix, Prefix::V6(_)) == (afi == Afi::Ipv6));
             let before = held.len();
             held.extend(
                 prefixes
+                    .chain(denied)
                     .take(REGISTRATION_PAGE_SIZE + 1)
                     .map(OwedKey::Unicast),
             );
