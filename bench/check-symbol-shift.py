@@ -2,9 +2,10 @@
 """Verify measured symbols moved by a non-aligned link offset.
 
 Reads `nm -n -C --defined-only` output. Each --symbol is a substring that
-identifies a measured function; every pattern must match at least one symbol
-present in both tables and at least one such symbol must have a non-zero
-address delta that is not a multiple of the alignment modulus.
+identifies a measured function; prefix a pattern with `=` to require the exact
+full symbol name. Every pattern must match the same set of symbols in both
+tables, and every matching symbol instance must move by a non-zero delta that
+is not a multiple of the alignment modulus.
 """
 
 import argparse
@@ -30,6 +31,9 @@ def parse_symbols(path):
 
 
 def matching_names(symbols, pattern):
+    if pattern.startswith("="):
+        exact = pattern[1:]
+        return [exact] if exact in symbols else []
     return sorted(name for name in symbols if pattern in name)
 
 
@@ -45,13 +49,20 @@ def compare_shift(base, relinked, patterns, modulus):
         if not rel_names:
             failures.append(f"function missing in relinked symbol table: {pattern}")
             continue
-        common = sorted(set(base_names) & set(rel_names))
-        if not common:
-            failures.append(f"function missing from one table: {pattern}")
+        missing_base = sorted(set(rel_names) - set(base_names))
+        missing_relinked = sorted(set(base_names) - set(rel_names))
+        if missing_base:
+            failures.append(
+                "function missing in base symbol table: " + ", ".join(missing_base)
+            )
+        if missing_relinked:
+            failures.append(
+                "function missing in relinked symbol table: "
+                + ", ".join(missing_relinked)
+            )
+        if missing_base or missing_relinked:
             continue
-        moved = False
-        saw_any = False
-        for name in common:
+        for name in base_names:
             base_addrs = base[name]
             rel_addrs = relinked[name]
             if len(base_addrs) != len(rel_addrs):
@@ -60,17 +71,13 @@ def compare_shift(base, relinked, patterns, modulus):
                 )
                 continue
             for base_addr, rel_addr in zip(base_addrs, rel_addrs):
-                saw_any = True
                 delta = rel_addr - base_addr
                 details.append((name, base_addr, rel_addr, delta, delta % modulus))
-                if delta != 0 and delta % modulus != 0:
-                    moved = True
-        if not saw_any:
-            failures.append(f"no comparable symbol for: {pattern}")
-        elif not moved:
-            failures.append(
-                f"function did not move by a non-multiple of {modulus}: {pattern}"
-            )
+                if delta == 0 or delta % modulus == 0:
+                    failures.append(
+                        f"{name}: did not move by a non-multiple of {modulus}: "
+                        f"{base_addr:#x} -> {rel_addr:#x} (delta={delta:+d})"
+                    )
     return failures, details
 
 
@@ -95,8 +102,12 @@ def expect_aligned(symbols, patterns, modulus):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--symbol", action="append", required=True,
-                        help="substring matching a required measured function")
+    parser.add_argument(
+        "--symbol",
+        action="append",
+        required=True,
+        help="substring matching a required measured function; =NAME requires exact NAME",
+    )
     parser.add_argument("--modulus", type=int, default=ALIGNMENT_MODULUS,
                         help="function alignment modulus (default: 64)")
     parser.add_argument("--expect-aligned", action="store_true",

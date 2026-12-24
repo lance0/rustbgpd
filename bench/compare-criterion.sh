@@ -250,7 +250,7 @@ if [[ "$is_rib_ops" -eq 1 && "$relink_control" -eq 0 ]]; then
   align_functions=1
 fi
 symbol_check=0
-if [[ "$is_rib_ops" -eq 1 && ( "$relink_control" -eq 1 || "$build_only" -eq 1 ) ]]; then
+if [[ "$is_rib_ops" -eq 1 ]]; then
   symbol_check=1
 fi
 bench_strip=""
@@ -429,15 +429,17 @@ else
 fi
 
 if [[ "$relink_control" -eq 1 ]]; then
-  run_id="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-relink-control-${package}-${bench_name}"
+  run_prefix="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-relink-control-${package}-${bench_name}"
 else
-  run_id="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-vs-${head_short}-${package}-${bench_name}"
+  run_prefix="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-vs-${head_short}-${package}-${bench_name}"
 fi
 case "$out_root" in
   /*) out_parent="$out_root" ;;
   *) out_parent="${repo}/${out_root}" ;;
 esac
-run_dir="${out_parent}/${run_id}"
+mkdir -p "$out_parent"
+run_dir="$(mktemp -d "${out_parent}/${run_prefix}.XXXXXX")"
+run_id="$(basename "$run_dir")"
 base_dir="${run_dir}/base"
 head_dir="${run_dir}/head"
 # Per-side target dirs — never share one CARGO_TARGET_DIR between the
@@ -538,10 +540,10 @@ if [[ -n $harness_ref ]]; then
 fi
 
 rib_symbol_patterns=(
-  "AttrInternTable>::intern"
-  "AttrInternTable>::gc"
-  "AdjRibIn>::withdraw_vpn"
-  "LocRib>::recompute"
+  "=<rustbgpd_rib::attr_intern::AttrInternTable>::intern"
+  "=<rustbgpd_rib::attr_intern::AttrInternTable>::gc"
+  "=<rustbgpd_rib::adj_rib_in::AdjRibIn>::withdraw_vpn"
+  "<rustbgpd_rib::loc_rib::LocRib>::recompute"
 )
 
 configure_bench_env() {
@@ -787,7 +789,7 @@ run_bench() {
 if [[ "$relink_control" -eq 1 ]]; then
   inject_relink_padding "$head_dir"
 fi
-if [[ "$relink_control" -eq 1 || "$build_only" -eq 1 ]]; then
+if [[ "$is_rib_ops" -eq 1 || "$build_only" -eq 1 ]]; then
   build_and_check_symbols
 fi
 write_metadata

@@ -59,6 +59,35 @@ class SymbolShiftTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("function missing in base symbol table: foo", result.stderr)
 
+    def test_missing_matching_name_fails_even_when_another_moved(self):
+        result = run_checker(
+            [
+                "0000000000001000 T foo",
+                "0000000000002000 T foo_vpn",
+            ],
+            ["0000000000002010 T foo_vpn"],
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("function missing in relinked symbol table: foo", result.stderr)
+
+    def test_mixed_shift_fails_when_any_instance_stays(self):
+        for unchanged in ("0000000000002000", "0000000000002040"):
+            with self.subTest(unchanged=unchanged):
+                result = run_checker(
+                    [
+                        "0000000000001000 T foo",
+                        "0000000000002000 T foo_vpn",
+                    ],
+                    [
+                        "0000000000001010 T foo",
+                        f"{unchanged} T foo_vpn",
+                    ],
+                )
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "foo_vpn: did not move by a non-multiple of 64", result.stderr
+                )
+
     def test_expect_aligned_accepts_and_rejects(self):
         good = run_checker(
             ["0000000000001000 T foo"],
