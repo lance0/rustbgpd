@@ -36,9 +36,9 @@ The rules for the hold come from two texts, not from the code. RFC 4724, section
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,804,700 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,806,064 |
 | `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 1,516,887 |
-| `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,266,572 |
+| `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,268,065 |
 
 An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
