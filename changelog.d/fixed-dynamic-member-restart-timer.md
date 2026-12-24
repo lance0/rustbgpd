@@ -1,8 +1,7 @@
 ### Fixed
 
-- **Dynamic neighbor max-prefix restart timer after replacing a disabled static
-  neighbor**: accepting a dynamic neighbor at an address previously held by a
-  disabled static neighbor inside a confirmed config transaction now clears the
-  deleted neighbor's trial-disabled state, so a max-prefix stop on the live
-  dynamic member retains its automatic restart timer if a later config
-  transaction temporarily removes `max_prefix_restart_seconds` and rolls back.
+- **A dynamic neighbor could miss its timed restart after a prefix limit stop**
+  if it replaced a disabled static neighbor in a configuration change that was
+  still waiting for its confirmation, and a later change that removed
+  `max_prefix_restart_seconds` was undone. It stayed down until an operator
+  enabled it.
