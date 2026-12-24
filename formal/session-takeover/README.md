@@ -35,6 +35,17 @@ It starts with an Established session whose routes are in the RIB.
 
 All but `Settles` are invariants. The fields `dumped`, `hollow`, `lost` and `past` are read only by the properties.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `OneSpeaks`, `KeepsEstablished` | RFC 4271 §6.8 |
+| `Retained` | RFC 4724 §4.2 |
+| A restarting neighbor takes over once its OPEN lists Graceful Restart | Our own [RFC notes](../../docs/reference/rfc-notes.md#42--procedures-for-the-receiving-speaker) only. By RFC 4724 §4.2 and §5 the new TCP connection alone ends the old session. Waiting for the OPEN keeps a stray connection from doing that |
+| `OwnAs` | Our own documentation only: a range member has the AS number [of its OPEN](../../docs/reference/configuration.md#dynamic_neighbors), and an OPEN from another AS is [a new speaker](../../docs/reference/operations.md#graceful-restart) |
+| `Recovers` | RFC 4271 §8.2.2 for a configured neighbor, which dials again. A range member is never dialed and goes away: our own documentation only, [dynamic neighbors](../../docs/reference/configuration.md#dynamic_neighbors) |
+| `KeepsPrimary`, `NoReturn`, `RunsSettings`, `TakesEdit`, `RibAgrees`, `NothingStuck`, `Settles` | Internal consistency; no outside source |
+
 ## Bounds
 
 | Run | Events | Distinct states |
