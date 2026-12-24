@@ -687,6 +687,84 @@ fn lost_write_warning(capture: &Capture) -> bool {
     })
 }
 
+/// The daemon stops before a pass can check a write that got no reply. Only the
+/// drain's own complete list can prove that the device was deleted meanwhile.
+#[tokio::test(start_paused = true)]
+async fn drain_takes_a_device_deletion_from_its_own_dump() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Dump {
+        Deleted,
+        Detached,
+        Partial,
+        Failed,
+        /// Deleted, but no dump ever showed which device carried the VNI.
+        UnknownDevice,
+    }
+    for dump in [
+        Dump::Deleted,
+        Dump::Detached,
+        Dump::Partial,
+        Dump::Failed,
+        Dump::UnknownDevice,
+    ] {
+        let (capture, _guards) = capture_logs("message");
+        let unknown = dump == Dump::UnknownDevice;
+        let mut h = mapping_harness(unknown, unknown);
+        h.handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni(100),
+                mac: numbered_mac(0),
+                vlan: Some(10),
+                dst: ipa("10.0.0.2"),
+            },
+            true,
+        );
+        let mut macs = RemoteMacTable::builder();
+        macs.insert(vni(100), numbered_mac(0), entry("10.0.0.2", None))
+            .unwrap();
+        h.intent_tx
+            .send(intent(1, instances(&[(100, 10)]), macs.build()))
+            .unwrap();
+        wait_for_generation(&mut h, 1).await;
+        h.handle.set_links(BTreeMap::new());
+        let mut devices = h.handle.kernel_snapshot().vxlans;
+        if dump == Dump::Detached {
+            let device = devices.get_mut("vx100").unwrap();
+            device.bridge = None;
+            device.master = None;
+        } else {
+            devices.clear();
+        }
+        h.handle.set_vxlans(devices);
+        h.handle.set_link_dump_incomplete(dump == Dump::Partial);
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+        if dump == Dump::Failed {
+            h.handle.inject_snapshot_dump_failure();
+        }
+        let handle = h.handle.clone();
+        let (dumps, lookups) = (
+            handle.snapshot_dump_calls(),
+            handle.remote_fdb_lookup_calls(),
+        );
+        h.shutdown().await;
+        assert_eq!(handle.snapshot_dump_calls(), dumps + 1, "{dump:?}");
+        // Without a dump the drain checks nothing and says so itself.
+        let checked = dump != Dump::Failed;
+        assert_eq!(
+            handle.remote_fdb_lookup_calls() > lookups,
+            checked,
+            "{dump:?}"
+        );
+        let failed = (capture.lines.lock().unwrap().iter())
+            .any(|(_, line)| line.contains("shutdown snapshot dump failed"));
+        assert_eq!(failed, !checked, "{dump:?}");
+        let warned = !matches!(dump, Dump::Deleted | Dump::Failed);
+        assert_eq!(lost_write_warning(&capture), warned, "{dump:?}");
+    }
+}
+
 async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
     let (capture, _guards) = capture_logs("message");
     let mut h = mapping_harness(incomplete, shared);

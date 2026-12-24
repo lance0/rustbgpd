@@ -9934,7 +9934,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // rows carry our durable extern_learn marker, so the next
             // startup's adoption sweep owns the cleanup).
             let mut drain_snapshot = match self.dataplane.dump_snapshot().await {
-                Ok(s) => Some(s),
+                Ok(s) => {
+                    // The check of an unconfirmed write below needs this dump's
+                    // evidence of device deletion.
+                    self.state.observe_vxlan_ports(&s);
+                    Some(s)
+                }
                 Err(e) => {
                     tracing::warn!(
                         error = %e,
