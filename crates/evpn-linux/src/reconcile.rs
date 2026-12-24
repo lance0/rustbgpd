@@ -1268,9 +1268,9 @@ struct ActorState {
     /// Instances whose bridges and VLANs the dataplane now uses to attribute
     /// FDB rows: those of the last probe that succeeded.
     bound_instances: Arc<EvpnInstanceTable>,
-    /// Instances on a bridge with a shared (collect-metadata) VXLAN port in the
-    /// last dump, except those with a VXLAN port of their own.
-    on_shared_vxlan: BTreeSet<EvpnInstanceId>,
+    /// Bound instances known to have their own VXLAN device. Until we can
+    /// tell, losing the target may mean only a shared port lost its mapping.
+    fixed_vxlan: BTreeSet<EvpnInstanceId>,
     /// L3 owned set: installed routes, refcounted neighbor entries,
     /// refcounted L3VXLAN FDB entries (Gate 9 slice 6c). Updated
     /// only on successful kernel apply; a failed op leaves the
@@ -1482,6 +1482,34 @@ struct ActorState {
 }
 
 impl ActorState {
+    /// An interrupted list can show a port, but cannot rule out a shared
+    /// port by omission. Keep prior evidence only for the same binding.
+    fn observe_vxlan_ports(&mut self, snapshot: &KernelSnapshot) {
+        for instance in self.bound_instances.iter() {
+            let id = instance.id;
+            let name = instance.bridge.as_ref();
+            let link = name.and_then(|name| snapshot.links.get(name));
+            let target = name
+                .and_then(|name| snapshot.bum_vlans.get(name))
+                .and_then(|vlans| vlans.targets.get(&id.as_u32()));
+            let fixed = match (link, target) {
+                (Some(link), Some(&(_, port))) => {
+                    !link.svd_vxlan_ports.iter().any(|it| it.ifindex == port)
+                }
+                (Some(link), None) if link.vxlan.as_ref().is_some_and(|p| p.vni == id.as_u32()) => {
+                    true
+                }
+                _ if snapshot.link_dump_incomplete => continue,
+                _ => link.is_none_or(|link| link.svd_vxlan_ports.is_empty()),
+            };
+            if fixed {
+                self.fixed_vxlan.insert(id);
+            } else {
+                self.fixed_vxlan.remove(&id);
+            }
+        }
+    }
+
     fn surrender_pair(&mut self, key: FdbVlanKey) {
         self.adopted_fdb.remove(&key);
         self.surrendered_pairs.insert(key);
@@ -1557,7 +1585,7 @@ impl ActorState {
             last_probes: Arc::new(InstanceProbes::new()),
             last_probed_instances: Arc::new(EvpnInstanceTable::new()),
             bound_instances: Arc::new(EvpnInstanceTable::new()),
-            on_shared_vxlan: BTreeSet::new(),
+            fixed_vxlan: BTreeSet::new(),
             l3_owned: crate::l3_diff::L3OwnedState::default(),
             last_l3_drop_counts: std::collections::BTreeMap::new(),
             l3_permanent_failures: BTreeMap::new(),
@@ -2090,7 +2118,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if Arc::ptr_eq(instances, &bound) {
             return true;
         }
-        let shared = &self.state.on_shared_vxlan;
+        let fixed = &self.state.fixed_vxlan;
         let rebound: BTreeMap<EvpnInstanceId, bool> = bound
             .iter()
             .filter_map(|old| {
@@ -2102,7 +2130,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Rows without a VLAN need no binding. The flood rows have
                 // none, but on a shared port the VLAN leads to them.
                 old.bridge_vlan.or(new.and_then(|new| new.bridge_vlan))?;
-                Some((old.id, shared.contains(&old.id) || !stays))
+                Some((old.id, !stays || !fixed.contains(&old.id)))
             })
             .collect();
         if rebound.is_empty() {
@@ -2191,7 +2219,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if let Some((_, vlan, mac)) = self.skipped_pending_fdb_key(&found) {
             match self.dataplane.lookup_remote_fdb(vni, mac, vlan).await {
                 Ok(Some(row)) => found.insert_fdb(vni, row),
-                Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => {}
+                Ok(None) => {}
+                Err(DataplaneError::LinkNotFound { .. })
+                    if self.state.fixed_vxlan.contains(&vni) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -2220,7 +2250,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let repaired = &self.state.repaired_self;
         let mut done = settled.is_ok() && !repaired.iter().any(|key| key.0 == vni);
         // A shared port that lost the mapping to this VNI still has its rows.
-        let gone_with_device = !self.state.on_shared_vxlan.contains(&vni);
+        let gone_with_device = self.state.fixed_vxlan.contains(&vni);
         let rows = self.state.owned.iter();
         let rows: Vec<_> = rows
             .filter(|&(&(it, mac), row)| it == vni && !repaired.contains(&(it, row.vlan, mac)))
@@ -2386,9 +2416,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     &probes,
                 );
                 let probes = Arc::new(probes);
-                self.state.last_probes = Arc::clone(&probes);
-                self.state.last_probed_instances = Arc::clone(&intent.instances);
-                self.state.bound_instances = Arc::clone(&intent.instances);
+                state.last_probes = Arc::clone(&probes);
+                state.last_probed_instances = Arc::clone(&intent.instances);
+                if !Arc::ptr_eq(&state.bound_instances, &intent.instances) {
+                    state.fixed_vxlan.retain(|&id| {
+                        let Some(old) = state.bound_instances.get(id) else {
+                            return false;
+                        };
+                        intent.instances.get(id).is_some_and(|new| {
+                            new.bridge == old.bridge && new.bridge_vlan == old.bridge_vlan
+                        })
+                    });
+                    state.bound_instances = Arc::clone(&intent.instances);
+                }
                 probes
             }
             Err(e) => {
@@ -2477,19 +2517,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         };
         self.state.progress.checkpoint();
-        if !snapshot.link_dump_incomplete {
-            let shared = intent.instances.iter().filter(|instance| {
-                let name = instance.bridge.as_ref();
-                let ports = name.and_then(|name| snapshot.links.get(name));
-                let vlans = name.and_then(|name| snapshot.bum_vlans.get(name));
-                let target = vlans.and_then(|vlans| vlans.targets.get(&instance.id.as_u32()));
-                ports.is_some_and(|link| match target {
-                    Some(&(_, port)) => link.svd_vxlan_ports.iter().any(|it| it.ifindex == port),
-                    None => !link.svd_vxlan_ports.is_empty(),
-                })
-            });
-            self.state.on_shared_vxlan = shared.map(|instance| instance.id).collect();
-        }
+        self.state.observe_vxlan_ports(&snapshot);
 
         if self.state.pending_fdb_attempt.is_some() {
             // This complete dump settles the previous write even if intent
@@ -9355,7 +9383,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Without a target the row went with its device, but a shared
                 // port that lost the mapping to this VNI still has it.
                 let gone = matches!(e, DataplaneError::LinkNotFound { .. })
-                    && !self.state.on_shared_vxlan.contains(&vni);
+                    && self.state.fixed_vxlan.contains(&vni);
                 if keep_refused && !gone {
                     continue;
                 }

@@ -242,6 +242,9 @@ daemon has read it again and written them to the new VLAN: a few seconds with
 4,000 MACs. Traffic to them is flooded meanwhile, because the flood
 entries of a VXLAN device with its own VNI stay. On a shared
 (collect-metadata) VXLAN device, the flood entries go and come back too.
+If the first interface list was incomplete and rustbgpd cannot tell which
+kind of device carried the VNI, it treats the device as shared. It tries
+to remove the flood entries too and warns if it cannot confirm removal.
 
 Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
 VLAN on the `master` line:
