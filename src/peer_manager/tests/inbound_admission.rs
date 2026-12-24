@@ -1022,6 +1022,58 @@ async fn a_deleted_static_neighbor_ends_a_dead_lettered_graceful_shutdown() {
     assert_no_dead_lettered_intent(&mgr, peer_addr);
 }
 
+/// Taking back the add of a static neighbor puts things back as they were: the
+/// mark saved for the dynamic neighbor stays, whichever edit is undone.
+#[tokio::test]
+async fn an_undone_static_add_keeps_a_dead_lettered_graceful_shutdown() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+
+    for undo in ["failed apply", "aborted trial", "failed reload"] {
+        let mut mgr = dynamic_test_manager();
+        let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+        set_all_dead_lettered_intent(&mut mgr, peer_addr);
+        remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+        drop(client_stream);
+
+        let before = mgr.current_config.clone();
+        let mut with_static = before.clone();
+        let neighbor = format!("address = \"{peer_addr}\"\nremote_asn = 65099\n");
+        with_static
+            .neighbors
+            .push(toml::from_str(&neighbor).unwrap());
+        if undo != "failed reload" {
+            mgr.configured_owner_publication(Publication::Begin)
+                .await
+                .unwrap();
+            mgr.stage_transaction_config(with_static, Full)
+                .await
+                .unwrap();
+        }
+        mgr.add_peer(make_config(peer_addr, 65099), false)
+            .await
+            .unwrap();
+        if undo == "aborted trial" {
+            mgr.finish_snapshot_stage();
+            mgr.stage_transaction_config(before, FullRestore)
+                .await
+                .unwrap();
+        }
+        if undo == "failed reload" {
+            mgr.unwind_added_neighbor(key(peer_addr)).await;
+        } else {
+            mgr.delete_peer_runtime(key(peer_addr), false)
+                .await
+                .unwrap();
+        }
+        mgr.finish_snapshot_stage();
+
+        let (returned, _client_stream) = accept_loopback_dynamic(&mut mgr).await;
+        assert_eq!(returned, peer_addr, "{undo}");
+        assert_all_dead_lettered_intent(&mgr, peer_addr);
+    }
+}
+
 /// An all-peers graceful-shutdown clear also clears the intent dead-lettered
 /// for a dynamic neighbor between sessions, so its reconnect, which reads
 /// the dead letter when it spawns the new session, does not bring

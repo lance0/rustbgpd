@@ -2421,7 +2421,21 @@ impl PeerManager {
                  for md5_password/ttl_security, or restart for tcp_mss"
             )));
         }
-        self.delete_peer(peer, sync_config_snapshot).await
+        // A transaction deletes what it added when it fails or is undone. The
+        // mark of the neighbor there before then stays, as everything else.
+        let undone = self.undoing_trial().is_some()
+            || self.staged_snapshot_prior.as_ref().is_some_and(|prior| {
+                !prior.neighbors.iter().any(|neighbor| {
+                    neighbor.address.parse() == Ok(peer.address)
+                        && neighbor.interface == peer.interface
+                })
+            });
+        let address = peer.address;
+        let deleted = self.delete_peer(peer, sync_config_snapshot).await?;
+        if !undone {
+            self.take_dead_lettered_pending(address);
+        }
+        Ok(deleted)
     }
 
     pub(super) async fn delete_peer(
@@ -4023,14 +4037,6 @@ impl PeerManager {
             self.publish_bmp_excluded_metric();
         }
         let removed_config = Self::removed_peer_config(&peer, &managed);
-        // A graceful-shutdown mark saved for the dynamic neighbor that had this
-        // address earlier ends with the static neighbor that replaced it. An
-        // aborted transaction puts things back as they were, mark included.
-        if reap_metric_series && !managed.is_dynamic && self.undoing_trial().is_none() {
-            self.dead_lettered_pending.remove(&peer.address);
-            self.dead_lettered_pending_order
-                .retain(|address| *address != peer.address);
-        }
         if !reap_metric_series {
             // The cell is shared with the actor: it is final once the actor
             // has joined, and the re-add reads it before starting. A
