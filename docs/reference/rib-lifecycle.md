@@ -1603,6 +1603,11 @@ for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
 
+If export policy preparation times out during a unicast release, the
+RIB frees the discarded table one page at a time between deliveries.
+The policy change that follows waits for that cleanup, not for the
+whole family to finish releasing.
+
 A grouped client that connects before the first awaited source can
 receive End-of-RIB for an empty table before the hold starts. Another
 client can connect while the release is running. The RIB keeps a sorted

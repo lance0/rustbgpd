@@ -10528,6 +10528,11 @@ impl RibManager {
                 self.advance_unicast_release();
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
+                    // A timed-out preparation leaves the next policy command
+                    // waiting for its detached table to give up the build slot.
+                    if self.optional_destination_retirement_active() {
+                        self.advance_optional_destination_retirement();
+                    }
                     self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 }
                 tokio::task::yield_now().await;

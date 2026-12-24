@@ -1,0 +1,146 @@
+use super::*;
+use crate::manager::slice_timing;
+use crate::update::PeerExportPolicyReplacement;
+use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
+use std::num::NonZeroU64;
+use std::task::{Context, Waker};
+
+fn cleanup_pages() -> usize {
+    slice_timing::group_work()
+        .get("optional_retirement_pages")
+        .copied()
+        .unwrap_or_default()
+}
+
+#[tokio::test(start_paused = true)]
+async fn replacement_after_a_timed_out_preparation_runs_before_release_finishes() {
+    let (mut manager, _tx, mut receivers) = held_client_group(3, 4096, false);
+    manager.handle_update(source_end_of_rib());
+    // Start at a batch boundary with routes still to send to the third client.
+    while receivers[2].is_empty() || manager.release_delivery_pending() {
+        assert!(manager.unicast_release_runnable());
+        manager.advance_unicast_release();
+    }
+    let policy = Some(PolicyChain::new(vec![Policy {
+        entries: vec![],
+        default_action: PolicyAction::Deny,
+    }]));
+    let preparation = NonZeroU64::new(7);
+    let (reply, prepared) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation,
+        peer: client(0),
+        export_policy: policy.clone(),
+        reply,
+    });
+    assert!(manager.pending_destination_prestage.is_some());
+    // The peer manager drops its reply on timeout, then sends both commands
+    // through ordinary intake. Neither may bypass the detached table.
+    drop(prepared);
+    let discard = RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: client(0),
+        export_policy: policy.clone(),
+        prepared_batch: preparation,
+    };
+    assert!(manager.admit_primary(discard).is_none());
+    assert!(manager.optional_destination_retirement_active());
+    let (reply, mut answer) = oneshot::channel();
+    let replace = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: (0..2)
+            .map(|n| PeerExportPolicyReplacement {
+                peer: client(n),
+                export_policy: policy.clone(),
+                original_registration: None,
+            })
+            .collect(),
+        reply,
+    };
+    assert!(manager.admit_primary(replace).is_none());
+    let mut actor = std::pin::pin!(manager.run_actor());
+    let mut tables = [const { BTreeSet::new() }; 3];
+    let mut markers = [0; 3];
+    let mut applied = false;
+    for _ in 0..1000 {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        for (n, receiver) in receivers.iter_mut().enumerate() {
+            while let Ok(update) = receiver.try_recv() {
+                apply(&mut tables[n], &update);
+                markers[n] += usize::from(update.end_of_rib.contains(&FAMILY));
+            }
+        }
+        if !applied && let Ok(result) = answer.try_recv() {
+            result.unwrap();
+            assert!(
+                tables[2].len() < 4096,
+                "policy waited for the whole release"
+            );
+            applied = true;
+        }
+        if applied && markers == [1; 3] {
+            assert_eq!(tables.each_ref().map(BTreeSet::len), [0, 0, 4096]);
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("release did not settle: applied={applied}, markers={markers:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_shares_release_turns_without_delaying_delivery() {
+    let mut control = Vec::new();
+    for cleanup in [false, true] {
+        // Each batch needs three delivery steps. Keep cleanup pending across
+        // the first batch so the delivery fence is exercised too.
+        let (mut manager, _tx, mut receivers) = held_client_group(33, ROUTES, false);
+        manager.handle_update(source_end_of_rib());
+        if cleanup {
+            let rows = 8 * crate::loc_rib::registration_page_rows() - 1;
+            manager.retire_action_payload(vec![make_indexed_route(0, SOURCE); rows]);
+        }
+        let mut actor = std::pin::pin!(manager.run_actor());
+        let start = cleanup_pages();
+        let mut deliveries = Vec::new();
+        let mut markers = 0;
+        let mut rows = 0_usize;
+        for _ in 0..1000 {
+            let before = cleanup_pages();
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            let pages = cleanup_pages() - before;
+            assert!(pages <= 1);
+            let mut sent = 0;
+            for receiver in &mut receivers {
+                while let Ok(update) = receiver.try_recv() {
+                    sent += update.announce.len();
+                    markers += usize::from(update.end_of_rib.contains(&FAMILY));
+                }
+            }
+            rows += sent;
+            deliveries.push(sent);
+            if !rows.is_multiple_of(receivers.len()) {
+                assert_eq!(pages, 0, "cleanup inside a staged delivery");
+            }
+            if markers == receivers.len() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(markers, receivers.len());
+        assert_eq!(rows, receivers.len() * ROUTES as usize);
+        if cleanup {
+            assert_eq!(deliveries, control);
+            assert_eq!(cleanup_pages() - start, 8);
+        } else {
+            control = deliveries;
+        }
+    }
+}
