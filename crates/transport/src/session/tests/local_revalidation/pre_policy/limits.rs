@@ -3401,7 +3401,14 @@ impl World {
                             .validation_retention
                             .as_ref()
                             .is_some_and(|store| store.gap(name.0).is_none()));
+            let work = self.f.session.revalidation_pending()
+                || self.f.session.import_allowance.is_some()
+                || (self.kept().iter().chain(&self.gone)).any(|key| family_of(key) == family);
             let answer = self.f.replay(name).await;
+            assert!(
+                work || self.f.session.import_allowance.is_none(),
+                "{context}: an allowance for {name:?} without a route"
+            );
             if covered {
                 answer.unwrap();
             } else {
@@ -4792,6 +4799,64 @@ async fn a_path_that_overflows_with_its_own_update_counts_once_it_is_sent() {
     f.session.process_update(of((v4(ONE), 1), 65010)).await;
     assert_eq!(f.session.fsm.state(), SessionState::Idle, "over the limit");
     assert_eq!((before, attempts(&f)), (0.0, 1.0));
+}
+
+/// The families share a limit, and IPv6 has no route left. There is nothing to
+/// evaluate for a new table in it, and the next IPv4 route is over the limit.
+#[tokio::test]
+async fn a_family_without_routes_opens_no_allowance() {
+    let gone = (model_prefix(1, 0), 0);
+    let mut leaked = Vec::new();
+    for how in [
+        "withdrawn",
+        "not sent again",
+        "not sent again, not asked",
+        "withdrawn, asked for a policy",
+    ] {
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.local_revalidation = false;
+            config.retain_pre_policy = true;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes = Some(2);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        let sent = Sent {
+            med: 1,
+            origin: 65010,
+        };
+        f.session
+            .process_update(sent_message(gone, sent, false))
+            .await;
+        if how.starts_with("not sent again") {
+            f.session.begin_refresh_accounting(V6.0, V6.1);
+            f.session.end_refresh_accounting(V6.0, V6.1);
+        } else {
+            f.session.process_update(model_withdraw(gone, false)).await;
+            if how == "withdrawn" {
+                f.session.begin_refresh_accounting(V6.0, V6.1);
+            }
+        }
+        f.announce(THREE).await;
+        f.validation
+            .send_replace(vrps(covering(&[[198, 18, 9, 0]])));
+        f.replay(V4).await.unwrap();
+        while f.session.known_prefix_count() == 2 && f.session.revalidation_pending() {
+            f.session.advance_revalidation().await;
+            f.session.settle_import_replay().await;
+        }
+        assert!(!f.session.holds_import_limits(), "{how}: IPv4 is done");
+        if !how.ends_with("not asked") {
+            f.replay(V6).await.unwrap();
+        }
+        f.rib_routes();
+        f.announce(TWO).await;
+        if !f.rib_routes().0.is_empty() {
+            leaked.push(how);
+        }
+    }
+    assert_eq!(leaked, [""; 0]);
 }
 
 /// A second table comes while the kept routes are evaluated with the first, and

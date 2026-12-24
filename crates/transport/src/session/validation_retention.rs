@@ -1018,7 +1018,7 @@ impl ValidationRetention {
         let mut queued = false;
         for afi in [Afi::Ipv4, Afi::Ipv6] {
             let family = family_index(afi);
-            if !self.routes[family].is_empty() && self.judged[family].as_ref() != Some(inputs) {
+            if self.held(afi) > 0 && self.judged[family].as_ref() != Some(inputs) {
                 self.judged[family] = Some(inputs.clone());
                 self.start_walk(afi);
                 queued = true;
@@ -1105,9 +1105,7 @@ impl ValidationRetention {
     fn walk_all(&mut self) {
         self.scan = None;
         for afi in [Afi::Ipv4, Afi::Ipv6] {
-            if !self.routes[family_index(afi)].is_empty() {
-                self.start_walk(afi);
-            }
+            self.start_walk(afi);
         }
     }
 
@@ -1191,8 +1189,13 @@ impl ValidationRetention {
     /// Re-evaluate one family, from its first route on. A walk under way goes
     /// on, and runs once more for what it has passed already. Either way it
     /// comes past everything queued.
+    /// Without a route it is done at once: work that changes nothing must not
+    /// open an allowance for the other family.
     fn start_walk(&mut self, afi: Afi) {
         self.drop_queued(afi);
+        if self.held(afi) == 0 {
+            return;
+        }
         let walk = self.walks[family_index(afi)].get_or_insert(Walk::START);
         walk.again |= walk.next != Bound::Unbounded;
     }
@@ -2342,6 +2345,11 @@ impl PeerSession {
         }
         self.gr_retained_connection
             .begin_local_import_replay(afi, safi);
+        let store = self.validation_retention.as_ref();
+        if store.is_some_and(|store| store.walks[family_index(afi)].is_none()) {
+            self.gr_retained_connection
+                .end_local_import_replay(afi, safi);
+        }
         self.hold_limits_for_queued_replay();
         info!(peer = %self.peer_label, ?afi, "re-evaluating retained routes instead of a route refresh");
         true
