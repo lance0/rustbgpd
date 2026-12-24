@@ -4130,10 +4130,27 @@ impl RibManager {
     fn clean_policy_member_refusal(&self, peer: PeerId) -> Option<PacedFallbackCause> {
         use PacedFallbackCause as Cause;
         let sendable = self.peer_sendable_families.get(&peer);
+        // A clean move bypasses the held-policy repair walk. Only the
+        // marker can be outstanding: neither a frozen table nor an exact
+        // record of a partial delivery may need updating behind its back.
         let no_selection_gate = sendable.is_some_and(|families| {
-            families
-                .iter()
-                .all(|family| !self.selection_deferred(*family))
+            families.iter().all(|&family| {
+                !self.selection_deferred(family)
+                    || (self
+                        .live_family_beside_empty_hold(family)
+                        .is_some_and(|other| families.contains(&other))
+                        && !self.peer_rs_control.contains_key(&peer)
+                        && self.group_recovery_fallback(peer).is_none()
+                        && (!self.retain_initial_group_admitted(peer)
+                            || self
+                                .initial_group_admitted_counts(peer)
+                                .is_some_and(|counts| {
+                                    self.initial_group_admitted(peer).is_some()
+                                        && counts[usize::from(family.0 == Afi::Ipv6)] == 0
+                                        && self.grouped_advertised_unicast_lens(peer)
+                                            == Some([counts[0], counts[1]])
+                                })))
+            })
         }) && !self.held_policy_pending(peer);
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
@@ -4172,7 +4189,10 @@ impl RibManager {
             Some(Cause::OrfPending)
         } else if self.pending_regroup_baseline.contains_key(&peer)
             || self.pending_extra_withdraws.contains_key(&peer)
-            || self.eor.owes_peer(peer)
+            || self.eor.families(peer).any(|family| {
+                !self.selection_deferred(family)
+                    || !sendable.is_some_and(|families| families.contains(&family))
+            })
             || self.pending_otc_blocked.contains_key(&peer)
             || self.peer_unexportable.contains_key(&peer)
         {
@@ -4989,7 +5009,8 @@ impl RibManager {
                         let peer = replacement.peer;
                         // A complete OLD admission only proves that key set.
                         if (!inventory.newly_permitted.is_empty() || !inventory.withdraw.is_empty())
-                            && manager.outbound_prefix_limits.contains_key(&peer)
+                            && (manager.outbound_prefix_limits.contains_key(&peer)
+                                || manager.retain_initial_group_admitted(peer))
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }

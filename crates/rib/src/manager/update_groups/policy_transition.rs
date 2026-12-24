@@ -10,6 +10,7 @@ use super::{
 use crate::PeerId;
 use crate::manager::distribution::rs_control::{rs_control_projection, rs_control_route_tagged};
 use crate::manager::{POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE, PolicyFilteredRouteKey};
+use rustbgpd_wire::{Afi, Safi};
 use std::collections::HashSet;
 use tracing::info;
 
@@ -2108,6 +2109,20 @@ impl RibManager {
         else {
             return None;
         };
+        // The Loc-RIB can be empty for the held family while a maintained
+        // group still has frozen rows. Direct permits must not carry them.
+        if self.selection_deferred_any()
+            && [source, destination].into_iter().any(|gid| {
+                self.group_ribs.get(&gid).is_some_and(|group| {
+                    [Afi::Ipv4, Afi::Ipv6].into_iter().any(|afi| {
+                        self.selection_deferred((afi, Safi::Unicast))
+                            && group.table.unicast_prefix_count(afi) != 0
+                    })
+                })
+            })
+        {
+            return None;
+        }
         let source_key = self.update_groups.group_key(source)?;
         let destination_key = self.update_groups.group_key(destination)?;
         (source != destination
