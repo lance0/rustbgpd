@@ -921,6 +921,9 @@ impl PeerManager {
                 );
                 let peer_key = dynamic_peer_key;
                 self.peers.insert(peer_key.clone(), managed);
+                // A deleted disabled static neighbor at this address must not
+                // poison the newly accepted enabled dynamic member's trial state.
+                self.end_trial_disable(&peer_key);
                 // Its session exists now; it ends with it (`release_dynamic_bfd`).
                 if let Some(bfd) = bfd {
                     self.register_dynamic_bfd(bfd);

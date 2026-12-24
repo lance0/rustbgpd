@@ -862,3 +862,120 @@ async fn undone_review_the_last_command_wins() {
         daemon.stop();
     }
 }
+
+/// Removing a disabled static neighbor (operator-disabled or `admin_down`)
+/// inside a confirmed transaction and accepting it as a dynamic member clears
+/// the trial's disabled note so a max-prefix stop on the live dynamic member
+/// keeps its restart timer across a later undone timer edit.
+#[tokio::test]
+async fn a_dynamic_member_after_deleted_disabled_static_keeps_its_timer() {
+    #[derive(Clone, Copy, Debug)]
+    enum Prior {
+        Enabled,
+        OperatorDisabled,
+        AdminDown,
+    }
+    let mut armed = Vec::new();
+    for prior in [Prior::Enabled, Prior::OperatorDisabled, Prior::AdminDown] {
+        let before = limited(range_and_static(""));
+        let (mut f, socket) = Box::pin(client(&before)).await;
+        if matches!(prior, Prior::OperatorDisabled) {
+            f.mgr.disable_peer(key(SOURCE), None).await.unwrap();
+        }
+        let mut daemon = run(f);
+        if matches!(prior, Prior::AdminDown) {
+            let mut down = before.clone();
+            down.neighbors[0].admin_down = Some(true);
+            daemon.commit(&down).await;
+        }
+
+        // Transaction 1: remove static neighbor, keeping the covering dynamic range.
+        let after_delete = limited(range());
+        daemon
+            .apply(&after_delete, "tx1", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let mut member = Client::connect(&daemon.peers)
+            .await
+            .expect("dynamic member connects");
+        exceed(&daemon.peers, &mut member).await;
+        daemon
+            .controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "tx1".into(),
+            })
+            .await
+            .unwrap();
+
+        let running = daemon.info().await.max_prefix_restart_remaining_millis;
+
+        // Transaction 2: temporarily drop max_prefix_restart_seconds on the group, then undo.
+        let mut no_timer = after_delete.clone();
+        let group = no_timer.peer_groups.get_mut("edge").unwrap();
+        group.max_prefix_restart_seconds = None;
+        group.hold_time = Some(45);
+        daemon
+            .apply(&no_timer, "tx2", async { true })
+            .await
+            .unwrap();
+        Box::pin(daemon.abort("tx2")).await.unwrap();
+
+        let after = daemon.info().await.max_prefix_restart_remaining_millis;
+        armed.push((running.is_some(), after.is_some()));
+        daemon.stop();
+    }
+    assert_eq!(armed, [(true, true), (true, true), (true, true)]);
+}
+
+/// Disabling a dynamic member after it replaces a deleted disabled static
+/// neighbor keeps it disabled whether the transaction is confirmed or aborted.
+#[tokio::test]
+async fn a_member_disabled_after_dynamic_accept_stays_disabled() {
+    for confirm in [false, true] {
+        let before = limited(range_and_static(""));
+        let (mut f, socket) = Box::pin(client(&before)).await;
+        f.mgr.disable_peer(key(SOURCE), None).await.unwrap();
+        let mut daemon = run(f);
+
+        let after_delete = limited(range());
+        daemon
+            .apply(&after_delete, "tx1", async { true })
+            .await
+            .unwrap();
+        drop(socket);
+        let _member = Client::connect(&daemon.peers)
+            .await
+            .expect("dynamic member connects");
+        let (reply, rx) = oneshot::channel();
+        daemon
+            .peers
+            .send(PeerManagerCommand::DisablePeer {
+                peer: key(SOURCE),
+                reason: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+
+        if confirm {
+            daemon
+                .controller
+                .clone()
+                .confirm(proto::ConfirmConfigTransactionRequest {
+                    confirm_id: "tx1".into(),
+                })
+                .await
+                .unwrap();
+        } else {
+            Box::pin(daemon.abort("tx1")).await.unwrap();
+        }
+
+        let info = daemon.info().await;
+        assert_eq!(info.is_dynamic, confirm, "confirm={confirm}");
+        assert!(!info.enabled, "confirm={confirm}");
+        daemon.stop();
+    }
+}
