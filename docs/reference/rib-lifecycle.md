@@ -1932,8 +1932,10 @@ threshold applies to ordinary loss outside graceful restart.
   with a minimum of one key and a maximum of 256. A quiet page for a plain
   grouped unicast roster is up to 1,024 keys, whatever the roster size.
   If every receiver of the family is grouped and at least one group uses
-  per-client best, the page limit is 8,192 divided by the roster size,
-  rounded down and clamped to 16–256 prefixes. This reduces the number of
+  per-client best, the page limit is the smaller of 8,192 divided by the
+  roster size and 256 divided by the number of per-client best groups, but
+  at least 16 prefixes. Each such group ranks the page for itself, so with 16
+  or more of them pages stay at 16. Larger pages reduce the number of
   small withdrawals. An independent UPDATE arriving during a page waits
   for that page to finish.
   Dirty, forced, owing or helper-stale receivers keep the narrow schedule.

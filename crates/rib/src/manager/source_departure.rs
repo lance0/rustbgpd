@@ -49,7 +49,8 @@ const QUIET_GROUP_KEYS_PER_PAGE: usize = super::ROUTES_RECEIVED_CHUNK_SIZE;
 pub(super) const QUIET_PAGE_RECEIVER_KEYS: usize = 65_536;
 /// Receiver-keys in one quiet private or `FlowSpec` unit, or a whole quiet
 /// ranked group page (subject to the 16-key floor). An arrival waits for
-/// every member of a ranked page, including its per-client corrections.
+/// every member of a ranked page, including its per-client corrections, and
+/// for every ranked group: those share [`WIDE_KEYS_PER_PAGE`].
 pub(super) const QUIET_UNIT_RECEIVER_KEYS: usize = 8_192;
 /// Wall-clock budget for consecutive quiet units in one actor turn. It sits
 /// well below the waiting-UPDATE delay bar. A unit starts only if one as long
@@ -112,8 +113,9 @@ impl PrimaryTurn {
 enum Exporters {
     Private,
     PlainGroups,
-    /// All receivers grouped, at least one group ranks per client.
-    RankedGroups,
+    /// All receivers grouped, and this many groups rank per client. Each
+    /// ranks every key of a page for itself.
+    RankedGroups(usize),
     Mixed,
 }
 
@@ -301,9 +303,10 @@ impl SourceDeparture {
                         page_width(keys.len(), WIDE_KEYS_PER_PAGE, QUIET_GROUP_KEYS_PER_PAGE)
                     }
                     Exporters::Private => page_width(keys.len(), KEYS_PER_PAGE, private_width),
-                    Exporters::RankedGroups => {
+                    Exporters::RankedGroups(groups) => {
                         let width = (QUIET_UNIT_RECEIVER_KEYS / self.peers.len())
-                            .clamp(KEYS_PER_PAGE, WIDE_KEYS_PER_PAGE);
+                            .min(WIDE_KEYS_PER_PAGE / groups)
+                            .max(KEYS_PER_PAGE);
                         page_width(keys.len(), KEYS_PER_PAGE, width)
                     }
                     Exporters::Mixed => page_width(keys.len(), KEYS_PER_PAGE, KEYS_PER_PAGE),
@@ -445,6 +448,9 @@ impl RibManager {
     fn departure_exporters(&self, peers: &[PeerId], afi: Afi) -> Exporters {
         let family = (afi, Safi::Unicast);
         let mut kind = None;
+        let ranked = (self.group_ribs.values())
+            .filter(|group| group.per_client_best)
+            .count();
         for &peer in peers {
             if !self
                 .peer_sendable_families
@@ -461,7 +467,7 @@ impl RibManager {
                     return Exporters::Mixed;
                 }
                 if group.per_client_best {
-                    kind = Some(Exporters::RankedGroups);
+                    kind = Some(Exporters::RankedGroups(ranked));
                 } else {
                     kind.get_or_insert(Exporters::PlainGroups);
                 }

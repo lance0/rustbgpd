@@ -570,3 +570,103 @@ fn quiet_departure_keeps_narrow_pages_for_an_orr_receiver_with_a_resolved_vantag
         "ORR departure envelope of {largest} rows"
     );
 }
+
+fn set_policy(m: &mut RibManager, address: Ipv4Addr, policy: rustbgpd_policy::PolicyChain) {
+    let (reply, mut applied) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: peer_v4(address),
+        export_policy: Some(policy),
+        reply,
+    });
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+}
+
+/// Each ranked group ranks every key of a page for itself, so the groups share
+/// the widest page. An arrival waits for all of them.
+#[test]
+fn quiet_ranked_departure_bounds_the_keys_all_groups_rank() {
+    for (groups, width) in [(1, 256), (2, 128), (4, 64), (16, 16), (20, 16)] {
+        let mut m = manager();
+        let mut outputs: Vec<_> = (0..groups)
+            .map(|group: u8| {
+                let address = Ipv4Addr::new(192, 0, 2, 1 + group);
+                let rx = receiver(&mut m, address, Client::Ranked);
+                let other = Ipv4Prefix::new(Ipv4Addr::new(198, 18, group, 0), 24);
+                set_policy(&mut m, address, deny_prefixes_chain(&[Prefix::V4(other)]));
+                rx
+            })
+            .collect();
+        let ranked = m.group_ribs.values().filter(|group| group.per_client_best);
+        assert_eq!(ranked.count(), usize::from(groups));
+        seed(&mut m);
+        for rx in &mut outputs {
+            largest_envelope(rx);
+        }
+        depart_winner(&mut m);
+        for rx in &mut outputs {
+            assert_eq!(largest_envelope(rx), width, "{groups} groups");
+        }
+    }
+}
+
+/// A plain group in the roster does not widen the page further, a private
+/// single-best client keeps it narrow, and so does a client whose writer is
+/// full, from the page after the one that found it.
+#[test]
+fn other_clients_bound_ranked_departure_pages() {
+    for (other_kind, last, later) in [("plain", 20, 63), ("private", 1, 16), ("lagging", 1, 16)] {
+        let mut m = manager();
+        let address = Ipv4Addr::new(192, 0, 2, last);
+        let kind = if other_kind == "lagging" {
+            Client::Ranked
+        } else {
+            Client::Plain
+        };
+        let mut other = receiver(&mut m, address, kind);
+        if other_kind == "private" {
+            set_policy(&mut m, address, super::update_groups::peer_context_chain());
+            assert!(m.grouped_member_of(peer_v4(address)).is_none());
+        }
+        let mut ranked = receiver(&mut m, OBSERVER, Client::Ranked);
+        seed(&mut m);
+        largest_envelope(&mut other);
+        largest_envelope(&mut ranked);
+        let sender = m.outbound_peers[&peer_v4(address)].clone();
+        let _full = (other_kind == "lagging")
+            .then(|| sender.try_reserve_many(sender.max_capacity()).unwrap());
+        depart_winner(&mut m);
+        let opening = delivered(ranked.try_recv().unwrap());
+        let opening = opening.announce.len() + opening.unicast_withdrawals().count();
+        assert_eq!(
+            opening,
+            if other_kind == "private" { 16 } else { 256 },
+            "{other_kind}"
+        );
+        assert_eq!(largest_envelope(&mut ranked), later, "{other_kind}");
+    }
+}
+
+/// A wide ranked page still reaches eight clients per unit.
+#[test]
+fn a_wide_ranked_page_keeps_narrow_member_batches() {
+    let mut m = manager();
+    let mut outputs: Vec<_> = (0..16)
+        .map(|index| receiver(&mut m, Ipv4Addr::new(192, 0, 2, 1 + index), Client::Ranked))
+        .collect();
+    seed(&mut m);
+    for rx in &mut outputs {
+        largest_envelope(rx);
+    }
+    m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(BEST),
+        session_id: 0,
+    });
+    let mut most = 0;
+    while m.source_departure.is_some() {
+        m.advance_source_departure();
+        let sizes = outputs.iter_mut().map(largest_envelope);
+        most = most.max(sizes.filter(|&rows| rows == 256).count());
+    }
+    assert_eq!(most, 8);
+}
