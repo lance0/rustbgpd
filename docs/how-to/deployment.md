@@ -2061,8 +2061,8 @@ verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
 locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
-those commit-confirm v3-only names. Delete both after stopping the daemon: a
-later release that is older than the one that wrote them can start but
+those commit-confirm v3-only names. Delete both after stopping the daemon:
+newer releases such as v0.89.1 read them, and can then start but
 [refuse every confirmed apply](../reference/operations.md#config-diff-dry-run-reload)
 while they remain. If the target predates any retained
 history format, preserve and move the complete `config-history/` directory
