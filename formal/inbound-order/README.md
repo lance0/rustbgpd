@@ -47,6 +47,19 @@ queries and failed attempts that put the same head back spend no admission.
 Each page consumes one item and each dispatch removes one message. With
 finite input only the drained state can loop; TLC checks for deadlock.
 
+## Where the rules come from
+
+This covers both models.
+
+| Rule | Source |
+|---|---|
+| `Tables`, `History`, `PerPeer` | RFC 4271 §3.1: a later route of a session replaces the earlier one. Which input may pass which: our own documentation only, the [primary queue](../../docs/reference/rib-lifecycle.md#overview) |
+| `Answered` | RFC 2918 §4 and RFC 7313 §4: the answer is the whole table |
+| `Outbound` | RFC 4724 §4.1 and §4.2 for the marker, RFC 2918 §4 for the refresh |
+| `Release` | RFC 4724 §4.1 |
+| `HeadService`, `Paid` | Our own documentation only: the primary queue |
+| `Inbound`, `Position`, `Fenced`, `Flow` | Internal consistency; no outside source |
+
 ## Action map
 
 Paths below are in [the RIB manager](../../crates/rib/src/manager/). The
@@ -126,11 +139,17 @@ disconnect and return. A can also open and close a refresh window.
 |---|---|
 | `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer` |
 | `Dispatch` with `shared` | `route_refresh.rs`: `take_refresh_cohort`; `first_group_order.rs`: `parked_head_applies` |
+| `Waiting`, `writer` | `first_group_build.rs`: `first_group_pending_writer`, `held_for_denial_records`, `clients_lacking_denials` |
 | `Commit` | `first_group_order.rs`: `take_first_group_deferred_intent` |
 
 TLC explores four arrivals with a build of two pages. In half of the runs
 the reload builds its own table, which admits only routes. In half, a second
 change for another client keeps the window waiting after the first commit.
+A reload can also wait first until its clients' records of denied paths are
+complete. It then holds the window under the general rules, and under the
+stricter ones from the page at which its own build starts. The model does
+not drop a reload whose caller gave up. Rust stops that wait and skips the
+command, and the window goes on as after a commit.
 The table is one visible prefix for A and two for B. The window holds two
 messages where Rust holds eight. The model leaves out a full window that
 also holds policy commands, an armed timer (which runs the window in

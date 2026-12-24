@@ -4,7 +4,7 @@ Run `just check-rtr` from the repository root to check the [model](Rtr.tla) of R
 
 Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout. The whole recipe takes about a minute on a machine with eight free cores.
 
-## The rules
+## Where the rules come from
 
 The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines version 2.
 
@@ -18,10 +18,11 @@ The rules come from RFC 8210 and draft-ietf-sidrops-8210bis-31, which defines ve
 | A fatal error drops the session. The draft adds that the router flushes everything it learned from that cache. | §12 of both |
 | Later updates change only the data of the cache that sent them. | §10 of both |
 | ASPA records exist only in version 2. | §5.12 of the draft |
+| A cache that still answers keeps its data, and a slow manager or a lost update does not change the result (`AnsweringCacheKeepsData`, `NoNeedlessGap`, `Settles`). | Internal consistency; no outside source |
 
 The daemon departs from the draft's flush rule in two documented ways, and the model follows it. It handles a received error 0 like a Cache Reset, because StayRTR sends that error after a restart. It keeps the last complete table after a fatal error that it finds itself, except in a Prefix PDU. The [RFC notes](../../docs/reference/rfc-notes.md#rfc-6811--rpki-origin-validation--rfc-8210--rtr) have the reasons.
 
-Two rules are rustbgpd's own. The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless version 2 data is held. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time. See the [conformance table](../../docs/reference/aspa-conformance.md).
+Two rules are only in our own documentation, the [conformance table](../../docs/reference/aspa-conformance.md#aspa-transport-over-rtr-v2-draft-ietf-sidrops-8210bis-31). The draft lowers the version only after error 4. A connection that closes, or a query that gets no answer, before the cache accepts version 2 counts as a refusal too, unless version 2 data is held. After a fallback the client asks for version 2 again on a new connection, at the first refresh after an hour. Section 7 of the draft permits a new negotiation that way but sets no time.
 
 ## What is checked
 

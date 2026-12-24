@@ -1,4 +1,4 @@
-reviewed: 2f4a2a8a093e51f9
+reviewed: 9f8b3f5a07bfd2d4
 crates/rib/src/manager/parked_primaries.rs classify 3ca0ff863e2afeb8
 crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
 crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
@@ -9,7 +9,7 @@ crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::small_head 6459769c1
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::decide_tail fc8185d1cd8b1669
 crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::read_ahead 27ac47667c777610
 crates/rib/src/manager/mod.rs RibManager::take_overtake 80ec52b240c43f47
-crates/rib/src/manager/mod.rs RibManager::admit_fifo 76855cd0d29ce9a9
+crates/rib/src/manager/mod.rs RibManager::admit_fifo e1d032a660aacaa4
 crates/rib/src/manager/source_departure.rs SourceDeparture::independent_routes 8e643fb85055109c
 crates/rib/src/manager/graceful_restart.rs RetentionPages::source_left 5bf99eb22e769052
 crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies a1c3d11ab7331273
@@ -21,5 +21,8 @@ crates/rib/src/manager/first_group_order.rs RibManager::marker_passes_retained_e
 crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of 1e478cb7fe5267aa
 crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer d83dadf8e08bc042
 crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies 474a4ecd8898088b
-crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent 4d039a98a2d6711b
+crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent 5357bf3545ca1bf4
 crates/rib/src/best_path.rs stale_tier 0f3e9c19e181268f
+crates/rib/src/manager/first_group_build.rs RibManager::first_group_pending_writer debb4c080945ccd9
+crates/rib/src/manager/first_group_build.rs RibManager::held_for_denial_records 865e938e7c543776
+crates/rib/src/manager/first_group_build.rs RibManager::clients_lacking_denials c3f5b85e28905e4d
