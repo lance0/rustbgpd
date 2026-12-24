@@ -797,6 +797,9 @@ pub(crate) struct PeerSession {
     /// the installed stream.
     #[cfg(test)]
     export_local_addr_override: Option<IpAddr>,
+    /// Test-only: runs once an UPDATE has read the validation tables.
+    #[cfg(test)]
+    after_validation_read: Option<Box<dyn FnOnce() + Send>>,
     #[cfg(test)]
     tcp_ao_apply_selection_override: Option<
         Box<
@@ -2447,18 +2450,13 @@ impl PeerSession {
         true
     }
 
-    /// Record every excess NLRI attempt using bounded labels. Only the first
-    /// attempt per family in a session logs; an over-limit identity never
-    /// enters accepted or rejected storage under `block` or `shutdown`.
+    /// Act on excess NLRI. Only the first attempt per family in a session
+    /// logs; an over-limit identity never enters accepted or rejected storage
+    /// under `block` or `shutdown`.
     async fn enforce_path_receive_limits(&mut self, exceeded: Vec<ExceededPath>) -> bool {
         let (bound, max_prefix_action) = self.path_receive_limit();
         let mut first = None;
         for path in exceeded {
-            let action = match path.action {
-                MaxPrefixAction::Shutdown => "shutdown",
-                MaxPrefixAction::Block => "block",
-                MaxPrefixAction::Warning => "warning",
-            };
             let Some(index) = PATH_CAP_FAMILIES
                 .iter()
                 .position(|family| *family == path.family)
@@ -2466,10 +2464,7 @@ impl PeerSession {
                 debug_assert!(false, "Add-Path receive cap on an uncapped family");
                 continue;
             };
-            let family =
-                rustbgpd_wire::family_label(path.family.0, path.family.1).unwrap_or("unknown");
-            self.metrics
-                .record_add_path_receive_limit_attempt(&self.peer_label, family, action);
+            let action = path.action.as_str();
             self.log_path_receive_limit(index, &path.key, path.path_id, path.count, action);
             first.get_or_insert((path.count, path.family));
         }
@@ -2487,6 +2482,21 @@ impl PeerSession {
             path_limit: true,
         })
         .await
+    }
+
+    /// Count excess NLRI attempts, using bounded labels.
+    fn record_path_receive_attempts<'a>(
+        &self,
+        exceeded: impl IntoIterator<Item = &'a ExceededPath>,
+    ) {
+        for path in exceeded {
+            let (afi, safi) = path.family;
+            self.metrics.record_add_path_receive_limit_attempt(
+                &self.peer_label,
+                rustbgpd_wire::family_label(afi, safi).unwrap_or("unknown"),
+                path.action.as_str(),
+            );
+        }
     }
 
     /// Counting a kept path can take its prefix over the path limit.
@@ -3318,6 +3328,8 @@ impl PeerSession {
             last_error_unix_ms: 0,
             teardown_cause: None,
             pending_outbound_teardown_cause: None,
+            #[cfg(test)]
+            after_validation_read: None,
             #[cfg(test)]
             tcp_ao_apply_selection_override: None,
             tcp_ao_info,

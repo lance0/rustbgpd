@@ -188,6 +188,7 @@ impl PeerManager {
                 effects.push(PeerReconcileEffect::RemovedForFailedReplacement(
                     addr.clone(),
                 ));
+                self.set_bfd_peer_disabled(addr.address, true);
                 self.reap_deleted_peer_metric_series_for_key(&addr);
             } else {
                 // As in a runtime reconfigure: the replacement does not
