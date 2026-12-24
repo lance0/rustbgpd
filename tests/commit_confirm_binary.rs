@@ -27,6 +27,7 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -98,14 +99,6 @@ impl Daemon {
                 self.stderr_path.display()
             )
         })
-    }
-
-    fn grpc_audit_method_count(&self, method: &str) -> usize {
-        self.stderr()
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .filter(|event| event["fields"]["method"].as_str() == Some(method))
-            .count()
     }
 
     /// SIGKILL — no shutdown coordination, simulating a crash inside the
@@ -433,10 +426,30 @@ impl Lab {
         );
     }
 
+    /// The daemon's log with every line of the commands answered so far. The
+    /// daemon writes its lines in order, but can answer a command before the
+    /// command's lines are in the file. So send a command that changes nothing
+    /// and wait for its audit line, which comes after all of them.
+    fn settled_log(&self, daemon: &Daemon) -> String {
+        static MARKERS: AtomicUsize = AtomicUsize::new(0);
+        let marker = format!("log-marker-{}", MARKERS.fetch_add(1, Ordering::Relaxed));
+        let refused = rbgp(&self.grpc_addr, &["config", "abort", &marker]);
+        assert!(!refused.status.success(), "{refused:?}");
+        let audit = format!("\"confirm_id={marker}\"");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = daemon.stderr();
+            if log.contains(&audit) {
+                return log;
+            }
+            assert!(Instant::now() < deadline, "no audit line {audit}:\n{log}");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Plan + confirmed-apply the dynamic-neighbor candidate; asserts the
     /// transaction commits and enters the pending confirm window.
     fn apply_confirmed(&self, daemon: &Daemon, confirm_id: &str, timeout_seconds: &str) {
-        let plan_audits_before = daemon.grpc_audit_method_count("StreamPlanConfigTransaction");
         let plan = rbgp_json(
             &self.grpc_addr,
             &[
@@ -453,11 +466,6 @@ impl Lab {
         assert!(
             !plan_token.is_empty(),
             "streamed plan token must not be empty"
-        );
-        assert_eq!(
-            daemon.grpc_audit_method_count("StreamPlanConfigTransaction"),
-            plan_audits_before + 1,
-            "the reviewed streamed Plan must emit exactly one production audit event"
         );
         let token = plan["runtime_snapshot_token"]
             .as_str()
@@ -485,23 +493,12 @@ impl Lab {
             "confirmed apply failed\nstdout:\n{}\nstderr:\n{}\ndaemon logs:\n{}",
             String::from_utf8_lossy(&apply_output.stdout),
             String::from_utf8_lossy(&apply_output.stderr),
-            std::fs::read_dir(&self.dir)
-                .unwrap()
-                .filter_map(Result::ok)
-                .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "log"))
-                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-                .collect::<Vec<_>>()
-                .join("\n")
+            daemon.stderr()
         );
         let apply: serde_json::Value =
             serde_json::from_slice(&apply_output.stdout).expect("apply output must be JSON");
         assert_eq!(apply["status"], "committable", "apply: {apply}");
         assert_eq!(apply["confirmation"]["status"], "pending", "apply: {apply}");
-        assert_eq!(
-            daemon.grpc_audit_method_count("StreamPlanConfigTransaction"),
-            plan_audits_before + 1,
-            "explicit Apply must consume the reviewed Plan token without an implicit second Plan"
-        );
 
         // Commit persisted the (unconfirmed) candidate to the config file and
         // journaled the revert state.
@@ -583,6 +580,16 @@ fn streamed_confirmed_apply_above_eight_mib_aborts_to_previous_config() {
         .expect("streamed plan human output must expose its single-use plan token");
     assert!(!exposed_token.is_empty());
     lab.apply_confirmed(&daemon, "stream-abort", "600");
+    let plans = lab
+        .settled_log(&daemon)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["fields"]["method"] == "StreamPlanConfigTransaction")
+        .count();
+    assert_eq!(
+        plans, 2,
+        "each Plan must emit one audit event, and an Apply with a plan token no other Plan"
+    );
     assert!(
         std::fs::metadata(&lab.raw_path).unwrap().len() > 10 * 1024 * 1024,
         "real-binary writer must publish a genuinely normalized prior above 10 MiB"
@@ -1200,7 +1207,7 @@ fn live_revert_drops_a_waiting_edit_that_no_longer_validates() {
         let file = std::fs::read_to_string(&lab.config_path).unwrap();
         assert!(!file.contains("token_file"), "{file}");
         assert!(!file.contains("192.0.2.0/24"), "{file}");
-        let log = daemon.stderr();
+        let log = lab.settled_log(&daemon);
         assert!(log.contains("no longer validates"), "{log}");
         assert!(
             log.contains("grpc_tcp"),
@@ -1301,7 +1308,7 @@ fn revert_with_a_missing_file(seconds: &str, revert: impl Fn(&Lab)) {
     assert!(file.contains("token_file"), "{file}");
     assert!(file.contains("worker_threads = 3"), "{file}");
     assert!(!file.contains("192.0.2.0/24"), "{file}");
-    let log = daemon.stderr();
+    let log = lab.settled_log(&daemon);
     let warning = log
         .lines()
         .find(|line| line.contains("refuses to start with this config file"))
@@ -2483,37 +2490,76 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
 }
 
 /// While a transaction waits for its confirmation, a reload of a changed
-/// policy file is refused. The undo still brings back the policy that ran
-/// before, and the next reload loads the changed file.
+/// policy or dataset file is refused. The undo still brings back the policy
+/// and the dataset that ran before, and the next reload loads the changed file.
 #[test]
-fn undo_after_a_refused_reload_of_the_policy_file() {
-    let policy = PolicyLab::new(11);
-    let lab = &policy.lab;
-    let daemon = policy.start();
-    policy.apply_closed("600");
-    let changed = MEMBERS_RPOL.replace("{ accept }", "{ reject }");
-    std::fs::write(&policy.rpol, changed).unwrap();
-    let reload = || {
-        nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
-            nix::sys::signal::Signal::SIGHUP,
-        )
-        .unwrap();
-    };
-    reload();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        let output = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
-        if String::from_utf8_lossy(&output.stdout).contains("rejected_no_effect") {
-            break;
+fn undo_after_a_refused_reload_of_a_policy_input() {
+    let changed_policy = MEMBERS_RPOL.replace("{ accept }", "{ reject }");
+    for (case, file, changed) in [
+        (11, "members.rpol", changed_policy.as_str()),
+        (15, "customers.list", "64999\n"),
+    ] {
+        let policy = PolicyLab::new(case);
+        let lab = &policy.lab;
+        let daemon = policy.start();
+        policy.apply_closed("600");
+        std::fs::write(lab.dir.join(file), changed).unwrap();
+        let reload = || {
+            nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+                nix::sys::signal::Signal::SIGHUP,
+            )
+            .unwrap();
+        };
+        reload();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let output = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
+            if String::from_utf8_lossy(&output.stdout).contains("rejected_no_effect") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{file}: {output:?}");
+            thread::sleep(Duration::from_millis(50));
         }
-        assert!(Instant::now() < deadline, "{output:?}");
-        thread::sleep(Duration::from_millis(50));
+        rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+        policy.wait_for_route(true, &format!("{file}: the undo restores what ran before"));
+        reload();
+        policy.wait_for_route(false, &format!("{file}: the reload loads the changed file"));
     }
-    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
-    policy.wait_for_route(true, "the undo restores the policy that ran before");
-    reload();
-    policy.wait_for_route(false, "the reload loads the changed policy file");
+}
+
+/// A transaction that changes only `[[fib_tables]]` has its own executor. The
+/// daemon has no peer here, so it installs no route. The undo brings back even
+/// the only table: the FIB reconciler still runs.
+#[test]
+fn undo_of_a_fib_table_change_with_policy_files() {
+    let policy = PolicyLab::new(14);
+    let lab = &policy.lab;
+    let base = std::fs::read_to_string(&lab.config_path).unwrap();
+    let with_table = |max_routes| {
+        format!(
+            "{base}\n[[fib_tables]]\nname = \"edge\"\ntable_id = 1000\nmetric = 200\n\
+             families = [\"ipv4_unicast\"]\nmax_routes = {max_routes}\n"
+        )
+    };
+    std::fs::write(&lab.config_path, with_table(10)).unwrap();
+    let _daemon = lab.spawn("daemon.stderr.log");
+    let before = lab.effective();
+    for candidate in [with_table(20), base.clone()] {
+        std::fs::write(&lab.candidate_path, candidate).unwrap();
+        for (timeout, abort) in [("600", true), ("2", false)] {
+            let output = policy.apply(timeout);
+            assert!(output.status.success(), "{output:?}");
+            if abort {
+                assert_ne!(lab.effective(), before);
+                rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+            } else {
+                lab.wait_for_auto_revert();
+            }
+            assert_eq!(lab.effective(), before);
+            lab.assert_no_v3_authority("undone");
+        }
+    }
 }
 
 /// A transaction cannot change which policy files are loaded, so no undo has

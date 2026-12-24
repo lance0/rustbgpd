@@ -523,6 +523,29 @@ impl Run {
         self.rib_tx.send(update).await.unwrap();
     }
 
+    /// The synthetic source negotiates the held family for ingress only.
+    async fn register_waiter(&mut self, peer: PeerId, family: (Afi, Safi)) {
+        self.send(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![family],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        })
+        .await;
+        self.send(RibUpdate::SetPeerWithheldFamilies {
+            peer,
+            session_id: 1,
+            families: vec![(family, rustbgpd_rib::ExactExportErrorCode::Encoding)],
+        })
+        .await;
+        register_test_source(&self.rib_tx, peer, 1).await;
+    }
+
     async fn routes(&mut self, from: Ipv4Addr, announced: Vec<Route>, withdrawn: Vec<Prefix>) {
         self.send(unicast_update(from, announced, withdrawn)).await;
     }

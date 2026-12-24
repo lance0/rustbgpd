@@ -845,6 +845,8 @@ async fn withheld_ipv6_withdrawal_names_the_helpers_actual_path() {
             ..BASE
         };
         let (mut peer, mut relay) = session(&shape, 64, SessionIdentity::primary(id));
+        peer.config.peer.graceful_restart = true;
+        peer.fsm = Session::new(peer.config.peer.clone());
         let (local, mut wire) = connected_stream_pair().await;
         peer.test_install_stream(local);
         let mut hello = open(&shape);

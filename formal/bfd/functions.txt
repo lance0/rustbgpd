@@ -1,0 +1,16 @@
+reviewed: 8a6f81e688b489f552945a05fc87d089bdc4b4d0
+crates/bfd/src/session.rs Session::admits_zero_your_discriminator
+crates/bfd/src/session.rs Session::administratively_down
+crates/bfd/src/session.rs Session::on_packet
+crates/bfd/src/session.rs Session::on_tx_timer
+crates/bfd/src/session.rs Session::on_detect_timer
+crates/bfd/src/session.rs Session::apply_fsm
+crates/bfd/src/session.rs Session::sync_tx_timer
+crates/bfd/src/session.rs Session::desired_tx_interval
+crates/bfd/src/session.rs Session::detect_time_us
+crates/bfd/src/session.rs Session::build_packet
+crates/bfd/src/session.rs slow_or_fast
+src/bfd_runtime.rs BfdStateChange::is_genuine_down
+src/bfd_runtime.rs Actor::schedule_linger
+src/bfd_runtime.rs Actor::admin_down_and_remove
+src/bfd_runtime.rs Actor::fire_due_timers

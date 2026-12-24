@@ -70,8 +70,7 @@ pub(super) fn grace(peers: &[PeerId]) -> EorGraceConfig {
 }
 
 /// The daemon builds the selection-deferral roster from the same static GR
-/// peers. A helper-only upstream (FRR's default) is excluded from it, so the
-/// gate releases at once and only the grace window can hold End-of-RIB.
+/// peers. Even a helper-only upstream must finish its initial table.
 fn deferral(peers: &[PeerId]) -> SelectionDeferralConfig {
     SelectionDeferralConfig {
         timeout: Duration::from_mins(2),
@@ -160,6 +159,15 @@ fn session_messages(
     )
 }
 
+fn initial_eor(peer: PeerId) -> RibUpdate {
+    RibUpdate::EndOfRib {
+        peer,
+        session_id: 1,
+        afi: V4.0,
+        safi: V4.1,
+    }
+}
+
 fn connect(
     manager: &mut RibManager,
     peer: PeerId,
@@ -168,6 +176,9 @@ fn connect(
     let (messages, rx) = session_messages(peer, 1, session, vec![V4], 64);
     for message in messages {
         manager.handle_update(message);
+    }
+    if session.helper && !session.restarting {
+        manager.handle_update(initial_eor(peer));
     }
     rx
 }
@@ -338,6 +349,7 @@ async fn delayed_replay(grace_on: bool, replay_after: Duration) -> ReplayRun {
     for message in messages {
         tx.send(message).await.unwrap();
     }
+    tx.send(initial_eor(UPSTREAM)).await.unwrap();
     sync(&tx).await;
     observer.drain(&mut out_rx);
 
@@ -656,6 +668,7 @@ async fn dirty_resync_respects_the_hold() {
     for message in messages {
         manager.handle_update(message);
     }
+    manager.handle_update(initial_eor(UPSTREAM));
     let mut helper = Helper::retaining(&[KEPT]);
     let kept = |helper: &Helper| helper.has(KEPT);
     let _ = manager.mark_outbound_dirty(UPSTREAM);
@@ -990,6 +1003,7 @@ async fn signalled_replay(signal_at: Duration) -> SignalRun {
     for message in messages {
         tx.send(message).await.unwrap();
     }
+    tx.send(initial_eor(UPSTREAM)).await.unwrap();
     sync(&tx).await;
     observe(&mut helper, &mut out_rx);
 
@@ -1543,6 +1557,7 @@ async fn immediate_orf_updates_apply_immediately_under_eor_grace() {
         for message in messages {
             manager.handle_update(message);
         }
+        manager.handle_update(initial_eor(UPSTREAM));
         inject(&mut manager, KEPT);
         inject(&mut manager, 9);
         assert!(

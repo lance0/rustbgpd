@@ -166,6 +166,11 @@ check-kept-routes:
 check-outbound-limits:
     bash formal/outbound-limits/check.sh
 
+# Name the formal models whose listed Rust functions changed since their last review.
+check-model-functions *args:
+    python3 -m unittest scripts/test_check_model_functions.py
+    python3 scripts/check-model-functions.py {{args}}
+
 
 # Check the pinned developer tooling versions.
 check-devtools:
