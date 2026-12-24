@@ -106,6 +106,8 @@ pub(super) struct EndOfRibSweep {
     pub(super) family: (Afi, Safi),
     /// The GR phase: GR-stale routes end too.
     pub(super) gr: bool,
+    /// The original LLST ran out first. The wait for End-of-RIB goes on.
+    pub(super) expiry: bool,
 }
 
 impl RetentionPages {
@@ -1954,9 +1956,53 @@ impl RibManager {
                 .filter(|(_, d)| *d <= due)
                 .map(|&((_, afi, safi), _)| (afi, safi))
                 .collect();
+            // A family left out here is still due when the pages are done.
+            if let Some(&family) = families.iter().find(|f| self.pages_live_expiry(peer, **f)) {
+                self.start_paged_llgr_expiry(peer, family);
+                return;
+            }
             self.sweep_llgr_stale(peer, &families);
             self.prune_stale_suppliers(peer);
         }
+    }
+
+    /// Whether the End-of-RIB pages can end the stale routes of `family`, whose
+    /// LLST ran out while `peer` replays a large table.
+    fn pages_live_expiry(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        family.1 == Safi::Unicast
+            && self.current_session_id(peer).is_some()
+            && self.needs_paged_retention(peer)
+            && self.ribs.get(&peer).is_some_and(|rib| {
+                rib.owes_end_of_rib(family, self.llst_ends_gr_stale(peer, family))
+                    && self.detached_input_refusal(rib).is_none()
+            })
+    }
+
+    fn start_paged_llgr_expiry(&mut self, peer: PeerId, family: (Afi, Safi)) {
+        let page_topology = self.orr_page_topology.take();
+        self.advance_all_route_pages();
+        info!(%peer, ?family, "LLGR timer expired during replay — sweeping stale routes");
+        let sweep = EndOfRibSweep {
+            family,
+            gr: self.llst_ends_gr_stale(peer, family),
+            expiry: true,
+        };
+        self.retire_expired_llst(peer, &[family], self.current_session_id(peer));
+        self.with_selection_readiness(|manager| {
+            manager.retire_page_topology(page_topology);
+            manager.stamp_received_write(peer);
+            manager.start_paged_end_of_rib(peer, sweep);
+        });
+    }
+
+    /// Whether the end of `family`'s original LLST also ends GR-stale paths:
+    /// those an earlier session sent and dropped before End-of-RIB. RFC 9494
+    /// §4.2 removes every stale path, with the peer away or replaying. A
+    /// family that the selection timer synchronized first keeps them.
+    fn llst_ends_gr_stale(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.current_session_id(peer)
+            .or_else(|| self.retention_owner.get(&peer).copied())
+            .is_none_or(|session| !self.selection_timer_synchronized(peer, session, family))
     }
 
     /// Sweep LLGR-stale routes for the given families of a peer whose LLGR
@@ -1979,22 +2025,16 @@ impl RibManager {
             page_topology
         };
         info!(%peer, ?families, "LLGR timer expired — sweeping stale routes");
-        // A second reset before End-of-RIB marked the refreshed paths
-        // GR-stale. With no session left to finish replay, the original
-        // LLST ends that family's GR wait too. Otherwise the next GR
-        // timeout could promote those paths for another full LLST. A family
-        // that the selection timer synchronized first keeps its GR wait.
         let ended: Vec<_> = families
             .iter()
             .copied()
-            .filter(|&family| {
-                self.current_session_id(peer).is_none()
-                    && !self.retention_owner.get(&peer).is_some_and(|&retired| {
-                        self.selection_timer_synchronized(peer, retired, family)
-                    })
-            })
+            .filter(|&family| self.llst_ends_gr_stale(peer, family))
             .collect();
+        // With no session left to finish replay, the original LLST ends the
+        // family's GR wait too. Otherwise the next GR timeout could promote
+        // its paths for another full LLST.
         if !ended.is_empty()
+            && self.current_session_id(peer).is_none()
             && let Some(awaiting) = self.gr_peers.get_mut(&peer)
         {
             awaiting.retain(|family| !ended.contains(family));
@@ -2054,6 +2094,37 @@ impl RibManager {
         self.prune_stale_suppliers(peer);
     }
 
+    /// Forget the LLST of `families`. If it ran out in the replay of
+    /// `expired_session`, that replay starts no other retention for them.
+    fn retire_expired_llst(
+        &mut self,
+        peer: PeerId,
+        families: &[(Afi, Safi)],
+        expired_session: Option<u64>,
+    ) {
+        for &(afi, safi) in families {
+            if let Some(id) = expired_session
+                && !self.selection_timer_synchronized(peer, id, (afi, safi))
+            {
+                self.llgr_expired_before_sync
+                    .entry(peer)
+                    .or_default()
+                    .insert((afi, safi));
+                // A later GR stale timer on this same session must not
+                // re-promote a family whose original LLST has elapsed.
+                if let Some(config) = self.llgr_peer_config.get_mut(&peer) {
+                    config
+                        .peer_llgr_families
+                        .retain(|f| (f.afi, f.safi) != (afi, safi));
+                }
+            }
+            self.llgr_stale_deadlines.remove(&(peer, afi, safi));
+            if let Some(awaiting) = self.llgr_peers.get_mut(&peer) {
+                awaiting.remove(&(afi, safi));
+            }
+        }
+    }
+
     /// Purge, recompute, distribute and clean up under the changing-count
     /// readiness owner. Families in `ended` lose their GR-stale paths too.
     /// Only actual timer expiry can fence a replay before synchronization.
@@ -2079,31 +2150,9 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
         inventory();
 
-        for &(afi, safi) in families {
-            inventory();
-            if let Some(id) = expired_session
-                && !self.selection_timer_synchronized(peer, id, (afi, safi))
-            {
-                self.llgr_expired_before_sync
-                    .entry(peer)
-                    .or_default()
-                    .insert((afi, safi));
-                // A later GR stale timer on this same session must not
-                // re-promote a family whose original LLST has elapsed.
-                if let Some(config) = self.llgr_peer_config.get_mut(&peer) {
-                    config
-                        .peer_llgr_families
-                        .retain(|f| (f.afi, f.safi) != (afi, safi));
-                }
-            }
-            self.llgr_stale_deadlines.remove(&(peer, afi, safi));
-            if let Some(awaiting) = self.llgr_peers.get_mut(&peer) {
-                awaiting.remove(&(afi, safi));
-            }
-        }
-        // A live or synchronized session keeps its refreshed paths. An
-        // interrupted replay loses both kinds of stale path, only in the
-        // expired families.
+        self.retire_expired_llst(peer, families, expired_session);
+        // Paths the current session sent are not stale. An unfinished replay
+        // loses both kinds of stale path, only in the expired families.
         let sweeps = families.iter().flat_map(|&family| {
             std::iter::once((family, true))
                 .chain(ended.contains(&family).then_some((family, false)))
@@ -2275,7 +2324,7 @@ impl RibManager {
 
     /// Publish the retention state after promotion or expiry, releasing
     /// the peer once no retention phase remains.
-    fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
+    pub(super) fn finish_llgr_expiry(&mut self, peer: PeerId, detached: bool) {
         // Terminal only when no family retains an LLGR deadline: other
         // families with longer stale times keep their retention (and the
         // peer's config, needed for a later re-promotion) alive.

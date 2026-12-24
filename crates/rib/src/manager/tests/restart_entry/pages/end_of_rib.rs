@@ -1,5 +1,6 @@
 //! End-of-RIB after a restart: the routes that did not come back leave in
-//! pages, and those that did cost nothing.
+//! pages, and those that did cost nothing. A Long-Lived Stale Time that ends
+//! while the source sends its table again uses the same pages.
 
 use super::super::super::{conditional_advertisement, selection_deferral_dirty_rtbh};
 use super::*;
@@ -258,8 +259,39 @@ fn dual_stack(mut up: RibUpdate) -> RibUpdate {
 /// The tables, what each receiver was sent, and what is left of the restart.
 type Ended = (Vec<String>, Vec<[Vec<Prefix>; 2]>, String);
 
+/// The next session of the source, with both families, sends `back`.
+fn come_back_with_both(
+    manager: &mut RibManager,
+    session_id: u64,
+    back: Vec<Route>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: peer_v4(SOURCE),
+        session_id,
+        peer_restart_state: true,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![FAMILY, V6],
+        peer_enhanced_refresh: true,
+        local_llgr_stale_time: 1000,
+        peer_llgr_families: long_lived_families(),
+    });
+    let (tx, rx) = mpsc::channel(4096);
+    manager.handle_update(dual_stack(peer_up(
+        SOURCE,
+        session_id,
+        Receives::Winner,
+        tx,
+    )));
+    manager.handle_update(received(SOURCE, session_id, back));
+    finish_pages(manager);
+    rx
+}
+
 /// A source with two families restarts and sends every other row again. With
 /// `expired` its wait for End-of-RIB is over by then. `ends` arrive in order.
+/// Without any, the source drops again and sends every third row, and then the
+/// Long-Lived Stale Time of both families ends.
 fn two_families(full: bool, phase: Phase, expired: bool, ends: &[(Afi, Safi)]) -> Ended {
     let source = peer_v4(SOURCE);
     let mut manager = new_manager();
@@ -299,22 +331,18 @@ fn two_families(full: bool, phase: Phase, expired: bool, ends: &[(Afi, Safi)]) -
     *llgr_stale_time = 1000;
     manager.handle_update(end);
     finish_pages(&mut manager);
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: source,
-        session_id: 2,
-        peer_restart_state: true,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY, V6],
-        peer_enhanced_refresh: true,
-        local_llgr_stale_time: 1000,
-        peer_llgr_families: long_lived_families(),
-    });
-    let (tx, rx) = mpsc::channel(4096);
-    manager.handle_update(dual_stack(peer_up(SOURCE, 2, Receives::Winner, tx)));
-    out.push(rx);
-    manager.handle_update(received(SOURCE, 2, two_family_rows(SOURCE, 200, 2)));
-    finish_pages(&mut manager);
+    let mut to_source = come_back_with_both(&mut manager, 2, two_family_rows(SOURCE, 200, 2));
+    if ends.is_empty() {
+        let mut end = restart(SOURCE, 2, 120, 360);
+        let RibUpdate::PeerGracefulRestart { gr_families, .. } = &mut end else {
+            unreachable!()
+        };
+        *gr_families = vec![FAMILY, V6];
+        manager.handle_update(end);
+        finish_pages(&mut manager);
+        to_source = come_back_with_both(&mut manager, 3, two_family_rows(SOURCE, 200, 3));
+    }
+    out.push(to_source);
     if expired {
         manager.sweep_gr_stale(source);
         finish_pages(&mut manager);
@@ -328,10 +356,28 @@ fn two_families(full: bool, phase: Phase, expired: bool, ends: &[(Afi, Safi)]) -
         assert_eq!(manager.paging_retention(), !full);
         finish_pages(&mut manager);
     }
+    if ends.is_empty() {
+        let due = manager.next_llgr_deadline().unwrap();
+        while manager.next_llgr_deadline().is_some() {
+            manager.sweep_expired_llgr_stale(due);
+            assert_eq!(manager.paging_retention(), !full);
+            finish_pages(&mut manager);
+        }
+        // The rest of the replay starts no other retention.
+        assert_eq!(manager.llgr_expired_before_sync[&source].len(), 2);
+        assert_eq!(manager.retained_stale_count(source), 0);
+    }
+    let waiting = |peers: &HashMap<PeerId, HashSet<(Afi, Safi)>>| {
+        let named = |families: &HashSet<_>| {
+            let names = families.iter().map(|family| format!("{family:?}"));
+            names.collect::<BTreeSet<_>>()
+        };
+        peers.get(&source).map(named)
+    };
     let left = format!(
         "{:?} {:?} {} {} {} {} {}",
-        manager.gr_peers.get(&source),
-        manager.llgr_peers.get(&source),
+        waiting(&manager.gr_peers),
+        waiting(&manager.llgr_peers),
         manager.llgr_stale_deadlines.for_peer(source).len(),
         manager.gr_stale_timers.contains_key(&source),
         manager.gr_stale_deadlines.get(&source).is_some(),
@@ -361,6 +407,117 @@ async fn each_family_ends_on_its_own_like_the_full_sweep() {
                 assert!(paged.1 == full.1, "sent: {case}");
             }
         }
+    }
+}
+
+/// The Long-Lived Stale Time of both families ends while the source sends its
+/// table for the second time. One family at a time leaves in pages, with the
+/// result of the one-turn sweep, and the wait for End-of-RIB goes on.
+#[tokio::test(start_paused = true)]
+async fn a_stale_time_that_ends_in_a_replay_is_paged_like_the_full_sweep() {
+    let full = two_families(true, Phase::LongLived, false, &[]);
+    let paged = two_families(false, Phase::LongLived, false, &[]);
+    let got = |index: usize| full.1[index].iter().any(|rows| !rows.is_empty());
+    assert!((0..3).all(got));
+    assert!(full.2.starts_with("Some("), "still waiting: {}", full.2);
+    assert_eq!(paged.2, full.2);
+    assert!(paged.0 == full.0, "tables");
+    assert!(paged.1 == full.1, "sent");
+}
+
+/// Session 1 left the source's rows long-lived stale, and session 2 sent every
+/// other one again and dropped. Session 3 sends every fourth. With the time of
+/// session 1 over, three of four rows leave.
+fn replaying(count: u32, clients: u32) -> (RibManager, Vec<Output>) {
+    let mut manager = new_manager();
+    let mut out: Vec<_> = (0..clients)
+        .map(|index| join(&mut manager, index, Receives::Winner))
+        .collect();
+    announce(&mut manager, SOURCE, rows(SOURCE, count, 200));
+    drop(come_back(
+        &mut manager,
+        Phase::LongLived,
+        every_other(count),
+    ));
+    manager.handle_update(restart(SOURCE, 2, 120, 360));
+    finish_pages(&mut manager);
+    let (tx, rx) = mpsc::channel(4096);
+    manager.handle_update(peer_up(SOURCE, 3, Receives::Winner, tx));
+    let back = rows(SOURCE, count, 200).into_iter().step_by(4).collect();
+    manager.handle_update(received(SOURCE, 3, back));
+    finish_pages(&mut manager);
+    out.push(rx);
+    (manager, out)
+}
+
+/// No poll selects, stages or deletes more for a larger table or more clients.
+/// Mutation-red: without the pages one poll deletes every stale row.
+#[tokio::test(start_paused = true)]
+async fn a_stale_time_that_ends_in_a_replay_has_bounded_turns() {
+    for (count, clients) in [(4096, 8), (4096, 32), (16_384, 8), (16_384, 32)] {
+        let (manager, _out) = replaying(count, clients);
+        let (tx, mut driven) = Driven::new(manager);
+        while TURN.get().joining {
+            driven.poll().await;
+        }
+        (driven.peak, driven.total) = ([0; 3], [0; 3]);
+        let left = count as usize / 4;
+        assert_eq!(TURN.get().rows, [4 * left, left, 3 * left]);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let mut deleted = 0;
+        while TURN.get().rows[2] != 0 || TURN.get().paging {
+            let before = TURN.get().rows[0];
+            deleted = deleted.max(before - driven.poll().await.rows[0]);
+        }
+        drop(tx);
+        let (end, [selected, staged, _], total) = driven.finish().await;
+        let case = format!("{count} rows, {clients} clients");
+        assert_eq!(total[0], 3 * left, "{case}: nothing else is selected");
+        assert!(selected <= PAGE && staged <= 3 * PAGE, "{case}");
+        assert!(deleted <= PAGE, "{case}: {deleted} deleted in one poll");
+        assert_eq!(end.ribs[&peer_v4(SOURCE)].len(), left, "{case}");
+        assert!(end.gr_peers.contains_key(&peer_v4(SOURCE)), "{case}");
+        assert_paced_fallbacks_where(&end.metrics, |job| job == SOURCE_JOB, &[]);
+    }
+}
+
+/// What the source does between two pages applies after the last one.
+#[tokio::test(start_paused = true)]
+async fn the_replay_goes_on_after_the_pages_of_its_stale_time() {
+    const COUNT: u32 = 8192;
+    let source = peer_v4(SOURCE);
+    let late = received(SOURCE, 3, vec![make_route(prefix(COUNT - 1), SOURCE)]);
+    let deleted = RibUpdate::PeerDeleted {
+        peer: source,
+        label: None,
+        keep_series: false,
+    };
+    for (event, left) in [
+        // The last row comes back after all.
+        (late, COUNT as usize / 4 + 1),
+        (end_of_rib(3, FAMILY), COUNT as usize / 4),
+        // RFC 9494 §4.2: nothing outlives a reset after the time has ended.
+        (restart(SOURCE, 3, 120, 360), 0),
+        (deleted, 0),
+    ] {
+        let (manager, _out) = replaying(COUNT, 1);
+        let (tx, mut driven) = Driven::new(manager);
+        while TURN.get().joining {
+            driven.poll().await;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        driven.reach_pages(1).await;
+        let waits = matches!(event, RibUpdate::RoutesReceived { .. });
+        tx.try_send(event).unwrap();
+        drop(tx);
+        let (end, ..) = driven.finish().await;
+        assert_eq!(end.ribs.get(&source).map_or(0, AdjRibIn::len), left);
+        assert_eq!(end.loc_rib.len(), left);
+        assert_eq!(end.retained_stale_count(source), 0);
+        assert_eq!(end.gr_peers.contains_key(&source), waits, "{left} left");
+        assert_eq!(end.llgr_stale_deadlines.for_peer(source), []);
+        // Only an unfinished replay still remembers that its time has ended.
+        assert_eq!(end.llgr_expired_before_sync.contains_key(&source), waits);
     }
 }
 

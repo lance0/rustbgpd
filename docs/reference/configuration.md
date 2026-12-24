@@ -3235,7 +3235,9 @@ that timer removes them. Without LLGR they are removed when
 `gr_stale_routes_time` ends.
 
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
-If that timer expires during replay, rustbgpd removes unrefreshed routes.
+If that timer expires during replay, rustbgpd removes every route that the
+neighbor has not sent again in the current session, even if an earlier session
+that dropped before End-of-RIB did send it.
 Refreshed routes stay usable, but another reset before the family synchronizes
 (End-of-RIB or expiry of the applicable selection deferral timer) withdraws
 them immediately instead of starting a new retention period.
