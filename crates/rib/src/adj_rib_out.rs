@@ -15,6 +15,7 @@ use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi};
 // Aliased to the std name so the storage types read unchanged.
 use smallvec::SmallVec;
 
+use crate::fast_hash::evpn::EvpnIndex;
 use crate::fast_hash::{FastMap as HashMap, FastState, ShardedMap};
 use crate::loc_rib::{FamilyLens, REGISTRATION_PAGE_SIZE, SecondFamilyCounts, split, track};
 use crate::prefix_map::FamilyPrefixMap;
@@ -226,7 +227,7 @@ type LabeledGrowthProbe = (Vec<usize>, usize, Vec<usize>, usize, Vec<usize>);
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const _: () = {
     assert!(std::mem::size_of::<Option<EvpnRibRoute>>() == 144);
-    assert!(std::mem::size_of::<(EvpnRouteKey, u32)>() == 68);
+    assert!(EvpnIndex::ENTRY_BYTES == 8);
     assert!(std::mem::size_of::<Option<LabeledRibRoute>>() == 136);
     assert!(std::mem::size_of::<(LabeledRibRouteKey, u32)>() == 28);
 };
@@ -744,9 +745,9 @@ pub struct AdjRibOut {
     /// RFC 7432 route identity → slot in `evpn_bodies`. The two change
     /// together in the EVPN methods below and a handle never leaves this
     /// struct, so the index cannot name a freed or reused slot.
-    evpn_index: ShardedMap<EvpnRouteKey, u32>,
+    evpn_index: EvpnIndex,
     /// EVPN routes advertised to this peer, behind the handles in
-    /// `evpn_index`: a growing index moves its 68-byte entries and no route.
+    /// `evpn_index`: a growing index moves its 8-byte entries and no route.
     evpn_bodies: RouteSlab<EvpnRibRoute>,
     /// BGP-LS routes advertised to this peer, keyed by opaque RFC 9552 identity.
     bgpls_routes: HashMap<BgpLsRouteKey, BgpLsRibRoute>,
@@ -991,7 +992,7 @@ impl AdjRibOut {
             prefix_path_ids: FamilyPrefixMap::default(),
             path_lists: RouteSlab::default(),
             flowspec_routes: HashMap::default(),
-            evpn_index: ShardedMap::default(),
+            evpn_index: EvpnIndex::default(),
             evpn_bodies: RouteSlab::default(),
             bgpls_routes: HashMap::default(),
             vpn_routes: ShardedMap::default(),
@@ -1949,8 +1950,8 @@ impl AdjRibOut {
 
     /// Release actual private EVPN state after complete group admission.
     pub(crate) fn release_evpn_with(&mut self, checkpoint: &mut impl FnMut()) {
-        self.evpn_bodies.release_with(checkpoint);
         release_sharded_map(&mut self.evpn_index, checkpoint);
+        self.evpn_bodies.release_with(checkpoint);
     }
 
     /// Reserve both VPN advertised-route indexes for a known outbound batch.
@@ -1990,7 +1991,10 @@ impl AdjRibOut {
 
     #[cfg(test)]
     pub(crate) fn bench_vpn_capacities(&self) -> (usize, usize) {
-        (self.vpn_routes.capacity(), self.vpn_key_path_ids.capacity())
+        (
+            self.vpn_routes.allocated_capacity(),
+            self.vpn_key_path_ids.allocated_capacity(),
+        )
     }
 
     /// Remove every advertised route — unicast, `FlowSpec`, EVPN, BGP-LS,
@@ -2035,13 +2039,13 @@ impl AdjRibOut {
         self.prefix_path_ids.retire_with(checkpoint);
         self.path_lists.release_with(checkpoint);
         retire_hash_map(&mut self.flowspec_routes, checkpoint);
-        // Slab slot, then index entry: an EVPN row reports `Progress` from
+        // Index entry, then slab slot: an EVPN row reports `Progress` from
         // both, as a unicast row does from its slab and its prefix index.
         // The instrumented build's count of productive callbacks is a
         // lower bound on retired rows (at least one per row) that no
         // consumer compares for equality; it is not a row count.
-        self.evpn_bodies.release_with(checkpoint);
         retire_sharded_map(&mut self.evpn_index, checkpoint);
+        self.evpn_bodies.release_with(checkpoint);
         retire_hash_map(&mut self.bgpls_routes, checkpoint);
         self.vpn_keys_released();
         retire_sharded_map(&mut self.vpn_routes, checkpoint);
@@ -2249,19 +2253,13 @@ impl AdjRibOut {
     ///
     /// Panics if a new route needs a slot beyond the slab's `u32` handle space.
     pub fn insert_evpn(&mut self, route: EvpnRibRoute) {
-        let bodies = &mut self.evpn_bodies;
-        let key = route.key();
-        let mut route = Some(route);
-        let new_slot = || bodies.insert(route.take().expect("a new key stores its route once"));
-        let handle = *self.evpn_index.get_or_insert_with(key, new_slot);
-        if let Some(route) = route {
-            bodies.set(handle, route);
-        }
+        self.evpn_index
+            .insert_route(&mut self.evpn_bodies, &route.key(), route, |_| ());
     }
 
     /// Remove an EVPN route by key. Returns `true` if it existed.
     pub fn remove_evpn(&mut self, key: &EvpnRouteKey) -> bool {
-        let Some(handle) = self.evpn_index.remove(key) else {
+        let Some(handle) = self.evpn_index.remove_slot(&self.evpn_bodies, key) else {
             return false;
         };
         let live = self.evpn_bodies.discard(handle);
@@ -2272,12 +2270,9 @@ impl AdjRibOut {
     /// Look up an EVPN route by key.
     #[must_use]
     pub fn get_evpn(&self, key: &EvpnRouteKey) -> Option<&EvpnRibRoute> {
-        let route = self.evpn_bodies.get(*self.evpn_index.get(key)?);
-        debug_assert!(
-            route.is_some_and(|route| route.key() == *key),
-            "EVPN index names the live slot of its own route"
-        );
-        route
+        self.evpn_index
+            .lookup(&self.evpn_bodies, key)
+            .map(|(_, route)| route)
     }
 
     /// Iterate over all advertised EVPN routes, in the index's unspecified
@@ -2295,13 +2290,13 @@ impl AdjRibOut {
         self.evpn_bodies.len()
     }
 
-    /// Capacity of the EVPN index and of the slab's first segment, the
-    /// one whose growth copies routes.
+    /// Allocated capacity of the EVPN index and of the slab's first segment,
+    /// the one whose growth copies routes.
     #[cfg(test)]
     pub(crate) fn evpn_capacities(&self) -> (usize, usize) {
         let segments = self.evpn_bodies.segment_capacities();
         (
-            self.evpn_index.capacity(),
+            self.evpn_index.allocated_capacity(),
             segments.first().copied().unwrap_or(0),
         )
     }
@@ -2313,7 +2308,7 @@ impl AdjRibOut {
         let tables = self.evpn_index.shards().iter();
         (
             tables.map(crate::fast_hash::Shard::capacity).collect(),
-            std::mem::size_of::<(EvpnRouteKey, u32)>(),
+            EvpnIndex::ENTRY_BYTES,
             self.evpn_bodies.segment_capacities(),
         )
     }
@@ -2456,12 +2451,12 @@ impl AdjRibOut {
         self.labeled_key_path_ids.len()
     }
 
-    /// Capacity of the labeled route index and the prefix index.
+    /// Allocated capacity of the labeled route index and the prefix index.
     #[cfg(test)]
     pub(crate) fn labeled_capacities(&self) -> (usize, usize) {
         (
-            self.labeled_index.capacity(),
-            self.labeled_key_path_ids.capacity(),
+            self.labeled_index.allocated_capacity(),
+            self.labeled_key_path_ids.allocated_capacity(),
         )
     }
 
@@ -3978,34 +3973,79 @@ mod tests {
         (moves, late_body_move)
     }
 
-    /// Rows per receiver through which one EVPN insert moves at most 2 MiB.
-    /// Each of the index's 16 tables regrows from 28,672 entries (1.95 MB)
-    /// between about 453,000 and 464,000 rows; the next regrowth, from
-    /// 57,344 entries (3.9 MB), starts past 911,000 rows.
+    /// Keep the same load as the full-key index, with half the growth budget.
     const EVPN_BOUNDED_ROWS: u32 = 900_000;
 
     /// All private receivers of a family hold about the same rows, so they
     /// grow inside the same inbound message: what one insert moves is paid
     /// once per receiver in one RIB turn. One receiver's EVPN table filling
-    /// to `EVPN_BOUNDED_ROWS` rows never moves more than 2 MiB of stored
+    /// to `EVPN_BOUNDED_ROWS` rows never moves more than 1 MiB of stored
     /// entries in one insert, and no slab segment reallocates once the
     /// first is full.
     /// Red proof: routes stored inline in the hash table move 5.96 MB at
     /// 28,672 rows, 11.9 MB at 57,344 and 23.9 MB at 114,688.
     #[test]
-    fn evpn_growth_moves_at_most_two_mebibytes_per_insert() {
+    fn evpn_growth_moves_at_most_one_mebibyte_per_insert() {
         let (moves, late_body_move) = evpn_growth_moves(EVPN_BOUNDED_ROWS);
         for (rows, bytes) in moves.iter().filter(|(_, bytes)| *bytes >= 1 << 20) {
             println!("EVPN_GROWTH rows={rows} moved_bytes={bytes}");
         }
         let worst = moves.iter().max_by_key(|(_, bytes)| *bytes).unwrap();
         assert!(
-            worst.1 <= 2 << 20,
+            worst.1 <= 1 << 20,
             "the insert after {} rows moved {} bytes of stored EVPN entries",
             worst.0,
             worst.1
         );
         assert!(!late_body_move, "a route moved after slot {SEGMENT}");
+    }
+
+    #[test]
+    fn evpn_colliding_keys_survive_replacement_split_and_slot_reuse() {
+        use crate::fast_hash::evpn::Fingerprint;
+        use std::hash::BuildHasher;
+
+        // Find a real collision rather than tying the fixture to one Fx version.
+        let mut seen = HashMap::default();
+        let (a, b) = (0..500_000)
+            .find_map(|i| {
+                let word = Fingerprint::of(&evpn_mac_ip(i).key());
+                let digest = FastState::default().hash_one(word);
+                seen.insert(digest, i).map(|prior| (prior, i))
+            })
+            .expect("fixture includes two keys with the same fingerprint");
+        let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let first = evpn_mac_ip(a);
+        let second = evpn_mac_ip(b);
+        let (ka, kb) = (first.key(), second.key());
+        assert_ne!(ka, kb);
+        assert_eq!(Fingerprint::of(&ka), Fingerprint::of(&kb));
+        rib.insert_evpn(first);
+        assert!(!rib.remove_evpn(&kb));
+        rib.insert_evpn(second.clone());
+        rib.reserve_evpn_with(crate::fast_hash::SHARD_SPLIT_AT, &mut || {});
+        let mut changed = second;
+        changed.peer_router_id = Ipv4Addr::LOCALHOST;
+        rib.insert_evpn(changed);
+        assert_eq!(rib.evpn_len(), 2);
+        assert_eq!(
+            rib.get_evpn(&kb).unwrap().peer_router_id,
+            Ipv4Addr::LOCALHOST
+        );
+        assert_eq!(rib.get_evpn(&ka).unwrap().key(), ka);
+        let slot = rib.evpn_index.lookup(&rib.evpn_bodies, &ka).unwrap().0;
+        assert!(rib.remove_evpn(&ka));
+        let other = evpn_mac_ip(b + 1);
+        let kc = other.key();
+        rib.insert_evpn(other);
+        assert_eq!(rib.evpn_bodies.get(slot).unwrap().key(), kc);
+        assert!(rib.get_evpn(&ka).is_none());
+        assert!(!rib.remove_evpn(&ka));
+        assert_eq!(rib.get_evpn(&kc).unwrap().key(), kc);
+        assert_eq!(
+            rib.get_evpn(&kb).unwrap().peer_router_id,
+            Ipv4Addr::LOCALHOST
+        );
     }
 
     /// The EVPN index and slab stay one table through inserts, replacements,
@@ -4144,7 +4184,7 @@ mod tests {
         /// A reserve is checkpointed, so its bound is on what it moves
         /// between two checkpoints: the slab's first segment, at most
         /// `FIRST_SEGMENT_AT` slots (288 KiB), or the index's one
-        /// table when it splits, under 16,384 entries (1.11 MB). Index
+        /// table when it splits, at most 16,384 entries (128 KiB). Index
         /// tables regrow one entry per checkpoint, several tables in one
         /// call, so their sum has no fixed bound and is only recorded.
         fn reserve(&mut self, additional: usize) -> (usize, usize) {
@@ -4159,7 +4199,7 @@ mod tests {
                 "the reserve of {additional} after {rows} rows moved {slab} bytes of routes"
             );
             if self.rib.evpn_index.shards().len() != tables {
-                assert!(index <= 2 << 20, "the index split moved {index} bytes");
+                assert!(index <= 1 << 20, "the index split moved {index} bytes");
             }
             assert!(slab + index == 0 || checkpoints > 0, "an unpaced move");
             self.covered = additional;
@@ -4167,7 +4207,7 @@ mod tests {
         }
 
         /// Insert `count` routes that are new to the table. No insert
-        /// moves more than 2 MiB, and one the last reserve covers moves no
+        /// moves more than 1 MiB, and one the last reserve covers moves no
         /// route and does not split the index.
         fn insert_new(&mut self, count: usize) {
             for _ in 0..count {
@@ -4177,7 +4217,7 @@ mod tests {
                 self.next += 1;
                 let (slab, index) = self.moved(|rib| rib.insert_evpn(route));
                 assert!(
-                    slab + index <= 2 << 20,
+                    slab + index <= 1 << 20,
                     "the insert after {rows} rows moved {slab} bytes of routes and {index} of index"
                 );
                 if self.covered > 0 {

@@ -100,7 +100,7 @@ fn exact_evpn_explain_freshness_precedes_sticky_and_sequence() {
             Some(sequence),
             sticky,
         );
-        other.is_stale = stale;
+        other.is_llgr_stale = stale;
         manager
             .ribs
             .entry(other.peer)

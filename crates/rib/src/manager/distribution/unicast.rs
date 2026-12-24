@@ -3550,7 +3550,7 @@ impl RibManager {
         };
 
         // RFC 9494 §4.3: a per-vantage winner can only be LLGR-stale when
-        // every surviving candidate is (stale ranks below fresh in the
+        // every surviving candidate is (LLGR ranks below ordinary GR in the
         // comparator), so gating the winner suppresses exactly the
         // stale-only case toward a non-LLGR eBGP peer.
         if super::llgr_stale_export_suppressed(

@@ -2,6 +2,8 @@
 //! hasher change is a one-line edit. The `HashDoS` rationale for the choice
 //! is the block at the top of `adj_rib_in`.
 
+pub(crate) mod evpn;
+
 /// `BuildHasher` for the route-bearing maps. Construct it with
 /// `FastState::default()`, never a unit literal, so a seeded hasher can
 /// replace it here without touching call sites.
@@ -181,6 +183,16 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
         self.shards().iter().map(Shard::capacity).sum()
     }
 
+    /// Entries the allocated buckets have room for. `capacity` also drops by
+    /// one for each removal that leaves a tombstone, which depends on the
+    /// order of the inserts; this changes only when a table is reallocated.
+    #[cfg(test)]
+    pub(crate) fn allocated_capacity(&self) -> usize {
+        // hashbrown fills all but one of up to eight buckets, then 7 in 8.
+        let shards = self.shards().iter().map(Shard::num_buckets);
+        shards.map(|n| if n <= 8 { n - 1 } else { n / 8 * 7 }).sum()
+    }
+
     /// Keep only the entries `keep` accepts, shard by shard.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         for shard in self.shards_mut() {
@@ -219,7 +231,7 @@ impl<K, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
     }
 }
 
-impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
     ShardedMap<K, V, SPLIT, N, PRESIZE>
 {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
@@ -280,7 +292,11 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
         }
         *self = Self::Split(shards);
     }
+}
 
+impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+    ShardedMap<K, V, SPLIT, N, PRESIZE>
+{
     #[inline]
     pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
@@ -407,7 +423,11 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
             }
         }
     }
+}
 
+impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+    ShardedMap<K, V, SPLIT, N, PRESIZE>
+{
     /// Pre-grow for a batch of up to `additional` new keys that are not
     /// known yet. A split map gives each shard an even share, so a skewed
     /// batch can still regrow one shard, which moves only that shard.
@@ -609,6 +629,14 @@ mod tests {
     }
 
     #[test]
+    fn allocated_capacity_matches_a_table_without_tombstones() {
+        for entries in [0, 1, 4, 8, 15, 100, 1_792, 1_793, SHARD_SPLIT_AT] {
+            let map = ShardedMap::<u32, u32>::with_capacity(entries);
+            assert_eq!(map.allocated_capacity(), map.capacity(), "{entries}");
+        }
+    }
+
+    #[test]
     fn bucket_cursor_detects_replacement_split_and_same_size_tombstone_rehash() {
         #[derive(Clone, Copy, PartialEq, Eq)]
         struct Colliding(u32);
@@ -635,6 +663,7 @@ mod tests {
             map.len(),
             "tombstones retain all growth room"
         );
+        assert_eq!(map.allocated_capacity(), full as usize);
         assert!(map.insert_may_move_buckets(&survivor, 0));
         assert_eq!(map.insert(survivor, 93), Some(full - 1));
         assert_eq!(map.shards()[0].num_buckets(), buckets);

@@ -13,12 +13,10 @@
 # RFC 7432 §8.2 mass-withdraw wire shape — the EAD-per-ES withdrawn
 # while the segment's MAC routes stay advertised. rustbgpd can
 # originate the Single-Active flag (`redundancy_mode =
-# "single-active"`), but an Ethernet Segment has no AC/interface
-# binding, so the only live EAD-per-ES withdrawal trigger is a config
-# reload — and the SIGHUP ES-removal path drains and synchronously
-# re-keys the VNI's Type 2 routes (zero ESI) in the same apply,
-# destroying the swap window. FRR is all-active only. GoBGP's
-# `global rib add/del` emits exactly the standards-shaped stimulus.
+# "single-active"`), and its ADR-0084 drain RPC is exercised by M66,
+# but this receipt keeps GoBGP PEs because `global rib add/del` gives
+# direct control of the exact EAD-per-ES-only withdrawal stimulus.
+# FRR is all-active only.
 #
 # Scope note (node failure): a hard PE kill is NOT a swap test by
 # construction — the dead PE's session carries its MAC routes down

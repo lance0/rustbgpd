@@ -14222,12 +14222,11 @@ async fn hold_export_cleanup<T: Send + 'static>(
                 phase
                     .compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed)
                     .is_ok()
-            } else if count == 2 || exit {
-                phase
-                    .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
             } else {
-                false
+                (count == 2 || exit)
+                    && phase
+                        .compare_exchange(1, 2, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
             };
             if hold {
                 entered_tx.send(site).unwrap();

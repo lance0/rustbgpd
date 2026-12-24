@@ -1773,6 +1773,8 @@ fn mrt_snapshot_evpn_table_that_splits_mid_walk_is_read_once() {
             seen.insert((route.peer, route.key())),
             "an EVPN route copied twice"
         );
+        let key = route.key();
+        assert_eq!(manager.ribs[&route.peer].get_evpn(&key).unwrap().key(), key);
     }
     let rows_of = |peer| {
         snapshot

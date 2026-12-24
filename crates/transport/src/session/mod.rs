@@ -1776,7 +1776,7 @@ impl PeerSession {
                 self.max_prefix_warned[index] = false;
             }
             let (kept, withholds) = self.kept_withheld(scope);
-            if withholds == Some(true) && self.blocks_over_limit() {
+            if withholds == Some(true) && bound.is_some() && self.blocks_over_limit() {
                 // Also if the count was below the bound during a refresh.
                 self.note_max_prefix_block(scope);
             }

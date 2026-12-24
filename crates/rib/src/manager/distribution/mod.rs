@@ -10240,12 +10240,16 @@ impl RibManager {
             // A completed join may share the paged result only with the
             // same lag, writer and reservation checks as a ready member.
             let mut counted_refusal = false;
-            let exposed = self.held_policy_exposed(destination);
+            let unrecorded_mask = members
+                .iter()
+                .inspect(|_| self.replacement_checkpoint(false))
+                .fold(0, |mask, &peer| mask | self.unrecorded_hold_mask(peer));
+            let exposed = self.held_policy_exposed(destination, unrecorded_mask);
             let unrecorded: Vec<PeerId> = members
                 .iter()
                 .copied()
                 .filter(|&peer| {
-                    self.held_policy_mask(peer) & exposed != 0
+                    self.unrecorded_hold_mask(peer) & exposed != 0
                         && self.shared_capture_group(peer).is_some()
                         && self.shared_policy_transition_member_ready(peer)
                 })
@@ -10264,9 +10268,7 @@ impl RibManager {
                             && let Some(cause) = self.admission_proof_refusal(peer)
                         {
                             cause.into()
-                        } else if self.held_policy_mask(peer) & exposed != 0
-                            && self.initial_group_admitted(peer).is_none()
-                        {
+                        } else if self.unrecorded_hold_mask(peer) & exposed != 0 {
                             PacedFallbackCause::MissingProof
                         } else if handback && self.policy_member_lagging(peer) {
                             PacedFallbackCause::AlreadyDirty
@@ -11149,16 +11151,23 @@ impl RibManager {
             };
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
+                // A member is handed back once its list is too long, and that
+                // search uses up what is left. So all members together look
+                // up no more new routes than the two tables have, and one
+                // more each.
+                let limit = handback.as_ref().map_or(usize::MAX, |_| record_growth + 1);
                 new_keys = self.held_policy_new_keys(
                     peer,
                     envelopes.iter().map(|(_, update)| update),
                     held_inventory[mask - 1].as_ref().expect("held projection"),
                     members,
                     &mut held_pools[mask - 1],
+                    limit,
                 );
                 match record_growth.checked_sub(new_keys.len()) {
                     Some(left) => record_growth = left,
                     None if handback.is_some() => {
+                        record_growth = 0;
                         result = Err((
                             PacedFallbackCause::IneligibleShape,
                             "the turn records no further member's new routes",

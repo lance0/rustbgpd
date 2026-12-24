@@ -50,6 +50,15 @@ Options:
                           Minimum completed A/B attempts before verdicts can
                           fail the run; must be at least 2 because verdicts use
                           across-attempt stddev/min..max (default: 3).
+  --relink-control        Compare --base against a relinked copy of itself
+                          instead of --head. The control pads the rib crate so
+                          measured functions move by an offset that must not be
+                          a multiple of 64 bytes, verified from symbol addresses;
+                          fixed function alignment is disabled for this control.
+                          Supported for rustbgpd-rib rib_ops only.
+  --build-only            Build the selected side(s), run the symbol checks
+                          that apply, and stop before running any benchmark.
+                          Use with --no-taskset for a quick build check.
   --keep-worktrees        Leave temporary git worktrees in the output directory
   -h, --help              Show this help
 
@@ -73,6 +82,7 @@ EOF
 
 base_ref="origin/main"
 head_ref="HEAD"
+head_ref_explicit=0
 package="rustbgpd-rib"
 bench_name="rib_ops"
 filter=""
@@ -91,6 +101,8 @@ fail_on_regression=0
 regression_threshold_pct="3"
 regression_max_stddev_pct="10"
 verdict_min_attempts=3
+relink_control=0
+build_only=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -100,6 +112,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --head)
       head_ref="${2:?missing value for --head}"
+      head_ref_explicit=1
       shift 2
       ;;
     --package)
@@ -171,6 +184,14 @@ while [[ $# -gt 0 ]]; do
       verdict_min_attempts="${2:?missing value for --verdict-min-attempts}"
       shift 2
       ;;
+    --relink-control)
+      relink_control=1
+      shift
+      ;;
+    --build-only)
+      build_only=1
+      shift
+      ;;
     --keep-worktrees)
       keep_worktrees=1
       shift
@@ -198,9 +219,54 @@ if [[ "$allow_dirty" -eq 0 ]]; then
 fi
 
 base_sha="$(git rev-parse --verify "${base_ref}^{commit}")"
-head_sha="$(git rev-parse --verify "${head_ref}^{commit}")"
 base_short="$(git rev-parse --short=12 "$base_sha")"
-head_short="$(git rev-parse --short=12 "$head_sha")"
+is_rib_ops=0
+if [[ "$package" == "rustbgpd-rib" && "$bench_name" == "rib_ops" ]]; then
+  is_rib_ops=1
+fi
+if [[ "$relink_control" -eq 1 ]]; then
+  [[ "$is_rib_ops" -eq 1 ]] || {
+    echo "error: --relink-control is supported only for rustbgpd-rib rib_ops" >&2
+    exit 2
+  }
+  [[ "$head_ref_explicit" -eq 0 ]] || {
+    echo "error: --head cannot be used with --relink-control" >&2
+    exit 2
+  }
+  arch="$(uname -m)"
+  if [[ "$arch" != "x86_64" ]]; then
+    echo "error: --relink-control padding uses x86 instruction bytes and is supported only on x86_64 (got ${arch})" >&2
+    exit 2
+  fi
+  head_ref="relinked(${base_ref})"
+  head_sha="$base_sha"
+  head_short="$base_short"
+else
+  head_sha="$(git rev-parse --verify "${head_ref}^{commit}")"
+  head_short="$(git rev-parse --short=12 "$head_sha")"
+fi
+align_functions=0
+if [[ "$is_rib_ops" -eq 1 && "$relink_control" -eq 0 ]]; then
+  align_functions=1
+fi
+symbol_check=0
+if [[ "$is_rib_ops" -eq 1 ]]; then
+  symbol_check=1
+fi
+bench_strip=""
+if [[ "$is_rib_ops" -eq 1 ]]; then
+  bench_strip="none"
+fi
+relink_shift_ok=""
+symbol_alignment_ok=""
+base_bench_binary=""
+head_bench_binary=""
+base_bench_binary_sha256=""
+head_bench_binary_sha256=""
+if [[ "$symbol_check" -eq 1 ]] && ! command -v nm >/dev/null 2>&1; then
+  echo "error: nm not found; required to verify rib_ops symbol addresses" >&2
+  exit 1
+fi
 
 if [[ -n $harness_ref || -n $harness_path ]]; then
   harness_enabled=1
@@ -346,22 +412,34 @@ fi
 # resolves to one shared file. Exit 75 (EX_TEMPFAIL — host busy) on
 # contention so an unattended caller can skip rather than fail red.
 host_lock="${RUSTBGPD_HOST_LOCK:-${HOME}/.local/state/rustbgpd-host.lock}"
-mkdir -p "$(dirname "$host_lock")"
-touch "$host_lock"
-exec {host_lock_fd}>"$host_lock"
-if ! flock -n "$host_lock_fd"; then
-  echo "error: ${host_lock} is held by another process (soak or bench)" >&2
-  echo "       wait for it to finish or remove the lock if stale" >&2
-  exit 75
+if [[ "$build_only" -eq 0 ]]; then
+  mkdir -p "$(dirname "$host_lock")"
+  touch "$host_lock"
+  exec {host_lock_fd}>"$host_lock"
+  if ! flock -n "$host_lock_fd"; then
+    echo "error: ${host_lock} is held by another process (soak or bench)" >&2
+    echo "       wait for it to finish or remove the lock if stale" >&2
+    exit 75
+  fi
+  echo "acquired host lock: ${host_lock}"
+else
+  # Build-only runs take no exclusive lock: they must not block other work.
+  # Run them directly or under `hostlock run` to share the build lock.
+  echo "build-only: no exclusive host lock taken"
 fi
-echo "acquired host lock: ${host_lock}"
 
-run_id="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-vs-${head_short}-${package}-${bench_name}"
+if [[ "$relink_control" -eq 1 ]]; then
+  run_prefix="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-relink-control-${package}-${bench_name}"
+else
+  run_prefix="$(date -u +%Y%m%dT%H%M%SZ)-${base_short}-vs-${head_short}-${package}-${bench_name}"
+fi
 case "$out_root" in
   /*) out_parent="$out_root" ;;
   *) out_parent="${repo}/${out_root}" ;;
 esac
-run_dir="${out_parent}/${run_id}"
+mkdir -p "$out_parent"
+run_dir="$(mktemp -d "${out_parent}/${run_prefix}.XXXXXX")"
+run_id="$(basename "$run_dir")"
 base_dir="${run_dir}/base"
 head_dir="${run_dir}/head"
 # Per-side target dirs — never share one CARGO_TARGET_DIR between the
@@ -461,6 +539,166 @@ if [[ -n $harness_ref ]]; then
   install_fixed_harness "$head_dir" "$head_sha" head
 fi
 
+rib_symbol_patterns=(
+  "=<rustbgpd_rib::attr_intern::AttrInternTable>::intern"
+  "=<rustbgpd_rib::attr_intern::AttrInternTable>::gc"
+  "=<rustbgpd_rib::adj_rib_in::AdjRibIn>::withdraw_vpn"
+  "<rustbgpd_rib::loc_rib::LocRib>::recompute"
+)
+
+configure_bench_env() {
+  if [[ -n "$bench_strip" ]]; then
+    export CARGO_PROFILE_BENCH_STRIP="$bench_strip"
+  fi
+  if [[ "$align_functions" -eq 1 ]]; then
+    if [[ ${CARGO_ENCODED_RUSTFLAGS+x} == x ]]; then
+      local sep
+      sep="$(printf '\037')"
+      export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+${CARGO_ENCODED_RUSTFLAGS}${sep}}-C${sep}llvm-args=-align-all-functions=6"
+    else
+      export RUSTFLAGS="${RUSTFLAGS:+${RUSTFLAGS} }-C llvm-args=-align-all-functions=6"
+    fi
+  fi
+}
+
+inject_relink_padding() {
+  local worktree="$1"
+  local source_file="${worktree}/crates/rib/src/lib.rs"
+  [[ -f "$source_file" ]] || {
+    echo "error: relink control target source missing: ${source_file}" >&2
+    exit 1
+  }
+  python3 - "$source_file" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+last_inner = -1
+for index, line in enumerate(lines):
+    if line.startswith("#!["):
+        last_inner = index
+if last_inner < 0:
+    sys.exit(f"error: no crate-level attributes found in {path}")
+block = """
+// Placement-control padding added only to this detached temporary worktree.
+#[allow(unsafe_code)]
+#[inline(never)]
+fn __rib_bench_relink_padding() {
+    unsafe {
+        core::arch::asm!(".skip 32, 0x90", options(nomem, nostack, preserves_flags));
+    }
+}
+#[used]
+static __RIB_BENCH_RELINK_PADDING: fn() = __rib_bench_relink_padding;
+"""
+lines.insert(last_inner + 1, block)
+path.write_text("".join(lines), encoding="utf-8")
+PY
+}
+
+build_bench_binary() {
+  local worktree="$1"
+  local target_dir="$2"
+  local json_file="$3"
+  local log_file="$4"
+  local -a feature_args=()
+  if [[ -n "$features" ]]; then
+    feature_args=(--features "$features")
+  fi
+
+  (
+    cd "$worktree"
+    configure_bench_env
+    echo "+ CARGO_TARGET_DIR=$target_dir CRITERION_HOME=$criterion_home cargo bench --no-run -p $package --bench $bench_name"
+    CARGO_TARGET_DIR="$target_dir" CRITERION_HOME="$criterion_home" \
+      cargo bench -p "$package" "${feature_args[@]}" \
+        --bench "$bench_name" --no-run --message-format=json >"$json_file"
+  ) >"$log_file" 2>&1
+
+  python3 - "$json_file" "$bench_name" <<'PY'
+import json
+import sys
+
+path = None
+with open(sys.argv[1], encoding="utf-8", errors="replace") as handle:
+    for line in handle:
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if item.get("reason") != "compiler-artifact":
+            continue
+        target = item.get("target") or {}
+        if target.get("name") == sys.argv[2] and "bench" in (target.get("kind") or []):
+            if item.get("executable"):
+                path = item["executable"]
+if path is None:
+    sys.exit("error: cargo did not report a bench executable")
+print(path)
+PY
+}
+
+symbol_args() {
+  local pattern
+  for pattern in "${rib_symbol_patterns[@]}"; do
+    printf '%s\n' "--symbol" "$pattern"
+  done
+}
+
+build_and_check_symbols() {
+  local json_base="${log_dir}/build-base.json"
+  local json_head="${log_dir}/build-head.json"
+  local log_base="${log_dir}/build-base.log"
+  local log_head="${log_dir}/build-head.log"
+
+  base_bench_binary="$(build_bench_binary "$base_dir" "$base_target_dir" "$json_base" "$log_base")"
+  head_bench_binary="$(build_bench_binary "$head_dir" "$head_target_dir" "$json_head" "$log_head")"
+  base_bench_binary_sha256="$(sha256sum "$base_bench_binary" | awk '{print $1}')"
+  head_bench_binary_sha256="$(sha256sum "$head_bench_binary" | awk '{print $1}')"
+
+  if [[ "$symbol_check" -eq 0 ]]; then
+    return
+  fi
+
+  local base_nm="${log_dir}/base.nm"
+  local head_nm="${log_dir}/head.nm"
+  nm -n -C --defined-only "$base_bench_binary" >"$base_nm"
+  nm -n -C --defined-only "$head_bench_binary" >"$head_nm"
+  local -a args=()
+  mapfile -t args < <(symbol_args)
+
+  if [[ "$relink_control" -eq 1 ]]; then
+    local shift_log="${log_dir}/symbol-shift.txt"
+    if ! python3 "$repo/bench/check-symbol-shift.py" "${args[@]}" \
+      "$base_nm" "$head_nm" >"$shift_log"; then
+      cat "$shift_log" >&2
+      echo "error: relink control did not move measured functions by a non-multiple of 64 bytes" >&2
+      exit 1
+    fi
+    cat "$shift_log"
+    relink_shift_ok=1
+  else
+    local side nm_file align_log
+    for side in base head; do
+      if [[ "$side" == "base" ]]; then
+        nm_file="$base_nm"
+      else
+        nm_file="$head_nm"
+      fi
+      align_log="${log_dir}/symbol-alignment-${side}.txt"
+      if ! python3 "$repo/bench/check-symbol-shift.py" --expect-aligned \
+        "${args[@]}" "$nm_file" >"$align_log"; then
+        cat "$align_log" >&2
+        echo "error: aligned build symbols are not 64-byte aligned (${side})" >&2
+        exit 1
+      fi
+      cat "$align_log"
+    done
+    symbol_alignment_ok=1
+  fi
+}
+
 write_metadata() {
   {
     echo "run_id=${run_id}"
@@ -502,6 +740,18 @@ write_metadata() {
     echo "head_installed_harness_sha256=${head_installed_harness_sha256}"
     echo "head_harness_overlay=${head_harness_overlay}"
     echo
+    echo "aligned_functions=${align_functions}"
+    echo "bench_strip=${bench_strip}"
+    echo "relink_control=${relink_control}"
+    echo "build_only=${build_only}"
+    echo "symbol_check=${symbol_check}"
+    echo "relink_shift_ok=${relink_shift_ok}"
+    echo "symbol_alignment_ok=${symbol_alignment_ok}"
+    echo "base_bench_binary=${base_bench_binary}"
+    echo "head_bench_binary=${head_bench_binary}"
+    echo "base_bench_binary_sha256=${base_bench_binary_sha256}"
+    echo "head_bench_binary_sha256=${head_bench_binary_sha256}"
+    echo
     uname -a
     echo
     rustc -Vv
@@ -525,18 +775,28 @@ run_bench() {
 
   (
     cd "$worktree"
-    export CARGO_TARGET_DIR="$target_dir"
-    export CRITERION_HOME="$criterion_home"
+    configure_bench_env
     echo "+ CARGO_TARGET_DIR=$target_dir CRITERION_HOME=$criterion_home $*"
     if [[ "$use_taskset" -eq 1 ]]; then
-      taskset -c "$core" "$@"
+      CARGO_TARGET_DIR="$target_dir" CRITERION_HOME="$criterion_home" \
+        taskset -c "$core" "$@"
     else
-      "$@"
+      CARGO_TARGET_DIR="$target_dir" CRITERION_HOME="$criterion_home" "$@"
     fi
   ) 2>&1 | tee "$log_file"
 }
 
+if [[ "$relink_control" -eq 1 ]]; then
+  inject_relink_padding "$head_dir"
+fi
+if [[ "$is_rib_ops" -eq 1 || "$build_only" -eq 1 ]]; then
+  build_and_check_symbols
+fi
 write_metadata
+if [[ "$build_only" -eq 1 ]]; then
+  echo "build-only check passed: aligned_functions=${align_functions} relink_control=${relink_control}"
+  exit 0
+fi
 
 # Attempt loop. Odd attempts run base first then head; even attempts
 # run head first then base. Cache and codegen state warm during the

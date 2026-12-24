@@ -5,7 +5,8 @@
 #   1. RTR session establishment with StayRTR
 #   2. VRP delivery and route origin validation
 #   3. Validation states visible via gRPC (valid/invalid/not_found)
-#   4. RPKI-Valid route preferred over RPKI-Invalid in best-path
+#   4. Best routes carry the expected RPKI validation state (valid/invalid;
+#      each test prefix has one candidate, so this is not a preference test)
 #
 # Prerequisites:
 #   - containerlab deployed: containerlab deploy -t tests/interop/m21-rpki-frr.clab.yml
@@ -197,11 +198,11 @@ for r in resp.get('routes', []):
 }
 
 test_rpki_best_path() {
-    log "Test 5: RPKI Valid route preferred in best-path selection"
+    log "Test 5: best routes carry the expected RPKI validation state"
 
-    # All 3 routes from the same peer — best-path for each prefix should
-    # reflect the validation state. The RPKI-valid route (192.168.1.0/24)
-    # should appear in best routes.
+    # Each prefix has one candidate from this single source, so this
+    # checks the validation state on the best route, not path preference
+    # (best_path.rs unit tests cover Valid over Invalid).
     local best
     best=$(grpc_list_best)
 

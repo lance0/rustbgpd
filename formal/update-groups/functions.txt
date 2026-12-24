@@ -35,6 +35,7 @@ crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_polic
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page
 crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition
+crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery
 crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer
