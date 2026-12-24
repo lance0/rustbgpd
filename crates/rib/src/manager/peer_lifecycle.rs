@@ -2122,8 +2122,9 @@ impl RibManager {
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
     /// family: a selection gate is unreleased, a replay grace window covers
-    /// the peer, a route source is awaited, or `FlowSpec` validation can hold
-    /// it. None of them, and no carry or ledger is kept for it.
+    /// the peer, a route source is awaited, or `FlowSpec` validation or a
+    /// condition can hold it. None of them, and no carry or ledger is kept
+    /// for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2134,9 +2135,11 @@ impl RibManager {
             || self.eor_grace_covers(peer, None)
             || self.eor_sources_awaited(None)
             || self.flowspec_validation_window_open()
+            || self.conditions_may_hold(peer, super::eor_hold::UNICAST[0])
     }
 
-    /// [`Self::helper_stale_may_hold`] for any peer.
+    /// [`Self::helper_stale_may_hold`] for any peer of a shared group. Peers
+    /// with conditions are never in one.
     pub(super) fn helper_stale_may_hold_any(&self) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2155,6 +2158,7 @@ impl RibManager {
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
             || self.eor_sources_awaited(Some(family))
+            || self.conditions_may_hold(peer, family)
             || self
                 .flowspec_validation_unicast_family(family)
                 .is_some_and(|unicast| {

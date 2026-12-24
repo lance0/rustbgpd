@@ -36,6 +36,8 @@ use crate::outbound_credit::{OutboundOperation, send_marker};
 use crate::update::OutboundRouteUpdate;
 
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+pub(super) const UNICAST: [(Afi, Safi); 2] =
+    [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 
 /// One reason an owed End-of-RIB marker may not be sent yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,10 +68,11 @@ pub(super) enum EorHold {
     /// is queued for its bounded release after the departure or after the
     /// family's last awaited route source.
     SourceDeparture,
-    /// Under `[flowspec] validation = "rfc9117"` during a planned restart,
-    /// `FlowSpec` End-of-RIB toward a helper waits for pending validation of
-    /// received rules in the same address family, bounded by the restart window.
-    FlowSpecValidation,
+    /// During a planned restart's window, something other than a table still
+    /// keeps routes from a helper: RFC 9117 validation of received rules has
+    /// not finished (`FlowSpec`), or an attached conditional advertisement
+    /// has not settled (unicast).
+    RestartInputs,
     /// The writer refused the marker; the next offer is a resync or a tick.
     Writer,
 }
@@ -86,7 +89,7 @@ impl EorHold {
         Self::Resync,
         Self::OwedKeys,
         Self::SourceDeparture,
-        Self::FlowSpecValidation,
+        Self::RestartInputs,
         Self::Writer,
     ];
 
@@ -111,7 +114,7 @@ impl HoldSet {
             | EorHold::Grace.bit()
             | EorHold::RouteSources.bit()
             | EorHold::SourceDeparture.bit()
-            | EorHold::FlowSpecValidation.bit(),
+            | EorHold::RestartInputs.bit(),
     );
     /// The reasons an admitted resync envelope satisfies for the markers it
     /// carries: it is the resync, it covers the owed keys, it has a writer
@@ -467,6 +470,33 @@ impl RibManager {
         .then_some((family.0, Safi::Unicast))
     }
 
+    /// The families whose tables `family`'s End-of-RIB toward `peer` also
+    /// waits for, because they decide which of its routes `peer` is sent.
+    fn eor_follows(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> impl Iterator<Item = (Afi, Safi)> + '_ {
+        self.flowspec_validation_unicast_family(family)
+            .into_iter()
+            .chain(self.condition_families(peer, family))
+    }
+
+    /// The families whose markers may follow one of the `cleared` families
+    /// ([`Self::eor_follows`]), to offer when its wait ends.
+    pub(super) fn eor_followers(&self, cleared: &[(Afi, Safi)]) -> Vec<(Afi, Safi)> {
+        let mut followers = Vec::new();
+        for family in cleared.iter().filter(|family| UNICAST.contains(family)) {
+            if self.flowspec_validation_enabled() {
+                followers.push((family.0, Safi::FlowSpec));
+            }
+            if self.condition_window_open() {
+                followers.extend(UNICAST);
+            }
+        }
+        followers
+    }
+
     /// Whether `hold` applies to `family`'s End-of-RIB toward `peer` now.
     /// Every reason is decided here and nowhere else.
     fn eor_hold_applies(&self, peer: PeerId, family: (Afi, Safi), hold: EorHold) -> bool {
@@ -474,8 +504,8 @@ impl RibManager {
             EorHold::Selection => {
                 self.selection_peer_convergence_held(peer, family)
                     || self
-                        .flowspec_validation_unicast_family(family)
-                        .is_some_and(|unicast| self.selection_convergence_held(unicast))
+                        .eor_follows(peer, family)
+                        .any(|other| self.selection_convergence_held(other))
             }
             EorHold::SourceDeparture => {
                 self.source_departure
@@ -494,10 +524,13 @@ impl RibManager {
             EorHold::RouteSources => {
                 self.eor_sources_held(peer, family)
                     || self
-                        .flowspec_validation_unicast_family(family)
-                        .is_some_and(|unicast| self.eor_sources_held(peer, unicast))
+                        .eor_follows(peer, family)
+                        .any(|other| self.eor_sources_held(peer, other))
             }
-            EorHold::FlowSpecValidation => self.flowspec_validation_eor_held(peer, family),
+            EorHold::RestartInputs => {
+                self.flowspec_validation_eor_held(peer, family)
+                    || self.conditions_unsettled(peer, family)
+            }
             EorHold::OrfTable | EorHold::Writer => self.eor.stored(peer, family).contains(hold),
             EorHold::InitialReplay => self.is_initial_member_replay(peer),
             EorHold::EvpnFeed => {
@@ -740,7 +773,7 @@ impl RibManager {
             }
             EorHold::Selection
             | EorHold::SourceDeparture
-            | EorHold::FlowSpecValidation
+            | EorHold::RestartInputs
             | EorHold::Grace
             | EorHold::RouteSources
             | EorHold::InitialReplay
