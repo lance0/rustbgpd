@@ -271,7 +271,7 @@ impl PeerManager {
             .is_some_and(|trial| trial.disabled(&Owner::Port(name.to_owned())))
     }
 
-    pub(super) fn undoing_trial(&self) -> Option<&LimitTrial> {
+    pub(in crate::peer_manager) fn undoing_trial(&self) -> Option<&LimitTrial> {
         (self.limit_trial.as_deref()).filter(|trial| trial.undone_ports.is_some())
     }
 
@@ -394,11 +394,12 @@ impl PeerManager {
         failed_undo: Option<u64>,
     ) {
         let undone_port = |name: &str| undo.is_some_and(|(_, ports)| ports.contains(name));
-        // A port gets a new session with the restored settings. A stop of that
-        // session is not the trial's.
-        let since_undo = |latch: &MaxPrefixLatch| {
-            undo.is_some_and(|(first, _)| latch.source_session_id >= *first)
-        };
+        // Until the undo is committed, a port's new sessions still have the
+        // trial's settings. A stop of a later session is not the trial's,
+        // unless the port kept its old binding.
+        let committed = self.sessions_before_commit;
+        let since_undo =
+            |latch: &MaxPrefixLatch| undo.is_some() && latch.source_session_id >= committed;
         let settle = |latch: &mut MaxPrefixLatch, undone: bool, admin_down: bool, seconds| {
             if failed_undo.is_some_and(|first| latch.source_session_id < first) {
                 return;

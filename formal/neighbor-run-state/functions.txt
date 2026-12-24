@@ -37,5 +37,6 @@ src/peer_manager/mod.rs PeerManager::rolling_back_import_of
 src/peer_manager/mod.rs PeerManager::restore_transaction_config
 src/peer_manager/mod.rs PeerManager::stage_transaction_config
 src/peer_manager/unnumbered.rs PeerManager::held_latches
+src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port
 src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit
 src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy

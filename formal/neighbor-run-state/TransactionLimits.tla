@@ -12,8 +12,10 @@ Stale == -2                  \* a saved countdown that something else ended
 Delay(seconds) == IF seconds = 0 THEN Off ELSE seconds
 Age(t) == IF t > 0 THEN t - 1 ELSE t
 Settings == [limit : 1..2, every : 0..2, down : BOOLEAN]
-\* A trial clears admin_down, or sets it on a static neighbor without it.
-Trials(x) == {cfg \in Settings : cfg.down => x.place = "peer" /\ ~x.cfg.down}
+\* A trial clears admin_down, or sets it on a static neighbor without it. A
+\* port can also keep it, without a stop from before the trial.
+Trials(x) == {cfg \in Settings : cfg.down =>
+    IF x.place = "peer" THEN ~x.cfg.down ELSE x.cfg.down /\ cfg # x.cfg /\ ~x.latch}
 Empty == [exclude |-> "none", count |-> 0]
 \* What an undo that is not saved yet needs in case it fails: the enabled state
 \* it replaced, the operator's last command since, and whether a session of
@@ -194,8 +196,10 @@ Confirm ==
 
 \* Taking back the trial's admin_down enables the neighbor again, unless an
 \* operator disabled it before the trial or since, or an incident holds it.
+\* An admin_down that the trial kept leaves an operator's enable alone.
 Reenables == incident.exclude # "disabled" /\ ~n.latch /\ n.hold \in {"none", "disable"}
-Enabled == IF candidate.down THEN Reenables ELSE n.enabled /\ ~prior.down
+Enabled == IF candidate.down /\ prior.down THEN n.enabled
+           ELSE IF candidate.down THEN Reenables ELSE n.enabled /\ ~prior.down
 \* A trial whose save fails is taken back in one step.
 TakeBack ==
     [n EXCEPT !.cfg = prior, !.enabled = Enabled,
@@ -227,12 +231,14 @@ Replace ==
     /\ g' = [g EXCEPT !.ran = (candidate.down /\ n.enabled),
                       !.expected = IF prior.down \/ prior.every # candidate.every THEN Off ELSE @]
     /\ UNCHANGED <<prior, candidate, incident, clock, result>>
-\* A port waits for the save, so this undo can no longer fail.
+\* A port waits for the save, so this undo can no longer fail. Until then its
+\* sessions have the trial's settings, so a restored admin_down ends their
+\* countdowns.
 Adopt ==
     /\ pc = "staged" /\ n.place # "peer" /\ pc' = "adopted"
     /\ n' = [n EXCEPT !.cfg = prior, !.enabled = Enabled,
                       !.left = IF prior.down THEN Off ELSE Retime(@, candidate.every, prior.every)]
-    /\ g' = [g EXCEPT !.ran = FALSE,
+    /\ g' = [g EXCEPT !.ran = @ /\ candidate.down,
                       !.expected = IF prior.down THEN Off ELSE Retime(@, candidate.every, prior.every)]
     /\ UNCHANGED <<prior, candidate, incident, carried, undo, clock, result>>
 

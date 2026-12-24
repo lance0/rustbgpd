@@ -179,7 +179,7 @@ A refused save restores the original deadline for a stop that predates the trial
 
 ### When the undo fails
 
-An abort or an expired deadline first stages the earlier settings. A static neighbor then takes them **before** they are saved, so it runs under them while the save is pending. An interface-only neighbor takes them after the save, and gets no new binding while they are staged. An operator command, a breach, a crash and the restart timer can all arrive at any point.
+An abort or an expired deadline first stages the earlier settings. A static neighbor then takes them **before** they are saved, so it runs under them while the save is pending. An interface-only neighbor takes them after the save, and gets no new binding while they are staged. So rules 1 to 8 below concern neighbors with a configured address: an interface-only one is never replaced before the save. An operator command, a breach, a crash and the restart timer can all arrive at any point.
 
 | The undo fails | What happens |
 |---|---|
@@ -212,15 +212,15 @@ The recipe checks `ComesDue` separately on a static neighbor with that two-tick 
 
 ### Transaction bounds
 
-One static or interface-only neighbor, initially running, configured down, disabled by an operator or stopped by a prefix limit. An earlier stop can have no countdown, a running countdown or one already due. The trial can clear `admin_down`, which does not clear a latch, and the undo then restores it. On a static neighbor the trial can also set `admin_down`. Interface-only neighbors follow the same rule, which only `unnumbered/transaction_limit.rs` tests. A trial that keeps an `admin_down` already in place is not modeled, nor one that starts after an operator enabled the neighbor against `admin_down`. Limits range over 1 and 2; counts of 2 and 3 include equality with the restored limit and a breach of both limits. Intervals vary independently over absent, one tick and two ticks. Either setting, both or neither can change.
+One static or interface-only neighbor, initially running, configured down, disabled by an operator or stopped by a prefix limit. An earlier stop can have no countdown, a running countdown or one already due. The trial can clear `admin_down`, which does not clear a latch, and the undo then restores it. On a static neighbor the trial can also set `admin_down`. Interface-only neighbors follow the same rule, which only `unnumbered/transaction_limit.rs` tests. On an interface-only neighbor without an earlier stop, the trial can also keep an `admin_down` already in place while it changes a limit or an interval. The same on a static neighbor is not modeled, nor a trial that starts after an operator enabled the neighbor against `admin_down`. Limits range over 1 and 2; counts of 2 and 3 include equality with the restored limit and a breach of both limits. Intervals vary independently over absent, one tick and two ticks. Either setting, both or neither can change.
 
 `Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch, which the idle session of a neighbor that the trial disabled can also do. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
-The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary. It omits neighbors that the trial adds or deletes, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. In the daemon the port takes them shortly after the commit, and a session can start with the old settings in between. That gap is not modeled; `a_restored_admin_down_ends_the_countdown_of_a_late_trial_session` tests it. Events can arrive at any point of an undo except inside one step: replacing the neighbor, putting the trial back, and settling. A notice that the old session sends while its replacement is under way counts as sent before it. An undo can fail and be retried any number of times. A trial whose own save is refused is taken back in one step, and one that cannot be taken back ends in a restart. The model assumes a matching receipt and a notice from the current or retiring primary. It omits neighbors that the trial adds or deletes, dynamic neighbors, BFD, queues and path limits. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
-The recipe checks all eight invariants over 1,160,432 distinct states. It requires every action to run and each of the 55 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all eight invariants over 1,233,902 distinct states. It requires every action to run and each of the 56 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -266,6 +266,7 @@ These break an undo that fails, or the trial after it. The number is the rule ab
 | `overtake`: the deadline starts a second undo while an abort has replaced the neighbor | 8 | `Failed` |
 | `revert-twice`: the deadline tries again by itself | 8 | `OneRevert` |
 | `enabled-port`: a port enabled over the restored `admin_down` loses the countdown of a later stop, as shipped before the fix | | `OneAttempt` |
+| `staged-stop`: a port whose `admin_down` the trial kept is enabled, and stops between the start of the undo and its save; the countdown survives | | `OneAttempt` |
 | `run-while-saving`: a countdown keeps running over a restored `admin_down` | | `OneAttempt` |
 | `bind-staged`: a new binding takes settings that are not saved | | `Failed` |
 | `boot-revert`: a start keeps the unconfirmed settings | | `Undone` |
@@ -285,7 +286,7 @@ This hand-written map relates the model to Rust. TLC does not check the mapping 
 | `Tick`, `TimedSuccess`, `TimedFailure`, `TimedBlocked` | `MaxPrefixLatch.deadline`, `handle_due_max_prefix_restarts`, `restart_max_prefix_peers`, `forfeit_max_prefix_restart` |
 | `Unbind`, `Bind` | `HeldState`, `sync_interface_restart_policy` and the latch transfer in `unnumbered.rs` |
 | `Stage` | `rollback_pending_locked`, `stage_transaction_config` with `FullRestore`, `begin_trial_undo` |
-| `Replace`, `Adopt` | `reconfigure_peer_classified` and `replace_max_prefix_restart` for a static neighbor; `CommitConfigSnapshotStage`, `sync_unnumbered_ports` for a port |
+| `Replace`, `Adopt` | `reconfigure_peer_classified` and `replace_max_prefix_restart` for a static neighbor; `CommitConfigSnapshotStage`, `sync_unnumbered_ports` and `rebind_reconfigured_port` for a port |
 | `Undo` | `finish_transaction_limits` after compensation or `remove_pending_after_rollback`; `finish_limit_trial`, `restored_trial_peer` and `Breach::covered_by` in `src/peer_manager/lifecycle/transaction_limits.rs` |
 | `Fail`, `Asked`, `Replay` | `rollback_static_and_snapshot`; `reconfigure_peer_classified` with the captured prior, `staged_operator_admin`, `replace_max_prefix_restart` |
 | `SettleFresh`, `MayLift`, `Continue` | `restore_transaction_config`, `cancel_trial_undo`, `settle_trial_limits`, `mark_pending_rollback_failed` |

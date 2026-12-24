@@ -98,6 +98,10 @@ done
 drop forget-lifted Undone
 drop boot-revert Undone
 drop enabled-port OneAttempt
+# The trial kept admin_down. A stop between the start of the undo and its save
+# still comes from a session with the trial's settings.
+fault staged-stop OneAttempt 's/!.fresh = (pc = "replaced")/!.fresh = (pc = "staged")/
+    s|!.left = IF prior.down THEN Off ELSE Retime|!.left = IF prior.down /\\ ~(candidate.down /\\ undo.fresh) THEN Off ELSE Retime|'
 fault forget-crash Failed 's/{"crash", "capacity"},$/{"capacity"},/'
 fault forget-capacity Failed 's/{"crash", "capacity"},$/{"crash"},/'
 fault keep-undone-state Failed 's/OTHER -> undo.was/OTHER -> n.enabled/'
