@@ -477,12 +477,12 @@ resolved.
   applies `settle_time` after its first observation, 5 seconds by default.
   Until then its routes are held back, but End-of-RIB was not. The helper then
   deleted the routes it had kept, and got them again seconds later. With
-  `settle_time = 0` this happened when the neighbor that announces the
-  condition returned late. End-of-RIB toward such a helper now waits for the
-  condition, at most until the
+  `settle_time = 0` this happened only when the condition was in the other
+  address family and its neighbor returned after the others. End-of-RIB toward
+  such a helper now waits for the condition, at most until the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends. In older versions, `settle_time = 0` helps if the condition is in the
-  same family and its neighbor is back with the others.
+  same family as the routes.
 
 - **A restarting neighbor's routes lost to every other route (fixed after
   v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
