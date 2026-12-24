@@ -36,6 +36,14 @@ enum Event {
     LongLivedExpiry,
 }
 
+fn flowspec_route(source: Ipv4Addr, row: u8) -> crate::route::FlowSpecRoute {
+    let mut route = make_flowspec_route(source);
+    route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+        rustbgpd_wire::FlowSpecPrefix::V4(prefix(row.into())),
+    )];
+    route
+}
+
 fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) -> RibUpdate {
     let peer = peer_v4(source);
     let (row, id, attributes) = match event {
@@ -129,12 +137,8 @@ fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) 
                 route.attributes = attributes;
                 evpn_announced.push(route);
             } else {
-                let mut route = make_flowspec_route(source);
-                route.path_id = id;
+                let mut route = flowspec_route(source, row);
                 route.attributes = attributes;
-                route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
-                    rustbgpd_wire::FlowSpecPrefix::V4(prefix(row.into())),
-                )];
                 flowspec_announced.push(route);
             }
             message
@@ -273,6 +277,10 @@ impl Side {
         let rows = |manager: &RibManager| manager.ribs.get(&peer).map(table).unwrap_or_default();
         let (rows_before, before) = (rows(&self.manager), self.versions());
         let events = self.manager.next_evpn_route_event_seq;
+        let evpn = |manager: &RibManager| -> BTreeSet<_> {
+            lines!(manager.loc_rib.iter_evpn(), flags).collect()
+        };
+        let dataplane = (evpn(&self.manager), self.manager.evpn_dataplane_generation);
         match event {
             Event::RestartExpiry => self.manager.sweep_gr_stale(peer),
             Event::LongLivedExpiry => self.manager.sweep_llgr_stale(peer, &[family]),
@@ -287,6 +295,10 @@ impl Side {
             best_routes(&self.manager.loc_rib),
             fresh_selection(&self.manager)
         );
+        if evpn(&self.manager) != dataplane.0 {
+            let generation = self.manager.evpn_dataplane_generation;
+            assert_ne!(generation, dataplane.1, "the dataplane snapshot is current");
+        }
         // A read that spans the event must not mix old and new flags.
         if rows(&self.manager) != rows_before {
             let page = usize::from(family.1 == Safi::FlowSpec);
@@ -416,25 +428,150 @@ fn random_histories_of_every_family_match_a_fresh_selection() {
     assert!(unchanged.iter().all(|&count| count > 50), "{unchanged:?}");
 }
 
+/// `rows` equal routes in one message.
+fn table_update(session_id: u64, family: (Afi, Safi), rows: u8) -> RibUpdate {
+    let row = |row| {
+        let event = Event::Announce {
+            row,
+            path_id: 0,
+            preference: 100,
+            community: 1,
+        };
+        update(session_id, SOURCE, family, event)
+    };
+    let mut table = row(0);
+    for next in (1..rows).map(row) {
+        match (&mut table, next) {
+            (
+                RibUpdate::RoutesReceived {
+                    flowspec_announced,
+                    evpn_announced,
+                    ..
+                },
+                RibUpdate::RoutesReceived {
+                    flowspec_announced: flowspec,
+                    evpn_announced: evpn,
+                    ..
+                },
+            ) => {
+                flowspec_announced.extend(flowspec);
+                evpn_announced.extend(evpn);
+            }
+            (
+                RibUpdate::VpnRoutesReceived { announced, .. },
+                RibUpdate::VpnRoutesReceived {
+                    announced: next, ..
+                },
+            ) => announced.extend(next),
+            (
+                RibUpdate::LabeledRoutesReceived { announced, .. },
+                RibUpdate::LabeledRoutesReceived {
+                    announced: next, ..
+                },
+            ) => announced.extend(next),
+            (
+                RibUpdate::RtcRoutesReceived { announced, .. },
+                RibUpdate::RtcRoutesReceived {
+                    announced: next, ..
+                },
+            ) => announced.extend(next),
+            (
+                RibUpdate::BgpLsRoutesReceived { announced, .. },
+                RibUpdate::BgpLsRoutesReceived {
+                    announced: next, ..
+                },
+            ) => announced.extend(next),
+            _ => unreachable!("one family"),
+        }
+    }
+    table
+}
+
+/// Marking a source, its unchanged routes coming back and its End-of-RIB
+/// visit no route for selection.
+#[test]
+fn an_unchanged_restart_costs_no_selection_in_any_family() {
+    let work = |family: (Afi, Safi), full, rows: u8| {
+        // The family's own selection: new RT-Constrain routes also walk VPN.
+        let own = match family.1 {
+            Safi::MplsVpn => "selection_vpn",
+            Safi::LabeledUnicast => "selection_labeled",
+            Safi::RtConstrain => "selection_rtc",
+            Safi::BgpLs => "selection_bgpls",
+            Safi::Evpn => "selection_evpn",
+            _ => "selection_flowspec",
+        };
+        let mut side = Side::new(family, full);
+        side.manager
+            .handle_update(update(1, SOURCE, family, Event::Up));
+        side.manager.handle_update(table_update(1, family, rows));
+        drain_route_chunks(&mut side.manager);
+        // Selection reports a checkpoint for each route it visits, plus a
+        // fixed number for each message.
+        let steps = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&steps);
+        side.manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
+            if stage == own {
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }));
+        let end = Event::End {
+            restart: 120,
+            llgr: false,
+            kept: false,
+        };
+        [
+            update(1, SOURCE, family, end),
+            update(2, SOURCE, family, Event::Up),
+            table_update(2, family, rows),
+            update(2, SOURCE, family, Event::EndOfRib),
+        ]
+        .map(|message| {
+            side.manager.with_selection_readiness(|manager| {
+                manager.handle_update(message);
+                drain_route_chunks(manager);
+            });
+            steps.swap(0, std::sync::atomic::Ordering::Relaxed)
+        })
+    };
+    // 24 more routes are 24 more visits, or none but a few shared steps.
+    for family in FAMILIES {
+        let growth = |full| {
+            let (few, many) = (work(family, full, 8), work(family, full, 32));
+            std::array::from_fn::<_, 4, _>(|event| many[event].saturating_sub(few[event]))
+        };
+        let (skip, full) = (growth(false), growth(true));
+        assert!(skip.iter().all(|&steps| steps < 4), "{family:?} {skip:?}");
+        for event in [0, 2] {
+            assert!(full[event] >= 24, "{family:?} {full:?}");
+        }
+    }
+}
+
+macro_rules! differs {
+    ($route:expr, $($field:ident = $value:expr),+ $(,)?) => {{
+        let new = $route;
+        let mut old = new.clone();
+        old.is_stale = true;
+        assert!(old.gr_refreshed_by(&new));
+        assert!(!new.gr_refreshed_by(&new), "not stale");
+        $(
+            let mut changed = new.clone();
+            changed.$field = $value;
+            assert!(!old.gr_refreshed_by(&changed), "{}", stringify!($field));
+        )+
+        let mut long_lived = new.clone();
+        long_lived.is_llgr_stale = true;
+        assert!(!old.gr_refreshed_by(&long_lived), "long-lived stale");
+        old.is_llgr_stale = true;
+        assert!(!old.gr_refreshed_by(&new), "was long-lived stale");
+    }};
+}
+
 /// A returning route skips selection only if nothing but its receive time and
 /// the restart flag differs from the stored one.
 #[test]
 fn a_returning_route_that_differs_is_selected_again() {
-    macro_rules! differs {
-        ($route:expr, $($field:ident = $value:expr),+ $(,)?) => {{
-            let new = $route;
-            let mut old = new.clone();
-            old.is_stale = true;
-            assert!(old.gr_refreshed_by(&new));
-            $(
-                let mut changed = new.clone();
-                changed.$field = $value;
-                assert!(!old.gr_refreshed_by(&changed), "{}", stringify!($field));
-            )+
-            old.is_llgr_stale = true;
-            assert!(!old.gr_refreshed_by(&new), "long-lived stale");
-        }};
-    }
     let other = IpAddr::V4(OTHER);
     let link_local = Some("fe80::1".parse().unwrap());
     let scope = || {
@@ -485,6 +622,14 @@ fn a_returning_route_that_differs_is_selected_again() {
         origin_type = local,
         attributes = attributes(),
     );
+}
+
+#[test]
+fn a_returning_evpn_flowspec_bgpls_or_rtc_route_that_differs_is_selected_again() {
+    let other = IpAddr::V4(OTHER);
+    let link_local = Some("fe80::1".parse().unwrap());
+    let attributes = || AttrSet::new(vec![PathAttribute::LocalPref(7)]);
+    let local = crate::route::RouteOrigin::Local;
     differs!(
         super::super::evpn::make_evpn_macip(SOURCE, [1; 6], None, false),
         route = super::super::evpn::make_evpn_macip(SOURCE, [2; 6], None, false).route,
