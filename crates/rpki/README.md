@@ -13,8 +13,9 @@ newer. Release-by-release crate changes are recorded in the
   validation plus a deterministic, 256-row-bounded covering-VRP diagnostic.
 - **RTR client** — an asynchronous client that prefers the ASPA-capable
   protocol v2 shape and falls back to RFC 8210 version 1 when the cache
-  rejects v2, or when it closes the connection or answers at a lower version
-  before accepting v2. After a fallback it tries v2 again at the first refresh
+  rejects v2, or when it closes the connection, answers at a lower version, or
+  leaves the query unanswered until the transaction deadline before accepting
+  v2. After a fallback it tries v2 again at the first refresh
   at least one hour later; a refused probe returns to v1 and keeps the held
   data. Version 2 rejects IPv4 and IPv6 Prefix PDUs with
   nonzero host bits as corrupt data; RFC 8210 v1 continues to accept those
@@ -56,6 +57,10 @@ newer. Release-by-release crate changes are recorded in the
   its bounded query handle reads the per-cache inventory. This is the only
   update path; the plain `VrpUpdate` channel of earlier releases is gone (see
   the [changelog](CHANGELOG.md) for the migration).
+  Starting with `0.12.2`, `VrpManager::with_record_observer` reports each
+  cache's retained record counts after every accepted full table or delta, and
+  whether the total is still more than 2% below its count before a drop. A
+  flush or expiry clears that comparison.
 
 The standalone crate does not select BGP best paths or evaluate rustbgpd policy
 statements. In the daemon, `rustbgpd-rib` consumes these validation results in
@@ -73,7 +78,7 @@ published wire crate, so depend on the wire version this release pairs with:
 
 ```toml
 [dependencies]
-rustbgpd-rpki = "0.12.1"
+rustbgpd-rpki = "0.12.2"
 rustbgpd-wire = "0.30.1"
 ```
 

@@ -2,8 +2,8 @@
 """Contract tests for scripts/source-id.sh.
 
 The script's digest must match the one computed inside the image, so it has
-to prune every .dockerignore rule that reaches into the hashed directories,
-and it must never print a digest of an incomplete input set.
+to hash every directory in the image's build context, prune every ignore rule
+that reaches into one, and never print a digest of an incomplete input set.
 """
 
 from __future__ import annotations
@@ -19,6 +19,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = ROOT / "scripts" / "source-id.sh"
+IGNORE = ROOT / "Dockerfile.dockerignore"
+# Context files outside the hashed roots: no Rust build reads them.
+UNHASHED = {
+    "LICENSE-APACHE",
+    "LICENSE-MIT",
+    "scripts/source-id.sh",
+    "tests/interop/scripts/start-rustbgpd.sh",
+}
 
 
 def hashed_roots(script: str) -> list[str]:
@@ -29,50 +37,65 @@ def hashed_roots(script: str) -> list[str]:
 
 
 def unmirrored(dockerignore: str, script: str) -> list[str]:
-    """.dockerignore rules inside the hashed roots that the script does not prune.
+    """Differences between the ignore file's context and the script's inputs.
 
-    Docker anchors every pattern at the context root, so `*.log` only matches
-    root-level files; `**/` matches at any depth.
+    The file must start by ignoring everything (`*`) and then name each hashed
+    root. Docker anchors every pattern at the context root, so `*.log` only
+    matches root-level files; `**/` matches at any depth.
     """
     roots = hashed_roots(script)
-    missing = []
-    for line in dockerignore.splitlines():
-        rule = line.strip()
-        if not rule or rule.startswith("#"):
-            continue
+    rules = [
+        line.strip()
+        for line in dockerignore.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    missing = [] if rules[:1] == ["*"] else ["first rule must be `*`"]
+    for root in roots:
+        if f"!{root}" not in rules:
+            missing.append(f"{root} is hashed but not in the context")
+    for rule in rules[1:]:
         pattern = rule.lstrip("!").lstrip("/").rstrip("/")
         segments = pattern.split("/")
-        if segments[0] != "**" and not any(
-            fnmatch.fnmatchcase(root, segments[0]) for root in roots
-        ):
-            continue
         if rule.startswith("!"):
-            missing.append(f"{rule} (negation is not supported)")
+            if pattern not in roots and pattern not in UNHASHED:
+                missing.append(f"{rule} is in the context but not hashed")
         elif segments[0] == "**":
             if len(segments) != 2 or f"-name {segments[1]}" not in script:
                 missing.append(rule)
-        elif len(segments) == 1 or f"-path '{pattern}'" not in script:
+        elif any(fnmatch.fnmatchcase(root, segments[0]) for root in roots) and (
+            len(segments) == 1 or f"-path '{pattern}'" not in script
+        ):
             missing.append(rule)
     return missing
 
 
 class DockerignoreMirror(unittest.TestCase):
     def test_current_rules_are_mirrored(self) -> None:
-        self.assertEqual(unmirrored((ROOT / ".dockerignore").read_text(), SCRIPT.read_text()), [])
+        self.assertEqual(unmirrored(IGNORE.read_text(), SCRIPT.read_text()), [])
 
     def test_unmirrored_rules_are_reported(self) -> None:
         script = SCRIPT.read_text()
-        for rule in ("crates/wire/fuzz/corpus/", "**/node_modules/", "src/*.tmp", "!crates/x"):
+        current = IGNORE.read_text()
+        for rule in (
+            "crates/wire/fuzz/corpus/",
+            "**/node_modules/",
+            "src/*.tmp",
+            "!crates/x",
+            "!docs",
+        ):
             with self.subTest(rule=rule):
-                self.assertEqual(len(unmirrored(f"{rule}\n", script)), 1)
+                self.assertEqual(len(unmirrored(f"{current}{rule}\n", script)), 1)
+        for rule in ("*\n", "!proto\n", "!Cargo.lock\n"):
+            with self.subTest(dropped=rule):
+                self.assertNotEqual(unmirrored(current.replace(rule, "", 1), script), [])
         for prune in ("-name target", "-name __pycache__", "-path 'bench/scale/matrix/artifacts-*'"):
             with self.subTest(dropped=prune):
                 mutated = script.replace(prune, "-name never-matches")
-                self.assertNotEqual(unmirrored((ROOT / ".dockerignore").read_text(), mutated), [])
+                self.assertNotEqual(unmirrored(current, mutated), [])
 
     def test_root_level_rules_do_not_reach_hashed_roots(self) -> None:
-        script = SCRIPT.read_text()
-        self.assertEqual(unmirrored("*.log\ntarget/\nclab-*/\ndocs/artifacts/\n", script), [])
+        text = IGNORE.read_text() + "*.log\ntarget/\nclab-*/\ndocs/artifacts/\n"
+        self.assertEqual(unmirrored(text, SCRIPT.read_text()), [])
 
 
 class TempTree(unittest.TestCase):
