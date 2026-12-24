@@ -1893,14 +1893,6 @@ impl RibManager {
         // session has not sent it; deleted exempt keys are withdrawn while
         // it is held.
         self.request_helper_stale_retire();
-        if family.1 == Safi::Unicast
-            && matches!(family.0, Afi::Ipv4 | Afi::Ipv6)
-            && self.flowspec_validation_enabled()
-        {
-            self.eor
-                .queue_released_markers(&[(family.0, Safi::FlowSpec)]);
-            self.schedule_release_helper_retirement();
-        }
         tracing::info!(
             afi = ?family.0,
             safi = ?family.1,

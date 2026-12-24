@@ -670,11 +670,12 @@ impl RibManager {
                 .any(|scope| prefix_matches(scope.prefix))
     }
 
+    /// The IPv4 and IPv6 answers, for the planned-restart window only: outside
+    /// it validation holds no End-of-RIB, and steady changes skip the check.
     fn flowspec_validation_pending(&self) -> [bool; 2] {
-        [
-            self.flowspec_validation_pending_for(Afi::Ipv4),
-            self.flowspec_validation_pending_for(Afi::Ipv6),
-        ]
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+            self.flowspec_validation_window_open() && self.flowspec_validation_pending_for(afi)
+        })
     }
 
     /// Whether the planned-restart window in which validation, or the unicast
@@ -689,13 +690,13 @@ impl RibManager {
         let Some((afi, _)) = self.flowspec_validation_unicast_family(family) else {
             return false;
         };
-        self.planned_restart_deadline.is_some()
+        self.flowspec_validation_window_open()
             && self.flowspec_validation_pending_for(afi)
             && self.peer_holds_stale_for_eor(peer)
     }
 
     fn release_settled_flowspec_validation_eor(&mut self, before: [bool; 2]) {
-        if self.planned_restart_deadline.is_none() || !self.flowspec_validation_enabled() {
+        if before == [false; 2] {
             return;
         }
         let after = self.flowspec_validation_pending();
