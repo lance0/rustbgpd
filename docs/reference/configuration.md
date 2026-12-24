@@ -1492,9 +1492,10 @@ interface is not present yet is deferred with a warning rather than failing
 daemon startup, so other configured peers come up while that neighbor keeps
 retrying until the interface appears. A link-local neighbor with BFD enabled
 also starts: its IPv6 BFD socket is opened, a strict-BFD BGP session stays
-down, and the session begins when the interface appears. SIGHUP and
-`AddNeighbor` still require a resolvable interface for new or replaced
-sessions.
+down, and the session begins when the interface appears. The abort or timeout
+of a confirmed config transaction accepts a missing interface in the same way.
+SIGHUP, `AddNeighbor` and new config transactions still require a resolvable
+interface for new or replaced sessions.
 
 RFC 4007 §11.6 permits a default zone for an unscoped link-local address;
 rustbgpd does not assume one, so a selector keeps its meaning when another
@@ -3660,7 +3661,9 @@ same edit does not help, as refused paths count too.
 Under `"shutdown"`, a route the new policy or data will reject can still be
 accepted when one it allows arrives. Until every kept route has been evaluated
 again, the accepted-prefix limits therefore allow for the routes accepted when
-the change came, on top of the limit. Without a received-prefix limit, paths
+the change came, on top of the limit. In that time a route over the limit can
+get in; if the count is still above the limit at the end, the session closes.
+Without a received-prefix limit, paths
 beyond `add_path.receive_max` wait until then too. More changes in that time
 can raise the allowance, but it ends five minutes after it began at the latest,
 or up to five seconds later if input is waiting for the RIB at that moment.
@@ -3676,9 +3679,13 @@ The allowance covers only routes that are evaluated from what the session
 keeps. When the daemon asks the peer for its routes instead, for example because
 a family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
-a session that is close to its limit. If the same change also lowered a limit,
-the routes already above it have five minutes to go. If some are still above it
-when the peer is done, the session closes at the end of that time, not before.
+a session that is close to its limit. An RPKI or ASPA change does not, as long as
+nothing is missing from what the session keeps: it then evaluates that as well,
+if an accepted-prefix limit or `add_path.receive_max` can close it. If routes are
+missing, it does so when the refresh that brings them ends. If the same change
+also lowered a limit, the routes already above it have five minutes to go. If
+some are still above it when the peer is done, the session closes at the end of
+that time, not before.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 
@@ -4513,10 +4520,14 @@ Each session keeps at most 65,536 live retained rejects. A session that exceeds 
 bound discards its retained input, logs a warning, and falls back to inbound
 Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
-fallback. If the overflow interrupts queued work, the session requests the
-unicast replay immediately. FlowSpec import still sees the destination
-prefix's RPKI state and is not retained, so negotiated FlowSpec families keep
-Route Refresh. An import policy that starts depending on validation state
+fallback. If the overflow interrupts queued work, or drops a path that waited
+for room under the peer's limit on received paths, the session requests the
+unicast replay immediately. Such a path counts again only when the peer sends it
+again. If it is still over the limit then, `max_prefix_action = "shutdown"`
+closes the session. A peer without Route Refresh cannot be asked; the session
+logs a warning and goes on without the path. FlowSpec import still sees the
+destination prefix's RPKI state and is not retained, so negotiated FlowSpec
+families keep Route Refresh. An import policy that starts depending on validation state
 during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
 session resets. A peer whose import-policy Route Refresh failed and awaits retry also

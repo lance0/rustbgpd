@@ -1757,16 +1757,18 @@ impl Slots {
         others: &[(Afi, Safi)],
         vantage: Option<IpAddr>,
     ) -> Self {
-        Self::join_gated(manager, capacity, others, vantage, &[])
+        Self::join_with(manager, capacity, others, vantage, &[], None)
     }
 
-    /// The same, with the tables of `orf` waiting for the client's ORF.
-    fn join_gated(
+    /// The same, with the tables of `orf` waiting for the client's ORF, and
+    /// an export policy.
+    fn join_with(
         mut manager: RibManager,
         capacity: usize,
         others: &[(Afi, Safi)],
         vantage: Option<IpAddr>,
         orf: &[(Afi, Safi)],
+        policy: Option<PolicyChain>,
     ) -> Self {
         let peer = peer_v4(Ipv4Addr::new(10, 0, 1, 1));
         let (outbound_tx, output) = mpsc::channel(capacity);
@@ -1780,12 +1782,14 @@ impl Slots {
             sendable_families,
             orr_vantage,
             negotiated_orf_recv,
+            export_policy,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
         *negotiated_orf_recv = orf.to_vec();
+        *export_policy = policy;
         *sendable_families = [&[V4], others].concat();
         *orr_vantage = vantage;
         manager.handle_update(registration);
@@ -2019,6 +2023,142 @@ fn a_row_sent_between_the_unlock_and_its_resync_is_withdrawn() {
     assert_eq!(out.iter_prefix(&prefix).count(), 0, "it keeps the route");
 }
 
+/// A denied route can leave while the resync of the unlock waits for room.
+/// Its denial record leaves with it, so the next denial of the same path is
+/// reported again.
+#[test]
+fn a_denial_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    use super::super::outbound_owing::OwedFamily;
+    use super::orr::{ORR_FEED, feed_update};
+    use crate::orr::fixtures::{A, X, square_topology};
+
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    register_test_peer(&mut manager, peer_v4(ORR_FEED), 0);
+    manager.handle_update(feed_update(square_topology(ORR_FEED), vec![]));
+    let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, A, X));
+    // The first page records a denial of the family that is not unlocked.
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let first = Ipv4Prefix::new(Ipv4Addr::new(11, 0, 0, 0), 24);
+    let route = make_route(first, Ipv4Addr::new(10, 0, 0, 1));
+    manager.handle_update(test_routes_received(source, vec![route]));
+    drain_route_chunks(&mut manager);
+    let denied = ipv6_route(0).prefix;
+    let policy = Some(deny_prefixes_chain(&[Prefix::V4(first), denied]));
+    let mut client = Slots::join_with(manager, 2, &[], Some(vantage), &[], policy);
+    let peer = client.peer;
+    client.manager.resync_dirty_peers_bounded();
+    assert_eq!(client.output.len(), 2, "no room for the unlock's resync");
+    let denials = |manager: &RibManager| {
+        let denied = records(manager, peer, &[]).denied.into_iter();
+        denied.map(|row| row.0).collect::<Vec<_>>()
+    };
+    assert_eq!(denials(&client.manager), [Prefix::V4(first)]);
+    client.unlock_ipv6();
+    client.ipv6 = 0;
+    client.read();
+    client.ipv6 = 1;
+    let events = |manager: &RibManager| {
+        let events = manager.route_event_history.iter();
+        events
+            .filter(|event| {
+                event.event_type == crate::event::RouteEventType::PolicyFiltered
+                    && event.prefix == denied
+            })
+            .count()
+    };
+    let manager = &mut client.manager;
+    let routes = vec![ipv6_route(0), ipv6_route(1)];
+    manager.handle_update(test_routes_received(source, routes));
+    drain_route_chunks(manager);
+    assert_eq!(client.output.len(), 1, "the change goes out");
+    assert_eq!(denials(manager), [Prefix::V4(first), denied]);
+    assert_eq!(events(manager), 1);
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((denied, 0));
+    manager.handle_update(update);
+    drain_route_chunks(manager);
+    assert!(manager.loc_rib.first_table_open(peer));
+    // The restart owes the row and the denial of IPv6 by key, not the denial
+    // of IPv4: the pages go over that family again.
+    assert!(manager.restart_first_table(peer, false));
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV4_UNICAST), 0);
+    assert_eq!(manager.owed_key_count(peer, OwedFamily::IPV6_UNICAST), 2);
+    client.finish(3, |_, _| {});
+    let manager = &mut client.manager;
+    assert_eq!(denials(manager), [Prefix::V4(first)]);
+    manager.handle_update(test_routes_received(source, vec![ipv6_route(0)]));
+    drain_route_chunks(manager);
+    assert_eq!(events(manager), 2, "the second denial is reported");
+}
+
+/// A path the client's role blocks can leave there too. A refresh has
+/// recorded its block meanwhile, and the next block is reported again.
+#[test]
+fn an_otc_block_that_leaves_ahead_of_the_unlocks_resync_is_reported_again() {
+    const FLOWSPEC: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+
+    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+    let announce = |manager: &mut RibManager| {
+        let mut route = ipv6_route(0);
+        AttrSet::edit(&mut route.attributes, |attrs| {
+            attrs.push(PathAttribute::OnlyToCustomer(64_512));
+        });
+        manager.handle_update(test_routes_received(source, vec![route]));
+        drain_route_chunks(manager);
+    };
+    let blocks = |client: &mut Slots| {
+        let sent: Vec<_> = std::iter::from_fn(|| client.output.try_recv().ok()).collect();
+        let records = records(&client.manager, client.peer, &sent);
+        (records.otc_blocked.len(), records.otc_reported.len())
+    };
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = seeded(rx, TABLE);
+    announce(&mut manager);
+    change_other(&mut manager, FLOWSPEC, 0);
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer: peer_v4(Ipv4Addr::new(10, 0, 1, 1)),
+        session_id: 1,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let mut client = Slots::join_with(manager, 4096, &[FLOWSPEC], None, &[V6], None);
+    let peer = client.peer;
+    client.unlock_ipv6();
+    assert_eq!(blocks(&mut client), (0, 0));
+    client
+        .manager
+        .handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id: 1,
+            afi: V6.0,
+            safi: V6.1,
+            queued: Arc::default(),
+        });
+    // The resync waits until the client has read the refresh's answer.
+    let mut update = test_routes_received(source, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((ipv6_route(0).prefix, 0));
+    client.manager.handle_update(update);
+    drain_route_chunks(&mut client.manager);
+    assert!(client.manager.dirty_peers.contains(&peer));
+    assert!(client.manager.loc_rib.first_table_open(peer));
+    assert_eq!(blocks(&mut client), (1, 1));
+    for _ in 0..20 {
+        client.manager.resync_dirty_peers_bounded();
+        assert_eq!(blocks(&mut client).1, 0);
+    }
+    assert!(client.manager.owing(peer).is_none());
+    assert!(!client.manager.dirty_peers.contains(&peer));
+    assert_eq!(blocks(&mut client), (0, 0));
+    announce(&mut client.manager);
+    assert_eq!(blocks(&mut client), (1, 1));
+}
+
 /// The join leaves a `FlowSpec` message in the queue, so the resync of the
 /// unlock waits. A refresh then opens the ORF gate of IPv6 and sends its whole
 /// table. The resync owes at most a page of those rows by key; with more, the
@@ -2052,7 +2192,7 @@ fn a_refresh_ahead_of_the_unlocks_resync_does_not_grow_its_keys() {
         manager.handle_update(test_routes_received(source, announced));
         drain_route_chunks(&mut manager);
         change_other(&mut manager, FLOWSPEC, 0);
-        let mut client = Slots::join_gated(manager, 4096, &[FLOWSPEC], None, &[V6]);
+        let mut client = Slots::join_with(manager, 4096, &[FLOWSPEC], None, &[V6], None);
         let peer = client.peer;
         assert!(client.manager.outbound_operation_live(peer));
         client.unlock_ipv6();

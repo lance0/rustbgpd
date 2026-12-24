@@ -243,6 +243,20 @@ daemon has read it again and written them to the new VLAN: a few seconds with
 entries of a VXLAN device with its own VNI stay. On a shared
 (collect-metadata) VXLAN device, the flood entries go too, so that traffic is
 lost until they are back.
+If rustbgpd cannot tell which kind of device carried the VNI, it tries
+to remove the flood entries too.
+
+Detaching either kind of VXLAN device from its bridge leaves the `self`
+entries on the device. Reattaching it can send traffic to the old VTEP.
+When rustbgpd loses the mapping, it retries removal and warns unless a
+complete interface list shows that the device's last known `ifindex` is
+gone. A partial list cannot prove deletion.
+
+If the mapping disappears before rustbgpd can check a write that got no
+reply, it logs `unconfirmed FDB write lost its VXLAN mapping` at that
+check. If the MAC was withdrawn while the mapping was missing, rustbgpd
+does not remove that entry when the mapping returns. Inspect the old device
+even if a later reload reports no leftovers.
 
 On a shared VXLAN device, the kernel maps a VNI to one VLAN only. After the
 reload, remove the old VLAN's tunnel mapping and then add the new one. The
