@@ -49,7 +49,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
+| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
@@ -1921,8 +1921,8 @@ unicast and RT-Constrain keep their existing teardown paths. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 
-- While a primary UPDATE waits, private unicast and FlowSpec pages take up
-  to 16 keys. A plain grouped unicast roster can stage up to 256 keys.
+- While a primary UPDATE waits, private unicast, per-client best and FlowSpec
+  pages take up to 16 keys. A plain grouped unicast roster can stage up to 256 keys.
   An independent, unicast-only UPDATE from another peer at the head of
   the primary queue can run once the staged page finishes its receiver
   pass. A conflicting head stays in place and holds later messages.
@@ -1931,8 +1931,14 @@ threshold applies to ordinary loss outside graceful restart.
   private unicast or FlowSpec page is 65,536 divided by the receiver count,
   with a minimum of one key and a maximum of 256. A quiet page for a plain
   grouped unicast roster is up to 1,024 keys, whatever the roster size.
-  Dirty, forced, owing or helper-stale receivers keep the narrow schedule. Mixed rosters, Add-Path send, per-client best and resolved ORR
-  keep narrow unicast key pages. The actor checks the queue between units.
+  If every receiver of the family is grouped and at least one group uses
+  per-client best, the page limit is 8,192 divided by the roster size,
+  rounded down and clamped to 16–256 prefixes. This reduces the number of
+  small withdrawals. An independent UPDATE arriving during a page waits
+  for that page to finish.
+  Dirty, forced, owing or helper-stale receivers keep the narrow schedule.
+  Mixed private and grouped rosters, Add-Path send, private per-client best
+  and resolved ORR keep narrow unicast key pages. The actor checks the queue between units.
   The late-arrival tests check the new best route before the last
   withdrawal for private unicast, grouped unicast and FlowSpec.
   [Actor tests](../../crates/rib/src/manager/tests/source_departure.rs).
