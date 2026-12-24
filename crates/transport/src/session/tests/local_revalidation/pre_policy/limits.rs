@@ -5248,3 +5248,47 @@ async fn a_policy_that_reads_no_table_does_not_hide_a_leak_or_move_the_deadline(
         assert_eq!(f.session.fsm.state(), SessionState::Idle, "leak {leak}");
     }
 }
+
+/// `"block"` becomes `"warning"` and `"block"` again before the withheld route
+/// has its turn, with or without a policy. The episode is reported while the
+/// route is withheld, also if a received-prefix limit left another one out.
+#[tokio::test]
+async fn a_return_to_block_reports_the_route_it_still_withholds() {
+    for bits in 0..8 {
+        let [with_policy, refresh, received] = [0, 1, 2].map(|bit| bits >> bit & 1 == 1);
+        let case = format!("policy {with_policy}, refresh {refresh}, received {received}");
+        let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+        if refresh {
+            negotiate(&mut f.session, true, false);
+        }
+        if received {
+            set_limits(&mut f.session, |c| c.max_prefixes_received_ipv4 = Some(2)).await;
+        }
+        for route in [ONE, TWO, THREE] {
+            f.announce(route).await;
+        }
+        let blocks = |f: &Fixture| f.session.max_prefix_scope_blocking(MaxPrefixScope::Ipv4);
+        for action in [MaxPrefixAction::Warning, MaxPrefixAction::Block] {
+            assert_ne!(blocks(&f), action == MaxPrefixAction::Block, "{case}");
+            if with_policy {
+                let mut limits = ImportLimits::from(&f.session.config);
+                limits.max_prefix_action = action;
+                let chain = deny(&[v4([10, 9, 9, 0])]);
+                f.install_with(chain, limits).await.unwrap();
+            } else {
+                set_limits(&mut f.session, |c| c.max_prefix_action = action).await;
+            }
+        }
+        assert!(blocks(&f), "{case}: at once");
+        f.drain().await;
+        assert_eq!(f.session.known_unicast_v4, 1, "{case}");
+        assert!(blocks(&f), "{case}: once all is evaluated");
+        for route in [ONE, TWO, THREE] {
+            f.session
+                .process_update(model_withdraw((v4(route), 0), false))
+                .await;
+            f.drain().await;
+        }
+        assert!(!blocks(&f), "{case}: nothing is left");
+    }
+}

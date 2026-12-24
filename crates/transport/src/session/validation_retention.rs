@@ -886,12 +886,13 @@ impl ValidationRetention {
         Ok(())
     }
 
-    /// Whether a limit withholds a kept route. `None` when the store cannot
-    /// say: input is missing, or being re-sent.
+    /// Whether a limit withholds a route. `None` when the store cannot say:
+    /// input is being re-sent, or is missing and none that is kept is withheld.
     pub(super) fn withholds(&self, afi: Afi) -> Option<bool> {
         let family = family_index(afi);
-        (self.holds_family(afi) && !self.sweeps[family].is_open())
-            .then(|| !self.withheld[family].is_empty())
+        let withholds = !self.withheld[family].is_empty();
+        (!self.sweeps[family].is_open() && (withholds || self.holds_family(afi)))
+            .then_some(withholds)
     }
 
     /// Whether everything a limit withholds from the family is kept, or being
