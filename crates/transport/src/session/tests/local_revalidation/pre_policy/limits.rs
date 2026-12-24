@@ -4484,3 +4484,83 @@ async fn a_waiting_path_lost_on_the_last_page_is_asked_for_again() {
         assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
     }
 }
+
+/// An earlier route of the page takes the rejects over their bound. Paths over
+/// the path limit come next, and only then the ones the new table may refuse:
+/// it is up to the peer to send the paths again, and only then do they count.
+#[tokio::test]
+async fn an_overflow_ahead_of_a_waiting_path_does_not_close_the_session() {
+    let first = [1, 0, 0, 0];
+    // Each with its own attributes, so in its own UPDATE when replayed.
+    let valid = |route, id| {
+        let sent = Sent {
+            med: u32::from_be_bytes(route),
+            origin: HOLDER,
+        };
+        sent_message((v4(route), id), sent, true)
+    };
+    // One path waits before the table comes. The other is one it accepts, so
+    // nothing waits when the store goes.
+    for waits in [true, false] {
+        for (refused, refreshes) in [(true, true), (false, true), (true, false)] {
+            let context = format!("waits {waits}, refused {refused}, refreshes {refreshes}");
+            let mut f = shutdown_at_one_path(false).await;
+            if !refreshes {
+                without_refresh_for_paths(&mut f.session);
+            }
+            let holders = [vrp(ONE, HOLDER), vrp(TWO, HOLDER)];
+            let store = f.session.validation_retention.as_mut().unwrap();
+            store.set_reject_limit(if waits { 1 } else { 2 });
+            f.announce_path((v4(first), 1), 7).await;
+            f.announce_path((v4(ONE), 9), 1).await;
+            f.announce_path((v4(TWO), 9), 2).await;
+            let mut table = covering(&[first]);
+            if refused {
+                table.extend(holders);
+            }
+            if waits {
+                f.validation.send_replace(vrps(table));
+                f.session.revalidate_import(&ValidationDelta::Rpki(None));
+                f.session.process_update(valid(ONE, 1)).await;
+                assert_eq!(f.retained_path(ONE, 1), Some(false), "{context}: it waits");
+            } else {
+                // Refused by the table before, and not counted as a path then.
+                let before = vrps(vec![vrp(ONE, 65010), vrp(TWO, 65010)]);
+                f.validation.send_replace(before);
+                f.session.process_update(valid(ONE, 1)).await;
+                f.session.process_update(valid(TWO, 1)).await;
+                assert_eq!(f.retained_path(ONE, 1), Some(false), "{context}: kept");
+                f.validation.send_replace(vrps(table));
+                f.session.revalidate_import(&ValidationDelta::Rpki(None));
+            }
+            f.drain().await;
+            let left = if refused { 0 } else { 2 };
+            f.survives(left, &context);
+            if refreshes {
+                assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4), "{context}");
+            }
+            // The same page can lose more of them after the request went out.
+            let mut lost = vec![crate::session::ExceededPath {
+                family: V4,
+                key: crate::session::PathCapKey::Prefix(v4(TWO)),
+                path_id: 1,
+                count: 2,
+                action: MaxPrefixAction::Shutdown,
+            }];
+            f.session.ask_for_lost_paths(&mut lost);
+            assert!(
+                lost.is_empty(),
+                "{context}: none of them closes the session"
+            );
+            let more = Duration::from_millis(100);
+            let more = tokio::time::timeout(more, read_single_bgp_message(&mut f.server)).await;
+            assert!(more.is_err(), "{context}: asked once");
+            f.session.process_update(valid(ONE, 1)).await;
+            if refused {
+                f.survives(1, &context);
+            } else {
+                assert_eq!(f.session.fsm.state(), SessionState::Idle, "{context}");
+            }
+        }
+    }
+}

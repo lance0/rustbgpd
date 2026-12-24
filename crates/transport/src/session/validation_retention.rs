@@ -401,6 +401,8 @@ pub(super) struct ValidationRetention {
     /// their re-evaluation is queued, or the peer was asked for them. `None`
     /// before the first route. Compared only when a limit is crossed.
     judged: [Option<ImportInputs>; 2],
+    /// Since the whole store overflowed, the peer was asked for the family.
+    asked: [bool; 2],
     /// Input went before its re-evaluation and nobody can send it again: only
     /// a new session puts its routes under the current policy.
     replay_lost: bool,
@@ -436,6 +438,7 @@ impl ValidationRetention {
             capped: Default::default(),
             offered: Default::default(),
             judged: [None, None],
+            asked: [false; 2],
             replay_lost: false,
         }
     }
@@ -543,10 +546,13 @@ impl ValidationRetention {
         owed.retain(|&afi| pending || !self.capped[family_index(afi)].is_empty());
         *self = Self::new(self.rule, false);
         self.coverage = [Coverage::Overflowed; 2];
+        self.asked = [Afi::Ipv4, Afi::Ipv6].map(|afi| owed.contains(&afi));
         RetentionOverflow { owed }
     }
 
-    /// Drop one family's input and queued work.
+    /// Drop one family's input and queued work. A path that still waits over the
+    /// path limit with none of that work left has no room, so the peer owes
+    /// nothing for it.
     fn overflow_family(&mut self, afi: Afi) -> RetentionOverflow {
         let family = family_index(afi);
         self.coverage[family] = Coverage::Overflowed;
@@ -1900,6 +1906,27 @@ impl PeerSession {
         self.validation_retention
             .as_ref()
             .is_some_and(|store| store.is_capped(&(prefix, path.path_id)))
+    }
+
+    /// These paths of a replay are over the path limit, and not kept. If that
+    /// is because a route ahead of them took the rejects over their bound, one
+    /// behind them may still make room: they wait for the peer, which is asked
+    /// once for each family.
+    pub(super) fn ask_for_lost_paths(&mut self, lost: &mut Vec<ExceededPath>) {
+        let Some(store) = self.validation_retention.as_mut().filter(|store| {
+            store.rule == RetentionRule::ValidationDependent
+                && store.coverage == [Coverage::Overflowed; 2]
+        }) else {
+            return;
+        };
+        let mut owed = Vec::new();
+        for path in lost.drain(..) {
+            let afi = path.family.0;
+            if !std::mem::replace(&mut store.asked[family_index(afi)], true) {
+                owed.push(afi);
+            }
+        }
+        self.refresh_unicast_after_overflow(&owed);
     }
 
     /// Whether paths over the path limit may only be so until a replay is done.

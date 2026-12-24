@@ -4487,9 +4487,12 @@ Route Refresh for later changes until the session resets;
 `bgp_validation_import_refreshes_total{outcome="fallback_refresh"}` counts each
 fallback. If the overflow interrupts queued work, or drops a path that waited
 for room under the peer's limit on received paths, the session requests the
-unicast replay immediately. FlowSpec import still sees the destination
-prefix's RPKI state and is not retained, so negotiated FlowSpec families keep
-Route Refresh. An import policy that starts depending on validation state
+unicast replay immediately. Such a path counts again only when the peer sends it
+again. If it is still over the limit then, `max_prefix_action = "shutdown"`
+closes the session. A peer without Route Refresh cannot be asked; the session
+logs a warning and goes on without the path. FlowSpec import still sees the
+destination prefix's RPKI state and is not retained, so negotiated FlowSpec
+families keep Route Refresh. An import policy that starts depending on validation state
 during an established session falls back the same way until an enhanced Route
 Refresh (RFC 7313) has replayed every negotiated unicast family, or until the
 session resets. A peer whose import-policy Route Refresh failed and awaits retry also

@@ -5146,6 +5146,9 @@ impl PeerSession {
         if !exceeded_paths.is_empty() && self.capped_during_replay(from_wire) {
             // Only a path that is kept can be judged later.
             exceeded_paths.retain(|path| !self.waits_over_path_limit(path));
+            if !from_wire {
+                self.ask_for_lost_paths(&mut exceeded_paths);
+            }
         }
         self.record_path_receive_attempts(&vpn_labeled_exceeded);
         exceeded_paths.append(&mut vpn_labeled_exceeded);
