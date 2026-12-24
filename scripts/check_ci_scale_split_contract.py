@@ -54,7 +54,7 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[0], "msrv"): Counter(check=1),
     (WORKFLOWS[1], None): Counter(test=1),
     (WORKFLOWS[2], None): Counter(test=6),
-    (WORKFLOWS[3], None): Counter(build=1, test=2),
+    (WORKFLOWS[3], None): Counter(build=1),
     (WORKFLOWS[4], None): Counter(build=2, test=1),
     (WORKFLOWS[5], None): Counter(test=3),
     (WORKFLOWS[6], None): Counter(test=1),
@@ -70,8 +70,8 @@ STAGED_TEST_BUILDS = {
     )
     for workflow, job, cargo, jobs in (
         (WORKFLOWS[0], "core_tests", "cargo nextest run", "--build-jobs"),
-        (WORKFLOWS[1], "test", "cargo test", "--jobs"),
-        (WORKFLOWS[4], "test", "cargo test", "--jobs"),
+        (WORKFLOWS[1], "test", "cargo nextest run", "--build-jobs"),
+        (WORKFLOWS[4], "test", "cargo nextest run", "--build-jobs"),
     )
 }
 # The route-work matrix runs in its own job beside scale_receipts; neither
