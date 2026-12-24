@@ -24,7 +24,8 @@
 #   6. The two TESTER peers stay Established throughout (the monitor's
 #      session is observation-only; we do not gate on its liveness).
 #   7. rustbgpd gRPC stays healthy the entire time (no crashes).
-#   8. Peak RR memory stays under a soft ceiling (logged, not gated).
+#   8. The final RR memory snapshot stays under a 2 GB soft ceiling
+#      (hard failure above 2048 MB; the value is logged).
 #
 # Notes on assertion scope (see docs/project/evpn-enablement.md § Gate 5):
 # this suite validates reflection throughput, churn fidelity, and
@@ -269,7 +270,7 @@ else
     fail "gRPC health failed — RR may have crashed"
 fi
 
-log "[info] peak RR resource usage (recorded, not a hard gate)"
+log "[info] RR final resource snapshot (memory > 2048 MB fails)"
 # docker stats prints memory like "85.3MiB / 125GiB", "3.0GiB / 125GiB",
 # or occasionally "512KiB / ...". Take the first token (the used side)
 # and normalize the unit explicitly — naive unit-stripping would treat

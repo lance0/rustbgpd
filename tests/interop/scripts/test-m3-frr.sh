@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# M3 interop test — rustbgpd ↔ 2× FRR (route redistribution + injection)
+# M3 interop test — rustbgpd ↔ 3× FRR (route redistribution + injection)
 #
 # Prerequisites:
 #   - containerlab deployed: containerlab deploy -t tests/interop/m3-frr.clab.yml
