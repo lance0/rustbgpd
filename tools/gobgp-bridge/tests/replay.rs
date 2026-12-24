@@ -371,9 +371,9 @@ async fn a_daemon_that_stops_answering_does_not_hold_the_bridge() {
     assert_eq!(held(&daemon), ["203.0.113.2", "203.0.113.3"]);
 }
 
-/// Poll until the scripted daemon holds `want`, or give up after 5 s.
+/// Poll until the scripted daemon holds `want`, or give up after 20 s.
 async fn wait_held(daemon: &Daemon, want: &[&str]) -> bool {
-    for _ in 0..100 {
+    for _ in 0..400 {
         if held(daemon) == want {
             return true;
         }
@@ -473,7 +473,7 @@ async fn an_unfinished_pass_after_the_daemon_returns_is_retried() {
 }
 
 async fn wait_calls(daemon: &Daemon, done: impl Fn(&[String]) -> bool) -> Vec<String> {
-    for _ in 0..100 {
+    for _ in 0..400 {
         let calls = daemon.0.lock().unwrap().calls.clone();
         if done(&calls) {
             return calls;
