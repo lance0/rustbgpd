@@ -37,11 +37,20 @@ thread_local! {
     pub(super) static ROUTE_PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Stale flags follow the source peer and NLRI across all received paths.
+/// The value of each field that all paths of a source agree on. The fields
+/// are independent: one that differs for good must not freeze the other.
 /// An outbound Add-Path rank is not a received path ID.
-fn consensus<T: Copy + PartialEq>(mut values: impl Iterator<Item = T>) -> Option<T> {
-    let first = values.next()?;
-    values.all(|value| value == first).then_some(first)
+fn consensus<A: Copy + PartialEq, B: Copy + PartialEq>(
+    mut paths: impl Iterator<Item = (A, B)>,
+) -> (Option<A>, Option<B>) {
+    let (mut a, mut b) = paths.next().unzip();
+    while (a.is_some() || b.is_some())
+        && let Some((next_a, next_b)) = paths.next()
+    {
+        a = a.filter(|&value| value == next_a);
+        b = b.filter(|&value| value == next_b);
+    }
+    (a, b)
 }
 
 impl RibManager {
@@ -59,16 +68,20 @@ impl RibManager {
         if row.path_id == 0 {
             // Rank zero lost the received ID. A client-specific choice can
             // differ even when the same source supplied the Loc-RIB winner.
-            // Keep the committed verdicts unless the siblings agree.
+            // Keep a committed verdict unless the siblings agree on it.
             if !client_best
                 && let Some(best) = self.loc_rib.get(&row.prefix).filter(|r| r.peer == row.peer)
             {
                 return Some((best.validation_state, best.aspa_state));
             }
-            return consensus(
+            let (rpki, aspa) = consensus(
                 rib.iter_prefix(&row.prefix)
                     .map(|r| (r.validation_state, r.aspa_state)),
             );
+            return Some((
+                rpki.unwrap_or(row.validation_state),
+                aspa.unwrap_or(row.aspa_state),
+            ));
         }
         let out = self.adj_ribs_out.get(&peer)?;
         let id = if row.peer == LOCAL_PEER {
@@ -120,15 +133,15 @@ macro_rules! advertised_row {
                     let Some($rib) = manager.ribs.get(&$row.peer) else {
                         continue;
                     };
-                    if let Some(flags) = consensus(($paths).map(|path| {
+                    let (stale, llgr_stale) = consensus(($paths).map(|path| {
                         (
                             path.is_stale,
                             path.is_llgr_stale || path.attributes.summary().llgr_stale,
                         )
-                    })) {
-                        for rank in ranks {
-                            (rank.is_stale, rank.is_llgr_stale) = flags;
-                        }
+                    }));
+                    for rank in ranks {
+                        rank.is_stale = stale.unwrap_or(rank.is_stale);
+                        rank.is_llgr_stale = llgr_stale.unwrap_or(rank.is_llgr_stale);
                     }
                 }
             }
@@ -144,16 +157,15 @@ impl AdvertisedRow for crate::route::Route {
             let Some(rib) = manager.ribs.get(&first.peer) else {
                 continue;
             };
-            let flags = consensus(rib.iter_prefix(&first.prefix).map(|path| {
+            let (stale, llgr_stale) = consensus(rib.iter_prefix(&first.prefix).map(|path| {
                 (
                     path.is_stale,
                     path.is_llgr_stale || path.attributes.summary().llgr_stale,
                 )
             }));
             for row in ranks {
-                if let Some(flags) = flags {
-                    (row.is_stale, row.is_llgr_stale) = flags;
-                }
+                row.is_stale = stale.unwrap_or(row.is_stale);
+                row.is_llgr_stale = llgr_stale.unwrap_or(row.is_llgr_stale);
                 if let Some(states) = manager.advertised_validation(peer, client_best, row) {
                     (row.validation_state, row.aspa_state) = states;
                 }

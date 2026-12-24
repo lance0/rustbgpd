@@ -150,7 +150,7 @@ type Records = SmallVec<[Record; 0]>;
 pub(in crate::manager) struct AdmittedKeys(Keys);
 
 /// Immutable pool identity; never reused even after its storage is released.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::manager) struct SnapshotHandle(u64);
 
 #[cfg(any(test, feature = "bench-internals"))]
@@ -207,6 +207,16 @@ pub(in crate::manager) struct CohortCapture {
     pub(in crate::manager) individual: Vec<PeerId>,
     /// Failed; the caller records each refusal.
     pub(in crate::manager) failed: Vec<(PeerId, Failure)>,
+}
+
+/// Announced rows resolved once against one pool, for every record on it.
+#[derive(Debug)]
+pub(in crate::manager) struct PoolKeys {
+    words: Vec<u64>,
+    /// Keys the pool lacks.
+    outside: Vec<Key>,
+    /// Each source's own rows, sorted: no member gets its own back.
+    own: crate::fast_hash::FastMap<PeerId, Vec<Key>>,
 }
 
 type Words = SmallVec<[u64; 0]>;
@@ -402,6 +412,48 @@ impl<'a> AdmittedKeyView<'a> {
                 .get(index / 64)
                 .is_some_and(|word| word & (1_u64 << (index % 64)) != 0)
         }
+    }
+
+    /// Up to `limit` of the announced keys this record lacks, `peer`'s own rows
+    /// aside. It reads the mask a word at a time, so rows the record already
+    /// has cost nothing.
+    pub(in crate::manager) fn missing(
+        self,
+        peer: PeerId,
+        announced: &PoolKeys,
+        limit: usize,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Vec<Key> {
+        let own = announced.own.get(&peer).map_or(&[][..], Vec::as_slice);
+        let lacks = |key: &Key| {
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("held_policy_missing_keys", 1);
+            own.binary_search(key).is_err()
+        };
+        let mut keys = Vec::new();
+        for (at, word) in announced.words.iter().enumerate() {
+            checkpoint(false);
+            let mut new = word & !self.words.get(at).copied().unwrap_or(0);
+            while new != 0 && keys.len() < limit {
+                let key = self.universe[at * 64 + new.trailing_zeros() as usize];
+                if lacks(&key) {
+                    keys.push(key);
+                }
+                new &= new - 1;
+            }
+            if keys.len() == limit {
+                return keys;
+            }
+        }
+        keys.extend(
+            announced
+                .outside
+                .iter()
+                .inspect(|_| checkpoint(false))
+                .filter(|key| self.sparse.binary_search(key).is_err() && lacks(key))
+                .take(limit - keys.len()),
+        );
+        keys
     }
 
     /// The position of `prefix`, at path ID zero, in this view's universe
@@ -2836,6 +2888,43 @@ impl AdmittedRecovery {
                     .unwrap_or(EMPTY_SLOT)
             })
             .collect()
+    }
+
+    /// The pool `peer`'s complete record masks, if it is not a flat list.
+    pub(in crate::manager) fn record_pool(&self, peer: PeerId) -> Option<SnapshotHandle> {
+        self.get(&peer)?;
+        self.records[self.index(peer).ok()?].snapshot
+    }
+
+    /// Resolve announced rows, each with its source, against pool `handle`.
+    /// `own_rows` names the sources that can be members too.
+    pub(in crate::manager) fn pool_keys(
+        &self,
+        handle: SnapshotHandle,
+        rows: impl Iterator<Item = (Key, PeerId)>,
+        own_rows: impl Fn(&PeerId) -> bool,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> PoolKeys {
+        let (universe, index) = Self::universe(&self.snapshots, Some(handle));
+        let mut keys = PoolKeys {
+            words: vec![0; universe.len().div_ceil(64)],
+            outside: Vec::new(),
+            own: crate::fast_hash::FastMap::default(),
+        };
+        for (key, source) in rows {
+            checkpoint(false);
+            match universe_position(universe, index, &key) {
+                Some(position) => keys.words[position / 64] |= 1_u64 << (position % 64),
+                None => keys.outside.push(key),
+            }
+            if own_rows(&source) {
+                keys.own.entry(source).or_default().push(key);
+            }
+        }
+        for own in keys.own.values_mut() {
+            own.sort_unstable();
+        }
+        keys
     }
 
     pub(in crate::manager) fn initial_replay_sparse_len(&self, peer: PeerId) -> Option<usize> {

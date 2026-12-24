@@ -379,6 +379,10 @@ async fn an_rtc_restage_under_an_evpn_cursor_through_the_actor_loop_fits() {
 const WALK_ROWS: u32 = 20_000;
 const WALK_TICKS: u64 = 160;
 
+/// A tick by which R's sample is complete and its table presized, with
+/// a third of its walk still ahead.
+const PRESIZED_TICK: u64 = 300;
+
 /// One in 40 keys carries RT 100 (imported from the start: the cursor's
 /// sample completes after about 10,000 keys), the other multiples of 20 RT
 /// 200 (500 more rows, imported on a restage), the rest RT 300. R's final
@@ -469,10 +473,11 @@ fn inject(manager: &mut RibManager, r: PeerId, inject: Inject, from: u32) {
     }
 }
 
-/// R walks [`WALK_ROWS`] keys at 128 keys a step while `plan` injects
-/// rows into its table. Returns R's table as sent, its rows, the
-/// capacities and the presizes made.
+/// R walks [`WALK_ROWS`] keys at 128 keys a step while `plan`, from tick
+/// `start`, injects rows into its table. Returns R's table as sent, its
+/// rows, its capacities and how often a step presized it.
 fn injected_walk(
+    start: u64,
     plan: &[(u64, Inject, u32)],
 ) -> (BTreeMap<EvpnRouteKey, String>, usize, [usize; 2], usize) {
     let routes = (0..WALK_ROWS)
@@ -480,6 +485,9 @@ fn injected_walk(
         .collect();
     let (mut manager, mut receivers) = released_rtc_walk(256, routes);
     let r = receivers[0].peer;
+    for _ in 0..start {
+        tick(&mut manager, &mut receivers);
+    }
     for at in 0..WALK_TICKS {
         for &(_, path, from) in plan.iter().filter(|(when, _, _)| *when == at) {
             inject(&mut manager, r, path, from);
@@ -490,29 +498,31 @@ fn injected_walk(
     assert!(!manager.owes(r, EVPN), "R settled");
     let (rows, capacities) = evpn_table(&manager, r);
     assert_eq!(receivers[0].wire.table.len(), rows, "R's table as sent");
-    let presizes = manager.adj_rib_out_commit_stats.walk_presizes;
+    let presizes = manager.adj_ribs_out[&r].walk_presizes;
     (receivers[0].wire.table.clone(), rows, capacities, presizes)
 }
 
 /// Every seed's walk, with rows injected from each non-cursor path at
 /// random points, ends with the same table as the control and capacities
-/// at or below its, and some seeds do presize. Red with the rate taken
-/// from the table's growth since the walk began: a restage while the
-/// sample is still short reads as one row a key.
+/// at or below its. Every plan logs new keys, so R makes no estimate when
+/// they land while its sample is short; the last seeds inject after R's
+/// table was presized. Red with the rate taken from the table's growth
+/// since the walk began: a restage while the sample is still short reads
+/// as one row a key. The last seeds are red when the estimate reserves
+/// 1,600 rows too many.
 #[test]
 fn rows_injected_outside_the_cursor_never_size_past_the_control() {
-    let mut seeds_presized = 0;
-    for seed in 0..12 {
+    for seed in 0..15 {
         let plan = schedule(seed);
+        let start = if seed < 12 { 0 } else { PRESIZED_TICK };
         let ((table, rows, head, presizes), (control_table, _, control, _)) =
-            with_control(|| injected_walk(&plan));
-        let case = format!("seed {seed} {plan:?}");
+            with_control(|| injected_walk(start, &plan));
+        let case = format!("seed {seed} from tick {start} {plan:?}");
         assert_eq!(table, control_table, "{case}: same table");
         assert_at_or_below_control(&head, &control, &case);
         assert_fitted(head[0], rows, &case);
-        seeds_presized += usize::from(presizes != 0);
+        assert_eq!(presizes != 0, start != 0, "{case}: {presizes} presizes");
     }
-    assert!(seeds_presized > 0, "no seed presized");
 }
 
 // ---- Acceptance in blocks after a release.

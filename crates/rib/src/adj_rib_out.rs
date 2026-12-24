@@ -781,6 +781,9 @@ pub struct AdjRibOut {
     /// O(1) host-key and local-provenance counts per family, maintained by
     /// the same writers that change `routes` and `local_export_sources`.
     unicast_key_counts: UnicastKeyCounts,
+    /// Cursor steps that sized this table for the rest of the walk.
+    #[cfg(test)]
+    pub(crate) walk_presizes: usize,
 }
 
 /// The VPN key-set changes after version `base` of this table, oldest first:
@@ -1005,6 +1008,8 @@ impl AdjRibOut {
             vpn_key_log: None,
             second_family: SecondFamilyCounts::default(),
             unicast_key_counts: UnicastKeyCounts::default(),
+            #[cfg(test)]
+            walk_presizes: 0,
         }
     }
 

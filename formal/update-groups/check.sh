@@ -25,7 +25,7 @@ run_tlc() {
     mkdir "$work/$1"
     sed "$2" "$model.cfg" >"$work/$1/UpdateGroups.cfg"
     cp "$model.tla" "$work/$1/"
-    (cd "$work/$1" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$1" -Xmx1g -XX:+UseParallelGC \
+    (cd "$work/$1" && timeout --foreground "${TLC_TIMEOUT:-300s}" java -Djava.io.tmpdir="$work/$1" -Xmx"${heap:-1g}" -XX:+UseParallelGC \
         -XX:ParallelGCThreads=2 -cp "$jar" tlc2.TLC -workers 4 -cleanup -config UpdateGroups.cfg UpdateGroups) >"$work/$1/log" 2>&1
 }
 # accept NAME CFG-EDIT [ACTION...] fails if an ACTION is never taken.
@@ -42,7 +42,7 @@ accept() {
 # TLC 1.7.4 returns 12 for an invariant and 13 for a property of steps.
 reject() {
     local status=0 want=12 said="Error: Invariant $2 is violated." log=$work/$1/log
-    if [[ $2 == WorkEnds ]]; then want=13 said="Error: Action property $2 is violated."; fi
+    if [[ $2 == WorkEnds || $2 == NothingBeforeRelease ]]; then want=13 said="Error: Action property $2 is violated."; fi
     run_tlc "$1" "/^INVARIANT\|^PROPERTY/{/ $2\$/!d};${4-};s/Dropped = {}/Dropped = {$3}/" || status=$?
     if [[ $status != "$want" ]] || ! grep -Fxq "$said" "$log"; then
         cat "$log"
@@ -56,6 +56,13 @@ events() { echo "s/Events = .*/Events = {$1}/"; }
 three='s/Clients = .*/Clients = {"a", "b", "c"}/;s/Start = .*/Start = {"a", "b", "c"}/'
 three+=";s/Lossy = .*/Lossy = FALSE/;$(events '"together", "clean"')"
 
+hold='s/Start = .*/Start = {"a"}/;s/Sources = .*/Sources = {}/;s/Plain = .*/Plain = {}/;s/Budget = .*/Budget = 4/'
+hold+=";s/Tagged = .*/Tagged = {\"p\", \"q\"}/;$(events '"hold", "sessions", "pages", "alone", "together"')"
+late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
+
+heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
+    MoveTogetherInHold MoveAlone GiveUp
+heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
 start accept three-clients "$three" MoveTogether Commit Refuse
@@ -72,9 +79,15 @@ start reject second-move HoldsItsView '"keep-earlier-base"' "$alone"
 start reject withdrawal-left-behind HoldsItsView '"solo-extras"' "$alone"
 start reject withdrawal-of-unsent WithdrawsWhatWasSent '"only-what-was-sent"' "$sessions"
 start reject no-marker OneEndOfRib '"empty-resync-marker"' "$sessions"
+start reject release-forgets-record HoldsItsView '"release-keeps-record"' "$hold"
+start reject held-to-unrecorded NothingBeforeRelease '"unrecorded-moves-alone"' "$hold"
+start reject held-to-full-record NothingBeforeRelease '"full-record-holds"' "$hold"
+start reject shared-move-forgets-record HoldsItsView '"record-in-use-moves-alone"' "$late;s/, \"clean\"//"
+start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alone"' "$late;s/, \"together\"//"
 
 # Made-up faults for the other rules.
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
+start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"
 start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"

@@ -51,8 +51,10 @@ the recipe is the config + runbook it enables:
 These run on every lab-relevant pull request (documentation-only, standalone
 fuzz-only, and release/package-only pull requests skip them) via
 [`.github/workflows/interop.yml`](../.github/workflows/interop.yml); each job
-id names its milestone, and some jobs run several receipts (`m85` also runs
-M93 and M95; `m26_m27_m28_m59_m91` runs five). Full procedures:
+id names its milestone, and several jobs run multiple receipts (`m85` also
+runs M93 and M95; `m26_m27_m28_m59_m91` runs five; the FRR bundles
+`m1_m13_m14_m15_m80`, `m25_m29_m34_m35_m57`, `m35b_m35c_m41_m45_m64`, and
+`m55_m114_m115_m116` run four or five). Full procedures:
 [`INTEROP.md`](interop.md).
 
 Peer stacks below describe the current CI configuration. The 2026-10-05

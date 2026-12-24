@@ -1,4 +1,4 @@
-reviewed: c7909adeeacaf054
+reviewed: 9a808e5089e0571c
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -17,3 +17,25 @@ crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_memb
 crates/rib/src/manager/initial_member_replay.rs RibManager::sweep_initial_member_page 2153b967d5d74722
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member 734d83ef5e472a34
 crates/rib/src/manager/initial_member_replay.rs RibManager::reconcile_grouped_resync d2fc296ffdfaf8a4
+crates/rib/src/manager/update_groups.rs RibManager::retain_selection_group_admission 8dd588d7f6fe79b6
+crates/rib/src/manager/update_groups.rs RibManager::retain_initial_group_admitted 3110e8314aea25d8
+crates/rib/src/manager/update_groups.rs RibManager::complete_initial_selection_replay 8edbe031e98ca559
+crates/rib/src/manager/update_groups/membership.rs RibManager::paced_shape 06cee1ace532b6c5
+crates/rib/src/manager/update_groups/membership.rs RibManager::held_beside_live_unicast e582f44a44afa24c
+crates/rib/src/manager/distribution/release_fanout.rs RibManager::admit_missing_release_rows 122faa7c5397c558
+crates/rib/src/manager/distribution/release_fanout.rs RibManager::lacks_initial_group_proof 126b011d3781097b
+crates/rib/src/manager/distribution/release_fanout.rs RibManager::recover_missing_initial_proof 716de189b4a780af
+crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_needs_old 805852eac18f169c
+crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_mask 42dc8dabe33ba719
+crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_exposed 0cf0855e5ef71d41
+crates/rib/src/manager/distribution/held_policy.rs RibManager::record_before_held_move b64775bece80fc73
+crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_held_withdrawals d19792e00b9b7b4b
+crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_policy_move b33ac075362fee00
+crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release e9b5bee590013f1c
+crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page 5995d1d574e09619
+crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope ce7622be0864de7e
+crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 47bd4c8a83096b52
+crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
+crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373
+crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer 8cbd65da43a0f370
