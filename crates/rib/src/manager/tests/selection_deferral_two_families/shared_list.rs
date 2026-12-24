@@ -402,6 +402,32 @@ fn the_shared_list_is_charged_once_and_goes_with_its_last_client() {
     rig.check("all clients left", &[V4]);
 }
 
+/// A client that the list or its bits have no room for keeps its own record.
+/// The others share the list, and neither limit is ever exceeded.
+#[test]
+fn a_list_without_room_leaves_each_client_its_own_record() {
+    let bytes = |rig: &Rig| rig.m.pending_group_admitted.bytes();
+    let full = bytes(&Rig::mid_release(ROWS, 3, &[V4]));
+    let release = |set: &dyn Fn(&mut AdmittedRecovery)| {
+        let mut rig = Rig::held(ROWS, 3, &[V4]);
+        let before = bytes(&rig);
+        set(&mut rig.m.pending_group_admitted);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.m.advance_unicast_release();
+        (rig, before)
+    };
+    // No list fits below the client limit. A smaller table still does.
+    let (mut rig, before) = release(&|records| records.set_test_peer_limit(ROWS as usize * 32));
+    assert_eq!((rig.lists(), bytes(&rig)), (0, before));
+    rig.check("client limit", &[V4]);
+    // The total has room for the list, but not for the bits of the third client.
+    let (mut rig, _) = release(&|records| records.set_test_daemon_limit(full - 1));
+    assert_eq!(rig.lists(), 1);
+    rig.check("total limit", &[V4]);
+    assert!(rig.m.pending_group_admitted.peak_bytes() < full);
+    assert_eq!(rig.repeats()[..2], [0, 0]);
+}
+
 /// A client joins the list of the family it gets, not of another one that
 /// is released before.
 #[test]
