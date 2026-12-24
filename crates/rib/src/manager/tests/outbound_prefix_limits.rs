@@ -1052,25 +1052,35 @@ fn staged_mixed_edit_only_recovers_the_peer_whose_capacity_opens() {
 }
 
 /// The removal of a deleted neighbor's limit can wait until a reload that adds
-/// the neighbor again has staged its limits. It removes the old limit only.
+/// the neighbor again has staged its limits, or has ended. It removes the old
+/// limit only.
 #[test]
-fn a_late_removal_leaves_the_limit_a_staged_reload_brings() {
-    for commit in [false, true] {
+fn a_late_removal_leaves_the_limit_a_reload_brings() {
+    for (commit, after_the_end) in [(false, false), (false, true), (true, false), (true, true)] {
         let (_tx, rx) = mpsc::channel(1);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
         let config = |cap| limit_config(&[(peer, Some(cap), None)], &[]);
-        install(&mut manager, 1, config(1));
-        prepare(&mut manager, 2, config(5)).unwrap();
-        stage(&mut manager, 2).unwrap();
-        manager.handle_update(RibUpdate::ForgetOutboundPrefixLimit {
+        let removal = RibUpdate::ForgetOutboundPrefixLimit {
+            txn: 2,
             owner: OutboundPrefixLimitOwner::Neighbor(peer.endpoint().unwrap()),
-        });
+        };
+        install(&mut manager, 1, config(1));
+        prepare(&mut manager, 3, config(5)).unwrap();
+        stage(&mut manager, 3).unwrap();
+        if after_the_end {
+            apply(&mut manager, 3, commit).unwrap();
+            manager.handle_update(removal);
+        } else {
+            manager.handle_update(removal);
+            let _client = register_peer(&mut manager, peer);
+            assert_eq!(ipv4_row(&manager, peer).limit, Some(5), "commit={commit}");
+            apply(&mut manager, 3, commit).unwrap();
+        }
         let _client = register_peer(&mut manager, peer);
-        assert_eq!(ipv4_row(&manager, peer).limit, Some(5), "commit={commit}");
-        apply(&mut manager, 2, commit).unwrap();
         let expected = commit.then_some(5);
-        assert_eq!(ipv4_row(&manager, peer).limit, expected, "commit={commit}");
+        let limit = ipv4_row(&manager, peer).limit;
+        assert_eq!(limit, expected, "{commit} {after_the_end}");
     }
 }
 

@@ -104,6 +104,32 @@ async fn limits(
     rows.iter().filter_map(|row| row.limit).collect()
 }
 
+async fn change_catalog(mgr: &mut PeerManager, mutation: OwnedCatalogMutation) {
+    let (reply, outcome) = oneshot::channel();
+    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+}
+
+fn delete_group() -> OwnedCatalogMutation {
+    OwnedCatalogMutation::DeletePeerGroup {
+        name: "edge".into(),
+    }
+}
+
+/// Fill the peer manager's RIB mailbox, which holds one update.
+fn fill_mailbox(mgr: &mut PeerManager) -> mpsc::Receiver<RibUpdate> {
+    let (rib_tx, rib_rx) = mpsc::channel(1);
+    let peer = PeerId::UNASSIGNED;
+    rib_tx.try_send(RibUpdate::ReleasePeer { peer }).unwrap();
+    mgr.rib_tx = rib_tx;
+    rib_rx
+}
+
 async fn delete_neighbor(mgr: &mut PeerManager, mutation: OwnedNeighborMutation) {
     let (reply, outcome) = oneshot::channel();
     let command = PeerManagerCommand::OwnedNeighborMutation { mutation, reply };
@@ -142,17 +168,7 @@ async fn a_deleted_interface_only_neighbor_added_again_has_no_outbound_limit() {
 async fn a_deleted_peer_group_added_again_has_no_outbound_limit() {
     let (mut mgr, rib) = started().await;
     assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [3]);
-    let (reply, outcome) = oneshot::channel();
-    let mutation = OwnedCatalogMutation::DeletePeerGroup {
-        name: "edge".into(),
-    };
-    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
-    let _ = Box::pin(mgr.dispatch_command(command)).await;
-    let outcome = outcome.await.unwrap();
-    assert!(
-        matches!(outcome, OwnedCatalogMutationOutcome::Success),
-        "{outcome:?}"
-    );
+    change_catalog(&mut mgr, delete_group()).await;
     assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [0; 0]);
     assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
 }
@@ -163,21 +179,8 @@ async fn a_deleted_peer_group_added_again_has_no_outbound_limit() {
 #[tokio::test]
 async fn a_session_does_not_start_before_the_removal_of_a_groups_limit() {
     let (mut mgr, _rib) = started().await;
-    let (rib_tx, mut rib_rx) = mpsc::channel(1);
-    let peer = PeerId::UNASSIGNED;
-    rib_tx.try_send(RibUpdate::ReleasePeer { peer }).unwrap();
-    mgr.rib_tx = rib_tx;
-    let (reply, outcome) = oneshot::channel();
-    let mutation = OwnedCatalogMutation::DeletePeerGroup {
-        name: "edge".into(),
-    };
-    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
-    let _ = Box::pin(mgr.dispatch_command(command)).await;
-    let outcome = outcome.await.unwrap();
-    assert!(
-        matches!(outcome, OwnedCatalogMutationOutcome::Success),
-        "{outcome:?}"
-    );
+    let mut rib_rx = fill_mailbox(&mut mgr);
+    change_catalog(&mut mgr, delete_group()).await;
 
     assert!(mgr.refuse_inbound_behind_deferred_cleanup(&key(NEIGHBOR), false));
     {
@@ -192,6 +195,65 @@ async fn a_session_does_not_start_before_the_removal_of_a_groups_limit() {
         Ok(RibUpdate::ForgetOutboundPrefixLimit { .. })
     ));
     assert!(!mgr.refuse_inbound_behind_deferred_cleanup(&key(NEIGHBOR), false));
+}
+
+/// The removal can still wait when a reload has added the group again with a
+/// maximum and committed its table. It leaves the new maximum alone.
+#[tokio::test]
+async fn a_removal_later_than_a_reload_keeps_the_groups_new_limit() {
+    let (mut mgr, rib) = started().await;
+    let mut rib_rx = fill_mailbox(&mut mgr);
+    change_catalog(&mut mgr, delete_group()).await;
+    let mut reloaded = load_test_config(CONFIG);
+    reloaded
+        .peer_groups
+        .get_mut("edge")
+        .unwrap()
+        .max_prefixes_out_ipv4_unicast = std::num::NonZeroU32::new(7);
+    crate::reload::apply_outbound_prefix_limits(&rib, &reloaded)
+        .await
+        .unwrap();
+
+    rib_rx.recv().await.unwrap();
+    assert!(mgr.deferred_rib.send_oldest().await);
+    let removal = rib_rx.recv().await.unwrap();
+    assert!(matches!(
+        removal,
+        RibUpdate::ForgetOutboundPrefixLimit { .. }
+    ));
+    rib.send(removal).await.unwrap();
+    assert_eq!(limits(&rib, MEMBER, None, Some("edge")).await, [7]);
+}
+
+/// The API adds peer groups and neighbors without a maximum, so adding and
+/// deleting them again and again behind a full RIB mailbox queues one removal
+/// for each maximum the configuration had.
+#[tokio::test]
+async fn adds_and_deletes_over_the_api_do_not_grow_the_queue() {
+    let (mut mgr, _rib) = started().await;
+    let _rib_rx = fill_mailbox(&mut mgr);
+    let port = mgr
+        .current_config
+        .neighbors
+        .interface_only_on("swp1")
+        .unwrap()
+        .clone();
+    for _ in 0..3 {
+        change_catalog(&mut mgr, delete_group()).await;
+        let mut config = mgr.current_config.clone();
+        config
+            .peer_groups
+            .insert("edge".into(), crate::config::PeerGroupConfig::default());
+        mgr.replace_current_config(config);
+        let mutation = OwnedNeighborMutation::DeleteInterfaceOnly("swp1".into());
+        delete_neighbor(&mut mgr, mutation).await;
+        let mut config = mgr.current_config.clone();
+        let mut port = port.clone();
+        port.max_prefixes_out_ipv6_unicast = None;
+        config.neighbors.set_interface_only("swp1", Some(port));
+        mgr.replace_current_config(config);
+        assert_eq!(mgr.deferred_rib.queue.len(), 2);
+    }
 }
 
 /// A replacement deletes the neighbor and adds it again, and its

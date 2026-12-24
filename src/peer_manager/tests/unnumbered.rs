@@ -4901,9 +4901,9 @@ async fn an_rpc_delete_ends_a_bound_interface_only_neighbor() {
 }
 
 /// Removing a bound interface-only neighbor behind a full RIB mailbox that
-/// does not drain does not wait for room: the removal of its outbound limit,
-/// its deletion, its interface's End-of-RIB grace retirement and its identity
-/// release are deferred, in that order, and reach the RIB once it drains.
+/// does not drain does not wait for room: its deletion, its interface's
+/// End-of-RIB grace retirement and its identity release are deferred, in
+/// that order, and reach the RIB once it drains.
 #[tokio::test]
 async fn removing_an_interface_only_neighbor_behind_a_full_rib_mailbox_does_not_wait() {
     use rustbgpd_api::peer_types::{OwnedNeighborMutation, OwnedNeighborMutationOutcome};
@@ -4938,7 +4938,6 @@ async fn removing_an_interface_only_neighbor_behind_a_full_rib_mailbox_does_not_
             let done = matches!(update, RibUpdate::ReleasePeer { peer } if peer == rib_peer);
             admitted.push(match update {
                 RibUpdate::PeerDeleted { peer, .. } if peer == rib_peer => "PeerDeleted",
-                RibUpdate::ForgetOutboundPrefixLimit { .. } => "ForgetOutboundPrefixLimit",
                 RibUpdate::RetireEorGraceInterface { .. } => "RetireEorGraceInterface",
                 RibUpdate::ReleasePeer { peer } if peer == rib_peer => "ReleasePeer",
                 RibUpdate::ReleasePeer { .. } => "filler",
@@ -4961,7 +4960,6 @@ async fn removing_an_interface_only_neighbor_behind_a_full_rib_mailbox_does_not_
             .unwrap(),
         [
             "filler",
-            "ForgetOutboundPrefixLimit",
             "PeerDeleted",
             "RetireEorGraceInterface",
             "ReleasePeer"

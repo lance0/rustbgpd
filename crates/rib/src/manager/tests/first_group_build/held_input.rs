@@ -402,7 +402,11 @@ async fn a_new_session_does_not_pass_the_removal_of_its_old_limit() {
         let (mut manager, primary, _outputs, _reply) = build_on(manager, primary, owner, 2);
         let deleted = crate::update::OutboundPrefixLimitOwner::Neighbor(client.endpoint().unwrap());
         let (up, _output) = up_as(owner, 50, Some(OLD_TAG));
-        for message in [RibUpdate::ForgetOutboundPrefixLimit { owner: deleted }, up] {
+        let removal = RibUpdate::ForgetOutboundPrefixLimit {
+            txn: 2,
+            owner: deleted,
+        };
+        for message in [removal, up] {
             primary.try_send(message).unwrap();
         }
         while manager.drain_ready_updates().await {}
