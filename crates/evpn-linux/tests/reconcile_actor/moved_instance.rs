@@ -529,8 +529,8 @@ async fn other_instance_changes_do_not_prolong_a_removal() {
     assert_eq!(unicast(&h.handle, 200) + flood(&h.handle, 200), 0);
 }
 
-/// A shared port can lose the mapping without losing its entries. A deleted
-/// fixed-VNI port takes them with it.
+/// A shared port can lose its mapping and a fixed port can leave its
+/// bridge. Both keep their entries.
 #[tokio::test(start_paused = true)]
 async fn row_of_a_lost_tunnel_mapping_is_not_left_silently() {
     check_lost_mapping(false).await;
@@ -588,16 +588,39 @@ fn mapping_harness(incomplete: bool, shared: bool) -> Harness {
         });
     }
     h.handle.set_links([("br100".into(), link)].into());
+    let mut device = managed_vxlan_link("vx100", 8, vec![], 100);
+    if shared {
+        device.collect_metadata = true;
+        device.vni = None;
+    }
+    h.handle.set_vxlans([("vx100".into(), device)].into());
     h.handle.set_link_dump_incomplete(incomplete);
     h.handle.set_probe(vni(100), InstanceProbe::Ready);
     h
 }
 
-/// The port leaves the bridge before the instance is deleted. The next
-/// complete list cannot tell us what happened to its remote MAC.
+/// An incomplete list or an unknown initial binding cannot prove deletion.
 #[tokio::test(start_paused = true)]
-async fn a_complete_dump_after_detach_preserves_the_last_port_kind() {
-    for (incomplete, shared) in [(false, false), (false, true), (true, true)] {
+async fn a_detached_port_keeps_its_mac_but_a_deleted_device_does_not() {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Change {
+        Detached,
+        Deleted,
+        PartialList,
+        DeletedAfterLostReply,
+    }
+    use Change::{Deleted, DeletedAfterLostReply, Detached, PartialList};
+    for (shared, incomplete, change) in [
+        (false, false, Detached),
+        (true, false, Detached),
+        (true, true, Detached),
+        (false, false, PartialList),
+        (false, false, Deleted),
+        (false, false, DeletedAfterLostReply),
+        (true, true, Deleted),
+    ] {
+        let deleted = change != Detached;
+        let partial = change == PartialList;
         let (capture, _guards) = capture_logs("message");
         let mut h = mapping_harness(incomplete, shared);
         let mut macs = RemoteMacTable::builder();
@@ -605,13 +628,35 @@ async fn a_complete_dump_after_detach_preserves_the_last_port_kind() {
             .unwrap();
         let macs = macs.build();
         let active = |generation| intent(generation, instances(&[(100, 10)]), macs.clone());
+        if change == DeletedAfterLostReply {
+            h.handle.inject_lost_reply(
+                DataplaneOp::AddRemoteFdb {
+                    vni: vni(100),
+                    mac: numbered_mac(0),
+                    vlan: Some(10),
+                    dst: ipa("10.0.0.2"),
+                },
+                true,
+            );
+        }
         h.intent_tx.send(active(1)).unwrap();
         wait_for_generation(&mut h, 1).await;
         assert_eq!(unicast(&h.handle, 100), 1);
         h.handle
             .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
-        h.handle.set_link_dump_incomplete(false);
-        h.handle.set_links(std::collections::BTreeMap::new());
+        h.handle.set_link_dump_incomplete(partial);
+        h.handle.set_links(BTreeMap::new());
+        let mut devices = h.handle.kernel_snapshot().vxlans;
+        if deleted {
+            devices.clear();
+            h.handle
+                .force_remove_fdb(vni(100), Some(10), numbered_mac(0));
+        } else {
+            let device = devices.get_mut("vx100").unwrap();
+            device.bridge = None;
+            device.master = None;
+        }
+        h.handle.set_vxlans(devices);
         h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
         h.handle.set_probe(
             vni(100),
@@ -621,17 +666,25 @@ async fn a_complete_dump_after_detach_preserves_the_last_port_kind() {
         );
         h.intent_tx.send(active(2)).unwrap();
         wait_for_generation(&mut h, 2).await;
+        assert!(!lost_write_warning(&capture), "{change:?}");
         let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
-        assert_eq!(unicast(&h.handle, 100), 1);
+        assert_eq!(unicast(&h.handle, 100), usize::from(!deleted));
         assert_eq!(
             warnings(&capture),
-            usize::from(shared),
-            "shared {shared}, incomplete {incomplete}"
+            usize::from(!deleted || partial || incomplete),
+            "shared {shared}, incomplete {incomplete}, deleted {deleted}, partial {partial}"
         );
         resume.send(()).unwrap();
         wait_for_generation(&mut h, 3).await;
         h.shutdown().await;
     }
+}
+
+fn lost_write_warning(capture: &Capture) -> bool {
+    capture.lines.lock().unwrap().iter().any(|(level, line)| {
+        *level == tracing::Level::WARN
+            && line.contains("unconfirmed FDB write lost its VXLAN mapping")
+    })
 }
 
 async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
@@ -699,20 +752,18 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
             .send(intent(2, instances(&[(100, 10)]), table()))
             .unwrap();
         wait_for_generation(&mut h, 2).await;
-        let lines = capture.lines.lock().unwrap();
-        let warned = lines.iter().any(|(level, line)| {
-            *level == tracing::Level::WARN
-                && line.contains("unconfirmed FDB write lost its VXLAN mapping")
-        });
-        assert_eq!(warned, shared, "incomplete {incomplete}, shared {shared}");
+        assert!(
+            lost_write_warning(&capture),
+            "incomplete {incomplete}, shared {shared}"
+        );
     }
     h.handle.set_link_dump_incomplete(false);
     // Inspect removal before the ordinary diff gets a second chance at flood rows.
     let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
     let case = format!("shared {shared}, {kind:?}, incomplete {incomplete}");
-    if shared && kind == Row::Flood {
+    if kind == Row::Flood {
         assert_eq!(flood(&h.handle, 100), 1, "{case}");
-    } else if shared {
+    } else {
         let kernel = h.handle.kernel_snapshot();
         let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
         if kind == Row::RepairedGroup {
@@ -721,7 +772,7 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
             assert_eq!(row.and_then(|r| r.dst), Some(ipa("10.0.0.2")), "{case}");
         }
     }
-    let expected = usize::from(shared && kind != Row::LostBeforeCheck);
+    let expected = usize::from(kind != Row::LostBeforeCheck);
     assert_eq!(warnings(&capture), expected, "{case}");
     resume.send(()).unwrap();
     wait_for_generation(&mut h, 3).await;
