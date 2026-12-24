@@ -1702,7 +1702,7 @@ impl RibManager {
         true
     }
 
-    /// A limit removal must not restart a forced walk partway through:
+    /// A raise or removal must not restart a forced walk partway through:
     /// it would send the earlier pages yet again.
     pub(super) fn resending_first_table(&self, peer: PeerId) -> bool {
         self.owing(peer).is_some_and(|owing| owing.resend_pages)

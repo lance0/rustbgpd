@@ -1309,10 +1309,11 @@ including routes the peer already has. An edit does not cancel pending recovery.
 Until the peer's send queue accepts that resend, its usage and advertised
 routes show what it was actually sent. You can set a maximum again meanwhile:
 it is checked against that usage, and the rest of the resend obeys it.
-If you set and remove a maximum during an Add-Path client's
+If you raise or remove a maximum during an Add-Path client's
 [paged initial table](rib-lifecycle.md#session-comes-up), the pages cover
-the removal. If the maximum withheld routes, the scan starts over without
-resending unchanged paths.
+the change. If the maximum withheld routes, the scan starts over without
+resending unchanged paths. After a raise, the peer still shows as blocking
+until the scan finishes without withholding routes.
 
 When you add or lower a maximum, rustbgpd checks every affected live peer
 (static or accepted dynamic) against its new maximum after peer-group inheritance.

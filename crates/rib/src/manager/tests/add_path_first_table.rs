@@ -4,6 +4,8 @@
 //! about 25 ms are spent. These tests set that budget to zero, so that a poll
 //! is one step.
 
+mod limit_changes;
+
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
@@ -627,9 +629,9 @@ impl Rig {
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
             peer: self.peer,
-            session_id: 1,
+            session_id: self.manager.outbound_session_ids[&self.peer],
         });
-        self.connect(9, limit);
+        self.connect(u64::MAX, limit);
         assert!(!self.open());
         let one_turn = held(&self.rows);
         let one_turn_denied = records(&self.manager, self.peer, &[]).denied;

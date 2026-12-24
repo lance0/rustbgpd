@@ -990,7 +990,7 @@ pub(super) fn apply(manager: &mut RibManager, txn: u64, activate: bool) -> Resul
     rx.try_recv().expect("apply replies synchronously")
 }
 
-fn stage(manager: &mut RibManager, txn: u64) -> Result<(), String> {
+pub(super) fn stage(manager: &mut RibManager, txn: u64) -> Result<(), String> {
     let (reply, mut rx) = tokio::sync::oneshot::channel();
     manager.handle_update(RibUpdate::StageOutboundPrefixLimits { txn, reply });
     rx.try_recv().unwrap()
