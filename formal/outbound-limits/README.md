@@ -77,6 +77,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `drop-count`: removing a limit forgets the client's own count at once, as shipped before the fix | `Exact`, `Checked` |
 | `early-resend`: the resend after a removal does not wait for a resync that is due | `Exact` |
 | `early-raise`: the resend after a raise does not wait for withdrawals that the client's own set does not count, as shipped before the fix | `NoGrowth` |
+| `early-end`: a paged resync ends the resend after a raise although the limit still withholds a prefix and has room | `Settled` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
 | `no-check`: every limit is accepted | `Within` |

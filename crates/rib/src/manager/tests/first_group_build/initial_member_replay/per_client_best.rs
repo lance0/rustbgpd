@@ -1004,12 +1004,19 @@ fn outbound_limit_transitions_mid_initial_replay() {
         Refused,
         Lowered,
         Raised,
+        RaisedAboveTable,
         Removed,
     }
     let peer = receiver(1);
     for shape in [PCB_RS, RS] {
         let full = reference(shape, &[]);
-        for edit in [Edit::Refused, Edit::Lowered, Edit::Raised, Edit::Removed] {
+        for edit in [
+            Edit::Refused,
+            Edit::Lowered,
+            Edit::Raised,
+            Edit::RaisedAboveTable,
+            Edit::Removed,
+        ] {
             let mut paced = Run::start(true, shape);
             // Behind the first page, before the lowest limit below.
             while paced.table.is_empty() {
@@ -1043,26 +1050,38 @@ fn outbound_limit_transitions_mid_initial_replay() {
                         "{shape:?} {edit:?}"
                     );
                 }
-                Edit::Raised | Edit::Removed => {
+                Edit::Raised | Edit::RaisedAboveTable | Edit::Removed => {
                     apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
                     while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
                         paced.turn();
                     }
                     assert!(paced.replaying(), "{shape:?} {edit:?}");
-                    let next = matches!(edit, Edit::Raised).then_some(1_800);
+                    let next = match edit {
+                        Edit::Raised => Some(1_800),
+                        Edit::RaisedAboveTable => Some(5_000),
+                        _ => None,
+                    };
                     apply_limit(&mut paced.manager, peer, 2, next).unwrap();
                     assert!(paced.manager.outbound_limit_recovery_pending());
                     assert!(!paced.manager.drain_outbound_limit_recovery());
                     assert_eq!(paced.markers, 0);
                     paced.churn(0, 0, 0);
+                    // An earlier page withheld routes that now fit, so the
+                    // recovery still has to send them.
+                    if matches!(edit, Edit::RaisedAboveTable) {
+                        assert!(paced.table.len() < full.len(), "{shape:?}");
+                        assert!(paced.manager.drain_outbound_limit_recovery());
+                        paced.read();
+                    }
                     // The pages sent what the raised or removed limit withheld.
                     assert!(!paced.manager.outbound_limit_recovery_pending());
                     let r = limit_row(&paced.manager, peer);
                     assert_eq!(paced.markers, 1, "{shape:?} {edit:?}");
                     if let Some(lim) = next {
+                        let held = full.len().min(lim as usize);
                         assert_eq!(
                             (paced.table.len(), r.usage, r.limit, r.blocking),
-                            (lim as usize, u64::from(lim), Some(lim), true)
+                            (held, held as u64, Some(lim), held < full.len())
                         );
                     } else {
                         assert_eq!((r.limit, r.blocking), (None, false));

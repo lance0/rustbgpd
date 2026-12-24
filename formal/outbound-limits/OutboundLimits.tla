@@ -72,7 +72,8 @@ Synced(p) ==
 \* withholds a prefix and has room keeps it (settle_limit_recovery).
 Settle(p) == IF p.cap = Max THEN Release(p)
              ELSE [p EXCEPT !.rebuilding = FALSE,
-                            !.due = @ /\ p.blocking /\ Cardinality(Admitted(p)) < p.cap]
+                            !.due = /\ @ /\ p.blocking /\ Omit # "early-end"
+                                    /\ Cardinality(Admitted(p)) < p.cap]
 
 \* The sender can miss a withdrawal only while the client is behind.
 Losses(p, t) == IF p.proof.known THEN p.proof.keys \ t
@@ -137,7 +138,7 @@ Page ==
                  Put([p EXCEPT !.todo = @ \ {k}, !.proof.keys = @ \ {k}])
 EndPages ==
     /\ c.paging /\ ~c.full /\ c.todo = {}
-    /\ Put(Synced(Settle(c)))
+    /\ Put(Settle(Synced(c)))
 
 \* drain_outbound_limit_recovery, send_route_refresh_response_with_readiness:
 \* resend the family. For a removed limit it waits for a resync, which sends the
