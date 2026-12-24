@@ -36,8 +36,8 @@ job shape stop-plain "$(lasts Live Ends)"
 job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
 for focus in local families stop-dataset stop-validation stop-paths-marked marked switch-marked \
-    stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths \
-    validation switch block block-plain block-set block-paths block-warning block-queue siblings siblings-marked received \
+    stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths stop-forgets \
+    validation switch block block-plain block-set block-paths block-warning block-return block-stop block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
     job shape "$focus"
 done
@@ -109,6 +109,9 @@ job fault forget-table stop-reads NoOrderStop
 job fault keep-dataset stop-dataset HoldEnds
 job fault no-room block-warning Exact
 job fault extra-awaited validation Bounded
+job fault dropped stop-forgets NoEarlyStop
+job fault still-reads stop-reads NoEarlyStop
+job fault short-end block-return EpisodeRight
 job fault capped-left stop-switch-paths NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
 job fault capped-switch stop-switch-paths NoOrderStop
@@ -122,6 +125,9 @@ job never renew stop-steady LiveTime Expires
 
 # Rules that no defect has broken yet.
 job fault extra-reject validation Bounded
+job fault late-edit block-return EpisodeRight
+job fault outlasts block EpisodeRight
+job fault path-edit block-stop LimitMet
 job fault partial marked Exact
 job fault replay-waiting marked NoneBack
 job fault no-restart marked RestartCurrent
