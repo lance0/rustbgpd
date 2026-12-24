@@ -486,7 +486,7 @@ fn a_rehash_mid_pass_leaves_a_late_joiner_no_missed_key() {
     }
     let mut seen = FastSet::default();
     for _ in 0..10_000 {
-        if loc.cohort_replay_lap_reached(1, late) && !loc.cohort_replay_repairs_pending(1) {
+        if loc.cohort_replay_lap_reached(1, late) && loc.cohort_replay_repairs(1) == 0 {
             break;
         }
         assert!(!loc.cohort_replay_overflowed(1));
@@ -549,7 +549,7 @@ fn a_rehash_of_the_shard_under_the_scan_rewinds_it_for_riders_that_pass_it_once(
         let route = &routes[grown];
         assert!(loc.recompute(route.prefix, [route].into_iter()));
         grown += 1;
-        while loc.cohort_replay_repairs_pending(1) {
+        while loc.cohort_replay_repairs(1) != 0 {
             take(&mut loc, false, 0..2);
         }
     }
@@ -558,7 +558,7 @@ fn a_rehash_of_the_shard_under_the_scan_rewinds_it_for_riders_that_pass_it_once(
 
     for (rider, end) in [first, late].into_iter().enumerate() {
         for _ in 0..10_000 {
-            if loc.cohort_replay_lap_reached(1, end) && !loc.cohort_replay_repairs_pending(1) {
+            if loc.cohort_replay_lap_reached(1, end) && loc.cohort_replay_repairs(1) == 0 {
                 break;
             }
             take(&mut loc, true, rider..2);
@@ -599,7 +599,7 @@ fn a_split_under_the_scan_rewinds_it_for_the_rider_that_started_the_pass() {
     }
     assert!(loc.routes.shards().len() > 1, "the table never split");
     for _ in 0..10_000 {
-        if loc.cohort_replay_lap_reached(1, end) && !loc.cohort_replay_repairs_pending(1) {
+        if loc.cohort_replay_lap_reached(1, end) && loc.cohort_replay_repairs(1) == 0 {
             break;
         }
         assert!(!loc.cohort_replay_overflowed(1));
