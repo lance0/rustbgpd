@@ -637,8 +637,7 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   arrive between any two turns do not hold the marker back.
   Changes that never pause could still fill every page with repairs. A member
   is owed a catch-up turn when its scan holds more than half of the longest
-  repair log, when eight pages of the shared log wait for it behind such a
-  scan, or when only repairs were left for four of its pages. At the next
+  repair log, or when only repairs were left for four of its pages. At the next
   boundary between route batches, the first member in the queue that is owed
   one sends up to eight pages in one turn, and End-of-RIB if nothing is
   left. The turn starts no page after 25 ms. If the member had only repairs

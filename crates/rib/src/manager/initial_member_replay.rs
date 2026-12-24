@@ -978,8 +978,8 @@ impl RibManager {
 
     /// Whether changes that do not pause hold `peer` back, and it may send in
     /// this turn. Its scan has more than half a log of repairs, which take
-    /// every page. Or a member of its cohort ran ahead for that reason. Or
-    /// nothing else is left, and repairs have taken their number of pages.
+    /// every page. Or nothing else is left, and repairs have taken their
+    /// number of pages.
     fn catch_up_owed(&self, peer: PeerId) -> bool {
         let Some(replay) = self.initial_member_replays.members.get(&peer) else {
             return false;
@@ -991,9 +991,8 @@ impl RibManager {
         {
             return false;
         }
-        let (_, repairs, log) = self.replay_scan_view(peer);
+        let (_, repairs, _) = self.replay_scan_view(peer);
         repairs > REGISTRATION_REPAIR_LIMIT / 2
-            || (repairs != 0 && log >= CATCH_UP_PAGES)
             || replay.repair_pages == REPAIR_PAGES_BEFORE_CATCH_UP
     }
 
