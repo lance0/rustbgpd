@@ -1738,3 +1738,57 @@ fn withdrawals_a_full_writer_missed_after_the_close_are_sent_when_it_reads() {
         }
     }
 }
+
+/// A page fills the last slot of a one-slot writer, so a route that changes
+/// every turn holds its End-of-RIB back while the change goes on. The
+/// session's writer of 4,096 slots cannot stay that full: each page waits
+/// until the previous one, and so all that was queued ahead of it, is taken.
+/// Here it has one free slot until the first page takes it, and its reader
+/// takes one message a turn.
+#[test]
+fn a_full_writer_drains_ahead_of_the_marker_under_steady_changes() {
+    const SLOTS: usize = 4096;
+    let (mut manager, _primary, _) = fixture(0);
+    let row = |n| input(prefixes(n)[0], SOURCE, 300, false);
+    let rows = (0..ROWS).map(row).collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut manager);
+    manager.initial_member_replays.min_routes = Some(1);
+    let mut founder = join_pcb(&mut manager, 9, 1, RS, 512);
+    settle(&mut manager);
+    let mut rx = join_pcb(&mut manager, 1, 1, RS, SLOTS);
+    let peer = receiver(1);
+    assert!(manager.is_initial_member_replay(peer));
+    let writer = manager.outbound_peers[&peer].clone();
+    let hot = prefixes(0)[0];
+    let (mut paged, mut taken) = (false, 0);
+    for turn in 0..u32::try_from(3 * SLOTS).unwrap() {
+        Change {
+            source: 0,
+            prefix: hot,
+            pref: Some(400 + turn),
+            suppress: false,
+        }
+        .apply(&mut manager);
+        while !paged && writer.capacity() > 1 {
+            writer.try_send(OutboundRouteUpdate::default()).unwrap();
+        }
+        let free = writer.capacity();
+        manager.wake_initial_member_replay();
+        manager.advance_pending_initial_registration();
+        if writer.capacity() < free {
+            assert!(!paged || free == SLOTS, "a page behind {free} free slots");
+            paged = true;
+        }
+        while founder.try_recv().is_ok() {}
+        if let Ok(update) = rx.try_recv() {
+            taken += 1;
+            if !update.end_of_rib.is_empty() {
+                assert!(paged, "End-of-RIB ahead of the first page");
+                assert!(!manager.is_initial_member_replay(peer));
+                return;
+            }
+        }
+    }
+    panic!("no End-of-RIB in {taken} messages");
+}

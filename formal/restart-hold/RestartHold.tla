@@ -8,13 +8,15 @@ Moving == IF Focus = "both" THEN Keys ELSE {Focus}
 Empty == [k \in Keys |-> "absent"]
 IsLocal(x) == x \in {"red", "blue"}
 Locals(table) == {k \in Keys : IsLocal(table[k])}
-Held(r) == r.phase = "hold" \/ r.grace
+\* In "hold" selection and the marker wait, in "resumed" the marker alone.
+Held(r) == r.phase \in {"hold", "resumed"} \/ r.grace
 MayHold(r) == r.phase # "released" \/ r.grace
 \* The source still has the rule and no injection displaced it.
 Offered(r) == "flow" \in r.learned /\ ~IsLocal(r.local["flow"])
 
-\* One startup waiter for both families. SelectionDeferral::classify_session
-\* arms the gate only when it registers. Other peers can already be up.
+\* One gate for both families. SelectionDeferral::classify_session arms it when
+\* the first startup source registers. Other peers can already be up. Which
+\* sources owe a table is not modeled here: see ../eor-wait/EorWait.tla.
 \* `spare` is a live injection of the other family, checked at every drain.
 Start(g) == [phase |-> "waiting", grace |-> g,
              local |-> [k \in Keys |-> IF k \in Moving THEN "absent" ELSE "red"],
@@ -166,19 +168,23 @@ Retry == /\ slow.full
          /\ slow' = [full |-> FALSE, view |-> Serve(rib)]
          /\ UNCHANGED <<rib, helper>>
 
-\* classify_session, recompute_released_selection_family (last waiter or
-\* timeout), expire_eor_grace. Release and grace expiry can come in either order.
-Arm == /\ rib.phase = "waiting"
+\* classify_session, evaluate_family, recompute_released_selection_family
+\* (last waiter or timeout), expire_eor_grace. Release and grace expiry can
+\* come in either order. When only collision survivors still refresh, selection
+\* resumes. Another startup source that owes its table then stops it again.
+Arm == /\ rib.phase \in {"waiting", "resumed"}
        /\ Publish([rib EXCEPT !.phase = "hold",
-                     !.frozen = "unicast" \in rib.learned \ Locals(rib.local)])
-Release == /\ rib.phase # "released"
-           /\ Publish([rib EXCEPT !.phase = "released", !.frozen = FALSE,
+                     !.frozen = "unicast" \in rib.learned \ Locals(rib.local),
+                     !.selectedFlow = @ /\ (Omit # "again" \/ rib.phase = "waiting")])
+Select(phase) == Publish([rib EXCEPT !.phase = phase, !.frozen = FALSE,
                      !.selectedFlow = "flow" \in rib.learned /\ ~IsLocal(rib.local["flow"])])
+Resume == rib.phase = "hold" /\ Select("resumed")
+Release == rib.phase # "released" /\ Select("released")
 GraceEnds == rib.grace /\ Publish([rib EXCEPT !.grace = FALSE])
 Next == \/ \E k \in Moving : Inject(k) \/ Delete(k) \/ Learn(k) \/ SendAgain(k)
         \/ Expire
         \/ Block \/ Retry \/ Drain \/ Return \/ Drop(TRUE) \/ Drop(FALSE)
-        \/ Arm \/ Release \/ GraceEnds
+        \/ Arm \/ Resume \/ Release \/ GraceEnds
 
 \* Independent expectations from current inputs and the receiver's own
 \* table. A candidate excuses only a stale helper row, never a refused

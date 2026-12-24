@@ -560,9 +560,11 @@ impl PeerManager {
             .collect();
         for neighbor in &candidate.neighbors {
             if fresh_targets.contains(&(neighbor.address.as_str(), neighbor.interface.as_deref())) {
-                candidate.resolve_neighbor(neighbor).map_err(|error| {
-                    RuntimeConfigTransactionPlanError::InvalidCandidate(error.to_string())
-                })?;
+                candidate
+                    .resolve_transaction_neighbor(neighbor, restore)
+                    .map_err(|error| {
+                        RuntimeConfigTransactionPlanError::InvalidCandidate(error.to_string())
+                    })?;
             }
         }
         let update_group_impact = self

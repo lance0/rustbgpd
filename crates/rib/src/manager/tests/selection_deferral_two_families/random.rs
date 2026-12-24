@@ -1,0 +1,1417 @@
+//! Random startup holds on two families, through the real actor one poll at
+//! a time. Neighbors are route sources, waiters and clients at once. They
+//! come, go, resend, change their families and policies, and the two holds
+//! start, stop, start again and end in any order.
+//!
+//! A model of each family's hold says when its routes and its End-of-RIB may
+//! go out. The expected tables come from a new manager without a hold that is
+//! given only the final state.
+
+use std::collections::BTreeMap;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+
+use super::super::outbound_prefix_limits::limit_config;
+use super::super::update_groups::community_chain;
+use super::*;
+use crate::loc_rib::TEST_PAGE_ROWS;
+use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use rustbgpd_policy::PolicyChain;
+
+type Family = (Afi, Safi);
+type Table = BTreeMap<Prefix, Vec<String>>;
+type Input = BTreeMap<u8, BTreeMap<(Prefix, u32), Route>>;
+
+/// Neighbors 1 to 6 are clients too; 7 and 8 only send.
+const CLIENTS: u8 = 6;
+const PEERS: u8 = 8;
+const LOCAL: u8 = 0;
+const KEYS: usize = 14 * 16;
+const BOTH: [Family; 2] = [V4, V6];
+
+fn address(n: u8) -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, n)
+}
+
+fn id(n: u8) -> PeerId {
+    if n == LOCAL {
+        PeerId::LOCAL
+    } else {
+        peer_v4(address(n))
+    }
+}
+
+/// The families a neighbor is awaited for.
+fn roster(n: u8) -> &'static [Family] {
+    match n {
+        1 | 4 | 7 | 8 => &BOTH,
+        2 => &BOTH[..1],
+        3 => &BOTH[1..],
+        _ => &[],
+    }
+}
+
+fn slot_of(prefix: &Prefix) -> usize {
+    usize::from(matches!(prefix, Prefix::V6(_)))
+}
+
+fn slot(family: Family) -> usize {
+    usize::from(family == V6)
+}
+
+/// Nested, sibling and host prefixes of both families.
+fn key(index: usize) -> Prefix {
+    let (block, at) = (u8::try_from(index / 16).unwrap(), index % 16);
+    let v4 = |c, d, len| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, block, c, d), len));
+    let v6 = |s: u16, l: u16, len| {
+        Prefix::V6(Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, block.into(), s, 0, 0, 0, l),
+            len,
+        ))
+    };
+    match at {
+        0 => v4(0, 0, 16),
+        1 => v4(0, 0, 20),
+        2 => v4(0, 0, 24),
+        3 => v4(0, 0, 32),
+        4 => v4(1, 0, 24),
+        5 => v4(1, 1, 32),
+        6 => v4(128, 0, 17),
+        7 => v4(255, 255, 32),
+        8 => v6(0, 0, 48),
+        9 => v6(0, 0, 56),
+        10 => v6(0, 0, 64),
+        11 => v6(0, 0, 128),
+        12 => v6(1, 0, 64),
+        13 => v6(1, 1, 128),
+        14 => v6(0x8000, 0, 49),
+        _ => v6(0xffff, 1, 128),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wait {
+    EndOfRib,
+    Refresh,
+    Done,
+}
+
+/// The hold of one family, as the messages sent so far leave it.
+#[derive(Default)]
+struct Hold {
+    armed: bool,
+    staged: bool,
+    released: bool,
+    waiters: BTreeMap<u8, Wait>,
+    /// When the release was asked for, in steps.
+    since: u64,
+}
+
+impl Hold {
+    fn settle(&mut self, clock: u64) {
+        let waits = |wait| self.waiters.values().any(|state| *state == wait);
+        if !self.armed || self.released || waits(Wait::EndOfRib) {
+            return;
+        }
+        if waits(Wait::Refresh) {
+            self.staged = true;
+        } else {
+            self.released = true;
+            self.since = clock;
+        }
+    }
+
+    fn holds_marker(&self) -> bool {
+        self.armed && !self.released
+    }
+
+    fn holds_rows(&self) -> bool {
+        self.holds_marker() && !self.staged
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Plain,
+    AddPath,
+    PerClientBest,
+    Reflected,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about one test client"
+)]
+struct Client {
+    n: u8,
+    session: u64,
+    rx: mpsc::Receiver<OutboundRouteUpdate>,
+    families: Vec<Family>,
+    rows: BTreeMap<(Prefix, u32), String>,
+    ends: Vec<Family>,
+    policy: Option<PolicyChain>,
+    parked: bool,
+    was_parked: bool,
+    joined: u64,
+    /// Its policy or limits changed: no exact table is known at End-of-RIB.
+    changed: bool,
+    /// Nothing sent before the hold can still arrive.
+    quiet_rows: [bool; 2],
+    quiet_marker: [bool; 2],
+    /// A reload moved it while a family was held: rows of that family that
+    /// came all the same.
+    reloaded_in_hold: bool,
+    /// Its End-of-RIB waited for the release. A hold that starts and ends at
+    /// once does not make a marker already on its way wait.
+    waited: [bool; 2],
+    early: usize,
+    /// Refreshes it asked for and may still be answered.
+    asked: [usize; 2],
+    messages: usize,
+    received: usize,
+}
+
+impl Client {
+    fn new(
+        n: u8,
+        session: u64,
+        rx: mpsc::Receiver<OutboundRouteUpdate>,
+        families: &[Family],
+    ) -> Self {
+        Self {
+            n,
+            session,
+            rx,
+            families: families.to_vec(),
+            rows: BTreeMap::new(),
+            ends: Vec::new(),
+            policy: None,
+            parked: false,
+            was_parked: false,
+            joined: 0,
+            changed: false,
+            quiet_rows: [false; 2],
+            quiet_marker: [false; 2],
+            reloaded_in_hold: false,
+            waited: [false; 2],
+            early: 0,
+            asked: [0; 2],
+            messages: 0,
+            received: 0,
+        }
+    }
+
+    /// Known gap: a client that joins a group first seen inside a hold has no
+    /// record of sent rows, so a reload that moves it into an older table sends
+    /// that table before the release. The test only counts these rows.
+    fn may_be_early(&self, prefix: Prefix) -> bool {
+        self.reloaded_in_hold && !self.ends.contains(&BOTH[slot_of(&prefix)])
+    }
+
+    fn table(&self) -> Table {
+        let mut table = Table::new();
+        for ((prefix, _), row) in &self.rows {
+            table.entry(*prefix).or_default().push(row.clone());
+        }
+        for rows in table.values_mut() {
+            rows.sort();
+        }
+        table
+    }
+
+    /// The families whose marker came with this read.
+    fn read(&mut self, context: &str) -> Vec<Family> {
+        let mut ends = Vec::new();
+        while let Ok(update) = self.rx.try_recv() {
+            self.messages += 1;
+            if setting("HOLD_TRACE", 0) != 0 && context != "reference" {
+                let announced: Vec<_> = update.announce.iter().map(|row| row.prefix).collect();
+                eprintln!(
+                    "   to {}: {announced:?} withdraw {} ends {:?}",
+                    self.n,
+                    update.unicast_withdrawals().count(),
+                    update.end_of_rib
+                );
+            }
+            for key in update.unicast_withdrawals() {
+                self.rows.remove(key);
+            }
+            for row in update.announce.iter() {
+                if update.announce_source_exclusion == Some(row.peer) {
+                    continue;
+                }
+                assert_ne!(row.peer, id(self.n), "{context}: own route came back");
+                let early = self.quiet_rows[slot_of(&row.prefix)] && row.peer != PeerId::LOCAL;
+                if early && self.may_be_early(row.prefix) {
+                    self.early += 1;
+                }
+                assert!(
+                    !early || self.may_be_early(row.prefix),
+                    "{context}: client {} got {:?} while its family is held",
+                    self.n,
+                    row.prefix
+                );
+                self.received += 1;
+                self.rows.insert(
+                    (row.prefix, row.path_id),
+                    format!(
+                        "{} {} {:?}",
+                        row.peer,
+                        row.next_hop,
+                        row.attributes.to_vec()
+                    ),
+                );
+            }
+            for end in &update.end_of_rib {
+                assert!(
+                    !self.quiet_marker[slot(*end)],
+                    "{context}: client {} got End-of-RIB {end:?} in the hold",
+                    self.n
+                );
+                // The answer to a refresh request ends with a marker too.
+                if self.ends.contains(end) && self.asked[slot(*end)] > 0 {
+                    self.asked[slot(*end)] -= 1;
+                    continue;
+                }
+                assert!(
+                    !self.ends.contains(end) && self.families.contains(end),
+                    "{context}: client {}: stray End-of-RIB {end:?}",
+                    self.n
+                );
+                self.ends.push(*end);
+                ends.push(*end);
+            }
+        }
+        ends
+    }
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each option of a history is on or off"
+)]
+#[derive(Clone, Copy, Debug)]
+struct Shape {
+    kinds: [Kind; 3],
+    reflector: bool,
+    local: bool,
+    limits: bool,
+    failback: bool,
+    source_wait: bool,
+    threshold: usize,
+    build: usize,
+    page: usize,
+}
+
+impl Shape {
+    fn kind(&self, n: u8) -> Kind {
+        self.kinds[usize::from(n % 3)]
+    }
+}
+
+struct Flag(AtomicBool);
+
+impl Wake for Flag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+struct World {
+    actor: Pin<Box<dyn Future<Output = RibManager>>>,
+    tx: mpsc::Sender<RibUpdate>,
+    metrics: BgpMetrics,
+    shape: Shape,
+    clients: Vec<Client>,
+    /// The sessions of the neighbors that only send.
+    senders: BTreeMap<u8, u64>,
+    input: Input,
+    holds: [Hold; 2],
+    deleted: BTreeSet<u8>,
+    /// When each key last changed, in steps.
+    touched: BTreeMap<Prefix, u64>,
+    clock: u64,
+    sessions: u64,
+    txn: u64,
+    limits: BTreeMap<u8, [Option<u32>; 2]>,
+    started: tokio::time::Instant,
+    expired: bool,
+    /// Keys a neighbor's open refresh can still remove, by family.
+    refreshing: BTreeMap<(u8, usize), Vec<Prefix>>,
+    rng: u64,
+    context: String,
+    seen: Seen,
+    trace: bool,
+}
+
+impl Drop for World {
+    /// Name the history when a check inside the manager fails.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("failed in {}, step {}", self.context, self.clock);
+        }
+    }
+}
+
+/// What the histories covered.
+#[derive(Debug, Default)]
+struct Seen {
+    ends: usize,
+    stable_rows: usize,
+    joins_beside_a_hold: usize,
+    restarted_holds: usize,
+    expired: usize,
+    reloads: usize,
+    limits: usize,
+    tables: usize,
+    rows: usize,
+    received: usize,
+    early: usize,
+}
+
+fn routes(n: u8, session: u64, announced: Vec<Route>, withdrawn: Vec<(Prefix, u32)>) -> RibUpdate {
+    let mut message = update(address(n), announced);
+    let RibUpdate::RoutesReceived {
+        session_id,
+        withdrawn: gone,
+        ..
+    } = &mut message
+    else {
+        unreachable!()
+    };
+    *session_id = session;
+    *gone = withdrawn;
+    message
+}
+
+fn registration(
+    n: u8,
+    session_id: u64,
+    out: mpsc::Sender<OutboundRouteUpdate>,
+    shape: Shape,
+    families: &[Family],
+    policy: Option<PolicyChain>,
+    helper: bool,
+) -> [RibUpdate; 2] {
+    let context = RibUpdate::SetPeerGracefulRestartContext {
+        peer: id(n),
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: helper,
+        peer_restart_time: 120,
+        peer_gr_families: families.to_vec(),
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    };
+    let mut up = registration_with_sender(id(n), session_id, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        peer_router_id,
+        sendable_families,
+        export_policy,
+        is_ebgp,
+        route_reflector_client,
+        orr_vantage,
+        per_client_best,
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = 64_600 + u32::from(n);
+    *peer_router_id = address(n);
+    *sendable_families = families.to_vec();
+    *export_policy = policy;
+    if shape.reflector {
+        *is_ebgp = false;
+        *route_reflector_client = true;
+        *peer_asn = 65_000;
+    }
+    match shape.kind(n) {
+        Kind::Plain => {}
+        Kind::AddPath => {
+            *add_path_send_families = families.iter().map(|&family| (family, 2)).collect();
+        }
+        Kind::PerClientBest => *per_client_best = !shape.reflector,
+        Kind::Reflected => {
+            let vantage = IpAddr::V4(Ipv4Addr::new(198, 51, 100, n));
+            *orr_vantage = shape.reflector.then_some(vantage);
+        }
+    }
+    [context, up]
+}
+
+fn new_manager(rx: mpsc::Receiver<RibUpdate>, shape: Shape) -> RibManager {
+    let cluster = shape.reflector.then_some(Ipv4Addr::new(192, 0, 2, 250));
+    RibManager::new(rx, dummy_query_rx(), None, cluster, BgpMetrics::new())
+}
+
+fn inject(route: Route) -> RibUpdate {
+    let (reply, _) = oneshot::channel();
+    RibUpdate::InjectRoute { route, reply }
+}
+
+type Wanted = (u8, Vec<Family>, Option<PolicyChain>);
+
+/// The tables of `clients` in a new manager that never held anything.
+fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
+    let page = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = new_manager(rx, shape);
+    manager.first_group_build_min_routes = usize::MAX;
+    manager.initial_dump_defer_min_routes = usize::MAX;
+    let mut out = Vec::new();
+    for (n, families, policy) in clients {
+        let (tx, rx) = mpsc::channel(1 << 12);
+        for message in registration(*n, 1, tx, shape, families, policy.clone(), false) {
+            manager.handle_update(message);
+        }
+        out.push(Client::new(*n, 1, rx, families));
+    }
+    for (&n, rows) in input {
+        if n == LOCAL {
+            for row in rows.values() {
+                manager.handle_update(inject(row.clone()));
+            }
+            continue;
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        if !clients.iter().any(|client| client.0 == n) {
+            let (tx, _rx) = mpsc::channel(1);
+            for message in registration(n, 1, tx, shape, &[], None, false) {
+                manager.handle_update(message);
+            }
+        }
+        let rows: Vec<_> = rows.values().cloned().collect();
+        for chunk in rows.chunks(64) {
+            manager.handle_update(routes(n, 1, chunk.to_vec(), vec![]));
+            drain_route_chunks(&mut manager);
+        }
+    }
+    TEST_PAGE_ROWS.set(page);
+    out.into_iter()
+        .map(|mut client| {
+            client.read("reference");
+            client.table()
+        })
+        .collect()
+}
+
+impl World {
+    /// `record_limit` caps one client's record of sent routes, in bytes.
+    fn new(seed: u64, record_limit: Option<usize>) -> Self {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
+        let mut pick = |bound: usize| {
+            rng = rng
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(rng >> 33).unwrap() % bound
+        };
+        let kinds = [
+            Kind::Plain,
+            Kind::Plain,
+            Kind::Plain,
+            Kind::AddPath,
+            Kind::PerClientBest,
+            Kind::Reflected,
+        ];
+        let shape = Shape {
+            kinds: [Kind::Plain, kinds[pick(6)], kinds[pick(6)]],
+            reflector: pick(4) == 0,
+            local: pick(4) == 0,
+            limits: pick(4) == 0,
+            failback: pick(2) == 0,
+            source_wait: pick(3) == 0,
+            threshold: [1, 1, 40][pick(3)],
+            build: [1, 1, 60, usize::MAX][pick(4)],
+            page: 2 + pick(16),
+        };
+        let (tx, rx) = mpsc::channel(8);
+        let waiters: Vec<_> = (1..=PEERS)
+            .filter(|n| !roster(*n).is_empty())
+            .map(|n| SelectionDeferralWaiterConfig {
+                peer: id(n).into(),
+                families: roster(n).to_vec(),
+            })
+            .collect();
+        let limit = Duration::from_mins(2);
+        let mut manager = new_manager(rx, shape).with_selection_deferral(SelectionDeferralConfig {
+            timeout: limit,
+            waiters: waiters.clone(),
+        });
+        if shape.source_wait {
+            let start = tokio::time::Instant::now();
+            manager = manager.with_eor_source_wait(waiters, start, start + limit);
+        }
+        manager.initial_dump_defer_min_routes = 0;
+        manager.first_group_build_min_routes = shape.build;
+        manager.initial_member_replays.min_routes = Some(shape.threshold);
+        TEST_PAGE_ROWS.set(shape.page);
+        if let Some(bytes) = record_limit {
+            manager.pending_group_admitted.set_test_peer_limit(bytes);
+        }
+        let metrics = manager.metrics.clone();
+        Self {
+            actor: Box::pin(manager.run_actor()),
+            tx,
+            metrics,
+            shape,
+            clients: Vec::new(),
+            senders: BTreeMap::new(),
+            input: Input::new(),
+            holds: Default::default(),
+            deleted: BTreeSet::new(),
+            touched: BTreeMap::new(),
+            clock: 1,
+            sessions: 0,
+            txn: 0,
+            limits: BTreeMap::new(),
+            started: tokio::time::Instant::now(),
+            expired: false,
+            refreshing: BTreeMap::new(),
+            rng,
+            context: format!("seed={seed} {shape:?}"),
+            seen: Seen::default(),
+            trace: setting("HOLD_TRACE", 0) != 0,
+        }
+    }
+
+    fn next(&mut self, bound: usize) -> usize {
+        self.rng = self
+            .rng
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(self.rng >> 33).unwrap() % bound
+    }
+
+    fn log(&self, what: impl FnOnce() -> String) {
+        if self.trace {
+            eprintln!("{} {}", self.clock, what());
+        }
+    }
+
+    async fn send(&mut self, message: RibUpdate) {
+        let mut message = Some(message);
+        for _ in 0..100_000 {
+            match self.tx.try_send(message.take().unwrap()) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(back)) => message = Some(back),
+                Err(error) => panic!("{}: {error}", self.context),
+            }
+            self.poll().await;
+        }
+        panic!("{}: the actor stopped reading", self.context);
+    }
+
+    /// One actor poll, then every client that reads does.
+    async fn poll(&mut self) {
+        let flag = Arc::new(Flag(AtomicBool::new(false)));
+        let waker = Waker::from(Arc::clone(&flag));
+        let actor = &mut self.actor;
+        let ended = poll_fn(|_| {
+            let mut context = Context::from_waker(&waker);
+            Poll::Ready(actor.as_mut().poll(&mut context).is_ready())
+        })
+        .await;
+        assert!(!ended, "{}: the actor ended", self.context);
+        tokio::task::yield_now().await;
+        let idle = !flag.0.load(Ordering::Relaxed);
+        self.read();
+        if idle && self.tx.capacity() == self.tx.max_capacity() {
+            for client in self.clients.iter_mut().filter(|client| !client.parked) {
+                for (slot, hold) in self.holds.iter().enumerate() {
+                    client.quiet_rows[slot] |= hold.holds_rows();
+                    client.quiet_marker[slot] |= hold.holds_marker();
+                    client.waited[slot] |= hold.holds_marker();
+                }
+            }
+        }
+    }
+
+    /// Call before the message that can end a hold is sent.
+    fn settle_holds(&mut self) {
+        for (slot, hold) in self.holds.iter_mut().enumerate() {
+            hold.settle(self.clock);
+            for client in &mut self.clients {
+                client.quiet_rows[slot] &= hold.holds_rows();
+                client.quiet_marker[slot] &= hold.holds_marker();
+            }
+        }
+        self.log(|| {
+            let holds = self.holds.iter();
+            let holds: Vec<_> = holds
+                .map(|hold| (hold.armed, hold.staged, hold.released, &hold.waiters))
+                .collect();
+            format!("holds {holds:?}")
+        });
+    }
+
+    fn session_up(&mut self, n: u8, families: &[Family], failback: bool) {
+        if self.deleted.contains(&n) {
+            return;
+        }
+        for &family in roster(n) {
+            let hold = &mut self.holds[slot(family)];
+            if hold.released {
+                continue;
+            }
+            let wait = if !families.contains(&family) {
+                Wait::Done
+            } else if failback {
+                Wait::Refresh
+            } else {
+                Wait::EndOfRib
+            };
+            hold.armed = true;
+            if wait == Wait::EndOfRib && std::mem::take(&mut hold.staged) {
+                self.seen.restarted_holds += 1;
+            }
+            hold.waiters.insert(n, wait);
+        }
+    }
+
+    fn read(&mut self) {
+        for at in 0..self.clients.len() {
+            if self.clients[at].parked {
+                continue;
+            }
+            let ends = self.clients[at].read(&self.context);
+            let client = &self.clients[at];
+            if ends.is_empty() || client.changed {
+                continue;
+            }
+            // A key that nothing changed since the client joined, or since its
+            // family's release was asked for, must be right at the marker.
+            let expected = reference(
+                &self.input,
+                self.shape,
+                &[(client.n, client.families.clone(), client.policy.clone())],
+            )
+            .remove(0);
+            let got = client.table();
+            let stable = |prefix: &&Prefix| {
+                let hold = &self.holds[slot_of(prefix)];
+                let since = if client.was_parked || !client.waited[slot_of(prefix)] {
+                    client.joined
+                } else {
+                    client.joined.max(hold.since)
+                };
+                let refreshing = self.refreshing.keys().any(|key| key.1 == slot_of(prefix));
+                ends.iter().any(|end| slot(*end) == slot_of(prefix))
+                    && !hold.holds_rows()
+                    && !refreshing
+                    && self.touched.get(prefix).is_none_or(|at| *at < since)
+            };
+            for prefix in expected.keys().chain(got.keys()).filter(stable) {
+                assert_eq!(
+                    got.get(prefix),
+                    expected.get(prefix),
+                    "{}: client {} at End-of-RIB {ends:?}, {prefix:?}, step {}",
+                    self.context,
+                    client.n,
+                    self.clock
+                );
+                self.seen.stable_rows += 1;
+            }
+            self.seen.ends += 1;
+        }
+    }
+
+    fn session(&self, n: u8) -> Option<u64> {
+        let client = self.clients.iter().find(|client| client.n == n);
+        client
+            .map(|client| client.session)
+            .or_else(|| self.senders.get(&n).copied())
+    }
+
+    fn row(&mut self, n: u8, prefix: Prefix) -> Route {
+        let mut row = match prefix {
+            Prefix::V4(prefix) => make_route(prefix, address(n)),
+            Prefix::V6(prefix) => make_v6_route(prefix, address(n).to_ipv6_mapped()),
+        };
+        set_peer(&mut row, id(n));
+        let pref = 50 + 10 * u32::try_from(self.next(12)).unwrap();
+        let tag = 0x0001_0000 + u32::try_from(self.next(4)).unwrap();
+        row.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(pref),
+            PathAttribute::Communities(vec![tag]),
+        ]);
+        if n == LOCAL {
+            row.origin_type = crate::route::RouteOrigin::Local;
+        } else {
+            row.path_id = u32::try_from(self.next(2)).unwrap();
+        }
+        row
+    }
+
+    async fn announce(&mut self, n: u8, count: usize) {
+        let Some(session) = self.session(n) else {
+            return;
+        };
+        let families = self
+            .clients
+            .iter()
+            .find(|client| client.n == n)
+            .map_or(BOTH.to_vec(), |client| client.families.clone());
+        self.clock += 1;
+        let mut announced: Vec<Route> = Vec::new();
+        for _ in 0..count {
+            let prefix = key(self.next(KEYS));
+            let row = self.row(n, prefix);
+            let known = |other: &Route| (other.prefix, other.path_id) == (prefix, row.path_id);
+            if announced.iter().any(known) || !families.contains(&BOTH[slot_of(&prefix)]) {
+                continue;
+            }
+            self.touched.insert(prefix, self.clock);
+            self.input
+                .entry(n)
+                .or_default()
+                .insert((prefix, row.path_id), row.clone());
+            announced.push(row);
+        }
+        self.log(|| format!("{n} announces {}", announced.len()));
+        self.send(routes(n, session, announced, vec![])).await;
+    }
+
+    fn take_rows(&mut self, n: u8, count: usize) -> Vec<(Prefix, u32)> {
+        let mut gone = Vec::new();
+        for _ in 0..count {
+            let held = self.input.get(&n).map_or(0, BTreeMap::len);
+            if held == 0 {
+                break;
+            }
+            let at = self.next(held);
+            let rows = self.input.get_mut(&n).unwrap();
+            let key = *rows.keys().nth(at).unwrap();
+            rows.remove(&key);
+            self.touched.insert(key.0, self.clock);
+            gone.push(key);
+        }
+        gone
+    }
+
+    async fn withdraw(&mut self, n: u8, count: usize) {
+        let Some(session) = self.session(n) else {
+            return;
+        };
+        self.clock += 1;
+        let gone = self.take_rows(n, count);
+        self.log(|| format!("{n} withdraws {}", gone.len()));
+        self.send(routes(n, session, vec![], gone)).await;
+    }
+
+    async fn local(&mut self) {
+        self.clock += 1;
+        if self.next(3) == 0 {
+            for (prefix, path_id) in self.take_rows(LOCAL, 3) {
+                let (reply, _) = oneshot::channel();
+                self.send(RibUpdate::WithdrawInjected {
+                    prefix,
+                    path_id,
+                    allow_missing: true,
+                    owner: String::new(),
+                    override_owner: false,
+                    reply,
+                })
+                .await;
+            }
+            return;
+        }
+        let prefix = key(self.next(KEYS));
+        let row = self.row(LOCAL, prefix);
+        self.touched.insert(prefix, self.clock);
+        let rows = self.input.entry(LOCAL).or_default();
+        rows.insert((prefix, 0), row.clone());
+        self.log(|| format!("local {prefix:?}"));
+        self.send(inject(row)).await;
+    }
+
+    async fn join(&mut self, n: u8) {
+        self.clock += 1;
+        self.sessions += 1;
+        let session = self.sessions;
+        if n > CLIENTS {
+            self.log(|| format!("{n} up"));
+            self.senders.insert(n, session);
+            self.session_up(n, &BOTH, false);
+            self.settle_holds();
+            for message in receive_only_waiter(id(n), session, &BOTH) {
+                self.send(message).await;
+            }
+            return;
+        }
+        let families = match self.next(6) {
+            0 => &BOTH[..1],
+            1 => &BOTH[1..],
+            _ => &BOTH[..],
+        };
+        let policy = (self.next(3) == 0).then(|| community_chain(0x0002_0000));
+        let (out, rx) = mpsc::channel([1, 2, 64][self.next(3)]);
+        let mut client = Client::new(n, session, rx, families);
+        client.policy.clone_from(&policy);
+        client.joined = self.clock;
+        client.changed = self.limits.contains_key(&n);
+        self.session_up(n, families, false);
+        self.log(|| format!("{n} joins {families:?} {}", policy.is_some()));
+        self.settle_holds();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            client.quiet_rows[slot] = hold.holds_rows();
+            client.quiet_marker[slot] = hold.holds_marker();
+            client.waited[slot] = hold.holds_marker();
+        }
+        if families.len() == 2 && client.quiet_rows[0] != client.quiet_rows[1] {
+            self.seen.joins_beside_a_hold += 1;
+        }
+        self.clients.push(client);
+        for message in registration(n, session, out, self.shape, families, policy, true) {
+            self.send(message).await;
+        }
+    }
+
+    async fn leave(&mut self, n: u8, delete: bool) {
+        let Some(session_id) = self.session(n) else {
+            return;
+        };
+        self.clock += 1;
+        self.log(|| format!("{n} leaves, deleted {delete}"));
+        if let Some(at) = self.clients.iter().position(|client| client.n == n) {
+            let client = self.clients.remove(at);
+            self.seen.received += client.received;
+            self.seen.early += client.early;
+        }
+        self.senders.remove(&n);
+        for slot in 0..2 {
+            self.refreshing.remove(&(n, slot));
+        }
+        for (prefix, _) in self.input.remove(&n).unwrap_or_default().into_keys() {
+            self.touched.insert(prefix, self.clock);
+        }
+        self.clock += 1;
+        for hold in &mut self.holds {
+            hold.waiters.remove(&n);
+        }
+        self.settle_holds();
+        self.send(RibUpdate::PeerDown {
+            peer: id(n),
+            session_id,
+        })
+        .await;
+        if delete {
+            self.deleted.insert(n);
+            self.send(RibUpdate::PeerDeleted {
+                peer: id(n),
+                label: None,
+                keep_series: false,
+            })
+            .await;
+        }
+    }
+
+    async fn end_of_rib(&mut self, n: u8, family: Family) {
+        let Some(session_id) = self.session(n) else {
+            return;
+        };
+        self.clock += 1;
+        self.log(|| format!("{n} sends End-of-RIB {family:?}"));
+        let hold = &mut self.holds[slot(family)];
+        if hold.waiters.get(&n) == Some(&Wait::EndOfRib) {
+            hold.waiters.insert(n, Wait::Done);
+        }
+        self.settle_holds();
+        self.send(RibUpdate::EndOfRib {
+            peer: id(n),
+            session_id,
+            afi: family.0,
+            safi: family.1,
+        })
+        .await;
+    }
+
+    /// A second connection of a sending neighbor takes over and ends again:
+    /// the first one is asked for a refresh, and the hold no longer keeps
+    /// routes back for it.
+    async fn failback(&mut self, n: u8) {
+        let Some(&survivor) = self.senders.get(&n) else {
+            return;
+        };
+        self.clock += 1;
+        self.sessions += 1;
+        let winner = self.sessions;
+        self.log(|| format!("{n} falls back"));
+        self.session_up(n, &BOTH, false);
+        // The takeover drops what the first session sent.
+        let gone: Vec<_> = self
+            .input
+            .remove(&n)
+            .unwrap_or_default()
+            .into_keys()
+            .collect();
+        for (slot, _) in BOTH.iter().enumerate() {
+            let keys = gone.iter().map(|key| key.0);
+            let keys = keys.filter(|key| slot_of(key) == slot);
+            self.refreshing.entry((n, slot)).or_default().extend(keys);
+        }
+        for (prefix, _) in gone {
+            self.touched.insert(prefix, self.clock);
+        }
+        for message in receive_only_waiter(id(n), winner, &BOTH) {
+            self.send(message).await;
+        }
+        for _ in 0..self.next(4) {
+            self.poll().await;
+        }
+        self.clock += 1;
+        self.session_up(n, &BOTH, true);
+        self.settle_holds();
+        self.send(RibUpdate::PeerDown {
+            peer: id(n),
+            session_id: winner,
+        })
+        .await;
+        assert_eq!(self.senders[&n], survivor);
+        self.begin_refresh(n).await;
+    }
+
+    async fn begin_refresh(&mut self, n: u8) {
+        for family in BOTH {
+            self.send(RibUpdate::BeginRouteRefresh {
+                peer: id(n),
+                session_id: self.senders[&n],
+                afi: family.0,
+                safi: family.1,
+            })
+            .await;
+        }
+    }
+
+    async fn end_refresh(&mut self, n: u8, family: Family) {
+        let Some(gone) = self.refreshing.remove(&(n, slot(family))) else {
+            return;
+        };
+        self.clock += 1;
+        for prefix in gone {
+            self.touched.insert(prefix, self.clock);
+        }
+        self.clock += 1;
+        let hold = &mut self.holds[slot(family)];
+        if hold.waiters.get(&n) == Some(&Wait::Refresh) {
+            hold.waiters.insert(n, Wait::Done);
+        }
+        self.log(|| format!("{n} ends its refresh {family:?}"));
+        self.settle_holds();
+        self.send(RibUpdate::EndRouteRefresh {
+            peer: id(n),
+            session_id: self.senders[&n],
+            afi: family.0,
+            safi: family.1,
+        })
+        .await;
+    }
+
+    async fn answer<T>(&mut self, mut reply: oneshot::Receiver<T>) -> T {
+        for _ in 0..50_000 {
+            if let Ok(answer) = reply.try_recv() {
+                return answer;
+            }
+            self.poll().await;
+            self.advance(Duration::from_millis(5)).await;
+        }
+        panic!("{}: a command was never answered", self.context);
+    }
+
+    /// Every client, or one, takes a new policy as a reload applies it.
+    async fn reload(&mut self, only: Option<u8>) {
+        self.clock += 1;
+        self.seen.reloads += 1;
+        let policy = match self.next(4) {
+            0 => None,
+            tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
+        };
+        let mut replacements = Vec::new();
+        for client in &mut self.clients {
+            if only.is_none_or(|n| n == client.n) {
+                client.policy.clone_from(&policy);
+                client.changed = true;
+                client.reloaded_in_hold |= client.quiet_rows.contains(&true);
+                replacements.push(PeerExportPolicyReplacement {
+                    peer: id(client.n),
+                    export_policy: policy.clone(),
+                    original_registration: None,
+                });
+            }
+        }
+        self.log(|| format!("reload {only:?}"));
+        if replacements.is_empty() {
+            return;
+        }
+        let (reply, response) = oneshot::channel();
+        self.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements: replacements.clone(),
+            reply,
+        })
+        .await;
+        let mut pending = match self.answer(response).await.unwrap() {
+            ExportPolicyCohortOutcome::Committed => vec![],
+            ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => peers,
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. } => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: replacements.clone(),
+                    reply,
+                })
+                .await;
+                self.answer(response).await.unwrap()
+            }
+            ExportPolicyCohortOutcome::Yielded { .. } => unreachable!("not prepared"),
+        };
+        let mut cost = None;
+        while !pending.is_empty() {
+            let (reply, response) = oneshot::channel();
+            let rest = replacements.iter().filter(|r| pending.contains(&r.peer));
+            self.send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: rest.cloned().collect(),
+                cost,
+                reply,
+            })
+            .await;
+            let outcome = self.answer(response).await.unwrap();
+            pending = outcome.pending;
+            cost = outcome.cost;
+        }
+    }
+
+    async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
+        self.clock += 1;
+        self.txn += 1;
+        let rows: Vec<_> = limits
+            .iter()
+            .map(|(n, [v4, v6])| (id(*n), *v4, *v6))
+            .collect();
+        let (reply, response) = oneshot::channel();
+        self.log(|| format!("limits {limits:?}"));
+        self.send(RibUpdate::PrepareOutboundPrefixLimits {
+            txn: self.txn,
+            config: limit_config(&rows, &[]),
+            reply,
+        })
+        .await;
+        let activate = self.answer(response).await.is_ok();
+        for client in &mut self.clients {
+            client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
+        }
+        let (reply, response) = oneshot::channel();
+        self.send(RibUpdate::ApplyOutboundPrefixLimits {
+            txn: self.txn,
+            activate,
+            reply,
+        })
+        .await;
+        if self.answer(response).await.is_ok() && activate {
+            self.seen.limits += 1;
+            self.limits = limits;
+        }
+    }
+
+    /// Routes of a neighbor nobody waits for, then a hold of one family or
+    /// of both, before any client or after some.
+    async fn start(&mut self) {
+        self.join(5).await;
+        self.announce(5, 60).await;
+        for _ in 0..self.next(4) {
+            let n = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            if self.session(n).is_none() {
+                self.join(n).await;
+            }
+        }
+        let n = [2, 3, 7][self.next(3)];
+        if self.session(n).is_none() {
+            self.join(n).await;
+        }
+        self.announce(n, 60).await;
+    }
+
+    async fn step(&mut self) {
+        let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
+        match self.next(24) {
+            0..=6 => {
+                for _ in 0..=self.next(5) {
+                    self.poll().await;
+                }
+            }
+            7..=9 => {
+                let count = [1, 5, 40][self.next(3)];
+                self.announce(n, count).await;
+            }
+            10 | 11 => {
+                let count = [1, 6, 60][self.next(3)];
+                self.withdraw(n, count).await;
+            }
+            12..=14 => match self.session(n) {
+                None if !self.deleted.contains(&n) => self.join(n).await,
+                Some(_) if self.next(4) == 0 => {
+                    let delete = self.next(8) == 0;
+                    self.leave(n, delete).await;
+                }
+                _ => {}
+            },
+            // One in three seeds keeps its holds longer.
+            15 | 16 if self.next(3) != 0 || !self.shape.page.is_multiple_of(3) => {
+                let family = BOTH[self.next(2)];
+                if self.refreshing.contains_key(&(n, slot(family))) {
+                    self.end_refresh(n, family).await;
+                } else {
+                    self.end_of_rib(n, family).await;
+                }
+            }
+            17 => {
+                if let Some(at) = self.clients.iter().position(|client| client.n == n) {
+                    self.clients[at].parked ^= true;
+                    self.clients[at].was_parked = true;
+                }
+            }
+            18 => {
+                let pick = self.next(2);
+                let client = self.clients.iter_mut().find(|client| client.n == n);
+                if let Some((session_id, family)) = client.map(|client| {
+                    let family = client.families[pick % client.families.len()];
+                    client.asked[slot(family)] += 1;
+                    (client.session, family)
+                }) {
+                    self.log(|| format!("{n} asks for {family:?}"));
+                    self.send(RibUpdate::RouteRefreshRequest {
+                        queued: Arc::default(),
+                        peer: id(n),
+                        session_id,
+                        afi: family.0,
+                        safi: family.1,
+                    })
+                    .await;
+                }
+            }
+            19 => {
+                if n <= CLIENTS && self.session(n).is_some() {
+                    self.log(|| format!("resend to {n}"));
+                    let (reply, _) = oneshot::channel();
+                    self.send(RibUpdate::RefreshPeerOutbound {
+                        peer: id(n),
+                        reply,
+                        done: None,
+                    })
+                    .await;
+                }
+            }
+            20 => {
+                let only = (self.next(2) == 0).then_some(n);
+                self.reload(only).await;
+            }
+            21 if self.shape.failback && n > CLIENTS => self.failback(n).await,
+            22 if self.shape.local => self.local().await,
+            22 if self.shape.limits => {
+                let mut limits = self.limits.clone();
+                if limits.remove(&n).is_none() {
+                    let limit = |at: usize| [None, Some(5), Some(60)][at];
+                    limits.insert(n, [limit(self.next(3)), limit(self.next(3))]);
+                }
+                self.limit(limits).await;
+            }
+            23 if self.next(3) == 0 => {
+                let wait = [60, 1_500, 70_000][self.next(3)];
+                self.advance(Duration::from_millis(wait)).await;
+            }
+            _ => {}
+        }
+    }
+
+    /// The startup timer can end both holds on the way.
+    async fn advance(&mut self, by: Duration) {
+        tokio::time::advance(by).await;
+        if self.started.elapsed() >= Duration::from_mins(2) && !self.expired {
+            self.expired = true;
+            self.clock += 1;
+            for hold in &mut self.holds {
+                if !hold.released {
+                    hold.waiters.clear();
+                    hold.armed = true;
+                    self.seen.expired += 1;
+                }
+            }
+            self.log(|| "the timer expires".to_owned());
+            self.settle_holds();
+        }
+    }
+}
+
+impl World {
+    /// Every neighbor finishes, then the clients read until nothing moves.
+    async fn finish(&mut self) {
+        for n in 1..=PEERS {
+            for family in BOTH {
+                self.end_of_rib(n, family).await;
+                self.end_refresh(n, family).await;
+            }
+        }
+        if !self.limits.is_empty() {
+            self.limit(BTreeMap::new()).await;
+        }
+        for client in &mut self.clients {
+            client.parked = false;
+        }
+        let mut quiet = 0;
+        for _ in 0..200_000 {
+            let messages = |world: &Self| -> usize {
+                let clients = world.clients.iter();
+                clients.map(|client| client.messages).sum()
+            };
+            let before = messages(self);
+            self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+            quiet = if before == messages(self) {
+                quiet + 1
+            } else {
+                0
+            };
+            let ended = |client: &Client| client.ends.len() == client.families.len();
+            if quiet > 400 && self.clients.iter().all(ended) {
+                return;
+            }
+            let state = self.clients.iter();
+            let state = state.map(|client| (client.n, &client.ends, client.rows.len()));
+            assert!(
+                quiet < 20_000,
+                "{}: a client waits for its End-of-RIB: {:?}",
+                self.context,
+                state.collect::<Vec<_>>()
+            );
+        }
+        panic!("{}: never quiet", self.context);
+    }
+
+    fn compare(&mut self) {
+        let clients: Vec<_> = self
+            .clients
+            .iter()
+            .map(|client| (client.n, client.families.clone(), client.policy.clone()))
+            .collect();
+        let expected = reference(&self.input, self.shape, &clients);
+        for (client, expected) in self.clients.iter().zip(&expected) {
+            let got = client.table();
+            let keys = expected.keys().chain(got.keys());
+            let wrong: BTreeMap<_, _> = keys
+                .filter(|key| got.get(key) != expected.get(key))
+                .map(|key| (key, (got.get(key), expected.get(key))))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{}: client {} {:?}: got, expected {wrong:?}",
+                self.context,
+                client.n,
+                client.families
+            );
+            self.seen.tables += 1;
+            self.seen.rows += expected.len();
+            self.seen.received += client.received;
+            self.seen.early += client.early;
+        }
+    }
+
+    /// The fallbacks this history counted, by job and cause.
+    fn fallbacks(&self, into: &mut BTreeMap<String, u64>) {
+        for family in self.metrics.registry().gather() {
+            if family.name() != "bgp_rib_paced_fallback_total" {
+                continue;
+            }
+            for metric in family.get_metric() {
+                let labels = metric.get_label().iter();
+                let label: Vec<_> = labels.map(|pair| pair.value().to_string()).collect();
+                let value = metric.get_counter().get_value();
+                if value > 0.0 {
+                    let count = into.entry(label.join("/")).or_default();
+                    *count += format!("{value:.0}").parse::<u64>().unwrap();
+                }
+            }
+        }
+    }
+}
+
+fn setting(name: &str, default: u64) -> u64 {
+    std::env::var(name).map_or(default, |value| value.parse().unwrap())
+}
+
+/// Histories that kept a stale route when the release of one family deleted
+/// the record of a client whose other family was still going out in pages.
+const LITTLE_ROOM: [u64; 7] = [21, 322, 795, 871, 1024, 1191, 1235];
+
+#[tokio::test(start_paused = true)]
+async fn random_holds_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    run(first..first + setting("HOLD_SEEDS", 40), None).await;
+}
+
+/// The same with room for only a few dozen routes in each client's record.
+/// The long run, in release mode, is `HOLD_SEEDS=1300 cargo test --release
+/// -p rustbgpd-rib --lib random_holds_with_little_record_room`.
+#[tokio::test(start_paused = true)]
+async fn random_holds_with_little_record_room() {
+    let first = setting("HOLD_FIRST", 0);
+    let limit = usize::try_from(setting("HOLD_LIMIT", 3_000)).unwrap();
+    let seeds = first..first + setting("HOLD_SEEDS", 20);
+    run(seeds.chain(LITTLE_ROOM), Some(limit)).await;
+}
+
+async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
+    let steps = setting("HOLD_STEPS", 160);
+    let work = |name: &str| {
+        crate::manager::slice_timing::group_work()
+            .get(name)
+            .copied()
+            .unwrap_or(0)
+    };
+    let names = [
+        "paged_initial_replays",
+        "initial_replay_reconciles",
+        "release_fanout",
+    ];
+    let before = names.map(work);
+    let mut causes = BTreeMap::new();
+    let mut all = Seen::default();
+    let mut count = 0;
+    for seed in seeds {
+        count += 1;
+        let mut world = World::new(seed, record_limit);
+        // Some routes arrive before the first hold, some clients inside it.
+        world.start().await;
+        for _ in 0..steps {
+            world.step().await;
+        }
+        world.finish().await;
+        world.compare();
+        world.fallbacks(&mut causes);
+        let seen = std::mem::take(&mut world.seen);
+        all.ends += seen.ends;
+        all.stable_rows += seen.stable_rows;
+        all.joins_beside_a_hold += seen.joins_beside_a_hold;
+        all.restarted_holds += seen.restarted_holds;
+        all.expired += seen.expired;
+        all.reloads += seen.reloads;
+        all.limits += seen.limits;
+        all.tables += seen.tables;
+        all.rows += seen.rows;
+        all.received += seen.received;
+        all.early += seen.early;
+    }
+    let did: Vec<_> = names
+        .iter()
+        .zip(before)
+        .map(|(name, before)| (*name, work(name) - before))
+        .collect();
+    eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
+}

@@ -71,11 +71,13 @@ fn chain_budget_only(error: Option<ConfigError>) -> Result<(), ConfigError> {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum LinkLocalScopeMode {
     /// Resolve live via `if_nametoindex`; fail if the interface is absent.
-    /// Used by reload, runtime API peer creation, and config transactions.
+    /// Used by reload, runtime API peer creation, and forward config
+    /// transactions.
     Strict,
     /// Resolve live via `if_nametoindex`; if absent, leave `peer_scope_id`
     /// as `None` and `remote_addr` scope as `0`, logging a warning so startup
-    /// can defer the peer and follow the interface by name.
+    /// or the undo of a transaction can defer the peer and follow the
+    /// interface by name.
     DeferMissing,
     /// Retain an already-accepted peer's scope (including `None` while still
     /// deferred, or `Some(0)` for scope-independent comparison inventories).
@@ -1014,6 +1016,27 @@ impl Config {
         self.resolve_neighbor_pinned(neighbor, false)
     }
 
+    /// Resolve a neighbor that a config transaction adds or replaces. An undo
+    /// accepts a missing link-local interface as a start with the same config
+    /// does; a forward change does not.
+    pub(crate) fn resolve_transaction_neighbor(
+        &self,
+        neighbor: &Neighbor,
+        undo: bool,
+    ) -> Result<ResolvedNeighbor, ConfigError> {
+        let scope_mode = if undo {
+            LinkLocalScopeMode::DeferMissing
+        } else {
+            LinkLocalScopeMode::Strict
+        };
+        self.resolve_neighbor_pinned_with_store(
+            neighbor,
+            false,
+            Some(&mut SetStore::new()),
+            scope_mode,
+        )
+    }
+
     /// [`Self::resolve_neighbor`] with the ADR-0112 external classification
     /// pinned on — see [`Self::effective_policy_for_neighbor`] for when that
     /// is required.
@@ -1211,7 +1234,7 @@ impl Config {
                                 peer = %neighbor.label(),
                                 interface = %interface,
                                 error = %err,
-                                "link-local neighbor interface is not present at startup; deferring until it appears"
+                                "link-local neighbor interface is not present; deferring until it appears"
                             );
                             None
                         }
