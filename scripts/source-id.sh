@@ -12,8 +12,8 @@
 # BuildKit context across edits.
 #
 # Only file paths and contents are hashed, never timestamps, so equal trees
-# give equal values. The pruned paths mirror the .dockerignore rules that
-# reach inside the hashed directories; scripts/test_source_id.py checks that.
+# give equal values. The hashed and pruned paths mirror
+# Dockerfile.dockerignore; scripts/test_source_id.py checks that.
 # Any failed step exits non-zero without printing a digest.
 set -euo pipefail
 

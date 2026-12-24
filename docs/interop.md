@@ -2093,8 +2093,8 @@ Automated test: `bash tests/interop/scripts/test-m20-privateas-frr.sh` — **22 
 - **No auto-reconnect:** If rustbgpd session stays in Idle after a peer
   failure, verify `stop_requested` isn't set. A stop or shutdown command, BFD
   Down, a purge reset, a collision dump and a max-prefix shutdown set it.
-- **Large Docker build context:** Ensure `.dockerignore` includes `target/`.
-  Without it, the build context exceeds 2 GB.
+- **Large Docker build context:** Build with BuildKit. Only BuildKit reads
+  `Dockerfile.dockerignore`, which limits the context to the build inputs.
 - **BIRD "Cannot create control socket":** Run `mkdir -p /run/bird` inside the
   container before starting bird. The Debian package expects this directory.
 - **FRR "incorrect first AS" with route server:** FRR 10.x enables

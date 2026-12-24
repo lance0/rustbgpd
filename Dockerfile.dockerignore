@@ -1,0 +1,32 @@
+# Build context of the root Dockerfile. BuildKit reads this file instead of
+# .dockerignore.
+#
+# The context holds the build inputs that scripts/source-id.sh hashes and the
+# few files the image takes as they are. Documentation, labs, workflows and
+# packaging cannot change an image, so they must not invalidate the cached
+# workspace build either. scripts/test_source_id.py compares both lists.
+*
+!.cargo
+!Cargo.lock
+!Cargo.toml
+!bench
+!benches
+!crates
+!examples
+!proto
+!src
+!tools
+!LICENSE-APACHE
+!LICENSE-MIT
+!scripts/source-id.sh
+!tests/interop/scripts/start-rustbgpd.sh
+
+# Generated files inside the directories above; scripts/source-id.sh prunes
+# the same paths. The fuzz lockfile is reseeded from Cargo.lock before every
+# fuzz build.
+**/target/
+**/__pycache__/
+bench/scale/matrix/artifacts-*/
+crates/*/fuzz/Cargo.lock
+crates/*/fuzz/corpus/
+crates/*/fuzz/artifacts/

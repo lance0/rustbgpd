@@ -80,6 +80,17 @@ TLC explores one evaluation against three reloads (339,744 distinct states). Eac
 | The version counts publications instead of only marking one | `OneVersion` |
 | An evaluation may start under an odd version | `NeverWaits` |
 
+## Where the rules come from
+
+No RFC covers a reload.
+
+| Rule | Source |
+|---|---|
+| `NoFlap`, `RolledBack`, `Applied` | Our own documentation only: the [reload matrix](../../docs/reference/reload-matrix.md#sighup-reload-routes) |
+| `ImportPaired` | Our own documentation only: [inbound limits and import policy](../../docs/reference/reload-matrix.md#inbound-limits-and-import-policy) |
+| `OneVersion` | Our own documentation only: each evaluation reads the changed datasets as one set, see [configuration reload](../../docs/reference/operations.md#configuration-reload-sighup) |
+| `Paired`, `Loaded`, `ImportLoaded`, `HoldReleased`, `Progress`, `NeverWaits` | Internal consistency; no outside source |
+
 ## Action map
 
 TLC checks the model, not the Rust code. This table is a mapping made by hand from reading the code, and nothing checks it. Review it when these functions change.
