@@ -189,7 +189,7 @@ fn observe_retirement_input(
                 .push((announced[0].prefix, poll.load(Ordering::Relaxed)));
         }
     }));
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     let mut sent = std::collections::HashMap::new();
     let mut finished = std::collections::HashMap::new();
     for turn in 1..=100 {
@@ -571,7 +571,7 @@ async fn optional_retirement_drain_yields_on_the_flush_budget() {
         }
         let before = manager.loc_rib.len();
         PRESTAGE_DRAIN_YIELDS.set(0);
-        let mut actor = Box::pin(manager.run_actor());
+        let mut actor = std::pin::pin!(manager.run_actor());
         let mut polls = 0;
         while tx.capacity() < tx.max_capacity() {
             polls += 1;
@@ -620,7 +620,7 @@ async fn optional_retirement_drain_yields_on_the_flush_budget() {
     manager.flush_poll_budget = std::time::Duration::ZERO;
     let before = manager.loc_rib.len();
     PRESTAGE_DRAIN_YIELDS.set(0);
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     for poll in 1..=3 {
         let mut applied = count(&general);
         assert!(
@@ -702,7 +702,7 @@ async fn primary_drain_yields_before_optional_retirement_and_prestage() {
         }
         let pages_before = retirement_pages();
         PRESTAGE_DRAIN_YIELDS.set(0);
-        let mut actor = Box::pin(manager.run_actor());
+        let mut actor = std::pin::pin!(manager.run_actor());
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         assert_eq!(tx.capacity(), tx.max_capacity());
         assert_eq!(PRESTAGE_DRAIN_YIELDS.get(), 0);
@@ -731,7 +731,7 @@ async fn primary_drain_yields_before_optional_retirement_and_prestage() {
             ))
             .unwrap();
         }
-        let mut actor = Box::pin(manager.run_actor());
+        let mut actor = std::pin::pin!(manager.run_actor());
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         assert_eq!(tx.capacity(), tx.max_capacity());
         assert!(
@@ -761,7 +761,7 @@ async fn primary_drain_yields_before_optional_retirement_and_prestage() {
             reply: prestage_tx,
         })
         .unwrap();
-        let mut actor = Box::pin(manager.run_actor());
+        let mut actor = std::pin::pin!(manager.run_actor());
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         assert_eq!(tx.capacity(), tx.max_capacity());
         assert!(
@@ -824,7 +824,7 @@ async fn primary_drain_yields_before_optional_pending_registration() {
     manager.rx = rx;
     manager.flush_poll_budget = std::time::Duration::MAX;
     manager.initial_dump_defer_min_routes = 1;
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     // Poll 1: empty queue runs one optional retirement page and arms optional_registration_due,
     // leaving optional retirement still active across multiple pages.
     let pages_before = retirement_pages();
@@ -927,7 +927,7 @@ async fn select_primary_yields_before_pending_initial_registration() {
     let staged_before = staged_keys();
     let sync_before = sync_builds();
     tx.try_send(peer_up).unwrap();
-    let mut actor = Box::pin(manager.run_actor());
+    let mut actor = std::pin::pin!(manager.run_actor());
     // Poll 1: select! admits PeerUp and defers the cold group; must yield before any build page.
     assert!(actor.as_mut().poll(&mut cx).is_pending());
     assert_eq!(tx.capacity(), tx.max_capacity());
@@ -1045,7 +1045,7 @@ async fn synchronous_expiry_frontier_seal_yields_before_optional_retirement() {
     let metrics = manager.metrics.rib_actor_slice_recorder();
     let suspended = Arc::clone(&manager.actor_suspended);
     let pages_before = retirement_pages();
-    let mut actor = Box::pin(TimedActor::new(manager.run_actor(), metrics, suspended));
+    let mut actor = std::pin::pin!(TimedActor::new(manager.run_actor(), metrics, suspended));
 
     // Poll 1: drains PeerUp (arming the due GR deadline), enters drain_before_expiry(GrStale),
     // peeks BeginClose and seals the frontier synchronously without suspending. Must yield
