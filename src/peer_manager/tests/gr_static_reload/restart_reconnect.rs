@@ -232,6 +232,69 @@ async fn long_lived_only_reconnect_replaces_the_established_session() {
     fixture.rib_task.abort();
 }
 
+/// RFC 9494 §4.2: the peer restarts again before its End-of-RIB. The routes
+/// that it has not sent again stay, and the long-lived timer runs on.
+#[tokio::test]
+async fn second_long_lived_only_reconnect_keeps_the_routes_and_their_timer() {
+    let mut config = make_config(SOURCE, SOURCE_ASN);
+    config.llgr_stale_time = 3600;
+    let open = graceful_open_llgr(SOURCE_ASN);
+    let (mut fixture, _old) = established_source(config, open.clone()).await;
+    let (mut second, _) = reconnect_with(&mut fixture.mgr, open.clone()).await;
+    let first = await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    send_bgp_message(&mut second, &Message::Keepalive).await;
+    await_source_established(&mut fixture.mgr).await;
+
+    let (mut third, candidate) = reconnect_with(&mut fixture.mgr, open).await;
+
+    assert_eq!(fixture.mgr.peers[&key(SOURCE)].session_id(), candidate);
+    read_to_close(&mut second).await;
+    send_bgp_message(&mut third, &Message::Keepalive).await;
+    await_source_established(&mut fixture.mgr).await;
+    let retention = await_retention(&fixture.rib_tx, fixture.source_peer, 1).await;
+    assert_eq!(retention.next_deadline, first.next_deadline);
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+
+    send_bgp_message(&mut third, &end_of_rib()).await;
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    fixture.rib_task.abort();
+}
+
+/// The RIB keeps nothing of a family with a Long-Lived Stale Time of zero. A
+/// peer that lists the family twice gets the shorter time.
+#[tokio::test]
+async fn long_lived_only_reconnect_is_refused_when_the_peer_gives_no_time() {
+    for times in [&[0][..], &[0, 300], &[300, 0]] {
+        let mut config = make_config(SOURCE, SOURCE_ASN);
+        config.llgr_stale_time = 3600;
+        let mut open = graceful_open_llgr(SOURCE_ASN);
+        for capability in &mut open.capabilities {
+            if let Capability::LongLivedGracefulRestart(families) = capability {
+                *families = times
+                    .iter()
+                    .map(|&stale_time| rustbgpd_wire::LlgrFamily {
+                        stale_time,
+                        ..families[0]
+                    })
+                    .collect();
+            }
+        }
+        let (mut fixture, _old) = established_source(config, open).await;
+        let session = fixture.mgr.peers[&key(SOURCE)].session_id();
+
+        let mut new = accept_reconnect(&mut fixture.mgr).await;
+
+        assert!(
+            fixture.mgr.peers[&key(SOURCE)].pending_inbound.is_none(),
+            "{times:?}"
+        );
+        assert_eq!(read_to_close(&mut new).await, []);
+        assert_eq!(fixture.mgr.peers[&key(SOURCE)].session_id(), session);
+        assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+        fixture.rib_task.abort();
+    }
+}
+
 /// With long-lived restart, or the whole helper, off on this side, nothing of
 /// that peer would be kept: the old session stays and the new connection is
 /// closed at accept.

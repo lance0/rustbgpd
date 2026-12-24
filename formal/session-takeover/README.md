@@ -91,7 +91,7 @@ TLC checks the model, not the Rust code. This table was made by hand from readin
 
 | Model | Implementation |
 |---|---|
-| `Arrive`, `Accept` | `handle_inbound`; its first query of the primary; `dynamic_takeover_in_range` for `Admitted` |
+| `Arrive`, `Accept` | `handle_inbound`; its first query of the primary; `restart_negotiated`, which always holds here; `dynamic_takeover_in_range` for `Admitted` |
 | `Recheck`, `Replace`, `Begin` | the Idle arm of `handle_inbound`, `replace_with_inbound` |
 | `Notice`, `Handle` | `handle_one_session_notification`, `handle_session_task_exit`, `replace_unstoppable_primary` |
 | `Drain` | `drain_ready_session_notifications` |

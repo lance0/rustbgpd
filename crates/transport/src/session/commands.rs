@@ -2672,11 +2672,18 @@ impl PeerSession {
     /// least one family, and the local helper is on. A new connection from the
     /// peer then ends an Established session (RFC 4724 §5). RFC 9494 §4.1 lets
     /// a peer skip the ordinary phase by listing no family for it, and §4.2
-    /// still retains its routes.
+    /// still retains its routes. Whether it does here is the RIB's own rule.
     pub(super) fn restart_negotiated(&self, negotiated: &rustbgpd_fsm::NegotiatedSession) -> bool {
         self.config.peer.graceful_restart
             && (negotiated.peer_gr_capable
-                || (negotiated.peer_llgr_capable && self.config.llgr_stale_time > 0))
+                || !rustbgpd_rib::update::retention_phases(
+                    0,
+                    Vec::new(),
+                    &negotiated.peer_llgr_families,
+                    self.config.llgr_stale_time,
+                )
+                .1
+                .is_empty())
     }
 
     /// The session is Established and its [`Self::restart_negotiated`] holds,
