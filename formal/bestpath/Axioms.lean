@@ -4,6 +4,17 @@ import BestPath.Proofs
 
 #print axioms BestPath.cmp_total_preorder
 #print axioms BestPath.order_total_preorder
+#print axioms BestPath.key_stale_neutral
+#print axioms BestPath.cmp_stale_neutral
+#print axioms BestPath.best_stale_neutral
+#print axioms BestPath.not_least_preferred_key_eq
+#print axioms BestPath.stale_tie_break_matches_fresh
+#print axioms BestPath.llgr_stale_least_preferred
+#print axioms BestPath.llgr_community_least_preferred
+#print axioms BestPath.least_preferred_loses
+#print axioms BestPath.llgr_stale_loses
+#print axioms BestPath.llgr_community_loses
+#print axioms BestPath.least_preferred_tie_falls_through
 #print axioms BestPath.tie_same_identity
 #print axioms BestPath.final_tie_break
 #print axioms BestPath.lower_address_wins
