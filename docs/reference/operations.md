@@ -547,13 +547,13 @@ puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
 restores the prior import policy and applies it to the routes that the session
-kept (`retain_pre_policy`), or asks the peer to resend them. It resets an
-Established session only if neither is possible: the session has no complete
-copy of the routes and the peer did not negotiate Route Refresh. `rbgp config
-abort` and `rbgp config status` name each reset peer, and the rollback logs a
-warning with them. A policy restore that fails partway is not undone back to
-the candidate: the daemon fences and exits 70, and the restart boot-reverts
-from the retained journal (see the [settlement watchdog
+kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
+for each address family. An Established session is reset only if one of its
+families needs a resend and the peer did not negotiate Route Refresh. `rbgp
+config abort` and `rbgp config status` name each reset peer, and the rollback
+logs a warning with them. A policy restore that fails partway is not undone
+back to the candidate: the daemon fences and exits 70, and the restart
+boot-reverts from the retained journal (see the [settlement watchdog
 guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
 at the apply path itself — persistence unavailable, or the prior snapshot no
 longer committable — and the abort error and the daemon log carry the reason. A
