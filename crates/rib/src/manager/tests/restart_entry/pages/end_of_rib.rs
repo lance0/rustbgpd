@@ -945,6 +945,31 @@ fn client_rows(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, expected: PeerId) -
     counts
 }
 
+/// Clients 0 and 1 share a table. The export policy of client 2 needs its own.
+fn four_family_client(manager: &mut RibManager, index: u32) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let peer = peer_v4(client(index));
+    let (tx, rx) = mpsc::channel(64);
+    let mut up = peer_up(client(index), 1, Receives::Winner, tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        route_reflector_client,
+        is_ebgp,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = FAMILIES.to_vec();
+    *route_reflector_client = true;
+    *is_ebgp = false;
+    let private = index == 2;
+    *export_policy = private.then(super::super::super::update_groups::peer_context_chain);
+    manager.handle_update(up);
+    assert_eq!(manager.grouped_member_of(peer).is_none(), private);
+    rx
+}
+
 /// Count actual output to established clients, not only the final table: two
 /// clients that share a table and one with its own get the same rows.
 #[tokio::test(start_paused = true)]
@@ -954,34 +979,8 @@ async fn only_missing_paths_switch_at_end_of_rib_or_restart_expiry() {
             let mut manager = new_manager();
             manager.cluster_id = Some(Ipv4Addr::new(192, 0, 2, 254));
             let mut out: Vec<_> = (0..3)
-                .map(|index| {
-                    let (tx, rx) = mpsc::channel(64);
-                    let mut up = peer_up(client(index), 1, Receives::Winner, tx);
-                    let RibUpdate::PeerUp {
-                        sendable_families,
-                        route_reflector_client,
-                        is_ebgp,
-                        export_policy,
-                        ..
-                    } = &mut up
-                    else {
-                        unreachable!()
-                    };
-                    *sendable_families = FAMILIES.to_vec();
-                    *route_reflector_client = true;
-                    *is_ebgp = false;
-                    *export_policy =
-                        (index == 2).then(super::super::super::update_groups::peer_context_chain);
-                    manager.handle_update(up);
-                    rx
-                })
+                .map(|index| four_family_client(&mut manager, index))
                 .collect();
-            assert_eq!(
-                (0..3)
-                    .map(|index| manager.grouped_member_of(peer_v4(client(index))).is_some())
-                    .collect::<Vec<_>>(),
-                [true, true, false]
-            );
             four_tables(&mut manager, SOURCE, 1, 2);
             four_tables(&mut manager, OTHER, 1, 2);
             let source = peer_v4(SOURCE);
