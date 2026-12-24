@@ -1749,10 +1749,38 @@ any family (`selection_release`), and as `ineligible_shape` in these cases:
 the source has routes of another family or in a unicast family that is not
 retained; conditional advertisement or FlowSpec validation is configured; a
 new session registers before the old one has ended; or the restart timer ends
-after the source has returned. The End-of-RIB sweep of routes that were not
-announced again also runs in one turn. Tests:
+after the source has returned.
+
+**End-of-RIB after a restart.** The source is back and has announced its
+table again. For a source with more than 1,024 physical unicast slots, its
+IPv4 or IPv6 unicast End-of-RIB runs in the same job. Each page removes the
+routes of that family that are still stale, re-selects and delivers their
+prefixes, and leaves the rows that came back alone: they were selected when
+their UPDATE arrived. If every route came back, there is no page. What the job
+holds is the same as for the restart, with these differences:
+
+- Only the family of the End-of-RIB is held. Best-path lookups of the other
+  unicast family are answered between the pages. An UPDATE that shares a prefix
+  of either family with the source's table still waits.
+- The source is a receiver too, and can be sent another peer's path for a
+  prefix it no longer announces.
+- The family's wait for End-of-RIB, its long-lived deadline, the restart timer
+  and the retention metrics end with the last page. A timer that falls due
+  during the job runs after it and finds nothing left to remove.
+- An UPDATE, a route refresh, a session end or another End-of-RIB from the
+  source waits in queue order.
+
+The End-of-RIB of a larger table still takes one turn, and is counted, for the
+same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
+source has routes of another address family or when conditional advertisement
+or FlowSpec validation is configured. The End-of-RIB of any other address
+family always takes one turn, and so does a family that a new session no
+longer lists.
+
+Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
-[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
+[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs),
+[End-of-RIB](../../crates/rib/src/manager/tests/restart_entry/pages/end_of_rib.rs) and
 [events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
 
 **The teardown turn.** A `PeerDown` with no surviving session ends any
