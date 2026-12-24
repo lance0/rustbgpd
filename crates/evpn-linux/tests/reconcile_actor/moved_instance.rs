@@ -536,20 +536,28 @@ enum Row {
     Flood,
     Unicast,
     Repaired,
+    RepairedGroup,
     Unconfirmed,
+    LostBeforeCheck,
 }
 
 async fn check_lost_mapping(incomplete: bool) {
     for shared in [true, false] {
-        for row in [Row::Flood, Row::Unicast, Row::Repaired, Row::Unconfirmed] {
+        for row in [
+            Row::RepairedGroup,
+            Row::LostBeforeCheck,
+            Row::Flood,
+            Row::Unicast,
+            Row::Repaired,
+            Row::Unconfirmed,
+        ] {
             check_lost_row(incomplete, shared, row).await;
         }
     }
 }
 
-async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
-    let (capture, _guards) = capture_logs("message");
-    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+fn mapping_harness(incomplete: bool, shared: bool) -> Harness {
+    let h = Harness::spawn(ReconcileActorConfig::for_tests());
     let mut link = managed_link("br100", 5, true, vec![]);
     if shared && !incomplete {
         link.svd_vxlan_ports
@@ -572,16 +580,26 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
     h.handle.set_links([("br100".into(), link)].into());
     h.handle.set_link_dump_incomplete(incomplete);
     h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h
+}
+
+async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
+    let (capture, _guards) = capture_logs("message");
+    let mut h = mapping_harness(incomplete, shared);
     let table = || {
         if kind == Row::Flood {
             return wanted(&[100], 0);
         }
         let mut table = RemoteMacTable::builder();
-        let entry = entry("10.0.0.2", None);
+        let entry = if kind == Row::RepairedGroup {
+            skipped_row_nhg_entry("10.0.0.2", "10.0.0.3")
+        } else {
+            entry("10.0.0.2", None)
+        };
         table.insert(vni(100), numbered_mac(0), entry).unwrap();
         table.build()
     };
-    if kind == Row::Unconfirmed {
+    if matches!(kind, Row::Unconfirmed | Row::LostBeforeCheck) {
         h.handle.inject_lost_reply(
             DataplaneOp::AddRemoteFdb {
                 vni: vni(100),
@@ -596,7 +614,7 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
         .send(intent(1, instances(&[(100, 10)]), table()))
         .unwrap();
     wait_for_generation(&mut h, 1).await;
-    if kind == Row::Repaired {
+    if matches!(kind, Row::Repaired | Row::RepairedGroup) {
         let mut master = extern_learn_row(numbered_mac(0), "10.0.0.2");
         master.vlan = Some(10);
         master.dst = None;
@@ -606,14 +624,37 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
             .unwrap();
         wait_for_generation(&mut h, 2).await;
         let kernel = h.handle.kernel_snapshot();
-        let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
-        assert!(row.unwrap().is_repaired_self());
+        let row = kernel
+            .find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10))
+            .unwrap();
+        assert!(row.is_repaired_self());
+        assert_eq!(row.nh_id.is_some(), kind == Row::RepairedGroup);
     } else if kind == Row::Flood {
         assert_eq!(flood(&h.handle, 100), 1);
     } else {
         assert_eq!(unicast(&h.handle, 100), 1);
     }
     h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    if kind == Row::LostBeforeCheck {
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "mapping gone".into(),
+            },
+        );
+        h.handle
+            .omit_remote_fdb_in_next_dump(vni(100), Some(10), numbered_mac(0));
+        h.intent_tx
+            .send(intent(2, instances(&[(100, 10)]), table()))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        let lines = capture.lines.lock().unwrap();
+        let warned = lines.iter().any(|(level, line)| {
+            *level == tracing::Level::WARN
+                && line.contains("unconfirmed FDB write lost its VXLAN mapping")
+        });
+        assert_eq!(warned, shared, "incomplete {incomplete}, shared {shared}");
+    }
     h.handle.set_link_dump_incomplete(false);
     // Inspect removal before the ordinary diff gets a second chance at flood rows.
     let resume = reload_until_dump(&mut h, &[], RemoteMacTable::new()).await;
@@ -623,9 +664,14 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
     } else if shared {
         let kernel = h.handle.kernel_snapshot();
         let row = kernel.find_fdb_in_vlan(vni(100), numbered_mac(0), Some(10));
-        assert_eq!(row.and_then(|r| r.dst), Some(ipa("10.0.0.2")), "{case}");
+        if kind == Row::RepairedGroup {
+            assert!(row.is_some_and(|r| r.nh_id.is_some()), "{case}");
+        } else {
+            assert_eq!(row.and_then(|r| r.dst), Some(ipa("10.0.0.2")), "{case}");
+        }
     }
-    assert_eq!(warnings(&capture), usize::from(shared), "{case}");
+    let expected = usize::from(shared && kind != Row::LostBeforeCheck);
+    assert_eq!(warnings(&capture), expected, "{case}");
     resume.send(()).unwrap();
     wait_for_generation(&mut h, 3).await;
     let lookups = h.handle.remote_fdb_lookup_calls();
@@ -633,7 +679,7 @@ async fn check_lost_row(incomplete: bool, shared: bool, kind: Row) {
     // At most one for each periodic pass.
     let lookups = h.handle.remote_fdb_lookup_calls() - lookups;
     assert!(lookups <= 10, "{lookups} lookups, {case}");
-    assert_eq!(warnings(&capture), usize::from(shared), "{case}");
+    assert_eq!(warnings(&capture), expected, "{case}");
     h.shutdown().await;
 }
 

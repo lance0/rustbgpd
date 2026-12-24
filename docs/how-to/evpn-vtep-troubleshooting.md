@@ -245,6 +245,9 @@ entries of a VXLAN device with its own VNI stay. On a shared
 If the first interface list was incomplete and rustbgpd cannot tell which
 kind of device carried the VNI, it treats the device as shared. It tries
 to remove the flood entries too and warns if it cannot confirm removal.
+If the mapping disappears before rustbgpd can check a write that got no
+reply, it logs `unconfirmed FDB write lost its VXLAN mapping` at that
+check. Inspect the old VLAN even if a later reload reports no leftovers.
 
 Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
 VLAN on the `master` line:

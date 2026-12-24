@@ -8184,8 +8184,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     snapshot.remove_vlan_copies(vni, mac);
                 }
             }
-            // Without a VXLAN device for the VNI its row is gone too.
-            Ok(None) | Err(DataplaneError::LinkNotFound { .. }) => {
+            // A missing mapping can outlast the instance. Do not hold up
+            // every VNI waiting for it, or claim a write we cannot verify.
+            Err(DataplaneError::LinkNotFound { .. }) => {
+                if vlan.is_some()
+                    && !self.state.fixed_vxlan.contains(&vni)
+                    && self.state.bound_instances.get(vni).is_some_and(|it| {
+                        it.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16) == vlan
+                    })
+                {
+                    tracing::warn!(
+                        ?vni, %mac, ?vlan,
+                        "unconfirmed FDB write lost its VXLAN mapping; the entry may still forward"
+                    );
+                }
+                snapshot.remove_fdb_in_vlan(vni, mac, vlan);
+            }
+            Ok(None) => {
                 snapshot.remove_fdb_in_vlan(vni, mac, vlan);
             }
             // An ambiguous device, or a kernel without single-row reads:
@@ -9346,23 +9361,24 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             })
             .collect();
         for ((vni, vlan, mac), kind) in rows {
-            let result = match kind {
-                OwnedEntryKind::SingleDst { dst, .. } => {
-                    self.dataplane
-                        .apply_remote_self(vni, mac, vlan, Some(SelfTarget::Vtep(dst)), None)
-                        .await
-                }
-                OwnedEntryKind::FdbNhg { group_key } => {
-                    let op = DataplaneOp::RemoveFdbNhg {
-                        vni,
-                        mac,
-                        vlan,
-                        group_key,
-                    };
-                    apply_nhg_op(&mut self.dataplane, &mut self.state, &op, true).await
-                }
+            // The ordinary group delete treats a missing link as success:
+            // drift cleanup can retry when it returns. After a move it cannot.
+            let target = match kind {
+                OwnedEntryKind::SingleDst { dst, .. } => Some(SelfTarget::Vtep(dst)),
+                OwnedEntryKind::FdbNhg { group_key } => self
+                    .state
+                    .groups
+                    .group(&group_key)
+                    .map(|group| SelfTarget::Group(group.id)),
             };
-            if let Err(e) = result {
+            let result = if let Some(target) = target {
+                self.dataplane
+                    .apply_remote_self(vni, mac, vlan, Some(target), None)
+                    .await
+            } else {
+                Ok(())
+            };
+            if let Err(e) = &result {
                 if e.stops_fdb_pass() {
                     tracing::warn!(
                         error = %e,
@@ -9387,6 +9403,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if keep_refused && !gone {
                     continue;
                 }
+            }
+            if let OwnedEntryKind::FdbNhg { group_key } = kind
+                && (result.is_ok() || matches!(result, Err(DataplaneError::LinkNotFound { .. })))
+            {
+                release_fdb_nhg_group_refs(&mut self.state, vni, mac, group_key);
             }
             self.state.owned.record_withdrawn(vni, mac);
             self.state.repaired_self.remove(&(vni, vlan, mac));
