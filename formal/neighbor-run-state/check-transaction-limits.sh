@@ -49,7 +49,7 @@ drop() { fault "$1" "$2" "s/Dropped = {}/Dropped = {\"$1\"}/"; }
 
 drop spent Spent
 drop blocked Spent
-for seed in disable late-disable crash late-crash capacity indefinite held-timer later-stop second-timer; do
+for seed in disable late-disable crash late-crash capacity indefinite held-timer later-stop second-timer keep-running; do
     drop "$seed" OneAttempt
 done
 # Follow the bad deadline all the way through an abort and a new binding.
