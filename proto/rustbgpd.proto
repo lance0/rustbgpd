@@ -4777,9 +4777,9 @@ message FlowSpecRedirect {
   string route_target = 1;
 }
 
-// Direct IPv4 (0x010c) or IPv6 (0x000c) target from
-// draft-ietf-idr-flowspec-redirect-ip-16. IPv6 uses the twenty-octet
-// RFC 5701 community in path attribute 25, never a uint64 or MP_REACH next hop.
+// Direct IPv4 (0x010c) or IPv6 (0x000c) target from RFC 10085. IPv6 uses the
+// twenty-octet RFC 5701 community in path attribute 25, never a uint64 or
+// MP_REACH next hop.
 // The address must be a unicast IP literal. Local acceptance or observation
 // does not establish router installation or forwarding.
 message FlowSpecRedirectIp {
