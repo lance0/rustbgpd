@@ -73,6 +73,8 @@ pub(in crate::manager) mod recovery_provenance;
 pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
+mod reload_comparison;
+pub(in crate::manager) use reload_comparison::ReloadComparison;
 mod rule_classes;
 pub(super) mod slow_handoff;
 pub(in crate::manager) use rule_classes::{
@@ -794,8 +796,12 @@ pub(in crate::manager) struct GroupRibOut {
     /// empty ([`Self::record_policy_filtered`] removes whole prefixes),
     /// so outer emptiness remains "no denials".
     policy_filtered: PolicyRows<Prefix, GroupDenials>,
-    /// Denial totals by source and label for a single-best member's initial replay.
-    single_best_denials: policy_rows::SingleBestDenials,
+    /// Totals of `policy_filtered` by source and label, for a table that
+    /// `counts_denials`.
+    denial_counts: policy_rows::DenialCounts,
+    /// Single-best tables always do. A per-client-best table does only while
+    /// the paged reload that commits it keeps it private.
+    counts_denials: bool,
     /// Default-Permit label for every staged unicast and VPN entry.
     /// Export-chain identity is group-uniform and immutable, and a chain
     /// Permit is always attributed to the shared chain sentinel, so retaining
@@ -1013,10 +1019,10 @@ impl GroupRibOut {
         release_hash_map(&mut self.visible_rejections, checkpoint);
         self.policy_filtered
             .release_with(checkpoint, |(_, paths), checkpoint| {
-                if self.per_client_best {
-                    paths.release(checkpoint);
+                if self.counts_denials {
+                    self.denial_counts.retire_prefix(paths, checkpoint);
                 } else {
-                    self.single_best_denials.retire_prefix(paths, checkpoint);
+                    paths.release(checkpoint);
                 }
             });
         crate::adj_rib_out::release_sharded_map(&mut self.vpn_policy_denied, checkpoint);
@@ -1095,7 +1101,8 @@ impl GroupRibOut {
             members: HashSet::new(),
             dirty_members: HashSet::new(),
             policy_filtered: PolicyRows::default(),
-            single_best_denials: policy_rows::SingleBestDenials::default(),
+            denial_counts: policy_rows::DenialCounts::default(),
+            counts_denials: !per_client_best,
             permit_policy_label,
             vpn_policy_denied: ShardedMap::default(),
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
@@ -2770,10 +2777,10 @@ impl GroupRibOut {
             if let Some(denials) = self.policy_filtered.remove(prefix) {
                 #[cfg(test)]
                 super::slice_timing::record_work("group_denials_removed", denials.len());
-                if self.per_client_best {
-                    denials.release(checkpoint);
+                if self.counts_denials {
+                    self.denial_counts.retire_prefix(denials, checkpoint);
                 } else {
-                    self.single_best_denials.retire_prefix(denials, checkpoint);
+                    denials.release(checkpoint);
                 }
             }
         }
@@ -2783,14 +2790,54 @@ impl GroupRibOut {
                 .policy_filtered
                 .get_or_default(key.prefix)
                 .insert((key.source_peer, key.path_id), label.clone());
-            if !self.per_client_best {
+            if self.counts_denials {
                 if let Some(prior) = old {
-                    self.single_best_denials.remove(key.source_peer, prior);
+                    self.denial_counts.remove(key.source_peer, prior);
                 }
-                self.single_best_denials.add(key.source_peer, label.clone());
+                self.denial_counts.add(key.source_peer, label.clone());
             }
             #[cfg(test)]
             super::slice_timing::record_work("group_denials_written", 1);
+        }
+    }
+
+    /// The counter rows of a shared move into this table, from its totals.
+    /// A chain attributes every permit, runner-up entries included, to one
+    /// label.
+    fn batched_transition_counters(&self) -> BatchedTransitionCounters {
+        debug_assert!(self.counts_denials);
+        let mut counters = BatchedTransitionCounters::default();
+        let label = &self.permit_policy_label;
+        let permits = |rows: usize| FastMap::from_iter([(label.clone(), rows as u64)]);
+        let staged = self.family_totals[0] + self.family_totals[1];
+        if staged != 0 {
+            counters.permit_totals = permits(staged);
+        }
+        for (&source, counts) in &self.source_counts {
+            counters
+                .permit_by_source
+                .insert(source, permits(counts[0] + counts[1]));
+        }
+        for (&winner, counts) in &self.lane_counts {
+            counters
+                .lane_by_winner_source
+                .insert(winner, permits(counts[0] + counts[1]));
+        }
+        for (label, (total, sources)) in &self.denial_counts.labels {
+            counters.deny_totals.insert(label.clone(), *total);
+            for (&source, &denied) in sources {
+                let rows = counters.deny_by_source.entry(source).or_default();
+                rows.insert(label.clone(), denied);
+            }
+        }
+        counters
+    }
+
+    /// Input keeps a published per-client-best table current without totals.
+    pub(in crate::manager) fn stop_private_denial_counts(&mut self) {
+        if self.per_client_best {
+            self.counts_denials = false;
+            self.denial_counts = policy_rows::DenialCounts::default();
         }
     }
 
@@ -2823,6 +2870,28 @@ impl GroupRibOut {
 
     pub(in crate::manager) fn diagnostic_prefix_bound(&self) -> usize {
         self.policy_filtered.len() + self.otc_blocked.storage_shape().0
+    }
+
+    /// Whether the policy denies `member` a path of `prefix` that it did not
+    /// send itself.
+    pub(in crate::manager) fn denies_member(&self, member: PeerId, prefix: &Prefix) -> bool {
+        self.policy_filtered
+            .get(prefix)
+            .is_some_and(|paths| paths.iter().any(|(&(source, _), _)| source != member))
+    }
+
+    /// How many paths of `prefix` the table denies.
+    pub(in crate::manager) fn denied_paths(&self, prefix: &Prefix) -> usize {
+        self.policy_filtered
+            .get(prefix)
+            .map_or(0, GroupDenials::len)
+    }
+
+    /// Whether the table denies this path to the members that did not send it.
+    pub(in crate::manager) fn denies_path(&self, key: &PolicyFilteredRouteKey) -> bool {
+        self.policy_filtered
+            .get(&key.prefix)
+            .is_some_and(|paths| paths.get(&(key.source_peer, key.path_id)).is_some())
     }
 
     /// The denied prefixes, if listing them visits at most `limit` slots.
@@ -5747,6 +5816,7 @@ impl RibManager {
         retire_with_table: bool,
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
+        self.settle_denial_record(peer);
         // A withdrawal the group queued to this member may not have
         // reached it; the member's own hold ledger keeps it for a flap after
         // the move. A session teardown has already deregistered the peer and

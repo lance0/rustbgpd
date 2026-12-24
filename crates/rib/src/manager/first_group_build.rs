@@ -5,7 +5,7 @@ mod pcb;
 pub(super) use pcb::RANK_DISCARDS_BEFORE_FORCED;
 
 use super::intake::operation;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
 use smallvec::{SmallVec, smallvec};
@@ -15,6 +15,7 @@ use super::distribution::ExportMemo;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::{
     GroupRibOut, OptionalGroupRetirement, OptionalInventoryRetirement, RejectedBatchedInventory,
+    ReloadComparison,
 };
 use super::{OutboundRouteUpdate, PeerId, RibManager};
 use crate::loc_rib::{RegistrationScanStatus, registration_page_rows};
@@ -67,6 +68,8 @@ pub(super) struct FirstGroupBuild {
     writer: Option<Box<RibUpdate>>,
     // An accepted reload retains ownership even if its acknowledgement closes.
     reload: Option<Box<ReloadSource>>,
+    /// The shared move from the reload's old table to this one.
+    comparison: Option<Box<ReloadComparison>>,
     // The FIFO head needs a different cold table. The founder retains this
     // one until publication or the last physical retirement page.
     other_destination_waits: bool,
@@ -332,6 +335,7 @@ impl RibManager {
             phase: FirstGroupPhase::Scanning(None),
             writer: None,
             reload: None,
+            comparison: None,
             other_destination_waits: false,
             prepare_source: None,
             behind_turns: 0,
@@ -405,6 +409,8 @@ impl RibManager {
             self.capture_reload_summaries(replacements.iter().map(|r| r.peer), gid);
             let first = &replacements[exemplar];
             let table = self.reload_group_table(source, first.export_policy.as_ref());
+            let comparison =
+                self.begin_reload_comparison(source, replacements.iter().map(|r| r.peer));
             let source = Box::new(ReloadSource {
                 gid: source,
                 vrp: self.vrp_table.as_ref().map(std::sync::Arc::downgrade),
@@ -413,6 +419,7 @@ impl RibManager {
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
             job.reload = Some(source);
+            job.comparison = comparison;
             // The staging kernel ranks whole prefixes under the reload policy;
             // the founder's candidate pager cannot evaluate one.
             job.pcb = None;
@@ -540,12 +547,15 @@ impl RibManager {
         before - prepared.len()
     }
 
-    pub(super) fn take_authoritative_destination(&mut self, gid: usize) -> Option<GroupRibOut> {
+    pub(super) fn take_authoritative_destination(
+        &mut self,
+        gid: usize,
+    ) -> Option<(GroupRibOut, Option<Box<ReloadComparison>>)> {
         self.authoritative_reload
             .as_mut()?
             .destination
             .take_if(|job| job.gid == gid)
-            .map(|job| job.table)
+            .map(|job| (job.table, job.comparison))
     }
 
     pub(super) fn registration_waits_for_first_group(&self, peer: PeerId) -> bool {
@@ -576,12 +586,52 @@ impl RibManager {
     }
 
     pub(super) fn first_group_pending_writer(&self) -> Option<&RibUpdate> {
-        let job = self.first_group_build.as_ref()?;
-        if job.other_destination_waits {
-            self.first_group_deferred_intents.front()
-        } else {
-            job.writer.as_deref()
+        match &self.first_group_build {
+            Some(job) if !job.other_destination_waits && job.writer.is_some() => {
+                job.writer.as_deref()
+            }
+            Some(job) if job.other_destination_waits => self.first_group_deferred_intents.front(),
+            _ => self.held_for_denial_records(),
         }
+    }
+
+    /// The first retained command, if the build slot does not keep it and it
+    /// waits for records of denied paths. Route input and reads pass it, and
+    /// what must follow it is retained too.
+    pub(super) fn held_for_denial_records(&self) -> Option<&RibUpdate> {
+        let slot = self.first_group_build.as_ref();
+        if self.awaited_denials.is_empty()
+            || slot.is_some_and(|job| job.writer.is_some() || job.other_destination_waits)
+        {
+            return None;
+        }
+        self.first_group_deferred_intents.front()
+    }
+
+    /// The clients that `update` gives another policy while they lack part of
+    /// their records. A rollback names clients that never moved, too.
+    pub(super) fn clients_lacking_denials(&self, update: &RibUpdate) -> HashSet<PeerId> {
+        let replacements = match operation(update) {
+            RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            } if !reply.is_closed() => replacements,
+            RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                replacements
+            }
+            _ => return HashSet::new(),
+        };
+        if !self.denial_records_runnable() {
+            return HashSet::new();
+        }
+        let pending = self.pending_denial_clients();
+        let moving = replacements.iter().filter(|replacement| {
+            #[cfg(test)]
+            super::slice_timing::record_work("awaited_client_checks", 1);
+            pending.contains(&replacement.peer)
+                && self.export_chains.get(&replacement.peer) != Some(&replacement.export_policy)
+        });
+        moving.map(|replacement| replacement.peer).collect()
     }
 
     fn writer_needs_group(&mut self, update: &RibUpdate, gid: usize) -> bool {
@@ -979,6 +1029,13 @@ impl RibManager {
             .last()?
             .group
             .refused_inventory_rows_remaining()
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused_rules_remaining(&self) -> usize {
+        let owner = self.optional_destination_retirement.as_ref();
+        let refused = owner.and_then(|owner| owner.detached.last());
+        refused.map_or(0, |refused| refused.group.refused_rules_remaining())
     }
 
     /// A joining member takes the completed table. Its optional cohort proof
@@ -1500,6 +1557,9 @@ impl RibManager {
             }
             if !page.keys.is_empty() {
                 let prefixes = page.keys.into_iter().collect();
+                if let Some(comparison) = &mut job.comparison {
+                    self.forget_reload_rows(comparison, &job.table, &prefixes);
+                }
                 let memo = page_memo(&mut job.memo);
                 job.table = if job.reload.is_some() {
                     #[cfg(any(test, feature = "bench-internals"))]
@@ -1508,6 +1568,9 @@ impl RibManager {
                 } else {
                     self.stage_first_group_page(job.gid, job.table, &prefixes, memo)
                 };
+                if let Some(comparison) = &mut job.comparison {
+                    self.compare_reload_rows(comparison, &job.table, &prefixes);
+                }
             }
             // Errors are never subtracted, so a second one already decides the
             // fallback at publication. Stop before staging the rest of the table.
@@ -1522,13 +1585,20 @@ impl RibManager {
                 return;
             }
         }
-        // Once discovery ends, drain a finite ingress frontier. A steady
-        // stream can otherwise leave a small repair backlog on *every* page.
-        if job.reload.is_some() && self.loc_rib.registration_discovery_finished() {
+        let discovered = self.loc_rib.registration_discovery_finished();
+        if let Some(comparison) = &mut job.comparison {
+            self.advance_reload_comparison(comparison, &job.table);
+        }
+        let walked = job.comparison.as_ref().is_none_or(|c| c.walked());
+        // Once discovery ends and the old table is read, drain a finite
+        // ingress frontier. A steady stream can otherwise leave a small
+        // repair backlog on *every* page.
+        if job.reload.is_some() && discovered && walked {
             self.capture_first_group_commit_frontier();
         }
         if self.loc_rib.registration_scan_status() != RegistrationScanStatus::Ready
             || !self.pending_route_batches.is_empty()
+            || !walked
         {
             self.first_group_build = Some(job);
             return;
@@ -1539,7 +1609,11 @@ impl RibManager {
         }
         if let Some(writer) = job.writer.as_deref() {
             self.capture_first_group_commit_frontier();
-            if !self.first_group_commit_frontier_reached() {
+            let settled = job
+                .comparison
+                .as_ref()
+                .is_none_or(|comparison| self.reload_comparison_settled(comparison));
+            if !settled || !self.first_group_commit_frontier_reached() {
                 self.first_group_build = Some(job);
                 return;
             }
@@ -1645,7 +1719,10 @@ impl RibManager {
                 inventories: SmallVec::new(),
                 detached: smallvec![DetachedDestination {
                     gid: unused.gid,
-                    group: OptionalGroupRetirement::with_refusal(unused.table, None),
+                    group: OptionalGroupRetirement::with_refusal(
+                        unused.table,
+                        unused.comparison.map(ReloadComparison::into_rejected),
+                    ),
                     interned_policy: None,
                     withdrawn: BTreeSet::new(),
                     transition_source: false,
@@ -1676,6 +1753,9 @@ impl RibManager {
             return;
         }
         job.stop_scan(&mut self.loc_rib);
+        if let Some(comparison) = &mut job.comparison {
+            self.stop_reload_comparison(comparison);
+        }
         if job.reload.is_some() {
             // Preserve the cold/uncertain inventory decision. Only the existing
             // cohort ensure may consume this table, in this exclusive turn.
@@ -1795,6 +1875,9 @@ impl RibManager {
         self.note_paced_fallback(PacedJob::ReloadBuild, cause, job.peer);
         self.seal_first_group_commit_frontier();
         job.stop_scan(&mut self.loc_rib);
+        if let Some(comparison) = &mut job.comparison {
+            self.stop_reload_comparison(comparison);
+        }
         job.phase = FirstGroupPhase::Retiring;
         self.first_group_build = Some(job);
     }
@@ -1817,6 +1900,13 @@ impl RibManager {
                 self.first_group_build = Some(job);
                 return;
             }
+        }
+        if let Some(comparison) = &mut job.comparison {
+            if !comparison.retire_page(&mut budget) {
+                self.first_group_build = Some(job);
+                return;
+            }
+            job.comparison = None;
         }
         let retired = if let Some(pcb) = &mut job.pcb {
             pcb.retire(&mut job.table, budget)
