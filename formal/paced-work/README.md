@@ -103,6 +103,14 @@ front of the queue, stops counting unfinished turns, or stops counting
 turns that did not move the scan. Shortening the
 normal interval must violate `FairShare` (exit 12).
 
+## Where the rules come from
+
+All rules of both models are internal consistency; there is no outside source.
+BGP does not say how an implementation divides its work. The
+[RIB lifecycle](../../docs/reference/rib-lifecycle.md) and the list of
+[paced-job fallbacks](../../docs/reference/operations.md#paced-job-fallbacks)
+describe the behavior for operators.
+
 ## What the actor did under finite input
 
 These are observations, not rate limits. An optimized Rust test on
