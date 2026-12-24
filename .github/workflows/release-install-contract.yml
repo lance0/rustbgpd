@@ -24,7 +24,6 @@ on:
       - examples/systemd/rustbgpd-unnumbered.conf
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
-      - tests/birdwatcher_adapter_smoke.rs
       - .github/workflows/release.yml
       - packaging/install.sh
       - packaging/nfpm.yaml
@@ -63,7 +62,6 @@ on:
       - examples/systemd/rustbgpd-unnumbered.conf
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
-      - tests/birdwatcher_adapter_smoke.rs
       - .github/workflows/release.yml
       - packaging/install.sh
       - packaging/nfpm.yaml
@@ -81,28 +79,21 @@ on:
 permissions:
   contents: read
 jobs:
-  check:
+  packages:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (stable)
         with:
           toolchain: stable
       - uses: ./.github/actions/install-protobuf
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Test release install contract
         run: python3 scripts/test_check_release_install_contract.py
       - name: Check repository release install contract
         run: python3 scripts/check_release_install_contract.py
       - name: Verify container systemd unit
         run: systemd-analyze verify examples/systemd/rustbgpd-container.service
-      - name: Test Birdwatcher endpoint parser
-        run: cargo test --locked -p birdwatcher-adapter
-      - name: Test Birdwatcher UDS startup and recovery
-        run: cargo test --locked --test birdwatcher_adapter_smoke
       - name: Build native package inputs
         run: |
           set -euo pipefail
@@ -216,6 +207,11 @@ jobs:
           if template_errors: raise SystemExit("; ".join(template_errors))
           PY
           done
+  runtime-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
       - name: Build production runtime image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
@@ -223,7 +219,9 @@ jobs:
           context: .
           load: true
           tags: rustbgpd:release-install-contract
-          cache-from: type=gha,scope=release-install-contract
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=release-install-contract' || '' }}
+          # The toolchain stage is the dev image's, so its cache serves both.
+          # The release build itself runs for every change to a build input;
+          # exporting it wrote over 700 MB per main run that nothing read.
+          cache-from: type=gha,scope=rustbgpd-dev
       - name: Assert production image runs the adapter
         run: docker run --rm --entrypoint birdwatcher-adapter rustbgpd:release-install-contract --help

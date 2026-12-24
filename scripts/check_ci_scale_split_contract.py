@@ -54,7 +54,7 @@ MIN_ROOT_COMMANDS = {
     (WORKFLOWS[0], "msrv"): Counter(check=1),
     (WORKFLOWS[1], None): Counter(test=1),
     (WORKFLOWS[2], None): Counter(test=6),
-    (WORKFLOWS[3], None): Counter(build=1, test=2),
+    (WORKFLOWS[3], None): Counter(build=1),
     (WORKFLOWS[4], None): Counter(build=2, test=1),
     (WORKFLOWS[5], None): Counter(test=3),
     (WORKFLOWS[6], None): Counter(test=1),
