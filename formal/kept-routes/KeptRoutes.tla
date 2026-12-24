@@ -419,7 +419,10 @@ HoldForReplay(x) ==
 Full(x) == \E k \in Out(x, "cap") : Paths(Known(x), Pfx(k)) >= Room(x)
 Capped(x) == IF Fault = "room-stop" THEN Out(x, "cap") # {} ELSE Full(x)
 \* Routes above a limit that came down with the policy wait for its replay.
-Owed(x) == \E f \in Families : x.debt[f] # "no" /\ (f = 1 \/ Shape.agg)
+\* "done" only serves LimitMet: the peer has answered, and what is still above the
+\* limit has until the deadline. The code owes nothing then.
+Paid(debt) == debt \in {"no", "done"}
+Owed(x) == \E f \in Families : ~Paid(x.debt[f]) /\ (f = 1 \/ Shape.agg)
 Fitting(x, set) == /\ Count(set) <= x.cap
                    /\ \A k \in Keys : Paths(set, Pfx(k)) <= Room(x)
 FitsAll(x) == Fitting(x, Wanted(x))
@@ -460,7 +463,7 @@ Final(x) ==
 \* What a hold waits for: only the work on kept routes. The old rule also
 \* waited for a peer, which may not answer, or not say that it did.
 Unfinished(x) == Work(x) \/ (/\ Fault = "peer-open" /\ All(x) /\ x.has
-                             /\ \E f \in Families : x.debt[f] # "no")
+                             /\ \E f \in Families : ~Paid(x.debt[f]))
 \* settle_import_replay and settle_import_allowance, before each turn.
 SettleReplay(x) ==
     IF ~Holds(x) \/ Unfinished(x) THEN x
@@ -482,6 +485,7 @@ Settle(x) ==
     LET y == IF x.up /\ x.stop = None THEN SettleReplay(x) ELSE x
         z == IF y.stop = None THEN SettleStore(y) ELSE y
     IN [z EXCEPT !.late = @ /\ Work(z), !.stay = @ \cap Stale(z), !.base = Least(@, Used(z)),
+                 !.debt = [f \in Families |-> IF @[f] = "done" /\ z.al.inh = 0 THEN "no" ELSE @[f]],
                  !.chg = @ /\ (Work(z) \/ z.due # Quiet \/ z.mgr # Idle \/ Started(z) \/ Open(z)),
                  !.age = IF z.act = "stop" /\ Used(z) > z.cap THEN @ ELSE 0]
 
@@ -619,7 +623,7 @@ Begin(x, f) ==
     LET y == [x EXCEPT !.win = @ \cup {f},
                 !.rib = [k \in Keys |-> IF Fams[k] = f /\ @[k].m = "new"
                                         THEN [@[k] EXCEPT !.m = "old"] ELSE @[k]],
-                !.debt[f] = IF @ = "no" THEN "no" ELSE "window"]
+                !.debt[f] = IF Paid(@) THEN @ ELSE "window"]
     IN IF ~x.has \/ (~All(x) /\ x.cov[f] = "over") THEN y
        ELSE [y EXCEPT !.swin = @ \cup {f},
                !.cov[f] = IF @ = "complete" THEN @ ELSE "refill",
@@ -632,7 +636,7 @@ End(x, f, late) ==
         y == [x EXCEPT !.win = @ \ {f}, !.owe = @ \ Of(f), !.rec = @ \ lost,
                 !.adj = [k \in Keys |-> IF k \in lost THEN None ELSE @[k]],
                 !.rib = [k \in Keys |-> IF Fams[k] = f /\ @[k].m = "old" THEN Gone ELSE @[k]],
-                !.debt[f] = IF @ = "window" THEN "no" ELSE @]
+                !.debt[f] = IF @ = "window" THEN "done" ELSE @]
         z == [y EXCEPT !.swin = @ \ {f},
                 !.kept = [k \in Keys |-> IF Fams[k] = f /\ @[k].m = "wait"
                                          THEN [@[k] EXCEPT !.m = "dead"] ELSE @[k]],
@@ -660,7 +664,7 @@ Marker(x, what, f) == \E parked \in Shape.parks :
 \* restart from routes that may still show an older policy.
 Down(x, keep) ==
     LET y == Admitted(x)
-        kept == keep /\ Shape.restart /\ \A f \in Families : x.debt[f] = "no"
+        kept == keep /\ Shape.restart /\ \A f \in Families : Paid(x.debt[f])
     IN [NoStore(y) EXCEPT !.up = FALSE, !.eor = TRUE, !.has = Reading(x) \/ x.retain,
           !.rule = IF x.retain \/ ~Local THEN "all" ELSE "validation",
           !.cov = [f \in Families |-> IF Reading(x) \/ x.retain THEN "complete" ELSE "missing"],
@@ -802,8 +806,11 @@ Request ==
                   ELSE IF Fault = "keep-dataset" /\ x.mgr.op = "data" THEN asked
                   ELSE [asked EXCEPT !.wait = @ \ {f}]
            walk == [Walk(told, f) EXCEPT !.chg = Limit,
-                          !.debt[f] = IF @ = "no" \/ Held(x, f) = {} THEN "no" ELSE "local"]
-           y == IF Covers(s, f) THEN HoldQueued(walk)
+                          !.debt[f] = IF Paid(@) THEN @ ELSE IF Held(x, f) = {} THEN "no" ELSE "local"]
+           \* A family without routes is done at once, maybe as the last one owed:
+           \* the next turn settles the limits.
+           empty == Held(x, f) = {} /\ x.al.on /\ Fault # "empty-last"
+           y == IF Covers(s, f) THEN IF empty THEN Hold(walk) ELSE HoldQueued(walk)
                 ELSE IF Refresh # None THEN ask
                 ELSE [x EXCEPT !.mgr.bad = @ \cup {f},
                         !.mgr.todo = IF Fault = "one-refusal" THEN <<>> ELSE @]
@@ -969,10 +976,12 @@ DataApplied == Settled /\ HasData(s) => \A k \in Keys :
     s.rib[k] = Expect(s, k) \/ (s.act = "block" /\ s.rib[k] = Gone) \/ LeftOut(k)
 \* "shutdown": without an allowance the count is within the limit, and with one
 \* within what it adds. When all is done it is within the limit, but routes that
-\* wait for a peer that marks no end have until the deadline to go.
+\* the peer was asked for have until the deadline to go.
 Within == s.act = "stop" /\ Runs => ~Over(s)
 LimitMet == s.act = "stop" /\ Settled =>
-    /\ Used(s) <= s.cap \/ (s.al.inh > 0 /\ ~s.al.exp)
+    /\ \/ Used(s) <= s.cap
+       \/ /\ s.al.inh > 0 /\ ~s.al.exp
+          /\ \E f \in Families : s.debt[f] # "no" /\ (f = 1 \/ Shape.agg)
     /\ ~Full(s)
 \* An allowance has one deadline. After it the replay gets no more.
 OneDeadline == s.age <= 1 /\ (s.late /\ s.act = "stop" /\ Runs => Used(s) <= s.cap)

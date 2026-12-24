@@ -2382,6 +2382,10 @@ impl PeerSession {
         if store.is_some_and(|store| store.walks[family_index(afi)].is_none()) {
             self.gr_retained_connection
                 .end_local_import_replay(afi, safi);
+            if self.import_allowance.is_some() {
+                // The next turn settles what this family may have been last for.
+                self.hold_import_limits();
+            }
         }
         self.hold_limits_for_queued_replay();
         info!(peer = %self.peer_label, ?afi, "re-evaluating retained routes instead of a route refresh");

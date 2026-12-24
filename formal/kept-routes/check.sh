@@ -109,6 +109,7 @@ job fault forget-table stop-reads NoOrderStop
 job fault keep-dataset stop-dataset HoldEnds
 job fault no-room block-warning Exact
 job fault extra-awaited validation Bounded
+job fault empty-last stop LimitMet
 job fault dropped stop-forgets NoEarlyStop
 job fault still-reads stop-reads NoEarlyStop
 job fault short-end block-return EpisodeRight

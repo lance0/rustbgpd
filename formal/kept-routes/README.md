@@ -96,9 +96,11 @@ A limit with `"shutdown"`:
 - `Within`: without an allowance, no more is accepted than the limit, and with
   one, no more than it adds.
 - `LimitMet`: when nothing is on its way, the count is within the limit, and no
-  path is kept over the limit on paths. Routes
-  above a limit that came down together with the policy may stay until the
-  deadline.
+  path is kept over the limit on paths. Two kinds of routes may stay above the
+  limit until the deadline: those that were accepted when a policy came during a
+  replay, and those above a limit that came down together with the policy. This
+  holds only if the peer was asked for a family of that limit, also once it has
+  answered.
 - `OneDeadline`: a replay has one deadline, whatever changes meanwhile, also if
   only the limit does. After it the replay gets no allowance.
 - `HoldEnds`, `Ends`: a replay raises the limits only after a change and only
@@ -154,6 +156,7 @@ limits were being built, and expects each to fail:
 | `no-room` | Paths over the limit stayed out when `"warning"` lifted it |
 | `dropped` | A policy came in the middle of a replay, and the session stopped before the peer had answered |
 | `still-reads` | The same, but only for a policy that left the kept routes in place |
+| `empty-last` | A family without routes was the last to be replayed, nothing settled the limits, and routes above the aggregate limit stayed until the deadline |
 | `short-end` | `"block"` that returned did not report its withheld routes if a received-prefix limit had left others out |
 | `extra-awaited` | Accepted routes that a replay refused during a refresh went over the bound on rejected routes |
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |

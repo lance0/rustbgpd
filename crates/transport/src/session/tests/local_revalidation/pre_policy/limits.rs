@@ -5497,3 +5497,36 @@ async fn a_policy_without_a_replay_allows_nothing_over_a_limit() {
         assert_eq!(f.session.fsm.state(), SessionState::Idle, "retain {retain}");
     }
 }
+
+/// The kept routes of both families are evaluated here, and the empty one is
+/// asked for once the other is done. The new policy leaves the count over the
+/// aggregate limit: that closes the session then, not at the deadline.
+#[tokio::test]
+async fn an_empty_family_last_does_not_leave_the_aggregate_open() {
+    for refresh in [false, true] {
+        let routes = [v4(ONE), v4(TWO)];
+        let mut f = swapping(routes, Limit::Aggregate, true, true).await;
+        if !refresh {
+            let mut negotiated = f.session.negotiated.as_deref().unwrap().clone();
+            negotiated.peer_route_refresh = false;
+            negotiated.peer_enhanced_route_refresh = false;
+            install_test_negotiated_session(&mut f.session, negotiated);
+        }
+        f.install(deny(&[])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.drain().await;
+        // Refused if the session closed already.
+        let _ = f.replay(V6).await;
+        f.drain().await;
+        assert!(
+            !f.session
+                .gr_retained_connection
+                .import_replay_owed(|_| true)
+        );
+        assert_eq!(
+            f.session.fsm.state(),
+            SessionState::Idle,
+            "refresh {refresh}"
+        );
+    }
+}
