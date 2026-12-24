@@ -6,6 +6,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - Dockerfile
+      - Dockerfile.dockerignore
       - README.md
       - LICENSES.md
       - docs/how-to/deployment.md
@@ -53,6 +54,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - Dockerfile
+      - Dockerfile.dockerignore
       - README.md
       - LICENSES.md
       - docs/how-to/deployment.md
