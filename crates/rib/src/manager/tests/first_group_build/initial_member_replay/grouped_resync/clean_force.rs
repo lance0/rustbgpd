@@ -723,18 +723,9 @@ fn a_release_after_the_close_keeps_a_stopped_resend_reachable() {
             families: vec![V6],
         }],
     });
-    m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![V6],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut m, waiter, 1);
+    for update in crate::manager::tests::receive_only_waiter(waiter, 1, &[V6]) {
+        m.handle_update(update);
+    }
     let table = (0..rows).flat_map(prefixes);
     m.handle_update(test_routes_received(
         peer_v4(SOURCE),

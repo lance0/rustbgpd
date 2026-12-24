@@ -2882,8 +2882,16 @@ restores route state from the optional shutdown checkpoint. During that
 marker-backed startup it
 captures the effective GR peer/family roster of the configured neighbors,
 static and interface-only, but waits for EoR only from sessions that have
-re-established since the restart. An interface-only neighbor joins the
-roster by interface, and its first session after the restart binds it; an
+re-established since the restart. For each negotiated family, rustbgpd
+waits if it advertised GR for that family and the neighbor sent a GR
+capability with Restart State clear. The neighbor can list other families
+or none at all (helper-only). Its list governs which routes rustbgpd keeps
+stale when **the neighbor** restarts. For example, if IPv6 unicast lacks a
+local next hop, rustbgpd suppresses IPv6 export but still waits for the
+neighbor's IPv6 End-of-RIB.
+
+An interface-only neighbor joins the roster by interface. Its first
+session after the restart binds it. An
 interface-only neighbor added at runtime is not in the roster and, like a
 static neighbor added at runtime, advertises `R=0`. Each family's
 selection-deferral roster starts dormant and applies no hold until a roster
@@ -2913,9 +2921,8 @@ During a same-address collision, ordinary replacement still re-arms the
 replacement session as an EoR waiter and stale predecessor EoR is rejected. If
 the replacement then loses and registration fails back to the exact nonzero,
 unambiguous survivor, only that survivor enters `awaiting_refresh` — and only
-when its session negotiated Enhanced Route Refresh for a GR family; a
-Restart-State, non-GR, or plain-refresh survivor is excluded instead, because
-it can never produce the BoRR/EoRR proof. Other waiters continue to block.
+when it owes a table for the family, negotiated Enhanced Route Refresh
+and rustbgpd requests a refresh for that family. Other waiters continue to block.
 Once ordinary waiters finish, the current Loc-RIB is staged immediately, but
 family EoR and route-refresh responses remain held. A post-failback BoRR arms
 the waiter and only the matching peer EoRR releases it. An ordinary EoR, stray
@@ -2987,15 +2994,24 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   and it happens at every planned restart while that neighbor is down.**
   Traffic for such a route can be lost for that time. A neighbor that returns
   but never sends End-of-RIB extends it to the end of the restart-marker
-  window. To avoid the wait for a neighbor that is known to be away, set
+  window. **Slow or staggered reconnects can also hold back a family's route
+  selection and End-of-RIB until the end of that window:** while selection
+  waits for one returned neighbor's End-of-RIB, another can return and be
+  waited for too. During the selection wait, no received routes of that family
+  are announced to any neighbor, with or without Graceful Restart. Another
+  family that is ready is still announced. To avoid the wait for a
+  neighbor that is known to be away, set
   [`admin_down = true`](#administrative-down-admin_down) or
   `graceful_restart = false` on it, or delete it, before the restart.
 - **Not waited for.** Dynamic neighbors, neighbors with `admin_down = true` at
-  startup, a neighbor that returns with Restart State set or without Graceful
-  Restart for the family, and one that is deleted during the wait. After a
-  session collision, a neighbor that falls back to its older session is waited
-  for only if it supports enhanced route refresh (RFC 7313), because its
-  End-of-RIB may have been sent already.
+  startup, and neighbors deleted during the wait. Once a session returns,
+  the same rule applies as for selection: no wait if the family was not
+  negotiated, rustbgpd did not advertise GR for it, or the neighbor sent
+  no GR capability or set Restart State. A helper-only neighbor still owes
+  End-of-RIB. After a collision, the older session may have sent it already
+  and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
+  family it can refresh with Enhanced Route Refresh (RFC 7313), until that
+  refresh ends.
 - **Changed during the wait.** The neighbors and families to wait for are
   fixed at startup. A reload that removes a family from a neighbor ends the
   wait for that family only once the neighbor returns with the new families;
@@ -3004,9 +3020,10 @@ family has returned and sent its own End-of-RIB. This needs no setting.
 - **Disabled during the wait.** Disabling a neighbor does not end the wait for
   it: it counts as missing until 30 seconds after daemon start.
 - **Not held.** Announcements and withdrawals, End-of-RIB toward a neighbor
-  that is itself restarting (Restart State) or has no Graceful Restart, and
-  the RT-Constrain family's End-of-RIB, because a neighbor can hold back its
-  VPN routes until it arrives. `/readyz` does not depend on the wait. A cold
+  that is itself restarting (Restart State) or with which rustbgpd did not
+  exchange Graceful Restart capabilities, and the RT-Constrain family's
+  End-of-RIB, because a neighbor can hold back its VPN routes until it
+  arrives. `/readyz` does not depend on the wait. A cold
   start has none.
 - **During the wait.** A ROUTE-REFRESH from a helper is kept and answered
   right after End-of-RIB, as whenever End-of-RIB is held (RFC 7313 §4), so the

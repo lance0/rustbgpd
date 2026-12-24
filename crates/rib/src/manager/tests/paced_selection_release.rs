@@ -44,18 +44,9 @@ pub(in crate::manager) fn gated_source(rx: mpsc::Receiver<RibUpdate>) -> RibMana
     let source = peer_v4(SOURCE);
     let mut manager = held_families(rx, &[(source, FAMILY)]);
     manager.test_force_ungrouped = true;
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: source,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut manager, source, 1);
+    for update in receive_only_waiter(source, 1, &[FAMILY]) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(FAMILY));
     manager
 }
@@ -391,18 +382,9 @@ fn one_release_poll_admits_only_a_bounded_page_of_group_members() {
             .any(|message| message.announce.iter().any(|row| row.prefix == prefix))
     );
 
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 254,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut manager, waiter, 254);
+    for update in receive_only_waiter(waiter, 254, &[FAMILY]) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(FAMILY));
     let mut group: Vec<_> = (3..40)
         .map(|last| (connect(&mut manager, last), false, false))
@@ -455,26 +437,13 @@ fn one_release_poll_admits_only_a_bounded_page_of_group_members() {
 /// its receiver is neither marked dirty nor counted, and its `PeerDown`
 /// clears its marker debt. Every other member gets the row, then one marker.
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one release checks the full, closed and healthy members through recovery"
-)]
 fn a_full_or_closed_writer_in_a_release_batch_leaves_the_other_members_whole() {
     let (_tx, rx) = mpsc::channel(8);
     let waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 254));
     let mut manager = held_families(rx, &[(waiter, FAMILY)]);
-    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 254,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![FAMILY],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    });
-    register_test_peer(&mut manager, waiter, 254);
+    for update in receive_only_waiter(waiter, 254, &[FAMILY]) {
+        manager.handle_update(update);
+    }
     assert!(manager.selection_deferred(FAMILY));
     register_test_peer(&mut manager, peer_v4(SOURCE), 1);
     let mut members: Vec<_> = (3..12)

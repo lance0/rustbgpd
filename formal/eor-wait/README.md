@@ -20,10 +20,28 @@ away. Only the marker toward a helper still waits for that source.
 It only shrinks. Adding a neighbor or family by reload cannot extend it.
 Removing a family from a missing neighbor keeps the same neighbor identity
 and does not shorten the wait. Its next OPEN can rule the family out. A return
-with Restart State set, without GR, without the family or with an empty GR
-family list rules the source out. A helper with an empty list can still
-keep our stale routes. A current session's End-of-RIB finishes that family's
-wait for the source. Neither exclusion nor completion is undone by a flap.
+with Restart State set, without GR or without negotiating the family rules
+the source out. The families in its own GR capability do not matter: they say
+which routes we keep when *it* restarts, not which tables it sends. RFC 4724
+§4.1 exempts only Restart State and a missing GR capability. A source that
+lists nothing (`helper`) or leaves a negotiated family out (`lists-ip`) thus
+still owes End-of-RIB for every negotiated family and holds back both
+selection and our marker, in the daemon as in the model. A current
+session's End-of-RIB finishes that family's wait for the source. Neither
+exclusion nor completion is undone by a flap.
+
+A second session of a source can replace the first and then drop
+(`Failback`). The surviving session lost the rows it had sent and is asked
+for an enhanced refresh. Its own End-of-RIB can arrive before that refresh
+and ends nothing: `End` then stands for the end of the refresh. The survivor
+can drop during it, or survive another collision. A refresh that is refused
+or never answered is a history without `End`, which `Deadline` finishes.
+
+The refresh holds back our End-of-RIB but not selection. If the gate is still
+armed, it stays armed until the refresh ends, while selection resumes once no
+other session owes its table. A new session that owes one stops selection
+again. If selection was released before the collision, only the source wait
+remains.
 
 `Limit` removes missing sources 30 seconds after process start. A source
 already sending a table keeps its place. If it drops before finishing,
@@ -56,6 +74,8 @@ writer at a time: no receiver can read another receiver's outbound markers.
   marker. It also catches a later announcement from a still-awaited source
   to an already marked helper. This second check catches the empty-table
   case even though no row was available when the marker went out.
+- `SelectionResumes` checks that selection stops only for a session that
+  still owes its own table, not for a collision survivor's refresh.
 - `Once` detects a second initial marker. Each session starts with fresh
   marker debt. Disconnect cancels that session's undelivered debt.
 - `Eventually` is a bounded obligation. From every state after the deadline,
@@ -81,13 +101,47 @@ writer at a time: no receiver can read another receiver's outbound markers.
   carried deletion needs one while a hold applies. If no service succeeds
   until all holds end, a stale key can instead leave at End-of-RIB.
 
-The controls remove the source hold (the old behavior), cut off a slow
-sender at 30 seconds, skip data, repeat a marker, ignore the restart
-deadline, wait on a restarting peer in each direction, and lose each kind
-of carried deletion. Two more prune a family at reload and make every
-dirty peer wait for resync before answering a refresh, even when only its
-sibling family is held. Each must violate its named invariant with TLC exit
-12. A timeout or a different error fails the check.
+`waiting` keeps every table still owed under RFC 4724, whether or not the
+daemon waits for it (`Awaited`). `RoutesFirst` can therefore see a table that
+the daemon ignores. An earlier version of this model took both from one rule,
+in which the list ruled the source out, and could not find that fault.
+
+The controls remove the source hold (the behavior before the wait existed),
+rule a source out by an empty GR family list (`listed`) or for a family its
+list leaves out (`partly`), so that its table follows our marker, let a
+survivor's own End-of-RIB end the wait (`survivor`), forget the wait for a
+survivor if selection was already released (`released`), stop selection for
+its refresh (`freeze`), cut off a slow sender
+at 30 seconds, skip data, repeat a marker, ignore the restart deadline, wait
+on a restarting peer in each direction, and lose each kind of carried
+deletion. Two more prune a family at reload and make every dirty peer wait
+for resync before answering a refresh, even when only its sibling family is
+held. Each must violate its named invariant with TLC exit 12. A timeout or a
+different error fails the check.
+
+## What this model assumes about others
+
+The model gives no evidence for these. If one is false, routes can be lost
+although every check passes.
+
+- **A helper keeps our stale routes for as long as we withhold End-of-RIB.**
+  RFC 4724 §4.2 lets it stop at its own timer: 360 seconds by default in FRR
+  10.7.1, 300 documented for Junos. Evidence: a lab run with FRR 10.7.1 and a
+  30-second window. Longer windows, including the default 120 seconds, and
+  other helpers: none.
+- **30 seconds is long enough for a missing source to return.** Evidence:
+  none. In a lab run where the clients returned one per second, those that
+  came after our End-of-RIB had lost routes.
+- **Stale routes survive our reconnect.** RFC 4724 §4.2 has the helper drop
+  a family at once if our OPEN does not set its Forwarding State bit, and we
+  clear that bit for families with a kernel installer
+  (`apply_local_gr_restart_state`). For those the wait saves nothing.
+  Evidence for the other families: the same FRR run.
+- **A source worth waiting for sends a GR capability.** One without it is not
+  waited for (`plain`), so its routes can follow our End-of-RIB and be
+  missing at helpers until then. GoBGP sends none by default; OpenBGPD's
+  manual documents it as on by default. Evidence that such sources return
+  early enough: none.
 
 ## Correspondence and limits
 
@@ -100,18 +154,20 @@ All Rust paths below are relative to `crates/rib/src/manager/` unless noted.
 | `Request`, `Refuse`, `Retry` | `route_refresh.rs` queues answers. `refresh_rides_resync` distinguishes outstanding data from a caught-up peer waiting only for a sibling gate. |
 | `Selection`, `Release` | `selection_deferral.rs` classifies the OPEN and evaluates the current waiters. |
 | `Announce`, `End` | `mod.rs` accepts current-session input, processes the table and selection transition, then completes the source. |
+| `Failback` | `fail_over_registration` in `peer_lifecycle.rs`, with `Awaited::Refresh` in `eor_sources.rs` and `await_collision_failback_refresh` in `selection_deferral.rs`. |
 | `Limit`, `Deadline`, `ReplayComplete` | `expire_eor_sources`, selection expiry and `eor_grace.rs`. Replay completion changes grace only. |
 | `Data`, `Marker` | `peer_lifecycle.rs` flushes carried deletions. `eor_hold.rs` tests the holds on each offer, sends after the data and retires the obligation. |
 
-A service stands for ordered delivery, not one actor turn or TCP write.
-The model omits collision failback, interface rebinding, simultaneous
-writers competing for credit, retained inbound routes after a drop, ORF,
-RT-Constrain, policy, Add-Path and the carry limit. It counts initial
-markers separately from refresh answers. A retry represents an entire
-enhanced refresh response, not the individual packets or timer scheduling.
-The model starts after startup filtering and uses one grace flag in the
-injection runs, not per-family controller deadlines. A source drop removes its row. Local
-and received keys do not collide here. The restart hold model covers
-replacement at the same key, unread envelopes and the documented candidate
-exceptions. Neither model guarantees delivery to a permanently blocked
-writer or after shutdown.
+A service stands for ordered delivery, not one actor turn or TCP write. The
+model covers a collision in one step, only for a source and only for one
+that supports enhanced refresh; without it a survivor is not waited for. It
+omits interface rebinding, simultaneous writers competing for credit,
+retained inbound routes after a drop, ORF, RT-Constrain, policy, Add-Path
+and the carry limit. It counts initial markers separately from refresh
+answers. A retry represents an entire enhanced refresh response, not the
+individual packets or timer scheduling. The model starts after startup
+filtering and uses one grace flag in the injection runs, not per-family
+controller deadlines. A source drop removes its row. Local and received keys
+do not collide here. The restart hold model covers replacement at the same
+key, unread envelopes and the documented candidate exceptions. Neither model
+guarantees delivery to a permanently blocked writer or after shutdown.
