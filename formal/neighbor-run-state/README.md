@@ -17,6 +17,8 @@ One static neighbor, its session with a bounded command queue, and everything th
 - a session replaced outside a reload, as a config transaction or an API edit does it, with or without `admin_down`, or failing and leaving no neighbor
 - session crashes and the crash latch
 
+The BFD rules come from RFC 5882 §4.1 and §4.2, and from the [`[neighbors.bfd]` settings](../../docs/reference/configuration.md). The other rules are rustbgpd's own operator contract. Routes that Graceful Restart keeps are not modeled, so neither is their [removal at a BFD failure](../../docs/reference/rfc-notes.md#rfc-9384--bfd-down-cease-subcode).
+
 TLC checks the model. It does not run the Rust code. The recipe also checks that TLC takes every action. The table at the end was made by hand; nothing checks it, so it can go stale.
 
 | Property | Meaning |

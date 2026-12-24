@@ -15,6 +15,9 @@ of them between any two pages.
 One page holds one route. The model compares the neighbor's current routes,
 the kept routes and the accepted routes, each with the policy that made it.
 
+No RFC defines this. The rules are the documented behavior of
+[`retain_pre_policy`](../../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).
+
 ## Shapes
 
 | Shape | What it varies |

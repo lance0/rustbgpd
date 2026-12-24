@@ -6,6 +6,10 @@ what, while the limit is set, lowered, removed and set again? Run
 `just check-outbound-limits` from the repository root. This optional check uses
 Bash, Java and the [shared TLC runner](../tlc.sh). Allow about half a minute.
 
+No RFC defines this limit. The rules are the documented behavior of
+`max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the
+[configuration reference](../../docs/reference/configuration.md).
+
 ## What TLC checks
 
 One client, one unicast family, four prefixes and limits of one to three. In
