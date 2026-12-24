@@ -2166,6 +2166,20 @@ impl RibManager {
             // staged residue (per-peer refresh re-eval parity).
             self.apply_group_join_counters(peer, gid, Some(family));
         } else {
+            // Capacity recovery after the first scan is not a request to
+            // resend. Diff Add-Path against the same sent slots as a page.
+            // A dirty writer needs a full answer set for the withdrawal
+            // sweep below; that sweep also owns deferred ORF withdrawals.
+            let wire = self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view);
+            let add_path_view = if replay_kind == FamilyReplayKind::PrefixLimitRecovery
+                && !self.dirty_peers.contains(&peer)
+                && !self.force_outbound_peers.contains(&peer)
+                && orf_filter.is_none()
+            {
+                wire
+            } else {
+                &refresh_view
+            };
             // Pass-scoped export memo: one refresh is a single peer, but
             // routes sharing an inbound attribute set still share the
             // post-modification attributes and AS_PATH match string.
@@ -2185,8 +2199,8 @@ impl RibManager {
                     Self::distribute_multipath_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        &refresh_view,
-                        self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view),
+                        add_path_view,
+                        wire,
                         self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
                         self.peer_local_roles.get(&peer).copied().flatten(),
                         &self.peer_is_rr_client,
@@ -2216,7 +2230,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false, // route refresh re-emits all anyway via empty refresh_view
+                        false,
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,

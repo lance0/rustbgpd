@@ -21,6 +21,16 @@ struct Client {
 
 impl Client {
     fn join(manager: &mut RibManager, n: u8, session: u64, capacity: usize) -> Self {
+        Self::join_as(manager, n, session, capacity, plain)
+    }
+
+    fn join_as(
+        manager: &mut RibManager,
+        n: u8,
+        session: u64,
+        capacity: usize,
+        shape: Shape,
+    ) -> Self {
         let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 10 + n));
         let tag = 0xfde8_0000 + u32::from(n);
         let (tx, rx) = mpsc::channel(capacity);
@@ -35,6 +45,13 @@ impl Client {
         };
         *sendable_families = vec![V4, V6];
         *export_policy = Some(community_chain(tag));
+        let mut rs_control_asn = None;
+        shape(&mut up, &mut rs_control_asn);
+        manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: session,
+            rs_control_asn,
+        });
         manager.handle_update(up);
         Self {
             peer,
@@ -75,7 +92,9 @@ impl Client {
         assert_eq!(self.rows.len(), expected.len());
         for row in expected {
             let mut attrs = row.attributes.to_vec();
-            attrs.push(PathAttribute::Communities(vec![self.tag]));
+            if self.tag != 0 {
+                attrs.push(PathAttribute::Communities(vec![self.tag]));
+            }
             assert_eq!(
                 self.rows[&row.prefix],
                 (row.peer, row.next_hop, attrs),
@@ -177,17 +196,19 @@ enum Release {
     Refuse,
 }
 
-fn setup(
-    rx: mpsc::Receiver<RibUpdate>,
-    held: Family,
-    frozen: bool,
-) -> (
+type Setup = (
     RibManager,
     Vec<Route>,
     Vec<Route>,
     Ipv4Addr,
     mpsc::Receiver<OutboundRouteUpdate>,
-) {
+);
+
+fn setup(rx: mpsc::Receiver<RibUpdate>, held: Family, frozen: bool) -> Setup {
+    setup_as(rx, held, frozen, plain)
+}
+
+fn setup_as(rx: mpsc::Receiver<RibUpdate>, held: Family, frozen: bool, shape: Shape) -> Setup {
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
         .with_selection_deferral(SelectionDeferralConfig {
             timeout: Duration::from_mins(2),
@@ -216,6 +237,7 @@ fn setup(
         unreachable!()
     };
     *export_policy = Some(community_chain(0xfde8_0000));
+    shape(&mut up, &mut None);
     m.handle_update(up);
     for msg in receive_only_waiter(peer_v4(CLIENT), 1, &[held]) {
         m.handle_update(msg);
@@ -330,6 +352,354 @@ async fn frozen_and_new_winners_reach_the_current_writer_in_both_family_orders()
         ] {
             Box::pin(release_at(held, when)).await;
         }
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// Edits a registration and its route-server control ASN.
+type Shape = fn(&mut RibUpdate, &mut Option<u32>);
+
+/// A client in the middle of its IPv6 table whose IPv4 rows the release has
+/// just sent, after `turns` more turns of its replay.
+struct Filled {
+    m: RibManager,
+    tx: mpsc::Sender<RibUpdate>,
+    client: Client,
+    rows: Vec<Route>,
+    released: Vec<Route>,
+    _observer: mpsc::Receiver<OutboundRouteUpdate>,
+}
+
+/// Turns of the client's replay. It waits until the client has read.
+fn serve(m: &mut RibManager, client: &mut Client, turns: usize) {
+    for _ in 0..turns {
+        client.read(V4);
+        m.wake_initial_member_replay();
+        assert!(m.service_initial_member_replay());
+    }
+    client.read(V4);
+}
+
+/// `before` can change the held routes while the client's replay waits.
+fn filled(turns: usize, shape: Shape, before: impl FnOnce(&mut RibManager, &mut Client)) -> Filled {
+    let (tx, rx) = mpsc::channel(8);
+    let (mut m, rows, released, _, observer) = setup_as(rx, V4, false, shape);
+    let mut client = Client::join_as(&mut m, 0, 1, 256, shape);
+    while client.rows.is_empty() {
+        assert!(m.service_initial_member_replay());
+        client.read(V4);
+    }
+    before(&mut m, &mut client);
+    m.handle_update(end_of_rib(CLIENT, V4));
+    drain_unicast_release(&mut m);
+    serve(&mut m, &mut client, turns);
+    assert!(client.markers.is_empty() && m.is_initial_member_replay(client.peer));
+    Filled {
+        m,
+        tx,
+        client,
+        rows,
+        released,
+        _observer: observer,
+    }
+}
+
+fn plain(_: &mut RibUpdate, _: &mut Option<u32>) {}
+
+fn per_client_best(up: &mut RibUpdate, _: &mut Option<u32>) {
+    let RibUpdate::PeerUp {
+        per_client_best,
+        export_policy,
+        ..
+    } = up
+    else {
+        unreachable!()
+    };
+    *per_client_best = true;
+    *export_policy = None;
+}
+
+const PREPEND: rustbgpd_wire::LargeCommunity = rustbgpd_wire::LargeCommunity {
+    global_admin: 64_999,
+    local_data1: 101,
+    local_data2: 0,
+};
+
+/// The export policy removes the control community, so a change of it alone
+/// leaves the group's row as it was.
+fn strips_control(up: &mut RibUpdate, control: &mut Option<u32>) {
+    let RibUpdate::PeerUp { export_policy, .. } = up else {
+        unreachable!()
+    };
+    let mut policy = community_chain(0xfde8_0000).policies[0].policy.clone();
+    policy.entries[0].modifications.large_communities_remove = vec![PREPEND];
+    *export_policy = Some(rustbgpd_policy::PolicyChain::new(vec![policy]));
+    *control = Some(PREPEND.global_admin);
+}
+
+fn with_pref(mut row: Route, pref: u32) -> Route {
+    row.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::LocalPref(pref),
+    ]);
+    row
+}
+
+/// The changed row reaches the client before the rescan and in the middle of it.
+#[tokio::test(start_paused = true)]
+async fn a_change_of_a_released_row_is_sent_during_the_rescan() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    for turns in [0, 1, 3] {
+        let mut t = filled(turns, plain, |_, _| {});
+        assert_eq!(t.client.released, HELD, "{turns}");
+        for row in &mut t.released {
+            row.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Incomplete)]);
+        }
+        t.m.handle_update(update(SOURCE, t.released.clone()));
+        drain_route_chunks(&mut t.m);
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A forced resend sends every released row again: the session's wire
+/// attributes changed, which no route shows.
+#[tokio::test(start_paused = true)]
+async fn a_forced_resend_repeats_the_released_rows() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    for (turns, dirty) in [(0, false), (3, false), (0, true)] {
+        let mut t = filled(turns, plain, |_, _| {});
+        assert_eq!(t.client.released, HELD, "{turns}");
+        if dirty {
+            // The next batch of the release finds the request.
+            t.m.force_outbound_peers.insert(t.client.peer);
+            assert!(t.m.mark_outbound_dirty(t.client.peer));
+            assert!(t.m.recover_initial_member_replay(
+                t.client.peer,
+                crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout
+            ));
+        } else {
+            let (reply, _) = oneshot::channel();
+            t.m.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer: t.client.peer,
+                reply,
+                done: None,
+            });
+        }
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+        assert_eq!(t.client.released, 2 * HELD, "{turns} {dirty}");
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// The client has the best route itself and gets the second one. A change of
+/// the second one alone changes only this client's row.
+#[tokio::test(start_paused = true)]
+async fn a_changed_second_best_route_reaches_its_client() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    for turns in [0, 3] {
+        let mut t = filled(turns, per_client_best, |m, client| {
+            let mut own = with_pref(v4_rows(6)[5].clone(), 900);
+            set_peer(&mut own, client.peer);
+            m.handle_update(update(Ipv4Addr::new(192, 0, 2, 10), vec![own]));
+            drain_route_chunks(m);
+        });
+        t.client.tag = 0;
+        assert_eq!(t.client.released, HELD, "{turns}");
+        t.released[5] = with_pref(t.released[5].clone(), 7);
+        t.m.handle_update(update(SOURCE, vec![t.released[5].clone()]));
+        drain_route_chunks(&mut t.m);
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// The group's row stays the same, but this client must now see a longer path.
+#[tokio::test(start_paused = true)]
+async fn a_changed_control_community_reaches_its_client() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let path = |asns: Vec<u32>| {
+        PathAttribute::AsPath(AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(asns)],
+        })
+    };
+    let origin = PathAttribute::Origin(Origin::Igp);
+    for turns in [0, 3] {
+        let mut t = filled(turns, strips_control, |m, _| {
+            let mut row = v4_rows(6)[5].clone();
+            row.attributes = AttrSet::new(vec![origin.clone(), path(vec![65_001])]);
+            m.handle_update(update(SOURCE, vec![row]));
+            drain_route_chunks(m);
+        });
+        assert_eq!(t.client.released, HELD, "{turns}");
+        let row = &mut t.released[5];
+        row.attributes = AttrSet::new(vec![
+            origin.clone(),
+            path(vec![65_001]),
+            PathAttribute::LargeCommunities(vec![PREPEND]),
+        ]);
+        t.m.handle_update(update(SOURCE, vec![row.clone()]));
+        drain_route_chunks(&mut t.m);
+        row.attributes = AttrSet::new(vec![origin.clone(), path(vec![65_001, 65_001])]);
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// Another session of a waiting neighbor stops a release that has sent its
+/// rows. A change made in that second hold goes out with the second release.
+#[tokio::test(start_paused = true)]
+async fn a_second_release_sends_what_changed_since_the_first() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let failback = |m: &mut RibManager, session: u64, change: Option<&Route>| {
+        for message in receive_only_waiter(peer_v4(CLIENT), session, &[V4]) {
+            m.handle_update(message);
+        }
+        if let Some(row) = change {
+            assert!(m.selection_deferred(V4));
+            m.handle_update(update(SOURCE, vec![row.clone()]));
+            drain_route_chunks(m);
+        }
+        m.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(CLIENT),
+            session_id: session,
+        });
+        drain_unicast_release(m);
+    };
+    for turns in [0, 3] {
+        let (tx, rx) = mpsc::channel(8);
+        let (mut m, mut rows, mut released, _, _observer) = setup(rx, V4, false);
+        let mut client = Client::join(&mut m, 0, 1, 256);
+        while client.rows.is_empty() {
+            assert!(m.service_initial_member_replay());
+            client.read(V4);
+        }
+        failback(&mut m, 2, None);
+        serve(&mut m, &mut client, turns);
+        assert_eq!(client.released, HELD, "{turns}");
+        released[5].attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Incomplete)]);
+        failback(&mut m, 3, Some(&released[5]));
+        assert!(m.is_initial_member_replay(client.peer), "{turns}");
+        let (afi, safi) = V4;
+        for end in [false, true] {
+            let (peer, session_id) = (peer_v4(CLIENT), 1);
+            m.handle_update(if end {
+                RibUpdate::EndRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                }
+            } else {
+                RibUpdate::BeginRouteRefresh {
+                    peer,
+                    session_id,
+                    afi,
+                    safi,
+                }
+            });
+        }
+        drain_unicast_release(&mut m);
+        rows.extend(released);
+        finish(m, tx, std::slice::from_mut(&mut client), V4, &rows).await;
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A blackhole passes the hold, so the client has a row of the held family
+/// before the release. Its replacement waits behind the pages at the release.
+#[tokio::test(start_paused = true)]
+async fn a_row_from_before_the_release_is_not_taken_for_a_fresh_one() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let blackhole = |origin| {
+        let mut row = make_indexed_route(77, SOURCE);
+        set_peer(&mut row, PeerId::LOCAL);
+        row.origin_type = crate::route::RouteOrigin::Local;
+        row.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(origin),
+            PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+        ]);
+        row
+    };
+    let inject = |m: &mut RibManager, route| {
+        let reply = oneshot::channel().0;
+        m.handle_update(RibUpdate::InjectRoute { route, reply });
+    };
+    let mut t = filled(
+        0,
+        |up, control| {
+            per_client_best(up, control);
+            let RibUpdate::PeerUp {
+                per_client_best, ..
+            } = up
+            else {
+                unreachable!()
+            };
+            *per_client_best = false;
+        },
+        |m, client| {
+            inject(m, blackhole(Origin::Igp));
+            while client.released == 0 {
+                assert!(m.service_initial_member_replay());
+                client.read(V4);
+            }
+            assert!(client.rows.len() < LIVE);
+            inject(m, blackhole(Origin::Incomplete));
+        },
+    );
+    t.client.tag = 0;
+    t.rows.extend(t.released);
+    t.rows.push(blackhole(Origin::Incomplete));
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// The two best routes ask to be withheld, so a route-server client gets the
+/// third. A change of the third alone reaches it.
+#[tokio::test(start_paused = true)]
+async fn a_changed_fallback_route_reaches_its_client() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let row = |source, pref, withheld: bool| {
+        let mut row = with_pref(v4_rows(6)[5].clone(), pref);
+        set_peer(&mut row, peer_v4(source));
+        if withheld {
+            let mut attributes = row.attributes.to_vec();
+            attributes.push(PathAttribute::LargeCommunities(vec![
+                rustbgpd_wire::LargeCommunity {
+                    local_data1: 0,
+                    ..PREPEND
+                },
+            ]));
+            row.attributes = AttrSet::new(attributes);
+        }
+        row
+    };
+    let shape = |up: &mut RibUpdate, control: &mut Option<u32>| {
+        per_client_best(up, control);
+        *control = Some(PREPEND.global_admin);
+    };
+    for turns in [0, 3] {
+        let mut t = filled(turns, shape, |m, _| {
+            for (source, pref, withheld) in [
+                (SOURCE, 900, true),
+                (V6_WAITER, 800, true),
+                (CLIENT, 700, false),
+            ] {
+                m.handle_update(update(source, vec![row(source, pref, withheld)]));
+                drain_route_chunks(m);
+            }
+        });
+        t.client.tag = 0;
+        assert_eq!(t.client.released, HELD, "{turns}");
+        t.released[5] = row(CLIENT, 600, false);
+        t.m.handle_update(update(CLIENT, vec![t.released[5].clone()]));
+        drain_route_chunks(&mut t.m);
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
     }
     TEST_PAGE_ROWS.set(page);
 }

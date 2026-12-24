@@ -29,6 +29,7 @@ const CLIENTS: u8 = 6;
 const PEERS: u8 = 8;
 const LOCAL: u8 = 0;
 const KEYS: usize = 14 * 16;
+const CONTROL_ASN: u32 = 64_999;
 const BOTH: [Family; 2] = [V4, V6];
 
 fn address(n: u8) -> Ipv4Addr {
@@ -140,10 +141,6 @@ enum Kind {
     Reflected,
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts about one test client"
-)]
 struct Client {
     n: u8,
     session: u64,
@@ -160,13 +157,9 @@ struct Client {
     /// Nothing sent before the hold can still arrive.
     quiet_rows: [bool; 2],
     quiet_marker: [bool; 2],
-    /// A reload moved it while a family was held: rows of that family that
-    /// came all the same.
-    reloaded_in_hold: bool,
     /// Its End-of-RIB waited for the release. A hold that starts and ends at
     /// once does not make a marker already on its way wait.
     waited: [bool; 2],
-    early: usize,
     /// Refreshes it asked for and may still be answered.
     asked: [usize; 2],
     messages: usize,
@@ -194,20 +187,11 @@ impl Client {
             changed: false,
             quiet_rows: [false; 2],
             quiet_marker: [false; 2],
-            reloaded_in_hold: false,
             waited: [false; 2],
-            early: 0,
             asked: [0; 2],
             messages: 0,
             received: 0,
         }
-    }
-
-    /// Known gap: a client that joins a group first seen inside a hold has no
-    /// record of sent rows, so a reload that moves it into an older table sends
-    /// that table before the release. The test only counts these rows.
-    fn may_be_early(&self, prefix: Prefix) -> bool {
-        self.reloaded_in_hold && !self.ends.contains(&BOTH[slot_of(&prefix)])
     }
 
     fn table(&self) -> Table {
@@ -238,17 +222,13 @@ impl Client {
             for key in update.unicast_withdrawals() {
                 self.rows.remove(key);
             }
-            for row in update.announce.iter() {
-                if update.announce_source_exclusion == Some(row.peer) {
+            for (index, row) in update.announce.iter().enumerate() {
+                if !update.announces(index) {
                     continue;
                 }
                 assert_ne!(row.peer, id(self.n), "{context}: own route came back");
-                let early = self.quiet_rows[slot_of(&row.prefix)] && row.peer != PeerId::LOCAL;
-                if early && self.may_be_early(row.prefix) {
-                    self.early += 1;
-                }
                 assert!(
-                    !early || self.may_be_early(row.prefix),
+                    !self.quiet_rows[slot_of(&row.prefix)] || row.peer == PeerId::LOCAL,
                     "{context}: client {} got {:?} while its family is held",
                     self.n,
                     row.prefix
@@ -303,6 +283,8 @@ struct Shape {
     threshold: usize,
     build: usize,
     page: usize,
+    /// Clients act on route-server control communities, and some rows have them.
+    control: bool,
 }
 
 impl Shape {
@@ -368,7 +350,6 @@ struct Seen {
     tables: usize,
     rows: usize,
     received: usize,
-    early: usize,
 }
 
 fn routes(n: u8, session: u64, announced: Vec<Route>, withdrawn: Vec<(Prefix, u32)>) -> RibUpdate {
@@ -394,7 +375,7 @@ fn registration(
     families: &[Family],
     policy: Option<PolicyChain>,
     helper: bool,
-) -> [RibUpdate; 2] {
+) -> Vec<RibUpdate> {
     let context = RibUpdate::SetPeerGracefulRestartContext {
         peer: id(n),
         session_id,
@@ -442,7 +423,16 @@ fn registration(
             *orr_vantage = shape.reflector.then_some(vantage);
         }
     }
-    [context, up]
+    let mut messages = vec![context];
+    if shape.control {
+        messages.push(RibUpdate::SetPeerRsControl {
+            peer: id(n),
+            session_id,
+            rs_control_asn: Some(CONTROL_ASN),
+        });
+    }
+    messages.push(up);
+    messages
 }
 
 fn new_manager(rx: mpsc::Receiver<RibUpdate>, shape: Shape) -> RibManager {
@@ -506,6 +496,14 @@ fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
 impl World {
     /// `record_limit` caps one client's record of sent routes, in bytes.
     fn new(seed: u64, record_limit: Option<usize>) -> Self {
+        Self::shaped(seed, record_limit, |_, _| {})
+    }
+
+    fn shaped(
+        seed: u64,
+        record_limit: Option<usize>,
+        adjust: impl FnOnce(&mut Shape, &mut dyn FnMut(usize) -> usize),
+    ) -> Self {
         let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x5bd1_e995;
         let mut pick = |bound: usize| {
             rng = rng
@@ -521,7 +519,7 @@ impl World {
             Kind::PerClientBest,
             Kind::Reflected,
         ];
-        let shape = Shape {
+        let mut shape = Shape {
             kinds: [Kind::Plain, kinds[pick(6)], kinds[pick(6)]],
             reflector: pick(4) == 0,
             local: pick(4) == 0,
@@ -531,7 +529,9 @@ impl World {
             threshold: [1, 1, 40][pick(3)],
             build: [1, 1, 60, usize::MAX][pick(4)],
             page: 2 + pick(16),
+            control: false,
         };
+        adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);
         let waiters: Vec<_> = (1..=PEERS)
             .filter(|n| !roster(*n).is_empty())
@@ -738,12 +738,25 @@ impl World {
         set_peer(&mut row, id(n));
         let pref = 50 + 10 * u32::try_from(self.next(12)).unwrap();
         let tag = 0x0001_0000 + u32::try_from(self.next(4)).unwrap();
-        row.attributes = AttrSet::new(vec![
+        let mut attributes = vec![
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath { segments: vec![] }),
             PathAttribute::LocalPref(pref),
             PathAttribute::Communities(vec![tag]),
-        ]);
+        ];
+        if self.shape.control && self.next(2) == 0 {
+            // Withhold the row from every client or one, or none.
+            let to = [0, 1 + self.next(CLIENTS.into())][self.next(2)];
+            let to = if to == 0 {
+                0
+            } else {
+                64_600 + u32::try_from(to).unwrap()
+            };
+            attributes.push(PathAttribute::LargeCommunities(vec![
+                rustbgpd_wire::LargeCommunity::new(CONTROL_ASN, 0, to),
+            ]));
+        }
+        row.attributes = AttrSet::new(attributes);
         if n == LOCAL {
             row.origin_type = crate::route::RouteOrigin::Local;
         } else {
@@ -885,7 +898,6 @@ impl World {
         if let Some(at) = self.clients.iter().position(|client| client.n == n) {
             let client = self.clients.remove(at);
             self.seen.received += client.received;
-            self.seen.early += client.early;
         }
         self.senders.remove(&n);
         for slot in 0..2 {
@@ -1040,7 +1052,6 @@ impl World {
             if only.is_none_or(|n| n == client.n) {
                 client.policy.clone_from(&policy);
                 client.changed = true;
-                client.reloaded_in_hold |= client.quiet_rows.contains(&true);
                 replacements.push(PeerExportPolicyReplacement {
                     peer: id(client.n),
                     export_policy: policy.clone(),
@@ -1059,7 +1070,7 @@ impl World {
             reply,
         })
         .await;
-        let mut pending = match self.answer(response).await.unwrap() {
+        let pending = match self.answer(response).await.unwrap() {
             ExportPolicyCohortOutcome::Committed => vec![],
             ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => peers,
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. } => {
@@ -1073,6 +1084,14 @@ impl World {
             }
             ExportPolicyCohortOutcome::Yielded { .. } => unreachable!("not prepared"),
         };
+        self.apply_paced(&replacements, pending).await;
+    }
+
+    async fn apply_paced(
+        &mut self,
+        replacements: &[PeerExportPolicyReplacement],
+        mut pending: Vec<PeerId>,
+    ) {
         let mut cost = None;
         while !pending.is_empty() {
             let (reply, response) = oneshot::channel();
@@ -1319,7 +1338,6 @@ impl World {
             self.seen.tables += 1;
             self.seen.rows += expected.len();
             self.seen.received += client.received;
-            self.seen.early += client.early;
         }
     }
 
@@ -1347,13 +1365,25 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// Histories that kept a stale route when the release of one family deleted
-/// the record of a client whose other family was still going out in pages.
-const LITTLE_ROOM: [u64; 7] = [21, 322, 795, 871, 1024, 1191, 1235];
+/// the record of a client whose other family was still going out in pages, and
+/// one (25) that finds a withdrawal sweep that stops after its first page.
+const LITTLE_ROOM: [u64; 8] = [21, 25, 322, 795, 871, 1024, 1191, 1235];
 
+/// Histories that found a planted defect no early history finds: a policy move
+/// that holds no rows back (64), or moves a client without a record of sent
+/// routes with the others (193 and 291), a paced table that ignores a release
+/// (328 and 666), and pages beside a held family that has routes (the rest).
+const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
+
+// A long run chooses the histories itself: HOLD_FIRST=1000 HOLD_SEEDS=3000
+// cargo test --release -p rustbgpd-rib --lib random_holds_match
 #[tokio::test(start_paused = true)]
 async fn random_holds_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
-    run(first..first + setting("HOLD_SEEDS", 40), None).await;
+    match setting("HOLD_SEEDS", 0) {
+        0 => run((0..60).chain(FOUND), None).await,
+        count => run(first..first + count, None).await,
+    }
 }
 
 /// The same with room for only a few dozen routes in each client's record.
@@ -1406,7 +1436,6 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         all.tables += seen.tables;
         all.rows += seen.rows;
         all.received += seen.received;
-        all.early += seen.early;
     }
     let did: Vec<_> = names
         .iter()
@@ -1414,4 +1443,323 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Move {
+    Clean,
+    Batch,
+    Paced,
+    Single,
+}
+
+impl World {
+    /// Give `n` no export policy, with one of the commands a reload sends.
+    /// Whether the batch handed it back.
+    async fn drop_policy(&mut self, n: u8, how: Move) -> bool {
+        self.clock += 1;
+        let client = self.clients.iter_mut().find(|client| client.n == n);
+        let client = client.expect("a connected client");
+        client.policy = None;
+        client.changed = true;
+        let replacements = vec![PeerExportPolicyReplacement {
+            peer: id(n),
+            export_policy: None,
+            original_registration: None,
+        }];
+        match how {
+            Move::Clean => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPolicies {
+                    preparation: None,
+                    replacements,
+                    reply,
+                })
+                .await;
+                let outcome = self.answer(response).await.unwrap();
+                assert!(matches!(
+                    outcome,
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+                ));
+            }
+            Move::Batch => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: replacements.clone(),
+                    reply,
+                })
+                .await;
+                let pending = self.answer(response).await.unwrap();
+                let handed_back = !pending.is_empty();
+                self.apply_paced(&replacements, pending).await;
+                return handed_back;
+            }
+            Move::Paced => self.apply_paced(&replacements, vec![id(n)]).await,
+            Move::Single => {
+                let (reply, response) = oneshot::channel();
+                self.send(RibUpdate::ReplacePeerExportPolicy {
+                    peer: id(n),
+                    expected_registration: None,
+                    export_policy: None,
+                    reply,
+                })
+                .await;
+                self.answer(response).await.unwrap();
+            }
+        }
+        false
+    }
+
+    /// `n` connects as a client that reads everything.
+    async fn connect(&mut self, n: u8, families: &[Family], policy: Option<PolicyChain>) {
+        self.clock += 1;
+        self.sessions += 1;
+        let (out, rx) = mpsc::channel(64);
+        let mut client = Client::new(n, self.sessions, rx, families);
+        client.policy.clone_from(&policy);
+        client.joined = self.clock;
+        self.session_up(n, families, false);
+        self.settle_holds();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            client.quiet_rows[slot] = hold.holds_rows();
+            client.quiet_marker[slot] = hold.holds_marker();
+            client.waited[slot] = hold.holds_marker();
+        }
+        self.clients.push(client);
+        for message in registration(n, self.sessions, out, self.shape, families, policy, true) {
+            self.send(message).await;
+        }
+        for _ in 0..50 {
+            self.poll().await;
+        }
+    }
+}
+
+// The first client of a group has no record of sent routes when it connects in
+// a hold. A policy change that puts it in a group from before the hold, whose
+// table is complete, still sends it no held route until the release. The reads
+// in `World::poll` fail on one that comes early.
+#[tokio::test(start_paused = true)]
+async fn a_policy_move_in_a_hold_sends_no_held_route() {
+    for how in [Move::Batch, Move::Paced, Move::Single, Move::Clean] {
+        for (kind, families, ipv6_held) in [
+            (Kind::Plain, &BOTH[..1], false),
+            (Kind::Plain, &BOTH[..1], true),
+            (Kind::Plain, &BOTH[..], false),
+            (Kind::Plain, &BOTH[..], true),
+            (Kind::PerClientBest, &BOTH[..], false),
+        ] {
+            let mut world = World::new(4, None);
+            world.shape.kinds = [kind; 3];
+            world.context = format!("{how:?} {kind:?} {families:?} IPv6 held {ipv6_held}");
+            // The group without a policy has its table before the hold.
+            world.connect(5, families, None).await;
+            world.announce(5, 60).await;
+            world
+                .connect(2, &BOTH[..1], Some(community_chain(0x0002_0001)))
+                .await;
+            world
+                .connect(6, families, Some(community_chain(0x0002_0002)))
+                .await;
+            if ipv6_held {
+                world
+                    .connect(3, &BOTH[1..], Some(community_chain(0x0002_0003)))
+                    .await;
+            }
+            world.drop_policy(6, how).await;
+            for _ in 0..50 {
+                world.poll().await;
+            }
+            assert!(world.holds[0].holds_rows(), "{}", world.context);
+            if matches!(how, Move::Clean) {
+                world.drop_policy(6, Move::Batch).await;
+            }
+            world.withdraw(5, 20).await;
+            world.finish().await;
+            world.compare();
+            assert!(world.seen.rows > 0, "{}", world.context);
+        }
+    }
+}
+
+// A reload in a hold keeps the shared move, whether or not the hold keeps a
+// route from the client. Its live family has the new policy before the release.
+#[tokio::test(start_paused = true)]
+async fn a_policy_move_in_a_hold_stays_shared() {
+    for (kind, held_route) in [
+        (Kind::Plain, false),
+        (Kind::Plain, true),
+        (Kind::PerClientBest, true),
+    ] {
+        let mut world = World::new(4, None);
+        world.shape.kinds = [kind; 3];
+        world
+            .connect(5, &BOTH[..=usize::from(held_route)], None)
+            .await;
+        world.announce(5, 60).await;
+        world.connect(3, &BOTH[1..], None).await;
+        assert!(world.holds[1].holds_rows() && !world.holds[0].holds_rows());
+        let policy = Some(community_chain(0x0002_0002));
+        world.connect(6, &BOTH, policy).await;
+        assert!(!world.drop_policy(6, Move::Batch).await);
+        for _ in 0..50 {
+            world.poll().await;
+        }
+        assert!(world.holds[1].holds_rows());
+        let client = world.clients.iter().find(|client| client.n == 6).unwrap();
+        assert!(!client.rows.is_empty());
+        for (key, row) in &client.rows {
+            assert!(!row.contains("131074"), "{key:?} has the old policy");
+        }
+        world.finish().await;
+        world.compare();
+    }
+}
+
+impl World {
+    /// Connect a client and leave its first table waiting.
+    async fn start_first_table(&mut self, n: u8) {
+        self.clock += 1;
+        self.sessions += 1;
+        let policy = (self.next(2) == 0).then(|| community_chain(0x0002_0000));
+        let policy = policy.filter(|_| self.shape.kind(n) == Kind::Plain);
+        let (out, rx) = mpsc::channel([1, 2, 64, 64][self.next(4)]);
+        let mut client = Client::new(n, self.sessions, rx, &BOTH);
+        client.policy.clone_from(&policy);
+        client.joined = self.clock;
+        self.session_up(n, &BOTH, false);
+        self.settle_holds();
+        for (slot, hold) in self.holds.iter().enumerate() {
+            client.quiet_rows[slot] = hold.holds_rows();
+            client.quiet_marker[slot] = hold.holds_marker();
+            client.waited[slot] = hold.holds_marker();
+        }
+        self.clients.push(client);
+        for message in registration(n, self.sessions, out, self.shape, &BOTH, policy, true) {
+            self.send(message).await;
+        }
+        for family in BOTH {
+            self.end_of_rib(n, family).await;
+        }
+    }
+
+    /// One family is out, the other is held, and clients connect. The hold
+    /// ends while their first tables are still going out in pages, and rows of
+    /// both families keep changing before, between and behind those pages.
+    async fn release_beside_first_tables(&mut self) {
+        let held = self.next(2);
+        self.context = format!("{} held {held}", self.context);
+        for n in [7, 8] {
+            self.join(n).await;
+            self.end_of_rib(n, BOTH[1 - held]).await;
+        }
+        for _ in 0..6 {
+            for n in [7, 8] {
+                self.announce(n, 60).await;
+            }
+        }
+        // The groups' tables are there before the clients that matter.
+        for n in [5, 6] {
+            let policy = (n == 6).then(|| community_chain(0x0002_0000));
+            let policy = policy.filter(|_| self.shape.kind(n) == Kind::Plain);
+            self.connect(n, &BOTH, policy).await;
+        }
+        for n in [1, 2, 3, 4] {
+            self.start_first_table(n).await;
+        }
+        for n in [1, 2, 3, 4] {
+            let count = [0, 3, 30][self.next(3)];
+            self.announce(n, count).await;
+        }
+        for _ in 0..self.next(20) {
+            self.poll().await;
+        }
+        // Without a failback the hold ends here. With one its rows go out, a
+        // second one stops the release, and later its rows go out again.
+        let again = self.next(3) == 0;
+        if again {
+            self.end_of_rib(8, BOTH[held]).await;
+            self.failback(7).await;
+        } else {
+            for n in [7, 8] {
+                self.end_of_rib(n, BOTH[held]).await;
+            }
+        }
+        let busy = 1 + self.next(8);
+        for step in 0..60 {
+            if again && step == 2 {
+                self.failback(8).await;
+            } else if again && step == 20 {
+                for n in [7, 8] {
+                    self.end_refresh(n, BOTH[held]).await;
+                }
+            }
+            for _ in 0..=self.next(6) {
+                self.poll().await;
+            }
+            if self.next(8) >= busy {
+                continue;
+            }
+            let n = 7 + u8::try_from(self.next(2)).unwrap();
+            let client = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            match self.next(16) {
+                0..=6 => {
+                    let count = [1, 1, 2, 20][self.next(4)];
+                    self.announce(n, count).await;
+                }
+                7..=9 => {
+                    let count = [1, 1, 3, 20][self.next(4)];
+                    self.withdraw(n, count).await;
+                }
+                10 => self.announce(client, 10).await,
+                11 => self.withdraw(client, 1).await,
+                12 => {
+                    if let Some(client) = self.clients.iter_mut().find(|c| c.n == client) {
+                        client.parked ^= true;
+                        client.was_parked = true;
+                    }
+                }
+                13 if self.next(2) == 0 => {
+                    let (reply, _) = oneshot::channel();
+                    self.send(RibUpdate::RefreshPeerOutbound {
+                        peer: id(client),
+                        reply,
+                        done: None,
+                    })
+                    .await;
+                }
+                14 if self.next(3) == 0 && !self.shape.kinds.contains(&Kind::PerClientBest) => {
+                    self.reload(Some(client)).await;
+                }
+                15 if !again && self.next(3) == 0 => {
+                    self.leave(n, false).await;
+                    self.join(n).await;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_releases_beside_a_first_table_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 60) {
+        let limit = [None, None, None, Some(4_000)][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, limit, |shape, pick| {
+            shape.kinds = match pick(3) {
+                0 => [Kind::Plain; 3],
+                1 => [Kind::PerClientBest; 3],
+                _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
+            };
+            shape.control = pick(3) == 0;
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = [1, usize::MAX][pick(2)];
+            shape.page = 2 + pick(6);
+        });
+        world.release_beside_first_tables().await;
+        world.finish().await;
+        world.compare();
+    }
 }

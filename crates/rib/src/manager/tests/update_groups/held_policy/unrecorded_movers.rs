@@ -1,0 +1,170 @@
+use super::*;
+use crate::manager::slice_timing::checkpoint_count;
+
+const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 54);
+
+/// Holds the routes [`add_ipv6_rows`] adds.
+const BLOCK: &str = "2001:db8:8800::";
+
+fn add_ipv6_rows(fleet: &mut BatchedPcbFleet, rows: usize) {
+    let base = u128::from(BLOCK.parse::<Ipv6Addr>().unwrap());
+    let announced: Vec<_> = (0..rows as u128)
+        .map(|i| {
+            let prefix = Ipv6Prefix::new(Ipv6Addr::from(base + (i << 64)), 64);
+            let mut route = make_v6_route(prefix, "2001:db8::54".parse().unwrap());
+            set_peer(&mut route, peer_v4(SOURCE));
+            route
+        })
+        .collect();
+    fleet.manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+        announced,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while fleet.manager.process_next_route_chunk() {}
+}
+
+/// Work of one policy change for `count` clients without a record, while IPv4
+/// waits and `rows` more IPv6 routes and an injected one are live, and of the
+/// release after it.
+fn move_and_release(count: usize, rows: usize) -> [usize; 2] {
+    let mut fleet =
+        replacement_readiness_fleet_n(&deny_prefixes_chain(&[]), u8::try_from(count + 1).unwrap());
+    add_ipv6_rows(&mut fleet, rows);
+    let injected = Ipv6Prefix::new("2001:db8:9900::".parse().unwrap(), 48);
+    inject_local(&mut fleet.manager, local_route(Prefix::V6(injected), 100));
+    let movers = fleet.members[..count].to_vec();
+    let change = |fleet: &mut BatchedPcbFleet, tag| {
+        let (reply, mut answer) = oneshot::channel();
+        fleet
+            .manager
+            .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&movers, &community_chain(tag)),
+                reply,
+            });
+        assert_eq!(answer.try_recv().unwrap().unwrap(), [] as [PeerId; 0]);
+    };
+    change(&mut fleet, OLD);
+    let mut clients: Vec<Client> = (0..count).map(|_| Client::default()).collect();
+    for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+        client.read(rx);
+        assert_eq!(client.routes.len(), rows + 5);
+    }
+    let _waiter = arm(&mut fleet);
+    for &peer in &fleet.members[..count] {
+        fleet.manager.owe_eor(peer, FAMILY);
+        fleet.manager.release_group_admitted_keys(peer);
+        assert!(fleet.manager.initial_group_admitted(peer).is_none());
+    }
+
+    let before = checkpoint_count();
+    change(&mut fleet, NEW);
+    let moved = checkpoint_count() - before;
+    for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+        client.read(rx);
+        for ((prefix, _), (_, tags)) in &client.routes {
+            let live = matches!(prefix, Prefix::V6(_));
+            assert_eq!(tags, &[if live { NEW } else { OLD }], "{prefix:?}");
+        }
+        client.order.clear();
+    }
+
+    let before = checkpoint_count();
+    fleet.manager.expire_selection_deferral();
+    while double_move::release_turn(&mut fleet.manager) {}
+    let released = checkpoint_count() - before;
+    for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+        client.read(rx);
+        assert_eq!(client.order.len(), 2, "only the two IPv4 routes waited");
+        assert_eq!((client.routes.len(), client.markers), (rows + 5, 1));
+        assert!(client.routes.values().all(|(_, tags)| tags == &[NEW]));
+    }
+    [moved, released]
+}
+
+/// Neither the move nor the release visits a live route once for each client:
+/// a client costs one step for 64 of them.
+#[test]
+fn moving_clients_without_a_record_does_not_visit_the_live_table_for_each() {
+    const ROWS: usize = 1024;
+    let growth = |count| {
+        let (one, two) = (
+            move_and_release(count, ROWS),
+            move_and_release(count, 2 * ROWS),
+        );
+        [two[0] - one[0], two[1] - one[1]]
+    };
+    let (few, many) = (growth(8), growth(32));
+    for (few, many) in few.into_iter().zip(many) {
+        assert!(
+            many - few <= (32 - 8) * ROWS / 16,
+            "{ROWS} more rows cost {few} steps with 8 clients and {many} with 32"
+        );
+    }
+}
+
+/// A policy that starts to allow many live routes adds them to each record.
+/// One command does that for only as many clients as the two tables have rows
+/// for. The others take their own paced moves, with the same routes.
+#[test]
+fn one_command_records_new_routes_for_a_bounded_number_of_clients() {
+    const ROWS: usize = 1100;
+    let block = Prefix::V6(Ipv6Prefix::new(BLOCK.parse().unwrap(), 40));
+    let mut old = deny_prefixes_chain(&[block]);
+    old.policies[0].policy.entries[0].le = Some(64);
+    let new = deny_prefixes_chain(&[]);
+    let mut fleet = replacement_readiness_fleet_n(&old, 6);
+    replace_all(&mut fleet, 5..6, &new);
+    add_ipv6_rows(&mut fleet, ROWS);
+    let mut clients: Vec<Client> = (0..5).map(|_| Client::default()).collect();
+    for (at, rx) in fleet.receivers[..5].iter_mut().enumerate() {
+        while rx.try_recv().is_ok() {}
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            fleet
+                .manager
+                .handle_route_refresh_request(fleet.members[at], afi, Safi::Unicast);
+            clients[at].read(rx);
+            clients[at].markers = 0;
+        }
+        assert_eq!(clients[at].routes.len(), 4);
+    }
+    let _waiter = arm(&mut fleet);
+    fleet.manager.initial_member_replays.min_routes = Some(1);
+    for &peer in &fleet.members[..5] {
+        fleet.manager.owe_eor(peer, FAMILY);
+        fleet.manager.release_group_admitted_keys(peer);
+    }
+    let pending = replace_all(&mut fleet, 0..5, &new);
+    assert_eq!(pending, fleet.members[1..5]);
+    finish_paced_replacements(&mut fleet.manager, pending, &new);
+    for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+        client.read(rx);
+        assert_eq!((client.routes.len(), client.markers), (ROWS + 4, 0));
+    }
+    fleet.manager.expire_selection_deferral();
+    while double_move::release_turn(&mut fleet.manager) {}
+    for (client, rx) in clients.iter_mut().zip(&mut fleet.receivers) {
+        client.read(rx);
+        assert_eq!((client.routes.len(), client.markers), (ROWS + 4, 1));
+    }
+}
+
+fn replace_all(
+    fleet: &mut BatchedPcbFleet,
+    members: std::ops::Range<usize>,
+    policy: &PolicyChain,
+) -> Vec<PeerId> {
+    fleet
+        .manager
+        .apply_export_policy_replacements_deferring_residual(batch_replacements(
+            &fleet.members[members],
+            policy,
+        ))
+        .unwrap()
+}

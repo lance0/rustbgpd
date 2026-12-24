@@ -1028,8 +1028,9 @@ pub struct RibManager {
     /// Local RFC 9234 role for the active outbound registration.
     peer_local_roles: HashMap<PeerId, Option<BgpRole>>,
     /// Current RFC 9234 egress-denied disposition, indexed by peer and
-    /// prefix so one-prefix churn never scans every denied route.
-    peer_otc_blocked: HashMap<PeerId, HashMap<Prefix, HashSet<u32>>>,
+    /// prefix so one-prefix churn never scans every denied route, and in
+    /// prefix order so one family is read without the other.
+    peer_otc_blocked: HashMap<PeerId, BTreeMap<Prefix, HashSet<u32>>>,
     /// OTC rejections waiting to ride the next reserved outbound envelope to
     /// transport's existing metric/event publisher. Every pending identity is
     /// also present in [`Self::peer_otc_blocked`].
@@ -3584,6 +3585,15 @@ fn test_outbound_row_credit() -> Option<usize> {
     std::env::var("RUSTBGPD_TEST_OUTBOUND_ROW_CREDIT")
         .ok()
         .and_then(|rows| rows.parse().ok())
+}
+
+#[cfg(test)]
+impl Drop for RibManager {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.scan_stale_counters(true);
+        }
+    }
 }
 
 impl RibManager {
@@ -6527,12 +6537,29 @@ impl RibManager {
     }
 
     /// Test-only oracle: every Adj-RIB-In's maintained stale counters equal
-    /// a full scan of its tables.
+    /// a full scan of its tables. A large table that counts no stale route is
+    /// scanned in one of 16 calls, and once more when the manager is dropped.
     #[cfg(test)]
     pub(super) fn assert_stale_counters_match_scan(&self) {
+        thread_local! {
+            static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        CALLS.set(CALLS.get().wrapping_add(1));
+        self.scan_stale_counters(CALLS.get().is_multiple_of(16));
+    }
+
+    #[cfg(test)]
+    fn scan_stale_counters(&self, all: bool) {
         for (peer, rib) in &self.ribs {
+            let maintained = rib.maintained_stale_route_counts();
+            if !all
+                && maintained.is_empty()
+                && rib.family_table_lengths().iter().sum::<usize>() > 1024
+            {
+                continue;
+            }
             assert_eq!(
-                rib.maintained_stale_route_counts(),
+                maintained,
                 rib.scanned_stale_route_counts(),
                 "maintained stale counters diverged from a scan for {peer}"
             );

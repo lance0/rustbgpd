@@ -39,6 +39,9 @@ The second first-group column has a policy writer ordering the affected peer.
 | Ordinary advertised-route read | C | C | C | Q | C | Q |
 | Readiness | C | C | C | C | C | C |
 
+Replay is that of a grouped client. The private first table of an Add-Path
+client also starts over when a limit that withheld a route is raised.
+
 A redirect keeps the writer; a flap ends its obligation. `DirtyAge` compares
 successive ages (clean, new, older, saturated). A scan restart doesn't count
 as writer progress. `FallbackRecorded` requires a matching recorded cause

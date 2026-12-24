@@ -61,11 +61,13 @@ fn assert_table(client: &Client, expected: impl IntoIterator<Item = (Prefix, u32
     assert_eq!(client.routes.len(), count, "unexpected client identity");
 }
 
-fn release_turn(manager: &mut RibManager) -> bool {
+pub(super) fn release_turn(manager: &mut RibManager) -> bool {
     if manager.unicast_release_runnable() {
         manager.advance_unicast_release();
     } else if manager.next_late_release_join().is_some() {
         manager.recover_late_release_join();
+    } else if manager.resync_tick_pending() {
+        manager.resync_dirty_peers(true);
     } else {
         return false;
     }
@@ -176,14 +178,14 @@ fn daemon_episodes(manager: &RibManager) -> f64 {
 }
 
 #[test]
-fn two_movers_spend_one_daemon_fallback_and_both_admit_the_unheld_family() {
+fn a_first_move_without_room_sends_the_live_family_and_no_held_route() {
     let [gone, kept, free, v6b] = fixture_prefixes();
     let mut fleet = old_fleet(free);
     let latest = policy(NEW, Some(gone));
     replace(&mut fleet.manager, &fleet.members[3..4], &latest);
     let mut clients: [Client; 3] = Default::default();
-    // Enough OLD identities that losing one private member list frees the
-    // cost of retaining the other mover's one newly admitted IPv6 identity.
+    // Enough OLD identities that dropping one mover's record frees the room
+    // for the other mover's one new IPv6 route.
     let bulk = (0..1024).map(|i| Ipv4Prefix::new(Ipv4Addr::from(0x0ac8_0000 + i), 32));
     for chunk in bulk.clone().collect::<Vec<_>>().chunks(128) {
         distribute_direct_routes(&mut fleet.manager, SOURCE, chunk.iter().copied());
@@ -208,26 +210,29 @@ fn two_movers_spend_one_daemon_fallback_and_both_admit_the_unheld_family() {
         client.read(rx);
         assert_eq!(client.markers, 0);
     }
-    // Identify the two roles from the actual writer outcome, not iteration
-    // order or the ledger's account of what it believes it delivered.
-    let failed: Vec<_> = (0..2)
-        .filter(|&i| !clients[i].routes.contains_key(&(gone, 0)))
-        .collect();
+    // With room for its new route or without, a mover gets the live family at
+    // once and keeps the held one as it was.
+    for client in &clients[..2] {
+        assert_table(
+            client,
+            old.clone()
+                .chain([free])
+                .map(|p| (p, if matches!(p, Prefix::V6(_)) { NEW } else { OLD })),
+        );
+    }
+    let refused = |i: &usize| {
+        let peer = fleet.members[*i];
+        fleet.manager.group_recovery_fallback(peer).is_some()
+    };
+    let failed: Vec<_> = (0..2).filter(refused).collect();
     assert_eq!(
         failed.len(),
         1,
-        "only one mover needs main's fallback payload"
+        "one dropped record makes room for the other"
     );
     let failed = failed[0];
     let funded = 1 - failed;
     let current = bulk.map(Prefix::V4).chain([kept, free, v6b]);
-    assert_table(&clients[failed], current.clone().map(|p| (p, NEW)));
-    assert_table(
-        &clients[funded],
-        old.clone()
-            .chain([free])
-            .map(|p| (p, if matches!(p, Prefix::V6(_)) { NEW } else { OLD })),
-    );
     assert_table(&clients[2], old.clone().map(|p| (p, OLD)));
     assert_eq!(
         fleet
@@ -248,9 +253,11 @@ fn two_movers_spend_one_daemon_fallback_and_both_admit_the_unheld_family() {
     assert!((daemon_episodes(&fleet.manager) - 1.).abs() < f64::EPSILON);
 
     fleet.manager.expire_selection_deferral();
-    finish_release(&mut fleet, &mut clients[funded], funded);
-    assert_table(&clients[funded], current.map(|p| (p, NEW)));
-    assert_eq!(clients[funded].markers, 1);
+    for i in [funded, failed] {
+        finish_release(&mut fleet, &mut clients[i], i);
+        assert_table(&clients[i], current.clone().map(|p| (p, NEW)));
+        assert_eq!(clients[i].markers, 1);
+    }
     clients[2].read(&mut fleet.receivers[2]);
     assert_table(&clients[2], old.map(|p| (p, OLD)));
     assert!((daemon_episodes(&fleet.manager) - 1.).abs() < f64::EPSILON);

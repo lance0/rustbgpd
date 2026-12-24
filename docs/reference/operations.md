@@ -639,8 +639,9 @@ and drops the edits that waited for a restart. The daemon records the SHA-256
 of that config in the metadata first. If it stops before the undo ends, the
 next start uses the config file only if it has that digest. Its policy and
 dataset files must still match the journal, as for the raw prior: if one changed
-or is gone, the daemon refuses to start until you put back the earlier file. It
-leaves the config file in place, saves no candidate, and says so in the boot
+or is gone, the daemon refuses to start until you put back the earlier file. The
+error names the first file that differs, or says that the list of files differs.
+With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
 restored as above.
 
@@ -836,9 +837,16 @@ candidate load. An abort or timer rollback of a confirmed transaction does not
 read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
-whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`; a pure `[[fib_tables]]` transaction with unchanged external inputs
-remains safe and committable because it stages only the FIB table set.
+whenever they are present, even unchanged. A candidate without a config change
+still returns `NOOP`, with one exception: a direct `ApplyConfigTransaction` call
+with a `confirm_id` gets `FAILED_PRECONDITION` if a policy or dataset file is not
+the accepted one. `rbgp config apply` plans first, so after an edit of such a
+file it still prints `noop`. A transaction that changes only `[[fib_tables]]`
+stages only the FIB table set, so it commits even if a dataset has other
+contents than the accepted one. With `--confirm-id` it needs the accepted files like every other
+transaction, because a restart in the confirm window checks them. The plan does
+not know about the confirmation, so it can still say `committable`; the apply
+is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run
@@ -2919,10 +2927,18 @@ a dataset-dependent policy, a per-client-best source that cannot use a
 speculative destination, or an empty cohort. It also counts each client
 handed back because the new policy denies more paths than the local RIB has
 routes, over 1,024 for all clients together, and the shared move has no room
-to record them for another client.
+to record them for another client. While route selection waits for End-of-RIB,
+it also counts each client handed back because the records of sent routes
+would gain more routes in one command than the old and new tables have.
 When no member is ready for a shared move, the batch counts
 `ineligible_shape` only if it did not already count a member refusal for that
 cohort.
+`missing_proof` counts each client handed back because it connected while
+route selection waits for End-of-RIB after a restart, the new policy's table
+has routes that must wait, and the RIB has no record of what it sent that
+client. The shared move makes that record first for most clients. It leaves
+out, for example, a client with an outbound prefix limit or with a route that
+its session cannot carry.
 `slot_busy` means another job held the needed slot. `unpublished_table` means
 the source table was absent. `inventory_rejected` means the source had
 OTC-blocked routes or the shared delta could not represent the members'

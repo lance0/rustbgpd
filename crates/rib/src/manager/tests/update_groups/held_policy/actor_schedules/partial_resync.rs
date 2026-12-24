@@ -161,10 +161,11 @@ impl Case {
     }
 
     fn check_no_dirty_attempts(&mut self) {
-        // This is the only potentially dirty member. The timer writes
-        // its cursor before either a paged or a one-turn attempt.
+        // Only the moved members can be dirty. The timer writes its
+        // cursor before either a paged or a one-turn attempt.
         let m = &mut self.fleet.manager;
-        assert!(m.dirty_peers.iter().all(|p| *p == self.fleet.members[0]));
+        let moved = [self.fleet.members[0], self.fleet.members[3]];
+        assert!(m.dirty_peers.iter().all(|p| moved.contains(p)));
         let mut attempts = 0;
         for _ in 0..8 {
             m.dirty_resync_cursor = None;
@@ -682,7 +683,9 @@ fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
         m.pending_group_admitted.set_test_peer_limit(0);
         assert!(m.loc_rib.len() >= m.initial_member_replay_min_routes());
         let pending = case.move_pair(&next);
-        assert_eq!(pending, [peer]);
+        // The second member owes more than a page of held withdrawals, so it
+        // cannot give up its record either.
+        assert_eq!(pending, [peer, case.fleet.members[3]]);
         let m = &case.fleet.manager;
         let r = m.authoritative_transition_receipts.last().unwrap();
         assert_eq!(
@@ -691,7 +694,7 @@ fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
                 r.emits_degraded,
                 r.held_list_growth_refused
             ),
-            (1, 1, 2)
+            (2, 2, 2)
         );
         assert_eq!(m.grouped_member_of(peer), source);
         assert!(!m.dirty_peers.contains(&peer));

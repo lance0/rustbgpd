@@ -487,7 +487,9 @@ async fn add_path_clients_with_role_orr_or_per_client_best_page_in_steady_input(
     use std::net::IpAddr;
 
     for kind in ["role", "orr", "per_client_best"] {
-        let (manager, tx, incumbent) = published(4, false);
+        let (mut manager, tx, incumbent) = published(4, false);
+        // One page a turn, however fast the build is.
+        manager.flush_poll_budget = std::time::Duration::ZERO;
         let peer = receiver(1);
         let (mut up, rx) = add_path_peer_up(peer, 2);
         let mut client = Vec::new();

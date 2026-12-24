@@ -225,6 +225,10 @@ impl PeerSession {
         self.offer_siblings(swept);
         self.reconcile_max_prefix_modes();
         self.sync_max_prefix_capacity_metrics();
+        // This may be what the kept input lacked when a table changed.
+        for afi in [Afi::Ipv4, Afi::Ipv6] {
+            self.evaluate_with_tables_in_use(afi);
+        }
     }
 
     /// A rejected announcement inside an open window is a replay of that
