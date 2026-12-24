@@ -550,7 +550,7 @@ fn check(
     };
     let mut case = case(family, change, grouped, 2, before, awaited.is_some());
     if matches!(change, Change::ClientRole { .. }) {
-        // Before the hold: a row that turns stale inside it is a new winner.
+        // Enter retention before the hold so the new session can change role.
         case.retain_source();
         case.settle();
     }

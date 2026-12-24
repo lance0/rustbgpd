@@ -49,7 +49,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Route-server control, single best | Table build **paced**, with the first client's control index; initial table **paced** from 10,000 routes, also for each client of a rejoining cohort | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured |
 | BGP Role `route_server` or `provider` | As the same client without a role; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain; not measured | As plain. Role shape not measured |
 | BGP Role `route_server_client`, `customer` or `peer`, which can withhold a route | Table build and initial table together in **one turn**; not measured | As plain; not measured | Resync **one turn**; not measured | As plain; not measured | As plain if nothing is OTC-blocked; not measured | As plain; not measured | As plain. Role shape not measured |
-| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Large fanout uses narrow key pages |
+| Route-server per-client best | Cold policy-free eBGP unicast group build, with no role or with `route_server` or `provider`, and initial table **paced**; with export policy, initial table **one turn** | Window; per-client ranking not measured | Policy-free eBGP: as plain. With export policy: resync **one turn**. Not measured | One turn per request, never shared | A cohort's table is built in pages from 10,000 routes, then committed in **one turn**; other members **paced** by command | **paced** between batches, as plain; a crowded prefix alone | Selection **paced** above 1,024 unicast slots, otherwise one turn. Quiet delivery can use larger pages when all receivers are grouped |
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | Initial unicast table **paced** from 10,000 routes; with an outbound prefix limit, as kept private. Not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | Selection as its row above; separate unicast pages per AFI |
@@ -642,12 +642,22 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member's changes (more than about 4,096 changed keys during the join, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
-  of a one-turn resync: it rescans the table in pages, sending each key's
-  current row against what the member was sent, then sweeps the member's
+  of a one-turn resync: it starts its own pass through the group table in
+  prefix order, so neighboring routes with equal attributes can share an
+  UPDATE. The same page limit and rules for denied routes and table growth
+  apply as on the shared scan below, with one difference: when the denied
+  routes fit in one page, they follow the table as a list and the pass
+  skips the Loc-RIB. It checks each current row against
+  what the member was sent, then sweeps the member's
   admitted keys in pages to withdraw those the table no longer holds.
   It also pages through the member's export-policy denials for routes that
-  left the table meanwhile. End-of-RIB still follows the complete table,
-  once. A replay that rewinds more than 8 times (repair-log overflows, or
+  left the table meanwhile. If one unicast family leaves the startup hold
+  while the other is still going out in pages, the release sends the missing
+  routes first. For a family that started empty, the rescan skips those
+  announcements while their routes remain current. A change or a failed
+  delivery can require a resend. The client can still see earlier pages
+  of the other family again. End-of-RIB follows the complete
+  table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
   the join completes. A policy reload can redirect a partial unicast
@@ -1612,6 +1622,13 @@ for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
 
+A grouped client that connects before the first awaited source can
+receive End-of-RIB for an empty table before the hold starts. Another
+client can connect while the release is running. The RIB keeps a sorted
+record of the routes each of them was sent, and merges each page of new
+keys into it. The merge uses only the slots already reserved for those
+keys.
+
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
 call may finish one prefix beyond that budget. The extra work depends on the
@@ -1736,40 +1753,38 @@ remains fails the registration over to the survivor
 **Entry into graceful restart.** Entry marks the source's retained unicast
 routes stale, with a readiness checkpoint per table slot. It also deletes
 routes that an earlier restart left stale, unless the ended session signaled a
-graceful end. A stale route only ranks lower than before, so two kinds of
-prefix keep their winner and what every receiver was sent. The RIB neither
-re-selects them nor stages them again:
+graceful end or the family can still become long-lived stale. Ordinary GR changes neither a route's rank nor its equal-cost
+membership. The RIB copies the stale flag to the stored winner without
+selecting paths or preparing new advertisements. When the neighbor sends
+back the same path, the RIB clears the flag the same way. This applies to
+all families, including when a client receives more than one path.
 
-- The source has the only path. The stored best route is marked stale where
-  it is.
-- Another peer's path already wins, and no receiver uses per-client best,
-  Add-Path send or ORR. Those receivers can be sent a path that did not win,
-  so one of them anywhere in the receiver set turns this rule off for every
-  prefix.
+BMP Loc-RIB monitoring still needs the winner's status, and a pending or
+active selection hold must record which routes to reconsider at release.
+Both keep the full selection pass. During an RPKI or ASPA validation walk,
+a returning unicast route also goes through selection. Otherwise, the walk
+updates a retained route's verdict when it reaches that route.
 
-Every other retained prefix is re-selected and distributed: the source's path
-wins but another path exists, or the source has several paths. So are the
-prefixes of routes that entry deleted. All retained unicast prefixes are
-re-selected while BMP Loc-RIB monitoring is on, which reports the winner's
-staleness, and while a selection hold is pending or active for any family. A family that goes
-straight to long-lived staleness (restart time zero) is selected once, when
-its routes are promoted. Other address families re-select every retained key.
-A prefix that is not re-selected sends no best-changed route event. The FIB
-still reads its candidates again, because a stale path can leave an
-equal-cost set. During an RPKI or ASPA validation walk, a prefix that is not
-re-selected gets its new verdict when the walk reaches it, as every other
-untouched prefix does.
+The RIB still selects and distributes changes when entry deletes a path,
+when a path is missing at End-of-RIB, or when the restart timer expires.
+A unicast family that goes straight to long-lived staleness (restart time
+zero) needs selection at promotion, not at the preceding mark.
+
+A unicast prefix that is not selected again sends no best-changed route
+event. The FIB still reads its candidates again to pick up the new flags.
+EVPN route events and the EVPN dataplane snapshot still follow the flag.
 
 For a source with at most 1,024 physical unicast slots, all of this happens
 in one turn. For a larger table, that turn only starts the departure job
 described below. The job goes through the source's table in prefix order, in
 pages of at most 1,024 paths. Each page marks its routes stale, deletes the
-ones an earlier restart left, re-selects its prefixes and is delivered before
-the next begins. A page takes whole prefixes, so one with more paths than that
-has a page of its own. No read sees a half-marked table, because reads of the
-family and of the neighbor's state wait for the last page, which also sets
-`bgp_gr_stale_routes`. Routes that go straight to long-lived staleness take
-that state, and leave if tagged `NO_LLGR`, in their page. The same pages
+ones an earlier restart left, selects the prefixes whose result changes and
+is delivered before the next begins. A page takes whole prefixes, so one with
+more paths than that has a page of its own. No read sees a half-marked table,
+because reads of the family and of the neighbor's state wait for the last
+page, which also sets `bgp_gr_stale_routes`. Routes that go straight to
+long-lived staleness take that state, and leave if tagged `NO_LLGR`, in
+their page. The same pages
 promote a table whose restart timer ends while the source is still away. What
 may run between two pages is listed under *What a live departure job holds*.
 In particular:
@@ -1787,7 +1802,7 @@ In particular:
   has a backup route for it, as it can when a session ends without a restart.
   The client never exceeds its limit, and gets the backup when a slot frees.
 
-A larger table is still re-selected in one turn, and counted once in
+A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
 holds the slot (`slot_busy`), when a selection hold is pending or active for
 any family (`selection_release`), and as `ineligible_shape` in these cases:
@@ -1801,8 +1816,8 @@ returned.
 table again. For a source with more than 1,024 physical unicast slots, its
 IPv4 or IPv6 unicast End-of-RIB runs in the same job. Each page removes the
 routes of that family that are still stale, re-selects and delivers their
-prefixes, and leaves the rows that came back alone: they were selected when
-their UPDATE arrived. If every route came back, there is no page. What the job
+prefixes, and leaves the rows that came back alone: their UPDATE already
+settled them. If every route came back, there is no page. What the job
 holds is the same as for the restart, with these differences:
 
 - Only the family of the End-of-RIB is held. Best-path lookups of the other
@@ -1940,8 +1955,8 @@ unicast and RT-Constrain keep their existing teardown paths. This
 threshold applies to ordinary loss outside graceful restart.
 [Admission and page sizing](../../crates/rib/src/manager/source_departure.rs).
 
-- While a primary UPDATE waits, private unicast and FlowSpec pages take up
-  to 16 keys. A plain grouped unicast roster can stage up to 256 keys.
+- While a primary UPDATE waits, private unicast, per-client best and FlowSpec
+  pages take up to 16 keys. A plain grouped unicast roster can stage up to 256 keys.
   An independent, unicast-only UPDATE from another peer at the head of
   the primary queue can run once the staged page finishes its receiver
   pass. A conflicting head stays in place and holds later messages.
@@ -1950,8 +1965,16 @@ threshold applies to ordinary loss outside graceful restart.
   private unicast or FlowSpec page is 65,536 divided by the receiver count,
   with a minimum of one key and a maximum of 256. A quiet page for a plain
   grouped unicast roster is up to 1,024 keys, whatever the roster size.
-  Dirty, forced, owing or helper-stale receivers keep the narrow schedule. Mixed rosters, Add-Path send, per-client best and resolved ORR
-  keep narrow unicast key pages. The actor checks the queue between units.
+  If every receiver of the family is grouped and at least one group uses
+  per-client best, the page limit is the smaller of 8,192 divided by the
+  roster size and 256 divided by the number of per-client best groups, but
+  at least 16 prefixes. Each such group ranks the page for itself, so with 16
+  or more of them pages stay at 16. Larger pages reduce the number of
+  small withdrawals. An independent UPDATE arriving during a page waits
+  for that page to finish.
+  Dirty, forced, owing or helper-stale receivers keep the narrow schedule.
+  Mixed private and grouped rosters, Add-Path send, private per-client best
+  and resolved ORR keep narrow unicast key pages. The actor checks the queue between units.
   The late-arrival tests check the new best route before the last
   withdrawal for private unicast, grouped unicast and FlowSpec.
   [Actor tests](../../crates/rib/src/manager/tests/source_departure.rs).

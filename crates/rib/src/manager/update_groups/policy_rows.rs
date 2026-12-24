@@ -252,6 +252,17 @@ impl<K: Hash + Ord, V> PolicyRows<K, V> {
         }
     }
 
+    /// How many slots [`Self::iter`] walks, empty ones included.
+    pub(super) fn slots(&self) -> usize {
+        match self {
+            Self::Sharded(map) => {
+                let shards = map.shards().iter();
+                shards.fold(0, |slots, shard| slots + shard.num_buckets())
+            }
+            Self::Ordered(map) => map.len(),
+        }
+    }
+
     pub(super) fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         let (sharded, ordered) = match self {
             Self::Sharded(map) => (Some(map.iter()), None),

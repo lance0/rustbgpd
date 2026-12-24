@@ -1,42 +1,42 @@
-reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
-src/peer_manager/bfd.rs PeerManager::retry_bfd_commands_of
-src/peer_manager/bfd.rs PeerManager::bfd_start_admitted
-src/peer_manager/bfd.rs PeerManager::abort_bfd_reload
-src/peer_manager/bfd.rs PeerManager::keep_bfd_hold_across_replacement
-src/peer_manager/bfd.rs PeerManager::bfd_should_withhold
-src/peer_manager/bfd.rs PeerManager::bfd_failure_holds_replacement
-src/peer_manager/bfd.rs PeerManager::recheck_bfd_permission
-src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation
-src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change
-src/peer_manager/bfd.rs BfdCoupling::releasable_holds
-src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch
-src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified
-src/peer_manager/lifecycle.rs PeerManager::replace_max_prefix_restart
-src/peer_manager/lifecycle.rs PeerManager::rearm_max_prefix_restart
-src/peer_manager/lifecycle.rs PeerManager::restore_max_prefix_latch
-src/peer_manager/lifecycle.rs PeerManager::install_deleted_incidents
-src/peer_manager/lifecycle.rs PeerManager::enabled_before_change
-src/peer_manager/lifecycle.rs PeerManager::finish_limit_rollback
-src/peer_manager/lifecycle.rs PeerManager::explicit_enable_hold
-src/peer_manager/lifecycle.rs PeerManager::config_admin_enable
-src/peer_manager/lifecycle/transaction_limits.rs Breach::covered_by
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_limit_trial
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_admin
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_breach
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_trial_undo
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::cancel_trial_undo
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::undo_keeps_disabled
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::restored_trial_peer
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_restored_timers
-src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_trial_limits
-src/peer_manager/notifications.rs PeerManager::latch_crashed_peer
-src/peer_manager/notifications.rs PeerManager::handle_session_task_exit
-src/peer_manager/policy.rs ChangedImport::still_owns
-src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit
-src/peer_manager/mod.rs PeerManager::rolling_back_import_of
-src/peer_manager/mod.rs PeerManager::restore_transaction_config
-src/peer_manager/mod.rs PeerManager::stage_transaction_config
-src/peer_manager/unnumbered.rs PeerManager::held_latches
-src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port
-src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit
-src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy
+reviewed: 86f8d52bb2f0a75c
+src/peer_manager/bfd.rs PeerManager::retry_bfd_commands_of 49abfae2d5fedbf3
+src/peer_manager/bfd.rs PeerManager::bfd_start_admitted 0228fdf671cc6b2a
+src/peer_manager/bfd.rs PeerManager::abort_bfd_reload f8cf8726f797a680
+src/peer_manager/bfd.rs PeerManager::keep_bfd_hold_across_replacement 4ebd0390666e6570
+src/peer_manager/bfd.rs PeerManager::bfd_should_withhold 6e60ddbc183557ac
+src/peer_manager/bfd.rs PeerManager::bfd_failure_holds_replacement db2fcb85176b4b95
+src/peer_manager/bfd.rs PeerManager::recheck_bfd_permission 7b495fe5c6907c2a
+src/peer_manager/bfd.rs PeerManager::bfd_down_served_in_generation 45bfe3e356f98d28
+src/peer_manager/bfd.rs PeerManager::handle_bfd_state_change 5584c90ee08f816c
+src/peer_manager/bfd.rs BfdCoupling::releasable_holds b9933e33246ea8ac
+src/peer_manager/lifecycle.rs PeerManager::install_max_prefix_latch 1507df901009f7f2
+src/peer_manager/lifecycle.rs PeerManager::reconfigure_peer_classified 9d6e032e45bb0835
+src/peer_manager/lifecycle.rs PeerManager::replace_max_prefix_restart e314c1537be46eb5
+src/peer_manager/lifecycle.rs PeerManager::rearm_max_prefix_restart 9f808e7f7ae24b19
+src/peer_manager/lifecycle.rs PeerManager::restore_max_prefix_latch fe657816a0f3b57b
+src/peer_manager/lifecycle.rs PeerManager::install_deleted_incidents 2555f7a25ed2e327
+src/peer_manager/lifecycle.rs PeerManager::enabled_before_change b98c5ed719b8fcba
+src/peer_manager/lifecycle.rs PeerManager::finish_limit_rollback 8536a435a9cfbbcf
+src/peer_manager/lifecycle.rs PeerManager::explicit_enable_hold 44281c0598923686
+src/peer_manager/lifecycle.rs PeerManager::config_admin_enable 3edaba942e89c6f2
+src/peer_manager/lifecycle/transaction_limits.rs Breach::covered_by fdcbf95fda0ff9a4
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_limit_trial 07aca93a1fdc6d27
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_admin 3139fa0de18c69bd
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::note_trial_breach 3564fd0a785b0a33
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::begin_trial_undo 0f8f5b2a792a706a
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::cancel_trial_undo f0727f3f9453232a
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::undo_keeps_disabled 2b501b894eb0a881
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::restored_trial_peer a4a4d391afbb7264
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_restored_timers 132f6b5229f37d25
+src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_trial_limits 804fd271e07851ce
+src/peer_manager/notifications.rs PeerManager::latch_crashed_peer ac5ff28ff00030a7
+src/peer_manager/notifications.rs PeerManager::handle_session_task_exit e6874bbadde4afae
+src/peer_manager/policy.rs ChangedImport::still_owns d37342e880b4d156
+src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit b4c34631b1e4f4f0
+src/peer_manager/mod.rs PeerManager::rolling_back_import_of 475875d45e210019
+src/peer_manager/mod.rs PeerManager::restore_transaction_config a7fd051076bd7fa5
+src/peer_manager/mod.rs PeerManager::stage_transaction_config 2601b7d90d8b8534
+src/peer_manager/unnumbered.rs PeerManager::held_latches ccf05066388ebf9a
+src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port 6be52f2b359d8e00
+src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit 9912daca2b7049a6
+src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy 8e916cf4aab89dbe

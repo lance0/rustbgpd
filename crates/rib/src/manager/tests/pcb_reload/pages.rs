@@ -289,6 +289,8 @@ fn installed_with(
         primary,
         ..
     } = Exchange::with_clients(&old, &[], profile);
+    // Which messages share a turn decides how many pages a build has.
+    super::super::distribution_window::untimed_window(&mut manager);
     let mut model = Model {
         seed,
         rows,
@@ -694,7 +696,7 @@ fn work(stage: &str) -> usize {
 }
 
 /// Each case sends route input, a session end or refresh that waits beside
-/// the queue, more route input, one other event and route input again, each
+/// the queue, a route again, one other event and more route input, each
 /// after another page. Whatever the outcome (repaired in the build, or
 /// waiting for the commit), every client ends with the table of a fresh one.
 #[tokio::test]
@@ -714,10 +716,12 @@ async fn input_between_pages_matches_fresh_clients() {
         let held = HELD[case as usize % HELD.len()];
         let waiting = WAITING[(case as usize + case as usize / HELD.len()) % 3];
         let mut events: VecDeque<_> = INPUT.into();
-        events.extend([waiting, Event::Retag, Event::Replace]);
+        events.extend([waiting, Event::Retag]);
         if held != waiting {
-            events.extend([held, Event::Withdraw]);
+            // The shortest builds reply behind their sixth page.
+            events.push_back(held);
         }
+        events.extend([Event::Replace, Event::Withdraw]);
         let policy = &policies[case as usize / HELD.len() % 3];
         let installed = full_pages(|| installed(case, FEWER_ROWS));
         // Enough pages for every event, however many inputs one page repairs.

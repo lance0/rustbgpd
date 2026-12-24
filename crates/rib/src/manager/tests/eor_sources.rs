@@ -17,6 +17,7 @@ use crate::manager::eor_hold::EorHold;
 use crate::manager::eor_sources::EOR_SOURCE_RETURN_LIMIT as LIMIT;
 use crate::update::OutboundRouteUpdate;
 
+mod flowspec_rules;
 mod model_cases;
 
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -1638,4 +1639,736 @@ async fn random_histories_send_each_marker_once_and_on_time() {
         }
     }
     assert!(survivors > 0);
+}
+
+const V4_FS: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+const V6_FS: (Afi, Safi) = (Afi::Ipv6, Safi::FlowSpec);
+
+fn as_path_attr(asn: u32) -> rustbgpd_wire::PathAttribute {
+    rustbgpd_wire::PathAttribute::AsPath(rustbgpd_wire::AsPath {
+        segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![asn])],
+    })
+}
+
+fn rfc9117_v4_flowspec(peer: Ipv4Addr, asn: u32) -> FlowSpecRoute {
+    let mut route = make_flowspec_route(peer);
+    route.attributes = AttrSet::new(vec![as_path_attr(asn)]);
+    route
+}
+
+fn rfc9117_v6_flowspec(peer: Ipv4Addr, asn: u32) -> FlowSpecRoute {
+    use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix, FlowSpecRule, Ipv6PrefixOffset};
+    let prefix = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+    let mut route = make_flowspec_route(peer);
+    route.afi = Afi::Ipv6;
+    route.rule = FlowSpecRule {
+        components: vec![FlowSpecComponent::DestinationPrefix(FlowSpecPrefix::V6(
+            Ipv6PrefixOffset { prefix, offset: 0 },
+        ))],
+    };
+    route.attributes = AttrSet::new(vec![as_path_attr(asn)]);
+    route
+}
+
+fn rfc9117_v4_cover(peer: Ipv4Addr, asn: u32) -> Route {
+    let mut route = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24), peer);
+    route.attributes = AttrSet::new(vec![as_path_attr(asn)]);
+    route
+}
+
+fn rfc9117_v6_cover(peer: Ipv4Addr, asn: u32) -> Route {
+    let mut route = make_v6_route(
+        Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48),
+        "2001:db8::1".parse().unwrap(),
+    );
+    set_peer(&mut route, peer_v4(peer));
+    route.attributes = AttrSet::new(vec![as_path_attr(asn)]);
+    route
+}
+
+fn feed_flowspec(
+    peer: PeerId,
+    session_id: u64,
+    announced: Vec<FlowSpecRoute>,
+    withdrawn: Vec<crate::route::FlowSpecKey>,
+) -> RibUpdate {
+    RibUpdate::RoutesReceived {
+        peer,
+        session_id,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced: announced,
+        flowspec_withdrawn: withdrawn,
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }
+}
+
+fn feed_unicast(peer: PeerId, session_id: u64, announced: Vec<Route>) -> RibUpdate {
+    RibUpdate::RoutesReceived {
+        peer,
+        session_id,
+        announced,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_waits_for_unicast_after_planned_restart() {
+    for ipv6 in [false, true] {
+        let (uc, fs) = if ipv6 { (V6, V6_FS) } else { (V4, V4_FS) };
+        let (tx, rx) = mpsc::channel(64);
+        let manager = install(
+            RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+                .with_flowspec_validation(65_000),
+            vec![source(X, &[uc, fs])],
+        );
+        let actor = tokio::spawn(manager.run());
+
+        let (helper_msgs, mut helper_out) = session(HELPER, 1, open(&[uc, fs]));
+        for msg in helper_msgs {
+            tx.send(msg).await.unwrap();
+        }
+        tx.send(end_of_rib(HELPER, 1, uc)).await.unwrap();
+        tx.send(end_of_rib(HELPER, 1, fs)).await.unwrap();
+
+        let (source_msgs, _source_out) = session(X, 1, open(&[uc, fs]));
+        for msg in source_msgs {
+            tx.send(msg).await.unwrap();
+        }
+
+        let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+        let fs_route = if ipv6 {
+            rfc9117_v6_flowspec(x_addr, 65_001)
+        } else {
+            rfc9117_v4_flowspec(x_addr, 65_001)
+        };
+        let expected_rule = fs_route.rule.clone();
+        tx.send(feed_flowspec(X, 1, vec![fs_route], vec![]))
+            .await
+            .unwrap();
+        tx.send(end_of_rib(X, 1, fs)).await.unwrap();
+        sync(&tx).await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        sync(&tx).await;
+
+        let mut eor_before_unicast = false;
+        while let Ok(update) = helper_out.try_recv() {
+            if update.end_of_rib.contains(&fs) {
+                eor_before_unicast = true;
+            }
+        }
+        assert!(
+            !eor_before_unicast,
+            "ipv6={ipv6}: FlowSpec EoR must wait for unicast convergence"
+        );
+
+        let cover = if ipv6 {
+            rfc9117_v6_cover(x_addr, 65_001)
+        } else {
+            rfc9117_v4_cover(x_addr, 65_001)
+        };
+        tx.send(feed_unicast(X, 1, vec![cover])).await.unwrap();
+        tx.send(end_of_rib(X, 1, uc)).await.unwrap();
+        sync(&tx).await;
+        tokio::time::advance(Duration::from_millis(200)).await;
+        sync(&tx).await;
+
+        let mut announced_at = None;
+        let mut eor_at = None;
+        let mut seq = 0usize;
+        while let Ok(update) = helper_out.try_recv() {
+            if update
+                .flowspec_announce
+                .iter()
+                .any(|r| r.rule == expected_rule)
+            {
+                announced_at.get_or_insert(seq);
+            }
+            if update.end_of_rib.contains(&fs) {
+                eor_at.get_or_insert(seq);
+            }
+            seq += 1;
+        }
+        drop(tx);
+        actor.await.unwrap();
+
+        assert!(
+            announced_at.is_some() && eor_at.is_some() && announced_at <= eor_at,
+            "ipv6={ipv6}: validated FlowSpec rule ({announced_at:?}) must precede EoR ({eor_at:?})"
+        );
+    }
+}
+
+/// Drain marker ticks plus any `FlowSpec` owed-cursor steps, then collect End-of-RIB markers.
+fn drain_flowspec_eors(manager: &mut RibManager, output: &mut Output) -> Vec<(Afi, Safi)> {
+    for _ in 0..64 {
+        tick(manager);
+        if !manager.owing_runnable() {
+            break;
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+    tick(manager);
+    manager.assert_eor_settled();
+    queued_eors(output)
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_source_never_returns_releases_at_return_limit() {
+    let mut manager =
+        planned(vec![source(X, &[V4]), source(OTHER, &[V4_FS])]).with_flowspec_validation(65_000);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V4, V4_FS]));
+    let _other = up(&mut manager, OTHER, 1, open(&[V4_FS]));
+    manager.handle_update(end_of_rib(OTHER, 1, V4_FS));
+    // Unicast source X never returns: FlowSpec EoR waits until the 30s limit.
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    after(&mut manager, LIMIT.saturating_sub(MS)).await;
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    after(&mut manager, MS).await;
+    assert!(eors(&mut manager, &mut helper).contains(&V4_FS));
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_flowspec_only_source_does_not_wait_for_absent_unicast() {
+    let mut manager = planned(vec![source(X, &[V4_FS])]).with_flowspec_validation(65_000);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V4_FS]));
+    let _x = up(&mut manager, X, 1, open(&[V4_FS]));
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    manager.handle_update(end_of_rib(X, 1, V4_FS));
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), [V4_FS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_flowspec_only_client_still_waits_for_unicast() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = install(
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_flowspec_validation(65_000),
+        vec![source(X, &[V4, V4_FS])],
+    );
+    let actor = tokio::spawn(manager.run());
+
+    // Client negotiates FlowSpec only (no unicast).
+    let (helper_msgs, mut helper_out) = session(HELPER, 1, open(&[V4_FS]));
+    for msg in helper_msgs {
+        tx.send(msg).await.unwrap();
+    }
+    tx.send(end_of_rib(HELPER, 1, V4_FS)).await.unwrap();
+
+    let (source_msgs, _source_out) = session(X, 1, open(&[V4, V4_FS]));
+    for msg in source_msgs {
+        tx.send(msg).await.unwrap();
+    }
+    let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let fs_route = rfc9117_v4_flowspec(x_addr, 65_001);
+    let expected_rule = fs_route.rule.clone();
+    tx.send(feed_flowspec(X, 1, vec![fs_route], vec![]))
+        .await
+        .unwrap();
+    tx.send(end_of_rib(X, 1, V4_FS)).await.unwrap();
+    sync(&tx).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    sync(&tx).await;
+    assert_eq!(queued_eors(&mut helper_out), []);
+
+    tx.send(feed_unicast(X, 1, vec![rfc9117_v4_cover(x_addr, 65_001)]))
+        .await
+        .unwrap();
+    tx.send(end_of_rib(X, 1, V4)).await.unwrap();
+    sync(&tx).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    sync(&tx).await;
+
+    let mut saw_rule = false;
+    let mut saw_eor = false;
+    while let Ok(update) = helper_out.try_recv() {
+        if update
+            .flowspec_announce
+            .iter()
+            .any(|r| r.rule == expected_rule)
+        {
+            assert!(!saw_eor, "rule must precede EoR");
+            saw_rule = true;
+        }
+        if update.end_of_rib.contains(&V4_FS) {
+            saw_eor = true;
+        }
+    }
+    drop(tx);
+    actor.await.unwrap();
+    assert!(saw_rule && saw_eor);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
+    let mut manager = planned(vec![source(X, &[V4, V4_FS])]).with_flowspec_validation(65_000);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V4, V4_FS]));
+    let _x = up(&mut manager, X, 1, open(&[V4, V4_FS]));
+    let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+
+    // Unicast cover finishes first so FlowSpec rule enters pending validation.
+    manager.handle_update(feed_unicast(X, 1, vec![rfc9117_v4_cover(x_addr, 65_001)]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(X, 1, V4));
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+    }
+    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+
+    let fs_route = rfc9117_v4_flowspec(x_addr, 65_001);
+    let fs_key = fs_route.selection_key();
+    manager.handle_update(feed_flowspec(X, 1, vec![fs_route], vec![]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(X, 1, V4_FS));
+    // Drain FlowSpec cursor debt so FlowSpecValidation is the sole remaining hold.
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    let holds = manager.eor_holds(HELPER, V4_FS);
+    assert_eq!(
+        EorHold::ALL
+            .into_iter()
+            .filter(|&h| holds.contains(h))
+            .collect::<Vec<_>>(),
+        vec![EorHold::FlowSpecValidation]
+    );
+
+    // Withdrawing the rule cancels its pending validation immediately inside
+    // `sync_flowspec_validation` and wakes FlowSpec EoR without another step.
+    manager.handle_update(feed_flowspec(X, 1, vec![], vec![fs_key]));
+    drain_route_chunks(&mut manager);
+    assert!(!manager.flowspec_validation_pending_for(Afi::Ipv4));
+    assert_eq!(eors(&mut manager, &mut helper), [V4_FS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_wakes_when_unicast_change_invalidates_rule() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = install(
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_flowspec_validation(65_000),
+        vec![source(X, &[V4, V4_FS])],
+    );
+    let actor = tokio::spawn(manager.run());
+
+    let (helper_msgs, mut helper_out) = session(HELPER, 1, open(&[V4, V4_FS]));
+    for msg in helper_msgs {
+        tx.send(msg).await.unwrap();
+    }
+    let (source_msgs, _x_out) = session(X, 1, open(&[V4, V4_FS]));
+    for msg in source_msgs {
+        tx.send(msg).await.unwrap();
+    }
+    let (other_msgs, _o_out) = session(OTHER, 1, open(&[V4]));
+    for msg in other_msgs {
+        tx.send(msg).await.unwrap();
+    }
+
+    let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+    let o_addr = Ipv4Addr::new(10, 0, 0, 3);
+    let fs_route = rfc9117_v4_flowspec(x_addr, 65_001);
+    tx.send(feed_flowspec(X, 1, vec![fs_route], vec![]))
+        .await
+        .unwrap();
+    tx.send(end_of_rib(X, 1, V4_FS)).await.unwrap();
+
+    // Unicast cover from X plus conflicting more-specific from OTHER (different neighbor AS).
+    let mut conflicting = make_route(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 25), o_addr);
+    conflicting.attributes = AttrSet::new(vec![as_path_attr(65_002)]);
+    tx.send(feed_unicast(OTHER, 1, vec![conflicting]))
+        .await
+        .unwrap();
+    tx.send(feed_unicast(X, 1, vec![rfc9117_v4_cover(x_addr, 65_001)]))
+        .await
+        .unwrap();
+    tx.send(end_of_rib(X, 1, V4)).await.unwrap();
+    sync(&tx).await;
+    tokio::time::advance(Duration::from_millis(200)).await;
+    sync(&tx).await;
+
+    let mut announced = 0usize;
+    let mut saw_fs_eor = false;
+    while let Ok(update) = helper_out.try_recv() {
+        announced += update.flowspec_announce.len();
+        if update.end_of_rib.contains(&V4_FS) {
+            saw_fs_eor = true;
+        }
+    }
+    drop(tx);
+    actor.await.unwrap();
+    assert_eq!(announced, 0, "invalid rule must not be announced");
+    assert!(
+        saw_fs_eor,
+        "FlowSpec EoR must release after rule validates invalid"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_eor_source_flaps_and_restart_window_caps_validation() {
+    // Part A: unicast source flaps before 30s -> stays held; past 30s -> releases.
+    let mut manager =
+        planned(vec![source(X, &[V4]), source(OTHER, &[V4_FS])]).with_flowspec_validation(65_000);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V4, V4_FS]));
+    let _o = up(&mut manager, OTHER, 1, open(&[V4_FS]));
+    manager.handle_update(end_of_rib(OTHER, 1, V4_FS));
+    let _x = up(&mut manager, X, 1, open(&[V4]));
+    down(&mut manager, X, 1);
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    let _x = up(&mut manager, X, 2, open(&[V4]));
+    after(&mut manager, LIMIT).await;
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    down(&mut manager, X, 2);
+    assert!(eors(&mut manager, &mut helper).contains(&V4_FS));
+
+    // Part B: pending FlowSpec validation still open at restart deadline is bounded by MARKER.
+    let mut manager = planned(vec![source(X, &[V4, V4_FS])]).with_flowspec_validation(65_000);
+    let mut helper = up(&mut manager, HELPER, 1, open(&[V4, V4_FS]));
+    let _x = up(&mut manager, X, 1, open(&[V4, V4_FS]));
+    let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+    manager.handle_update(feed_unicast(X, 1, vec![rfc9117_v4_cover(x_addr, 65_001)]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(X, 1, V4));
+    while manager.unicast_release_runnable() {
+        manager.advance_unicast_release();
+    }
+    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+
+    manager.handle_update(feed_flowspec(
+        X,
+        1,
+        vec![rfc9117_v4_flowspec(x_addr, 65_001)],
+        vec![],
+    ));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(X, 1, V4_FS));
+    assert_eq!(drain_flowspec_eors(&mut manager, &mut helper), []);
+    let holds = manager.eor_holds(HELPER, V4_FS);
+    assert_eq!(
+        EorHold::ALL
+            .into_iter()
+            .filter(|&h| holds.contains(h))
+            .collect::<Vec<_>>(),
+        vec![EorHold::FlowSpecValidation]
+    );
+
+    // Without running validation chunks, advancing past the restart window still ends the wait.
+    after(&mut manager, MARKER).await;
+    assert_eq!(eors(&mut manager, &mut helper), [V4_FS]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_rfc9117_ordinary_session_outside_restart_does_not_wait() {
+    let mut manager = cold().with_flowspec_validation(65_000);
+    let _x = up(&mut manager, X, 1, open(&[V4, V4_FS]));
+    let x_addr = Ipv4Addr::new(10, 0, 0, 1);
+    manager.handle_update(feed_unicast(X, 1, vec![rfc9117_v4_cover(x_addr, 65_001)]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(feed_flowspec(
+        X,
+        1,
+        vec![rfc9117_v4_flowspec(x_addr, 65_001)],
+        vec![],
+    ));
+    drain_route_chunks(&mut manager);
+    // Validation is pending, but there is no planned restart: new session gets EoR at once.
+    assert!(manager.flowspec_validation_pending_for(Afi::Ipv4));
+    let mut client = up(&mut manager, HELPER, 1, open(&[V4, V4_FS]));
+    assert!(queued_eors(&mut client).contains(&V4_FS));
+    manager.assert_eor_settled();
+}
+
+#[tokio::test(start_paused = true)]
+async fn flowspec_validation_off_unchanged_and_injected_rules_announce_during_hold() {
+    // Validation off: FlowSpec EoR does not wait for unicast.
+    let mut off = planned(vec![source(X, &[V4, V4_FS])]);
+    let mut off_helper = up(&mut off, HELPER, 1, open(&[V4, V4_FS]));
+    let _x = up(&mut off, X, 1, open(&[V4, V4_FS]));
+    off.handle_update(end_of_rib(X, 1, V4_FS));
+    assert_eq!(drain_flowspec_eors(&mut off, &mut off_helper), [V4_FS]);
+
+    // Validation on: locally injected FlowSpec rules still go out while FlowSpec EoR waits for unicast.
+    let mut on = planned(vec![source(X, &[V4, V4_FS])]).with_flowspec_validation(65_000);
+    let mut on_helper = up(&mut on, HELPER, 1, open(&[V4, V4_FS]));
+    let _x = up(&mut on, X, 1, open(&[V4, V4_FS]));
+    on.handle_update(end_of_rib(X, 1, V4_FS));
+    assert_eq!(drain_flowspec_eors(&mut on, &mut on_helper), []);
+
+    let mut injected = make_flowspec_route(Ipv4Addr::UNSPECIFIED);
+    injected.origin_type = crate::RouteOrigin::Local;
+    injected.peer = PeerId::LOCAL;
+    let expected_rule = injected.rule.clone();
+    let (reply, reply_rx) = oneshot::channel();
+    on.handle_update(RibUpdate::InjectFlowSpec {
+        route: injected,
+        reply,
+    });
+    reply_rx.await.unwrap().unwrap();
+    let mut saw_injected = false;
+    let mut saw_eor = false;
+    while let Ok(update) = on_helper.try_recv() {
+        if update
+            .flowspec_announce
+            .iter()
+            .any(|r| r.rule == expected_rule)
+        {
+            saw_injected = true;
+        }
+        if update.end_of_rib.contains(&V4_FS) {
+            saw_eor = true;
+        }
+    }
+    assert!(
+        saw_injected,
+        "injected FlowSpec rule must announce during the hold"
+    );
+    assert!(
+        !saw_eor,
+        "FlowSpec EoR must stay held until unicast converges"
+    );
+    on.assert_eor_settled();
+}
+
+struct FlowSpecRandomSession {
+    id: u64,
+    open: Open,
+    output: Output,
+    marked: [usize; 4],
+    survivor: bool,
+}
+
+fn verify_flowspec_random_markers(
+    live: &mut BTreeMap<PeerId, Vec<FlowSpecRandomSession>>,
+    waiting: &[BTreeMap<PeerId, bool>; 4],
+    families: &[(Afi, Safi); 4],
+    seed: u64,
+    step: u64,
+) {
+    for (peer, sessions) in live {
+        let Some(session) = sessions.last_mut().filter(|last| !last.survivor) else {
+            continue;
+        };
+        let helper = session.open.gr.is_some() && !session.open.restarting;
+        let sent = queued_eors(&mut session.output);
+        for (idx, family) in families.iter().enumerate() {
+            session.marked[idx] += sent.iter().filter(|s| *s == family).count();
+            let unicast_held = match idx {
+                2 => !waiting[0].is_empty(),
+                3 => !waiting[1].is_empty(),
+                _ => false,
+            };
+            let held = helper && (!waiting[idx].is_empty() || unicast_held);
+            assert_eq!(
+                session.marked[idx],
+                usize::from(!held),
+                "seed {seed}, step {step}, toward {peer}, {family:?}: {waiting:?}"
+            );
+        }
+    }
+}
+
+fn apply_flowspec_random_open(
+    waiting: &mut [BTreeMap<PeerId, bool>; 4],
+    families: &[(Afi, Safi); 4],
+    peer: PeerId,
+    open: &Open,
+    failback: bool,
+) {
+    for (family, map) in families.iter().zip(waiting) {
+        if open.restarting
+            || open.gr.is_none()
+            || !open.families.contains(family)
+            || (failback && !open.enhanced_refresh)
+        {
+            map.remove(&peer);
+        } else if let Some(up_flag) = map.get_mut(&peer) {
+            *up_flag = true;
+        }
+    }
+}
+
+const FLOWSPEC_RANDOM_FAMILIES: [(Afi, Safi); 4] = [V4, V6, V4_FS, V6_FS];
+
+struct FlowSpecRandomRun {
+    manager: RibManager,
+    peers: [PeerId; 5],
+    start: Instant,
+    waiting: [BTreeMap<PeerId, bool>; 4],
+    live: BTreeMap<PeerId, Vec<FlowSpecRandomSession>>,
+}
+
+impl FlowSpecRandomRun {
+    fn close_session(&mut self, peer: PeerId, which: usize) {
+        let sessions = self.live.entry(peer).or_default();
+        let current = which + 1 == sessions.len();
+        let removed = sessions.remove(which);
+        down(&mut self.manager, peer, removed.id);
+        match sessions.last_mut() {
+            Some(last) if current => {
+                last.survivor = true;
+                apply_flowspec_random_open(
+                    &mut self.waiting,
+                    &FLOWSPEC_RANDOM_FAMILIES,
+                    peer,
+                    &last.open,
+                    true,
+                );
+            }
+            None => {
+                let elapsed = self.start.elapsed();
+                for map in &mut self.waiting {
+                    if elapsed >= LIMIT {
+                        map.remove(&peer);
+                    } else if let Some(up_flag) = map.get_mut(&peer) {
+                        *up_flag = false;
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    async fn step(&mut self, step: u64, roll: &mut impl FnMut(usize) -> usize) -> bool {
+        let peer = self.peers[roll(5)];
+        let sessions = self.live.entry(peer).or_default();
+        match roll(10) {
+            0..=2 if sessions.len() < 2 => {
+                let open = Open {
+                    gr: match roll(8) {
+                        0 => None,
+                        1 => Some(vec![]),
+                        _ => Some(
+                            FLOWSPEC_RANDOM_FAMILIES
+                                .into_iter()
+                                .filter(|_| roll(4) != 0)
+                                .collect(),
+                        ),
+                    },
+                    restarting: roll(6) == 0,
+                    enhanced_refresh: roll(2) == 0,
+                    families: FLOWSPEC_RANDOM_FAMILIES.to_vec(),
+                };
+                let output = up(&mut self.manager, peer, step + 1, open.clone());
+                apply_flowspec_random_open(
+                    &mut self.waiting,
+                    &FLOWSPEC_RANDOM_FAMILIES,
+                    peer,
+                    &open,
+                    false,
+                );
+                sessions.push(FlowSpecRandomSession {
+                    id: step + 1,
+                    open,
+                    output,
+                    marked: [0; 4],
+                    survivor: false,
+                });
+            }
+            3..=5 if !sessions.is_empty() => {
+                let (which, family) = (roll(sessions.len()), roll(4));
+                let (id, survivor) = (sessions[which].id, sessions[which].survivor);
+                let ends = !survivor || roll(2) == 0;
+                if survivor && ends {
+                    refresh(
+                        &mut self.manager,
+                        peer,
+                        id,
+                        FLOWSPEC_RANDOM_FAMILIES[family],
+                    );
+                } else {
+                    self.manager.handle_update(end_of_rib(
+                        peer,
+                        id,
+                        FLOWSPEC_RANDOM_FAMILIES[family],
+                    ));
+                }
+                if ends && which + 1 == sessions.len() {
+                    self.waiting[family].remove(&peer);
+                }
+            }
+            6 | 7 if !sessions.is_empty() => {
+                let which = roll(sessions.len());
+                self.close_session(peer, which);
+            }
+            8 if roll(3) == 0 => {
+                for session in sessions.drain(..).rev() {
+                    down(&mut self.manager, peer, session.id);
+                }
+                delete(&mut self.manager, peer, false);
+                for map in &mut self.waiting {
+                    map.remove(&peer);
+                }
+            }
+            9 => {
+                after(
+                    &mut self.manager,
+                    Duration::from_secs([1, 5, 10, 40][roll(4)]),
+                )
+                .await;
+                let elapsed = self.start.elapsed();
+                for map in &mut self.waiting {
+                    map.retain(|_, up_flag| elapsed < MARKER && (*up_flag || elapsed < LIMIT));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn random_histories_with_rfc9117_hold_flowspec_behind_unicast() {
+    for seed in 1..=150_u64 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            usize::try_from(rng % u64::try_from(n).unwrap()).unwrap()
+        };
+        let peers = [1, 2, 3, 4, 5].map(|octet| peer_v4(Ipv4Addr::new(10, 0, 0, octet)));
+        let start = Instant::now();
+        let mut waiting: [BTreeMap<PeerId, bool>; 4] = Default::default();
+        let mut roster = Vec::new();
+        for &peer in &peers[..3] {
+            let mut families = Vec::new();
+            for (family, map) in FLOWSPEC_RANDOM_FAMILIES.iter().zip(&mut waiting) {
+                if roll(3) != 0 {
+                    families.push(*family);
+                    map.insert(peer, false);
+                }
+            }
+            roster.push(source(peer, &families));
+        }
+        let manager = cold()
+            .with_flowspec_validation(65_000)
+            .with_eor_source_wait(roster, start, start + MARKER);
+        let mut run = FlowSpecRandomRun {
+            manager,
+            peers,
+            start,
+            waiting,
+            live: BTreeMap::new(),
+        };
+        for step in 0..40_u64 {
+            if !run.step(step, &mut roll).await {
+                continue;
+            }
+            tick(&mut run.manager);
+            run.manager.resync_dirty_peers_bounded();
+            tick(&mut run.manager);
+            run.manager.assert_eor_settled();
+            verify_flowspec_random_markers(
+                &mut run.live,
+                &run.waiting,
+                &FLOWSPEC_RANDOM_FAMILIES,
+                seed,
+                step,
+            );
+        }
+    }
 }

@@ -3324,6 +3324,10 @@ impl RibManager {
         let Some(out) = self.adj_ribs_out.get_mut(&peer) else {
             return;
         };
+        #[cfg(test)]
+        {
+            out.walk_presizes += 1;
+        }
         match family {
             OwedFamily::VPNV4 | OwedFamily::VPNV6 => {
                 out.reserve_vpn_count_with(rows_ahead, keys_ahead, &mut checkpoint);

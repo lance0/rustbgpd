@@ -1071,3 +1071,419 @@ async fn empty_view_resync_answers_the_owed_refresh_and_its_held_eor() {
     assert_eq!(seen, vec!["eor"]);
     assert!(rib.is_empty(), "the helper deleted the stale host route");
 }
+
+mod planned_restart_first_session {
+    use super::*;
+    use crate::manager::eor_sources::EOR_SOURCE_RETURN_LIMIT as RETURN_LIMIT;
+
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    const MARKER: Duration = Duration::from_secs(120);
+    const SRC_ADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+    const HELPER_ADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 2);
+    const OTHER_ADDR: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 3);
+
+    fn waiter(peer: PeerId, families: &[(Afi, Safi)]) -> SelectionDeferralWaiterConfig {
+        SelectionDeferralWaiterConfig {
+            peer: peer.into(),
+            families: families.to_vec(),
+        }
+    }
+
+    fn planned_restart_manager(sources: Vec<SelectionDeferralWaiterConfig>) -> RibManager {
+        let (_tx, rx) = mpsc::channel(64);
+        let start = tokio::time::Instant::now();
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+            .with_selection_deferral(SelectionDeferralConfig {
+                timeout: MARKER,
+                waiters: sources.clone(),
+            })
+            .with_eor_source_wait(sources, start, start + MARKER)
+    }
+
+    fn connect_peer(
+        manager: &mut RibManager,
+        peer: PeerId,
+        session_id: u64,
+        families: &[(Afi, Safi)],
+        orf_recv: &[(Afi, Safi)],
+        gr_helper: bool,
+        restarting: bool,
+    ) -> mpsc::Receiver<OutboundRouteUpdate> {
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id,
+            peer_restart_state: restarting,
+            peer_gr_helper: gr_helper,
+            peer_restart_time: 120,
+            peer_gr_families: if gr_helper { families.to_vec() } else { vec![] },
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (outbound_tx, outbound_rx) = mpsc::channel(64);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            session_id,
+            peer,
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: None,
+            sendable_families: families.to_vec(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            add_path_send_families: vec![],
+            negotiated_orf_recv: orf_recv.to_vec(),
+            negotiated_llgr_families: vec![],
+        });
+        outbound_rx
+    }
+
+    fn announce_v4(manager: &mut RibManager, peer: PeerId, session_id: u64, octet: u8) -> Prefix {
+        let pfx = Ipv4Prefix::new(Ipv4Addr::new(203, 0, octet, 0), 24);
+        let mut route = make_route(pfx, SRC_ADDR);
+        set_peer(&mut route, peer);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id,
+            peer,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+        Prefix::V4(pfx)
+    }
+
+    fn announce_v6(manager: &mut RibManager, peer: PeerId, session_id: u64) -> Prefix {
+        let pfx = Ipv6Prefix::new("2001:db8:1::".parse().unwrap(), 48);
+        let mut route = make_v6_route(pfx, "2001:db8::1".parse().unwrap());
+        set_peer(&mut route, peer);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id,
+            peer,
+            announced: vec![route],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(manager);
+        Prefix::V6(pfx)
+    }
+
+    fn send_eor(manager: &mut RibManager, peer: PeerId, session_id: u64, family: (Afi, Safi)) {
+        manager.handle_update(RibUpdate::EndOfRib {
+            peer,
+            session_id,
+            afi: family.0,
+            safi: family.1,
+        });
+    }
+
+    fn send_refresh(manager: &mut RibManager, peer: PeerId, session_id: u64, family: (Afi, Safi)) {
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            peer,
+            session_id,
+            afi: family.0,
+            safi: family.1,
+            queued: Arc::default(),
+        });
+    }
+
+    fn drain_markers(manager: &mut RibManager) {
+        for _ in 0..64 {
+            if !manager.marker_release_pending() {
+                break;
+            }
+            manager.service_marker_release_backlog(crate::manager::RESYNC_PEERS_PER_TICK);
+        }
+        manager.assert_eor_settled();
+    }
+
+    fn collect(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> (Vec<Prefix>, Vec<(Afi, Safi)>) {
+        let mut prefixes = Vec::new();
+        let mut eors = Vec::new();
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            prefixes.extend(update.announce.iter().map(|r| r.prefix));
+            eors.extend(update.end_of_rib);
+        }
+        (prefixes, eors)
+    }
+
+    /// Original red probe: `src` finishes first and releases selection deferral;
+    /// `helper` connects on its first post-restart session with ORF, sends its
+    /// own `EoR` before its ORF `ROUTE-REFRESH`, and must keep IPv4 `EoR` held
+    /// until its `ROUTE-REFRESH` delivers the table.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_helper_holds_eor_until_refresh() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let mut manager = planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+        let pfx = announce_v4(&mut manager, src, 1, 113);
+        send_eor(&mut manager, src, 1, V4);
+        assert!(!manager.selection_convergence_held(V4));
+
+        // First post-restart session: nothing is known about the helper yet.
+        assert!(!manager.peer_may_hold_stale.contains(&helper));
+        assert!(!manager.gr_peers.contains_key(&helper));
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+        send_eor(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+
+        let (prefixes, eors) = collect(&mut helper_rx);
+        assert_eq!(prefixes, []);
+        assert_eq!(
+            eors,
+            [],
+            "ORF GR helper must not receive empty EoR before its ROUTE-REFRESH"
+        );
+        assert!(manager.eor_behind_orf_table(helper).contains(&V4));
+
+        send_refresh(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        let (prefixes, eors) = collect(&mut helper_rx);
+        assert_eq!(prefixes, [pfx]);
+        assert_eq!(eors, [V4]);
+    }
+
+    /// When the first-session ORF helper never sends `ROUTE-REFRESH`, the
+    /// existing 60 s `ORF_EOR_HOLD_CAP` releases End-of-RIB exactly once.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_cap_releases_eor_once() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let mut manager = planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+        let _ = announce_v4(&mut manager, src, 1, 113);
+        send_eor(&mut manager, src, 1, V4);
+
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+        send_eor(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+
+        // Just before the 60 s cap, EoR is still held.
+        tokio::time::advance(ORF_EOR_HOLD_CAP.saturating_sub(Duration::from_millis(1))).await;
+        manager.expire_eor_holds(tokio::time::Instant::now());
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+
+        // At the 60 s cap, EoR goes out once and never repeats.
+        tokio::time::advance(Duration::from_millis(1)).await;
+        manager.expire_eor_holds(tokio::time::Instant::now());
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![V4]));
+
+        manager.settle_eor_now(helper);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+    }
+
+    /// When the helper's `ROUTE-REFRESH` arrives while another route source
+    /// still holds End-of-RIB, the ORF table goes out on refresh and End-of-RIB
+    /// follows once the remaining source finishes.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_refresh_before_source_release() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let other = peer_v4(OTHER_ADDR);
+        let mut manager = planned_restart_manager(vec![
+            waiter(src, &[V4]),
+            waiter(other, &[V4]),
+            waiter(helper, &[V4]),
+        ]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+        let pfx = announce_v4(&mut manager, src, 1, 113);
+        send_eor(&mut manager, src, 1, V4);
+
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+        assert!(manager.eor_behind_orf_table(helper).contains(&V4));
+        send_eor(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+
+        // Refresh arrives while `other` is still awaited in `eor_sources`.
+        send_refresh(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![pfx], vec![]));
+
+        // Once `other` finishes, End-of-RIB leaves once without repeating the table.
+        let _other_rx = connect_peer(&mut manager, other, 1, &[V4], &[], true, false);
+        send_eor(&mut manager, other, 1, V4);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![V4]));
+    }
+
+    /// A helper connecting after the 30 s `EOR_SOURCE_RETURN_LIMIT` (when
+    /// `eor_sources` is gone) but still inside the planned-restart window still
+    /// gets the `OrfTable` hold until its `ROUTE-REFRESH` or 60 s cap.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_helper_after_source_limit_still_waits() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let mut manager = planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+        let pfx = announce_v4(&mut manager, src, 1, 113);
+        send_eor(&mut manager, src, 1, V4);
+
+        // Advance past the 30 s return limit so `eor_sources` expires completely.
+        tokio::time::advance(RETURN_LIMIT + Duration::from_secs(5)).await;
+        manager.expire_eor_holds(tokio::time::Instant::now());
+        assert!(!manager.eor_sources_awaited(None));
+
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+        assert!(manager.eor_behind_orf_table(helper).contains(&V4));
+
+        send_refresh(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        assert_eq!(collect(&mut helper_rx), (vec![pfx], vec![V4]));
+    }
+
+    /// The restart window and the neighbor wait can end while the hold is
+    /// open. The hold is the session's own: End-of-RIB still follows the
+    /// table, or the 60 s cap, and goes out once.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_hold_outlasts_the_restart_window() {
+        for refresh in [true, false] {
+            let src = peer_v4(SRC_ADDR);
+            let helper = peer_v4(HELPER_ADDR);
+            let mut manager =
+                planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+            let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+            let pfx = announce_v4(&mut manager, src, 1, 113);
+            send_eor(&mut manager, src, 1, V4);
+
+            tokio::time::advance(Duration::from_secs(110)).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+            tokio::time::advance(Duration::from_secs(20)).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            manager.settle_eor_now(helper);
+            drain_markers(&mut manager);
+            assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+            assert!(manager.orf_initial_eor_follows_table(helper));
+
+            let table = if refresh {
+                send_refresh(&mut manager, helper, 1, V4);
+                vec![pfx]
+            } else {
+                vec![]
+            };
+            tokio::time::advance(ORF_EOR_HOLD_CAP).await;
+            manager.expire_eor_holds(tokio::time::Instant::now());
+            drain_markers(&mut manager);
+            assert_eq!(collect(&mut helper_rx), (table, vec![V4]));
+        }
+    }
+
+    /// Dropping the helper's session while it is waiting on `OrfTable` clears
+    /// its ORF hold and deadline cleanly without stranding `EoR` state.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_helper_drops_while_waiting() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let mut manager = planned_restart_manager(vec![waiter(src, &[V4]), waiter(helper, &[V4])]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4], &[], true, false);
+        let _ = announce_v4(&mut manager, src, 1, 113);
+        send_eor(&mut manager, src, 1, V4);
+
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4], &[V4], true, false);
+        assert!(manager.eor_behind_orf_table(helper).contains(&V4));
+        assert!(manager.orf_eor_hold.contains_key(&helper));
+        assert_eq!(collect(&mut helper_rx), (vec![], vec![]));
+
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: helper,
+            session_id: 1,
+        });
+        while manager.source_departure.is_some() {
+            manager.advance_source_departure();
+        }
+        assert!(manager.eor_pending(helper).is_empty());
+        assert!(!manager.orf_eor_hold.contains_key(&helper));
+        assert!(!manager.orf_eor_cap_passed.contains(&helper));
+        drain_markers(&mut manager);
+    }
+
+    /// With two negotiated unicast families where only IPv4 uses ORF, IPv6
+    /// sends its table and End-of-RIB immediately while IPv4 waits for its
+    /// `ROUTE-REFRESH`.
+    #[tokio::test(start_paused = true)]
+    async fn first_session_orf_two_families_only_orf_family_waits() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let mut manager =
+            planned_restart_manager(vec![waiter(src, &[V4, V6]), waiter(helper, &[V4, V6])]);
+
+        let _src_rx = connect_peer(&mut manager, src, 1, &[V4, V6], &[], true, false);
+        let pfx4 = announce_v4(&mut manager, src, 1, 113);
+        let pfx6 = announce_v6(&mut manager, src, 1);
+        send_eor(&mut manager, src, 1, V4);
+        send_eor(&mut manager, src, 1, V6);
+
+        let mut helper_rx = connect_peer(&mut manager, helper, 1, &[V4, V6], &[V4], true, false);
+        send_eor(&mut manager, helper, 1, V4);
+        send_eor(&mut manager, helper, 1, V6);
+        drain_markers(&mut manager);
+
+        let (prefixes, eors) = collect(&mut helper_rx);
+        assert_eq!(prefixes, [pfx6]);
+        assert_eq!(eors, [V6], "non-ORF IPv6 sends EoR while ORF IPv4 waits");
+        assert_eq!(manager.eor_behind_orf_table(helper), HashSet::from([V4]));
+
+        send_refresh(&mut manager, helper, 1, V4);
+        drain_markers(&mut manager);
+        let (prefixes, eors) = collect(&mut helper_rx);
+        assert_eq!(prefixes, [pfx4]);
+        assert_eq!(eors, [V4]);
+    }
+
+    /// Outside a planned restart (cold start or after the restart window) and
+    /// for peers that are not GR helpers (no GR capability or `R=1` restarting),
+    /// an ORF family keeps its immediate honest-empty End-of-RIB.
+    #[tokio::test(start_paused = true)]
+    async fn non_helper_cold_start_and_post_restart_keep_immediate_eor() {
+        let src = peer_v4(SRC_ADDR);
+        let helper = peer_v4(HELPER_ADDR);
+        let other = peer_v4(OTHER_ADDR);
+
+        // 1. Cold start: helper with ORF gets immediate empty EoR.
+        let (_tx, rx) = mpsc::channel(64);
+        let mut cold = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut cold_rx = connect_peer(&mut cold, helper, 1, &[V4], &[V4], true, false);
+        assert_eq!(collect(&mut cold_rx), (vec![], vec![V4]));
+
+        // 2. Planned restart: non-GR peer and restarting peer (`R=1`) get immediate empty EoR.
+        let mut planned = planned_restart_manager(vec![waiter(src, &[V4])]);
+        let _src_rx = connect_peer(&mut planned, src, 1, &[V4], &[], true, false);
+        send_eor(&mut planned, src, 1, V4);
+        let mut plain_rx = connect_peer(&mut planned, helper, 1, &[V4], &[V4], false, false);
+        assert_eq!(collect(&mut plain_rx), (vec![], vec![V4]));
+        let mut restart_rx = connect_peer(&mut planned, other, 1, &[V4], &[V4], true, true);
+        assert_eq!(collect(&mut restart_rx), (vec![], vec![V4]));
+
+        // 3. After the planned-restart window expires: new helper gets immediate empty EoR.
+        let late = peer_v4(Ipv4Addr::new(10, 0, 0, 4));
+        tokio::time::advance(MARKER + Duration::from_secs(1)).await;
+        planned.expire_eor_holds(tokio::time::Instant::now());
+        let mut late_rx = connect_peer(&mut planned, late, 1, &[V4], &[V4], true, false);
+        assert_eq!(collect(&mut late_rx), (vec![], vec![V4]));
+    }
+}

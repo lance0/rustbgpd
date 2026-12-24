@@ -8,7 +8,7 @@ mod harness;
 use harness::{RunningManager, TimeMode, direct_manager, spawn_manager};
 
 #[tokio::test]
-async fn gr_marks_stale_and_demotes_routes() {
+async fn gr_marks_stale_without_demotion() {
     let RunningManager { tx, handle } = spawn_manager(TimeMode::Realtime);
 
     let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));

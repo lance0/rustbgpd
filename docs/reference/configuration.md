@@ -2136,10 +2136,13 @@ until BFD reports `Up` or remote `AdminDown`.
 In non-strict mode, `rbgp neighbor PEER enable` also allows incoming and
 outgoing connections until the next BFD failure (`Up` followed by `Down`).
 
-A BFD failure also removes the routes that Graceful Restart or LLGR keeps for
-a static neighbor. If its BFD runs in the restarting process and times out, the
-restart is not graceful for those routes. Leave BFD off for a neighbor where
-keeping routes matters more than fast failure detection. The
+A BFD failure ends an Established session without Graceful Restart or LLGR
+retention. It also removes the routes that either keeps for a static neighbor
+whose session is already down, without waiting for the stale timers. If its BFD
+runs in the restarting process and times out, the restart is not graceful for
+those routes. Leave BFD off for a neighbor where keeping routes matters more
+than fast failure detection. A strict BFD admission hold alone stops a new
+connection attempt but leaves retained routes in place. The
 [RFC notes](rfc-notes.md#rfc-9384--bfd-down-cease-subcode) give the reason.
 
 When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
@@ -2862,6 +2865,19 @@ wire range. After the peer reconnects, `gr_stale_routes_time` bounds the wait
 for its per-family End-of-RIB markers. The cap inherits from a peer group and a
 neighbor value overrides the group.
 
+GR-stale routes keep their normal best-path rank, including ECMP grouping,
+Add-Path and per-client ordering, and EVPN Type 2 sticky selection. Marking
+a route GR-stale and then refreshing it unchanged sends no UPDATE to clients.
+While the route is stale, the stale flag stays set and `bgp_gr_stale_routes`
+counts it. Only LLGR-stale routes, and routes that arrive with
+`LLGR_STALE`, rank least preferred; see
+[Long-Lived Graceful Restart](#long-lived-graceful-restart-rfc-9494).
+
+If the neighbor never returns, its routes can keep attracting traffic until
+its Restart Time ends, even when another neighbor has a working path. To
+shorten that, run [BFD](#bfd-rfc-5880--5881--5882--5883) with the
+neighbor or lower `gr_peer_restart_time_max`.
+
 An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
 withdraws GR and LLGR routes if the peer could have sent them under the
 discarded policy. A live peer must replay under the restored policy before
@@ -2995,10 +3011,11 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
-- **Per family.** The wait is separate for each family, so with
-  `[flowspec] validation = "rfc9117"` a helper can lose a FlowSpec rule at
-  the FlowSpec End-of-RIB: the unicast route that validates the rule may come
-  from a neighbor that is still missing and is not configured for FlowSpec.
+- **Per family.** The wait is separate for each family, with one exception.
+  With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
+  checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
+  also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
+  the IPv6 ones, at the latest until the restart-marker window ends.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -3024,6 +3041,16 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
   family it can refresh with Enhanced Route Refresh (RFC 7313), until that
   refresh ends.
+- **RPKI and ASPA are not waited for.** Until the first table from a cache is
+  loaded, every route is `not_found` (ASPA: `unknown`). A policy that rejects
+  only `invalid` loses no routes, but lets invalid ones through until then. A
+  policy that requires `valid` or rejects `not_found` leaves nothing to send,
+  so helpers delete the routes at End-of-RIB. They come back once the table is
+  loaded; with an import policy, only after the neighbors have also sent their
+  routes again or `[rpki] local_revalidation` has checked the kept ones.
+- **Optimal Route Reflection does not wait for BGP-LS.** Until the topology is
+  back, clients with `orr_vantage` get the standard best path. A client whose
+  own route is that best path can miss its backup path for that time.
 - **Changed during the wait.** The neighbors and families to wait for are
   fixed at startup. A reload that removes a family from a neighbor ends the
   wait for that family only once the neighbor returns with the new families;
@@ -3235,7 +3262,12 @@ that timer removes them. Without LLGR they are removed when
 `gr_stale_routes_time` ends.
 
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
-If that timer expires during replay, rustbgpd removes unrefreshed routes.
+If that timer expires during replay, rustbgpd removes every route that the
+neighbor has not sent again in the current session, even if an earlier session
+that dropped before End-of-RIB did send it. If the startup selection timer has
+already synchronized the family for this session, its GR-stale routes stay until
+End-of-RIB or `gr_stale_routes_time` instead: RFC 9494 section 4.2 removes them
+only during synchronization.
 Refreshed routes stay usable, but another reset before the family synchronizes
 (End-of-RIB or expiry of the applicable selection deferral timer) withdraws
 them immediately instead of starting a new retention period.
@@ -3254,9 +3286,13 @@ llgr_stale_time = 3600    # seconds (0 = disabled, max 16777215)
 
 To disable LLGR for a specific peer, set `llgr_stale_time = 0` (the default).
 
-Best-path selection uses three-tier stale ranking: fresh > GR-stale > LLGR-stale,
-applied at step 0 (before LOCAL_PREF). LLGR-stale routes are least preferred but
-still participate in best-path selection until the LLGR timer expires.
+Best-path selection leaves ordinary GR-stale routes at normal rank. A route
+this speaker holds LLGR-stale, or any route that carries `LLGR_STALE`, is
+least preferred at step 0 (before RPKI validation and `LOCAL_PREF`), in every
+address family. LLGR-stale routes still participate in best-path selection
+until the LLGR timer expires. Two least-preferred routes compare by the
+remaining steps. ECMP grouping uses the same rank, so an LLGR-stale route
+leaves an equal-cost set that a fresh route keeps.
 
 See [ADR-0024](../adr/0024-graceful-restart.md) for the two-phase timer design.
 
@@ -3694,17 +3730,20 @@ accepted-prefix limit, it also makes sure that every kept route has been
 evaluated with the current RPKI, ASPA and dataset contents. The received-prefix
 limit gets no allowance.
 
-The allowance covers only routes that are evaluated from what the session
-keeps. When the daemon asks the peer for its routes instead, for example because
-a family is not complete, they arrive in the peer's order and count toward the
+The allowance covers only routes that are evaluated from what the session keeps.
+When the daemon asks the peer for its routes instead, for example because a
+family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
-a session that is close to its limit. An RPKI or ASPA change does not, as long as
-nothing is missing from what the session keeps: it then evaluates that as well,
-if an accepted-prefix limit or `add_path.receive_max` can close it. If routes are
-missing, it does so when the refresh that brings them ends. If the same change
-also lowered a limit, the routes already above it have five minutes to go. If
-some are still above it when the peer is done, the session closes at the end of
-that time, not before.
+a session that is close to its limit. An RPKI or ASPA change does not, also
+before the peer has answered for an earlier change, nor does a dataset that
+changes while kept routes are still being evaluated, as long as nothing is
+missing from what the session keeps: it then evaluates that as well, if an
+accepted-prefix limit or `add_path.receive_max` can close it. If routes are
+missing, it does so when the refresh that brings them ends. If a policy change
+also lowered a limit, the routes already above it have five minutes to go. If it
+came while kept routes were still being evaluated, the routes above a limit have
+what is left of the five minutes. If some are still above the limit when the
+peer is done, the session closes at the end of that time, not at once.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 
@@ -4240,7 +4279,9 @@ There are no per-peer exemptions or destinationless-rule bypass settings.
 Without an `ORIGINATOR_ID`, the originator is the advertising neighbor's
 address, and a link-local originator is compared together with its interface,
 so neighbors that share a link-local address on different interfaces are
-different originators. See
+different originators. After a planned restart, FlowSpec End-of-RIB
+[waits for the unicast routes](#planned-restart-wait-for-returning-neighbors)
+that the rules are checked against. See
 [ADR-0135](../adr/0135-flowspec-feasibility.md) for the exact validation and
 revalidation semantics.
 
@@ -4520,9 +4561,13 @@ Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
 as they do under
 [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy): a change that
 swaps which routes are accepted does not close the session, but a result above
-a limit does. Under `"block"`, a route that a limit withholds is not kept. It
-comes back with the route refresh that is requested when the limit has room, or
-when the peer announces it again.
+a limit does. For a new import policy the daemon asks the peer for its routes,
+unless `retain_pre_policy` is on. If such a policy comes during this work, routes
+above a limit at that point have what is left of the five minutes to go. A
+session that is still above the limit when the peer is done closes at the end of
+that time, not at once. Under `"block"`, a route that a limit withholds is not
+kept. It comes back with the route refresh that is requested when the limit has
+room, or when the peer announces it again.
 
 After a Cache Reset, rustbgpd requests a full table. If the merged data
 stays the same, rustbgpd skips re-evaluation. With a previous table for
@@ -5276,8 +5321,8 @@ same entry are ANDed.
 | `match_med_ge`           | u32      | no*      | Minimum MED to match (inclusive)                      |
 | `match_med_le`           | u32      | no*      | Maximum MED to match (inclusive)                      |
 | `match_next_hop`         | string   | no*      | Exact next-hop IP address to match (unicast only)     |
-| `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"` |
-| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"` |
+| `match_rpki_validation`  | string   | no*      | RPKI state: `"valid"`, `"invalid"`, or `"not_found"`. Every route is `"not_found"` until the first RPKI table is loaded, so rejecting it can [cost helpers their routes after a planned restart](#planned-restart-wait-for-returning-neighbors) |
+| `match_aspa_validation`  | string   | no*      | ASPA state: `"valid"`, `"invalid"`, or `"unknown"`. Every route is `"unknown"` until the first ASPA table is loaded, with the same effect |
 | `action`                 | string   | yes      | `"permit"` or `"deny"`                                |
 
 *At least one of `prefix`, `match_community`, `match_as_path`,

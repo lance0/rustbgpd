@@ -500,7 +500,6 @@ fn strict_bfd_neighbor_waits_for_a_missing_interface() {
     a.wait("BFD, then BGP, on the new interface", RECOVERY_BOUND, |a| {
         a.established(ETH1_LL)
     });
-    assert!(!a.log().contains(&u32::MAX.to_string()), "{}", a.log());
 
     let config = dir_a.path().join("rustbgpd.toml");
     let mut text = std::fs::read_to_string(&config).unwrap();
@@ -514,6 +513,7 @@ fn strict_bfd_neighbor_waits_for_a_missing_interface() {
     a.wait("the reload", RECOVERY_BOUND, |a| {
         a.log().contains("config reload complete")
     });
+    assert!(!a.log().contains(&u32::MAX.to_string()), "{}", a.log());
     let row = a.neighbor(ETH1_LL).expect("neighbor row");
     assert_eq!(
         (row["state"].as_str(), row["flap_count"].as_u64()),

@@ -171,6 +171,10 @@ check-model-functions *args:
     python3 -m unittest scripts/test_check_model_functions.py
     python3 scripts/check-model-functions.py {{args}}
 
+# Run every formal check, or those of the named models, one after another (about an hour for all on four cores).
+check-formal *models:
+    python3 -m unittest scripts/test_run_formal_models.py
+    python3 scripts/run-formal-models.py {{models}}
 
 # Check the pinned developer tooling versions.
 check-devtools:
@@ -555,7 +559,7 @@ bench package target *args:
     exec taskset -c "$core" \
         cargo bench --locked -p "$package" "${feature_args[@]}" --bench "$target" -- "$@"
 
-# A/B one Criterion target between two refs with compare-criterion.sh: four alternating attempts, pinned to RUSTBGPD_BENCH_CORE on the performance governor; later flags override these defaults.
+# A/B one Criterion target between two refs with compare-criterion.sh: four alternating attempts, pinned to RUSTBGPD_BENCH_CORE on the performance governor; rib_ops builds both sides with fixed function alignment; later flags override these defaults. Run the --relink-control placement control by calling bench/compare-criterion.sh directly, since this recipe always passes --head.
 [positional-arguments]
 bench-compare package target base head *args:
     #!/usr/bin/env bash

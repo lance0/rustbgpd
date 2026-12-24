@@ -140,7 +140,7 @@ async fn forward_restore_match_material_summary_rows_and_waiters() {
                     summary_tx.try_send(query).unwrap();
                 }
             }));
-            let mut actor = Box::pin(fleet.manager.run());
+            let mut actor = std::pin::pin!(fleet.manager.run());
             for restore in [false, true] {
                 let (reply, mut response) = oneshot::channel();
                 *pending.lock().unwrap() = Some(RibSummaryQuery::NeighborRibSnapshots {
@@ -299,7 +299,7 @@ async fn paced_fleet_case(
     let (_queries, query_rx) = mpsc::channel(4);
     fleet.manager.rx = rx;
     fleet.manager.query_rx = query_rx;
-    let mut actor = Box::pin(fleet.manager.run());
+    let mut actor = std::pin::pin!(fleet.manager.run());
     let cost = Some(crate::update::PacedMemberCost {
         recompute: if window == 1 {
             Duration::from_millis(200)
@@ -366,14 +366,14 @@ async fn paced_fleet_case(
 async fn ordinary_paced_fleet_work_tracks_offered_and_applied_windows() {
     for (k, n, historical) in [(8, 8, 0), (8, 32, 0), (32, 32, 0), (8, 32, 5)] {
         for (window, input) in [(1, 1), (1, 3), (2, 3)] {
-            paced_fleet_case(k, n, window, input, historical, &[true]).await;
+            Box::pin(paced_fleet_case(k, n, window, input, historical, &[true])).await;
         }
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn mixed_paced_moves_keep_unlimited_clients_in_the_budgeted_prefix() {
-    paced_fleet_case(8, 8, 2, 3, 0, &[true, true, false, false]).await;
+    Box::pin(paced_fleet_case(8, 8, 2, 3, 0, &[true, true, false, false])).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -391,7 +391,7 @@ async fn actual_partial_release_preserves_summary_capture_bypass_both_directions
         fleet.manager.rx = rx;
         let (_queries, query_rx) = mpsc::channel(2);
         fleet.manager.query_rx = query_rx;
-        let mut actor = Box::pin(fleet.manager.run());
+        let mut actor = std::pin::pin!(fleet.manager.run());
         let replacements = batch_replacements(&fleet.members[..8], &next);
         let polls = if restore {
             let (reply, response) = oneshot::channel();

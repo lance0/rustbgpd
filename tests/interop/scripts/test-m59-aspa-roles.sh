@@ -3,9 +3,9 @@
 #
 # rustbgpd (AS 65001) configures BGP Role = customer toward FRR (AS 65003, its
 # provider), so routes from FRR are verified with the ASPA downstream procedure
-# (draft-ietf-sidrops-aspa-verification-25 §5.5, ADR-0049). The RTR v2 server
+# (draft-ietf-sidrops-aspa-verification-34 §5.6, ADR-0049). The RTR v2 server
 # feeds ASPA records chosen so:
-#   - 192.168.20.0/24 [65003, 65002, 65001] → downstream Valid
+#   - 192.168.20.0/24 [65003, 65011, 65010] → downstream Valid
 #   - 192.168.21.0/24 [65003, 65007, 65008] → downstream Invalid
 #
 # Routes may import as Unknown before the RTR ASPA records load, then

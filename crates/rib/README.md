@@ -122,8 +122,9 @@ deterministic growth checks.
   (GR/LLGR), refresh-stale tracking (Enhanced Route Refresh), and
   per-prefix Add-Path support
 - **Loc-RIB** — best-path selection per RFC 4271 section 9.1.2 with
-  extensions: RPKI validation (step 0.5), ASPA path verification (step 0.7),
-  stale demotion (step 0),
+  extensions: least-preferred stale tier at step 0 (LLGR-stale or
+  `LLGR_STALE`; ordinary GR-stale keeps normal rank), RPKI validation
+  (step 0.5), ASPA path verification (step 0.7),
   always-compare MED, route reflector tiebreakers, and a
   deterministic same-peer unicast Add-Path identity tie after all BGP criteria
 - **SRv6 service eligibility** — RFC 9252 service SID structure and
@@ -159,8 +160,9 @@ deterministic growth checks.
   configured timeout expires
 - **Multi-path** — Add-Path multi-candidate distribution; unicast path IDs
   stay with a path while it is sent
-- **Graceful Restart** — stale route preservation, per-family EoR
-  tracking, timer-based sweep, LLGR two-phase promotion
+- **Graceful Restart** — stale route preservation and flagging (ordinary
+  GR-stale routes keep normal best-path rank), per-family EoR tracking,
+  timer-based sweep, LLGR two-phase promotion with least-preferred LLGR rank
 
 ## Key types
 

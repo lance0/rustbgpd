@@ -72,10 +72,13 @@ carried ORIGINATOR_ID and as `lower_bgp_identifier` when at least one
 side was compared by its advertising peer's BGP Identifier (RFC 4456 §9
 substitution); it precedes `shorter_cluster_list`, and a locally
 originated route, which has no BGP Identifier, wins it against any
-session-learned route (detail `bgp_identifier local < ...`). A path that
-arrived carrying the `LLGR_STALE` community is least preferred (RFC 9494
-§4.3/§4.4) and reports as `llgr_stale_community`; `stale_preference` names
-local GR or LLGR stale state:
+session-learned route (detail `bgp_identifier local < ...`). A route this
+speaker holds LLGR-stale, or one that arrived carrying the `LLGR_STALE`
+community, is least preferred (RFC 9494 §4.3/§4.4). When that decides the
+comparison, `stale_preference` means this speaker holds the loser LLGR-stale.
+`llgr_stale_community` means the received community alone put it last, even
+if the route is also GR-stale. Without `LLGR_STALE`, ordinary GR-stale
+routes keep their normal rank and report no stale reason:
 
 ```console
 $ rbgp rib --prefix 203.0.113.0/24 --explain

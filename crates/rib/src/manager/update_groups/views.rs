@@ -33,7 +33,7 @@ pub(super) fn decrement_refused_count(count: &mut usize, gid: usize, peer: PeerI
 /// source sees the same uncontrolled slot. Only sources in the group
 /// need a correction, so storage is bounded by membership, not routes.
 #[derive(Default)]
-pub(super) struct HoldHosts {
+pub(in crate::manager) struct HoldHosts {
     winners: [i64; 2],
     own: crate::fast_hash::AddrMap<PeerId, [i64; 2]>,
 }
@@ -812,7 +812,7 @@ impl RibManager {
     /// After a failed proof, count hosts from one group pass plus only
     /// the member's control postings, refusals and limited prefix sets.
     /// The grouped unicast slot has path ID zero (no Add-Path send).
-    pub(super) fn refused_group_hosts(
+    pub(in crate::manager) fn refused_group_hosts(
         &self,
         peer: PeerId,
         summaries: &mut FastMap<usize, HoldHosts>,

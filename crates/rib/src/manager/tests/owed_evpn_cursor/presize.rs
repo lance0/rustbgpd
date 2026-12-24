@@ -100,16 +100,13 @@ fn a_filtered_evpn_walk_sizes_its_index_to_what_it_accepts() {
     let rows: Vec<(u32, u32)> = (0..ROWS).map(|index| (index, tenth_med(index))).collect();
     let (mut manager, mut receivers) = released(&rows, Some(deny_med_chain()));
     let peer = receivers[0].peer;
-    let presizes = manager.adj_rib_out_commit_stats.walk_presizes;
     let growth = walk(&mut manager, &mut receivers, peer);
     let accepted: Vec<(u32, u32)> = rows.iter().copied().filter(|row| row.1 == 0).collect();
     assert_eq!(receivers[0].wire.table, table(&accepted));
     assert_index_fitted(&manager, peer, "one row in ten");
     assert!(growth.rows_at_rebuild <= PRESIZE_ROWS, "{growth:?}");
-    assert!(
-        manager.adj_rib_out_commit_stats.walk_presizes > presizes,
-        "estimated"
-    );
+    let estimates = manager.adj_ribs_out[&peer].walk_presizes;
+    assert_eq!(estimates, 1, "one estimate for the joiner");
 }
 
 /// About 1% of 100,000 keys accepted, scattered: the table stays under
@@ -125,16 +122,14 @@ fn a_sparse_evpn_walk_estimates_once_from_a_full_sample() {
         .collect();
     let (mut manager, mut receivers) = released(&rows, Some(deny_med_chain()));
     let peer = receivers[0].peer;
-    let presizes = manager.adj_rib_out_commit_stats.walk_presizes;
     walk(&mut manager, &mut receivers, peer);
     let accepted: Vec<(u32, u32)> = rows.iter().copied().filter(|row| row.1 == 0).collect();
     assert_eq!(receivers[0].wire.table, table(&accepted));
     assert_index_fitted(&manager, peer, "1% scattered");
-    assert_eq!(
-        manager.adj_rib_out_commit_stats.walk_presizes - presizes,
-        2,
-        "one estimate each for the joiner and the waiter"
-    );
+    for receiver in &receivers {
+        let estimates = manager.adj_ribs_out[&receiver.peer].walk_presizes;
+        assert_eq!(estimates, 1, "one estimate for {:?}", receiver.peer);
+    }
 }
 
 /// A receiver already holding more than the presize limit is owed EVPN

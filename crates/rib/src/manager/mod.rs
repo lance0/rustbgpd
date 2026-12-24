@@ -569,15 +569,6 @@ impl UnicastPrefixPeers {
         }
     }
 
-    /// Whether `peer` alone announces `prefix`. An announcer not yet pruned
-    /// answers `false`.
-    fn only_announcer(&self, prefix: &Prefix, peer: PeerId) -> bool {
-        matches!(
-            self.prefixes.get(prefix),
-            Some(PrefixAnnouncers::Inline(epoch)) if self.epoch_peers.get(epoch) == Some(&peer)
-        )
-    }
-
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
         let slice: &[AdjRibInEpoch] = match self.prefixes.get(prefix) {
             None => &[],
@@ -1241,7 +1232,9 @@ pub struct RibManager {
     /// capability: they may still hold our routes stale and delete them at
     /// our next End-of-RIB (RFC 4724 §4.2). Set or cleared each time a
     /// session ends, and read by the next session, whose ORF-gated families
-    /// then keep their initial `EoR` behind the gated table.
+    /// then keep their initial `EoR` behind the gated table. After a planned
+    /// restart also set when a helper's ORF session registers before the
+    /// window ends: it may hold routes from the previous process.
     peer_may_hold_stale: HashSet<PeerId>,
     /// The [`ORF_EOR_HOLD_CAP`] deadline of a session whose ORF-gated
     /// initial `EoR` waits for the peer's refresh: armed at registration for
@@ -1266,6 +1259,11 @@ pub struct RibManager {
     /// Neighbors whose return our End-of-RIB waits for after a planned
     /// restart; `None` once nobody is awaited.
     eor_sources: Option<eor_sources::EorSources>,
+    /// Absolute end of the planned-restart window (`None` on cold starts and
+    /// once expired). Bounds [`eor_hold::EorHold::FlowSpecValidation`] so
+    /// continuous unicast churn cannot delay `FlowSpec` End-of-RIB past the
+    /// restart window.
+    planned_restart_deadline: Option<tokio::time::Instant>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
     /// While staging, retain explicitly requested retries, including cross-family
@@ -3822,6 +3820,7 @@ impl RibManager {
             eor_grace_deadlines: graceful_restart::DeadlineMap::default(),
             eor_replay: eor_grace::ReplayWait::default(),
             eor_sources: None,
+            planned_restart_deadline: None,
             selection_deferral: None,
             selection_release_staging: None,
             unicast_release: selection_deferral::UnicastReleases::default(),
@@ -4380,6 +4379,12 @@ impl RibManager {
     #[must_use]
     pub fn with_selection_deferral(mut self, config: SelectionDeferralConfig) -> Self {
         self.selection_deferral = selection_deferral::SelectionDeferral::new(config, &self.metrics);
+        if self.planned_restart_deadline.is_none() {
+            self.planned_restart_deadline = self
+                .selection_deferral
+                .as_ref()
+                .and_then(selection_deferral::SelectionDeferral::deadline);
+        }
         self.update_selection_inventory_index();
         self.initialize_release_peers();
         self.initialize_selection_marker_peers();
@@ -4559,13 +4564,15 @@ impl RibManager {
     }
 
     /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
-    /// window, or a route-source limit.
+    /// window, a route-source limit, or the planned-restart validation cap.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
             self.orf_eor_hold.min(),
             self.next_eor_grace_deadline(),
             self.next_eor_source_deadline(),
+            self.planned_restart_deadline
+                .filter(|_| self.flowspec_validation_enabled()),
         ]
         .into_iter()
         .flatten()
@@ -4583,6 +4590,19 @@ impl RibManager {
     fn expire_eor_holds(&mut self, due: tokio::time::Instant) {
         self.expire_eor_grace(due);
         self.expire_eor_sources(due);
+        if self
+            .planned_restart_deadline
+            .is_some_and(|deadline| deadline <= due)
+        {
+            self.planned_restart_deadline = None;
+            if self.flowspec_validation_enabled() {
+                self.eor.queue_released_markers(&[
+                    (Afi::Ipv4, Safi::FlowSpec),
+                    (Afi::Ipv6, Safi::FlowSpec),
+                ]);
+                self.schedule_release_helper_retirement();
+            }
+        }
         for peer in self.eor.rt_membership_caps_due(due) {
             info!(
                 %peer,
@@ -8701,9 +8721,10 @@ impl RibManager {
             .unwrap_or_default();
         let mut affected: HashSet<crate::route::BgpLsRouteKey> = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
+        let replay = self.may_refresh_gr(peer);
+        let mut refreshed = false;
         let mut displaced = 0usize;
-        // Selection reconsiders every announced key; the ORR cache is owed a
-        // rebuild only when a stored route actually changed.
+        // An ordinary GR flag is not an input to the ORR topology.
         let mut orr_input_changed = false;
 
         {
@@ -8732,11 +8753,19 @@ impl RibManager {
                         || held.attributes != route.attributes
                         || held.next_hop != route.next_hop
                         || held.peer_router_id != route.peer_router_id
-                        || held.is_stale
                         || held.is_llgr_stale
                 });
+                if replay
+                    && rib
+                        .get_bgpls(&key)
+                        .is_some_and(|old| old.gr_refreshed_by(&route))
+                {
+                    self.loc_rib.copy_bgpls_staleness(&route);
+                    refreshed = true;
+                } else {
+                    affected.insert(key.clone());
+                }
                 displaced += usize::from(rib.insert_bgpls(route));
-                affected.insert(key.clone());
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_bgpls.get_mut(&peer)
                     && stale.remove(&key).is_some()
@@ -8750,12 +8779,15 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
+        if refreshed && affected.is_empty() {
+            self.advance_table_pages_except_flowspec();
+        }
         self.recompute_and_distribute_bgpls(&affected);
         // Settled by `handle_update_untimed` once this UPDATE is dispatched.
         if orr_input_changed && self.orr_rebuild_owed_updates == 0 {
             self.orr_rebuild_owed_updates = 1;
         }
-        if !affected.is_empty() {
+        if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }
@@ -8774,6 +8806,8 @@ impl RibManager {
             .unwrap_or_default();
         let mut affected: HashSet<crate::route::VpnRibRouteKey> = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
+        let replay = self.may_refresh_gr(peer);
+        let mut refreshed = false;
         let mut displaced = 0usize;
         let source = distribution::ReceiveSource {
             peer,
@@ -8802,8 +8836,17 @@ impl RibManager {
                 // Selection finds a route's Adj-RIB-In by `route.peer`.
                 debug_assert_eq!(route.peer, peer, "received route names another peer");
                 self.attr_intern.intern(&mut route.attributes);
+                if replay
+                    && rib
+                        .get_vpn(&key)
+                        .is_some_and(|old| old.gr_refreshed_by(&route))
+                {
+                    self.loc_rib.copy_vpn_staleness(&route);
+                    refreshed = true;
+                } else {
+                    affected.insert(key.clone());
+                }
                 displaced += usize::from(rib.insert_vpn(route));
-                affected.insert(key.clone());
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_vpn.get_mut(&peer)
                     && stale.remove(&key).is_some()
@@ -8817,8 +8860,11 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
+        if refreshed && affected.is_empty() {
+            self.advance_table_pages_except_flowspec();
+        }
         self.recompute_and_distribute_vpn(&affected, Some(source), None);
-        if !affected.is_empty() {
+        if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }
@@ -8847,6 +8893,8 @@ impl RibManager {
             .unwrap_or_default();
         let mut affected: HashSet<crate::route::LabeledRibRouteKey> = HashSet::new();
         let mut removed_stale_counts: HashMap<(Afi, Safi), usize> = HashMap::new();
+        let replay = self.may_refresh_gr(peer);
+        let mut refreshed = false;
         let mut displaced = 0usize;
         let source = distribution::ReceiveSource {
             peer,
@@ -8875,8 +8923,17 @@ impl RibManager {
                 // Selection finds a route's Adj-RIB-In by `route.peer`.
                 debug_assert_eq!(route.peer, peer, "received route names another peer");
                 self.attr_intern.intern(&mut route.attributes);
+                if replay
+                    && rib
+                        .get_labeled(&key)
+                        .is_some_and(|old| old.gr_refreshed_by(&route))
+                {
+                    self.loc_rib.copy_labeled_staleness(&route);
+                    refreshed = true;
+                } else {
+                    affected.insert(key);
+                }
                 displaced += usize::from(rib.insert_labeled(route));
-                affected.insert(key);
                 if active_refresh.contains(&family)
                     && let Some(stale) = self.refresh_stale_labeled.get_mut(&peer)
                     && stale.remove(&key).is_some()
@@ -8890,8 +8947,11 @@ impl RibManager {
             self.decrement_refresh_stale_count(peer, afi, safi, count);
         }
         self.update_peer_refresh_metrics(peer);
+        if refreshed && affected.is_empty() {
+            self.advance_table_pages_except_flowspec();
+        }
         self.recompute_and_distribute_labeled(&affected, Some(source));
-        if !affected.is_empty() {
+        if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }
@@ -8920,6 +8980,8 @@ impl RibManager {
             .is_some_and(|families| families.contains(&family));
         let mut affected: HashSet<crate::route::RtcRibRouteKey> = HashSet::new();
         let mut removed_stale = 0usize;
+        let replay = self.may_refresh_gr(peer);
+        let mut refreshed = false;
         let mut displaced = 0usize;
 
         {
@@ -8938,22 +9000,34 @@ impl RibManager {
             }
             for mut route in announced {
                 let key = route.key();
-                self.attr_intern.intern(&mut route.attributes);
-                displaced += usize::from(rib.insert_rtc(route));
                 if active_refresh
                     && let Some(stale) = self.refresh_stale_rtc.get_mut(&peer)
                     && stale.remove(&key).is_some()
                 {
                     removed_stale += 1;
                 }
-                affected.insert(key);
+                self.attr_intern.intern(&mut route.attributes);
+                if replay
+                    && rib
+                        .get_rtc(&key)
+                        .is_some_and(|old| old.gr_refreshed_by(&route))
+                {
+                    self.loc_rib.copy_rtc_staleness(&route);
+                    refreshed = true;
+                } else {
+                    affected.insert(key);
+                }
+                displaced += usize::from(rib.insert_rtc(route));
             }
         }
 
         self.decrement_refresh_stale_count(peer, family.0, family.1, removed_stale);
         self.update_peer_refresh_metrics(peer);
+        if refreshed && affected.is_empty() {
+            self.advance_table_pages_except_flowspec();
+        }
         self.recompute_rtc_keys(&affected);
-        if !affected.is_empty() {
+        if displaced != 0 || !affected.is_empty() {
             self.defer_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }

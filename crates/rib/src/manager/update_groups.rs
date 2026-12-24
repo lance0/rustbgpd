@@ -2894,6 +2894,14 @@ impl GroupRibOut {
             .is_some_and(|paths| paths.get(&(key.source_peer, key.path_id)).is_some())
     }
 
+    /// The denied prefixes, if listing them visits at most `limit` slots.
+    pub(in crate::manager) fn list_policy_filtered(
+        &self,
+        limit: usize,
+    ) -> Option<impl Iterator<Item = Prefix>> {
+        (self.policy_filtered.slots() <= limit).then(|| self.policy_filtered.keys().copied())
+    }
+
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }
@@ -3331,7 +3339,8 @@ impl RibManager {
             if let [peer] = members[..] {
                 // A lone shared-capture candidate needs no cohort walk if
                 // split horizon is its only per-member exclusion.
-                let plain = !self.peer_rs_control.contains_key(&peer);
+                let plain = !self.peer_rs_control.contains_key(&peer)
+                    && !self.group_ribs[&gid].per_client_best;
                 if super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
                         manager.capture_group_admitted_keys_with_readiness(peer, true, plain)
@@ -3353,13 +3362,15 @@ impl RibManager {
 
     /// The group whose cohort capture can serve `peer`. Its group projection
     /// ([`Self::capture_begun_group_admitted_keys`]) must equal the group's
-    /// member-independent projection minus the rows it sources and, with
+    /// member-independent projection minus the rows it sources (those without
+    /// a runner-up in a per-client-best lane) and, with
     /// RFC 7947 control, the control-indexed rows suppressed toward it.
     /// Every other per-member input sends it to its own capture: a regroup
-    /// baseline, a per-client-best lane, VPN rows (RT filter), an
+    /// baseline, a lane whose runner-up can pass where OTC blocks the best
+    /// route, VPN rows (RT filter), an
     /// exact-export rejection, an outbound prefix limit, or a control
     /// context the group's index does not hold.
-    fn shared_capture_group(&self, peer: PeerId) -> Option<usize> {
+    pub(super) fn shared_capture_group(&self, peer: PeerId) -> Option<usize> {
         if !self.group_capture_fresh(peer) || self.pending_regroup_baseline.contains_key(&peer) {
             return None;
         }
@@ -3370,7 +3381,9 @@ impl RibManager {
             .get(&peer)
             .copied()
             .zip(self.peer_asn.get(&peer).copied());
-        (!group.per_client_best
+        let otc_lane =
+            group.per_client_best && super::distribution::otc_role_blocks(group.local_role);
+        (!otc_lane
             && !group.stages_vpn()
             && group.table.vpn_len() == 0
             && self
@@ -3482,7 +3495,17 @@ impl RibManager {
                         .then_some(Key::Unicast(staged.prefix, staged.path_id))
                 };
                 let exclude = |staged: &Route, excluded: &mut dyn FnMut(usize)| {
-                    if let Some(&member) = index.get(&staged.peer) {
+                    if let Some(&member) = index.get(&staged.peer)
+                        && (!group.per_client_best
+                            || group
+                                .adv_entry_post_backstop_for(
+                                    staged.peer,
+                                    &staged.prefix,
+                                    staged.path_id,
+                                    group.rs_members.get(&staged.peer).copied(),
+                                )
+                                .is_none())
+                    {
                         excluded(member);
                     }
                     if controlled.is_empty() {
@@ -4491,14 +4514,7 @@ impl RibManager {
                 self.capture_group_admitted_keys(peer);
             }
             self.capture_frozen_group_locals(peer, &mut visits);
-            let families = self.selection_receiver_held_families(peer);
-            if let Some(session) = self.outbound_session_ids.get(&peer).copied()
-                && let Some(record) = self.newest_live_session_mut(peer, session)
-            {
-                for (pending, held) in record.selection_partial_pending.iter_mut().zip(families) {
-                    *pending |= held;
-                }
-            }
+            self.retain_record_for_held_families(peer);
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);
             } else if let Some(mut previous) = previous {
