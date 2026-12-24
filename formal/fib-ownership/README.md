@@ -34,6 +34,16 @@ The daemon marks its routes with `proto bgp`, but FRR and BIRD do the same, so t
 
 All but `Settles` are invariants. `ours` on a row and the last fields of the state are read only by the properties.
 
+## Where the rules come from
+
+No RFC says who owns a kernel route.
+
+| Rule | Source |
+|---|---|
+| In `FibTables`: `KeepsForeign`, `RowsRecorded`, `CleanStop`, `Converged`, `HonestStatus` | Our own documentation only: [ADR-0061](../../docs/adr/0061-opt-in-unicast-linux-fib-integration.md#8-ownership-and-foreign-routes) §8 and §9, and [FIB tables](../../docs/reference/configuration.md#fib_tables) |
+| The same five in `Discards` | Our own documentation only: [ADR-0060](../../docs/adr/0060-rfc-7999-blackhole.md#5-kernel-discard-is-a-second-explicit-opt-in) §5 and [BLACKHOLE discards](../../docs/reference/operations.md#rfc-7999-blackhole-discards) |
+| `NothingStuck`, `Settles` | Internal consistency; no outside source |
+
 ## Bounds
 
 | Run | Events | Distinct states |

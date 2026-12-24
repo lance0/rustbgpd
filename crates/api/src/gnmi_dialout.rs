@@ -1587,6 +1587,21 @@ mod tests {
         });
     }
 
+    async fn wait_for_empty_queue(metrics: &BgpMetrics, target: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while queue_depth_value(metrics, target) != Some(0) {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "gnmi_dialout_queue_depth{{target={target}}} remained {:?}",
+                queue_depth_value(metrics, target)
+            )
+        });
+    }
+
     async fn expect_update_with_as(rx: &mut mpsc::Receiver<gnmi::SubscribeResponse>) {
         let deadline = Duration::from_secs(10);
         loop {
@@ -2827,7 +2842,9 @@ mod tests {
         expect_sync(&mut received).await;
         wait_for_gauge(&metrics, "collector-a", 1).await;
         wait_for_first_publish(&metrics, "collector-a").await;
-        assert_eq!(queue_depth_value(&metrics, "collector-a"), Some(0));
+        // The session's sampler can write an older depth after the stream's 0;
+        // its next sample corrects it.
+        wait_for_empty_queue(&metrics, "collector-a").await;
 
         // Kill the collector (stop accepting, then end the live stream):
         // the gauge must drop (disconnect transition). Await the aborted

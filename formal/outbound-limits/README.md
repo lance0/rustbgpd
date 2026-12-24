@@ -6,10 +6,6 @@ what, while the limit is set, lowered, removed and set again? Run
 `just check-outbound-limits` from the repository root. This optional check uses
 Bash, Java and the [shared TLC runner](../tlc.sh). Allow about half a minute.
 
-No RFC defines this limit. The rules are the documented behavior of
-`max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the
-[configuration reference](../../docs/reference/configuration.md).
-
 ## What TLC checks
 
 One client, one unicast family, four prefixes and limits of one to three. In
@@ -59,6 +55,16 @@ stopped reading and there was no room to record what it was sent:
 other rules hold in these states: the next resync brings the client down to the
 limit. [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md) documents the
 gap.
+
+## Where the rules come from
+
+No RFC defines this limit.
+
+| Rule | Source |
+|---|---|
+| `Settled`, `Within`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
+| `NothingLost` | RFC 4271 §9.1.3: a route that is no longer advertised is withdrawn |
+| `Served` | Internal consistency; no outside source |
 
 ## Wrong versions
 
