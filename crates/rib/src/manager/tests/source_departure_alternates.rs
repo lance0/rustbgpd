@@ -45,10 +45,21 @@ fn seed(manager: &mut RibManager) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Client {
+    Ranked,
+    /// Without the family that departs.
+    RankedIpv6,
+    Controlled,
+    Plain,
+    PrivateRanked,
+    AddPath,
+}
+
 fn receiver(
     manager: &mut RibManager,
     address: Ipv4Addr,
-    add_path: bool,
+    client: Client,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(address);
     manager.handle_update(RibUpdate::SetPeerExportEncoder {
@@ -56,7 +67,14 @@ fn receiver(
         session_id: 0,
         encoder: ReusableExactExportEncoder::new(u64::from(u32::from(address)), 1),
     });
-    if !add_path {
+    if client == Client::Controlled {
+        manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: 0,
+            rs_control_asn: Some(64_500),
+        });
+    }
+    if client != Client::AddPath {
         manager.handle_update(RibUpdate::SetPeerExportContext {
             peer,
             session_id: 0,
@@ -67,16 +85,26 @@ fn receiver(
     let mut up = test_peer_up(peer, 0, tx);
     let RibUpdate::PeerUp {
         per_client_best,
+        export_policy,
         add_path_send_families,
+        sendable_families,
         ..
     } = &mut up
     else {
         unreachable!()
     };
-    if add_path {
-        *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
-    } else {
-        *per_client_best = true;
+    match client {
+        Client::AddPath => *add_path_send_families = add_path_limits(ipv4_sendable(), 2),
+        Client::PrivateRanked => {
+            *per_client_best = true;
+            *export_policy = Some(super::update_groups::peer_context_chain());
+        }
+        Client::RankedIpv6 => {
+            *per_client_best = true;
+            *sendable_families = vec![(Afi::Ipv6, Safi::Unicast)];
+        }
+        Client::Ranked | Client::Controlled => *per_client_best = true,
+        Client::Plain => {}
     }
     manager.handle_update(up);
     rx
@@ -96,11 +124,10 @@ fn read(
             );
             withdrawn.push(key);
         }
-        for route in update
-            .announce
-            .iter()
-            .filter(|route| update.announce_source_exclusion != Some(route.peer))
-        {
+        for (index, route) in update.announce.iter().enumerate() {
+            if !update.announces(index) {
+                continue;
+            }
             let key = (route.prefix, route.path_id);
             table.insert(
                 key,
@@ -140,19 +167,23 @@ fn depart(manager: &mut RibManager) -> usize {
     peak
 }
 
-fn manager() -> RibManager {
-    let (_tx, rx) = mpsc::channel(16);
+fn queued_manager() -> (mpsc::Sender<RibUpdate>, RibManager) {
+    let (tx, rx) = mpsc::channel(16);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.outbound_row_credit_override = None;
     super::distribution_window::untimed_window(&mut manager);
-    manager
+    (tx, manager)
+}
+
+fn manager() -> RibManager {
+    queued_manager().1
 }
 
 #[test]
 fn source_departure_grouped_per_client_best_updates_only_the_winners_exception_lane() {
     let mut manager = manager();
-    let mut best_rx = receiver(&mut manager, BEST, false);
-    let mut observer_rx = receiver(&mut manager, OBSERVER, false);
+    let mut best_rx = receiver(&mut manager, BEST, Client::Ranked);
+    let mut observer_rx = receiver(&mut manager, OBSERVER, Client::Ranked);
     let gid = manager
         .grouped_member_of(peer_v4(BEST))
         .expect("grouped PCB source");
@@ -180,7 +211,7 @@ fn source_departure_grouped_per_client_best_updates_only_the_winners_exception_l
 
     let peak = depart(&mut manager);
     assert!(
-        (1..=256).contains(&peak),
+        (1..=2 * crate::manager::source_departure::WIDE_KEYS_PER_PAGE).contains(&peak),
         "grouped PCB peak was {peak} inspected receiver rows"
     );
     let changes = read(&mut best_rx, &mut best);
@@ -193,7 +224,7 @@ fn source_departure_grouped_per_client_best_updates_only_the_winners_exception_l
 #[test]
 fn source_departure_add_path_replaces_or_withdraws_the_old_sender_path_id() {
     let mut manager = manager();
-    let mut rx = receiver(&mut manager, OBSERVER, true);
+    let mut rx = receiver(&mut manager, OBSERVER, Client::AddPath);
     seed(&mut manager);
     let mut wire = Inventory::new();
     read(&mut rx, &mut wire);
@@ -226,23 +257,233 @@ fn largest_envelope(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> usize
     largest
 }
 
-/// Quiet pages widen only for plain groups and single-path private peers.
-/// A per-client-best group keeps 16-key pages for its winner and lane walks.
 #[test]
-fn quiet_departure_keeps_narrow_pages_for_a_per_client_best_group() {
-    let mut manager = manager();
-    let mut best_rx = receiver(&mut manager, BEST, false);
-    let mut observer_rx = receiver(&mut manager, OBSERVER, false);
-    assert!(manager.group_ribs[&manager.grouped_member_of(peer_v4(BEST)).unwrap()].per_client_best);
-    seed(&mut manager);
-    largest_envelope(&mut best_rx);
-    largest_envelope(&mut observer_rx);
-    depart(&mut manager);
-    let largest = largest_envelope(&mut best_rx).max(largest_envelope(&mut observer_rx));
-    assert!(
-        (1..=16).contains(&largest),
-        "per-client-best departure envelope of {largest} rows"
+fn quiet_ranked_departure_bounds_receiver_keys_and_envelopes() {
+    use crate::manager::source_departure::take_departure_pages;
+
+    // Leave a final key for the empty-FIFO seam. At 40 members the roster
+    // budget, not the 256-key ceiling, limits the page.
+    let mut counts = Vec::new();
+    for (members, width) in [(8, 256_u32), (32, 256), (40, 204)] {
+        let total = 2 * width + 1;
+        let mut m = manager();
+        let mut outputs: Vec<_> = (0..members)
+            .map(|i| receiver(&mut m, Ipv4Addr::from(0xc000_0201 + i), Client::Ranked))
+            .collect();
+        register_test_peer(&mut m, peer_v4(BEST), 0);
+        let routes = (0..total).map(|row| input(row, BEST)).collect();
+        m.handle_update(test_routes_received(peer_v4(BEST), routes));
+        drain_route_chunks(&mut m);
+        for rx in &mut outputs {
+            let mut table = Inventory::new();
+            read(rx, &mut table);
+            assert_eq!(table.len(), total as usize);
+        }
+        take_departure_pages();
+        depart_winner(&mut m);
+        let pages = take_departure_pages();
+        let mut envelopes = 0;
+        let mut rows = vec![0; pages];
+        for rx in &mut outputs {
+            let mut keys = BTreeSet::new();
+            for count in &mut rows {
+                let batch = delivered(rx.try_recv().unwrap());
+                envelopes += 1;
+                for &key in batch.unicast_withdrawals() {
+                    assert!(keys.insert(key));
+                    *count += 1;
+                }
+            }
+            assert!(rx.try_recv().is_err());
+            assert_eq!(keys.len(), total as usize);
+        }
+        assert!(rows.iter().all(|&count| count <= 8192));
+        counts.push((pages, envelopes, rows));
+    }
+    assert_eq!(
+        counts,
+        [
+            (3, 24, vec![2048, 2048, 8]),
+            (3, 96, vec![8192, 8192, 32]),
+            (3, 120, vec![8160, 8160, 40]),
+        ]
     );
+}
+
+#[test]
+fn an_independent_update_waits_only_for_the_open_ranked_page() {
+    let (tx, mut m) = queued_manager();
+    let mut rx = receiver(&mut m, OBSERVER, Client::Ranked);
+    seed(&mut m);
+    let mut table = Inventory::new();
+    read(&mut rx, &mut table);
+    m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(BEST),
+        session_id: 0,
+    });
+    while !m.departure_page_open() {
+        assert!(m.source_departure.is_some());
+        m.poll_source_departure_turn();
+    }
+    let probe = input(ROWS, THIRD);
+    let key = probe.prefix;
+    tx.try_send(test_routes_received(probe.peer, vec![probe]))
+        .unwrap();
+    while m.loc_rib.get(&key).is_none() {
+        assert!(m.source_departure.is_some());
+        m.poll_source_departure_turn();
+    }
+    let (changes, _) = read(&mut rx, &mut table);
+    assert_eq!(changes.iter().filter(|(p, _)| *p != key).count(), 256);
+    drain_source_departure(&mut m);
+    read(&mut rx, &mut table);
+    assert_eq!(table[&(key, 0)].0, peer_v4(THIRD));
+    assert_eq!(table.len(), ROWS as usize + 1);
+}
+
+#[test]
+fn a_private_receiver_keeps_the_ranked_group_narrow_in_either_order() {
+    for address in [Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 20)] {
+        let mut m = manager();
+        let mut ranked = receiver(&mut m, OBSERVER, Client::Ranked);
+        let mut private = receiver(&mut m, address, Client::PrivateRanked);
+        seed(&mut m);
+        largest_envelope(&mut ranked);
+        largest_envelope(&mut private);
+        depart_winner(&mut m);
+        assert_eq!(largest_envelope(&mut ranked), 16);
+        assert_eq!(largest_envelope(&mut private), 16);
+    }
+}
+
+fn alternatives(m: &mut RibManager, candidates: u8) {
+    for index in 1..=candidates {
+        let source = Ipv4Addr::new(203, 0, 113, index);
+        register_test_peer(m, peer_v4(source), 0);
+        let routes = (0..ROWS)
+            .map(|row| {
+                let preference = 200 - u32::from(index);
+                let mut route = make_route_with_lp(prefix(row), source, preference);
+                // 0:65000 excludes the controlled member from all but the
+                // last alternate on even prefixes, and every path on odd ones.
+                if index != candidates || row % 2 != 0 {
+                    route.attributes = AttrSet::new(vec![
+                        PathAttribute::LocalPref(preference),
+                        PathAttribute::Communities(vec![65_000]),
+                    ]);
+                }
+                route
+            })
+            .collect();
+        m.handle_update(test_routes_received(peer_v4(source), routes));
+        drain_route_chunks(m);
+    }
+}
+
+#[test]
+fn ranked_departure_matches_fresh_plain_and_controlled_clients() {
+    for candidates in [8, 64] {
+        let mut m = manager();
+        register_test_peer(&mut m, peer_v4(BEST), 0);
+        let routes = (0..ROWS).map(|row| input(row, BEST)).collect();
+        m.handle_update(test_routes_received(peer_v4(BEST), routes));
+        drain_route_chunks(&mut m);
+        alternatives(&mut m, candidates);
+        let clients = [(OBSERVER, Client::Controlled), (THIRD, Client::Plain)];
+        let mut outputs = clients.map(|(address, kind)| {
+            let mut rx = receiver(&mut m, address, kind);
+            let group = m.grouped_member_of(peer_v4(address)).unwrap();
+            assert_eq!(m.group_ribs[&group].per_client_best, kind != Client::Plain);
+            let mut table = Inventory::new();
+            read(&mut rx, &mut table);
+            assert_eq!(table.len(), ROWS as usize);
+            (rx, table)
+        });
+        depart_winner(&mut m);
+
+        // Build fresh groups without the departed source or its history.
+        let mut fresh = manager();
+        alternatives(&mut fresh, candidates);
+        for ((rx, table), (address, kind)) in outputs.iter_mut().zip(clients) {
+            read(rx, table);
+            let mut expected = Inventory::new();
+            read(&mut receiver(&mut fresh, address, kind), &mut expected);
+            let (count, winner) = if kind == Client::Controlled {
+                (ROWS / 2, candidates)
+            } else {
+                (ROWS, 1)
+            };
+            assert_eq!(expected.len(), count as usize);
+            let source = peer_v4(Ipv4Addr::new(203, 0, 113, winner));
+            assert!(expected.values().all(|row| row.0 == source));
+            assert_eq!(*table, expected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ranked_departure_recovers_a_full_writer_and_fences_a_group_exit() {
+    let (tx, mut m) = queued_manager();
+    let peers = [
+        OBSERVER,
+        Ipv4Addr::new(192, 0, 2, 11),
+        Ipv4Addr::new(192, 0, 2, 12),
+    ];
+    let mut outputs = peers.map(|address| receiver(&mut m, address, Client::Ranked));
+    seed(&mut m);
+    let mut tables = outputs.each_mut().map(|rx| {
+        let mut table = Inventory::new();
+        read(rx, &mut table);
+        assert_eq!(table.len(), ROWS as usize);
+        table
+    });
+    let stalled = peer_v4(peers[0]);
+    let leaving = peer_v4(peers[1]);
+    let sender = m.outbound_peers[&stalled].clone();
+    let full = sender.try_reserve_many(sender.max_capacity()).unwrap();
+    m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(BEST),
+        session_id: 0,
+    });
+    while !m.departure_page_open() {
+        assert!(m.source_departure.is_some());
+        m.poll_source_departure_turn();
+    }
+    let (reply, mut applied) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: leaving,
+        export_policy: Some(super::update_groups::peer_context_chain()),
+        reply,
+    })
+    .unwrap();
+    while m.source_departure.is_some() {
+        m.poll_source_departure_turn();
+        assert!(m.grouped_member_of(leaving).is_some());
+    }
+    assert!(outputs[0].is_empty());
+    assert!(m.dirty_peers.contains(&stalled) || m.owing_peers.contains(&stalled));
+    drop(full);
+    assert!(m.drain_ready_updates().await);
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+    assert!(m.grouped_member_of(leaving).is_none());
+    drain_resync_ticks(&mut m);
+
+    let mut fresh = manager();
+    seed(&mut fresh);
+    depart_winner(&mut fresh);
+    for ((rx, table), address) in outputs.iter_mut().zip(&mut tables).zip(peers) {
+        read(rx, table);
+        let kind = if peer_v4(address) == leaving {
+            Client::PrivateRanked
+        } else {
+            Client::Ranked
+        };
+        let mut expected = Inventory::new();
+        read(&mut receiver(&mut fresh, address, kind), &mut expected);
+        assert_eq!(expected.len(), ROWS as usize);
+        assert_eq!(*table, expected);
+    }
 }
 
 /// An Add-Path sender replaces or withdraws each old path ID. Its private
@@ -250,7 +491,7 @@ fn quiet_departure_keeps_narrow_pages_for_a_per_client_best_group() {
 #[test]
 fn quiet_departure_keeps_narrow_pages_for_an_add_path_receiver() {
     let mut manager = manager();
-    let mut rx = receiver(&mut manager, OBSERVER, true);
+    let mut rx = receiver(&mut manager, OBSERVER, Client::AddPath);
     seed(&mut manager);
     largest_envelope(&mut rx);
     depart(&mut manager);
@@ -276,44 +517,11 @@ fn depart_winner(manager: &mut RibManager) {
     }
 }
 
-/// A per-client-best receiver whose export policy keeps it out of every group.
-fn private_per_client_best_receiver(
-    manager: &mut RibManager,
-    address: Ipv4Addr,
-) -> mpsc::Receiver<OutboundRouteUpdate> {
-    let peer = peer_v4(address);
-    manager.handle_update(RibUpdate::SetPeerExportEncoder {
-        peer,
-        session_id: 0,
-        encoder: ReusableExactExportEncoder::new(u64::from(u32::from(address)), 1),
-    });
-    manager.handle_update(RibUpdate::SetPeerExportContext {
-        peer,
-        session_id: 0,
-        local_role: Some(rustbgpd_wire::BgpRole::RouteServer),
-    });
-    let (tx, rx) = mpsc::channel(512);
-    let mut up = test_peer_up(peer, 0, tx);
-    let RibUpdate::PeerUp {
-        per_client_best,
-        export_policy,
-        ..
-    } = &mut up
-    else {
-        unreachable!()
-    };
-    *per_client_best = true;
-    *export_policy = Some(super::update_groups::peer_context_chain());
-    manager.handle_update(up);
-    rx
-}
-
-/// A private per-client-best receiver ranks every candidate itself, so its
-/// quiet departure pages stay narrow like a grouped per-client-best lane.
+/// A private per-client-best receiver ranks every candidate itself.
 #[test]
 fn quiet_departure_keeps_narrow_pages_for_a_private_per_client_best_receiver() {
     let mut manager = manager();
-    let mut rx = private_per_client_best_receiver(&mut manager, OBSERVER);
+    let mut rx = receiver(&mut manager, OBSERVER, Client::PrivateRanked);
     assert!(manager.grouped_member_of(peer_v4(OBSERVER)).is_none());
     assert!(manager.private_per_client_best(peer_v4(OBSERVER)));
     seed(&mut manager);
@@ -368,4 +576,127 @@ fn quiet_departure_keeps_narrow_pages_for_an_orr_receiver_with_a_resolved_vantag
         (1..=16).contains(&largest),
         "ORR departure envelope of {largest} rows"
     );
+}
+
+fn set_policy(m: &mut RibManager, address: Ipv4Addr, policy: rustbgpd_policy::PolicyChain) {
+    let (reply, mut applied) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: peer_v4(address),
+        export_policy: Some(policy),
+        reply,
+    });
+    assert_eq!(applied.try_recv().unwrap(), Ok(()));
+}
+
+/// Each ranked group ranks every key of a page for itself, so the groups share
+/// the widest page. An arrival waits for all of them. A group that cannot send
+/// the family ranks nothing.
+#[test]
+fn quiet_ranked_departure_bounds_the_keys_all_groups_rank() {
+    for (groups, other_family, width) in [
+        (1, 0, 256),
+        (2, 0, 128),
+        (4, 0, 64),
+        (16, 0, 16),
+        (20, 0, 16),
+        (1, 15, 256),
+        (4, 12, 64),
+    ] {
+        let mut m = manager();
+        let mut outputs: Vec<_> = (0..groups + other_family)
+            .map(|group: u8| {
+                let address = Ipv4Addr::new(192, 0, 2, 1 + group);
+                let kind = if group < groups {
+                    Client::Ranked
+                } else {
+                    Client::RankedIpv6
+                };
+                let rx = receiver(&mut m, address, kind);
+                let other = Ipv4Prefix::new(Ipv4Addr::new(198, 18, group, 0), 24);
+                set_policy(&mut m, address, deny_prefixes_chain(&[Prefix::V4(other)]));
+                rx
+            })
+            .collect();
+        let ranked = m.group_ribs.values().filter(|group| group.per_client_best);
+        assert_eq!(ranked.count(), usize::from(groups + other_family));
+        seed(&mut m);
+        for rx in &mut outputs {
+            largest_envelope(rx);
+        }
+        depart_winner(&mut m);
+        for (index, rx) in outputs.iter_mut().enumerate() {
+            let width = if index < usize::from(groups) {
+                width
+            } else {
+                0
+            };
+            assert_eq!(
+                largest_envelope(rx),
+                width,
+                "client {index}, {groups} groups beside {other_family} of the other family"
+            );
+        }
+    }
+}
+
+/// A plain group in the roster does not widen the page further, a private
+/// single-best client keeps it narrow, and so does a client whose writer is
+/// full, from the page after the one that found it.
+#[test]
+fn other_clients_bound_ranked_departure_pages() {
+    for (other_kind, last, later) in [("plain", 20, 63), ("private", 1, 16), ("lagging", 1, 16)] {
+        let mut m = manager();
+        let address = Ipv4Addr::new(192, 0, 2, last);
+        let kind = if other_kind == "lagging" {
+            Client::Ranked
+        } else {
+            Client::Plain
+        };
+        let mut other = receiver(&mut m, address, kind);
+        if other_kind == "private" {
+            set_policy(&mut m, address, super::update_groups::peer_context_chain());
+            assert!(m.grouped_member_of(peer_v4(address)).is_none());
+        }
+        let mut ranked = receiver(&mut m, OBSERVER, Client::Ranked);
+        seed(&mut m);
+        largest_envelope(&mut other);
+        largest_envelope(&mut ranked);
+        let sender = m.outbound_peers[&peer_v4(address)].clone();
+        let _full = (other_kind == "lagging")
+            .then(|| sender.try_reserve_many(sender.max_capacity()).unwrap());
+        depart_winner(&mut m);
+        let opening = delivered(ranked.try_recv().unwrap());
+        let opening = opening.announce.len() + opening.unicast_withdrawals().count();
+        assert_eq!(
+            opening,
+            if other_kind == "private" { 16 } else { 256 },
+            "{other_kind}"
+        );
+        assert_eq!(largest_envelope(&mut ranked), later, "{other_kind}");
+    }
+}
+
+/// A wide ranked page still reaches eight clients per unit.
+#[test]
+fn a_wide_ranked_page_keeps_narrow_member_batches() {
+    let mut m = manager();
+    let mut outputs: Vec<_> = (0..16)
+        .map(|index| receiver(&mut m, Ipv4Addr::new(192, 0, 2, 1 + index), Client::Ranked))
+        .collect();
+    seed(&mut m);
+    for rx in &mut outputs {
+        largest_envelope(rx);
+    }
+    m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(BEST),
+        session_id: 0,
+    });
+    let mut most = 0;
+    while m.source_departure.is_some() {
+        m.advance_source_departure();
+        let sizes = outputs.iter_mut().map(largest_envelope);
+        most = most.max(sizes.filter(|&rows| rows == 256).count());
+    }
+    assert_eq!(most, 8);
 }

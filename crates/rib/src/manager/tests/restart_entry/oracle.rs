@@ -52,7 +52,8 @@ impl Rng {
     }
 }
 
-type Flags = (bool, bool);
+/// `stale` and `llgr_stale`, each only if the source's paths agree on it.
+type Flags = (Option<bool>, Option<bool>);
 type Wire = BTreeMap<(Prefix, u32), String>;
 
 thread_local! {
@@ -278,7 +279,7 @@ impl Side {
         }
     }
 
-    // Advertised pages use current flags only when the source paths agree.
+    // Advertised pages use each current flag the source's paths agree on.
     // Otherwise check against this side's committed row: a full pass can
     // replace its metadata without emitting a different UPDATE. The query
     // predicate sees that row before the live flags are filled in.
@@ -286,15 +287,23 @@ impl Side {
         &self,
         peer: PeerId,
         routes: &[Route],
-        flags: &BTreeMap<(PeerId, Prefix), Option<Flags>>,
+        flags: &BTreeMap<(PeerId, Prefix), Flags>,
     ) {
         let mut committed = BTreeMap::new();
         for row in routes {
             let listed = (row.is_stale, row.is_llgr_stale);
-            if let Some(expected) = flags.get(&(row.peer, row.prefix)).copied().flatten() {
-                assert_eq!(listed, expected, "{peer} {row:?}");
-            } else {
-                committed.insert((row.prefix, row.path_id), listed);
+            let (stale, llgr) = flags
+                .get(&(row.peer, row.prefix))
+                .copied()
+                .unwrap_or_default();
+            let live = (stale.unwrap_or(listed.0), llgr.unwrap_or(listed.1));
+            assert_eq!(listed, live, "{peer} {row:?}");
+            if stale.is_none() || llgr.is_none() {
+                let kept = (
+                    stale.is_none().then_some(listed.0),
+                    llgr.is_none().then_some(listed.1),
+                );
+                committed.insert((row.prefix, row.path_id), kept);
             }
         }
         let expected_count = u64::try_from(committed.len()).unwrap();
@@ -307,8 +316,12 @@ impl Side {
             live: false,
             scope: RouteQueryScope::Advertised { peer },
             filter: Some(Box::new(move |row| {
-                committed.get(&(row.prefix, row.path_id))
-                    == Some(&(row.is_stale, row.is_llgr_stale))
+                committed
+                    .get(&(row.prefix, row.path_id))
+                    .is_some_and(|(stale, llgr)| {
+                        stale.is_none_or(|stale| stale == row.is_stale)
+                            && llgr.is_none_or(|llgr| llgr == row.is_llgr_stale)
+                    })
             })),
             after: None,
             expected_version: None,
@@ -330,17 +343,18 @@ impl Side {
         for source in SOURCES {
             let routes = query_received_routes(&self.tx, peer_v4(source)).await;
             for route in &routes {
-                let current = Some((
+                let current = (
                     route.is_stale,
                     route.is_llgr_stale
                         || route
                             .communities()
                             .contains(&rustbgpd_wire::COMMUNITY_LLGR_STALE),
-                ));
-                let agreed = flags.entry((route.peer, route.prefix)).or_insert(current);
-                if *agreed != current {
-                    *agreed = None;
-                }
+                );
+                let agreed = flags
+                    .entry((route.peer, route.prefix))
+                    .or_insert((Some(current.0), Some(current.1)));
+                agreed.0 = agreed.0.filter(|&stale| stale == current.0);
+                agreed.1 = agreed.1.filter(|&llgr| llgr == current.1);
             }
             received.push(sorted(&routes));
         }
@@ -362,11 +376,11 @@ impl Side {
             let unnamed = |route: &Route| Route {
                 path_id: 0,
                 // Only ordinary GR status can differ between committed
-                // rows, and only when the source has no consensus.
+                // rows, and only when the source's paths disagree on it.
                 is_stale: route.is_stale
                     && flags
                         .get(&(route.peer, route.prefix))
-                        .is_some_and(Option::is_some),
+                        .is_some_and(|(stale, _)| stale.is_some()),
                 ..route.clone()
             };
             advertised.push(sorted(&routes.iter().map(unnamed).collect::<Vec<_>>()));

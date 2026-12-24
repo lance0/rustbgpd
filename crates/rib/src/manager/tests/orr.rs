@@ -844,8 +844,10 @@ fn advertised_validation_sibling(orr: bool) {
         }
     };
     check(&mut manager, verdict(sent));
-    manager.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);
     manager.handle_rpki_cache_update(vrps(&[]), None);
+    // The paths agree on RPKI again, whatever their ASPA verdicts.
+    check(&mut manager, (RpkiValidation::NotFound, sent.aspa_state));
+    manager.handle_aspa_cache_update(Arc::new(AspaTable::new(vec![])), None);
     assert!(out.is_empty(), "verdict-only changes sent an UPDATE");
     check(
         &mut manager,
