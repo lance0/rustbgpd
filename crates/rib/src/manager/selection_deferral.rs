@@ -668,6 +668,16 @@ impl SelectionDeferral {
             .is_some_and(|gate| gate.armed && !gate.selection_staged)
     }
 
+    /// Called after removing a departing session, before settling the roster.
+    /// A last waiter leaving can stage or release a table in this same turn.
+    pub(super) fn sole_waiting_family(&self) -> Option<(Afi, Safi)> {
+        if self.active.len() != 1 {
+            return None;
+        }
+        let (&family, gate) = self.active.iter().next()?;
+        (!gate.finishing && Self::selection_blocking_waiters(gate) != 0).then_some(family)
+    }
+
     pub(super) fn has_deferred_selection(&self) -> bool {
         self.active
             .values()

@@ -6,6 +6,8 @@ use crate::manager::slice_timing;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
 use std::task::{Context, Waker};
 
+mod loss;
+
 const TAG: u32 = 0xfde8_0001;
 
 type Output = mpsc::Receiver<OutboundRouteUpdate>;

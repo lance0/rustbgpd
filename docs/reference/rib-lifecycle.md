@@ -1893,9 +1893,13 @@ is zero and `multiple` reports whether several sources completed in that
 poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
-Mixed-family sources (including retained VPN, labeled or EVPN storage),
-selection deferral, conditional advertisement and FlowSpec validation retain
-synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
+During startup selection deferral, a teardown can still run in pages if
+the lost source had routes only in the released unicast family, the other
+unicast family has no selected routes and still has a waiter, and no
+other family can enter a hold. Losing the last waiter still needs
+synchronous selection. So do mixed-family sources (including retained VPN,
+labeled or EVPN storage), conditional advertisement and FlowSpec validation.
+During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.
