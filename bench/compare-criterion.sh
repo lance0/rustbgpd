@@ -233,6 +233,11 @@ if [[ "$relink_control" -eq 1 ]]; then
     echo "error: --head cannot be used with --relink-control" >&2
     exit 2
   }
+  arch="$(uname -m)"
+  if [[ "$arch" != "x86_64" ]]; then
+    echo "error: --relink-control padding uses x86 instruction bytes and is supported only on x86_64 (got ${arch})" >&2
+    exit 2
+  fi
   head_ref="relinked(${base_ref})"
   head_sha="$base_sha"
   head_short="$base_short"

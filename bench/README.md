@@ -212,9 +212,11 @@ of itself instead of `--head`: fixed alignment is disabled for that control,
 a padding shim is added to the detached copy, and the symbol addresses of the
 measured `rib_ops` functions must move by a non-zero offset that is not a
 multiple of 64. If no function moves or every offset is a multiple of 64, the
-script stops with an error before timing. The control is an A/A layout check:
-a delta between its two sides means the cell depends on where the linker puts
-code. `--build-only` performs the applicable builds and symbol checks and stops
+script stops with an error before timing. The padding shim uses x86 padding
+instruction bytes and is supported only on x86_64; other architectures stop
+with a clear error. The control is an A/A layout check: a delta between its two
+sides means the cell depends on where the linker puts code. `--build-only`
+performs the applicable builds and symbol checks and stops
 without timing. `bench/check-symbol-shift.py` implements the symbol table checks;
 `bench/tests/test-check-symbol-shift.py` covers shifted, unshifted, 64-byte
 aligned and missing-symbol fixtures (run by
