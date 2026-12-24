@@ -1340,7 +1340,7 @@ impl ConfigTransactionController {
             confirm_id,
             error,
             dropped_edits = edits,
-            "the accepted config file no longer validates; a revert of this transaction writes the running config and drops these edits from the file"
+            "the accepted config file no longer validates, or its check did not finish; if this transaction is reverted, the revert writes the running config and drops these edits from the file"
         );
         Arc::clone(running)
     }

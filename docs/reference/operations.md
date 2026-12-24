@@ -830,10 +830,13 @@ candidate load. An abort or timer rollback of a confirmed transaction does not
 read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
-whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`. A transaction that changes only `[[fib_tables]]` stages only the FIB
-table set, so it commits even if a dataset has other contents than the accepted
-one. With `--confirm-id` it needs the accepted files like every other
+whenever they are present, even unchanged. A candidate without a config change
+still returns `NOOP`, with one exception: a direct `ApplyConfigTransaction` call
+with a `confirm_id` gets `FAILED_PRECONDITION` if a policy or dataset file is not
+the accepted one. `rbgp config apply` plans first, so after an edit of such a
+file it still prints `noop`. A transaction that changes only `[[fib_tables]]`
+stages only the FIB table set, so it commits even if a dataset has other
+contents than the accepted one. With `--confirm-id` it needs the accepted files like every other
 transaction, because a restart in the confirm window checks them. The plan does
 not know about the confirmation, so it can still say `committable`; the apply
 is then refused before it changes anything.

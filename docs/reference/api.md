@@ -1018,10 +1018,11 @@ transaction token and cannot be rolled back atomically with the TOML, so any
 drift rejects the transaction without mutation. Deploy changed TOML, `.rpol`
 graphs, and dataset snapshots together, then send SIGHUP. gNMI Set never
 verifies external inputs: a gNMI full-snapshot candidate remains rejected
-whenever they are present. A true no-op remains `NOOP`; a pure
-`[[fib_tables]]` transaction with unchanged external inputs remains
-committable because that executor substitutes only the targeted table set
-rather than adopting the full candidate config.
+whenever they are present. A true no-op remains `NOOP`, but an apply
+with a `confirm_id` needs the accepted files even then, and otherwise returns
+`FAILED_PRECONDITION`. A pure `[[fib_tables]]` transaction with unchanged
+external inputs remains committable because that executor substitutes only the
+targeted table set rather than adopting the full candidate config.
 `diff_json.reload_applied.datasets_changed` reports dataset binding/path edits.
 `diff_json.summary.declared_datasets_count` and
 `diff_json.reload_applied.declared_datasets_count` report how many datasets
