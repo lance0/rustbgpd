@@ -6251,7 +6251,6 @@ impl RibManager {
         // may be named nowhere else.
         let resync_owes = !protect_old
             && batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
-            && self.grouped_member_of(peer).is_some()
             && (self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer));
         if (protect_old
             || (self.selection_resync_held(peer)

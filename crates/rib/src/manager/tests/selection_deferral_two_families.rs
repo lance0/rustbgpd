@@ -413,15 +413,17 @@ enum Stop {
 /// resync runs, another IPv6 neighbor reconnects, which holds IPv6 again. The
 /// record alone names the rows that left and has no room for the resync, so
 /// it must not go before they are withdrawn. An IPv6 row also changes, whose
-/// key the release had sent.
+/// key the release had sent. With `slow_at`, the clients get a table of their
+/// own before that resync of the second hold (0 is the first).
 #[expect(
     clippy::too_many_lines,
     reason = "one restart in order: two holds, two releases and what each client was sent"
 )]
-fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
+fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at: Option<usize>) {
     const ROWS: u32 = 5_000;
     const RECONNECTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
-    let context = format!("{stop:?}, {leaving_v6} IPv6 rows leave, {clients} clients");
+    let context =
+        format!("{stop:?}, {leaving_v6} IPv6 rows leave, {clients} clients, slow at {slow_at:?}");
     let (_tx, rx) = mpsc::channel(64);
     let mut manager = manager_waiting_for(rx, &[(SOURCE, V4), (V6_WAITER, V6), (RECONNECTS, V6)]);
     manager.initial_member_replays.min_routes = Some(1);
@@ -556,7 +558,15 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
         work.get("owed_record_keys").copied().unwrap_or(0)
     };
     let before = keys_read();
-    for _ in 0..4 * clients.len() {
+    for resync in 0..4 * clients.len() {
+        for (peer, ..) in clients.iter().filter(|_| slow_at == Some(resync)) {
+            manager.handle_update(RibUpdate::PeerSlowState {
+                peer: *peer,
+                session_id: 1,
+                slow: true,
+            });
+            assert!(manager.grouped_member_of(*peer).is_none(), "{context}");
+        }
         if matches!(stop, Stop::Allocation) {
             let records = &mut manager.pending_group_admitted;
             records.fail_next_allocation_for_test();
@@ -565,6 +575,15 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
         read(&mut clients);
     }
     let keys_read = keys_read() - before;
+    // The record goes, unless it names more than a page of owed rows. A client
+    // that turned slow has noted them all.
+    for (peer, ..) in clients.iter().filter(|_| slow_at.is_none()) {
+        assert_eq!(
+            manager.pending_group_admitted.contains_key(peer),
+            leaving_v6 > crate::loc_rib::REGISTRATION_PAGE_SIZE,
+            "{context}"
+        );
+    }
     let held: Vec<_> = clients.iter().map(|(.., rows)| rows.clone()).collect();
 
     manager.handle_update(v6_refresh().pop().unwrap());
@@ -613,7 +632,7 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8) {
         assert!(!rows.contains(&v4_left), "{context}: withdrawn late");
         assert_eq!(in_v6(rows), v6.len(), "{context}: held rows stay");
     }
-    if leaving_v6 == 1 {
+    if leaving_v6 == 1 && slow_at.is_none() {
         // A record that goes is read once, whatever else the hold brings.
         let rows: usize = held.iter().map(BTreeSet::len).sum();
         assert_eq!(keys_read, rows, "{context}");
@@ -628,16 +647,33 @@ fn a_stopped_table_held_again_still_withdraws_its_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 1, 1);
+        stopped_tables_held_again(stop, 1, 1, None);
     }
     // More than a page of owed withdrawals keeps the record instead.
-    stopped_tables_held_again(Stop::Lag, 1_100, 1);
+    stopped_tables_held_again(Stop::Lag, 1_024, 1, None);
+    stopped_tables_held_again(Stop::Lag, 1_025, 1, None);
+}
+
+#[test]
+fn a_client_that_turns_slow_still_withdraws_its_paged_routes() {
+    for stop in [
+        Stop::PeerLimit,
+        Stop::DaemonLimit,
+        Stop::Allocation,
+        Stop::Lag,
+    ] {
+        stopped_tables_held_again(stop, 1, 1, Some(0));
+    }
+    // Before the first resync, and after one that kept the record.
+    for slow_at in [0, 2] {
+        stopped_tables_held_again(Stop::Lag, 1_100, 1, Some(slow_at));
+    }
 }
 
 #[test]
 fn a_full_record_is_read_once_per_client() {
-    stopped_tables_held_again(Stop::Lag, 1, 8);
-    stopped_tables_held_again(Stop::Lag, 1, 32);
+    stopped_tables_held_again(Stop::Lag, 1, 8, None);
+    stopped_tables_held_again(Stop::Lag, 1, 32, None);
 }
 
 mod one_sender;

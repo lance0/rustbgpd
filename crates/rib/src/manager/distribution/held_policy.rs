@@ -291,8 +291,8 @@ impl RibManager {
             .collect()
     }
 
-    /// Give up the record of grouped `peer`, which has no room to grow. Note
-    /// the rows it names that have left the table, for the next resync. False
+    /// Give up `peer`'s record, which has no room to grow. Note the rows it
+    /// names that have left the group's table, for the next resync. False
     /// if they are more than a page: then the record stays.
     pub(super) fn owe_recorded_withdrawals(
         &mut self,
@@ -300,17 +300,18 @@ impl RibManager {
         failure: super::super::update_groups::admitted_recovery::Failure,
     ) -> bool {
         let rs = self.rs_control_context(peer);
-        let Some((proof, group)) = self.pending_group_admitted.get(&peer).zip(
-            self.grouped_member_of(peer)
-                .and_then(|gid| self.group_ribs.get(&gid)),
-        ) else {
+        let Some(proof) = self.pending_group_admitted.get(&peer) else {
             return false;
         };
+        // A client without a group noted them when it left the group.
+        let group = self
+            .grouped_member_of(peer)
+            .and_then(|gid| self.group_ribs.get(&gid));
         let owed: Vec<(Prefix, u32)> = proof
             .iter_with_checkpoint(|force| self.replacement_checkpoint(force))
             .filter_map(|key| match key {
                 ExactExportKey::Unicast(prefix, id)
-                    if !group.member_retains(peer, &prefix, id, rs) =>
+                    if group.is_some_and(|group| !group.member_retains(peer, &prefix, id, rs)) =>
                 {
                     Some((prefix, id))
                 }
@@ -580,7 +581,7 @@ impl RibManager {
             let mut checkpoint =
                 |force| super::super::checkpoint_with_summary_reader(ready, None, force, live);
             if let Some(error) = refusal {
-                ledger.abandon_refused_policy_move(peer, error, &mut checkpoint);
+                ledger.refuse_with_checkpoint(peer, error, &mut checkpoint);
                 return Err(error);
             }
             // No envelope withdraws a key that another one announces.

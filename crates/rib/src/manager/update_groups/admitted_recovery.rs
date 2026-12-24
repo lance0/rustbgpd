@@ -3007,7 +3007,8 @@ impl AdmittedRecovery {
         }
     }
 
-    /// Drop the keys of `peer` after a reservation that kept them.
+    /// Drop the keys of `peer` after a reservation that kept them, with the
+    /// cause of the refusal: they no longer say what the client was sent.
     pub(in crate::manager) fn refuse_with_checkpoint(
         &mut self,
         peer: PeerId,
@@ -3092,19 +3093,6 @@ impl AdmittedRecovery {
         self.entries -= prior - keys.len();
         self.records[index].state = State::Complete(None);
         Ok(())
-    }
-
-    /// The unmodified writer admitted the move after a real capacity refusal.
-    /// Its old evidence is no longer exact; retire it with the original cause.
-    pub(in crate::manager) fn abandon_refused_policy_move(
-        &mut self,
-        peer: PeerId,
-        error: Failure,
-        checkpoint: &mut impl FnMut(bool),
-    ) {
-        if let Ok(index) = self.index_with_checkpoint(peer, checkpoint) {
-            self.fail(index, error, checkpoint);
-        }
     }
 
     fn complete_index(

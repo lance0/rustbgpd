@@ -1,4 +1,4 @@
-reviewed: af02e0a0ee171d2c
+reviewed: c948cab2e74fb10e
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -6,7 +6,7 @@ crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass e
 crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
 crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table 866ba4f20f344740
 crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual cd5657f975988a3f
-crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 67c06255bb736b50
+crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 74c054af7973c9d6
 crates/rib/src/manager/update_groups/views.rs RibManager::assemble_group_resync 77bb0b1336b8c542
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_inventory 9d9d638c80b47ce3
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::commit_clean_policy_transition_member cf2886535ce74ec7
@@ -35,11 +35,11 @@ crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_expos
 crates/rib/src/manager/distribution/held_policy.rs RibManager::record_before_held_move b64775bece80fc73
 crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_held_withdrawals da38828b1dd073ae
 crates/rib/src/manager/distribution/held_policy.rs RibManager::recorded_withdrawals 0f55a80152c8add9
-crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_recorded_withdrawals fd4288402ff50798
+crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_recorded_withdrawals 7e580355a45a69c8
 crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_policy_move b33ac075362fee00
 crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release e9b5bee590013f1c
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page 5995d1d574e09619
-crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope 308b5ffdd94f1665
+crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope e59b0fd889610007
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 47bd4c8a83096b52
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
