@@ -1422,6 +1422,14 @@ changed sessions to the RIB, which moves them by one of three paths.
   increase beyond the reserved space adds about one fenced poll per
   1,024 saved rows to move them into larger buffers.
   Readers still see the old policy until commit.
+  After a planned restart, a dual-stack group can take this path while
+  one unicast family still waits for End-of-RIB. The other family must
+  have finished selection. The waiting family must have no selected or
+  staged routes, and only its marker may be outstanding. A client with
+  a retained record of sent routes needs a complete live table and an
+  unchanged set of advertised prefixes. Route-server control and pending
+  repairs still rule out this shortcut. The waiting family sends its
+  table and marker at release under the policy then in effect.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB
   answers readiness at every poll and a bounded number of reads between
@@ -1455,8 +1463,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   The movers must use one ranking, single best or per-client best, and send
   the same families:
   IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
-  one page budget. A selection deferral that can hold either sendable
-  family rules out this build. Each export chain can contain
+  one page budget. A possible selection hold rules out this build unless
+  one unicast family is already waiting with no selected routes and the
+  other is live. Each export chain can contain
   at most one policy with up to two terms. A term can test an inline prefix,
   local preference, MED or RPKI state, or match unconditionally. It can deny
   the route or permit it with up to two literal standard-community additions.
@@ -1919,9 +1928,13 @@ is zero and `multiple` reports whether several sources completed in that
 poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
-Mixed-family sources (including retained VPN, labeled or EVPN storage),
-selection deferral, conditional advertisement and FlowSpec validation retain
-synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
+During startup selection deferral, a teardown can still run in pages if
+the lost source had routes only in the released unicast family, the other
+unicast family has no selected routes and still has a waiter, and no
+other family can enter a hold. Losing the last waiter still needs
+synchronous selection. So do mixed-family sources (including retained VPN,
+labeled or EVPN storage), conditional advertisement and FlowSpec validation.
+During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.

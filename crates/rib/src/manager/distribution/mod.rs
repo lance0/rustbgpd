@@ -4127,13 +4127,44 @@ impl RibManager {
                 || !self.clean_admission_complete(peer))
     }
 
+    // A retained writer may have received only part of the group's live
+    // table. The advertised gauge would just read the same receipt. Use
+    // the group's projection, excluding the writer's own routes. Neither
+    // RS control nor per-client best is eligible for this move.
+    fn complete_held_admission(&self, peer: PeerId, held: Afi) -> bool {
+        if !self.retain_initial_group_admitted(peer) {
+            return true;
+        }
+        let Some(counts) = self.initial_group_admitted_counts(peer) else {
+            return false;
+        };
+        let live = counts[usize::from(held == Afi::Ipv4)];
+        counts[usize::from(held == Afi::Ipv6)] == 0
+            && self
+                .initial_group_admitted(peer)
+                .is_some_and(|keys| keys.len() == live)
+            && self
+                .grouped_member_of(peer)
+                .and_then(|gid| self.group_ribs.get(&gid))
+                .is_some_and(|group| group.unicast_permit_count(peer, None) == live as u64)
+    }
+
     fn clean_policy_member_refusal(&self, peer: PeerId) -> Option<PacedFallbackCause> {
         use PacedFallbackCause as Cause;
         let sendable = self.peer_sendable_families.get(&peer);
+        // A clean move bypasses the held-policy repair walk. Only the
+        // marker can be outstanding: neither a frozen table nor an exact
+        // record of a partial delivery may need updating behind its back.
         let no_selection_gate = sendable.is_some_and(|families| {
-            families
-                .iter()
-                .all(|family| !self.selection_deferred(*family))
+            families.iter().all(|&family| {
+                !self.selection_deferred(family)
+                    || (self
+                        .live_family_beside_empty_hold(family)
+                        .is_some_and(|other| families.contains(&other))
+                        && !self.peer_rs_control.contains_key(&peer)
+                        && self.group_recovery_fallback(peer).is_none()
+                        && self.complete_held_admission(peer, family.0))
+            })
         }) && !self.held_policy_pending(peer);
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
@@ -4172,7 +4203,10 @@ impl RibManager {
             Some(Cause::OrfPending)
         } else if self.pending_regroup_baseline.contains_key(&peer)
             || self.pending_extra_withdraws.contains_key(&peer)
-            || self.eor.owes_peer(peer)
+            || self.eor.families(peer).any(|family| {
+                !self.selection_deferred(family)
+                    || !sendable.is_some_and(|families| families.contains(&family))
+            })
             || self.pending_otc_blocked.contains_key(&peer)
             || self.peer_unexportable.contains_key(&peer)
         {
@@ -4989,7 +5023,8 @@ impl RibManager {
                         let peer = replacement.peer;
                         // A complete OLD admission only proves that key set.
                         if (!inventory.newly_permitted.is_empty() || !inventory.withdraw.is_empty())
-                            && manager.outbound_prefix_limits.contains_key(&peer)
+                            && (manager.outbound_prefix_limits.contains_key(&peer)
+                                || manager.retain_initial_group_admitted(peer))
                         {
                             fall_back!(PacedFallbackCause::IneligibleShape);
                         }
@@ -5269,7 +5304,11 @@ impl RibManager {
                             member.export_policy.as_ref(),
                         );
                         manager.commit_clean_policy_transition_verdicts(member.peer, &inventory, destination);
-                        manager.clear_uncounted_admitted_receipt(member.peer, true);
+                        // Preparation rejects key changes for retained writers.
+                        // The next move can still use their exact counts.
+                        if !manager.retain_initial_group_admitted(member.peer) {
+                            manager.clear_uncounted_admitted_receipt(member.peer, true);
+                        }
                         if let Some(permit) = member.permit {
                             permit.send(OutboundRouteUpdate {
                                 exact_export_snapshot: member.snapshot.clone(),
