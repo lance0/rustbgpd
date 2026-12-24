@@ -856,10 +856,10 @@ async fn rtc_gr_family_not_in_capability_is_withdrawn() {
 }
 
 /// A peer entering GR with (IPv4, `RtConstrain`) in its capability keeps its
-/// RTC routes as stale: they stay in the Loc-RIB (demoted-rank candidates)
+/// RTC routes as stale: they keep their rank in the Loc-RIB
 /// and are NOT withdrawn from other RTC peers.
 #[tokio::test]
-async fn rtc_gr_marks_stale_and_demotes_routes() {
+async fn rtc_gr_marks_stale_without_demotion() {
     let (tx, rx) = mpsc::channel(64);
     let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let handle = tokio::spawn(manager.run());

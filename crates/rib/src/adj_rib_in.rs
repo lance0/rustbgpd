@@ -1397,11 +1397,6 @@ impl AdjRibIn {
             })
     }
 
-    /// Whether no unicast prefix holds a second (Add-Path) path.
-    pub(crate) fn has_one_path_per_unicast_prefix(&self) -> bool {
-        self.routes.len() == self.unicast_prefix_count()
-    }
-
     pub(crate) fn unicast_prefix_count(&self) -> usize {
         self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
     }
@@ -3020,8 +3015,7 @@ impl AdjRibIn {
     /// Not on the GR path: VPN spans two family tuples ((`Ipv4`, `MplsVpn`)
     /// and (`Ipv6`, `MplsVpn`)), so GR entry prunes per tuple rather than
     /// clearing the table. A tuple the peer advertised for GR is retained by
-    /// `mark_stale_vpn` and recomputed so the demoted tiebreak rank reaches
-    /// the Loc-RIB, then either promotes via `promote_to_llgr_stale_vpn` or
+    /// `mark_stale_vpn`, then either promotes via `promote_to_llgr_stale_vpn` or
     /// is swept by `sweep_stale_vpn` / `sweep_stale_family_vpn` when its
     /// deadline fires. A tuple outside the peer's GR capability is withdrawn
     /// key by key at GR entry instead. This whole-table clear stays available

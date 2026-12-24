@@ -3369,7 +3369,7 @@ mod tests {
         for _ in 0..64 {
             let (stop, stopped) = tokio::sync::watch::channel(false);
             let (tx, rx) = subscribe_channel(1);
-            let mut producer = Box::pin(crate::server::await_shutdown(stopped.clone()));
+            let mut producer = std::pin::pin!(crate::server::await_shutdown(stopped.clone()));
             let mut stream = ShutdownSubscribeStream::new(rx, Some(stopped));
             let mut cx = Context::from_waker(std::task::Waker::noop());
             assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());

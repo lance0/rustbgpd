@@ -18,7 +18,8 @@
 #      drains. The tenant is gone end-to-end without a restart.
 #
 # Requires CAP_NET_ADMIN + the kernel `vrf`/`vxlan` modules (same as
-# M39) — runs on the self-hosted kernel-dataplane runner, not hosted CI.
+# M39); the hosted kernel-dataplane workflow provisions them on
+# ubuntu-latest through setup-dataplane-host.
 #
 # Prerequisites:
 #   - containerlab deploy -t tests/interop/m48-evpn-tenant-teardown-datapath.clab.yml

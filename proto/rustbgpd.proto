@@ -3270,9 +3270,10 @@ message BestPathCandidate {
   // lower_path_id when otherwise-equal routes came from one Add-Path peer.
   // An exact endpoint and path-id tie between two live handles of one
   // neighbor reports lower_peer_address, with the handle in the detail.
-  // llgr_stale_community names a stale-tier decision where the less
-  // preferred route carries a received LLGR_STALE community (RFC 9494
-  // §4.3/§4.4); stale_preference covers local GR/LLGR stale state.
+  // When the stale tier decides the comparison (RFC 9494 §4.3/§4.4),
+  // stale_preference means this speaker holds the loser LLGR-stale.
+  // llgr_stale_community means only the received LLGR_STALE community
+  // puts the loser in that tier. Ordinary GR alone does not affect rank.
   // srv6_sid_invalid denotes a retained candidate excluded before ranking;
   // its multipath is none and advertised_path_id is zero.
   string vs_best_reason = 2;

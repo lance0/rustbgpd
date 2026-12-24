@@ -7,11 +7,10 @@ use std::ops::Deref;
 use rustbgpd_wire::{Afi, Ipv4Prefix, Prefix, Safi};
 use tracing::info;
 
+use super::RibManager;
 use super::helpers::{LlgrPeerConfig, gauge_val, prefix_family};
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
-use super::{RibManager, UnicastPrefixPeers};
-use crate::loc_rib::LocRib;
-use crate::route::{BgpLsFamily, Route};
+use crate::route::BgpLsFamily;
 use crate::update::{GrRetentionFamilyState, GrRetentionPhase};
 
 fn extend_llgr_affected<K: Eq + Hash>(
@@ -33,42 +32,6 @@ fn extend_llgr_affected<K: Eq + Hash>(
         capacity,
         "LLGR affected-key transfer must not grow"
     );
-}
-
-/// The unicast prefixes that turning a source's routes stale may leave out
-/// of selection and distribution.
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RetentionSkip {
-    Nothing,
-    /// Prefixes with no path but this one.
-    OnlyPaths,
-    /// Also those another peer already wins.
-    OnlyPathsAndLosers,
-}
-
-impl RetentionSkip {
-    /// Whether `route`'s prefix keeps its winner and everything advertised.
-    /// An only path's stored winner then takes its staleness here.
-    fn keeps_result(
-        self,
-        loc_rib: &mut LocRib,
-        announcers: &UnicastPrefixPeers,
-        route: &Route,
-        one_path: bool,
-        peer: PeerId,
-    ) -> bool {
-        if self == Self::Nothing {
-            return false;
-        }
-        if one_path && announcers.only_announcer(&route.prefix, peer) {
-            loc_rib.copy_winner_staleness(route);
-            return true;
-        }
-        self == Self::OnlyPathsAndLosers
-            && loc_rib
-                .get(&route.prefix)
-                .is_some_and(|best| best.peer != peer)
-    }
 }
 
 /// The mark, promotion, End-of-RIB sweep and re-selection a source's retained
@@ -629,20 +592,6 @@ impl RibManager {
         self.llgr_peer_config.insert(peer, config);
     }
 
-    /// Whether every receiver exports the stored Loc-RIB winner, so a route
-    /// that loses selection reaches none of them. A per-client-best table
-    /// under construction ranks the losers too.
-    pub(super) fn receivers_export_only_winners(&self) -> bool {
-        self.peer_per_client_best.is_empty()
-            && self.peer_orr_vantage.is_empty()
-            && !self.group_ribs.values().any(|group| group.per_client_best)
-            && !self.loc_rib.tracks_registration_candidates()
-            && !self
-                .peer_add_path_send_families
-                .keys()
-                .any(|&receiver| self.peer_has_any_add_path_send(receiver))
-    }
-
     /// GR entry's retention work under the changing-count readiness owner
     /// the caller holds: mark the retained families stale, withdraw the
     /// rest, and re-select every key whose result can change. Each walk
@@ -650,13 +599,10 @@ impl RibManager {
     /// removal and transfer; the affected sets are reserved from the table
     /// sizes they are drawn from.
     ///
-    /// Staleness only makes this peer's routes worse, and nothing but
-    /// selection, reads and BMP looks at it. Two kinds of unicast prefix
-    /// therefore keep their winner and everything already advertised, and
-    /// skip selection and distribution: one whose only path is this peer's,
-    /// and, when every receiver exports only winners, one another peer
-    /// already wins. The caller promotes `llgr_only` families right after
-    /// this mark, which re-selects their routes once with the final flags.
+    /// Ordinary GR changes only the retention flag, even for contested
+    /// prefixes and receivers that rank every path. Keep the stored winner
+    /// in sync without selecting again. Deletions and LLGR promotion still
+    /// require selection; the caller promotes `llgr_only` families next.
     ///
     /// With `paged` all of this, and the promotion, is left to the pages of a
     /// departure job. Nothing reads the table's staleness meanwhile: the job
@@ -916,32 +862,26 @@ impl RibManager {
             }
         }
 
-        let skip = self.retention_skip();
+        let metadata_only = self.gr_metadata_only();
         let mut skipped = false;
         if let Some(rib) = self.ribs.get(&peer) {
-            let one_path_each = rib.has_one_path_per_unicast_prefix();
             for route in rib.iter_slots().inspect(|_| inventory()).flatten() {
-                let prefix = &route.prefix;
-                let promoted_next = skip != RetentionSkip::Nothing
-                    && route.is_stale
-                    && llgr_only.contains(&prefix_family(prefix));
-                if promoted_next
-                    || skip.keeps_result(
-                        &mut self.loc_rib,
-                        &self.unicast_prefix_peers,
-                        route,
-                        one_path_each || rib.iter_prefix(prefix).nth(1).is_none(),
-                        peer,
-                    )
-                {
+                if metadata_only {
+                    if !llgr_only.contains(&prefix_family(&route.prefix)) {
+                        self.loc_rib.copy_winner_staleness(route);
+                    }
                     skipped = true;
                 } else {
-                    affected.insert(*prefix);
+                    affected.insert(route.prefix);
                 }
             }
             for route in rib.iter_flowspec().inspect(|_| inventory()) {
                 if retained.contains(&route.family()) {
-                    fs_affected.insert(route.selection_key());
+                    if metadata_only {
+                        self.loc_rib.copy_flowspec_staleness(route);
+                    } else {
+                        fs_affected.insert(route.selection_key());
+                    }
                 }
             }
             if retained.contains(&EVPN) {
@@ -949,30 +889,41 @@ impl RibManager {
                     evpn_affected.insert(route.key());
                 }
             }
-            // Stale marking demotes the tiebreak rank without removing the
-            // route, so every RETAINED key of a GR-covered typed family must
-            // be recomputed too — the same full re-add the unicast/EVPN
-            // paths do above. (BGP-LS stale routes deliberately stay in the
-            // topology feed: `iter_bgpls` includes them, which is what keeps
-            // ORR vantages resolved through the restart window.)
+            // BGP-LS routes stay in the topology feed throughout GR.
             for route in rib.iter_vpn_slots().inspect(|_| inventory()).flatten() {
                 if retained.contains(&route.afi_safi()) {
-                    vpn_affected.insert(route.key());
+                    if metadata_only {
+                        self.loc_rib.copy_vpn_staleness(route);
+                    } else {
+                        vpn_affected.insert(route.key());
+                    }
                 }
             }
             for route in rib.iter_labeled_slots().inspect(|_| inventory()).flatten() {
                 if retained.contains(&route.afi_safi()) {
-                    labeled_affected.insert(route.key());
+                    if metadata_only {
+                        self.loc_rib.copy_labeled_staleness(route);
+                    } else {
+                        labeled_affected.insert(route.key());
+                    }
                 }
             }
             for route in rib.iter_bgpls().inspect(|_| inventory()) {
                 if retained.contains(&route.family.to_afi_safi()) {
-                    bgpls_affected.insert(route.key());
+                    if metadata_only {
+                        self.loc_rib.copy_bgpls_staleness(route);
+                    } else {
+                        bgpls_affected.insert(route.key());
+                    }
                 }
             }
             if retained.contains(&crate::route::RtcRibRouteKey::afi_safi()) {
                 for route in rib.iter_rtc().inspect(|_| inventory()) {
-                    rtc_affected.insert(route.key());
+                    if metadata_only {
+                        self.loc_rib.copy_rtc_staleness(route);
+                    } else {
+                        rtc_affected.insert(route.key());
+                    }
                 }
             }
             crate::manager::helpers::set_rib_prefixes(
@@ -1003,18 +954,23 @@ impl RibManager {
             crate::orr::rebuild_growth::record(name, reserved, capacity);
         }
 
-        if skipped || !affected.is_empty() {
-            // Retained rows turned stale or others were withdrawn. A
-            // `PeerUp` advanced the versions first; `PeerGracefulRestart`
-            // stamps again after its deferred advance.
-            self.stamp_received_write(peer);
+        if metadata_only {
+            evpn_affected.retain(|key| {
+                inventory();
+                // A second reset may have removed the old path instead.
+                if self
+                    .ribs
+                    .get(&peer)
+                    .and_then(|rib| rib.get_evpn(key))
+                    .is_none()
+                {
+                    return true;
+                }
+                self.update_evpn_gr(key, peer, true);
+                false
+            });
         }
-        if skipped && affected.is_empty() {
-            // Distribution wakes the FIB for any other key. A stale route
-            // leaves the equal-cost set of a fresh winner.
-            self.fib_candidate_changes_tx
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
-        }
+        self.publish_unicast_write(peer, skipped, !affected.is_empty());
         let mut changed = self.recompute_best(&affected);
         self.distribute_changes(&changed, &affected);
         super::retire_hash_set(&mut changed, &mut inventory);
@@ -1082,23 +1038,36 @@ impl RibManager {
     /// BMP Loc-RIB monitoring reports each winner's staleness. A selection
     /// hold freezes the stored winner, and its release re-selects only the
     /// keys recorded during it.
-    fn retention_skip(&self) -> RetentionSkip {
+    fn gr_metadata_only(&self) -> bool {
         #[cfg(test)]
         if self.full_restart_entry {
-            return RetentionSkip::Nothing;
+            return false;
         }
-        if self.bmp_tx.is_some()
-            || self
+        self.bmp_tx.is_none()
+            && !self
                 .selection_deferral
                 .as_ref()
                 .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
-        {
-            RetentionSkip::Nothing
-        } else if self.receivers_export_only_winners() {
-            RetentionSkip::OnlyPathsAndLosers
-        } else {
-            RetentionSkip::OnlyPaths
+    }
+
+    pub(super) fn may_refresh_gr(&self, peer: PeerId) -> bool {
+        self.gr_peers.contains_key(&peer) && self.gr_metadata_only()
+    }
+
+    /// A status-only write still invalidates received pages. If distribution
+    /// has no keys to process, it won't wake readers of FIB candidates.
+    pub(super) fn publish_unicast_write(&mut self, peer: PeerId, status: bool, affected: bool) {
+        if status || affected {
+            self.stamp_received_write(peer);
         }
+        if status && !affected {
+            self.wake_fib_candidates();
+        }
+    }
+
+    fn wake_fib_candidates(&self) {
+        self.fib_candidate_changes_tx
+            .send_modify(|generation| *generation = generation.wrapping_add(1));
     }
 
     #[cfg_attr(
@@ -1159,7 +1128,7 @@ impl RibManager {
             taken += if fits { paths } else { 0 };
             fits
         };
-        let skip = self.retention_skip();
+        let metadata_only = self.gr_metadata_only();
         let mut affected = HashSet::new();
         let Some(rib) = self.ribs.get_mut(&peer) else {
             work.done = true;
@@ -1207,20 +1176,16 @@ impl RibManager {
                 continue;
             }
             if work.end_of_rib.is_some() {
-                // It came back, and its UPDATE re-selected it.
+                // Its UPDATE already settled it.
                 continue;
             }
-            let mut paths = rib.iter_prefix(&prefix);
-            let Some(route) = paths.next() else {
-                continue;
-            };
-            if skip.keeps_result(
-                &mut self.loc_rib,
-                &self.unicast_prefix_peers,
-                route,
-                paths.next().is_none(),
-                peer,
-            ) {
+            if metadata_only {
+                if let Some(best) = self.loc_rib.get(&prefix)
+                    && best.peer == peer
+                    && let Some(route) = rib.get(&prefix, best.path_id)
+                {
+                    self.loc_rib.copy_winner_staleness(route);
+                }
                 skipped = true;
             } else {
                 affected.insert(prefix);
@@ -1230,10 +1195,7 @@ impl RibManager {
             work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr);
         }
         if skipped {
-            // Distribution wakes the FIB for any other key. A stale route
-            // leaves the equal-cost set of a fresh winner.
-            self.fib_candidate_changes_tx
-                .send_modify(|generation| *generation = generation.wrapping_add(1));
+            self.wake_fib_candidates();
         }
         affected
     }

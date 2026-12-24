@@ -41,9 +41,9 @@ def Mutation.order (m : Mutation) (f : Family) (orr : Bool) : List Step :=
 /-- The code `rbgp` prints for the deciding step. -/
 def reason (steps : List Step) (a b : Route) : String :=
   match steps.find? (fun s => compare (a.key s) (b.key s) ≠ .eq) with
-  | some .stale =>
-    let loser := if a.staleTier < b.staleTier then b else a
-    if loser.staleTier = 2 ∧ ¬ loser.llgrStale then "llgr_stale_community" else "stale_preference"
+  | some .leastPreferred =>
+    let loser := if a.leastPreferredTier < b.leastPreferredTier then b else a
+    if loser.leastPreferredTier = 1 ∧ ¬ loser.llgrStale then "llgr_stale_community" else "stale_preference"
   | some .rpki => "rpki_preference"
   | some .aspa => "aspa_preference"
   | some .localPref => "higher_local_pref"
@@ -93,7 +93,7 @@ defaults and with other spellings of the same rank. -/
 def redraw (r : Route) : Gen Route := do
   match ← below 12 with
   | 0 =>
-    let (stale, llgrStale) ← pick [(false, false), (true, false), (false, true)]
+    let (stale, llgrStale) ← pick [(false, false), (true, false), (false, true), (true, true)]
     return { r with stale, llgrStale }
   | 1 => return { r with llgrCommunity := ← pick [false, true] }
   | 2 => return { r with rpki := ← pick [.valid, .notFound, .invalid] }

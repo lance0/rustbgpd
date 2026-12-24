@@ -2477,17 +2477,17 @@ unchanged refresh, and then a fenced `ListAdvertisedRoutes` walk ends with
 
 The lookup follows the advertised source peer and NLRI, even if another
 peer now wins. An outbound Add-Path ID is not a received path ID. If that
-source has several paths, the view uses their flags only when all agree.
-If they disagree or no source path remains, the view keeps the flags from
-the last committed advertisement.
+source has several paths, the view uses each flag that all of them agree on.
+For a flag they disagree on, or when no source path remains, the view keeps
+the value from the last committed advertisement.
 
 For unicast Add-Path, RPKI and ASPA verdicts follow the received path ID
 stored for each advertised rank. Single-best exports do not store that ID.
-If the source's paths for the prefix agree, the listing uses their current
-verdicts. If they disagree, per-client best and optimal route reflection
-clients keep the verdicts recorded at advertisement. Other clients use the
-Loc-RIB winner's verdicts if it came from that source, and the recorded
-verdicts otherwise. During a partial move between update groups, a row
+For per-client best and optimal route reflection clients, the listing uses
+the current value of each verdict that the source's paths for the prefix
+agree on, and the value recorded at advertisement for a verdict they disagree
+on. Other clients get the Loc-RIB winner's verdicts if it came from that
+source, and the same rule otherwise. During a partial move between update groups, a row
 left over from the old group can therefore show the new winner's verdicts.
 
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
@@ -2754,9 +2754,9 @@ The `rpki_validation` request filter selects that recorded fact and therefore
 inherits the same distinction. `aspa_validation` likewise selects the recorded
 per-route ASPA fact rather than cache readiness.
 For single-best advertisements to per-client best or optimal route
-reflection clients, `Route.validation_state` and `Route.aspa_state` retain
-the values recorded when the route was sent if the source's paths for
-that prefix disagree.
+reflection clients, `Route.validation_state` and `Route.aspa_state` each
+retain the value recorded when the route was sent if the source's paths for
+that prefix disagree on it.
 
 ### Watch route changes (streaming)
 
@@ -2779,9 +2779,9 @@ Each route event arrives as a `BgpEvent` whose `route` payload is the same
 `RouteEvent` message that `ListRouteEvents` returns. Event types: `ROUTE_EVENT_TYPE_ADDED`, `ROUTE_EVENT_TYPE_WITHDRAWN`,
 `ROUTE_EVENT_TYPE_BEST_CHANGED`, and `ROUTE_EVENT_TYPE_POLICY_FILTERED`.
 A best-changed event can repeat the same winner when the route's attributes
-or staleness changed. It is not a record of staleness: when a peer enters
-graceful restart, a prefix with no other path sends no event. Read
-`stale` from the route instead.
+or staleness changed. It is not a record of staleness: a peer that enters
+graceful restart, or sends an unchanged route again afterwards, usually
+causes no event. Read `stale` from the route instead.
 Policy-filtered events are route-level export-policy denials: `peer_address`
 is the source route peer, `target_peer_address` is the outbound peer whose
 export policy denied the route, and `reason` is currently `policy_denied`.
@@ -3418,10 +3418,12 @@ same distinctions as the text output:
 | `selection_deferred` | EVPN selection is currently deferred; the installed best may differ from fresh selection or be absent. |
 | `export` | Export decision for `advertised_to`, or `null` if no destination was requested. |
 
-Selection uses the live EVPN comparator: freshness ranks precede Type 2 sticky
-and MAC Mobility sequence preferences, followed by the remaining BGP criteria.
-A fresh comparison can still select a stale route if that is the best retained
-candidate. Missing input is not an import rejection explanation: historical
+Selection uses the live EVPN comparator: the least-preferred stale tier
+(local LLGR-stale or received `LLGR_STALE`) precedes Type 2 sticky and MAC
+Mobility sequence preferences, followed by the remaining BGP criteria.
+Ordinary GR-stale routes keep normal rank. A fresh comparison can still
+select a stale route if that is the best retained candidate. Missing input is
+not an import rejection explanation: historical
 EVPN import rejection details are not retained, and absence does not prove
 that a peer never sent this key.
 

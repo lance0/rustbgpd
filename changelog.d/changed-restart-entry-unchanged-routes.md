@@ -1,14 +1,14 @@
 ### Changed
 
 - When a neighbor enters graceful restart, the RIB no longer re-selects and
-  re-stages unicast routes whose result cannot change: prefixes with no other
-  path and, when no neighbor uses per-client best, Add-Path send or ORR,
-  prefixes another neighbor already wins. This shortens the pause at restart
-  entry on large tables. Neighbors are sent the same routes as before.
-  **Operator-visible:** prefixes with no other path no longer send a
-  best-changed route event at restart entry. The event named the same peer on
-  both sides. A family that goes straight to long-lived staleness now sends at
-  most one event per prefix instead of two. None of this applies with BMP
-  Loc-RIB monitoring on, or while restart route selection is held: every
-  retained route is then re-selected as before.
+  re-stages the routes it keeps, in any address family. The same holds when the
+  neighbor sends an unchanged route again, and for the routes that came back
+  when it sends End-of-RIB. This shortens the pauses during a restart on large
+  tables. Neighbors are sent the same routes as before.
+  **Operator-visible:** a unicast prefix no longer sends a best-changed route
+  event when only the stale flag of its best route changed. The event named the
+  same peer on both sides. A family that goes straight to long-lived staleness
+  now sends at most one event per prefix instead of two. EVPN route events are
+  unchanged. With BMP Loc-RIB monitoring on, or while restart route selection
+  is held, retained and returning routes are still re-selected.
   [Details](../docs/reference/rib-lifecycle.md#session-ends).

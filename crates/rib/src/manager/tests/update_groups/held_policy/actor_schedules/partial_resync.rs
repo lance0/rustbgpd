@@ -161,10 +161,11 @@ impl Case {
     }
 
     fn check_no_dirty_attempts(&mut self) {
-        // This is the only potentially dirty member. The timer writes
-        // its cursor before either a paged or a one-turn attempt.
+        // Only the moved members can be dirty. The timer writes its
+        // cursor before either a paged or a one-turn attempt.
         let m = &mut self.fleet.manager;
-        assert!(m.dirty_peers.iter().all(|p| *p == self.fleet.members[0]));
+        let moved = [self.fleet.members[0], self.fleet.members[3]];
+        assert!(m.dirty_peers.iter().all(|p| moved.contains(p)));
         let mut attempts = 0;
         for _ in 0..8 {
             m.dirty_resync_cursor = None;
@@ -457,8 +458,9 @@ fn prefix_limit_recovery_sleeps_with_the_refused_member_then_delivers() {
     case.finish(false);
 }
 
-#[test]
-fn failback_with_only_the_open_family_left_cannot_seed_unsent_attributes() {
+/// Member 0 lost its session to a second one and got it back after the hold.
+/// The held family is done, and the open one still has a page to send.
+fn returned_with_the_open_family_left() -> (Case, (Prefix, u32), Output) {
     use crate::manager::distribution::HeldPolicyPage;
 
     let mut case = Case::new(FAMILY, 0);
@@ -467,7 +469,7 @@ fn failback_with_only_the_open_family_left_cannot_seed_unsent_attributes() {
     let tail = (last.prefix, 0);
     last.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![CHANGED])]);
     case.change(vec![last], &[]);
-    let (up, _rx) = session(peer, 2, &[FAMILY], Some(community_chain(OLD)));
+    let (up, rx) = session(peer, 2, &[FAMILY], Some(community_chain(OLD)));
     let m = &mut case.fleet.manager;
     m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
         peer,
@@ -501,6 +503,35 @@ fn failback_with_only_the_open_family_left_cannot_seed_unsent_attributes() {
         m.held_policy_page(peer, 1),
         Some(HeldPolicyPage::CurrentUnheld(Some(_)))
     ));
+    (case, tail, rx)
+}
+
+#[test]
+fn a_policy_move_before_a_returned_session_is_done_keeps_its_record() {
+    let (mut case, _, _rx) = returned_with_the_open_family_left();
+    let peer = case.fleet.members[0];
+    case.read();
+    assert!(!case.wire[0].contains_key(&(case.denied, 0)));
+    let m = &mut case.fleet.manager;
+    assert!(m.initial_group_admitted(peer).is_some());
+    // The new policy allows the denied route, and its source withdraws it.
+    let policy = community_chain(OLD);
+    let left = m
+        .apply_export_policy_replacements_deferring_residual(batch_replacements(&[peer], &policy))
+        .unwrap();
+    assert_eq!(left, [peer], "it moves by itself");
+    finish_paced_replacements(m, left, &policy);
+    case.read();
+    assert!(case.wire[0].contains_key(&(case.denied, 0)));
+    case.change(vec![], &[case.denied]);
+    case.finish(true);
+}
+
+#[test]
+fn failback_with_only_the_open_family_left_cannot_seed_unsent_attributes() {
+    let (mut case, tail, _rx) = returned_with_the_open_family_left();
+    let peer = case.fleet.members[0];
+    let m = &mut case.fleet.manager;
     // The admitted key is correct, but the last page still owes the
     // changed attributes. Isolation must not seed them as already sent.
     assert!(!m.dirty_peers.contains(&peer));
@@ -682,7 +713,9 @@ fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
         m.pending_group_admitted.set_test_peer_limit(0);
         assert!(m.loc_rib.len() >= m.initial_member_replay_min_routes());
         let pending = case.move_pair(&next);
-        assert_eq!(pending, [peer]);
+        // The second member owes more than a page of held withdrawals, so it
+        // cannot give up its record either.
+        assert_eq!(pending, [peer, case.fleet.members[3]]);
         let m = &case.fleet.manager;
         let r = m.authoritative_transition_receipts.last().unwrap();
         assert_eq!(
@@ -691,7 +724,7 @@ fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
                 r.emits_degraded,
                 r.held_list_growth_refused
             ),
-            (1, 1, 2)
+            (2, 2, 2)
         );
         assert_eq!(m.grouped_member_of(peer), source);
         assert!(!m.dirty_peers.contains(&peer));

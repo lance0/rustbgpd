@@ -420,12 +420,14 @@ ordering rationale.
 
 ### Graceful Restart (receiving)
 
-1. Peer goes down. If peer had GR capability + restart state, transport sends `PeerGracefulRestart` (not `PeerDown`) to RIB.
-2. RIB marks the peer's routes as GR-stale. Starts `gr_restart_time` timer.
+1. Peer goes down. If the peer advertised Graceful Restart, transport sends `PeerGracefulRestart` (not `PeerDown`) to RIB. The Restart State bit is not checked here.
+2. RIB marks the peer's routes as GR-stale. Starts `gr_restart_time` timer. Ordinary GR-stale routes keep their normal best-path rank, including ECMP grouping and EVPN Type 2 sticky selection.
 3. Peer re-establishes. RIB moves families to "awaiting EoR" state.
 4. As new UPDATEs arrive, they replace stale routes.
 5. End-of-RIB received → RIB sweeps remaining stale routes for that family.
-6. If GR timer expires before EoR → if LLGR negotiated, promote to LLGR-stale (add `LLGR_STALE` community, start `llgr_stale_time` timer); otherwise purge stale routes.
+6. If GR timer expires before EoR → if LLGR negotiated, promote to LLGR-stale (add `LLGR_STALE` community, start `llgr_stale_time` timer); otherwise purge stale routes. LLGR-stale routes, and routes received with `LLGR_STALE`, rank least preferred.
+
+A restarting neighbor whose routes return unchanged causes no routing churn. A BFD Down ends the session without GR or LLGR retention and withdraws routes retained for the peer instead of waiting for either stale timer.
 
 ### Enhanced Route Refresh
 

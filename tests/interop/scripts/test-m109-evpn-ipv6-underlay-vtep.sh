@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # M109 — EVPN L2 over an IPv6-only VXLAN underlay, rustbgpd ↔ FRR 10.7.1.
 #
-# Every other EVPN leg in this suite runs the underlay over IPv4. M109
-# carries the tunnel endpoints, the BGP transport, and every EVPN next
-# hop over IPv6 and asserts the *values*, not just route presence — the
-# address family of the next hop is the whole point of the receipt.
+# Most EVPN legs in this suite run the underlay over IPv4; M110 is the
+# L3 companion over an IPv6-only underlay. M109 carries the tunnel
+# endpoints, the BGP transport, and every EVPN next hop over IPv6 and
+# asserts the *values*, not just route presence — the address family of
+# the next hop is the whole point of the receipt.
 #
 # Asserts, in order:
 #
