@@ -6,12 +6,15 @@
 \*   marker wakeups for every hold release), `Once`, `RosterOnly`, `SelectionResumes`.
 \* - `mutual-flowspec`: two restarting validating speakers (`R=1`) exchanging
 \*   both unicast and FlowSpec. Checks `NoCycle` without advancing time.
+\* - `deleted-rule`: `flowspec` plus an injected rule that the helper reads,
+\*   and that is deleted while it is away. Checks `RemovedGone`.
 EXTENDS TLC
 CONSTANTS Run, Omit
-VARIABLES mode, waiting, selecting, clock, rows, client, val, pair
+VARIABLES mode, waiting, selecting, clock, rows, client, val, pair, injected
 
 Sources == {"a", "b"}
 Receiver == "c"
+WaitRun == Run \in {"flowspec", "deleted-rule"}
 Peers == {"a", "b", "c"}
 Families == {"ip", "flow"}
 Keys(f) == Sources \X {f}
@@ -63,11 +66,15 @@ WakeFlow(s1, w1, m1, v1, c1) ==
     \/ (Omit # "wake-deadline" /\ clock # "over" /\ c1 = "over")
 
 Fresh == [owed |-> {}, marked |-> {}, wire |-> {}, gap |-> FALSE, duplicate |-> FALSE]
+\* The injected rule at the helper: whether it read the rule in an earlier
+\* session, whether the rule was deleted since, and whether the RIB still
+\* knows that it may have to withdraw it (the kept list).
+NoRule == [read |-> FALSE, deleted |-> FALSE, kept |-> FALSE]
 ValIdle == [pending |-> FALSE, feasible |-> FALSE, awake |-> TRUE]
 
 Init ==
     /\ mode = [p \in Peers |-> "down"]
-    /\ \E w \in (IF Run = "flowspec"
+    /\ \E w \in (IF WaitRun
                  THEN {{<<"a", "ip">>, <<"b", "flow">>}, {<<"b", "flow">>}}
                  ELSE {{}}) :
            /\ waiting = w
@@ -76,6 +83,7 @@ Init ==
     /\ rows = {}
     /\ client = Fresh
     /\ val = ValIdle
+    /\ injected = NoRule
     /\ \E missing \in (IF Run = "mutual-flowspec" THEN BOOLEAN ELSE {FALSE}) :
        \E valPending \in (IF Run = "mutual-flowspec" THEN BOOLEAN ELSE {FALSE}) :
            pair = [missing |-> missing, valPending |-> valPending,
@@ -236,15 +244,42 @@ MutualFlowSpec ==
                                 !.sent = IF BlockedFS(side, f) THEN @ ELSE @ \cup {<<side, f>>}]
     /\ UNCHANGED <<mode, waiting, selecting, clock, rows, client, val>>
 
-Next == IF Run = "mutual-flowspec" THEN MutualFlowSpec ELSE
+\* RibManager::helper_stale_family_may_hold: the list is dropped once nothing
+\* can hold FlowSpec End-of-RIB any more. "fs-kept" looks at FlowSpec alone.
+MayHold == \/ Armed("flow") \/ Awaited \cap Keys("flow") # {}
+           \/ (Omit # "fs-kept" /\ clock # "over")
+
+\* A helper that leaves has read the rule. Its next session keeps the list;
+\* a client that is no helper has nothing left. Serving FlowSpec withdraws a
+\* deleted rule, or sweeps it with End-of-RIB.
+RuleStep(served) ==
+    LET was == mode[Receiver]
+        now == mode'[Receiver]
+        next == IF Run # "deleted-rule" \/ now = "deleted" \/ (Up(now) /\ ~Helper(now))
+                   \/ (served /\ injected.deleted) THEN NoRule
+                ELSE IF Up(was) /\ ~Up(now) /\ Helper(was) /\ ~injected.deleted
+                     THEN [NoRule EXCEPT !.read = TRUE, !.kept = TRUE]
+                     ELSE injected
+    IN injected' = [next EXCEPT !.kept = @ /\ MayHold']
+
+DeleteRule ==
+    /\ injected.read /\ ~injected.deleted /\ ~Up(mode[Receiver])
+    /\ injected' = [injected EXCEPT !.deleted = TRUE]
+    /\ UNCHANGED <<mode, waiting, selecting, clock, rows, client, val, pair>>
+
+WaitStep ==
     \/ \E p \in Peers :
          \/ \E m \in Opens(p) : Open(p, m)
          \/ \E why \in {"deleted", "down"} : Close(p, why)
     \/ \E p \in Sources, f \in Families : Announce(p, f) \/ End(p, f)
     \/ WithdrawFlow \/ ValidateDone
-    \/ \E f \in Families : Service(f)
     \/ Limit \/ Deadline
-    \/ UNCHANGED <<mode, waiting, selecting, clock, rows, client, val, pair>>
+
+Next == IF Run = "mutual-flowspec" THEN MutualFlowSpec /\ UNCHANGED injected ELSE
+    \/ WaitStep /\ RuleStep(FALSE)
+    \/ \E f \in Families : Service(f) /\ RuleStep(f = "flow")
+    \/ DeleteRule
+    \/ UNCHANGED <<mode, waiting, selecting, clock, rows, client, val, pair, injected>>
 
 RosterOnly == [][(\E p \in Peers \ Sources : mode'[p] # mode[p]) =>
                  UNCHANGED selecting]_selecting
@@ -256,5 +291,7 @@ Eventually == \A f \in Negotiated(Receiver, mode[Receiver]) :
     (clock = "over" \/ ~Held(f)) =>
         /\ (f \in client.owed => (f # "flow" \/ val.awake))
         /\ f \in Serve(client, f).marked
+\* While End-of-RIB is held, the helper must get the withdrawal.
+RemovedGone == (injected.deleted /\ "flow" \in client.owed /\ Held("flow")) => injected.kept
 NoCycle == pair.offered = (Sides \X Families) => pair.sent = (Sides \X Families)
 =============================================================================

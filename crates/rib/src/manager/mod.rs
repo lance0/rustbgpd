@@ -1239,7 +1239,9 @@ pub struct RibManager {
     /// capability: they may still hold our routes stale and delete them at
     /// our next End-of-RIB (RFC 4724 §4.2). Set or cleared each time a
     /// session ends, and read by the next session, whose ORF-gated families
-    /// then keep their initial `EoR` behind the gated table.
+    /// then keep their initial `EoR` behind the gated table. After a planned
+    /// restart also set when a helper's ORF session registers before the
+    /// window ends: it may hold routes from the previous process.
     peer_may_hold_stale: HashSet<PeerId>,
     /// The [`ORF_EOR_HOLD_CAP`] deadline of a session whose ORF-gated
     /// initial `EoR` waits for the peer's refresh: armed at registration for

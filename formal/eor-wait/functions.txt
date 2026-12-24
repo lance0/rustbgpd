@@ -1,4 +1,4 @@
-reviewed: 2d502293e71566fc4bc1842365774c47119bf703
+reviewed: 189d964af36b081eef1ffe7f58b20687a7874d06
 src/main.rs eor_grace_config
 crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait
 crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources
@@ -12,10 +12,10 @@ crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies
 crates/rib/src/manager/eor_hold.rs RibManager::flowspec_validation_unicast_family
 crates/rib/src/manager/eor_hold.rs RibManager::eor_free_for
 crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_pending_for
+crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_window_open
 crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_eor_held
 crates/rib/src/manager/flowspec_validation.rs RibManager::release_settled_flowspec_validation_eor
 crates/rib/src/manager/mod.rs RibManager::expire_eor_holds
-crates/rib/src/manager/selection_deferral.rs RibManager::complete_selection_family
 crates/rib/src/manager/selection_deferral/unicast_release.rs RibManager::begin_release_markers
 crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_covers
 crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_held
@@ -26,6 +26,7 @@ crates/rib/src/manager/selection_deferral.rs SelectionDeferral::peer_deleted
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::end_of_rib
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::expire
 crates/rib/src/manager/route_refresh.rs RibManager::refresh_rides_resync
+crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_family_may_hold
 crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned
 crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row
 crates/rib/src/manager/peer_lifecycle.rs RibManager::flush_ready_helper_stale_exempt

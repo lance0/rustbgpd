@@ -70,6 +70,7 @@ writer at a time: no receiver can read another receiver's outbound markers.
 | `mutual` | Two speakers return with Restart State set. Each also has a missing neighbor. Neither should need a timer to send to the other. |
 | `host`, `rule` | A helper can read an injected host route or FlowSpec rule, disconnect, and return after deletion or reinjection. Replay grace can end before or after the source wait. |
 | `flowspec` | `[flowspec] validation = "rfc9117"` (`EorFlowSpec.tla`): a unicast source, a FlowSpec source (with or without unicast in the startup roster), and a FlowSpec-only client (helper or plain). Covers unicast coupling, async validation, withdrawals, cover loss, and explicit marker wakeups. |
+| `deleted-rule` | `flowspec`, with an injected rule that the helper reads and that is deleted while it is away. |
 | `mutual-flowspec` | Two speakers return with Restart State set while both validate FlowSpec under RFC 9117, exchanging unicast and FlowSpec with an optional missing source and pending local validation. Neither may need a timer to send either marker. |
 
 - `RoutesFirst` checks the receiver's fresh rows immediately before the
@@ -118,10 +119,11 @@ at 30 seconds, skip data, repeat a marker, ignore the restart deadline, wait
 on a restarting peer in each direction, and lose each kind of carried
 deletion. Two more prune a family at reload and make every dirty peer wait
 for resync before answering a refresh, even when only its sibling family is
-held. In `EorFlowSpec.tla`, ten more controls drop the unicast coupling
+held. In `EorFlowSpec.tla`, eleven more controls drop the unicast coupling
 (`fs-unicast`), drop the pending-validation hold (`fs-val`), leave out each
 marker wakeup (`wake-sel`, `wake-src`, `wake-val`, `wake-deadline`), ignore
-the restart deadline (`timeout`), or wait on a restarting peer in selection,
+the restart deadline (`timeout`), forget a deleted injected rule while only
+unicast holds the marker (`fs-kept`), or wait on a restarting peer in selection,
 route sources, or validation (`cycle`, `receiver`, `fs-receiver`). Each must
 violate its named invariant with TLC exit 12. A timeout or a different error
 fails the check.

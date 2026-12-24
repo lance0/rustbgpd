@@ -40,7 +40,7 @@ control rule carry RemovedGone
 model=formal/eor-wait/EorFlowSpec
 module=${model##*/}
 cp "$model".{cfg,tla} "$work/"
-for run in flowspec mutual-flowspec; do
+for run in flowspec deleted-rule mutual-flowspec; do
     echo "End-of-RIB wait: $run"
     sed "s/Run = .*/Run = \"$run\"/" "$model.cfg" >"$work/$module.cfg"
     check_model 120s 2
@@ -52,6 +52,7 @@ control flowspec wake-src Eventually
 control flowspec wake-val Eventually
 control flowspec wake-deadline Eventually
 control flowspec timeout Eventually
+control deleted-rule fs-kept RemovedGone
 control mutual-flowspec cycle NoCycle
 control mutual-flowspec receiver NoCycle
 control mutual-flowspec fs-receiver NoCycle
