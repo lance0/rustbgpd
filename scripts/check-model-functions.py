@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Report formal models whose listed Rust functions changed since their review.
 
-`formal/<model>/functions.txt` starts with `reviewed: <full commit>`, the commit
-at which somebody last compared the model with the code. Each other line, `path
-name`, is a function that decides what the model states: `function` or `Type::function`.
-After a review, change the commit, to one on main: a squash merge drops others.
+Each line of `formal/<model>/functions.txt`, `path name digest`, is a function
+that decides what the model states: `function` or `Type::function`. The digest is
+that of its text when somebody last compared it with the model. The first line,
+`reviewed: digest`, covers the others, so two renewals of one model conflict in Git.
+To add a function, write `path name` and renew.
 
-    check-model-functions.py                        compare with each reviewed commit
-    check-model-functions.py --since origin/main    compare all with one commit
+    check-model-functions.py                        name the changed functions
+    check-model-functions.py --diff gr              show what changed since the review
+    check-model-functions.py --renew gr             show it and mark it as reviewed
+    check-model-functions.py --since origin/main    only what differs from a commit too
+    check-model-functions.py --warn --since HEAD^1  CI on a pull request
+
+The exit status is 1 for a changed function and for an error. With `--warn` a
+changed function is a GitHub warning and the status is 0, but an error still
+exits with 1. $GITHUB_STEP_SUMMARY gets the report too. Only `--diff`, `--renew`
+and `--since` read the Git history.
 
 Comments, formatting and lint attributes do not count. The reader is lexical. It
 does not expand macros or follow calls: a changed helper, constant or type is
@@ -21,6 +30,9 @@ file (`cfg` variants, two trait impls) count as one. Items under exactly
 from __future__ import annotations
 
 import argparse
+import difflib
+import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -43,9 +55,20 @@ LINT = {"allow", "expect", "warn", "deny", "doc", "inline", "must_use", "rustfmt
 TEST = (["cfg", "(", "test", ")"], ["test"])
 
 
+class Token(str):
+    """A token that knows its place in the source."""
+
+    span: tuple[int, int]
+
+
 def tokenize(source: str) -> list[str]:
     """Return the tokens of `source` without comments and whitespace."""
-    return [match[0] for match in TOKEN.finditer(source) if not match["skip"]]
+    tokens = []
+    for match in TOKEN.finditer(source):
+        if not match["skip"]:
+            tokens.append(Token(match[0]))
+            tokens[-1].span = match.span()
+    return tokens
 
 
 def group_end(tokens: list[str], start: int) -> int:
@@ -145,56 +168,105 @@ def git(repo: Path, *args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
+def read(repo: Path, commit: str | None, path: str) -> str:
+    """Return a file of a commit, or of the work tree. A missing file is empty."""
+    if commit:
+        return git(repo, "show", f"{commit}:{path}") or ""
+    file = repo / path
+    return file.read_text(encoding="utf-8") if file.is_file() else ""
+
+
 def body(repo: Path, commit: str | None, path: str, name: str) -> str | None:
     """Return a function's text in a commit, or in the work tree."""
-    file = repo / path
-    here = file.read_text(encoding="utf-8") if file.is_file() and not commit else None
-    source = git(repo, "show", f"{commit}:{path}") if commit else here
     try:
-        return bodies(source or "").get(name)
+        return bodies(read(repo, commit, path)).get(name)
     except (ValueError, IndexError) as error:
         raise SystemExit(f"{path}: cannot read as Rust: {error}") from error
+
+
+def digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+def print_diff(repo: Path, path: str, name: str, mark: str) -> None:
+    """Print how a function differs from the last version with this digest."""
+    commits = (git(repo, "log", "-n200", "--format=%H", "--", path) or "").split() if mark else []
+    commit = next((c for c in commits if digest(body(repo, c, path, name) or "") == mark), None)
+    if commit is None:
+        print(f"{path}: found no reviewed version of {name}, so read all of it")
+        return
+    old, new = ([line for found, tokens in functions(tokenize(source)) if found == name
+                 for line in source[tokens[0].span[0] : tokens[-1].span[1]].splitlines()]
+                for source in (read(repo, commit, path), read(repo, None, path)))
+    print(*difflib.unified_diff(old, new, f"{path} {name} {commit[:12]}", "now", lineterm=""), sep="\n")
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Check the functions that formal models describe.")
     parser.add_argument("--repo", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--since", metavar="COMMIT", help="compare with COMMIT, not the reviewed one")
+    parser.add_argument("--warn", action="store_true", help="GitHub warnings instead of a failure")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--since", metavar="COMMIT", help="report only what differs from COMMIT too")
+    mode.add_argument("--diff", metavar="MODEL", help="show the changes since the last review")
+    mode.add_argument("--renew", metavar="MODEL", help="show them and mark them as reviewed: "
+                      "you state that you read this diff against the model")
     args = parser.parse_args()
     repo = args.repo.resolve()
-    lists = sorted((repo / "formal").glob(f"*/{LIST}"))
+    only = args.renew or args.diff
+    lists = sorted((repo / "formal").glob(f"{only or '*'}/{LIST}"))
     if not lists:
-        raise SystemExit(f"no formal/*/{LIST} found")
-    failed = False
+        raise SystemExit(f"no formal/{only or '*'}/{LIST} found")
+    if args.since and git(repo, "rev-parse", "--verify", f"{args.since}^{{commit}}") is None:
+        raise SystemExit(f"no commit {args.since} here")
+    reports = []
     for path in lists:
+        model = path.parent.relative_to(repo)
         first, *lines = path.read_text(encoding="utf-8").splitlines() or [""]
         rows = [line.split() for line in lines]
-        reviewed = re.fullmatch(r"reviewed: ([0-9a-f]{40})", first)
-        if not reviewed or not rows or any(len(row) != 2 for row in rows):
-            raise SystemExit(f"{path}: expected `reviewed: <full commit>`, then lines of `path name`")
-        commit = args.since or reviewed[1]
-        if git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}") is None:
-            raise SystemExit(f"{path}: no commit {commit} here. A shallow clone needs "
-                             "`git fetch --unshallow`; a squashed branch commit is gone.")
+        if not first.startswith("reviewed:") or not rows or any(len(row) not in (2, 3) for row in rows):
+            raise SystemExit(f"{path}: expected `reviewed: digest`, then lines of `path name digest`")
+        before = read(repo, args.since, f"{model}/{LIST}").splitlines() if args.since else []
         problems = []
-        for file, name in rows:
-            old, new = body(repo, commit, file, name), body(repo, None, file, name)
+        for line, (file, name, *mark) in zip(lines, rows, strict=True):
+            new = body(repo, None, file, name)
+            if new is not None and mark == [digest(new)]:
+                continue
+            if line in before and body(repo, args.since, file, name) == new:
+                continue
             if new is None:
                 word = f"fn {name.rpartition(':')[2]}"
                 files = git(repo, "grep", "--untracked", "-lwF", word, "--", "*.rs") or "no file"
                 problems.append(f"{file}: {name} is gone; `{word}` is in {' '.join(files.split())}")
-            elif new != old:
-                problems.append(f"{file}: {name} " + ("changed" if old else "is new"))
+                continue
+            problems.append(f"{file}: {name} " + ("changed" if mark else "was never reviewed"))
+            if only:
+                print_diff(repo, file, name, *mark or [""])
+        if first != f"reviewed: {digest(chr(10).join(lines))}" and [first, *lines] != before:
+            problems.append(f"{model}/{LIST}: the list changed without `--renew`")
+        if args.renew:
+            if gone := [problem for problem in problems if " is gone; " in problem]:
+                raise SystemExit("\n".join([*gone, f"Correct {model}/{LIST} first. Nothing was renewed."]))
+            lines = [f"{file} {name} {digest(body(repo, None, file, name) or '')}" for file, name, *_ in rows]
+            path.write_text("\n".join([f"reviewed: {digest(chr(10).join(lines))}", *lines, ""]), encoding="utf-8")
+            print(f"Renewed {model}/{LIST}. By committing it you state: I read this diff against the model.")
+            return 0
         if problems:
-            failed = True
-            model = path.parent.relative_to(repo)
-            print(f"{model}/README.md describes functions that differ from {commit[:12]}:",
-                  *problems, sep="\n  ")
-            print(f"  Read the model again. If a rule changed, change the model and README and run\n"
-                  f"  {model}/check.sh. Then set `reviewed:` in {model}/{LIST}.")
-    if not failed:
-        print(f"{len(lists)} models: no listed function changed")
-    return int(failed)
+            tool = "scripts/check-model-functions.py"
+            reports.append("\n  ".join([
+                f"{model}/README.md describes functions that changed since its last review:", *problems,
+                f"Read `{tool} --diff {model.name}` against the model. If a rule changed, change",
+                f"the model and README and run {model}/check.sh. Then run `{tool} --renew {model.name}`",
+                "in the same pull request, and say there why the model holds.",
+            ]))
+            if args.warn:
+                message = reports[-1].replace("%", "%25").replace("\n", "%0A")
+                print(f"::warning file={problems[0].partition(':')[0]},title=Formal model {model.name}::{message}")
+    report = "\n".join(reports) or f"{len(lists)} models: no listed function changed"
+    print(report)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as file:
+            file.write(f"### Functions that formal models describe\n\n```text\n{report}\n```\n")
+    return int(bool(reports) and not args.warn)
 
 
 if __name__ == "__main__":

@@ -348,6 +348,7 @@ artifacts under [`artifacts/soak/`](artifacts/soak). Harnesses live in
 | [`kernel-dataplane.yml`](../.github/workflows/kernel-dataplane.yml) | lab-relevant PR / non-documentation push / manual dispatch | Privileged EVPN/FIB/BFD/TCP-AO dataplane receipts + netns selectors |
 | [`fuzz.yml`](../.github/workflows/fuzz.yml) | nightly 04:00 UTC + manual dispatch | The sole scheduled 33-target campaign (66 minutes of target time inside its 90-minute bound): all 13 wire targets have tracked seeds; `main` runs restore only a staged, manifest-validated corpus within 20,000 files / 16 MiB, fall back explicitly to tracked seeds on miss or service outage, and seal a fresh bounded bundle after success |
 | [`clusterfuzzlite.yml`](../.github/workflows/clusterfuzzlite.yml) | manual dispatch | On-demand official ClusterFuzzLite address-sanitized code-change fuzzing for the exact 33-target inventory; not a PR or scheduled gate |
+| [`formal-models.yml`](../.github/workflows/formal-models.yml) | Mondays 03:23 UTC + manual dispatch | Every check under [`formal/`](../formal): the TLA+ models with their seeded faults, the Lean proofs and Kani harnesses, and the replays through the Rust code. It also fails while a function that a model describes differs from the one last reviewed |
 | [`audit.yml`](../.github/workflows/audit.yml) | daily 06:00 UTC | `cargo audit` / dependency advisories |
 
 ClusterFuzzLite's PR commissioning run

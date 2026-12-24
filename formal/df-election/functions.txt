@@ -1,24 +1,24 @@
-reviewed: 3fb7e28a9f1ccdf21132834fa9241c4c9b19f010
-crates/evpn/src/df_election.rs DfElection::run
-crates/evpn/src/df_election.rs DfElection::preference_reference
-crates/evpn/src/df_election.rs preference_winner
-crates/evpn/src/df_election.rs negotiate_algorithm
-crates/evpn-linux/src/enforcement.rs enforced_ports
-crates/evpn-linux/src/enforcement.rs resolve_bum_enforcement
-crates/evpn-linux/src/enforcement.rs BumResolution::check_port
-crates/evpn-linux/src/bum_filter.rs compute_flag_plan
-src/evpn_segment.rs gather_candidates_from_routes
-src/evpn_segment.rs update_operational_df
-src/evpn_segment.rs segment_intent_is_current
-src/evpn_segment.rs originate_owed
-src/evpn_segment.rs startup_segment_state
-src/evpn_segment.rs prepare_segment_startup
-src/evpn_segment.rs drain_segment_state
-src/evpn_segment.rs run_election_with_candidates
-src/evpn_segment.rs settle_boot_wait
-src/evpn_segment.rs handle_evpn_event
-src/evpn_segment.rs reelection_sweep
-src/evpn_segment.rs refresh_segment_dependencies
-src/evpn_segment.rs apply_runtime_snapshot
-src/evpn_segment.rs bindings_changed
-src/evpn_segment.rs build_bum_enforcement_table
+reviewed: 4cfdb3ccc248d306
+crates/evpn/src/df_election.rs DfElection::run 60efa188abf56da4
+crates/evpn/src/df_election.rs DfElection::preference_reference 59a5bc462dcd8a28
+crates/evpn/src/df_election.rs preference_winner 126cafa35c9419e3
+crates/evpn/src/df_election.rs negotiate_algorithm 6778c27b43f7d91a
+crates/evpn-linux/src/enforcement.rs enforced_ports 728ea9e0b8aa7b83
+crates/evpn-linux/src/enforcement.rs resolve_bum_enforcement 9c3106461378224a
+crates/evpn-linux/src/enforcement.rs BumResolution::check_port 13256152ea75665a
+crates/evpn-linux/src/bum_filter.rs compute_flag_plan 97c6fce6e873ad71
+src/evpn_segment.rs gather_candidates_from_routes df886c9ad1d9a36d
+src/evpn_segment.rs update_operational_df 991172d9eb31a4bd
+src/evpn_segment.rs segment_intent_is_current f8e2c74d1f35842c
+src/evpn_segment.rs originate_owed e34c9b0fdd12f59e
+src/evpn_segment.rs startup_segment_state a0ec283862fbd98a
+src/evpn_segment.rs prepare_segment_startup 8fa57e8e6888374f
+src/evpn_segment.rs drain_segment_state 79d87e001411bf97
+src/evpn_segment.rs run_election_with_candidates fb1204f29cfc2e90
+src/evpn_segment.rs settle_boot_wait f8492c849c1eec9c
+src/evpn_segment.rs handle_evpn_event 810877dfcc9e512f
+src/evpn_segment.rs reelection_sweep cb5721e2d1884d29
+src/evpn_segment.rs refresh_segment_dependencies 245e534d49c1adc2
+src/evpn_segment.rs apply_runtime_snapshot f88a52eeb85a35db
+src/evpn_segment.rs bindings_changed 473ee74912b422f2
+src/evpn_segment.rs build_bum_enforcement_table 449a1c775a24660b
