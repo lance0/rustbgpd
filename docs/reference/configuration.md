@@ -2994,7 +2994,12 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   and it happens at every planned restart while that neighbor is down.**
   Traffic for such a route can be lost for that time. A neighbor that returns
   but never sends End-of-RIB extends it to the end of the restart-marker
-  window. To avoid the wait for a neighbor that is known to be away, set
+  window. **Slow or staggered reconnects can also hold back route selection
+  and End-of-RIB until the end of that window:** while selection waits for one
+  returned neighbor's End-of-RIB, another can return and be waited for too. No
+  received routes are announced to any neighbor during the selection wait, so
+  one without Graceful Restart has none until then. To avoid the wait for a
+  neighbor that is known to be away, set
   [`admin_down = true`](#administrative-down-admin_down) or
   `graceful_restart = false` on it, or delete it, before the restart.
 - **Not waited for.** Dynamic neighbors, neighbors with `admin_down = true` at
