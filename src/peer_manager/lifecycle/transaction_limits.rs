@@ -271,7 +271,7 @@ impl PeerManager {
             .is_some_and(|trial| trial.disabled(&Owner::Port(name.to_owned())))
     }
 
-    fn undoing_trial(&self) -> Option<&LimitTrial> {
+    pub(super) fn undoing_trial(&self) -> Option<&LimitTrial> {
         (self.limit_trial.as_deref()).filter(|trial| trial.undone_ports.is_some())
     }
 
@@ -359,7 +359,6 @@ impl PeerManager {
             }
             return Some(peer);
         }
-        #[cfg(target_os = "linux")]
         if let Some(neighbor) = self.current_config.neighbors.interface_only_on(name)
             && let Ok(resolved) = self
                 .current_config
@@ -408,9 +407,9 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer) else {
                 continue;
             };
-            // An abort or expiry cancels the countdown of a static neighbor
-            // itself when it replaces the session. A refused save leaves it
-            // running, and only the new session tells that it did.
+            // For restored admin_down, abort and expiry already canceled
+            // the static timer at replacement. A refused save can leave it
+            // running; the new session identifies the replaced neighbor.
             let session = managed.session_id();
             let mut undone = undone_ports.is_none()
                 && (self.max_prefix_latches.get(&peer))

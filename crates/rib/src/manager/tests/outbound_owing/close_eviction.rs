@@ -36,6 +36,13 @@ fn change(
             .map(|index| rule(family, u32::from(index), 0).selection_key())
             .collect();
         send(manager, announced, withdrawn);
+    } else if family.0 == Afi::BgpLs {
+        let row = |i| bgpls_cursor::object(family, u32::from(i), variant);
+        bgpls_cursor::send(
+            manager,
+            announced.into_iter().map(row).collect(),
+            withdrawn.into_iter().map(|i| row(i).key()).collect(),
+        );
     } else {
         let rows = |keys: Vec<u16>| keys.into_iter().map(|key| (key, 0)).collect::<Vec<_>>();
         typed_received(
@@ -52,6 +59,11 @@ fn change(
 fn name(family: (Afi, Safi), index: u16) -> String {
     if OwedFamily::of(family).unwrap().is_flowspec() {
         format!("{:?}", rule(family, u32::from(index), 0).selection_key())
+    } else if family.0 == Afi::BgpLs {
+        format!(
+            "{:?}",
+            bgpls_cursor::object(family, u32::from(index), 0).key()
+        )
     } else {
         format!("{:?}", typed_key(family, index))
     }
@@ -71,6 +83,12 @@ fn sent(updates: &[OutboundRouteUpdate]) -> (Vec<String>, Vec<String>) {
         .collect();
     let typed = |list: &mut Vec<String>, key: OwedKey| list.push(format!("{key:?}"));
     for update in updates {
+        for route in &update.bgpls_announce {
+            announced.push(format!("{:?}", route.key()));
+        }
+        for key in &update.bgpls_withdraw {
+            withdrawn.push(format!("{key:?}"));
+        }
         for route in update.announce.iter() {
             typed(&mut announced, OwedKey::Unicast(route.prefix));
         }
@@ -249,6 +267,16 @@ fn begin_close_withdraws_flowspec_owed_to_an_evicted_group_member() {
 #[test]
 fn begin_close_withdraws_flowspec_owed_to_an_evicted_ungrouped_receiver() {
     assert_close_withdraws(false, &FLOWSPEC);
+}
+
+#[test]
+fn begin_close_withdraws_bgpls_owed_to_an_evicted_receiver() {
+    for grouped in [true, false] {
+        assert_close_withdraws(
+            grouped,
+            &[(Afi::BgpLs, Safi::BgpLs), (Afi::BgpLs, Safi::BgpLsVpn)],
+        );
+    }
 }
 
 #[test]

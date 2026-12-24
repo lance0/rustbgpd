@@ -59,9 +59,8 @@ pub(super) struct LinkCheckDelivery {
 }
 
 impl PeerManager {
-    /// Attach the fast-external-failover link state. Without it (non-Linux, or
-    /// the monitor could not open its netlink socket) sessions keep relying on
-    /// the hold timer and BFD.
+    /// Attach the fast-external-failover link state. If the monitor cannot
+    /// open its netlink socket, sessions keep relying on the hold timer and BFD.
     #[must_use]
     pub fn with_link_failover(mut self, state: watch::Receiver<Arc<LinkSnapshot>>) -> Self {
         self.link_check.changes = Some(state.clone());

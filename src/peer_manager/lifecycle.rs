@@ -866,7 +866,7 @@ impl PeerManager {
     /// A replayed rollback prior (`replay`) only puts back the countdown state
     /// it `carried`, and only while the latch still has the generation the
     /// replacement it undoes left: an enable, a disable or a new incident in
-    /// between wins. Any other replacement cancels the old incident's
+    /// between wins. A forward replacement cancels the old incident's
     /// countdown, which the replacement must not inherit. So does a prior that
     /// carried none and restores the peer to disabled: the countdown is from
     /// an incident since then and would start the peer again. `replay` is the
@@ -907,7 +907,19 @@ impl PeerManager {
             .max_prefix_latches
             .get(peer)
             .and_then(|latch| latch.deadline.map(|deadline| (latch.generation, deadline)));
-        self.invalidate_max_prefix_restart(peer);
+        // Abort and expiry rebuild from configuration, not a replayed
+        // prior. Keep a running timer live even while the restore waits
+        // for its save. Still carry it in case that save fails.
+        let keep = armed.is_some()
+            && replay.is_none()
+            && self.undoing_trial().is_some()
+            && self.peers.get(peer).is_some_and(|restored| {
+                restored.admin_down.is_none()
+                    && restored.max_prefix_restart_seconds == previous.max_prefix_restart_seconds
+            });
+        if !keep {
+            self.invalidate_max_prefix_restart(peer);
+        }
         previous.restore_max_prefix_countdown = armed.and_then(|(generation, deadline)| {
             Some(Box::new(RestoreMaxPrefixCountdown {
                 generation,
@@ -2517,22 +2529,22 @@ impl PeerManager {
             }
             *remaining -= 1;
         }
-        // An armed max-prefix countdown belongs to the old incident: the
-        // replacement must not inherit it. Cancel it only where the
-        // replacement took effect or its restore is uncertain; a failure with
-        // no effect or a full compensation leaves the countdown as it was. A
-        // replayed rollback prior (only those carry `restore_admin_enabled`)
-        // puts back the countdown its replacement canceled.
+        // Settle the countdown only once the replacement takes effect.
+        // A failure with no effect or a full compensation leaves it alone.
         let carried = config.restore_max_prefix_countdown.take();
-        if config.restore_admin_enabled.is_some()
-            && let Some(enabled) = self.staged_operator_admin.get(&peer)
-        {
-            config.restore_admin_enabled = Some(*enabled);
-        }
-        let replay = config.restore_admin_enabled;
         let managed =
             (self.peers.get(&peer)).ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
         let was_enabled = managed.enabled;
+        if config.restore_admin_enabled.is_some() {
+            if let Some(enabled) = self.staged_operator_admin.get(&peer) {
+                config.restore_admin_enabled = Some(*enabled);
+            } else if carried.is_some() && was_enabled && self.undoing_trial().is_some() {
+                // The timer kept live during a failed abort restarted the
+                // neighbor. Its prior captured the stop, not a disable.
+                config.restore_admin_enabled = Some(true);
+            }
+        }
+        let replay = config.restore_admin_enabled;
         let graceful_shutdown = managed.advertise_graceful_shutdown;
         let enabled = (self.config_admin_enable(managed, &config)).unwrap_or(was_enabled);
         // No config change drains a neighbor or ends its drain, so the live
