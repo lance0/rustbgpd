@@ -637,6 +637,13 @@ async fn a_full_prefix_closes_the_session_when_the_late_work_is_done() {
             f.drain().await;
         }
         assert_eq!(f.session.fsm.state(), SessionState::Idle, "{another}");
+        // Each path counts when it arrives, and not when it is evaluated again.
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+        let sent = if another { 2.0 } else { 1.0 };
+        assert!(
+            (attempts - sent).abs() < f64::EPSILON,
+            "{another}: {attempts}"
+        );
     }
 }
 
@@ -2749,6 +2756,12 @@ async fn a_swap_of_path_ids_at_the_path_limit_keeps_the_newly_accepted_one() {
         // Two are over the limit, however they are ordered.
         f.install(deny(&[])).await.unwrap();
         f.finish().await;
+        // Each path was over the limit once, in a replay.
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", action.as_str());
+        assert!(
+            (attempts - 2.0).abs() < f64::EPSILON,
+            "{action:?}: {attempts}"
+        );
         if action == MaxPrefixAction::Shutdown {
             assert_eq!(f.session.fsm.state(), SessionState::Idle);
             continue;
@@ -4147,4 +4160,274 @@ async fn a_repeated_capped_path_comes_before_a_new_prefix() {
         (announced, f.retained_path(ONE, 2), f.retained_path(TWO, 1)),
         (vec![v4(ONE)], Some(true), None)
     );
+}
+
+/// How the peer takes back a path. All but the first announce it again, in an
+/// UPDATE that is treated as a withdrawal.
+#[derive(Clone, Copy, Debug)]
+enum Removal {
+    Withdrawal,
+    AsLoop,
+    WrongFirstAs,
+    RouteLeak,
+}
+
+impl Removal {
+    const ALL: [Self; 4] = [
+        Self::Withdrawal,
+        Self::AsLoop,
+        Self::WrongFirstAs,
+        Self::RouteLeak,
+    ];
+
+    fn of(self, route: [u8; 4], path_id: u32) -> UpdateMessage {
+        let (as_path, leak) = match self {
+            Self::Withdrawal => return ipv4_withdraw(prefix(route), path_id, true),
+            Self::AsLoop => (vec![65002, 65001], None),
+            Self::WrongFirstAs => (vec![65003], None),
+            Self::RouteLeak => (vec![65002], Some(PathAttribute::OnlyToCustomer(65003))),
+        };
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(as_path)],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        ];
+        attributes.extend(leak);
+        let nlri = Ipv4NlriEntry {
+            path_id,
+            prefix: prefix(route),
+        };
+        UpdateMessage::build(&[nlri], &[], &attributes, true, true, Ipv4UnicastMode::Body)
+    }
+}
+
+/// A path that waits over the path limit is accepted when the other one goes,
+/// however that happens. The peer need not send it again.
+#[tokio::test]
+async fn a_kept_path_takes_the_room_of_one_treated_as_withdrawn() {
+    for removal in Removal::ALL {
+        let mut f = one_path(MaxPrefixAction::Block, deny(&[])).await;
+        f.session.config.peer.local_role = Some(BgpRole::Provider);
+        for id in [1, 2] {
+            f.announce_path((v4(ONE), id), 1).await;
+        }
+        f.drain().await;
+        assert_eq!(f.delivered_paths(v4(ONE)), [1]);
+        assert_eq!(f.retained_path(ONE, 2), Some(false));
+        f.session.process_update(removal.of(ONE, 1)).await;
+        f.drain().await;
+        assert_eq!(f.delivered_paths(v4(ONE)), [2], "{removal:?}");
+        f.survives(1, "the kept path is accepted");
+    }
+}
+
+/// The same under `"shutdown"`, where the path waits for a replay. Both settings
+/// keep it.
+#[tokio::test]
+async fn a_path_that_waits_for_a_replay_takes_the_room_of_one_treated_as_withdrawn() {
+    for retain in [false, true] {
+        for removal in Removal::ALL {
+            let mut f = shutdown_at_one_path(retain).await;
+            f.session.config.peer.local_role = Some(BgpRole::Provider);
+            f.announce_path((v4(ONE), 1), 1).await;
+            f.announce_path((v4(THREE), 1), 1).await;
+            // The replay is due for the other prefix alone.
+            f.session
+                .revalidate_import(&changed_vrps(vec![vrp(THREE, HOLDER)]));
+            f.announce_path((v4(ONE), 2), 1).await;
+            assert_eq!(f.retained_path(ONE, 2), Some(false));
+            f.session.process_update(removal.of(ONE, 1)).await;
+            f.drain().await;
+            assert_eq!(
+                f.delivered_paths(v4(ONE)),
+                [1, 2],
+                "{removal:?}, retain {retain}"
+            );
+            f.survives(2, "one path of each prefix is left");
+        }
+    }
+}
+
+/// A peer that stops at one path of a prefix, with either setting.
+async fn shutdown_at_one_path(retain: bool) -> Fixture {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.local_revalidation = !retain;
+        config.retain_pre_policy = retain;
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.peer.paths_limit_receive_max = 1;
+    })
+    .await;
+    negotiate(&mut f.session, true, true);
+    f
+}
+
+/// A path over the limit waits for a replay only while it is kept. Where its
+/// family is not, it closes the session as it does without a replay.
+#[tokio::test]
+async fn a_path_over_the_limit_closes_the_session_whether_or_not_its_family_is_kept() {
+    for state in [Coverage::Complete, Coverage::Missing, Coverage::Overflowed] {
+        let mut f = retaining(|config| {
+            config.retain_pre_policy = false;
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.peer.paths_limit_receive_max = 1;
+        })
+        .await;
+        negotiate(&mut f.session, true, true);
+        f.session.set_retain_pre_policy(true);
+        f.session.begin_refresh_accounting(V6.0, V6.1);
+        f.announce_path(nth(Afi::Ipv6, 0), 1).await;
+        f.session.end_refresh_accounting(V6.0, V6.1);
+        if state != Coverage::Missing {
+            f.session.begin_refresh_accounting(V4.0, V4.1);
+        }
+        f.announce_path((v4(ONE), 1), 1).await;
+        if state != Coverage::Missing {
+            f.session.end_refresh_accounting(V4.0, V4.1);
+        }
+        f.drain().await;
+        if state == Coverage::Overflowed {
+            f.session.config.max_prefix_action = MaxPrefixAction::Warning;
+            f.session.config.max_prefixes_received_ipv4 = Some(1);
+            f.announce_path((v4(THREE), 1), 1).await;
+            f.session.config.max_prefixes_received_ipv4 = None;
+            f.session.config.max_prefix_action = MaxPrefixAction::Shutdown;
+        }
+        assert_eq!(coverage(&f.session, Afi::Ipv6), Coverage::Complete);
+        assert_eq!(coverage(&f.session, Afi::Ipv4), state);
+
+        f.install(deny(&[v4(THREE)])).await.unwrap();
+        f.replay(V4).await.unwrap();
+        f.replay(V6).await.unwrap();
+        assert!(deadline(&f.session).is_some());
+        f.announce_path((v4(ONE), 2), 1).await;
+        let waits = f.session.fsm.state() == SessionState::Established;
+        assert_eq!(waits, state == Coverage::Complete, "{state:?}");
+        f.drain().await;
+        assert_eq!(f.session.fsm.state(), SessionState::Idle, "{state:?}");
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+        assert!(
+            (attempts - 1.0).abs() < f64::EPSILON,
+            "{state:?}: {attempts}"
+        );
+    }
+}
+
+/// The path itself takes what `local_revalidation` keeps over its bound.
+#[tokio::test]
+async fn a_path_over_the_limit_that_empties_the_store_closes_the_session() {
+    let mut f = shutdown_at_one_path(false).await;
+    let store = f.session.validation_retention.as_mut().unwrap();
+    store.set_reject_limit(0);
+    f.announce_path((v4(ONE), 1), 1).await;
+    f.session.revalidate_import(&ValidationDelta::Rpki(None));
+    assert!(deadline(&f.session).is_some());
+    f.announce_path((v4(ONE), 2), 1).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+}
+
+/// A path that waits counts as an attempt once, when it arrives, and also if it
+/// is accepted in the end.
+#[tokio::test]
+async fn a_path_that_waits_for_a_replay_counts_as_an_attempt() {
+    let attempts = |f: &Fixture| add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+    let mut f = shutdown_at_one_path(true).await;
+    f.announce_path((v4(ONE), 1), 1).await;
+    let refuses_first = import_chain(vec![PolicyStatement {
+        match_rpki_validation: None,
+        match_med_le: Some(1),
+        ..deny_invalid_statement(true)
+    }]);
+    f.install(refuses_first).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.announce_path((v4(ONE), 2), 2).await;
+    assert!((attempts(&f) - 1.0).abs() < f64::EPSILON);
+    f.drain().await;
+    f.survives(1, "the new policy refuses the first");
+    assert_eq!(f.retained_path(ONE, 2), Some(true));
+    assert!((attempts(&f) - 1.0).abs() < f64::EPSILON);
+}
+
+/// The table changes while the first UPDATE of a family is evaluated, before the
+/// session is told. Its route went through the older one, and the next route
+/// must not close the session over what the newer one refuses.
+#[tokio::test]
+async fn the_first_route_counts_as_evaluated_with_the_table_it_saw() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+    })
+    .await;
+    without_refresh(&mut f.session);
+    let validation = f.validation.clone();
+    f.session.after_validation_read = Some(Box::new(move || {
+        validation.send_replace(vrps(covering(&[TWO])));
+    }));
+    f.announce(TWO).await;
+    assert!(f.session.after_validation_read.is_none());
+    assert_eq!(f.retained(TWO), Some(true), "accepted with the older table");
+    f.announce(ONE).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    f.drain().await;
+    f.survives(1, "the newer table refuses the first");
+    assert_eq!(f.retained(ONE), Some(true));
+}
+
+/// A path that waits over the path limit when the deadline passes is judged
+/// when the evaluation is done, also if the replay comes past it before the
+/// path that the new policy refuses. It counts as an attempt once.
+#[tokio::test]
+async fn a_waiting_path_is_judged_after_the_late_work_whatever_its_order() {
+    let only_med = |med| {
+        import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(med),
+            match_med_le: Some(med),
+            ..deny_invalid_statement(true)
+        }])
+    };
+    let mut f = limited(MaxPrefixAction::Shutdown, 50_000, only_med(9)).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for index in 0..2 * REPLAY_CHUNK {
+        f.announce_path((nth(Afi::Ipv4, index).0, 1), 1).await;
+        f.rib_routes();
+    }
+    let last = nth(Afi::Ipv4, 2 * REPLAY_CHUNK).0;
+    f.announce_path((last, 2), 1).await;
+    f.install(only_med(1)).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.announce_path((last, 1), 2).await;
+    tokio::time::pause();
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+    assert!(expire(&mut f.session).await);
+    tokio::time::resume();
+    f.drain().await;
+    let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+    assert!((attempts - 1.0).abs() < f64::EPSILON, "{attempts}");
+    f.survives(1, "the new policy refuses the other path");
+}
+
+/// The accepted-prefix limit withheld both paths of a prefix. With `"shutdown"`
+/// and room for the prefix they are evaluated without an allowance, at whose end
+/// the second could be judged, so it closes the session at once.
+#[tokio::test]
+async fn a_withheld_path_over_the_path_limit_does_not_wait_without_an_allowance() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for key in [(v4(ONE), 1), (v4(TWO), 1), (v4(TWO), 2)] {
+        f.announce_path(key, 1).await;
+    }
+    f.drain().await;
+    set_limits(&mut f.session, |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(2);
+    })
+    .await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert!(deadline(&f.session).is_none());
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }

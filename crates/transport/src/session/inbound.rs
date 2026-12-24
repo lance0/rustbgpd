@@ -2628,6 +2628,7 @@ impl PeerSession {
         self.update_validation_retention(
             forget,
             Vec::new(),
+            None,
             |_| ReceivedAt::now(),
             || unreachable!(),
         );
@@ -2690,6 +2691,8 @@ impl PeerSession {
             self.metrics
                 .set_rejected_routes_retained(&self.peer_label, self.rejected_routes.len());
         }
+        // The room a removed path leaves is for a kept path of its prefix.
+        self.offer_siblings(loop_withdrawn.iter().map(|&(prefix, _)| prefix));
         for rule in &loop_fs_withdrawn {
             self.forget_flowspec(rule);
         }
@@ -2752,6 +2755,7 @@ impl PeerSession {
         // on backpressure or channel failure.
         if let Some(admission) = path_admission {
             self.withdraw_capped_unicast(&mut loop_withdrawn, &admission);
+            self.record_path_receive_attempts(&admission.exceeded);
             if self.enforce_path_receive_limits(admission.exceeded).await {
                 return;
             }
@@ -3662,6 +3666,7 @@ impl PeerSession {
             .validation_retention
             .as_ref()
             .is_some_and(ValidationRetention::retains_input);
+        let inputs_before = self.inputs_before_first_route(&parsed);
         let drop_origin_validation_state = is_ebgp
             && !self.config.route_server_client
             && !self.config.accept_origin_validation_state;
@@ -3786,6 +3791,10 @@ impl PeerSession {
         // Cloning is cheap (two Arc::clone). Falls back to NotFound/Unknown
         // when no RPKI is configured.
         let validation = self.validation_rx.as_ref().map(|rx| rx.borrow().clone());
+        #[cfg(test)]
+        if let Some(then) = self.after_validation_read.take() {
+            then();
+        }
         // Compute ASPA state once per UPDATE for the IPv4-unicast body NLRI
         // surface. Other families compute their own state inside the
         // MP_REACH_NLRI handling below — draft-ietf-sidrops-aspa-
@@ -4836,6 +4845,11 @@ impl PeerSession {
             announced.retain(|route| admission.permits(self, route.prefix, route.path_id, true));
             rejected_retained
                 .retain(|(prefix, path_id, _)| admission.retained(self, *prefix, *path_id));
+            // One that waits already is no new attempt when it is evaluated again.
+            let exceeded = admission.exceeded.iter();
+            self.record_path_receive_attempts(
+                exceeded.filter(|path| from_wire || !self.waits_over_path_limit(path)),
+            );
         }
         // LAN-472: an explicit withdrawal clears any retained reject for
         // the identity — the peer no longer announces it, so "why isn't
@@ -4992,6 +5006,7 @@ impl PeerSession {
             self.update_validation_retention(
                 retention_forget,
                 retention_evaluated,
+                inputs_before.as_ref(),
                 |key| receive_stamp(key.0, key.1),
                 || {
                     // The decoded vectors carry spare capacity, which would be held
@@ -5128,12 +5143,11 @@ impl PeerSession {
             import_policy_routes_denied,
         );
         let mut exceeded_paths = path_admission.map_or_else(Vec::new, |a| a.exceeded);
-        if !exceeded_paths.is_empty() && self.capped_during_replay() {
-            exceeded_paths.retain(|path| match path.key {
-                super::PathCapKey::Prefix(prefix) => !self.keeps_capped((prefix, path.path_id)),
-                super::PathCapKey::Vpn(_) => true,
-            });
+        if !exceeded_paths.is_empty() && self.capped_during_replay(from_wire) {
+            // Only a path that is kept can be judged later.
+            exceeded_paths.retain(|path| !self.waits_over_path_limit(path));
         }
+        self.record_path_receive_attempts(&vpn_labeled_exceeded);
         exceeded_paths.append(&mut vpn_labeled_exceeded);
         if !exceeded_paths.is_empty() && self.enforce_path_receive_limits(exceeded_paths).await {
             return;
