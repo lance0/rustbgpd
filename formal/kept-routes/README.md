@@ -87,9 +87,9 @@ A limit with `"shutdown"`:
   replay counts.
   The store lacks routes that a change of data needs. Or the accepted routes fit
   only without those that wait for the peer to send them again: a new route can
-  come first, as the peer chooses the order, and a dataset that changes during a
-  replay brings no allowance. A route that only validation data refuse, which the
-  session has yet to be told of, is not one of those.
+  come first, as the peer chooses the order. A route that only validation data
+  refuse, which the session has yet to be told of, is not one of those. Nor is one
+  that a dataset refuses after a change during a replay.
 - `NoEarlyStop`: if a policy comes during a replay and the peer has to send some
   of the routes again, no session stops over what was accepted by then, before
   the peer has answered or the deadline has passed.
@@ -162,6 +162,7 @@ limits were being built, and expects each to fail:
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 | `capped-data` | The same for a new dataset |
 | `capped-switch` | The same for a policy that brought `"shutdown"`, as nothing held the limits yet |
+| `paths-only` | Of the routes that the peer was asked for during a replay, only paths over the path limit were evaluated with a new dataset |
 | `deadline-paths` | After the deadline a kept path stopped the session when its turn came, although a later turn would have made room |
 
 These remove a rule in the same way: `partial` (an incomplete family is not
@@ -238,4 +239,7 @@ It leaves out:
 - a refresh that an operator asks for
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation
-  rule's bound
+  rule's bound. An overflow ends an allowance before the peer has answered, but it
+  takes many new routes during the replay, or as many refused ones of the other
+  family or of further paths, to close a session that way
+  ([validation_retention.rs](../../crates/transport/src/session/validation_retention.rs))

@@ -115,6 +115,7 @@ job fault still-reads stop-reads NoEarlyStop
 job fault short-end block-return EpisodeRight
 job fault capped-left stop-switch-paths NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
+job fault paths-only stop-dataset NoOrderStop
 job fault capped-switch stop-switch-paths NoOrderStop
 job fault deadline-paths stop-paths NoOrderStop
 job fault newest-table stop-validation NoOrderStop

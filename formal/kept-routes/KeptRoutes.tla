@@ -491,12 +491,14 @@ Settle(x) ==
 
 \* await_replay_request: a change that may be left to the peer.
 Unjudge(x) == IF Limit THEN [x EXCEPT !.wait = Families] ELSE x
-\* A path over the path limit is evaluated here also if the peer is asked.
+\* If the peer is asked during a replay that holds the limits, or a path is over
+\* the path limit, the kept routes are evaluated here as well.
 Recap(x, f) == HoldQueued(
     IF /\ Limit /\ x.act = "stop" /\ Fault # "capped-left"
        /\ (Fault = "capped-data" => x.mgr.op # "data")
        /\ (Fault = "capped-switch" => Holds(x))
-       /\ \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x)
+       /\ \/ \E k \in Out(x, "cap") : Fams[k] = f
+          \/ Holds(x) /\ Fault # "paths-only" THEN Walk(x, f) ELSE x)
 
 \* walk_capped, when the limits changed from those of `old`
 RECURSIVE Widened(_, _, _)
@@ -799,7 +801,9 @@ Request ==
            \* A request stands for the policy and the datasets, not for the
            \* validation data: the session may have yet to be told of those,
            \* and evaluates the kept routes itself if a limit can close it.
-           asked == Ask(Recap(x, f), {f})
+           \* What is evaluated here for a dataset does not wait for the peer.
+           asked == [Ask(Recap(x, f), {f}) EXCEPT !.stay =
+                       IF x.mgr.op = "data" /\ Holds(x) /\ CoversData(x) THEN x.stay ELSE @]
            ask == IF Fault = "ask-table" \/ (Fault = "forget-table" /\ f \in x.wait)
                   THEN Told(asked, {f}, "now")
                   ELSE IF Unseen(x, f) THEN InUse(Ask(x, {f}), f)
