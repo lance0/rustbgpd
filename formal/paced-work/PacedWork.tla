@@ -5,19 +5,22 @@ Founders == {"first", "pcb"}
 Jobs == Founders \cup {"replay", "reload", "departure"}
 \* A departure is another source leaving. Flap replaces the observed writer.
 \* Distinguish an EoR input from delivery of an already released page.
-Events == {"reload", "competing", "departure", "fanout", "regroup", "flap",
-           "refresh", "selection", "deadline", "limit", "read", "readiness"}
+\* "unblock" removes an outbound limit that has withheld routes, and "limit"
+\* is any other edit of one.
+Events == {"reload", "competing", "departure", "fanout", "regroup", "flap", "refresh",
+           "selection", "deadline", "limit", "unblock", "read", "readiness"}
 
 \* One outstanding command. A plain build may have a writer ordering this
 \* session. PCB cannot be claimed. An accepted reload owns the FIFO.
 Queue(j, claimed) ==
     CASE j = "departure" -> {"reload", "competing", "departure", "fanout", "regroup",
-                             "flap", "refresh", "selection", "deadline", "limit", "read"}
+                             "flap", "refresh", "selection", "deadline", "limit", "unblock", "read"}
       [] j = "reload" -> {"reload", "competing", "departure", "regroup", "flap",
-                          "refresh", "selection", "limit", "read"}
+                          "refresh", "selection", "limit", "unblock", "read"}
       [] j = "replay" -> {"refresh"}
       [] j = "pcb" -> {"refresh", "competing"}
-      [] claimed -> {"reload", "competing", "departure", "regroup", "flap", "refresh", "limit"}
+      [] claimed -> {"reload", "competing", "departure", "regroup", "flap", "refresh",
+                      "limit", "unblock"}
       [] OTHER -> {"reload", "competing", "refresh"}
 
 Continue(j, claimed) ==
@@ -25,12 +28,13 @@ Continue(j, claimed) ==
       [] j = "reload" -> {"readiness", "fanout", "deadline"}
       [] j = "replay" -> {"competing", "departure", "limit", "read", "readiness"}
       [] j = "pcb" -> {"reload", "departure", "selection", "deadline", "fanout",
-                       "limit", "read", "readiness"}
+                       "limit", "unblock", "read", "readiness"}
       [] claimed -> {"selection", "deadline", "fanout", "read", "readiness"}
-      [] OTHER -> {"departure", "selection", "deadline", "fanout", "limit", "read", "readiness"}
+      [] OTHER -> {"departure", "selection", "deadline", "fanout", "limit",
+                    "unblock", "read", "readiness"}
 
 Abort(j, claimed) ==
-    CASE j = "replay" -> {"flap", "regroup", "fanout", "selection", "deadline", "reload"}
+    CASE j = "replay" -> {"flap", "regroup", "fanout", "selection", "deadline", "reload", "unblock"}
       [] j \in Founders /\ ~claimed -> {"regroup", "flap"}
       [] OTHER -> {}
 
@@ -92,6 +96,7 @@ Recover(s,e) ==
       [] e = "reload" -> [Reconcile(s,"none") EXCEPT !.age = Redirect(s.age)]
       [] e = "fanout" -> Reconcile(s,"release_fanout")
       [] e \in {"selection", "deadline"} -> Reconcile(s,"selection_release")
+      [] e = "unblock" -> Reconcile(s,"prefix_limit")
 
 Dispatch(e) ==
     /\ offered' = "none"

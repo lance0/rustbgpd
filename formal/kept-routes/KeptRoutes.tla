@@ -141,6 +141,11 @@ Shape == CASE Focus = "local" ->
                 [Default EXCEPT !.fams = <<1, 1, 1>>, !.acts = <<"block", "stop">>,
                    !.caps = <<1, 1>>,
                    !.budget = [@ EXCEPT !.in = 2, !.pol = 2, !.val = 1, !.old = 1]]
+           \* The same with a limit on paths, while a refresh leaves the kept
+           \* path to the peer.
+           [] Focus = "stop-switch-paths" ->
+                [Default EXCEPT !.pfx = <<1, 1>>, !.refresh = "marked", !.acts = <<"block", "stop">>,
+                   !.paths = 1, !.budget = [@ EXCEPT !.in = 2, !.pol = 1, !.win = 1, !.old = 1]]
            \* Only `local_revalidation`: a change of data swaps "a" and "c".
            [] Focus = "stop-validation" ->
                 [Default EXCEPT !.fams = <<1, 1, 2>>, !.rule = "validation", !.acts = Stop,
@@ -450,9 +455,11 @@ Settle(x) ==
 \* await_replay_request: a change that may be left to the peer.
 Unjudge(x) == IF Limit THEN [x EXCEPT !.wait = Families] ELSE x
 \* A path over the path limit is evaluated here also if the peer is asked.
-Recap(x, f) == IF /\ Limit /\ Holds(x) /\ Fault # "capped-left"
-                  /\ (Fault = "capped-data" => x.mgr.op # "data")
-                  /\ \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x
+Recap(x, f) == HoldQueued(
+    IF /\ Limit /\ x.act = "stop" /\ Fault # "capped-left"
+       /\ (Fault = "capped-data" => x.mgr.op # "data")
+       /\ (Fault = "capped-switch" => Holds(x))
+       /\ \E k \in Out(x, "cap") : Fams[k] = f THEN Walk(x, f) ELSE x)
 
 \* walk_capped, when the limits changed from those of `old`
 RECURSIVE Widened(_, _, _)
@@ -502,7 +509,11 @@ Evaluate(x, k, r, peer) ==
         o == IF peer THEN Offer(z, p) ELSE z
         \* capped_during_replay
         h == IF path /\ x.act = "stop" /\ ~Holds(o) THEN HoldForReplay(o) ELSE o
-    IN IF path /\ x.act = "stop" /\ ~(keeps /\ Holds(h) /\ ~h.al.exp) THEN Close(h, TRUE)
+        \* After the deadline a kept path is still judged at the end of the
+        \* replay, and one that the peer sends is not.
+        waits == keeps /\ Holds(h) /\ (~h.al.exp \/ (~peer /\ Fault # "deadline-paths"))
+    IN IF path /\ x.act = "stop" /\ ~waits
+       THEN Close(IF peer THEN h ELSE [h EXCEPT !.late = FALSE], TRUE)
        ELSE Enforce(h, TRUE, TRUE)
 Forget(x, k) == Enforce(Offer([x EXCEPT !.adj[k] = None, !.owe = @ \ {k}, !.rib[k] = Gone,
                                  !.kept[k] = Empty, !.rec = @ \ {k}], Pfx(k)), TRUE, TRUE)

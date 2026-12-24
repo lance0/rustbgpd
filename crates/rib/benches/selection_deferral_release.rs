@@ -405,10 +405,16 @@ fn withdraw_inventory(
     }
 }
 
-fn selection_config(peers: usize, families: &[(Afi, Safi)]) -> SelectionDeferralConfig {
+fn selection_config(
+    peers: usize,
+    families: &[(Afi, Safi)],
+    sendable: &[(Afi, Safi)],
+) -> SelectionDeferralConfig {
+    // The session that holds the other gates, if there are any.
+    let source = usize::from(families.iter().any(|family| !sendable.contains(family)));
     SelectionDeferralConfig {
         timeout: Duration::from_secs(60),
-        waiters: (0..peers)
+        waiters: (0..peers + source)
             .map(|index| SelectionDeferralWaiterConfig {
                 peer: RibManager::bench_peer_address(index).into(),
                 families: families.to_vec(),
@@ -472,11 +478,19 @@ fn run_with_ledger_limit(
             false,
             source_offset,
         ));
-        manager = manager.with_selection_deferral(selection_config(peers, &gated_families));
+        manager = manager.with_selection_deferral(selection_config(
+            peers,
+            &gated_families,
+            &sendable_families,
+        ));
     } else {
         // The control is intentionally the exact gated setup with only the
         // expiry call omitted; its sentinel observes the still-frozen table.
-        manager = manager.with_selection_deferral(selection_config(peers, &gated_families));
+        manager = manager.with_selection_deferral(selection_config(
+            peers,
+            &gated_families,
+            &sendable_families,
+        ));
     }
 
     if mode.is_overflow() {

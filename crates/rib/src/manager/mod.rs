@@ -2776,8 +2776,7 @@ struct HelperStaleExempt {
 #[derive(Clone, Debug, Default)]
 struct PeerSelectionDeferralContext {
     peer_restart_state: bool,
-    /// The OPEN carried a Graceful Restart capability, even one listing no
-    /// family (helper-only, RFC 4724 §3): the peer retains our routes.
+    /// Both OPENs carried GR, even if the peer listed no families (§3).
     peer_gr_helper: bool,
     /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
     peer_restart_time: u16,
@@ -5014,6 +5013,9 @@ impl RibManager {
                     && !*labeled
                     && self.unicast_release_in_progress(prefix_family(prefix).0)
             }
+            // Between batches every member was sent the rows its count names
+            // or owes a resync. Inside a batch the group table is ahead.
+            RibUpdate::QueryNeighborRibSnapshots { .. } => self.release_delivery_pending(),
             // Subscriptions report committed deltas and must see registrations
             // in order. The other queries here do not materialize unicast state.
             RibUpdate::SubscribeRouteEvents { .. }
@@ -7556,7 +7558,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
-                    self.eor_source_synced(peer, (afi, safi));
+                    self.eor_source_synced(peer, (afi, safi), false);
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7622,7 +7624,7 @@ impl RibManager {
                         if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
                             self.rtc_membership_complete(peer);
                         }
-                        self.eor_source_synced(peer, (afi, safi));
+                        self.eor_source_synced(peer, (afi, safi), true);
                     }
                 }
             }
@@ -10102,7 +10104,6 @@ impl RibManager {
                 false
             };
 
-            let accept_summary = !self.unicast_release_partial();
             let accept_general = (query_rx_open || self.parked_general.is_some())
                 && !self.accepted_reload_build()
                 && self.release_general_reads.len() < self.query_rx.max_capacity()
@@ -10685,7 +10686,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,
@@ -10765,7 +10766,7 @@ impl RibManager {
                             None => self.readiness_rx = None,
                         }
                     }
-                    summary = Self::receive_summary_query(&mut self.summary_rx), if accept_summary => {
+                    summary = Self::receive_summary_query(&mut self.summary_rx) => {
                         match summary {
                             Some(query) => self.serve_summary_query(query),
                             None => self.summary_rx = None,

@@ -99,18 +99,9 @@ impl Lab {
                 }],
             });
         manager.test_force_ungrouped = false;
-        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
-            peer: source,
-            session_id: 1,
-            peer_restart_state: false,
-            peer_gr_helper: true,
-            peer_restart_time: 120,
-            peer_gr_families: families.to_vec(),
-            peer_enhanced_refresh: true,
-            peer_llgr_families: vec![],
-            local_llgr_stale_time: 0,
-        });
-        register_test_peer(&mut manager, source, 1);
+        for update in receive_only_waiter(source, 1, families) {
+            manager.handle_update(update);
+        }
         register_test_peer(&mut manager, peer_v4(OTHER_SOURCE), 1);
         register_test_peer(&mut manager, peer_v4(THIRD), 1);
         for &family in families {

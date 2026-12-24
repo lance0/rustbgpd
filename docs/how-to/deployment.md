@@ -2049,7 +2049,8 @@ tables to the file. Omitted values use the receiving release's defaults, as
 they do in hand-written TOML; this is not a cross-release semantic round-trip
 or downgrade compatibility promise. Once a new feature is configured, its
 section is retained; renamed fields use the current canonical spelling. An
-older binary can therefore still reject a newer persisted config. Restoring an
+older binary can therefore still reject a newer persisted config; v0.89.1, for
+example, rejects one that contains `retain_pre_policy`. Restoring an
 older version-controlled config also discards API-driven changes made since
 that saved copy, so reconcile those changes explicitly before the rollback.
 
