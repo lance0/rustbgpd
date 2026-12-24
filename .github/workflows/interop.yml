@@ -205,57 +205,9 @@ jobs:
       - name: Prime rustbgpd:dev build cache
         uses: ./.github/actions/prime-rustbgpd-dev-cache
 
-  m1:
+  m1_m13_m14_m15_m80:
     needs: [prime_dev_image]
-    name: M1 — basic session + UPDATE (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M1 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M1
-          topology: tests/interop/m1-frr.clab.yml
-          script: tests/interop/scripts/test-m1-frr.sh
-
-  m13:
-    needs: [prime_dev_image]
-    name: M13 — Policy Engine (FRR 10.7.1, 3-node)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M13 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M13
-          topology: tests/interop/m13-policy-frr.clab.yml
-          script: tests/interop/scripts/test-m13-policy-frr.sh
-
-  m80:
-    needs: [prime_dev_image]
-    name: M80 — rpol policy parity (ADR-0096, FRR 10.7.1, 4-node)
+    name: M1/M13/M14/M15/M80 — FRR core interop bundle (FRR 10.7.1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -268,44 +220,91 @@ jobs:
         uses: ./.github/actions/install-grpcurl-artifact
 
       - name: Ensure jq
-        # jq drives the parity tuple comparisons (rustbgpd gRPC JSON
-        # vs FRR vtysh JSON) and the policy test/stats assertions.
         run: |
           .github/scripts/apt-install.sh --command jq jq
 
       - name: Build rustbgpd:dev
+        id: dev_image
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Run M80 (deploy + test + destroy with retry)
+      # A failed scenario does not stop the next one; each scenario's teardown
+      # is checked before the next deploys, and the last step names every
+      # scenario that failed.
+      - name: Run M1 (deploy + test + destroy with retry)
+        id: m1
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
-          label: M80
-          topology: tests/interop/m80-rpol-policy-parity-frr.clab.yml
-          script: tests/interop/scripts/test-m80-rpol-policy-parity-frr.sh
+          label: M1
+          topology: tests/interop/m1-frr.clab.yml
+          script: tests/interop/scripts/test-m1-frr.sh
+      - name: Verify M1 lab teardown
+        id: m1_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M1' tests/interop/m1-frr.clab.yml
 
-  m15:
-    needs: [prime_dev_image]
-    name: M15 — Route Refresh via gRPC SoftResetIn (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Run M13 (deploy + test + destroy with retry)
+        id: m13
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M13
+          topology: tests/interop/m13-policy-frr.clab.yml
+          script: tests/interop/scripts/test-m13-policy-frr.sh
+      - name: Verify M13 lab teardown
+        id: m13_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M13' tests/interop/m13-policy-frr.clab.yml
 
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
+      - name: Run M14 (deploy + test + destroy with retry)
+        id: m14
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M14
+          topology: tests/interop/m14-rr-frr.clab.yml
+          script: tests/interop/scripts/test-m14-rr-frr.sh
+      - name: Verify M14 lab teardown
+        id: m14_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M14' tests/interop/m14-rr-frr.clab.yml
 
       - name: Run M15 (deploy + test + destroy with retry)
+        id: m15
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M15
           topology: tests/interop/m15-rr-frr.clab.yml
           script: tests/interop/scripts/test-m15-rr-frr.sh
+      - name: Verify M15 lab teardown
+        id: m15_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M15' tests/interop/m15-rr-frr.clab.yml
+
+      - name: Run M80 (deploy + test + destroy with retry)
+        id: m80
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M80
+          topology: tests/interop/m80-rpol-policy-parity-frr.clab.yml
+          script: tests/interop/scripts/test-m80-rpol-policy-parity-frr.sh
+      - name: Verify M80 lab teardown
+        id: m80_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M80' tests/interop/m80-rpol-policy-parity-frr.clab.yml
+
+      - name: Report bundled scenario results
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: >-
+            M1=${{ steps.m1.outcome }}/${{ steps.m1_teardown.outcome }}
+            M13=${{ steps.m13.outcome }}/${{ steps.m13_teardown.outcome }}
+            M14=${{ steps.m14.outcome }}/${{ steps.m14_teardown.outcome }}
+            M15=${{ steps.m15.outcome }}/${{ steps.m15_teardown.outcome }}
+            M80=${{ steps.m80.outcome }}/${{ steps.m80_teardown.outcome }}
+        run: .github/scripts/report-bundled-scenarios.sh
 
   m10:
     needs: [prime_dev_image]
@@ -338,9 +337,9 @@ jobs:
           topology: tests/interop/m16-llgr-frr.clab.yml
           script: tests/interop/scripts/test-m16-llgr-frr.sh
 
-  m14:
+  m25_m29_m34_m35_m57:
     needs: [prime_dev_image]
-    name: M14 — Route Reflector (FRR 10.7.1, 3-node iBGP)
+    name: M25/M29/M34/M35/M57 — FRR transport and policy bundle (FRR 10.7.1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -352,15 +351,92 @@ jobs:
       - name: Install exact grpcurl offline
         uses: ./.github/actions/install-grpcurl-artifact
 
+      - name: Ensure jq
+        run: |
+          .github/scripts/apt-install.sh --command jq jq
+
       - name: Build rustbgpd:dev
+        id: dev_image
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Run M14 (deploy + test + destroy with retry)
+      # A failed scenario does not stop the next one; each scenario's teardown
+      # is checked before the next deploys, and the last step names every
+      # scenario that failed.
+      - name: Run M25 (deploy + test + destroy with retry)
+        id: m25
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
-          label: M14
-          topology: tests/interop/m14-rr-frr.clab.yml
-          script: tests/interop/scripts/test-m14-rr-frr.sh
+          label: M25
+          topology: tests/interop/m25-md5-gtsm-frr.clab.yml
+          script: tests/interop/scripts/test-m25-md5-gtsm-frr.sh
+      - name: Verify M25 lab teardown
+        id: m25_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M25' tests/interop/m25-md5-gtsm-frr.clab.yml
+
+      - name: Run M29 (deploy + test + destroy with retry)
+        id: m29
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M29
+          topology: tests/interop/m29-evpn-rr-frr.clab.yml
+          script: tests/interop/scripts/test-m29-evpn-rr-frr.sh
+      - name: Verify M29 lab teardown
+        id: m29_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M29' tests/interop/m29-evpn-rr-frr.clab.yml
+
+      - name: Run M34 (deploy + test + destroy with retry)
+        id: m34
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M34
+          topology: tests/interop/m34-policy-soft-reset-frr.clab.yml
+          script: tests/interop/scripts/test-m34-policy-soft-reset-frr.sh
+      - name: Verify M34 lab teardown
+        id: m34_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M34' tests/interop/m34-policy-soft-reset-frr.clab.yml
+
+      - name: Run M35 (deploy + test + destroy with retry)
+        id: m35
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M35
+          topology: tests/interop/m35-graceful-shutdown-frr.clab.yml
+          script: tests/interop/scripts/test-m35-graceful-shutdown-frr.sh
+      - name: Verify M35 lab teardown
+        id: m35_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M35' tests/interop/m35-graceful-shutdown-frr.clab.yml
+
+      - name: Run M57 (deploy + test + destroy with retry)
+        id: m57
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M57
+          topology: tests/interop/m57-orf-frr.clab.yml
+          script: tests/interop/scripts/test-m57-orf-frr.sh
+      - name: Verify M57 lab teardown
+        id: m57_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M57' tests/interop/m57-orf-frr.clab.yml
+
+      - name: Report bundled scenario results
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: >-
+            M25=${{ steps.m25.outcome }}/${{ steps.m25_teardown.outcome }}
+            M29=${{ steps.m29.outcome }}/${{ steps.m29_teardown.outcome }}
+            M34=${{ steps.m34.outcome }}/${{ steps.m34_teardown.outcome }}
+            M35=${{ steps.m35.outcome }}/${{ steps.m35_teardown.outcome }}
+            M57=${{ steps.m57.outcome }}/${{ steps.m57_teardown.outcome }}
+        run: .github/scripts/report-bundled-scenarios.sh
 
   m17:
     needs: [prime_dev_image]
@@ -1079,65 +1155,6 @@ jobs:
           topology: tests/interop/m86-rr-openbgpd.clab.yml
           script: tests/interop/scripts/test-m86-rr-openbgpd.sh
 
-  m25:
-    needs: [prime_dev_image]
-    name: M25 — TCP MD5 + GTSM (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M25 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M25
-          topology: tests/interop/m25-md5-gtsm-frr.clab.yml
-          script: tests/interop/scripts/test-m25-md5-gtsm-frr.sh
-
-  m29:
-    needs: [prime_dev_image]
-    name: M29 — EVPN cap negotiation (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      # containerlab and grpcurl are installed locally to the runner;
-      # both are cheap (single Go binaries). Pinned versions to keep the
-      # gate reproducible — bumping is a deliberate change.
-      - name: Install containerlab
-        # Version is pinned in the install-containerlab composite (default
-        # input). Bumping is a deliberate change; verify a clean M29 run on the
-        # new version before merging.
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      # Buildx cache cuts the docker build step from ~6 min to ~30 s on
-      # cache hits. The cargo registry / target dir gets reused via the
-      # GitHub Actions cache backend (type=gha).
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M29 (deploy + test + destroy with retry)
-        # The composite always destroys before each attempt, so an
-        # orphan container from a prior failed run cannot leak in.
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M29
-          topology: tests/interop/m29-evpn-rr-frr.clab.yml
-          script: tests/interop/scripts/test-m29-evpn-rr-frr.sh
-
   m30:
     needs: [prime_dev_image]
     name: M30 — EVPN Type 2 reflection (FRR 10.7.1, kernel VXLAN)
@@ -1169,9 +1186,9 @@ jobs:
           topology: tests/interop/m30-evpn-type2-frr.clab.yml
           script: tests/interop/scripts/test-m30-evpn-type2-frr.sh
 
-  m34:
+  m35b_m35c_m41_m45_m64:
     needs: [prime_dev_image]
-    name: M34 — SIGHUP policy soft-reset (FRR 10.7.1)
+    name: M35b/M35c/M41/M45/M64 — FRR shutdown and EVPN bundle (FRR 10.7.1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -1184,140 +1201,91 @@ jobs:
         uses: ./.github/actions/install-grpcurl-artifact
 
       - name: Ensure jq
-        # jq is required for the strict per-prefix counting + session
-        # uptime epoch comparison in test-m34.
         run: |
           .github/scripts/apt-install.sh --command jq jq
 
       - name: Build rustbgpd:dev
+        id: dev_image
         uses: ./.github/actions/build-rustbgpd-dev
 
-      - name: Run M34 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M34
-          topology: tests/interop/m34-policy-soft-reset-frr.clab.yml
-          script: tests/interop/scripts/test-m34-policy-soft-reset-frr.sh
-
-  m35:
-    needs: [prime_dev_image]
-    name: M35 — RFC 8326 Graceful Shutdown (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # jq parses NeighborState.localPref + FRR's `show ip bgp` JSON
-        # for the community-presence assertion.
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M35 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M35
-          topology: tests/interop/m35-graceful-shutdown-frr.clab.yml
-          script: tests/interop/scripts/test-m35-graceful-shutdown-frr.sh
-
-  m35b:
-    needs: [prime_dev_image]
-    name: M35b — RFC 8326 GShut FlowSpec (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # jq parses FRR's `show bgp ipv4 flowspec json` output for
-        # the community-presence assertion.
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
+      # A failed scenario does not stop the next one; each scenario's teardown
+      # is checked before the next deploys, and the last step names every
+      # scenario that failed.
       - name: Run M35b (deploy + test + destroy with retry)
+        id: m35b
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M35b
           topology: tests/interop/m35b-graceful-shutdown-flowspec-frr.clab.yml
           script: tests/interop/scripts/test-m35b-graceful-shutdown-flowspec-frr.sh
-
-  m35c:
-    needs: [prime_dev_image]
-    name: M35c — RFC 8326 GShut EVPN (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # jq pretty-prints EVPN diagnostics and parses grpcurl JSON.
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
+      - name: Verify M35b lab teardown
+        id: m35b_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M35b' tests/interop/m35b-graceful-shutdown-flowspec-frr.clab.yml
 
       - name: Run M35c (deploy + test + destroy with retry)
+        id: m35c
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M35c
           topology: tests/interop/m35c-graceful-shutdown-evpn-frr.clab.yml
           script: tests/interop/scripts/test-m35c-graceful-shutdown-evpn-frr.sh
-
-  m41:
-    needs: [prime_dev_image]
-    name: M41 — RFC 7999 BLACKHOLE (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # jq parses `ListReceivedRoutes` JSON for the per-prefix
-        # community assertions (BLACKHOLE + implicit NO_ADVERTISE
-        # on tagged /32, neither on untagged /32).
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
+      - name: Verify M35c lab teardown
+        id: m35c_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M35c' tests/interop/m35c-graceful-shutdown-evpn-frr.clab.yml
 
       - name: Run M41 (deploy + test + destroy with retry)
+        id: m41
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M41
           topology: tests/interop/m41-blackhole-frr.clab.yml
           script: tests/interop/scripts/test-m41-blackhole-frr.sh
+      - name: Verify M41 lab teardown
+        id: m41_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M41' tests/interop/m41-blackhole-frr.clab.yml
+
+      - name: Run M45 (deploy + test + destroy with retry)
+        id: m45
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M45
+          topology: tests/interop/m45-evpn-type5-injection.clab.yml
+          script: tests/interop/scripts/test-m45-evpn-type5-injection.sh
+      - name: Verify M45 lab teardown
+        id: m45_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M45' tests/interop/m45-evpn-type5-injection.clab.yml
+
+      - name: Run M64 (deploy + test + destroy with retry)
+        id: m64
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M64
+          topology: tests/interop/m64-ipv6-only.clab.yml
+          script: tests/interop/scripts/test-m64-ipv6-only.sh
+      - name: Verify M64 lab teardown
+        id: m64_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M64' tests/interop/m64-ipv6-only.clab.yml
+
+      - name: Report bundled scenario results
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: >-
+            M35b=${{ steps.m35b.outcome }}/${{ steps.m35b_teardown.outcome }}
+            M35c=${{ steps.m35c.outcome }}/${{ steps.m35c_teardown.outcome }}
+            M41=${{ steps.m41.outcome }}/${{ steps.m41_teardown.outcome }}
+            M45=${{ steps.m45.outcome }}/${{ steps.m45_teardown.outcome }}
+            M64=${{ steps.m64.outcome }}/${{ steps.m64_teardown.outcome }}
+        run: .github/scripts/report-bundled-scenarios.sh
 
   m44:
     needs: [prime_dev_image]
@@ -1386,34 +1354,6 @@ jobs:
           topology: tests/interop/m54-gnmi-openconfig.clab.yml
           script: tests/interop/scripts/test-m54-gnmi-openconfig.sh
 
-  m55:
-    needs: [prime_dev_image]
-    name: M55 — ADR-0071 BGP Roles + OTC (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M55 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M55
-          topology: tests/interop/m55-bgp-roles-otc-frr.clab.yml
-          script: tests/interop/scripts/test-m55-bgp-roles-otc-frr.sh
-
   m56:
     needs: [prime_dev_image]
     name: M56 — gNMI Subscribe ON_CHANGE (ADR-0070 deferral resolved)
@@ -1449,60 +1389,6 @@ jobs:
           topology: tests/interop/m56-gnmi-onchange-frr.clab.yml
           script: tests/interop/scripts/test-m56-gnmi-onchange-frr.sh
 
-  m45:
-    needs: [prime_dev_image]
-    name: M45 — EVPN Type 5 injection (gRPC → FRR)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M45 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M45
-          topology: tests/interop/m45-evpn-type5-injection.clab.yml
-          script: tests/interop/scripts/test-m45-evpn-type5-injection.sh
-
-  m57:
-    needs: [prime_dev_image]
-    name: M57 — Outbound Route Filtering (RFC 5291/5292, FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # grpcurl injects routes via InjectionService.AddPath; jq parses FRR's
-        # `show bgp ipv4 unicast json` for the received-prefix-set assertions.
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M57 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M57
-          topology: tests/interop/m57-orf-frr.clab.yml
-          script: tests/interop/scripts/test-m57-orf-frr.sh
-
   m63:
     needs: [prime_dev_image]
     name: M63 — ADR-0078 stalled-RIB hold-timer survival (FRR 10.7.1)
@@ -1533,37 +1419,6 @@ jobs:
           label: M63
           topology: tests/interop/m63-stalled-rib-hold-timer.clab.yml
           script: tests/interop/scripts/test-m63-stalled-rib-hold-timer.sh
-
-  m64:
-    needs: [prime_dev_image]
-    name: M64 — IPv6-only peering via disable_ipv4_unicast (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Ensure jq
-        # jq parses FRR's `show bgp neighbors json` capability output for
-        # the no-IPv4-MP assertion; grpcurl injects the bidirectional
-        # route-exchange prefixes and reads rustbgpd's RIB.
-        run: |
-          .github/scripts/apt-install.sh --command jq jq
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Run M64 (deploy + test + destroy with retry)
-        uses: ./.github/actions/run-interop-test
-        with:
-          label: M64
-          topology: tests/interop/m64-ipv6-only.clab.yml
-          script: tests/interop/scripts/test-m64-ipv6-only.sh
 
   m26_m27_m28_m59_m91:
     needs: [prime_dev_image]
@@ -2244,9 +2099,9 @@ jobs:
           topology: tests/interop/m107-rs-rfc8950-non-enhe.clab.yml
           script: tests/interop/scripts/test-m107-rs-rfc8950-non-enhe.sh
 
-  m114:
+  m55_m114_m115_m116:
     needs: [prime_dev_image]
-    name: M114 — import next-hop self to iBGP + RS client (FRR 10.7.1)
+    name: M55/M114/M115/M116 — FRR roles and capture bundle (FRR 10.7.1)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -2258,95 +2113,114 @@ jobs:
       - name: Install exact grpcurl offline
         uses: ./.github/actions/install-grpcurl-artifact
 
+      - name: Ensure jq
+        run: |
+          .github/scripts/apt-install.sh --command jq jq
+
       - name: Build rustbgpd:dev
+        id: dev_image
         uses: ./.github/actions/build-rustbgpd-dev
 
       - name: Build bmpsink:m114 capture sidecar
-        run: docker build -t bmpsink:m114 -f tests/interop/Dockerfile.bmpsink tests/interop
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: |
+          docker build -t bmpsink:m114 -f tests/interop/Dockerfile.bmpsink tests/interop
+
+      - name: Build bmpsink:m115 capture sidecar
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: |
+          docker build -t bmpsink:m115 -f tests/interop/Dockerfile.bmpsink tests/interop
+
+      - name: Build bmpsink:m116 capture sidecar
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: |
+          docker build -t bmpsink:m116 -f tests/interop/Dockerfile.bmpsink tests/interop
+
+      # A failed scenario does not stop the next one; each scenario's teardown
+      # is checked before the next deploys, and the last step names every
+      # scenario that failed.
+      - name: Run M55 (deploy + test + destroy with retry)
+        id: m55
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M55
+          topology: tests/interop/m55-bgp-roles-otc-frr.clab.yml
+          script: tests/interop/scripts/test-m55-bgp-roles-otc-frr.sh
+      - name: Verify M55 lab teardown
+        id: m55_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M55' tests/interop/m55-bgp-roles-otc-frr.clab.yml
 
       - name: Run M114 (single-attempt wire proof)
+        id: m114
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M114
           topology: tests/interop/m114-import-next-hop-self-frr.clab.yml
           script: tests/interop/scripts/test-m114-import-next-hop-self-frr.sh
           max_attempts: "1"
-
-  m115:
-    needs: [prime_dev_image]
-    name: M115 — conditional advertisement, advertise-if-absent (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Build bmpsink:m115 capture sidecar
-        run: docker build -t bmpsink:m115 -f tests/interop/Dockerfile.bmpsink tests/interop
+      - name: Verify M114 lab teardown
+        id: m114_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M114' tests/interop/m114-import-next-hop-self-frr.clab.yml
 
       - name: Run M115 (single-attempt conditional advertisement proof)
+        id: m115
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M115
           topology: tests/interop/m115-conditional-advertisement-frr.clab.yml
           script: tests/interop/scripts/test-m115-conditional-advertisement-frr.sh
           max_attempts: "1"
-
-  m116:
-    needs: [prime_dev_image]
-    name: M116 — IPv6 routes keep an IPv6 next hop over IPv4 transport (FRR 10.7.1)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-
-      - name: Install containerlab
-        uses: ./.github/actions/install-containerlab
-
-      - name: Install exact grpcurl offline
-        uses: ./.github/actions/install-grpcurl-artifact
-
-      - name: Build rustbgpd:dev
-        uses: ./.github/actions/build-rustbgpd-dev
-
-      - name: Build bmpsink:m116 capture sidecar
-        run: docker build -t bmpsink:m116 -f tests/interop/Dockerfile.bmpsink tests/interop
+      - name: Verify M115 lab teardown
+        id: m115_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M115' tests/interop/m115-conditional-advertisement-frr.clab.yml
 
       - name: Run M116 (single-attempt wire proof)
+        id: m116
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
         uses: ./.github/actions/run-interop-test
         with:
           label: M116
           topology: tests/interop/m116-ipv6-next-hop-family-frr.clab.yml
           script: tests/interop/scripts/test-m116-ipv6-next-hop-family-frr.sh
           max_attempts: "1"
+      - name: Verify M116 lab teardown
+        id: m116_teardown
+        if: ${{ !cancelled() && steps.dev_image.outcome == 'success' }}
+        run: .github/scripts/assert-lab-torn-down.sh 'M116' tests/interop/m116-ipv6-next-hop-family-frr.clab.yml
 
+      - name: Report bundled scenario results
+        if: ${{ !cancelled() }}
+        env:
+          RESULTS: >-
+            M55=${{ steps.m55.outcome }}/${{ steps.m55_teardown.outcome }}
+            M114=${{ steps.m114.outcome }}/${{ steps.m114_teardown.outcome }}
+            M115=${{ steps.m115.outcome }}/${{ steps.m115_teardown.outcome }}
+            M116=${{ steps.m116.outcome }}/${{ steps.m116_teardown.outcome }}
+        run: .github/scripts/report-bundled-scenarios.sh
 
   check:
     name: check
     runs-on: ubuntu-latest
     timeout-minutes: 5
     if: ${{ always() }}
-    needs: [classify_changes, prime_dev_image, m1,
-      m13, m80, m15, m10, m14, m17, m73, m74, m75, m76, m77, m78, m79, m22, m24,
-      m81, m82, m83, m85, m94, m86, m25, m29, m30, m34, m35, m35b, m35c,
-      m41, m44, m54, m55, m56, m45, m57, m63, m64,
-      m26_m27_m28_m59_m91, m92, m84, m99, m100, m101, m102, m103, m104, ars_context_proof, m107, m114, m115, m116, m118, m122, m125]
+    needs: [classify_changes, prime_dev_image, m1_m13_m14_m15_m80, m10, m25_m29_m34_m35_m57, m17, m73, m74,
+      m75, m76, m77, m78, m79, m22, m24, m81, m82, m83, m85, m94, m86, m30, m35b_m35c_m41_m45_m64, m44, m54,
+      m56, m63, m26_m27_m28_m59_m91, m92, m84, m99, m100, m101, m102, m103, m104, ars_context_proof, m107,
+      m55_m114_m115_m116, m118, m122, m125]
     env:
       NEEDS_CONTEXT: ${{ toJSON(needs) }}
       EXPECTED_JOBS: >-
-        classify_changes prime_dev_image
-        m1 m13 m80 m15 m10
-        m14 m17 m73 m74 m75 m76 m77 m78 m79 m22 m24 m81 m82 m83 m85 m94
-        m86 m25 m29 m30 m34 m35 m35b m35c m41 m44 m54 m55 m56 m45 m57
-        m63 m64 m26_m27_m28_m59_m91 m92 m84 m99 m100 m101 m102 m103 m104 ars_context_proof m107 m114 m115 m116 m118 m122 m125
+        classify_changes prime_dev_image m1_m13_m14_m15_m80 m10 m25_m29_m34_m35_m57
+        m17 m73 m74 m75 m76 m77 m78 m79 m22 m24 m81 m82 m83 m85 m94 m86 m30
+        m35b_m35c_m41_m45_m64 m44 m54 m56 m63 m26_m27_m28_m59_m91 m92 m84
+        m99 m100 m101 m102 m103 m104 ars_context_proof m107 m55_m114_m115_m116
+        m118 m122 m125
     steps:
       - name: Aggregate required Interop result
         shell: bash
