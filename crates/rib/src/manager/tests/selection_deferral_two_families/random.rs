@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 
 use super::super::outbound_prefix_limits::limit_config;
-use super::super::update_groups::community_chain;
+use super::super::update_groups::{community_chain, deny_statement};
 use super::*;
 use crate::loc_rib::TEST_PAGE_ROWS;
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
@@ -344,6 +344,8 @@ struct World {
     context: String,
     seen: Seen,
     trace: bool,
+    /// Some policies deny routes.
+    denying: bool,
 }
 
 impl Drop for World {
@@ -365,6 +367,7 @@ struct Seen {
     expired: usize,
     reloads: usize,
     limits: usize,
+    denials: usize,
     tables: usize,
     rows: usize,
     received: usize,
@@ -459,6 +462,10 @@ type Wanted = (u8, Vec<Family>, Option<PolicyChain>);
 
 /// The tables of `clients` in a new manager that never held anything.
 fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
+    fresh(input, shape, clients).1
+}
+
+fn fresh(input: &Input, shape: Shape, clients: &[Wanted]) -> (RibManager, Vec<Table>) {
     let page = TEST_PAGE_ROWS.replace(crate::loc_rib::REGISTRATION_PAGE_SIZE);
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = new_manager(rx, shape);
@@ -495,12 +502,12 @@ fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
         }
     }
     TEST_PAGE_ROWS.set(page);
-    out.into_iter()
-        .map(|mut client| {
-            client.read("reference");
-            client.table()
-        })
-        .collect()
+    let tables = out.into_iter().map(|mut client| {
+        client.read("reference");
+        client.table()
+    });
+    let tables = tables.collect();
+    (manager, tables)
 }
 
 impl World {
@@ -579,6 +586,7 @@ impl World {
             context: format!("seed={seed} {shape:?}"),
             seen: Seen::default(),
             trace: setting("HOLD_TRACE", 0) != 0,
+            denying: false,
         }
     }
 
@@ -1035,6 +1043,13 @@ impl World {
             0 => None,
             tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
         };
+        let policy = policy.map(|chain| {
+            if self.denying {
+                self.deny_some(chain)
+            } else {
+                chain
+            }
+        });
         let mut replacements = Vec::new();
         for client in &mut self.clients {
             if only.is_none_or(|n| n == client.n) {
@@ -1087,6 +1102,20 @@ impl World {
             pending = outcome.pending;
             cost = outcome.cost;
         }
+    }
+
+    /// The best routes, the others or none.
+    fn deny_some(&mut self, chain: PolicyChain) -> PolicyChain {
+        let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+        deny.prefix = None;
+        match self.next(3) {
+            0 => deny.match_local_pref_ge = Some(110),
+            1 => deny.match_local_pref_le = Some(110),
+            _ => return chain,
+        }
+        let mut policies = chain.policies;
+        policies[0].policy.entries.insert(0, deny);
+        PolicyChain::from_named(policies)
     }
 
     async fn limit(&mut self, limits: BTreeMap<u8, [Option<u32>; 2]>) {
@@ -1323,6 +1352,26 @@ impl World {
         }
     }
 
+    /// Each client's record of denied paths is that of a new manager too.
+    async fn compare_denials(mut self) -> usize {
+        self.tx = mpsc::channel(1).0;
+        let manager = self.actor.as_mut().await;
+        let clients: Vec<_> = self
+            .clients
+            .iter()
+            .map(|client| (client.n, client.families.clone(), client.policy.clone()))
+            .collect();
+        let (expected, _) = fresh(&self.input, self.shape, &clients);
+        let mut count = 0;
+        for (n, ..) in clients {
+            let [got, expected] =
+                [&manager, &expected].map(|manager| retained_policy_rejection_keys(manager, id(n)));
+            assert_eq!(got, expected, "{}: denials of client {n}", self.context);
+            count += got.len();
+        }
+        count
+    }
+
     /// The fallbacks this history counted, by job and cause.
     fn fallbacks(&self, into: &mut BTreeMap<String, u64>) {
         for family in self.metrics.registry().gather() {
@@ -1367,7 +1416,19 @@ async fn random_holds_with_little_record_room() {
     run(seeds.chain(LITTLE_ROOM), Some(limit)).await;
 }
 
+/// The same with policies that deny routes. A client can still owe records of
+/// denied paths when a hold starts or ends, and when it moves again.
+#[tokio::test(start_paused = true)]
+async fn random_holds_and_denials_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    run_with(first..first + setting("HOLD_SEEDS", 40), None, true).await;
+}
+
 async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
+    run_with(seeds, record_limit, false).await;
+}
+
+async fn run_with(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, denying: bool) {
     let steps = setting("HOLD_STEPS", 160);
     let work = |name: &str| {
         crate::manager::slice_timing::group_work()
@@ -1379,6 +1440,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         "paged_initial_replays",
         "initial_replay_reconciles",
         "release_fanout",
+        "denial_record_entries",
     ];
     let before = names.map(work);
     let mut causes = BTreeMap::new();
@@ -1387,6 +1449,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
     for seed in seeds {
         count += 1;
         let mut world = World::new(seed, record_limit);
+        world.denying = denying;
         // Some routes arrive before the first hold, some clients inside it.
         world.start().await;
         for _ in 0..steps {
@@ -1407,6 +1470,9 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         all.rows += seen.rows;
         all.received += seen.received;
         all.early += seen.early;
+        if denying {
+            all.denials += world.compare_denials().await;
+        }
     }
     let did: Vec<_> = names
         .iter()
@@ -1414,4 +1480,7 @@ async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>) {
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
+    if denying {
+        assert!(all.denials > 0 && did[3].1 > 0);
+    }
 }

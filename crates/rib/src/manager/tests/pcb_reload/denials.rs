@@ -826,3 +826,82 @@ fn join(exchange: &mut Exchange, n: u8) {
     exchange.manager.handle_update(control);
     exchange.manager.handle_update(up);
 }
+
+/// The next reload, which removes the policy, reaches a client's session
+/// before the RIB. A resync or a refresh in between still sends the table of
+/// the group that the client is in and counts its denials. The pages of the
+/// last reload's records can still be on their way.
+#[test]
+fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
+    const ROUTES: u16 = 512;
+    let run = |removed: bool, drained: bool, refresh: bool| {
+        let deny: fn(u16, u8) -> bool = |_, s| s > 1;
+        let mut exchange = installed(PER_CLIENT_BEST, 3, ROUTES, 2, deny, &community_chain(OLD));
+        let client = exchange.members[2];
+        crate::loc_rib::TEST_PAGE_ROWS.set(64);
+        let start = exchange.manager.next_route_event_id;
+        let policy = denying(NEW, |entry| entry.match_local_pref_ge = Some(DENIED));
+        move_in_pages(&mut exchange, &policy);
+        if drained {
+            while exchange.manager.advance_denial_records() {}
+        }
+        let manager = &mut exchange.manager;
+        assert_eq!(manager.denial_record_pending(client), !drained);
+        manager.initial_member_replays.min_routes = Some(1);
+        if removed {
+            manager.handle_update(RibUpdate::SetPeerSessionExportPolicy {
+                peer: client,
+                session_id: manager.outbound_session_ids[&client],
+                export_policy: None,
+            });
+        }
+        let before = manager.export_policy_counters[&client].snapshot();
+        if refresh {
+            let (reply, mut accepted) = oneshot::channel();
+            manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer: client,
+                reply,
+                done: None,
+            });
+            accepted.try_recv().unwrap().unwrap();
+        } else {
+            assert!(manager.mark_outbound_dirty(client));
+        }
+        manager.resync_dirty_peers_bounded();
+        while manager.is_initial_member_replay(client) {
+            manager.advance_denial_records();
+            manager.wake_initial_member_replay();
+            manager.advance_pending_initial_registration();
+        }
+        while manager.advance_denial_records() {}
+        assert!(manager.dirty_peers.is_empty());
+        let after = manager.export_policy_counters[&client].snapshot();
+        let told = manager.route_event_history.iter().filter(|event| {
+            event.event_id >= start
+                && event.event_type == RouteEventType::PolicyFiltered
+                && event.target_peer == Some(client.addr())
+        });
+        let told = told.count();
+        let denied = records(manager, client);
+        exchange.read();
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+        (
+            after.export_policy_routes_permitted - before.export_policy_routes_permitted,
+            after.export_policy_routes_denied - before.export_policy_routes_denied,
+            denied,
+            told,
+            exchange.wire.swap_remove(2),
+        )
+    };
+    for refresh in [false, true] {
+        let expected = run(false, true, refresh);
+        assert_eq!((expected.0, expected.1, expected.3), (512, 512, 512));
+        assert_eq!((expected.2.len(), expected.4.len()), (512, 512));
+        for (removed, drained) in [(false, false), (true, true), (true, false)] {
+            assert!(
+                run(removed, drained, refresh) == expected,
+                "removed={removed} drained={drained} refresh={refresh}"
+            );
+        }
+    }
+}
