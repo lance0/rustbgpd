@@ -554,7 +554,7 @@ async fn primary_run_budget_ends_on_a_suspension_another_branch_woke() {
     // One actor turn: the wait suspends, another branch (here a query
     // channel) wins, and its handler finishes without touching the run.
     let (query_tx, mut query_rx) = mpsc::channel::<()>(1);
-    let mut actor = Box::pin(super::super::slice_timing::TimedActor::new(
+    let mut actor = std::pin::pin!(super::super::slice_timing::TimedActor::new(
         async move { query_rx.recv().await },
         metrics.rib_actor_slice_recorder(),
         Arc::clone(&suspended),
@@ -1521,7 +1521,7 @@ async fn tied_gr_owners_share_no_full_sweep_or_policy_read_barrier() {
         );
         while out.try_recv().is_ok() {}
         tokio::time::advance(Duration::from_secs(2)).await;
-        let mut actor = Box::pin(manager.run());
+        let mut actor = std::pin::pin!(manager.run());
         let mut cx = Context::from_waker(Waker::noop());
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         let (reply, mut result) = oneshot::channel();

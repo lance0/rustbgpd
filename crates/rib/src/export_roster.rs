@@ -6,7 +6,7 @@
 //! fallback instance. The RIB rebuilds and publishes it whole at its single
 //! publication point, after a completed unit of work and never between the
 //! `CommitMembers` batches of a grouped transition; nothing edits a published
-//! roster. `GetPolicyStats` takes one [`ExportRosterReader::load`](crate::export_roster::ExportRosterReader::load) per request
+//! roster. `GetPolicyStats` takes one `ExportRosterReader::load` per request
 //! and reads the live counters the roster designates without messaging the
 //! RIB manager.
 //!
