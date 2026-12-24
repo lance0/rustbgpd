@@ -240,6 +240,63 @@ fn be_u32(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Any datagram through 32 octets. Check the structural discard rules
+    // of RFC 5880 §6.8.6 against the input, not just the parsed fields.
+    #[kani::proof]
+    fn bfd_decode() {
+        let bytes: [u8; 32] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 32);
+        kani::cover!(len == 0, "empty datagram");
+        if let Ok(packet) = ControlPacket::decode(&bytes[..len]) {
+            let auth = bytes[1] & 4 != 0;
+            kani::cover!(auth, "accepted header with authentication bit");
+            kani::cover!(!auth, "accepted plain packet");
+            assert!(bytes[0] >> 5 == 1 && bytes[1] & 1 == 0);
+            assert!(bytes[2] != 0 && bytes[4..8] != [0; 4]);
+            assert!(usize::from(bytes[3]) <= len);
+            assert!(if auth { bytes[3] >= 26 } else { bytes[3] == 24 });
+            assert!(packet.auth_present == auth && !packet.multipoint);
+            assert!(packet.detect_mult != 0 && packet.my_discriminator != 0);
+        }
+    }
+
+    // Every mandatory packet with canonical diagnostic/state, no auth or
+    // multipoint, and nonzero Detect Mult and My Discriminator round-trips.
+    #[kani::proof]
+    fn bfd_send_roundtrip() {
+        let detect_mult = kani::any();
+        let my_discriminator = kani::any();
+        kani::assume(detect_mult != 0 && my_discriminator != 0);
+        let pkt = ControlPacket {
+            diagnostic: Diagnostic::from_wire(kani::any::<u8>()),
+            state: SessionState::from_wire(kani::any::<u8>()),
+            poll: kani::any(),
+            final_bit: kani::any(),
+            control_plane_independent: kani::any(),
+            auth_present: false,
+            demand: kani::any(),
+            multipoint: false,
+            detect_mult,
+            my_discriminator,
+            your_discriminator: kani::any(),
+            desired_min_tx_interval: kani::any(),
+            required_min_rx_interval: kani::any(),
+            required_min_echo_rx_interval: kani::any(),
+        };
+
+        let encoded = pkt.encode();
+        assert!(encoded.len() == 24);
+        let decoded = ControlPacket::decode(&encoded);
+        kani::cover!(decoded.is_ok(), "emitted packet accepted");
+        assert!(decoded.unwrap() == pkt);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

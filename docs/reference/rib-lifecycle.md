@@ -673,9 +673,15 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   shared set lacks. A joiner that arrives while that set is still in use
   shares it too, unless an earlier member finished with more than one such
   key per 16 in the set: it then starts a new one. The joiners that share
-  a set also share one scan of the Loc-RIB and one log of its pages and of
-  the keys changed behind it, so the table is scanned once however many of
-  them join. A page none of whose keys a joiner holds goes to it as rows
+  a set also share one scan and one log of its pages and of the keys
+  changed behind it, so the table is scanned once however many of them
+  join. The scan reads the group table in prefix order, so neighboring
+  prefixes with equal attributes share UPDATEs. While a joiner has denied
+  routes to record or to clear, each pass then reads the Loc-RIB for the
+  keys that have no row in the group table. If input adds rows ahead of the
+  scan until a pass has read a quarter more than the table held at its
+  start, the pass leaves the table there and reads the rest from the
+  Loc-RIB. A page none of whose keys a joiner holds goes to it as rows
   resolved once for all of them (keys that carry an RFC 7947 control
   community for the route server's ASN are still resolved per joiner). A
   change to a row drops the resolved rows of the pages that hold its key,
@@ -734,6 +740,19 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   can take rows gets the next page. One that stops reading is passed over
   until it reads again. Clients that owe other routes keep their turns.
   A client that waits for its first page cannot fall behind the change log.
+  Raising or removing an outbound prefix limit during the join keeps the
+  table paged. If the limit withheld routes, the scan starts over and skips
+  unchanged paths the client already has. After a raise, the limit still
+  shows as blocking until the scan finishes without withholding routes.
+  Limit and export-policy changes share a budget of eight restarts.
+  If an operator's outbound refresh
+  is already resending pages, it finishes that pass before the scan
+  starts over. The repair does not repeat the refresh. If the pages fill
+  a limit set again during the join, the client stays at that limit without
+  another resend after End-of-RIB. Once the scan has finished, a raise or
+  removal can still require a one-turn replay. For a family sent with
+  Add-Path on an up-to-date session without an outbound route filter, that
+  replay skips unchanged paths whether End-of-RIB is pending or already sent.
   A ROUTE-REFRESH is answered after End-of-RIB. An export-policy change or
   another resync of the client starts the pages over and sends its other
   families at once. An operator's outbound refresh does the same and also sends
@@ -921,14 +940,13 @@ flowchart TD
 ```
 
 The diagram covers unicast, labeled unicast, VPN and EVPN. Global and
-VPN FlowSpec skip the per-receiver key set and start at the row cursor
+VPN FlowSpec, BGP-LS and BGP-LS VPN skip the per-receiver key set and start at the row cursor
 on the first refusal. A cursor family the receiver holds
 privately is recorded as owed and sent later in charged steps. An eligible
 grouped unicast member with a large table is reconciled in pages (group
 member, below). Any other member that misses a shared update, or a receiver
-too far behind, is resynced whole by the resync tick. BGP-LS and
-RT-Constrain have no cursor: they are owed only whole and drain as one family-scoped resync outside the row
-credit (whole-family drain, below).
+too far behind, is resynced whole by the resync tick. Only RT-Constrain
+still drains as one family-scoped resync outside the row credit.
 
 **Shared or private.** What happens depends on whether the receiver holds
 the family in its own Adj-RIB-Out (`owing_family_in_scope` in
@@ -940,7 +958,7 @@ FlowSpec, BGP-LS and RT-Constrain are private for every receiver.
 **Owed keys.** Before a pass stages a private family toward a receiver it
 reads the receiver's row credit and channel (`owing_gate`). When either is
 spent the pass stages nothing: for a cursor family it records which keys
-the receiver is owed, and for BGP-LS and RT-Constrain it owes
+the receiver is owed, and for RT-Constrain it owes
 the whole family. Either way the receiver stays clean, with no resync and
 no group capture. The resync tick drains the set once credit returns,
 staging each key from current state by diff against what the receiver
@@ -981,14 +999,20 @@ separate position lets local changes and withdrawals through without
 skipping held changes at release. Route Refresh sends outstanding
 changes before its own markers.
 
+**BGP-LS.** SAFIs 71 and 72 have separate lists. Each key costs one row.
+A restart selection hold pauses the affected walk. At release the list
+also gets unchanged winners, so a receiver that joined during the hold
+gets a complete table. Route Refresh sends the outstanding changes before
+its own markers. See the [BGP-LS cursor tests](../../crates/rib/src/manager/tests/outbound_owing/bgpls_cursor.rs).
+
 **Operator replay.** `rbgp neighbor PEER replay-out` sends outstanding
 unicast changes before the full tables and terminal End-of-RIBs. The
 RIB checks for readiness probes every 1,024 keys it copies from the
 owed set and the rest of the cursor. Other UPDATEs still wait for the
 replay to finish.
 
-**Whole-family drain.** BGP-LS and RT-Constrain owed whole still
-drain as one family-scoped resync per receiver under an operation latch,
+**Whole-family drain.** RT-Constrain still drains as one
+family-scoped resync per receiver under an operation latch,
 not charged against the credit: one RIB turn that grows with the family's
 table ([known issues](known-issues.md)).
 
@@ -1014,12 +1038,12 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 - An ungrouped receiver is marked dirty in the pass, with no table walk
   (`a_stalled_vpn_receiver_is_evicted_in_the_pass_and_rebuilt_one_a_tick`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
-- A group member evicted from an EVPN, labeled or FlowSpec cursor waits
+- A group member evicted from an EVPN, labeled, BGP-LS or FlowSpec cursor waits
   clean. The resync tick marks it dirty and captures what its group sent it, for one
   such receiver per tick and never in the pass
   (`a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn`
   in [`tests/owed_labeled_cursor.rs`](../../crates/rib/src/manager/tests/owed_labeled_cursor.rs)).
-- Neither is rebuilt inside a selection hold of an EVPN or labeled family
+- Neither is rebuilt inside a selection hold of an EVPN, BGP-LS or labeled family
   it is sent; its resync follows the release. A FlowSpec hold alone does
   not delay recovery: local rules and withdrawals go out during the hold.
   Received rules wait for release, then drain from a fresh inventory.
@@ -1051,9 +1075,17 @@ This covers a withdrawal even before the first page of `refresh-out` or
 a graceful shutdown resend. Until the resend finishes its first pass,
 the RIB also checks whether each retained route still fits the writer's
 message limit. It withdraws a route that the shutdown community makes
-too large. The comparison walks the member's saved keys, including
-positions it no longer holds. No further resync pages start after the
-close flush, even if the writer returns credit.
+too large. After the first pass, it checks only the routes that changed
+since the resend sent them. A resend that restarts begins its first pass
+again. The comparison walks the member's saved keys, including positions
+it no longer holds. No further resync pages start after the close flush,
+even if the writer returns credit. A route change that arrives while the
+sessions drain goes straight to the member's writer, as it does for a
+member without a resend. If that writer is full, the RIB repeats the
+comparison once it has room and sends the withdrawals it missed; a
+missed announcement is not sent again
+(`close_withdraws_a_route_the_stopped_resend_can_no_longer_send` in
+[`grouped_resync/clean_force.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync/clean_force.rs)).
 
 The RIB batches message-size checks but still walks each receiver's
 saved keys in one turn. With 400,000 IPv4 routes per receiver and 64
@@ -1066,7 +1098,7 @@ to eight completions at once, but a timeout leaves the resend running.
 The work in this turn grows with the sum of the sent tables checked,
 not the number of rules in the Loc-RIB. There is no row limit for
 FlowSpec. The 4,096-row limit below counts live routes, not hash buckets:
-after a large table shrinks, walking a nonempty labeled, VPN, EVPN or
+after a large table shrinks, walking a nonempty labeled, VPN, EVPN, BGP-LS or
 FlowSpec table can still visit empty buckets. The comparison stops when
 the channel is closed or full, and a refused family is not tried again.
 These withdrawals are not sent, and the receiver drops the
@@ -1083,14 +1115,14 @@ graceful restart:
   as owed keys.
   Those tables can require a full resync against shared group state or
   routes still under selection. Shutdown does not run that resync;
-- unicast, labeled unicast, VPN or EVPN, for an evicted receiver that was
-  sent more than 4,096 rows of that table (IPv4 and IPv6 counted together),
+- unicast, labeled unicast, VPN, BGP-LS or EVPN, for an evicted receiver that was
+  sent more than 4,096 rows of that table (both IP versions or both BGP-LS SAFIs together),
   except the owed keys a group member kept when it was evicted;
 - a family's other than FlowSpec, while a selection hold covers that family.
   The withdrawal of a local blackhole route is exempt and still goes out;
 - unicast, for an evicted receiver, while a unicast release is still
   publishing;
-- BGP-LS and RT-Constrain, for a receiver evicted outside a group, or for
+- RT-Constrain, for a receiver evicted outside a group, or for
   one that still has a whole-table update queued or being sent.
 
 Owed rows that cannot drain for a reason other than credit or channel
@@ -1618,8 +1650,8 @@ receipt:
 **Private receivers.** A receiver that holds a released family in its own
 Adj-RIB-Out is owed the family whole instead of being staged in the
 release, so its rows go out from the resync tick: by row cursor for
-unicast, labeled unicast, VPN, EVPN and FlowSpec, and as one operation per
-receiver for BGP-LS and RT-Constrain
+unicast, labeled unicast, VPN, EVPN, BGP-LS and FlowSpec, and as one
+operation per receiver for RT-Constrain
 ([Receiver falls behind](#receiver-falls-behind)). Measured for unicast
 and EVPN: 150 private receivers, 150,000 rows, each receiver carrying one
 family, in the transport harness. The longest unrelated-peer gap was
@@ -1759,13 +1791,42 @@ A larger table is still re-selected in one turn, and counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
 holds the slot (`slot_busy`), when a selection hold is pending or active for
 any family (`selection_release`), and as `ineligible_shape` in these cases:
-the source has routes of another family or in a unicast family that is not
-retained; conditional advertisement or FlowSpec validation is configured; a
-new session registers before the old one has ended; or the restart timer ends
-after the source has returned. The End-of-RIB sweep of routes that were not
-announced again also runs in one turn. Tests:
+the source has routes that are not unicast (or, for EVPN, VPN and labeled
+unicast, has had any), or in a unicast family that is not retained; conditional
+advertisement or FlowSpec validation is configured; a new session registers
+before the old one has ended; or the restart timer ends after the source has
+returned.
+
+**End-of-RIB after a restart.** The source is back and has announced its
+table again. For a source with more than 1,024 physical unicast slots, its
+IPv4 or IPv6 unicast End-of-RIB runs in the same job. Each page removes the
+routes of that family that are still stale, re-selects and delivers their
+prefixes, and leaves the rows that came back alone: they were selected when
+their UPDATE arrived. If every route came back, there is no page. What the job
+holds is the same as for the restart, with these differences:
+
+- Only the family of the End-of-RIB is held. Best-path lookups of the other
+  unicast family are answered between the pages. An UPDATE that shares a prefix
+  of either family with the source's table still waits.
+- The source is a receiver too, and can be sent another peer's path for a
+  prefix it no longer announces.
+- The family's wait for End-of-RIB, its long-lived deadline, the restart timer
+  and the retention metrics end with the last page. A timer that falls due
+  during the job runs after it and finds nothing left to remove.
+- An UPDATE, a route refresh, a session end or another End-of-RIB from the
+  source waits in queue order.
+
+The End-of-RIB of a larger table still takes one turn, and is counted, for the
+same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
+source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
+VPN and labeled unicast, has had any) or when conditional advertisement or
+FlowSpec validation is configured. The End-of-RIB of any other address family
+always takes one turn, and so does a family that a new session no longer lists.
+
+Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
-[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs) and
+[pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs),
+[End-of-RIB](../../crates/rib/src/manager/tests/restart_entry/pages/end_of_rib.rs) and
 [events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
 
 **The teardown turn.** A `PeerDown` with no surviving session ends any

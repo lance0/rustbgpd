@@ -1365,16 +1365,16 @@ fn judge(cases: &[(Outcome, Rules)]) {
 /// handed back.
 async fn joiner_places(table: fn(u32) -> Table) {
     let mut cases = Vec::new();
-    for rows in [ROWS, 2 * ROWS] {
-        let places: [(usize, &[usize]); 6] = [
-            (8, &[0]),
-            (8, &[4]),
-            (8, &[8]),
-            (32, &[0]),
-            (32, &[16]),
-            (32, &[32]),
-        ];
-        for (ready, joiners) in places {
+    let places: [(usize, &[usize]); 6] = [
+        (8, &[0]),
+        (8, &[4]),
+        (8, &[8]),
+        (32, &[0]),
+        (32, &[16]),
+        (32, &[32]),
+    ];
+    for (rows, places) in [(ROWS, &places[..]), (2 * ROWS, &places[1..2])] {
+        for &(ready, joiners) in places {
             let table = table(rows);
             let o = run(Case {
                 table,

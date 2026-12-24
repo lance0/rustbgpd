@@ -1784,6 +1784,17 @@ impl AdjRibOut {
             .take_while(move |prefix| afi_slot(afi) == Some(unicast_slot(prefix)))
     }
 
+    /// The distinct unicast prefixes strictly after `after`, in
+    /// [`Prefix`] order. The cursor's own prefix may be gone.
+    pub(crate) fn unicast_prefixes_after(
+        &self,
+        after: Option<Prefix>,
+    ) -> impl Iterator<Item = Prefix> {
+        self.prefix_path_ids
+            .iter_after(after)
+            .map(|(prefix, _)| prefix)
+    }
+
     /// Return the number of admitted unicast host keys (`/32` or `/128`) in
     /// one address family, independent of prefix count and path rank. O(1).
     pub(crate) fn unicast_host_key_count(&self, afi: Afi) -> usize {

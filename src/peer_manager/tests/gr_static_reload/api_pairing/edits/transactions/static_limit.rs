@@ -209,6 +209,99 @@ async fn a_failed_abort_keeps_the_stop_until_the_restore_succeeds() {
     daemon.stop();
 }
 
+/// Only the abort's replacement can report this stop: the save has not
+/// finished yet, and the original configuration has no timed restart.
+async fn stop_during_refused_abort(limit: u32, disable: bool, retry: bool) -> PeerInfo {
+    let before = limited(1, "shutdown");
+    let next = with_hold_time(with_timer(limited(limit, "shutdown"), 600), 45);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    let peers = daemon.peers.clone();
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        breach(&peers).await;
+        let info = latched(&peers).await;
+        assert_eq!(info.hold_time, Some(90));
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+        if disable {
+            Daemon::disable(peers).await;
+        }
+        false
+    });
+    let error = Box::pin(with_save(abort, save)).await.unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    let info = daemon.info().await;
+    assert_eq!((info.max_prefixes, info.hold_time), (Some(limit), Some(45)));
+    if retry {
+        Box::pin(daemon.abort("limit")).await.unwrap();
+        let back = daemon.info().await;
+        assert_eq!((back.max_prefixes, back.hold_time), (Some(1), Some(90)));
+        assert_eq!(back.max_prefix_restart_remaining_millis, None);
+        assert_eq!(back.enabled, info.enabled);
+    } else {
+        daemon
+            .controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "limit".into(),
+            })
+            .await
+            .unwrap();
+        let confirmed = daemon.info().await;
+        assert_eq!(confirmed.enabled, info.enabled);
+        assert_eq!(
+            confirmed.max_prefix_restart_remaining_millis.is_some(),
+            info.max_prefix_restart_remaining_millis.is_some()
+        );
+        if info.enabled {
+            assert!(Client::connect(&daemon.peers).await.is_some());
+        }
+    }
+    daemon.stop();
+    info
+}
+
+#[tokio::test]
+async fn refused_abort_restarts_a_neighbor_within_the_trial_limit() {
+    for retry in [false, true] {
+        let info = Box::pin(stop_during_refused_abort(2, false, retry)).await;
+        assert!(info.enabled);
+        assert_eq!(info.admin_down_reason, None);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    }
+}
+
+#[tokio::test]
+async fn refused_abort_arms_the_trial_timer_for_a_new_stop() {
+    for retry in [false, true] {
+        let info = Box::pin(stop_during_refused_abort(1, false, retry)).await;
+        assert!(!info.enabled);
+        assert_eq!(
+            info.admin_down_reason,
+            Some(AdminDownReason::MaxPrefixLatched)
+        );
+        assert!(matches!(
+            info.max_prefix_restart_remaining_millis,
+            Some(1..=600_000)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn refused_abort_respects_a_disable_after_the_stop() {
+    for limit in [1, 2] {
+        let info = Box::pin(stop_during_refused_abort(limit, true, false)).await;
+        assert!(!info.enabled);
+        assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    }
+}
+
 #[tokio::test]
 async fn confirming_the_tighter_limit_keeps_the_stop() {
     let daemon = Box::pin(trial()).await;
@@ -339,6 +432,162 @@ fn with_timer(mut config: Config, seconds: u32) -> Config {
 fn with_hold_time(mut config: Config, seconds: u16) -> Config {
     config.neighbors[0].hold_time = Some(seconds);
     config
+}
+
+/// The count fits the restored limit, so a successful abort would request
+/// its own restart if the stop were still there. A failed one must not put
+/// back the disabled state it captured before the timer fired.
+async fn restart_during_abort(publish: bool) {
+    let before = with_timer(limited(2, "shutdown"), 40);
+    let next = with_timer(limited(1, "shutdown"), 40);
+    let (f, _socket) = Box::pin(client(&before)).await;
+    let mut daemon = run(f);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    Box::pin(breach(&daemon.peers)).await;
+    let mut events = subscribe_session_events(&daemon.peers).await;
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        let event =
+            wait_for_session_event(&mut events, SessionLifecycleEventType::PeerEnabled).await;
+        assert_eq!(event.peer, SOURCE);
+        tokio::time::resume();
+        publish
+    });
+    let result = with_save(abort, save).await;
+    if publish {
+        assert!(!result.unwrap().human_text.contains("restart requested"));
+        while let Ok(event) = events.try_recv() {
+            if let SessionEvent::Lifecycle(event) = event.as_ref() {
+                assert_ne!(event.event_type, SessionLifecycleEventType::PeerEnabled);
+            }
+        }
+    } else {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("refused by the test"), "{error}");
+    }
+    let info = daemon.info().await;
+    assert_eq!(info.max_prefixes, Some(if publish { 2 } else { 1 }));
+    assert!(info.enabled, "{:?}", info.admin_down_reason);
+    assert_eq!(info.max_prefix_restart_remaining_millis, None);
+    daemon.stop();
+}
+
+#[tokio::test]
+async fn a_trial_stop_restarts_once_during_abort() {
+    Box::pin(restart_during_abort(true)).await;
+    Box::pin(restart_during_abort(false)).await;
+}
+
+/// Abort the trial. `before_publish` runs while the restore waits for its save.
+async fn abort_while<F: Future<Output = bool>>(
+    daemon: &mut Daemon,
+    before_publish: F,
+) -> Result<proto::AbortConfigTransactionResponse, ConfigTransactionApplyError> {
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    with_save(abort, persist(&mut daemon.persist, before_publish)).await
+}
+
+/// The timer fires while the restore is being saved. An operator disable or a
+/// stop by the restored limit after that wins, whether the save succeeds or not.
+#[tokio::test]
+async fn a_stop_after_the_timer_fires_during_abort_wins() {
+    let mut rows = Vec::new();
+    for publish in [true, false] {
+        for operator in [true, false] {
+            let before = with_timer(limited(2, "shutdown"), 40);
+            let next = with_timer(limited(1, "shutdown"), 40);
+            let (f, _socket) = Box::pin(client(&before)).await;
+            let mut daemon = run(f);
+            daemon.apply(&next, "limit", async { true }).await.unwrap();
+            Box::pin(breach(&daemon.peers)).await;
+            let mut events = subscribe_session_events(&daemon.peers).await;
+            let peers = daemon.peers.clone();
+            let result = Box::pin(abort_while(&mut daemon, async {
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(41)).await;
+                wait_for_session_event(&mut events, SessionLifecycleEventType::PeerEnabled).await;
+                tokio::time::resume();
+                if operator {
+                    Daemon::disable(peers.clone()).await;
+                } else {
+                    let mut new = Client::connect(&peers).await.expect("restarted");
+                    for octet in [1, 2, 3] {
+                        assert!(new.send(&peer_update([10, octet, 0, 0], None)).await);
+                    }
+                    assert_eq!(latched(&peers).await.max_prefixes, Some(2));
+                }
+                publish
+            }))
+            .await;
+            assert_eq!(result.is_ok(), publish, "{result:?}");
+            let info = daemon.info().await;
+            assert_eq!(info.max_prefixes, Some(if publish { 2 } else { 1 }));
+            let armed = info.max_prefix_restart_remaining_millis.is_some();
+            rows.push((publish, operator, info.enabled, armed));
+            daemon.stop();
+        }
+    }
+    // Only the second stop has a countdown.
+    assert!(
+        rows.iter()
+            .all(|&(_, operator, enabled, armed)| !enabled && armed != operator),
+        "{rows:?}"
+    );
+}
+
+/// The abort restores `admin_down`. The countdown of a stop during the trial
+/// must not start the neighbor while the restore is being saved.
+#[tokio::test]
+async fn a_restored_admin_down_holds_while_the_abort_is_saved() {
+    for publish in [true, false] {
+        let up = with_timer(limited(1, "shutdown"), 40);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        let mut before = up.clone();
+        before.neighbors[0].admin_down = Some(true);
+        daemon.commit(&before).await;
+        let next = with_hold_time(up, 45);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        Box::pin(breach(&daemon.peers)).await;
+        let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+        assert!(armed.is_some());
+        let peers = daemon.peers.clone();
+        let mut started = false;
+        let result = Box::pin(abort_while(&mut daemon, async {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(41)).await;
+            // Each answer gives the manager a turn to run a due timer.
+            for _ in 0..50 {
+                let (reply, info) = oneshot::channel();
+                let peer = key(SOURCE);
+                let command = PeerManagerCommand::GetPeerState { peer, reply };
+                peers.send(command).await.unwrap();
+                started |= info.await.unwrap().unwrap().enabled;
+                tokio::task::yield_now().await;
+            }
+            tokio::time::resume();
+            publish
+        }))
+        .await;
+        assert_eq!(result.is_ok(), publish, "{result:?}");
+        assert!(!started, "{publish}");
+        if publish {
+            assert!(!daemon.info().await.enabled);
+        }
+        daemon.stop();
+    }
 }
 
 /// The restore requests no restart, but the stop follows the restored timer.
@@ -609,5 +858,457 @@ async fn a_refused_change_leaves_no_countdown_of_its_own_interval() {
             );
             daemon.stop();
         }
+    }
+}
+
+/// A change of `admin_down` is undone. An operator's disable stays, whether it
+/// came before the change or during it. The abort and the timeout restore the
+/// configuration, so a restored `admin_down` also ends an operator's enable; a
+/// refused save restores the state the neighbor had. The change itself enables
+/// a disabled neighbor when it clears the key. The neighbor can inherit it from
+/// its peer group.
+#[tokio::test]
+async fn an_undone_admin_down_change_keeps_an_operator_disable() {
+    let mut wrong = Vec::new();
+    for (key_before, before, during) in [
+        (false, None, None),
+        (false, None, Some(false)),
+        (false, None, Some(true)),
+        (false, Some(false), None),
+        (false, Some(false), Some(false)),
+        (false, Some(false), Some(true)),
+        (true, None, None),
+        (true, None, Some(false)),
+        (true, None, Some(true)),
+        (true, Some(true), None),
+    ] {
+        for end in [
+            "abort",
+            "group abort",
+            "second abort",
+            "timeout",
+            "refused save",
+        ] {
+            // Each timeout takes a second.
+            if end == "timeout" && during != Some(false) {
+                continue;
+            }
+            let group = end == "group abort";
+            let up = if group { group_config } else { static_config }(90);
+            let mut down = up.clone();
+            if group {
+                down.peer_groups.get_mut("edge").unwrap().admin_down = Some(true);
+            } else {
+                down.neighbors[0].admin_down = Some(true);
+            }
+            let (f, _socket) = Box::pin(client(&up)).await;
+            let mut daemon = run(f);
+            let next = if key_before {
+                daemon.commit(&down).await;
+                &up
+            } else {
+                &down
+            };
+            let peers = daemon.peers.clone();
+            let operator = |enabled: Option<bool>| {
+                let peers = peers.clone();
+                async move {
+                    match enabled {
+                        Some(true) => Daemon::enable(peers).await,
+                        Some(false) => Daemon::disable(peers).await,
+                        None => {}
+                    }
+                }
+            };
+            operator(before).await;
+            if end == "refused save" {
+                let refused = daemon
+                    .apply(next, "", async {
+                        operator(during).await;
+                        false
+                    })
+                    .await;
+                assert!(refused.is_err());
+            } else {
+                let seconds = if end == "timeout" { 1 } else { 60 };
+                let applied = daemon.apply_for(next, "trial", seconds, async { true });
+                applied.await.unwrap();
+                assert_eq!(daemon.info().await.enabled, key_before);
+                operator(during).await;
+                if end == "second abort" {
+                    // The first one fails, and the trial goes on.
+                    let info = daemon.info().await;
+                    let request = proto::AbortConfigTransactionRequest {
+                        confirm_id: "trial".into(),
+                    };
+                    let abort = daemon.controller.clone().abort(request);
+                    let save = persist(&mut daemon.persist, async { false });
+                    Box::pin(with_save(abort, save)).await.unwrap_err();
+                    assert_eq!(daemon.info().await.enabled, info.enabled);
+                }
+                if end == "timeout" {
+                    Box::pin(expire(&mut daemon)).await;
+                } else {
+                    Box::pin(daemon.abort("trial")).await.unwrap();
+                }
+            }
+            let expected = if key_before && end != "refused save" {
+                false
+            } else {
+                during.or(before).unwrap_or(!key_before)
+            };
+            let info = daemon.info().await;
+            if info.enabled != expected {
+                wrong.push((key_before, before, during, end, info.admin_down_reason));
+            }
+            daemon.stop();
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An operator enabled a neighbor over its `admin_down`, and its own limit
+/// stops it while a trial of another neighbor's settings runs. Undoing that
+/// trial leaves its countdown alone, which then starts it.
+#[tokio::test]
+async fn an_undone_edit_of_another_neighbor_leaves_the_countdown_alone() {
+    let up = with_timer(limited(1, "shutdown"), 40);
+    let mut before = up.clone();
+    before.neighbors[0].admin_down = Some(true);
+    let mut other = before.neighbors[0].clone();
+    other.address = "127.0.0.250".into();
+    let mut next = before.clone();
+    before.neighbors.push(other.clone());
+    other.hold_time = Some(45);
+    next.neighbors.push(other);
+    for end in ["abort", "timeout"] {
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        daemon.commit(&before).await;
+        Daemon::enable(daemon.peers.clone()).await;
+        let seconds = if end == "timeout" { 2 } else { 60 };
+        let applied = daemon.apply_for(&next, "trial", seconds, async { true });
+        applied.await.unwrap();
+        breach(&daemon.peers).await;
+        let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+        if end == "timeout" {
+            Box::pin(expire(&mut daemon)).await;
+        } else {
+            Box::pin(daemon.abort("trial")).await.unwrap();
+        }
+        let info = daemon.info().await;
+        assert!(!info.enabled, "{end}");
+        let left = info.max_prefix_restart_remaining_millis;
+        assert!(left.is_some() && left <= armed, "{end}: {left:?} {armed:?}");
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(41)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !daemon.info().await.enabled {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the countdown starts the neighbor");
+        daemon.stop();
+    }
+}
+
+/// An operator enabled a neighbor over its `admin_down`. Its limit stops it
+/// during a trial of other settings, and its session does not take the stop, so
+/// another task replaces that session. The undo still leaves the countdown
+/// alone: it does not touch this neighbor.
+#[tokio::test]
+async fn an_untouched_countdown_survives_a_replaced_session() {
+    use crate::peer_manager::TransactionConfigScope::{Full, FullRestore};
+    use rustbgpd_api::peer_types::ConfiguredOwnerPublicationOperation as Publication;
+    let config = with_timer(limited(1, "shutdown"), 40);
+    for replaced in [false, true] {
+        let (mut f, _socket) = Box::pin(client(&config)).await;
+        let mgr = &mut f.mgr;
+        let peer = key(SOURCE);
+        let trial = mgr
+            .configured_owner_publication(Publication::Begin)
+            .await
+            .unwrap();
+        mgr.stage_transaction_config(config.clone(), Full)
+            .await
+            .unwrap();
+        mgr.finish_snapshot_stage();
+        // A session that began during the trial.
+        mgr.replace_unstoppable_primary(&peer, true).await;
+        let managed = mgr.peers.get_mut(&peer).unwrap();
+        managed.admin_down = Some(String::default());
+        managed.enabled = false;
+        let session = mgr.peers[&peer].session_id();
+        let error = "stopped".to_owned();
+        assert!(mgr.install_max_prefix_latch(peer.clone(), session, error, Some(40)));
+        if replaced {
+            mgr.replace_unstoppable_primary(&peer, true).await;
+        }
+        assert!(mgr.max_prefix_latches[&peer].deadline.is_some());
+        mgr.stage_transaction_config(config.clone(), FullRestore)
+            .await
+            .unwrap();
+        mgr.finish_snapshot_stage();
+        let _ = Box::pin(mgr.finish_limit_trial(trial, true)).await;
+        assert!(
+            mgr.max_prefix_latches[&peer].deadline.is_some(),
+            "{replaced}"
+        );
+    }
+}
+
+/// Whether the neighbor was `admin_down` before the first, confirmed
+/// transaction makes no difference to a stop that came after it.
+#[tokio::test]
+async fn a_stop_after_cleared_admin_down_keeps_its_timer() {
+    let mut armed = Vec::new();
+    for was_down in [false, true] {
+        let up = with_timer(limited(1, "shutdown"), 600);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        if was_down {
+            let mut before = up.clone();
+            before.neighbors[0].admin_down = Some(true);
+            daemon.commit(&before).await;
+        }
+        let first = with_hold_time(up.clone(), 45);
+        daemon.apply(&first, "trial", async { true }).await.unwrap();
+        Box::pin(breach(&daemon.peers)).await;
+        daemon
+            .controller
+            .clone()
+            .confirm(proto::ConfirmConfigTransactionRequest {
+                confirm_id: "trial".into(),
+            })
+            .await
+            .unwrap();
+        let running = daemon.info().await.max_prefix_restart_remaining_millis;
+        let second = with_hold_time(up.clone(), 30);
+        daemon
+            .apply(&second, "limit", async { true })
+            .await
+            .unwrap();
+        let after = Box::pin(abort_keeps_the_stop(&mut daemon)).await;
+        armed.push((was_down, running.is_some(), after.is_some()));
+        daemon.stop();
+    }
+    assert_eq!(armed, [(false, true, true), (true, true, true)]);
+}
+
+/// Queue the stop just as compensation begins, before the old session
+/// retires. The already-handled ordering has a real wire breach above.
+#[tokio::test]
+async fn refused_abort_settles_a_stop_queued_at_replacement() {
+    let before = limited(1, "shutdown");
+    let (mut f, _socket) = Box::pin(client(&before)).await;
+    let armed = Arc::new(AtomicBool::new(false));
+    let inject = armed.clone();
+    f.mgr.test_command_hook = Some(Arc::new(move |mgr, command| {
+        if matches!(command, PeerManagerCommand::ReconfigurePeer { .. })
+            && inject.swap(false, Ordering::SeqCst)
+        {
+            let session_id = mgr.peers[&key(SOURCE)].session_id();
+            mgr.session_notify_tx
+                .send(SessionNotification::MaxPrefixExceeded {
+                    session_id,
+                    role: rustbgpd_transport::SessionRole::Primary,
+                    peer_addr: SOURCE,
+                    count: 2,
+                    bound: 1,
+                    family: None,
+                    received: false,
+                    path_limit: false,
+                })
+                .unwrap();
+        }
+    }));
+    let mut daemon = run(f);
+    let next = with_hold_time(limited(5, "shutdown"), 45);
+    daemon.apply(&next, "limit", async { true }).await.unwrap();
+    let abort = daemon
+        .controller
+        .clone()
+        .abort(proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        });
+    let save = persist(&mut daemon.persist, async {
+        armed.store(true, Ordering::SeqCst);
+        false
+    });
+    let error = Box::pin(with_save(abort, save)).await.unwrap_err();
+    assert!(error.to_string().contains("refused by the test"), "{error}");
+    assert!(!armed.load(Ordering::SeqCst));
+    let info = daemon.info().await;
+    assert_eq!((info.max_prefixes, info.enabled), (Some(5), true));
+    assert!(Client::connect(&daemon.peers).await.is_some());
+    daemon.stop();
+}
+
+/// The failed abort settled a stop. The next breach of the trial limit
+/// must still get the restart that a successful abort owes it.
+#[tokio::test]
+async fn a_trial_stop_after_a_settled_one_restarts_on_abort() {
+    let mut ends = Vec::new();
+    for settled in [false, true] {
+        let mut before = static_config(90);
+        before.neighbors[0].max_prefixes_ipv4_unicast = Some(1);
+        before.neighbors[0].max_prefix_action = Some("shutdown".into());
+        let next = with_hold_time(limited(2, "shutdown"), 45);
+        let (f, _socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        let peers = daemon.peers.clone();
+        let request = proto::AbortConfigTransactionRequest {
+            confirm_id: "limit".into(),
+        };
+        let abort = daemon.controller.clone().abort(request);
+        let send = async |octets: &[u8]| {
+            let mut new = Client::connect(&peers).await.expect("a new connection");
+            for octet in octets {
+                assert!(new.send(&peer_update([10, *octet, 0, 0], None)).await);
+            }
+            latched(&peers).await;
+        };
+        let save = persist(&mut daemon.persist, async {
+            if settled {
+                send(&[1, 2]).await;
+            }
+            false
+        });
+        Box::pin(with_save(abort, save)).await.unwrap_err();
+        assert!(daemon.info().await.enabled);
+        send(&[1, 2, 3]).await;
+        Box::pin(daemon.abort("limit")).await.unwrap();
+        ends.push((settled, daemon.info().await.enabled));
+        daemon.stop();
+    }
+    assert_eq!(
+        ends,
+        [(false, true), (true, true)],
+        "(settled before, enabled after)"
+    );
+}
+
+fn down(mut config: Config) -> Config {
+    config.neighbors[0].admin_down = Some(true);
+    config
+}
+
+/// The save of the abort is refused. A stop before the abort keeps the trial's
+/// countdown, also when the abort had canceled it to restore another interval,
+/// or when an operator had enabled the neighbor over the trial's `admin_down`.
+#[tokio::test]
+async fn a_failed_abort_returns_the_countdown_of_an_earlier_stop() {
+    let before = with_timer(limited(2, "shutdown"), 600);
+    let trial = with_timer(limited(1, "shutdown"), 60);
+    for next in [trial.clone(), down(trial)] {
+        let (f, _socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        if next.neighbors[0].admin_down.is_some() {
+            Daemon::enable(daemon.peers.clone()).await;
+        }
+        Box::pin(breach(&daemon.peers)).await;
+        let armed = daemon.info().await.max_prefix_restart_remaining_millis;
+        for _ in 0..2 {
+            let refused = Box::pin(abort_while(&mut daemon, async { false })).await;
+            assert!(refused.is_err());
+            let info = daemon.info().await;
+            assert!(!info.enabled);
+            let left = info.max_prefix_restart_remaining_millis;
+            assert!(left.is_some() && left <= armed, "{left:?} {armed:?}");
+        }
+        daemon.stop();
+    }
+}
+
+/// The trial set `admin_down`, so the neighbor runs only while an abort is
+/// being saved. That save is refused. An operator's enable during it stays. A
+/// stop during it has no countdown until another abort restores the interval.
+#[tokio::test]
+async fn a_failed_abort_returns_admin_down() {
+    for event in ["none", "enable", "stop"] {
+        let before = with_timer(limited(1, "shutdown"), 600);
+        let (f, _socket) = Box::pin(client(&before)).await;
+        let mut daemon = run(f);
+        let next = down(before.clone());
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        assert!(!daemon.info().await.enabled);
+        let peers = daemon.peers.clone();
+        let refused = Box::pin(abort_while(&mut daemon, async {
+            match event {
+                "enable" => Daemon::enable(peers).await,
+                "stop" => breach(&peers).await,
+                _ => {}
+            }
+            false
+        }))
+        .await;
+        assert!(refused.is_err());
+        let info = daemon.info().await;
+        assert_eq!(info.enabled, event == "enable", "{event}");
+        assert_eq!(info.max_prefix_restart_remaining_millis, None, "{event}");
+        Box::pin(daemon.abort("limit")).await.unwrap();
+        let info = daemon.info().await;
+        assert_eq!(info.enabled, event != "stop", "{event}");
+        let armed = info.max_prefix_restart_remaining_millis.is_some();
+        assert_eq!(armed, event == "stop", "{event}");
+        daemon.stop();
+    }
+}
+
+/// The abort has restored `admin_down` and waits for its save. An operator
+/// enables the neighbor over it, and its limit stops it again: that stop is
+/// not the trial's, so it keeps its countdown.
+#[tokio::test]
+async fn an_enable_over_the_restored_admin_down_stays() {
+    for stop in [false, true] {
+        let up = with_timer(limited(1, "shutdown"), 600);
+        let (f, _socket) = Box::pin(client(&up)).await;
+        let mut daemon = run(f);
+        daemon.commit(&down(up.clone())).await;
+        let next = with_hold_time(up, 45);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        let peers = daemon.peers.clone();
+        let saved = Box::pin(abort_while(&mut daemon, async {
+            Daemon::enable(peers.clone()).await;
+            if stop {
+                breach(&peers).await;
+            }
+            true
+        }))
+        .await;
+        saved.unwrap();
+        let info = daemon.info().await;
+        assert_eq!(info.enabled, !stop);
+        assert_eq!(info.max_prefix_restart_remaining_millis.is_some(), stop);
+        daemon.stop();
+    }
+}
+
+/// The failed abort alone stopped the neighbor, and the trial's limit allows
+/// its routes. It stays stopped if an operator enabled it during the trial, as
+/// after an abort that succeeds.
+#[tokio::test]
+async fn a_failed_abort_leaves_a_stop_after_an_operator_enable() {
+    for enable in [false, true] {
+        let (f, _socket) = Box::pin(client(&limited(1, "shutdown"))).await;
+        let mut daemon = run(f);
+        let next = with_hold_time(limited(2, "shutdown"), 45);
+        daemon.apply(&next, "limit", async { true }).await.unwrap();
+        if enable {
+            Daemon::enable(daemon.peers.clone()).await;
+        }
+        let peers = daemon.peers.clone();
+        let refused = Box::pin(abort_while(&mut daemon, async {
+            breach(&peers).await;
+            false
+        }))
+        .await;
+        assert!(refused.is_err());
+        assert_eq!(daemon.info().await.enabled, !enable);
+        daemon.stop();
     }
 }

@@ -18,6 +18,9 @@ exclude = [
     "tests/path_attribute_registry.rs",
 ]
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
+
 [features]
 # Enables allocation counters in the codec diagnostic binary. The ordinary
 # Criterion benchmark compiles without this feature and has no probe atomics.

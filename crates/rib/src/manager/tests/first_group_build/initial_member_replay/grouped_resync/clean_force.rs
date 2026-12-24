@@ -385,11 +385,12 @@ fn direct_refresh_leaves_proof_room_for_a_join() {
     assert_paced_fallbacks(&m.metrics, &[("grouped_resync", "proof_budget", 1.0)]);
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum CloseAt {
     Before,
     Mid,
     Sweep,
+    Restarted,
 }
 
 fn close_during_force(at: CloseAt) {
@@ -614,4 +615,176 @@ async fn pacing_signal_follows_rewinds_and_ends_with_the_writer_or_manager() {
         }
         assert_eq!(done.try_recv(), Err(TryRecvError::Closed));
     }
+}
+
+/// A neighbor that keeps routes across the restart must not keep one that
+/// left, or that a replacement made too large to send, just before the close
+/// or while sessions still drain after it.
+#[test]
+fn close_withdraws_a_route_the_stopped_resend_can_no_longer_send() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let close = |at: CloseAt, late: bool, too_large: bool, key: Prefix| {
+        let (mut m, _tx, mut rx, _) = settled(12);
+        let peer = receiver(1);
+        let encoder = MockExactExportEncoder::accepting(1);
+        m.peer_export_encoders.insert(peer, encoder.clone());
+        let _done = request(&mut m, peer);
+        let page = matches!(at, CloseAt::Mid).then(|| first_page(&mut m, &mut rx));
+        if matches!(at, CloseAt::Sweep | CloseAt::Restarted) {
+            for _ in 0..128 {
+                if m.initial_member_replay_sweeping(peer) {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                m.wake_initial_member_replay();
+                m.advance_pending_initial_registration();
+            }
+            assert!(m.initial_member_replay_sweeping(peer));
+            while rx.try_recv().is_ok() {}
+        }
+        let change = |m: &mut RibManager| {
+            let update = if too_large {
+                encoder.set_profile(1, [ExactExportKey::Unicast(key, 0)]);
+                test_routes_received(peer_v4(SOURCE), vec![route(key, SOURCE, 125)])
+            } else {
+                let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+                let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                    unreachable!()
+                };
+                withdrawn.push((key, 0));
+                update
+            };
+            m.handle_update(update);
+            drain_route_chunks(m);
+        };
+        if !late {
+            change(&mut m);
+        }
+        if matches!(at, CloseAt::Restarted) {
+            assert!(m.recover_initial_member_replay(peer, PacedFallbackCause::ScanRepairLimit));
+        }
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::BeginClose { reply });
+        ack.try_recv().unwrap();
+        if late {
+            assert!(m.is_initial_member_replay(peer));
+            assert!(rx.is_empty());
+            change(&mut m);
+        }
+        drop(page);
+        let mut gone = Vec::new();
+        for _ in 0..16 {
+            while let Ok(batch) = rx.try_recv() {
+                assert!(batch.announce.is_empty() && batch.end_of_rib.is_empty());
+                gone.extend(batch.unicast_withdrawals().copied());
+            }
+            m.wake_initial_member_replay();
+            m.advance_pending_initial_registration();
+        }
+        gone == [(key, 0)]
+    };
+    let mut kept = Vec::new();
+    for at in [
+        CloseAt::Before,
+        CloseAt::Mid,
+        CloseAt::Sweep,
+        CloseAt::Restarted,
+    ] {
+        for late in [false, true] {
+            for too_large in [false, true] {
+                for key in prefixes(77) {
+                    if !close(at, late, too_large, key) {
+                        kept.push((at, late, too_large, key));
+                    }
+                }
+            }
+        }
+    }
+    assert!(kept.is_empty(), "(at, late, too large, key): {kept:?}");
+}
+
+/// A release of IPv6 routes restarts an IPv4 client's resend once per page.
+/// Pages that follow the close must not use up its restarts: the client would
+/// wait for a resync that never runs and miss each later withdrawal.
+#[test]
+fn a_release_after_the_close_keeps_a_stopped_resend_reachable() {
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 9));
+    let rows = 16 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+    let (m, _tx, _) = fixture(0);
+    let mut m = m.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(30),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![V6],
+        }],
+    });
+    for update in crate::manager::tests::receive_only_waiter(waiter, 1, &[V6]) {
+        m.handle_update(update);
+    }
+    let table = (0..rows).flat_map(prefixes);
+    m.handle_update(test_routes_received(
+        peer_v4(SOURCE),
+        table.map(|prefix| route(prefix, SOURCE, 100)).collect(),
+    ));
+    drain_route_chunks(&mut m);
+    assert!(m.selection_deferred(V6));
+    m.first_group_build_min_routes = usize::MAX;
+    let peer = receiver(1);
+    m.initial_member_replays.min_routes = Some(usize::MAX);
+    let mut rx = join(&mut m, peer, 1, &[V4]);
+    assert!(!m.is_initial_member_replay(peer));
+    while rx.try_recv().is_ok() {}
+    m.initial_member_replays.min_routes = Some(1);
+    let _done = request(&mut m, peer);
+    assert!(m.is_initial_member_replay(peer));
+
+    m.handle_update(RibUpdate::EndOfRib {
+        peer: waiter,
+        session_id: 1,
+        afi: V6.0,
+        safi: V6.1,
+    });
+    let before = work("release_fanout");
+    let restarts = || work("release_fanout") - before;
+    let limit = usize::from(crate::manager::initial_member_replay::MAX_REARMS);
+    for _ in 0..10_000 {
+        if restarts() == limit {
+            break;
+        }
+        while rx.try_recv().is_ok() {}
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        m.advance_unicast_release();
+    }
+    assert!(restarts() == limit && m.unicast_release_runnable());
+    // The resend takes the last restart before the close.
+    m.advance_pending_initial_registration();
+    let (reply, mut ack) = oneshot::channel();
+    m.handle_update(RibUpdate::BeginClose { reply });
+    ack.try_recv().unwrap();
+    for _ in 0..10_000 {
+        if !m.unicast_release_runnable() {
+            break;
+        }
+        m.advance_unicast_release();
+    }
+    assert!(!m.unicast_release_runnable());
+    while rx.try_recv().is_ok() {}
+    let key = prefixes(77)[0];
+    let mut update = test_routes_received(peer_v4(SOURCE), vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((key, 0));
+    m.handle_update(update);
+    drain_route_chunks(&mut m);
+    let gone: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .flat_map(|batch| batch.unicast_withdrawals().copied().collect::<Vec<_>>())
+        .collect();
+    assert_eq!(gone, [(key, 0)]);
 }

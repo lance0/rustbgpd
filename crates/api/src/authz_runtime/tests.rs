@@ -27,6 +27,8 @@ use crate::authz::{AuthTier, LOCAL_OPERATOR_PRINCIPAL, PrincipalRole, ResolvedPr
 use crate::connect_info::{RustbgpdTcpConnectInfo, RustbgpdTcpStream};
 use crate::test_support::metrics_text as gather_text;
 
+mod rpc_metrics;
+
 #[derive(Clone)]
 struct EchoService;
 
@@ -590,6 +592,74 @@ async fn sensitive_read_listener_denies_every_mutating_and_operator_only_method(
         .map(|line| line.rsplit(' ').next().unwrap().parse::<u64>().unwrap())
         .sum();
     assert_eq!(listener_denied, u64::try_from(denied).unwrap());
+}
+
+/// Until the configured neighbors are registered, every change to the saved
+/// configuration or to a neighbor is refused. The list of calls that stay open
+/// is written out, so a new mutating method has to be placed on one side.
+#[tokio::test]
+async fn changes_wait_for_the_configured_neighbors() {
+    const OPEN: [&str; 22] = [
+        "/rustbgpd.v1.ConfigService/DiffRuntimeConfig",
+        "/rustbgpd.v1.ConfigService/PlanConfigTransaction",
+        "/rustbgpd.v1.ConfigService/StreamPlanConfigTransaction",
+        "/rustbgpd.v1.ControlService/Shutdown",
+        "/rustbgpd.v1.ControlService/TriggerMrtDump",
+        "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime",
+        "/rustbgpd.v1.EvpnService/ClearDuplicateMacQuarantine",
+        "/rustbgpd.v1.EvpnService/SetEthernetSegmentDrain",
+        "/rustbgpd.v1.InjectionService/AddEvpnRoute",
+        "/rustbgpd.v1.InjectionService/AddFlowSpec",
+        "/rustbgpd.v1.InjectionService/AddGuardedFlowSpec",
+        "/rustbgpd.v1.InjectionService/AddLeasedFlowSpec",
+        "/rustbgpd.v1.InjectionService/AddLeasedPath",
+        "/rustbgpd.v1.InjectionService/AddPath",
+        "/rustbgpd.v1.InjectionService/DeleteEvpnRoute",
+        "/rustbgpd.v1.InjectionService/DeleteFlowSpec",
+        "/rustbgpd.v1.InjectionService/DeleteGuardedFlowSpec",
+        "/rustbgpd.v1.InjectionService/DeletePath",
+        "/rustbgpd.v1.InjectionService/IssueMutationWindow",
+        "/rustbgpd.v1.InjectionService/MarkReplayComplete",
+        "/rustbgpd.v1.InjectionService/RenewGuardedLease",
+        "/rustbgpd.v1.InjectionService/RenewLease",
+    ];
+
+    let context = tier_test_context(
+        "tcp://127.0.0.1:50051",
+        AuthTier::OperatorOnly,
+        GrpcAuthnKind::BearerToken,
+        "bearer-token",
+        PrincipalRole::Operator,
+    );
+    let gate = crate::health_probe::DaemonGate::new();
+    gate.arm_initial_roster();
+    let mut service = GrpcAuthzLayer::new(context, BgpMetrics::new())
+        .with_startup_gate(gate.clone())
+        .layer(EchoService);
+    let mut call = async |path: &str| {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = service.call(request).await.unwrap();
+        tonic::Status::from_header_map(response.headers()).map(|status| status.code())
+    };
+
+    let mut open = Vec::new();
+    for method in crate::authz::METHODS {
+        match call(method.path).await {
+            None if method.tier >= AuthTier::Mutating => open.push(method.path),
+            None => {}
+            Some(code) => {
+                assert_eq!(code, tonic::Code::Unavailable, "{}", method.path);
+                assert!(method.tier >= AuthTier::Mutating, "{}", method.path);
+            }
+        }
+    }
+    open.sort_unstable();
+    assert_eq!(open, OPEN);
+
+    gate.complete_initial_roster();
+    for method in crate::authz::METHODS {
+        assert_eq!(call(method.path).await, None, "{}", method.path);
+    }
 }
 
 #[tokio::test]
@@ -1477,7 +1547,23 @@ async fn liveness_rpc_authenticates_and_respects_read_listener_cap() {
         client.get_health(request).await.unwrap_err().code(),
         tonic::Code::PermissionDenied
     );
+    let liveness = "/rustbgpd.v1.ControlService/CheckLiveness";
+    rpc_metrics::assert_gauge(&metrics, liveness, 0);
+    rpc_metrics::assert_count(&metrics, liveness, "response", 1);
     let text = gather_text(&metrics);
+    // Neither the missing token nor the over-tier request entered dispatch.
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("bgp_grpc_requests_in_flight{"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.starts_with("bgp_grpc_request_duration_seconds_count{"))
+            .count(),
+        1
+    );
     for (tier, result) in [
         ("read", "handler_ok"),
         ("read", "authn_failed"),

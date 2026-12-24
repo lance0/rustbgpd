@@ -15,6 +15,9 @@ of them between any two pages.
 One page holds one route. The model compares the neighbor's current routes,
 the kept routes and the accepted routes, each with the policy that made it.
 
+No RFC defines this. The rules are the documented behavior of
+[`retain_pre_policy`](../../docs/reference/configuration.md#keep-pre-policy-routes-retain_pre_policy).
+
 ## Shapes
 
 | Shape | What it varies |
@@ -33,7 +36,7 @@ the kept routes and the accepted routes, each with the policy that made it.
 | `stop-edit-marked` | An edit of the limit alone while the peer has yet to answer a policy change |
 | `stop-marked`, `stop-plain`, `stop-restart`, `stop-set` | `"shutdown"` when the peer has to send some of the routes again |
 | `stop-paths`, `stop-paths-marked` | `"shutdown"` with a limit on paths. In the second one the peer answers a policy change |
-| `stop-switch` | `"block"` becomes `"shutdown"` with the policy |
+| `stop-switch`, `stop-switch-paths` | `"block"` becomes `"shutdown"` with the policy. The second one has a limit on paths, and an open refresh |
 | `stop-validation` | `"shutdown"` with only `local_revalidation`. The data may change again before the session is told of the first change |
 | `stop-dataset`, `stop-dataset-paths` | `"shutdown"` when a dataset changes as well as the data, and the peer has to send the routes again. The second one has a limit on paths |
 | `stop-reads` | `"shutdown"` when only the second policy reads the validation data |
@@ -75,7 +78,9 @@ A limit with `"shutdown"`:
 - `FairStop`: no session stops while its accepted count is within the limit.
   Nor does one whose kept paths all have room under the limit on paths.
 - `NoOrderStop`: no session stops if all that the policy and data accept fits.
-  This has three exceptions. The deadline passed before the replay was done.
+  This has three exceptions. The deadline passed before the replay was done. For
+  a kept path over the limit on paths that is no reason: only the end of the
+  replay counts.
   The store lacks routes that a change of data needs. Or the accepted routes fit
   only without those that wait for the peer to send them again. A route that
   only validation data refuse, which the session has yet to be told of, is not
@@ -140,6 +145,8 @@ limits were being built, and expects each to fail:
 | `extra-awaited` | Accepted routes that a replay refused during a refresh went over the bound on rejected routes |
 | `capped-left` | A path over the path limit was not evaluated with a new policy that the peer answers |
 | `capped-data` | The same for a new dataset |
+| `capped-switch` | The same for a policy that brought `"shutdown"`, as nothing held the limits yet |
+| `deadline-paths` | After the deadline a kept path stopped the session when its turn came, although a later turn would have made room |
 
 These remove a rule in the same way: `partial` (an incomplete family is not
 replayed), `replay-waiting` (a route that waits to be re-sent is skipped),
@@ -155,7 +162,7 @@ back) and `all-free` (one page at a time).
 | Model | Code |
 |---|---|
 | `Keep`, `OverflowOne`, `OverflowAll` | `update_validation_retention`, `insert`, `omit`, `overflow_family`, `overflow_all` in [validation_retention.rs](../../crates/transport/src/session/validation_retention.rs) |
-| `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `covers_validation` |
+| `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `retained_input_settles`, `covers_validation` |
 | `Owe` | `refresh_unicast_after_overflow`, `reset_for_lost_replay` |
 | `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
@@ -190,7 +197,8 @@ It leaves out:
   with many routes
 - the grace period of the deadline while input waits for the RIB
 - a received-prefix limit with `"shutdown"`, and what `"warning"` reports
-- an edit that adds, removes or changes a received-prefix limit
+- an edit that adds, removes or changes a received-prefix limit, and one
+  together with a limit on paths, which then counts refused paths as well
 - an action that an edit of the limits alone changes from `"block"` to
   `"shutdown"`, or to `"warning"` and back, while a path or route waits
 - a limit per family for both families at once, and one that counts other
@@ -199,6 +207,9 @@ It leaves out:
   ASPA change on an iBGP session is no change
 - a dataset and a policy that change in one operation, and a dataset change that
   is taken back
+- a dataset change while a peer that came back by graceful restart has yet to
+  send its End-of-RIB. It runs over the routes the peer sent since
+  (`retained_input_settles`). No shape combines the two
 - a refresh that an operator asks for
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation

@@ -1864,8 +1864,8 @@ fn send_same_esi_bias_if_modified(
 ///   unknowable, today's projection behavior is preserved.
 /// - **healthy and not drained**: not in `drained_esis`. The flat
 ///   drained set already encodes link health: per decision 2 a
-///   carrier loss (or a missing link, a dead monitor, a non-Linux
-///   build — all fail-closed) holds the `Link` drain reason, so
+///   carrier loss, a missing link or a dead monitor holds the
+///   `Link` drain reason, so
 ///   "attached and not drained" implies "healthy". The decision 3
 ///   recovery hold-off keeps the ES drained after carrier returns,
 ///   which correctly suppresses the bias until the segment has

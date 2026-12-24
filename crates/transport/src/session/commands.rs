@@ -1570,6 +1570,7 @@ impl PeerSession {
                     add_path_receive_families,
                     peer_route_refresh: negotiated.peer_route_refresh,
                     import_replay_available: self.import_replay_available(),
+                    import_data_replay_available: self.import_data_replay_available(),
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
                     outbound_max_message_bytes: self.outbound_max_message_len(),

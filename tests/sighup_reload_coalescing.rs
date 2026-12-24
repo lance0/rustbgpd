@@ -343,13 +343,21 @@ impl Fixture {
     }
 
     fn start_with_env(holds: bool, env: &[(&str, &str)]) -> Self {
+        Self::start_configured(holds, env, std::convert::identity)
+    }
+
+    fn start_configured(
+        holds: bool,
+        env: &[(&str, &str)],
+        configure: impl FnOnce(String) -> String,
+    ) -> Self {
         let dir = RetainOnPanic::new(tempfile::tempdir().expect("create test dir"));
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let runtime_dir = dir.path().join("runtime");
         std::fs::create_dir(&runtime_dir).unwrap();
         std::fs::set_permissions(&runtime_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         let config_path = dir.path().join("rustbgpd.toml");
-        let base = base_config(&runtime_dir);
+        let base = configure(base_config(&runtime_dir));
         std::fs::write(&config_path, &base).unwrap();
         let grpc_addr = format!("unix://{}", runtime_dir.join("grpc.sock").display());
         let daemon =
@@ -557,6 +565,110 @@ fn shutdown_drops_a_pending_follow_up_instead_of_starting_it() {
         assert_eq!(fixture.daemon.log_count(FOLLOW_UP_STARTED), 0);
         fixture.daemon.assert_no_further_reload();
     }
+}
+
+#[cfg(debug_assertions)]
+fn stop_during_reload(component_failure: bool, force: bool) {
+    let failure = [("RUSTBGPD_TEST_BGP_INGRESS_EXIT", "forwarder_return")];
+    let mut fixture = Fixture::start_configured(
+        true,
+        if component_failure { &failure } else { &[] },
+        |base| {
+            let text = base.replace(
+                "listen_port = 0",
+                "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]",
+            );
+            with_neighbors(&text, &["127.0.0.1"])
+        },
+    );
+    let bgp = support::bound_bgp_addr(&fixture.daemon.log()).unwrap();
+    let changed = format!(
+        "{}graceful_restart = true\ngr_restart_time = 211\n",
+        fixture.base
+    );
+    fixture.write(&changed);
+    fixture.daemon.signal(Signal::SIGHUP);
+    let mut held = fixture.daemon.wait_for_hold(Hold::Read);
+    if component_failure {
+        drop(TcpStream::connect(bgp).unwrap());
+    } else {
+        fixture.daemon.signal(Signal::SIGTERM);
+    }
+    let deadline = Instant::now() + WAIT;
+    while !fixture
+        .daemon
+        .log()
+        .contains("initiating coordinated shutdown")
+    {
+        fixture.daemon.assert_running();
+        assert!(Instant::now() < deadline, "{}", fixture.daemon.log());
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(http_get(fixture.metrics, "/readyz").starts_with("HTTP/1.1 503"));
+    assert!(http_get(fixture.metrics, "/livez").starts_with("HTTP/1.1 200"));
+    fixture.daemon.signal(Signal::SIGHUP);
+    let read = rbgp(&fixture.grpc_addr, &["--json", "config", "status"]);
+    assert!(read.status.success(), "{read:?}");
+    let write = rbgp(
+        &fixture.grpc_addr,
+        &["neighbor", SECOND_NEIGHBOR, "add", "--remote-asn", "65003"],
+    );
+    assert!(!write.status.success(), "{write:?}");
+    let error = String::from_utf8_lossy(&write.stderr);
+    assert!(
+        error.contains("coordinator is closed") || error.contains("shutting down"),
+        "{error}"
+    );
+    if !component_failure {
+        let mut late = TcpStream::connect(bgp).unwrap();
+        late.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_eq!(late.read(&mut [0]).unwrap(), 0);
+        assert!(
+            fixture
+                .daemon
+                .log()
+                .contains("rejecting inbound BGP connection: daemon is shutting down")
+        );
+    }
+    if force {
+        fixture.daemon.signal(Signal::SIGTERM);
+    } else {
+        held.write_all(&[1]).unwrap();
+    }
+    let status = fixture.daemon.wait_for_exit();
+    let log = fixture.daemon.log();
+    assert_eq!(
+        std::fs::read_to_string(&fixture.config_path).unwrap(),
+        changed
+    );
+    fixture.daemon.assert_no_further_reload();
+    if force {
+        assert_eq!(status.code(), Some(70), "{log}");
+        assert!(log.contains("operator_forced"), "{log}");
+        assert!(!log.contains("peer manager shutting down"), "{log}");
+    } else {
+        assert_eq!(status.code(), Some(i32::from(component_failure)), "{log}");
+        assert!(log.contains("\"restart_time_secs\":211"), "{log}");
+        assert!(log.contains("peer manager shutting down"), "{log}");
+    }
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn shutdown_refuses_new_work_but_finishes_the_owned_reload() {
+    stop_during_reload(false, false);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_forwarder_failure_drains_the_reload_and_exits_one() {
+    stop_during_reload(true, false);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn a_second_termination_signal_fences_a_reload_still_reading() {
+    stop_during_reload(false, true);
 }
 
 /// A signal queued while the loop handles a settlement is already served by

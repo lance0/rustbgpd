@@ -150,10 +150,10 @@ settle_time = 0
     }
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 = (self.0)
             .wrapping_mul(6_364_136_223_846_793_005)
             .wrapping_add(1_442_695_040_888_963_407);
@@ -191,27 +191,28 @@ fn open() -> OpenMessage {
 
 impl Client {
     /// The next message, or `None` once the session has ended.
-    async fn read(&mut self) -> Option<Message> {
+    pub(super) async fn next(&mut self) -> Option<Message> {
         use tokio::io::AsyncReadExt as _;
-        let read = async {
-            loop {
-                let max = rustbgpd_wire::MAX_MESSAGE_LEN;
-                if let Ok(Some(len)) = peek_message_length(&self.buf, max)
-                    && self.buf.len() >= usize::from(len)
-                {
-                    let mut frame = self.buf.split_to(usize::from(len)).freeze();
-                    return Some(decode_message(&mut frame, max).unwrap());
-                }
-                if !matches!(self.socket.read_buf(&mut self.buf).await, Ok(1..)) {
-                    return None;
-                }
+        loop {
+            let max = rustbgpd_wire::MAX_MESSAGE_LEN;
+            if let Ok(Some(len)) = peek_message_length(&self.buf, max)
+                && self.buf.len() >= usize::from(len)
+            {
+                let mut frame = self.buf.split_to(usize::from(len)).freeze();
+                return match decode_message(&mut frame, max).unwrap() {
+                    Message::Notification(_) => None,
+                    message => Some(message),
+                };
             }
-        };
-        let message = tokio::time::timeout(Duration::from_secs(5), read).await;
-        match message.ok()?? {
-            Message::Notification(_) => None,
-            message => Some(message),
+            if !matches!(self.socket.read_buf(&mut self.buf).await, Ok(1..)) {
+                return None;
+            }
         }
+    }
+
+    async fn read(&mut self) -> Option<Message> {
+        let message = tokio::time::timeout(Duration::from_secs(5), self.next()).await;
+        message.ok()?
     }
 
     pub(super) async fn send(&mut self, message: &Message) -> bool {
@@ -221,12 +222,24 @@ impl Client {
     }
 
     pub(super) async fn connect(peers: &mpsc::Sender<PeerManagerCommand>) -> Option<Self> {
+        let (client, _) = Self::dial(peers, (SOURCE, 40000).into(), open(), || ()).await?;
+        Some(client)
+    }
+
+    /// Connect as `address`. Also the daemon's OPEN. `opened` runs when that
+    /// has arrived and nothing is sent yet.
+    pub(super) async fn dial(
+        peers: &mpsc::Sender<PeerManagerCommand>,
+        address: SocketAddr,
+        open: OpenMessage,
+        opened: impl FnOnce(),
+    ) -> Option<(Self, OpenMessage)> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let socket = TcpStream::connect(listener.local_addr().unwrap());
         let (socket, accepted) = tokio::join!(socket, listener.accept());
         let command = PeerManagerCommand::AcceptInbound {
             stream: accepted.unwrap().0,
-            peer_addr: SocketAddr::from((SOURCE, 40000)),
+            peer_addr: address,
             tcp_ao_info: None,
             tcp_ao_generation: None,
         };
@@ -236,15 +249,16 @@ impl Client {
             buf: BytesMut::new(),
             announced: BTreeSet::new(),
         };
-        let Some(Message::Open(_)) = client.read().await else {
+        let Some(Message::Open(theirs)) = client.read().await else {
             return None;
         };
+        opened();
         let end_of_rib = UpdateMessage::build(&[], &[], &[], true, false, Ipv4UnicastMode::Body);
-        let up = client.send(&Message::Open(open())).await
+        let up = client.send(&Message::Open(open)).await
             && client.send(&Message::Keepalive).await
             && matches!(client.read().await, Some(Message::Keepalive))
             && client.send(&Message::Update(end_of_rib)).await;
-        up.then_some(client)
+        up.then_some((client, theirs))
     }
 
     /// The whole table, or `None` once the session has ended.

@@ -81,7 +81,7 @@ impl Daemon {
             .await
     }
 
-    async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
+    pub(super) async fn plan_toml(&self, candidate_toml: &str) -> RuntimeConfigTransactionPlan {
         let (reply, plan) = oneshot::channel();
         let command = PeerManagerCommand::PlanConfigTransaction {
             candidate_toml: candidate_toml.to_owned(),
@@ -493,6 +493,170 @@ async fn every_edit_can_be_aborted_beside_a_member_of_a_replaced_range() {
 #[tokio::test]
 async fn every_edit_can_be_aborted_beside_a_member_of_a_removed_range() {
     Box::pin(abort_every_edit(None)).await;
+}
+
+/// An abort restores the gate, not the routes it saw before the trial.
+#[tokio::test]
+async fn an_aborted_gate_edit_observes_a_route_injected_during_the_trial() {
+    let mut config = gated_group_with(&format!(
+        "[[neighbors]]\naddress = \"{SOURCE}\"\nremote_asn = {SOURCE_ASN}\npeer_group = \"edge\""
+    ));
+    let (f, _socket) = Box::pin(client(&config)).await;
+    let mut daemon = run(f);
+    daemon.rib_tx.send(from_observer(target())).await.unwrap();
+    config
+        .policy
+        .conditional_advertisements
+        .get_mut("backup")
+        .unwrap()
+        .advertise_if = crate::config::ConditionalAdvertiseIf::Absent;
+    let result = daemon
+        .apply(&config, "trial", async { true })
+        .await
+        .unwrap();
+    assert_eq!(
+        result.status,
+        proto::ConfigTransactionPlanStatus::Committable as i32
+    );
+    // The session is established. Let the RIB's resync tick run on
+    // virtual time when the watched prefix appears or disappears.
+    tokio::time::pause();
+    daemon.sends(1, &"the condition is absent").await;
+
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(172, 20, 0, 0), 16));
+    let route = route_from_peer(
+        prefix,
+        "10.0.0.4".parse().unwrap(),
+        rustbgpd_rib::RouteOrigin::Local,
+        0,
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+    );
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::InjectRoute { route, reply })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the trial suppresses both routes").await;
+    daemon.abort("trial").await.unwrap();
+    daemon
+        .sends(2, &"the restored gate sees the local route")
+        .await;
+
+    let (reply, done) = oneshot::channel();
+    daemon
+        .rib_tx
+        .send(RibUpdate::WithdrawInjected {
+            prefix,
+            path_id: 0,
+            allow_missing: false,
+            owner: String::new(),
+            override_owner: true,
+            reply,
+        })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    daemon.sends(0, &"the condition disappeared").await;
+    daemon.stop();
+}
+
+/// A BGP replacement is not a fresh bootstrap for non-strict BFD. No
+/// failure edge follows the replacement: the actor only repeats its level.
+#[tokio::test]
+async fn bfd_failure_holds_the_replacement_until_bfd_permits_bgp() {
+    use super::walk::Client;
+    use crate::bfd_runtime::{BfdRuntimeConfig, state_change_channel};
+    use crate::peer_manager::tests::bfd::{bfd_params, down_ack};
+    use crate::peer_manager::tests::{down, remote_admin_down, up};
+
+    async fn wait_for_idle(daemon: &Daemon, idle: bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while (daemon.info().await.state == SessionState::Idle) != idle {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    for (end, strict) in [
+        ("abort", false),
+        ("expiry", false),
+        ("commit", false),
+        ("abort", true),
+    ] {
+        let original = load_test_config(&format!(
+            r#"{BASE}
+[[bfd_profiles]]
+name = "fast"
+[[neighbors]]
+address = "{SOURCE}"
+remote_asn = {SOURCE_ASN}
+hold_time = 90
+families = ["ipv4_unicast", "ipv6_unicast"]
+bfd = {{profile = "fast", strict = {strict}}}
+"#
+        ));
+        let mut trial = original.clone();
+        trial.neighbors[0].hold_time = Some(45);
+        let (mut f, _socket) = Box::pin(client(&original)).await;
+        let (desired, view) = tokio::sync::watch::channel(BfdRuntimeConfig::default());
+        let (events, states) = state_change_channel();
+        f.mgr = f.mgr.with_bfd_coupling(
+            desired,
+            states,
+            std::collections::HashMap::from([(SOURCE, bfd_params(SOURCE, strict))]),
+        );
+        let mut daemon = run(f);
+        if end == "commit" {
+            daemon.commit(&trial).await;
+        } else {
+            let timeout = if end == "expiry" { 3 } else { 60 };
+            daemon
+                .apply_for(&trial, "undo", timeout, async { true })
+                .await
+                .unwrap();
+        }
+        let notify = |mut event: crate::bfd_runtime::BfdStateChange| {
+            let view = view.borrow();
+            let session = view
+                .sessions
+                .iter()
+                .find(|s| s.peer == SOURCE && s.enabled)
+                .unwrap();
+            event.revision = session.revision;
+            events.send(event);
+        };
+        notify(up(SOURCE));
+        wait_for_idle(&daemon, false).await;
+        notify(down(SOURCE));
+        wait_for_idle(&daemon, true).await;
+        assert!(Client::connect(&daemon.peers).await.is_none());
+        match end {
+            "commit" => daemon.commit(&original).await,
+            "expiry" => static_limit::expire(&mut daemon).await,
+            _ => {
+                Box::pin(daemon.abort("undo")).await.unwrap();
+            }
+        }
+        notify(down_ack(SOURCE));
+        assert!(
+            Client::connect(&daemon.peers).await.is_none(),
+            "{end}, strict={strict}"
+        );
+        let info = daemon.info().await;
+        assert_eq!((info.hold_time, info.state), (Some(90), SessionState::Idle));
+        notify(if end == "commit" {
+            remote_admin_down(SOURCE)
+        } else {
+            up(SOURCE)
+        });
+        wait_for_idle(&daemon, false).await;
+        assert!(Client::connect(&daemon.peers).await.is_some());
+        daemon.stop();
+    }
 }
 
 fn static_config(hold_time: u16) -> Config {

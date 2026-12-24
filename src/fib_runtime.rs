@@ -10506,35 +10506,56 @@ metric = 200
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_drain_deadline_keeps_unknown_remove_owned() {
-        // Shutdown must return even when the final delete never gets a reply.
-        // The row stays owned on disk so the next boot's dump settles it.
+        // One lost reply stops the drain. Keep both rows for the next boot.
         let dir = tempfile::tempdir().unwrap();
         let mut config = config();
         config.owned_state_path = Some(dir.path().join("fib-owned.json"));
         let metrics = metrics();
         let (status_tx, _status_rx) = watch::channel(Arc::new(Vec::new()));
-        let route = fib_route(v4(24), ip("192.0.2.1"));
+        let first = fib_route(v4(24), ip("192.0.2.1"));
+        let second = fib_route(v4(25), ip("192.0.2.2"));
         let mut owned = FibOwnedState::default();
-        owned.routes.insert(route.key, route.clone());
+        owned.routes.insert(first.key, first.clone());
+        owned.routes.insert(second.key, second.clone());
         persist_owned_state(&config, &owned, &metrics).unwrap();
         let mut fib = FakeFib::default();
-        fib.kernel.routes.insert(
-            route.key,
-            FibKernelRoute {
-                target: route.target.clone(),
-                protocol: FibKernelProtocol::Bgp,
-            },
-        );
+        for route in [&first, &second] {
+            fib.kernel.routes.insert(
+                route.key,
+                FibKernelRoute {
+                    target: route.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+        }
         fib.hang_next_apply = true;
 
+        let started = tokio::time::Instant::now();
         let drained = tokio::time::timeout(
             Duration::from_secs(10),
             drain_owned(&config, &mut fib, &metrics, &status_tx, &mut owned),
         )
         .await;
         assert!(drained.is_ok(), "the drain must not wait forever");
-        assert!(owned.routes.contains_key(&route.key), "{owned:?}");
-        assert!(load_owned_state(&config).routes.contains_key(&route.key));
+        assert_eq!(
+            started.elapsed(),
+            FIB_REQUEST_TIMEOUT,
+            "one lost reply spends one request deadline, not one per owned row"
+        );
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(route)] if route.key == first.key),
+            "the second owner must not be sent after the first reply was lost: {:?}",
+            fib.applied
+        );
+        assert!(
+            !fib.kernel.routes.contains_key(&first.key),
+            "the unanswered delete took effect despite the lost reply"
+        );
+        assert!(fib.kernel.routes.contains_key(&second.key));
+        assert_eq!(owned.routes.len(), 2, "{owned:?}");
+        let persisted = load_owned_state(&config);
+        assert!(persisted.routes.contains_key(&first.key), "{persisted:?}");
+        assert!(persisted.routes.contains_key(&second.key), "{persisted:?}");
     }
 
     #[tokio::test]

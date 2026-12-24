@@ -207,7 +207,10 @@ async fn an_update_behind_waiting_input_does_not_wait_for_the_table() {
         for (name, messages) in &cases[..kinds] {
             case(owner, *name, messages(), 4_096).await;
         }
-        for per_family in [4_096, 32_768] {
+        // The larger table is over the 10,000 routes at which production
+        // builds a table in pages.
+        const { assert!(2 * 8_192 > crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES) };
+        for per_family in [4_096, 8_192] {
             let mut messages = vec![
                 refresh(receiver(1), V4),
                 refresh(receiver(1), V6),
@@ -679,7 +682,7 @@ async fn end_of_rib_that_passes_a_session_end_does_not_cut_the_wait_for_its_sour
                 now + Duration::from_secs(90),
             );
             if ending_is_done {
-                manager.eor_source_synced(client, V4);
+                manager.eor_source_synced(client, V4, false);
             }
             let _policy_reply = clear_policy(&mut manager, client);
             primary.try_send(down(client)).unwrap();

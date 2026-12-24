@@ -8,12 +8,14 @@ CONSTANTS
     Size,        \* commands the session's queue holds
     CrashLimit,  \* crashes that latch the neighbor
     Modes,       \* BFD use to explore: "none", "relaxed", "strict"
-    Kinds,       \* what a reload does to this neighbor; {} for no reloads
+    Kinds,       \* what a reload does to this neighbor; {} for no reloads.
+                 \* "strict" lets it change strict mode, "rebuild" replaces
+                 \* the session outside a reload
     Dropped      \* rules a check removes
 Rule(r) == r \notin Dropped
 
 VARIABLES
-    mode,  \* BFD use of this neighbor, fixed
+    mode,  \* accepted BFD use of this neighbor
     n,     \* the manager's record of the neighbor
     s,     \* its session: state, queue, and the stop that waits for room
     b,     \* the BFD actor's session, and the manager's hold and retry
@@ -21,11 +23,13 @@ VARIABLES
     g      \* what the outcome should be, kept apart from the manager's record
 vars == <<mode, n, s, b, r, g>>
 
-\* All of it but the mode, so that one step can compose several functions.
-St == [n |-> n, s |-> s, b |-> b, r |-> r, g |-> g]
-Set(x) == n' = x.n /\ s' = x.s /\ b' = x.b /\ r' = x.r /\ g' = x.g /\ UNCHANGED mode
+\* All of it, so that one step can compose several functions.
+St == [mode |-> mode, n |-> n, s |-> s, b |-> b, r |-> r, g |-> g]
+Set(x) == mode' = x.mode /\ n' = x.n /\ s' = x.s /\ b' = x.b /\ r' = x.r /\ g' = x.g
 
 Idle == r.pc = "idle"
+\* is_genuine_down: a failure that the manager has yet to see.
+Lost(x) == x.b.msg = "down" \/ (x.b.msg = "fail" /\ x.mode = "strict")
 Reloading(x) == x.r.pc \in {"apply", "undo"}   \* BFD publication is suspended
 CrashLatched(x) == x.n.crashes = CrashLimit
 Held(x) == x.n.latch # "none" \/ CrashLatched(x)
@@ -47,24 +51,34 @@ Renew(x) == [x EXCEPT !.s = [Fresh EXCEPT !.low = x.s.low], !.b.retry = "none",
 ----
 \* BFD, as the manager sees it.
 
+\* Every publication makes BFD report its level. That hides no change that the
+\* manager has not seen yet.
+Report(x) == [x EXCEPT !.b.msg = IF x.b.up THEN "up" ELSE IF @ \in {"down", "fail", "init"} THEN @ ELSE "level"]
+
 \* set_bfd_peer_disabled. A reload suspends publication; its end settles it.
+\* Until then a disable keeps the retry, which its undo still owes the session.
 SetBfd(x, off) ==
-    LET y == IF off THEN [x EXCEPT !.b.retry = "none"] ELSE x IN
-    IF mode = "none" \/ Reloading(x) THEN y
-    ELSE IF off THEN [y EXCEPT !.b.off = TRUE, !.b.up = FALSE, !.b.msg = "none", !.b.hold = "none"]
+    LET y == IF off /\ ~(Reloading(x) /\ Rule("undo-keeps-bfd-retry"))
+             THEN [x EXCEPT !.b.retry = "none"] ELSE x IN
+    IF x.mode = "none" \/ Reloading(x) THEN y
+    ELSE IF off THEN [y EXCEPT !.b.off = TRUE, !.b.up = FALSE, !.b.msg = "none", !.b.hold = "none",
+                               !.g.lost = FALSE]
     \* Enabling starts a new BFD session, which begins Down.
     ELSE IF x.b.off THEN [y EXCEPT !.b.off = FALSE, !.b.up = FALSE, !.b.msg = "level"]
     \* An unchanged one reports its level again.
-    ELSE [y EXCEPT !.b.msg = IF x.b.up THEN "up" ELSE IF @ = "down" THEN @ ELSE "level"]
+    ELSE Report(y)
 
-\* bfd_should_withhold
-Withhold(x) == mode = "strict" \/ (x.r.pc = "undo" /\ x.r.hold # "none")
+\* bfd_should_withhold. An apply reads the candidate's mode. An undo also
+\* holds a session that a BFD failure held before the reload or during it.
+Withhold(x) == \/ (IF x.r.pc = "apply" THEN x.r.mode ELSE x.mode) = "strict"
+               \/ x.r.pc = "undo" /\ (x.r.hold = "failure"
+                                      \/ (x.r.hold # "none" /\ ~Rule("undo-releases-start")))
 CancelStart(x) == [x EXCEPT !.b.retry = IF @ = "Start" THEN "none" ELSE @]
-\* mark_bfd_withheld and recheck_bfd_permission keep an existing hold, but one
-\* whose Start is still to be sent no longer says that the session stopped.
-Mark(x, hold) ==
-    LET starting == x.b.retry = "Start" /\ hold = "recheck" /\ Rule("recheck-replaces-start")
-    IN [CancelStart(x) EXCEPT !.b.hold = IF @ = "none" \/ starting THEN hold ELSE @]
+\* bfd_start_admitted: a Start that the manager sends itself ends any hold,
+\* and with it the Start or the stop that a full queue refused.
+Admit(x) == [x EXCEPT !.b.hold = "none", !.b.retry = "none"]
+\* mark_bfd_withheld and recheck_bfd_permission keep an existing hold.
+Mark(x, hold) == [CancelStart(x) EXCEPT !.b.hold = IF @ = "none" THEN hold ELSE @]
 
 \* enqueue_bfd_command never waits. A full queue leaves a retry.
 Send(x, c) ==
@@ -72,11 +86,16 @@ Send(x, c) ==
     ELSE IF Room(x) THEN Push(x, c)
     ELSE IF Full(x) THEN [x EXCEPT !.b.retry = c]
     ELSE x
-\* release_bgp_bfd_hold: the hold stays until the Start is queued.
+\* release_bgp_bfd_hold: the hold stays until the Start is queued, but it no
+\* longer says that BFD failed. Nor does it say that the session is stopped: a
+\* full queue can have refused the stop too.
 Release(x) ==
     LET y == [x EXCEPT !.b.retry = "none"] IN
     IF x.b.hold = "none" THEN y
-    ELSE IF x.n.enabled /\ ~Room(x) THEN Send(y, "Start")
+    ELSE IF x.n.enabled /\ ~Room(x)
+    THEN [Send(y, "Start") EXCEPT !.b.hold = CASE ~Rule("permit-ends-failure") -> @
+                                               [] ~Rule("waiting-start-is-recheck") -> "initial"
+                                               [] OTHER -> "recheck"]
     ELSE [Send(y, "Start") EXCEPT !.b.hold = "none"]
 \* hold_bgp_for_bfd
 HoldBgp(x, c) ==
@@ -84,6 +103,8 @@ HoldBgp(x, c) ==
 
 ----
 \* What should happen. want: the last accepted decision about the neighbor.
+\* lost: BFD failed, and since then it has not permitted BGP and, without
+\* strict mode, no operator enabled the neighbor.
 \* owed: the one automatic attempt that a prefix-limit stop earns. r keeps
 \* both as they would be without the reload.
 
@@ -104,30 +125,50 @@ Disable(x) ==
     ELSE IF Full(x) /\ Rule("late-stop") THEN [y EXCEPT !.s.late = TRUE]
     ELSE y
 
-\* start_enabled_peer: the late stop goes first, then the Start.
+\* start_enabled_peer: the late stop goes first, then the Start. Without
+\* strict mode the operator's enable overrides a BFD failure.
 CanStart(x) == /\ x.s.late => ~Rule("start-after-late-stop")
                /\ Withhold(x) \/ Room(x)
 StartEnabled(x, acknowledge) ==
-    LET y == IF Withhold(x) THEN x ELSE Push(x, "Start")
+    LET held == \/ Withhold(x)
+                \/ acknowledge /\ x.b.hold = "failure" /\ ~Rule("enable-overrides-failure")
+        admitted == CASE ~acknowledge -> Admit(x)
+                      [] ~Rule("enable-ends-hold") -> x
+                      [] ~Rule("enable-cancels-stop") -> [Admit(x) EXCEPT !.b.retry = CancelStart(x).b.retry]
+                      [] OTHER -> Admit(x)
+        y == IF held THEN x ELSE Push(admitted, "Start")
         z == IF acknowledge THEN [y EXCEPT !.n.latch = "none", !.n.crashes = 0] ELSE y
         w == SetBfd([z EXCEPT !.n.enabled = TRUE], FALSE)
-    IN IF Withhold(x) THEN Mark(w, "recheck") ELSE w
+    IN IF held THEN Mark(w, "recheck") ELSE w
+
+\* A rollback instead takes back the stop of the change it undoes, if the
+\* session has not taken it. No Start follows: the session never stopped. BFD's
+\* retry is still there, and Mark notes a Start that was not sent.
+Retract(x) ==
+    LET y == SetBfd([x EXCEPT !.s.late = FALSE, !.n.enabled = TRUE], FALSE)
+    IN IF Withhold(x) THEN Mark(y, "recheck") ELSE y
 
 \* add_peer_with_scope_admission. An incident on record keeps it disabled.
 Add(x, asked) ==
     LET on == asked /\ ~Held(x)
+        held == Withhold(x) \/ (x.b.hold = "failure" /\ Rule("failure-holds-replacement"))
         y == [Renew(x) EXCEPT !.n.present = TRUE, !.n.enabled = on]
-        z == SetBfd(IF on /\ ~Withhold(x) THEN Push(y, "Start") ELSE y, ~on)
-    IN IF on /\ Withhold(x) THEN Mark(z, "initial") ELSE z
+        z == SetBfd(IF on /\ ~held THEN Push(IF Rule("start-ends-hold") THEN Admit(y) ELSE y, "Start") ELSE y, ~on)
+    IN IF on /\ held THEN Mark(z, "initial") ELSE z
 
 \* delete_detached_peers: the session is joined and its last notices are
 \* handled while the neighbor is out of the table, so none arms a countdown.
 Breaches(x) == SelectSeq(x.s.notes, LAMBDA note : note # "crash")
-Detach(x) ==
+Unplug(x) ==
     LET y == IF x.n.latch = "none" /\ Breaches(x) # <<>>
              THEN [Earn(x) EXCEPT !.n.latch = "held", !.r.genuine = ~Idle /\ Head(Breaches(x)) = "breach"]
              ELSE x
-    IN SetBfd([Renew(y) EXCEPT !.n.present = FALSE, !.n.enabled = FALSE], TRUE)
+    IN [Renew(y) EXCEPT !.n.present = FALSE, !.n.enabled = FALSE]
+Detach(x) == SetBfd(Unplug(x), TRUE)
+\* A replacement leaves BFD alone. A new BFD session would begin Down and
+\* forget that the old one failed.
+Replace(x, asked) ==
+    Add(IF Rule("replacement-keeps-bfd") THEN Unplug(x) ELSE [Detach(x) EXCEPT !.g.lost = x.g.lost], asked)
 
 ----
 \* The session's own steps.
@@ -190,7 +231,7 @@ CrashNotice ==   \* handle_session_task_exit
               ELSE IF Withhold(St) THEN Mark(again, "initial")
               ELSE IF b.hold = "none" THEN Push(x, "Start")
               ELSE IF Reloading(St) THEN [again EXCEPT !.b.retry = IF retried THEN "Start" ELSE "none"]
-              ELSE IF retried \/ b.hold # "failure" THEN Release(again)
+              ELSE IF b.hold # "failure" THEN Release(again)
               ELSE again)
 
 \* hold_for_owned_walk for a primary exit during the rollback of this
@@ -206,12 +247,23 @@ HoldExit ==
 \* An enable that times out changes nothing, so it is no step.
 
 Enable == Idle /\ n.present /\ CanStart(St)
-    /\ Set([Want(StartEnabled(St, TRUE), TRUE) EXCEPT !.g.owed = FALSE])
+    /\ Set([Want(StartEnabled(St, TRUE), TRUE) EXCEPT !.g.owed = FALSE,
+            !.g.lost = @ /\ (mode = "strict" \/ Lost(St))])
 DisableByOperator == Idle /\ n.present /\ Set(Want(Disable(St), FALSE))
 Delete == Idle /\ n.present
     /\ Set([Want(Detach(St), FALSE) EXCEPT !.n.latch = "none", !.n.crashes = 0])
 ReAdd == Idle /\ ~n.present /\ \E down \in BOOLEAN :
     Set(Want([Add(St, ~down) EXCEPT !.n.down = down], ~down))
+
+\* A replacement outside a reload, for a config transaction or an API edit. It
+\* can change admin_down, or fail and leave no neighbor, which drains BFD.
+Rebuild == "rebuild" \in Kinds /\ Idle /\ n.present /\ \E down, fails \in BOOLEAN :
+    LET moved == n.down # down
+        x == Disarm(Replace(St, IF moved THEN ~down ELSE n.enabled))
+        y == [x EXCEPT !.n.down = down, !.g.owed = FALSE]
+        gone == IF Rule("failed-replacement-ends-bfd") THEN Detach(St) ELSE Unplug(St)
+    IN Set(IF fails THEN [Want(gone, FALSE) EXCEPT !.n.latch = "none", !.n.crashes = 0]
+           ELSE IF moved THEN Want(y, ~down) ELSE y)
 
 \* restart_max_prefix_peers, for a due countdown. A late stop only defers it;
 \* any other result consumes the attempt.
@@ -227,30 +279,39 @@ Timer ==
 ----
 \* BFD.
 
-BfdUp == ~b.off /\ ~b.up /\ Set([St EXCEPT !.b.up = TRUE, !.b.msg = "up"])
-BfdDown == ~b.off /\ b.up /\ Set([St EXCEPT !.b.up = FALSE, !.b.msg = "down"])
-\* A strict session that never came up can still fail its handshake, and one
-\* that a remote AdminDown permitted can return to Init.
-BfdFail == mode = "strict" /\ ~b.off /\ ~b.up /\ Set([St EXCEPT !.b.msg = "down"])
-BfdRevoke == mode = "strict" /\ ~b.off /\ b.up /\ Set([St EXCEPT !.b.up = FALSE, !.b.msg = "level"])
+BfdUp == ~b.off /\ ~b.up /\ Set([St EXCEPT !.b.up = TRUE, !.b.msg = "up", !.g.lost = FALSE])
+BfdDown == ~b.off /\ b.up /\ Set([St EXCEPT !.b.up = FALSE, !.b.msg = "down", !.g.lost = TRUE])
+\* A session that never came up can still fail its handshake. Only strict mode
+\* counts that as a loss.
+BfdFail == /\ mode = "strict" /\ ~b.off /\ ~b.up
+           /\ Set([St EXCEPT !.b.msg = IF @ = "down" THEN @ ELSE "fail", !.g.lost = TRUE])
+\* A remote AdminDown permits BGP as Up does, and then returns to Init. The
+\* manager can miss a permit that short.
+BfdRevoke == ~b.off /\ b.up
+    /\ Set([St EXCEPT !.b.up = FALSE, !.b.msg = "init",
+                      !.g.lost = b.msg = "up" /\ b.hold = "failure" /\ b.retry # "Start"])
+BfdReport == Idle /\ ~b.off /\ Set(Report(St))
 
-BfdNotice ==   \* handle_bfd_state_change
-    /\ Idle /\ b.msg # "none"
-    /\ LET x == [St EXCEPT !.b.msg = "none"]
-           starting == b.retry = "Start"
-           y == CancelStart(x)
-       IN Set(CASE ~n.enabled -> [x EXCEPT !.b.hold = "none"]
-                [] b.msg = "up" -> Release(x)
-                [] b.msg = "level" /\ mode = "strict" ->
-                     IF starting \/ b.hold \in {"none", "recheck"} THEN HoldBgp(y, "Withhold") ELSE y
-                [] b.msg = "level" -> IF b.hold = "failure" THEN y ELSE x
-                [] b.msg = "down" ->
-                     IF ~starting /\ b.hold \in {"initial", "failure"}
-                     THEN [y EXCEPT !.b.hold = "failure"] ELSE HoldBgp(y, "Down"))
+Handle(x) ==   \* handle_bfd_state_change
+    LET y == [x EXCEPT !.b.msg = "none"]
+    IN CASE x.b.msg = "none" -> x
+         [] ~x.n.enabled -> [y EXCEPT !.b.hold = "none"]
+         [] x.b.msg = "up" -> Release(y)
+         [] Lost(x) -> IF x.b.hold \in {"initial", "failure"}
+                       THEN [y EXCEPT !.b.hold = "failure"] ELSE HoldBgp(y, "Down")
+         [] x.mode = "strict" /\ x.b.hold \in {"none", "recheck"} -> HoldBgp(y, "Withhold")
+         \* Matters only without permit-ends-failure, which leaves a Start under a failure.
+         [] x.b.msg = "level" /\ x.b.hold = "failure" -> CancelStart(y)
+         [] OTHER -> y
+BfdNotice == Idle /\ b.msg # "none" /\ Set(Handle(St))
+\* serve_bfd_events: a policy walk inside a reload takes a loss only.
+BfdLossInReload ==
+    /\ Reloading(St) /\ Lost(St) /\ n.enabled /\ b.hold # "failure"
+    /\ Set([HoldBgp([St EXCEPT !.b.msg = "none"], "Down") EXCEPT !.r.hold = "failure"])
 
 BfdRetry ==   \* retry_bfd_commands
     /\ b.retry # "none" /\ ~Full(St)
-    /\ IF Reloading(St) THEN b.retry # "Start" /\ b.msg # "up" ELSE b.msg = "none"
+    /\ IF Reloading(St) THEN n.enabled /\ b.retry # "Start" /\ b.msg # "up" ELSE b.msg = "none"
     /\ LET x == [St EXCEPT !.b.retry = "none"]
        IN Set(IF ~n.enabled \/ ~Alive(St) THEN x
               ELSE IF b.retry = "Start" THEN [Push(x, "Start") EXCEPT !.b.hold = "none"]
@@ -262,7 +323,7 @@ BfdRetry ==   \* retry_bfd_commands
 \* finish cleanly fences the daemon, which then exits: the trace ends there.
 
 NoReload == [
-    pc |-> "idle", kind |-> "none", done |-> {},
+    pc |-> "idle", kind |-> "none", done |-> {}, mode |-> "none",
     low |-> FALSE, down |-> FALSE, timed |-> FALSE,             \* the candidate
     present |-> FALSE, enabled |-> FALSE, admin |-> FALSE, every |-> FALSE,
     latch |-> "none", crashes |-> 0, hold |-> "none",           \* before it
@@ -272,18 +333,20 @@ NoReload == [
     imp |-> FALSE, changed |-> FALSE, orig |-> FALSE,                    \* import rollback
     held |-> FALSE,                                      \* walk owns the notice
     exit_held |-> FALSE, crash_at_undo |-> 0, attested |-> FALSE]  \* history for the properties
-Steps == IF r.kind = "other" THEN {} ELSE IF r.kind = "hot" /\ r.low THEN {"limit", "main"} ELSE {"main"}
+Steps == IF r.kind \in {"other", "strict"} THEN {} ELSE IF r.kind = "hot" /\ r.low THEN {"limit", "main"} ELSE {"main"}
 
 Begin ==
     /\ Idle
-    /\ \E kind \in Kinds, low, down, timed \in BOOLEAN :
+    /\ \E kind \in Kinds \ {"rebuild"}, low, down, timed \in BOOLEAN,
+          next \in IF "strict" \in Kinds /\ mode # "none" THEN {"relaxed", "strict"} ELSE {mode} :
         /\ kind = "add" <=> ~n.present
-        /\ kind \in {"other", "remove", "add"} => ~low /\ timed = n.every
-        /\ kind \in {"other", "remove"} => down = n.down
+        /\ kind \in {"other", "strict", "remove", "add"} => ~low /\ timed = n.every
+        /\ kind \in {"other", "strict", "remove"} => down = n.down
+        /\ kind = "strict" => next # mode
         /\ kind = "hot" => low \/ down # n.down \/ timed # n.every
         /\ kind = "import" => ~low /\ down = n.down /\ timed = n.every
         /\ Set([St EXCEPT !.r = [NoReload EXCEPT
-                !.pc = "apply", !.kind = kind, !.low = low, !.down = down, !.timed = timed,
+                !.pc = "apply", !.kind = kind, !.mode = next, !.low = low, !.down = down, !.timed = timed,
                 !.present = n.present, !.enabled = n.enabled, !.admin = n.down, !.every = n.every,
                 !.latch = n.latch, !.crashes = n.crashes, !.hold = b.hold, !.imp = n.imp,
                 !.same = kind = "hot" /\ low, !.want = g.want, !.owed = g.owed]])
@@ -325,7 +388,6 @@ ApplyImport ==
     /\ Set(Did([St EXCEPT !.n.imp = ~r.imp, !.r.changed = TRUE, !.r.orig = TRUE], "main"))
 
 \* reconfigure_peer: no latch is lifted, and its countdown ends.
-Replace(x, asked) == Add(Detach(x), asked)
 ApplyReplace ==
     /\ Forward("replace")
     /\ LET moved == n.down # r.down
@@ -349,13 +411,24 @@ ApplyAdd == Forward("add") /\ Set(Did(Want([Add(St, ~r.down) EXCEPT !.n.down = r
 \* left, with a new BFD session for a neighbor that was disabled before.
 Publish(x) == SetBfd([x EXCEPT !.r.pc = "settle"], ~x.n.present \/ ~x.n.enabled)
 
-\* The candidate's limits are the limits from now on.
+\* The candidate's limits are the limits from now on. Relaxed mode starts
+\* what only strict mode held, and strict mode stops a session without a
+\* permit. A handshake failure that the manager has not seen is no loss
+\* without strict mode.
 Commit ==
     /\ r.pc = "apply" /\ r.done = Steps
-    /\ LET x == Publish(St)
-           y == IF mode = "relaxed" /\ x.b.hold \in {"initial", "recheck"} THEN Release(x) ELSE x
+    /\ LET p == [Publish(St) EXCEPT !.mode = r.mode]
+           x == IF p.b.msg = "fail" /\ p.mode = "relaxed" THEN [p EXCEPT !.g.lost = b.hold = "failure"] ELSE p
+           relaxes == x.mode = "relaxed" /\ x.b.hold \notin {"none", "failure"} /\ ~Lost(x)
+           tightens == mode # r.mode /\ x.mode = "strict" /\ ~x.b.off /\ ~x.b.up
+           h == IF x.b.hold \in {"initial", "failure"} THEN x ELSE HoldBgp(x, "Down")
+           y == IF relaxes THEN Release(x)
+                ELSE IF tightens
+                THEN [h EXCEPT !.b.msg = "none",
+                               !.b.hold = IF Lost(x) \/ x.b.hold = "failure" THEN "failure" ELSE "initial"]
+                ELSE x
            notes == [i \in DOMAIN y.s.notes |-> IF y.s.notes[i] = "tight" THEN "breach" ELSE y.s.notes[i]]
-       IN Set([y EXCEPT !.r = NoReload, !.s.low = FALSE, !.s.notes = notes])
+       IN Set([Handle(y) EXCEPT !.r = NoReload, !.s.low = FALSE, !.s.notes = notes])
 
 Fail == r.pc = "apply" /\ Set([St EXCEPT !.r.pc = "undo",
                                       !.r.crash_at_undo = IF r.kind = "import" THEN n.crashes ELSE 0])
@@ -380,11 +453,12 @@ UndoHot ==
     /\ LET x == Record(St, r.admin, r.every)
            stops == ~r.enabled /\ n.enabled
            starts == r.enabled /\ ~n.enabled /\ ~Held(St)
-           y == IF stops THEN Disable(x) ELSE IF starts THEN StartEnabled(x, FALSE)
+           y == IF stops THEN Disable(x)
+                ELSE IF starts THEN IF s.late THEN Retract(x) ELSE StartEnabled(x, FALSE)
                 ELSE IF ~r.enabled /\ Rule("disabled-has-no-countdown") THEN Disarm(x) ELSE x
            kept == Rule("restore-countdown") /\ r.saved # "none" /\ y.n.latch # "none"
        IN /\ stops => Alive(St)
-          /\ starts => CanStart(St)
+          /\ starts => s.late \/ CanStart(St)
           /\ Set(Undid(IF kept THEN [y EXCEPT !.n.latch = r.saved] ELSE y, "main"))
 
 UndoReplace ==
@@ -400,11 +474,15 @@ UndoRemove ==
 
 UndoAdd == Back("add") /\ Set(Undid([Detach(St) EXCEPT !.n.latch = "none", !.n.crashes = 0], "main"))
 
-Abort ==   \* abort_bfd_reload
+\* abort_bfd_reload puts a failure back, and with strict mode any other hold
+\* that is no recheck. Without it, every other hold gets its Start, as in Commit.
+Abort ==
     /\ r.pc = "undo" /\ r.done = {}
-    /\ LET owes == b.hold # "none" /\ r.hold = "none" /\ mode # "strict"
-           hold == IF r.hold # "none" THEN r.hold ELSE IF owes THEN "initial" ELSE b.hold
-           x == Publish([St EXCEPT !.b.hold = hold])
+    /\ LET strict == mode = "strict" \/ ~Rule("undo-releases-start")
+           back == r.hold = "failure" \/ (strict /\ r.hold # "none" /\ b.hold # "recheck")
+           x == Publish([St EXCEPT !.b.hold = IF back THEN r.hold ELSE @])
+           owes == mode # "strict" /\ x.b.hold \notin {"none", "failure"}
+                   /\ (r.hold = "none" \/ Rule("undo-releases-start"))
        IN Set(IF owes THEN Release(x) ELSE x)
 
 \* end_owned_walk puts a held primary exit back on the notification channel.
@@ -422,7 +500,8 @@ Settle ==
     /\ LET stopped == r.present /\ r.enabled /\ r.latch = "none" /\ n.latch # "none"
            x == IF stopped /\ Rule("rearm-after-undo")
                 THEN [St EXCEPT !.n.latch = IF n.every THEN "armed" ELSE "held"] ELSE St
-           y == [x EXCEPT !.b.hold = IF r.failed THEN "failure" ELSE @]
+           \* A loss during the reload still counts for the new BFD session.
+           y == IF r.failed THEN [x EXCEPT !.b.hold = "failure", !.g.lost = TRUE] ELSE x
            on == [y EXCEPT !.n.enabled = TRUE, !.n.latch = "none", !.r.owed = FALSE]
            z == IF ~stopped \/ ~r.tight \/ ~Rule("restart-after-undo") THEN x
                 ELSE IF CrashLatched(x) THEN Disarm(x)
@@ -443,13 +522,13 @@ Init ==
     /\ s = Fresh
     /\ b = [off |-> TRUE, up |-> FALSE, msg |-> "none", hold |-> "none", retry |-> "none"]
     /\ r = NoReload
-    /\ g = [want |-> FALSE, owed |-> FALSE, overtook |-> FALSE]
+    /\ g = [want |-> FALSE, owed |-> FALSE, overtook |-> FALSE, lost |-> FALSE]
 
 Next ==
     \/ Take \/ LateStop \/ Connect \/ Drop \/ Breach \/ Crash
     \/ BreachNotice \/ CrashNotice \/ HoldExit
-    \/ Enable \/ DisableByOperator \/ Delete \/ ReAdd \/ Timer
-    \/ BfdUp \/ BfdDown \/ BfdFail \/ BfdRevoke \/ BfdNotice \/ BfdRetry
+    \/ Enable \/ DisableByOperator \/ Delete \/ ReAdd \/ Rebuild \/ Timer
+    \/ BfdUp \/ BfdDown \/ BfdFail \/ BfdRevoke \/ BfdReport \/ BfdNotice \/ BfdLossInReload \/ BfdRetry
     \/ Begin \/ ApplyLimit \/ ApplyHot \/ ApplyImport \/ ApplyReplace \/ ApplyRemove \/ ApplyAdd \/ Commit
     \/ Fail \/ UndoLimit \/ UndoHot \/ UndoImport \/ UndoReplace \/ UndoRemove \/ UndoAdd \/ Abort \/ Settle \/ Finish
 \* Fairness is for Restarts only. The session takes commands, the late stop
@@ -475,6 +554,11 @@ Runs == Settled /\ n.enabled =>
     \/ b.hold # "none" /\ ~b.up
 \*    Strict BFD does not let it dial while BFD is not up.
 Gated == Settled /\ n.enabled /\ mode = "strict" /\ ~b.up => s.fsm # "dial"
+\*    Without strict mode a neighbor is held exactly while such a failure
+\*    stands. A hold also refuses inbound connections.
+Failed == Settled /\ n.enabled =>
+    /\ g.lost => s.fsm = "idle" /\ b.hold # "none"
+    /\ mode = "relaxed" /\ ~g.lost => b.hold = "none"
 \* 2. A disabled neighbor ends up stopped.
 StaysStopped == Settled /\ ~n.enabled => s.fsm = "idle"
 \* 3. No start enters the queue while an earlier stop waits for room.

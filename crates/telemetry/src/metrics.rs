@@ -14,6 +14,16 @@ use prometheus::{
     proto::MetricFamily,
 };
 
+/// Log lines dropped by the log writer. Process-wide like the log output
+/// itself: logging starts before any [`BgpMetrics`], and each registers it.
+pub(crate) static LOG_LINES_DROPPED: LazyLock<IntCounter> = LazyLock::new(|| {
+    IntCounter::with_opts(Opts::new(
+        "bgp_log_lines_dropped_total",
+        "Log lines, gRPC audit lines included, that could not be written: the reader of the daemon's output had stalled and the log queue was full, or the write failed.",
+    ))
+    .expect("valid metric definition")
+});
+
 // ── Indexed per-peer metric vectors ───────────────────────────────
 //
 // A deletion must not collect a whole family: a `PeerVec` keeps a
@@ -1225,6 +1235,8 @@ struct BgpMetricsInner {
     session_event_source_dropped: IntCounterVec,
     session_event_history_evicted: IntCounter,
     grpc_authz_decisions: IntCounterVec,
+    grpc_request_duration_seconds: HistogramVec,
+    grpc_requests_in_flight: IntGaugeVec,
     grpc_credential_reloads: IntCounterVec,
     grpc_tls_handshake_failures: IntCounterVec,
     sighup_reload_outcomes: IntCounterVec,
@@ -2137,6 +2149,23 @@ impl BgpMetrics {
             &["tier", "result", "authn", "listener_max_tier"],
         )
         .expect("valid metric definition");
+        let grpc_request_duration_seconds = HistogramVec::new(
+            HistogramOpts::new(
+                "bgp_grpc_request_duration_seconds",
+                "Seconds from gRPC dispatch to response headers or earlier failure or cancellation. Excludes stream lifetime and final trailer status.",
+            )
+            .buckets(vec![0.001, 0.01, 0.1, 0.5, 2.0, 10.0]),
+            &["method", "result"],
+        )
+        .expect("valid metric definition");
+        let grpc_requests_in_flight = IntGaugeVec::new(
+            Opts::new(
+                "bgp_grpc_requests_in_flight",
+                "Dispatched gRPC calls still awaiting a response or serving a response body, including open streams.",
+            ),
+            &["method"],
+        )
+        .expect("valid metric definition");
         let grpc_tls_handshake_failures = IntCounterVec::new(
             Opts::new(
                 "bgp_grpc_tls_handshake_failures_total",
@@ -2476,8 +2505,8 @@ impl BgpMetrics {
             "Private families a peer began to owe whole: its owed-key set \
              outgrew its byte cap, a FlowSpec, BGP-LS or RT-Constrain \
              pass found the peer without credit, or a selection release \
-             owed it the family. Unicast, labeled unicast, VPN and EVPN then \
-             drain in bounded steps.",
+             owed it the family. Every family except RT-Constrain then \
+             drains in bounded steps.",
         )
         .expect("valid metric definition");
         let rib_outbound_eviction_recovery_seconds = HistogramVec::new(
@@ -2485,8 +2514,8 @@ impl BgpMetrics {
                 "bgp_rib_outbound_eviction_recovery_seconds",
                 "Wall-clock duration of one receiver's whole-table recovery build after preflight, \
                  through commit handling and cleanup, by data commit outcome (processed or commit_refused). \
-                 Covers owed-row cap evictions and post-release rebuilds for EVPN or labeled-unicast \
-                 state that a dirty resync deferred during a selection hold.",
+                 Covers owed-row cap evictions and post-release rebuilds for EVPN, BGP-LS or \
+                 labeled-unicast state that a dirty resync deferred during a selection hold.",
             )
             .buckets(actor_buckets_with_250ms()),
             &["outcome"],
@@ -2498,7 +2527,7 @@ impl BgpMetrics {
         let rib_outbound_owed_drain_step_seconds = HistogramVec::new(
             HistogramOpts::new(
                 "bgp_rib_outbound_owed_drain_step_seconds",
-                "Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor, by scope: cursor (up to 1,024 keys of a unicast, labeled-unicast, VPN or EVPN family owed whole, a charged ordinary envelope), keyed (up to 1,024 keys of an owed-key set), whole (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one absorbed for a waiting End-of-RIB).",
+                "Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor, by scope: cursor (up to 1,024 keys of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, a charged ordinary envelope), keyed (up to 1,024 keys of an owed-key set), whole (one whole-family pass of RT-Constrain, including one absorbed for a waiting End-of-RIB).",
             )
             .buckets(actor_buckets_with_250ms()),
             &["scope"],
@@ -4207,6 +4236,12 @@ impl BgpMetrics {
             .register(Box::new(grpc_authz_decisions.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(grpc_request_duration_seconds.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(grpc_requests_in_flight.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(grpc_tls_handshake_failures.clone()))
             .expect("metric not already registered");
         registry
@@ -4361,6 +4396,9 @@ impl BgpMetrics {
             .expect("metric not already registered");
         registry
             .register(Box::new(rib_stalled.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(LOG_LINES_DROPPED.clone()))
             .expect("metric not already registered");
         registry
             .register(Box::new(management_server_crashes.clone()))
@@ -4894,6 +4932,8 @@ impl BgpMetrics {
             session_event_source_dropped,
             session_event_history_evicted,
             grpc_authz_decisions,
+            grpc_request_duration_seconds,
+            grpc_requests_in_flight,
             grpc_credential_reloads,
             grpc_tls_handshake_failures,
             sighup_reload_outcomes,
@@ -6375,11 +6415,34 @@ impl BgpMetrics {
         }
     }
 
+    /// Count an admitted RPC until its response body ends or is dropped.
+    /// Use the static inventory path or `unknown`, never the request URI.
+    #[must_use]
+    pub fn grpc_request_guard(&self, method: &'static str) -> GrpcRequestGuard {
+        let gauge = self.0.grpc_requests_in_flight.with_label_values(&[method]);
+        gauge.inc();
+        GrpcRequestGuard(gauge)
+    }
+
+    /// Observe time to headers or earlier termination for an admitted RPC.
+    /// Use the same inventory label as [`Self::grpc_request_guard`] and
+    /// `response`, `error` or `cancelled` for the result at this boundary.
+    pub fn observe_grpc_request_duration(
+        &self,
+        method: &'static str,
+        result: &'static str,
+        elapsed: std::time::Duration,
+    ) {
+        self.0
+            .grpc_request_duration_seconds
+            .with_label_values(&[method, result])
+            .observe(elapsed.as_secs_f64());
+    }
+
     /// Record an ADR-0064 gRPC authorization decision.
     ///
-    /// Labels are deliberately bounded: method path, listener address,
-    /// and principal are emitted in structured logs by `rustbgpd-api`
-    /// rather than as Prometheus labels.
+    /// Raw paths, listener addresses and principals belong in structured
+    /// logs, not Prometheus labels.
     pub fn record_grpc_authz_decision(
         &self,
         tier: &str,
@@ -9366,6 +9429,16 @@ impl BgpMetrics {
                     .with_label_values(&[&worker.to_string()])
             })
             .collect()
+    }
+}
+
+/// One in-flight RPC. Move it from the handler future to the response body.
+#[derive(Debug)]
+pub struct GrpcRequestGuard(IntGauge);
+
+impl Drop for GrpcRequestGuard {
+    fn drop(&mut self) {
+        self.0.dec();
     }
 }
 

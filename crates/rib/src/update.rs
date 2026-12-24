@@ -3351,12 +3351,26 @@ pub fn retention_phases(
     if local_llgr_stale_time > 0 {
         for listed in llgr_families {
             let family = (listed.afi, listed.safi);
-            if listed.stale_time > 0 && !gr.contains(&family) && !llgr.contains(&family) {
+            if !gr.contains(&family) && !llgr.contains(&family) {
                 llgr.push(family);
             }
         }
+        llgr.retain(|&family| peer_stale_time(llgr_families, family) > Some(0));
     }
     (gr, llgr)
+}
+
+/// The Long-Lived Stale Time a peer gave `family`, or `None` if it did not
+/// list it. A peer can list a family more than once: the shortest time counts.
+pub(crate) fn peer_stale_time(
+    llgr_families: &[rustbgpd_wire::LlgrFamily],
+    family: (Afi, Safi),
+) -> Option<u32> {
+    llgr_families
+        .iter()
+        .filter(|listed| (listed.afi, listed.safi) == family)
+        .map(|listed| listed.stale_time)
+        .min()
 }
 
 /// Messages sent from peer sessions to the RIB manager.
@@ -3815,14 +3829,15 @@ pub enum RibUpdate {
         session_id: u64,
         /// Peer's RFC 4724 Restart State bit.
         peer_restart_state: bool,
-        /// The peer's OPEN carried a Graceful Restart capability, including
-        /// a helper-only capability that lists no family (RFC 4724 §3).
+        /// Both speakers advertised Graceful Restart. The peer may be
+        /// helper-only, with no listed families (RFC 4724 §3).
         peer_gr_helper: bool,
         /// Restart Time in the peer's GR capability (seconds). Zero skips
         /// the GR phase when this session is lost; the listed families
         /// still count as listed.
         peer_restart_time: u16,
-        /// Negotiated families present in the peer's GR capability.
+        /// Negotiated families in the peer's GR capability, for retaining
+        /// its stale routes on its restart, not for waiting on ours.
         peer_gr_families: Vec<(Afi, Safi)>,
         /// Peer negotiated both basic and enhanced route refresh (RFC 7313), so a
         /// collision-failback convergence wait on `BoRR`/`EoRR` is

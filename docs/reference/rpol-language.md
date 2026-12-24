@@ -1460,7 +1460,8 @@ pure inlined predicate cannot execute. Call the function in the
 applying policy instead.
 
 Migration example — factoring a computation repeated across policies
-(the step beyond a single-policy `let`):
+(the step beyond a single-policy `let`). These are two alternatives, not
+one file:
 
 ```rpol
 # Before: the damping formula is duplicated — and must be kept in
@@ -1473,7 +1474,9 @@ policy peer-in {
     term dampen { if min(route.as-path.len * 12, 1000) >= route.med { reject } }
     term rest { accept }
 }
+```
 
+```rpol
 # After: one definition, weights at the call sites.
 fn penalty(len: u32, weight: u32) -> u32 {
     let base = len * weight
@@ -2069,7 +2072,11 @@ error, and `expect p == error KIND` pins the kind (`error absent-operand`,
 kinds are compile diagnostics with a suggestion). `with` assertions
 cannot follow `== error` — an error discards every staged
 modification. In the daemon the same route is denied; the test form
-exists so CI can prove *which* rail fires:
+exists so CI can prove *which* rail fires. The policies named in the
+snippets here and below (`origin-pad`, `rs-hygiene`, `client-as64500`)
+are not shown; a test file must define or import its own.
+[The IXP pipeline cookbook](../cookbook/ixp-filter-pipeline.md) has a
+complete `rs-hygiene` and client example:
 
 ```rpol
 test missing-origin-fails-closed {
@@ -2309,19 +2316,21 @@ resolves them at config load / SIGHUP.
 <a id="migration-example--extracting-a-shared-library"></a>
 ### Migration example
 
-This example extracts a repeated bogon set into a shared library.
+This abbreviated example extracts a repeated bogon set into a shared library;
+`...` marks omitted entries and policy terms. These are two alternatives, not
+one file.
 
 ```rpol
-# Before: every edge policy file carries its own bogon list.
+# Before (abbreviated): every edge policy file carries its own bogon list.
 prefix-set bogons { 10.0.0.0/8 le 32, 192.168.0.0/16 le 32, ... }
 policy edge-in { term bogon { if route.prefix in bogons { reject } } ... }
 ```
 
 ```rpol
-# lib/bogons.rpol — the shared library (sets, fns, even policies):
+# lib/bogons.rpol — the shared library (sets, fns, even policies; abbreviated):
 prefix-set bogons { 10.0.0.0/8 le 32, 192.168.0.0/16 le 32, ... }
 
-# edge.rpol — after: one definition, imported where needed.
+# edge.rpol — after (abbreviated): one definition, imported where needed.
 import "lib/bogons.rpol"
 policy edge-in { term bogon { if route.prefix in bogons { reject } } ... }
 

@@ -64,11 +64,34 @@ thread_local! {
     /// the work-count units of the scaling contracts.
     static CHECKPOINTS: RefCell<std::collections::BTreeMap<&'static str, usize>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
+    /// The last stage and its passes not yet in `CHECKPOINTS`. A loop passes
+    /// one stage many times, and a map lookup for each is most of its cost.
+    static CHECKPOINT_RUN: Cell<(&'static str, usize)> = const { Cell::new(("", 0)) };
+}
+
+#[cfg(test)]
+fn tally_checkpoint(stage: &'static str) {
+    let (last, passes) = CHECKPOINT_RUN.get();
+    if std::ptr::eq(last, stage) {
+        CHECKPOINT_RUN.set((last, passes + 1));
+    } else {
+        tally_checkpoint_run();
+        CHECKPOINT_RUN.set((stage, 1));
+    }
+}
+
+#[cfg(test)]
+fn tally_checkpoint_run() {
+    let (stage, passes) = CHECKPOINT_RUN.replace(("", 0));
+    if passes > 0 {
+        CHECKPOINTS.with_borrow_mut(|counts| *counts.entry(stage).or_default() += passes);
+    }
 }
 
 /// Checkpoints passed on this thread so far; tests diff two readings.
 #[cfg(test)]
 pub(super) fn checkpoints() -> std::collections::BTreeMap<&'static str, usize> {
+    tally_checkpoint_run();
     CHECKPOINTS.with_borrow(Clone::clone)
 }
 
@@ -99,6 +122,7 @@ pub(super) fn take_first_group_retirement_work() -> [usize; 3] {
 
 #[cfg(test)]
 pub(super) fn checkpoint_count() -> usize {
+    tally_checkpoint_run();
     CHECKPOINTS.with_borrow(|counts| counts.values().sum())
 }
 
@@ -151,8 +175,7 @@ pub(crate) fn record_work(stage: &'static str, units: usize) {
 #[inline]
 pub(super) fn checkpoint(stage: Stage) {
     #[cfg(test)]
-    CHECKPOINTS
-        .with_borrow_mut(|counts| *counts.entry(stage.unwrap_or_default()).or_default() += 1);
+    tally_checkpoint(stage.unwrap_or_default());
     COUNTDOWN.with(|countdown| match countdown.get().remaining {
         0 => {}
         1 => {

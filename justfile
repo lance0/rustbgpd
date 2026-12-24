@@ -78,6 +78,10 @@ check-rs-control:
 check-wire:
     bash formal/wire/check.sh
 
+# Prove bounded byte and mask arithmetic on the Rust implementations.
+check-kani:
+    python3 formal/kani/check.py
+
 # Check session control ordering and outbound progress in TLC.
 check-session-fifo:
     bash formal/session-fifo/check.sh
@@ -157,6 +161,15 @@ check-session-takeover:
 # Check what a replay of a neighbor's kept routes accepts in TLC.
 check-kept-routes:
     bash formal/kept-routes/check.sh
+
+# Check what a client holds while its outbound prefix limit changes in TLC.
+check-outbound-limits:
+    bash formal/outbound-limits/check.sh
+
+# Name the formal models whose listed Rust functions changed since their last review.
+check-model-functions *args:
+    python3 -m unittest scripts/test_check_model_functions.py
+    python3 scripts/check-model-functions.py {{args}}
 
 
 # Check the pinned developer tooling versions.

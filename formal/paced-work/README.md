@@ -35,6 +35,7 @@ The second first-group column has a policy writer ordering the affected peer.
 | Selection release via End-of-RIB | C | C | A | Q | C | Q |
 | Selection deadline before seal | C | C | A | C | C | Q |
 | Outbound prefix limit | C | Q | C | Q | C | Q |
+| Removal of a limit that has withheld routes | C | Q | A | Q | C | Q |
 | Ordinary advertised-route read | C | C | C | Q | C | Q |
 | Readiness | C | C | C | C | C | C |
 
@@ -131,9 +132,10 @@ and bounds when the corresponding owner changes.
 | Model | RIB owner and decision |
 |---|---|
 | `Offer`, `Dispatch`, `Drain` | `first_group_order.rs`: `intake_for`, `reload_route_intake`, `retain_first_group_intent`; `first_group_build.rs`: `first_group_writer_claim`, `reserve_other_policy_destination` |
-| `refresh`, `read`, `readiness` | `route_refresh.rs`: `send_route_refresh_response_with_readiness`, `refresh_waits_for_registration`; `service_opportunity.rs`: `departure_read_allowed`; `mod.rs`: `run_actor`, `drain_readiness_queries` |
+| `refresh`, `read`, `readiness` | `route_refresh.rs`: `send_route_refresh_response_with_readiness`, `refresh_waits_for_registration`; `intake.rs`: `resend`, `waits_beside_fifo`; `service_opportunity.rs`: `departure_read_allowed`; `mod.rs`: `run_actor`, `drain_readiness_queries` |
 | `fanout`, `selection`, `deadline` | `distribution/release_fanout.rs`: `poll_unicast_release_distribution`; `selection_deferral.rs`: `mark_release_resync`, `run_released_selection_resyncs` |
-| `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `take_scan_page` |
+| `limit`, `unblock` | `outbound_prefix_limits.rs`: `install_outbound_limit` |
+| `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `take_scan_page`; `take_cohort_replay_page` and `repair_turn` for a shared first table, which reads the group's own table in prefix order before the buckets |
 | `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
 | `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |

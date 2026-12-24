@@ -6,6 +6,8 @@ TLC checks the model only. Nothing replays it through Rust: the action map below
 
 The pure election function has its own exhaustive Rust test instead, `every_edge_and_arrival_order_agrees_on_one_forwarder` in `crates/evpn/src/df_election.rs`. It covers every algorithm, preference and Don't-Preempt choice for up to four candidates of both address families, in every order.
 
+The rules come from RFC 7432 §8.5, RFC 8584 §2.2 and RFC 9785 §4. The Ethernet Tag of the default election is the VNI, which [RFC 8365 §8.1.5](https://www.rfc-editor.org/rfc/rfc8365#section-8.1.5) permits if the VNIs are consistent on all edges of the segment.
+
 ## Bounds
 
 Two edges with two VNIs on separate CE ports, and three configurations: default modulo, highest preference 1, and highest preference 2 with Don't Preempt. A run starts settled and has two outside changes from this list: a new configuration, a new link binding, a drain, a lost link, a lost BGP session between the edges, or a daemon crash. A lost link can return and a drain can end at any later point. Smaller runs cover the first start of both edges with either old kernel state, Don't Preempt on both edges, and three edges with one change.
@@ -75,7 +77,7 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - Incomplete or stale link and VLAN reads, which keep a port's flags unchanged and leave readiness undecided. The model reads a complete inventory.
 - Several DF Election communities on one route, which the daemon reads as the default algorithm.
 - Bridges whose flood flags cannot be written, or whose port serves several segments.
-- Flood flags that change outside the daemon. Linux turns flooding on when a port joins a bridge. The reconciler writes the flags again if a port that must suppress is found flooding (`suppressed_ports_that_flood` in `crates/evpn-linux/src/reconcile.rs`), but in the model only `Program` changes them.
+- Flood flags that change outside the daemon. Linux turns flooding on when a port joins a bridge. The reconciler writes the flags again if a port that must suppress is found flooding (`bum_ports_to_rewrite` in `crates/evpn-linux/src/reconcile.rs`), but in the model only `Program` changes them.
 - What remote edges send. A stopped daemon leaves its flags in place, but it withdraws its Type 3 route, so the model does not count it as a forwarder.
 
 ## Action map

@@ -36,7 +36,7 @@ job shape stop-plain "$(lasts Live Ends)"
 job shape stop-steady "$(lasts LiveTime Expires)"
 # The other long ones go first.
 for focus in local families stop-dataset stop-validation stop-paths-marked marked switch-marked \
-    stop-edit-marked stop-edit stop-marked stop-switch stop block-marked stop-reads stop-dataset-paths \
+    stop-edit-marked stop-edit stop-marked stop-switch stop-switch-paths stop block-marked stop-reads stop-dataset-paths \
     validation switch block block-plain block-set block-paths block-warning block-queue siblings siblings-marked received \
     stop-time stop-paths stop-plain stop-set stop-restart; do
     job shape "$focus"
@@ -111,6 +111,8 @@ job fault no-room block-warning Exact
 job fault extra-awaited validation Bounded
 job fault capped-left stop-paths-marked NoOrderStop
 job fault capped-data stop-dataset-paths NoOrderStop
+job fault capped-switch stop-switch-paths NoOrderStop
+job fault deadline-paths stop-paths NoOrderStop
 job fault newest-table stop-validation NoOrderStop
 job never starve steady Live Reaches
 job never peer-open stop-plain Live Ends

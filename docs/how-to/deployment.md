@@ -1395,6 +1395,12 @@ systemd's `Restart=on-failure`. If the config moves the socket, set
   These limits keep approximately 30 MB per container; recreate existing
   containers to apply them. The image cannot configure the host logging
   driver. Forward logs to an aggregator when longer retention is needed.
+  Docker's default log mode is blocking: when the log driver stalls, so does
+  the container's stdout. The daemon keeps routing and holds up to 8 MiB of
+  lines, then drops and
+  [counts](../reference/operations.md#grpc-audit-and-resource-guardrails) new
+  ones. `--log-opt mode=non-blocking` makes Docker drop them instead, from a
+  1 MB buffer by default, and the daemon cannot count those.
   Successful `read` authorization audits are DEBUG; counters and existing
   denied, error, sensitive-read, and mutation audit levels are unchanged.
 
@@ -2043,7 +2049,8 @@ tables to the file. Omitted values use the receiving release's defaults, as
 they do in hand-written TOML; this is not a cross-release semantic round-trip
 or downgrade compatibility promise. Once a new feature is configured, its
 section is retained; renamed fields use the current canonical spelling. An
-older binary can therefore still reject a newer persisted config. Restoring an
+older binary can therefore still reject a newer persisted config; v0.89.1, for
+example, rejects one that contains `retain_pre_policy`. Restoring an
 older version-controlled config also discards API-driven changes made since
 that saved copy, so reconcile those changes explicitly before the rollback.
 
@@ -2055,7 +2062,10 @@ verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
 locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
-those commit-confirm v3-only names. If the target predates any retained
+those commit-confirm v3-only names. Delete both after stopping the daemon:
+newer releases such as v0.89.1 read them, and can then start but
+[refuse every confirmed apply](../reference/operations.md#config-diff-dry-run-reload)
+while they remain. If the target predates any retained
 history format, preserve and move the complete `config-history/` directory
 aside after stopping the daemon and before installing the older binary. In
 particular, writable downgrade after a config-history v3 row has been published
@@ -2121,10 +2131,14 @@ processes is unsupported even when their configuration files differ.
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |
 | `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Fixed confidential provenance, digest, and file-identity metadata; no raw TOML. Published after the raw prior. | Until terminal cleanup; safe residue may remain |
 | `<absolute lexical config path>.commit-confirm-locator.json` | Confidential paths/digests and sole v3 pending boot authority; no raw TOML. Published last and checked before candidate contents. | Until durable unlink and parent sync make the transaction terminal |
+| `<recorded config target>.unconfirmed-<id>` | Unconfirmed config that a boot revert moved aside; can hold secrets. The daemon never deletes it. If deleted: only that copy is lost. | Yes |
+| `config-last-persist` | Modification time of the config file when the daemon last read or wrote it. Only `rbgp doctor` reads it. If deleted: `rbgp doctor` compares with the daemon's start time and can report the daemon's own config write as an outside change, until the next start or config write creates the file again. | Yes; rewritten at start |
 | `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
 | `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |
 | `fib-owned.json.stale` | At startup the daemon tries to rename an unreadable, malformed or unsupported FIB receipt here and starts owning nothing. For a changed `[[fib_tables]]` signature it copies the receipt here and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
 | `blackhole-owned.json` | Exact BLACKHOLE prefix authority. Mode `0600`; adoption and deletion require this receipt plus the kernel marker. | Yes |
+| `evpn-core-isolation-owned.json` | Links that an EVPN [core-isolation hold](../reference/configuration.md#evpn_core_isolation) took down; removed when none is left. If deleted while the daemon is stopped: nothing raises links that are still down, so raise them by hand. | Yes, while links are held |
+| `evpn-core-isolation-owned.json.lock` | Empty lock that keeps the daemon and `rustbgpd --release-core-isolation` apart; that command, which the host systemd units run after every stop, also creates it. Created again when needed. Delete it only while neither the daemon nor that command runs; otherwise two of them can change the links at the same time. | Yes |
 | `events.db`, `events.db-wal`, `events.db-shm`, `events.last_id`, `events.db.stale*` | Left behind by the removed durable event history. Current releases never open them; delete them after upgrading. Settle any pending commit-confirm with the previous release first (`rbgp config confirm` or `rbgp config abort`): a retained prior that still holds `[event_history]` stops the upgraded daemon at startup with "v3 commit-confirm boot authority is invalid or unavailable". To recover, reinstall the previous release and start it (its boot recovery restores the prior and ends the transaction), remove the section, then upgrade again. | Not used |
 | `crash/panic-*.toml` | Panic reports (message, location, thread, binary version, timestamp; never environment or arguments), written through a temporary file and renamed into place. Write-only; the newest 10 are kept, and `rbgp doctor` includes them in support bundles. An interrupted write can leave a `panic-*.toml.tmp` file, which retention and `rbgp doctor` ignore. | Yes |
 | `grpc.sock` | gRPC UDS endpoint (if `[global.telemetry.grpc_uds]` configured). | Recreated on start |

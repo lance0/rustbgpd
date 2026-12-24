@@ -1,10 +1,11 @@
 //! Replay a published single-best group through the registration lane. A full
 //! writer parks with its exact admitted-key proof and its scan position intact.
 //!
-//! Members that join one group table under the same view ride one scan of
-//! the Loc-RIB. The cohort keeps the pages it took in a log, and each member
-//! works through that log at its own writer's pace. A member that falls a
-//! whole log behind leaves the scan and reconciles on its own.
+//! Members that join one group table under the same view ride one scan: the
+//! table in prefix order, then the Loc-RIB for the keys without a row in it
+//! that a member needs. The cohort keeps the pages it took in a log, and each
+//! member works through that log at its own writer's pace. A member that falls
+//! a whole log behind leaves the scan and reconciles on its own.
 
 mod changes;
 
@@ -23,6 +24,7 @@ use super::distribution::{
     FreshUnicast, LazyCleanGroupPrior, OutboundCommitBatch, SharedUnicastPrecommit,
     SharedUnicastProbeCache,
 };
+use super::outbound_prefix_limits::OutboundPrefixLimits;
 use super::update_groups::admitted_recovery::{
     AdmittedKeyView, Failure, Key, OnReservationRefusal, ReplayRoom, SnapshotHandle,
 };
@@ -49,9 +51,10 @@ enum Phase {
 /// admissions and withdrawals never show in another's. The ledger counts the
 /// members; the last reference retires the universe.
 ///
-/// They also share one scan of the Loc-RIB. The pages the cohort took from
-/// it stay in a log until every rider has worked through them, so the scan
-/// visits each bucket once per pass however many members ride it.
+/// They also share one scan. The pages the cohort took from it stay in a log
+/// until every rider has worked through them, so the scan reads each table
+/// row, and each Loc-RIB bucket if a rider needs them, once per pass however
+/// many members ride it.
 struct Cohort {
     handle: SnapshotHandle,
     key: CohortKey,
@@ -79,7 +82,7 @@ struct Cohort {
 /// the others advance; the log holds at most this many pages for it.
 const COHORT_LOG_PAGES: usize = 64;
 
-/// One page of the cohort's scan: discovered buckets or changed keys.
+/// One page of the cohort's scan: discovered or changed keys.
 struct LogPage {
     keys: Vec<Prefix>,
     // Set by the first rider to take the page.
@@ -113,12 +116,16 @@ struct SharedRows {
 }
 
 /// A rider's place on its cohort's scan: the boundary at which the scan has
-/// passed every bucket since the member joined, and the next log page the
+/// passed the whole table since the member joined, and the next log page the
 /// member works through.
 #[derive(Clone, Copy)]
 struct Lap {
     end: ScanBoundary,
     seq: u64,
+    // The member's pass must read the Loc-RIB buckets too. A denied key has
+    // no row in the group table, and the member's own denial history can name
+    // keys the group no longer denies. Changes from here on are repairs.
+    denials: bool,
 }
 
 /// The group, its table stamp at enrollment and the view class: the
@@ -318,6 +325,17 @@ impl InitialMemberReplays {
 impl RibManager {
     pub(super) fn is_initial_member_replay(&self, peer: PeerId) -> bool {
         self.initial_member_replays.members.contains_key(&peer)
+    }
+
+    /// Whether the close stopped `peer`'s resync. Its scan sends no repairs,
+    /// so a later change goes straight to the writer.
+    pub(super) fn resync_stopped(&self, peer: PeerId) -> bool {
+        self.outbound_closing
+            && self
+                .initial_member_replays
+                .members
+                .get(&peer)
+                .is_some_and(|job| job.resync)
     }
 
     /// A rider evicted from its cohort can be reconciling without a dirty
@@ -645,7 +663,7 @@ impl RibManager {
             }
         };
         self.refresh_group_recovery_gauges();
-        let lap = self.join_cohort_scan(universe);
+        let lap = self.join_cohort_scan(peer, gid, universe);
         let previous = self.initial_member_replays.members.insert(
             peer,
             Replay {
@@ -917,6 +935,8 @@ impl RibManager {
             | Cause::ChangeOutsideScan
             | Cause::ReleaseFanout
             | Cause::SelectionRelease
+            // A removed outbound limit withheld rows from earlier pages.
+            | Cause::PrefixLimit
             | Cause::AlreadyDirty => true,
             // The paged reconcile resends only unicast. A rule admitted
             // since registration also needs fresh wire attributes on GSHUT.
@@ -924,7 +944,7 @@ impl RibManager {
                 !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
             }
             _ => false,
-        } && (!dirty || self.resync_reconcile_refusal(peer, Live).is_ok());
+        } && (!dirty || self.resync_reconcile_refusal(peer, Live, None).is_ok());
         let mut cause = cause;
         if reconcilable
             && self
@@ -1071,10 +1091,12 @@ impl RibManager {
     /// table below the pacing threshold, a selection hold, an owed-row cap
     /// eviction (counted as `owed_row_cap`), a selection-held rebuild, or a
     /// replay that already counted the fallback that made the member dirty.
+    /// `destination` is the group a policy move is about to put `peer` in.
     fn resync_reconcile_refusal(
         &self,
         peer: PeerId,
         entry: ReconcileEntry,
+        destination: Option<usize>,
     ) -> Result<usize, Option<PacedFallbackCause>> {
         use PacedFallbackCause as Cause;
         let live = entry == ReconcileEntry::Live;
@@ -1131,6 +1153,12 @@ impl RibManager {
             return Err(None);
         }
         let cause = if !self.paced_session_shape(record)
+            // The session record can already have the policy of a move that
+            // has not run. The pages come from the group's table.
+            || self
+                .group_ribs
+                .get(&destination.unwrap_or(gid))
+                .is_some_and(|group| group.per_client_best && group.export_chain.is_some())
             || self
                 .peer_otc_blocked
                 .get(&peer)
@@ -1146,7 +1174,10 @@ impl RibManager {
             .is_none_or(|group| group.evpn_table_stamp == 0)
         {
             Cause::UnpublishedTable
-        } else if self.outbound_prefix_limits.contains_key(&peer)
+        } else if self
+            .outbound_prefix_limits
+            .get(&peer)
+            .is_some_and(OutboundPrefixLimits::configured)
             || self.configured_outbound_limit(peer)
         {
             Cause::PrefixLimit
@@ -1195,7 +1226,7 @@ impl RibManager {
         {
             return false;
         }
-        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean) {
+        let gid = match self.resync_reconcile_refusal(peer, ReconcileEntry::Clean, None) {
             Ok(gid) => gid,
             Err(cause) => {
                 // A direct force bypasses the dirty tick's fallback accounting.
@@ -1268,7 +1299,7 @@ impl RibManager {
                 return Ok(());
             }
         }
-        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty)?;
+        let gid = self.resync_reconcile_refusal(peer, ReconcileEntry::Dirty, None)?;
         if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
@@ -1291,7 +1322,7 @@ impl RibManager {
         } else {
             ReconcileEntry::Dirty
         };
-        let Ok(source) = self.resync_reconcile_refusal(peer, entry) else {
+        let Ok(source) = self.resync_reconcile_refusal(peer, entry, Some(destination)) else {
             return false;
         };
         // Don't transfer an unfinished proof universe or another writer's
@@ -1490,8 +1521,15 @@ impl RibManager {
             self.abort_initial_member_replay(peer);
             return;
         }
-        // A late rewind or regroup can put a stopped resync back on the queue.
-        if self.outbound_closing && job.resync {
+        // A late rewind, regroup or dirty tick can put a stopped resync on the
+        // queue. It sends no page, but a dirty tick took over a change that the
+        // full writer missed: withdraw what the member lost, once there is room.
+        if self.resync_stopped(peer) {
+            if self.outbound_channel_full(peer) {
+                self.initial_member_replays.blocked.push_back(peer);
+            } else {
+                self.flush_reconcile_withdrawals(peer);
+            }
             return;
         }
         let gid = job.gid;
@@ -1635,6 +1673,7 @@ impl RibManager {
         {
             self.clear_grouped_member_synced(peer);
         }
+        self.settle_limit_inventory(peer, None);
         self.retire_completed_initial_group_admitted(peer);
         self.settle_free_eor(peer);
         true
@@ -1657,17 +1696,12 @@ impl RibManager {
         };
         if cohort.walked {
             let replay = replays.members.get_mut(&peer).expect("live replay");
+            replay.phase = Phase::Send;
             // No rider has sent anything before the first discovery page.
             // A scan registered earlier would log changes already covered by
             // that first pass and could overflow during proof preparation.
             // A member that left for a reconcile has its own scan instead.
-            if replay.lap.is_some() && cohort.scan.is_none() {
-                let scan = replays.next_scan;
-                replays.next_scan = replays.next_scan.wrapping_add(1);
-                self.loc_rib.start_cohort_replay_scan(scan);
-                cohort.scan = Some(scan);
-            }
-            replay.phase = Phase::Send;
+            self.start_cohort_scan(peer, gid);
             return true;
         }
         let table = &self.group_ribs[&gid].table;
@@ -1788,14 +1822,12 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("initial_member_replay_units", units);
         if !routes.is_empty() || !withdraw.is_empty() {
-            // A withdrawal is of a held key, so an empty prior means the page
-            // resends and withdraws nothing the member holds.
             let batch = OutboundCommitBatch {
                 slot: operation.slot(),
                 force_unicast_replay: true,
                 unicast_otc_prechecked: true,
+                fresh_unicast: FreshUnicast::page(replay.universe, withdraw.is_empty(), positions),
                 withdraw,
-                fresh_unicast: FreshUnicast::page(replay.universe, prior.is_empty(), positions),
                 ..OutboundCommitBatch::with_unicast(routes.into(), actions.into())
             };
             if !self.commit_initial_member_batch(peer, batch, prior, None) {
@@ -1840,11 +1872,15 @@ impl RibManager {
             .map(|afi| self.selection_peer_convergence_held(peer, (afi, Safi::Unicast)));
         let rs_control = self.rs_control_context(peer);
         // Until R1 finishes, adding GSHUT can make even an unchanged
-        // slot too large. A GR helper can retain it across our Cease.
+        // slot too large, and a change that the member missed before R1
+        // began, or whose record a restart dropped, is known only to R1.
+        // After it, only a recorded change can be too large. A GR helper
+        // can retain any of them across our Cease.
+        let all = job.forced || (job.swept.is_none() && !job.sweep_done);
         let encoder = self
             .peer_export_encoders
             .get(&peer)
-            .filter(|_| job.forced)
+            .filter(|_| all || job.changes.unsent())
             .map(|e| e.snapshot());
         let mut withdraw = Vec::new();
         let mut prior = FastSet::default();
@@ -1866,7 +1902,7 @@ impl RibManager {
                 if held[usize::from(matches!(prefix, Prefix::V6(_)))] {
                     continue;
                 }
-                if encoder.is_none() {
+                if encoder.is_none() || !(all || job.changes.coalesced(&prefix)) {
                     if !group.member_retains(peer, &prefix, id, rs_control) {
                         remove(prefix, id);
                     }
@@ -1902,7 +1938,7 @@ impl RibManager {
             }
             let (results, _) = super::distribution::probe_exact_export_announcements(
                 peer,
-                encoder.as_deref().expect("only forced rows need probes"),
+                encoder.as_deref().expect("only probed rows are candidates"),
                 &candidates,
                 &mut || self.replacement_checkpoint(false),
             );
@@ -2131,7 +2167,8 @@ impl RibManager {
 
     /// Reserve a place on the cohort scan. A late rider still needs a
     /// complete pass from the current cursor, not from its first send.
-    fn join_cohort_scan(&mut self, universe: SnapshotHandle) -> Lap {
+    fn join_cohort_scan(&mut self, peer: PeerId, gid: usize, universe: SnapshotHandle) -> Lap {
+        let denials = self.replay_reconciles_denials(peer, gid);
         let replays = &mut self.initial_member_replays;
         let cohort = replays
             .cohorts
@@ -2144,7 +2181,32 @@ impl RibManager {
                 self.loc_rib.cohort_replay_lap_end(scan)
             }),
             seq: cohort.base + cohort.log.len() as u64,
+            denials,
         }
+    }
+
+    /// Start the scan of `peer`'s cohort, once it has walked its table and a
+    /// rider is about to send. Each rider's need for the denied keys is read
+    /// again. No denial would be missed without that, but if the last one goes
+    /// during the walk, this saves the pass over the buckets.
+    fn start_cohort_scan(&mut self, peer: PeerId, gid: usize) {
+        let Some((index, None, _)) = self.ride(peer) else {
+            return;
+        };
+        let riders: Vec<_> = self.cohort_riders(index).map(|(peer, _)| peer).collect();
+        for rider in riders {
+            let denials = self.replay_reconciles_denials(rider, gid);
+            let replay = self.initial_member_replays.members.get_mut(&rider);
+            replay
+                .and_then(|replay| replay.lap.as_mut())
+                .expect("rider")
+                .denials = denials;
+        }
+        let replays = &mut self.initial_member_replays;
+        let scan = replays.next_scan;
+        replays.next_scan = scan.wrapping_add(1);
+        self.loc_rib.start_cohort_replay_scan(scan);
+        replays.cohorts[index].scan = Some(scan);
     }
 
     /// A rider of `universe`'s cohort left its scan. The last one stops the
@@ -2219,8 +2281,8 @@ impl RibManager {
     }
 
     /// The state of the scan `peer` reads: its own, or its cohort's as the
-    /// member sees it. A rider is ready once the scan has passed every
-    /// bucket since it joined, it has worked through the whole log, and no
+    /// member sees it. A rider is ready once the scan has made a whole
+    /// pass since it joined, it has worked through the whole log, and no
     /// changed key waits for a page.
     fn replay_scan_status(&self, peer: PeerId) -> RegistrationScanStatus {
         let replays = &self.initial_member_replays;
@@ -2308,6 +2370,7 @@ impl RibManager {
         let (index, scan, lap) = self.ride(peer).expect("rider");
         let scan = scan.expect("discovery starts before the first send");
         let cohort = &self.initial_member_replays.cohorts[index];
+        let (handle, gid) = (cohort.handle, cohort.key.0);
         if lap.seq == cohort.base + cohort.log.len() as u64 {
             #[cfg(test)]
             let depth = self
@@ -2319,10 +2382,24 @@ impl RibManager {
             if cohort.log.len() >= depth {
                 self.evict_cohort_laggards(index);
             }
-            // A member that has seen every bucket takes only repairs: the
+            // A member that has seen a whole pass takes only repairs: the
             // rest of the pass belongs to riders that joined later.
             let discover = !self.loc_rib.cohort_replay_lap_reached(scan, lap.end);
-            let page = self.loc_rib.take_cohort_replay_page(scan, discover);
+            // The denied keys come last in a pass, and only while a rider
+            // still owes itself some.
+            let denials = discover
+                && self.initial_member_replays.members.values().any(|replay| {
+                    replay.universe == Some(handle)
+                        && replay.lap.is_some_and(|lap| {
+                            lap.denials && !self.loc_rib.cohort_replay_lap_reached(scan, lap.end)
+                        })
+                });
+            let page = self.loc_rib.take_cohort_replay_page(
+                scan,
+                discover,
+                &self.group_ribs[&gid].table,
+                denials,
+            );
             #[cfg(test)]
             {
                 let visits = page.bucket_visits + page.repairs;

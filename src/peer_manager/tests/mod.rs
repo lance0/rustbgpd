@@ -1877,6 +1877,7 @@ fn test_negotiated_session(route_refresh: bool) -> rustbgpd_transport::Negotiate
         add_path_receive_families: Vec::new(),
         peer_route_refresh: route_refresh,
         import_replay_available: route_refresh,
+        import_data_replay_available: route_refresh,
         peer_enhanced_route_refresh: false,
         peer_extended_message: false,
         outbound_max_message_bytes: rustbgpd_wire::MAX_MESSAGE_LEN,
@@ -2200,6 +2201,7 @@ fn spawn_rfc8212_rib_stub(
 
 mod admin_down;
 mod bfd;
+mod bfd_walk;
 mod bmp_periodic;
 mod candidate_sources;
 mod cohort_budgets;
@@ -2243,7 +2245,6 @@ mod snapshots;
 mod soft_reset;
 mod staged_registration;
 mod transport_config;
-#[cfg(target_os = "linux")]
 mod unnumbered;
 mod wait_sites;
 mod walk_events;

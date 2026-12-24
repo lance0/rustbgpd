@@ -794,6 +794,33 @@ fn an_ineligible_member_takes_one_counted_resync() {
     crate::manager::tests::assert_paced_fallbacks(&small.manager.metrics, &[]);
 }
 
+/// A full writer missed a replacement, now too large, before the resend
+/// began. The resend has no record of it, but the close finds it.
+#[test]
+fn close_withdraws_a_route_replaced_before_the_resend_began() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let mut lagged = Lagged::new(4 * 1024, 2, 0);
+    let key = prefixes(500)[0];
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(1, [ExactExportKey::Unicast(key, 0)]);
+    lagged
+        .manager
+        .peer_export_encoders
+        .insert(lagged.peer, encoder);
+    lagged.set(500, OTHER, Some(300));
+    lagged.tick();
+    assert!(lagged.reconciling() && lagged.state.contains_key(&key));
+    let (reply, mut ack) = oneshot::channel();
+    lagged
+        .manager
+        .handle_update(RibUpdate::BeginClose { reply });
+    ack.try_recv().unwrap();
+    lagged.read();
+    assert!(!lagged.state.contains_key(&key));
+}
+
 #[test]
 fn refused_reconcile_retries_count_once_until_the_dirty_episode_ends() {
     let mut lagged = Lagged::new(V4_ROWS, 2, 30);
@@ -898,6 +925,35 @@ fn a_large_retained_proof_counts_ineligible_resync() {
         &lagged.manager.metrics,
         &[("grouped_resync", "prefix_limit", 1.0)],
     );
+}
+
+// A removed limit that still owes its recovery withholds nothing, so it does
+// not keep a member's resync out of its pages. The last page also ends the
+// recovery, so the member is sent its table once.
+#[test]
+fn a_removed_limit_leaves_the_resync_in_pages() {
+    let rows = u16::try_from(2 * REGISTRATION_PAGE_SIZE).unwrap();
+    let mut lagged = Lagged::new(rows, 2, 0);
+    let (peer, cap) = (lagged.peer, u32::from(rows) + 1);
+    set_resync_limit(&mut lagged.manager, peer, 1, Some(cap));
+    set_resync_limit(&mut lagged.manager, peer, 2, None);
+    assert!(lagged.manager.outbound_prefix_limits.contains_key(&peer));
+    assert!(lagged.manager.dirty_peers.contains(&peer));
+    lagged.read();
+    assert_eq!(lagged.tick(), 0, "the recovery ran ahead of the resync");
+    assert!(lagged.reconciling());
+    let mut sent = 0;
+    while lagged.reconciling() {
+        // The pages end the recovery, so no tick may spend its turn on it.
+        assert!(!lagged.manager.outbound_limit_recovery_runnable());
+        sent += lagged.turn();
+    }
+    assert_eq!(sent, lagged.state.len(), "the table, once");
+    lagged.assert_exact();
+    assert!(!lagged.manager.outbound_limit_recovery_pending());
+    assert!(!lagged.manager.outbound_prefix_limits.contains_key(&peer));
+    assert_eq!(lagged.reconciles(), 1);
+    crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
 }
 
 // A marker the member already owes is held through the reconcile and sent
@@ -1369,7 +1425,9 @@ fn outbound_limit_transitions_mid_grouped_resync() {
                 assert!(lagged.manager.outbound_limit_recovery_pending());
                 assert!(!lagged.manager.drain_outbound_limit_recovery());
                 let _ = finish_resync(&mut lagged);
-                assert!(lagged.manager.drain_outbound_limit_recovery());
+                // Only a raised limit still needs a recovery of its own.
+                let recovered = lagged.manager.drain_outbound_limit_recovery();
+                assert_eq!(recovered, next.is_some());
                 let r = finish_resync(&mut lagged);
                 assert!(!lagged.manager.outbound_limit_recovery_pending() && lagged.markers == 1);
                 if let Some(lim) = next {
@@ -1383,4 +1441,679 @@ fn outbound_limit_transitions_mid_grouped_resync() {
             }
         }
     }
+}
+
+/// Install a limit just above what the member holds, turn until it withholds
+/// a route, then remove it. The replay must still have pages to send.
+fn block_then_remove(lagged: &mut Lagged, txn: u64) {
+    let peer = lagged.peer;
+    lagged.read();
+    let cap = u32::try_from(lagged.state.len()).unwrap() + 1;
+    set_resync_limit(&mut lagged.manager, peer, txn, Some(cap));
+    while lagged.reconciling() && !lagged.manager.outbound_blocking(peer, Afi::Ipv4) {
+        lagged.turn();
+    }
+    assert!(lagged.reconciling() && lagged.manager.outbound_blocking(peer, Afi::Ipv4));
+    set_resync_limit(&mut lagged.manager, peer, txn + 1, None);
+}
+
+/// A member two pages behind, with rows it was never sent, mid-reconcile.
+fn growing(rows: u16) -> Lagged {
+    let mut lagged = Lagged::new(rows, 2, 0);
+    for n in 0..200_u16 {
+        lagged.set(rows + n, OTHER, Some(100));
+    }
+    lagged.tick();
+    assert!(lagged.reconciling());
+    lagged
+}
+
+fn assert_unlimited(lagged: &Lagged) {
+    let m = &lagged.manager;
+    assert!(!m.outbound_limit_recovery_pending(), "a recovery outlived");
+    assert!(m.outbound_prefix_limits.is_empty(), "a set outlived");
+    let rows = m.outbound_prefix_limit_rows(lagged.peer);
+    let row = rows.iter().find(|r| r.family == "ipv4_unicast").unwrap();
+    assert_eq!(
+        (row.usage, row.limit, row.blocking),
+        (lagged.state.len() as u64, None, false)
+    );
+}
+
+// Every client is behind when the fleet loses its limit, and every resync
+// goes out in pages. Each client gets the table once, and its set of what it
+// was sent goes with its last page: none waits for a recovery of its own.
+#[test]
+fn a_paged_fleet_removal_leaves_no_set_behind_a_resync() {
+    use crate::manager::tests::outbound_prefix_limits::{
+        apply, fill_writer, limit_config, prepare,
+    };
+    let rows = u16::try_from(2 * REGISTRATION_PAGE_SIZE).unwrap();
+    for clients in [8_u8, 32] {
+        let (mut m, _tx, _) = fixture(0);
+        m.first_group_build_min_routes = usize::MAX;
+        m.initial_member_replays.min_routes = Some(usize::MAX);
+        let peers: Vec<_> = (1..=clients).map(receiver).collect();
+        let mut feeds: Vec<_> = peers
+            .iter()
+            .map(|&peer| member_with(&mut m, peer, 4, None, false))
+            .collect();
+        finish(&mut m);
+        for rx in &mut feeds {
+            while rx.try_recv().is_ok() {}
+        }
+        let limits: Vec<_> = peers.iter().map(|&peer| (peer, Some(1), None)).collect();
+        prepare(&mut m, 1, limit_config(&limits, &[])).unwrap();
+        apply(&mut m, 1, true).unwrap();
+        m.initial_member_replays.min_routes = Some(1);
+        let held: Vec<_> = peers.iter().map(|&peer| fill_writer(&m, peer)).collect();
+        let table = (0..rows).map(|i| route(prefixes(i)[0], SOURCE, 100));
+        m.handle_update(test_routes_received(peer_v4(SOURCE), table.collect()));
+        drain_route_chunks(&mut m);
+        prepare(&mut m, 2, limit_config(&[], &[])).unwrap();
+        apply(&mut m, 2, true).unwrap();
+        assert_eq!(m.outbound_prefix_limits.len(), peers.len());
+        drop(held);
+        let mut sent = vec![0; peers.len()];
+        let mut paged = HashSet::new();
+        for _ in 0..64 * peers.len() {
+            if m.resync_tick_pending() {
+                m.resync_dirty_peers_bounded();
+            }
+            for _ in 0..4 {
+                m.wake_initial_member_replay();
+                m.advance_pending_initial_registration();
+            }
+            for ((rx, sent), &peer) in feeds.iter_mut().zip(&mut sent).zip(&peers) {
+                while let Ok(page) = rx.try_recv() {
+                    *sent += page.announce.len();
+                }
+                if m.is_initial_member_replay(peer) {
+                    paged.insert(peer);
+                } else if !m.dirty_peers.contains(&peer) {
+                    assert!(
+                        !m.outbound_prefix_limits.contains_key(&peer),
+                        "{clients} clients: {peer} kept its set after its resync"
+                    );
+                }
+            }
+        }
+        assert_eq!(paged.len(), peers.len(), "a resync ran in one turn");
+        assert!(m.outbound_prefix_limits.is_empty() && !m.resync_tick_pending());
+        assert!(
+            sent.iter().all(|&sent| sent == usize::from(rows)),
+            "{clients} clients were sent {sent:?} rows"
+        );
+        crate::manager::tests::assert_paced_fallbacks(&m.metrics, &[]);
+    }
+}
+
+// A limit that withheld nothing leaves no gap in the pages already sent, so
+// its removal does not restart the replay.
+#[test]
+fn removing_an_unused_limit_keeps_the_reconcile_at_its_page() {
+    let mut lagged = growing(4 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap());
+    lagged.turn();
+    let peer = lagged.peer;
+    set_resync_limit(&mut lagged.manager, peer, 1, Some(100_000));
+    lagged.turn();
+    set_resync_limit(&mut lagged.manager, peer, 2, None);
+    lagged.settle(|_, _| {});
+    assert_unlimited(&lagged);
+    lagged.assert_paced(&[]);
+}
+
+// A limit set and removed again and again restarts the reconcile at most
+// `MAX_REARMS` times; then one counted resync sends the table.
+#[test]
+fn repeated_limit_edits_cannot_hold_a_reconcile_back() {
+    let mut lagged = growing(2 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap());
+    let mut edits = 0;
+    while lagged.reconciling() {
+        assert!(edits < 20, "the edits kept the reconcile from finishing");
+        block_then_remove(&mut lagged, 1 + 2 * edits);
+        // Each round needs a prefix the member does not hold.
+        lagged.set(10_000 + u16::try_from(edits).unwrap(), OTHER, Some(100));
+        edits += 1;
+    }
+    assert_eq!(
+        edits,
+        u64::from(crate::manager::initial_member_replay::MAX_REARMS) + 1
+    );
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    assert_unlimited(&lagged);
+    assert_eq!(lagged.units(), [1, 0, 0], "one counted resync");
+    crate::manager::tests::assert_paced_fallbacks(
+        &lagged.manager.metrics,
+        &[
+            ("grouped_resync", "lag", 1.0),
+            ("grouped_resync", "prefix_limit", 8.0),
+        ],
+    );
+}
+
+// Whatever arrives after a limit was set and removed between two pages, the
+// member ends with the exact table, its exact usage and no set or recovery.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of events, each with its cause and cost"
+)]
+fn events_after_a_limit_removed_between_pages_keep_routes_and_usage() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Event {
+        Churn,
+        Departure,
+        Reload,
+        Split,
+        Flap,
+        Refresh,
+        Release,
+        Limit,
+        Read,
+    }
+    for event in [
+        Event::Churn,
+        Event::Departure,
+        Event::Reload,
+        Event::Split,
+        Event::Flap,
+        Event::Refresh,
+        Event::Release,
+        Event::Limit,
+        Event::Read,
+    ] {
+        for turns in [0, 1] {
+            let rows = 3 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+            let mut lagged = growing(rows);
+            let peer = lagged.peer;
+            block_then_remove(&mut lagged, 1);
+            // Before the rewind takes effect, and behind its first page.
+            for _ in 0..turns {
+                lagged.turn();
+            }
+            assert!(lagged.reconciling(), "{event:?}");
+            let mut causes = vec![("grouped_resync", "prefix_limit", 1.0)];
+            let mut units = [0; 3];
+            match event {
+                Event::Churn => {
+                    for n in 0..60 {
+                        lagged.set(n * 31, OTHER, Some(300));
+                        lagged.set(n * 31 + 7, SOURCE, None);
+                        lagged.set(rows + 300 + n, OTHER, Some(100));
+                    }
+                }
+                Event::Departure => {
+                    lagged.manager.handle_update(RibUpdate::PeerDown {
+                        peer: peer_v4(OTHER),
+                        session_id: 0,
+                    });
+                    drain_source_departure(&mut lagged.manager);
+                    drain_route_chunks(&mut lagged.manager);
+                    for paths in lagged.model.values_mut() {
+                        paths.remove(&OTHER);
+                    }
+                    lagged.model.retain(|_, paths| !paths.is_empty());
+                }
+                Event::Reload => {
+                    let (reply, mut result) = oneshot::channel();
+                    lagged
+                        .manager
+                        .handle_update(RibUpdate::ReplacePeerExportPolicy {
+                            expected_registration: None,
+                            peer,
+                            export_policy: Some(community_chain(TAG)),
+                            reply,
+                        });
+                    result.try_recv().unwrap().unwrap();
+                    // The new group and the member's one resync.
+                    units = [1, 0, 1];
+                    causes.insert(0, ("grouped_resync", "group_changed", 1.0));
+                }
+                Event::Split => {
+                    lagged.manager.handle_update(RibUpdate::PeerSlowState {
+                        peer,
+                        session_id: 7,
+                        slow: true,
+                    });
+                    assert!(lagged.manager.grouped_member_of(peer).is_none());
+                    // The member has no group left to page from.
+                    units = [1, 0, 0];
+                    causes.insert(0, ("grouped_resync", "group_changed", 1.0));
+                    causes.insert(1, ("grouped_resync", "ineligible_shape", 1.0));
+                }
+                Event::Flap => {
+                    lagged.manager.handle_update(RibUpdate::PeerDown {
+                        peer,
+                        session_id: 7,
+                    });
+                    assert_unlimited_record_gone(&lagged);
+                    continue;
+                }
+                Event::Refresh => {
+                    lagged
+                        .manager
+                        .handle_update(RibUpdate::RouteRefreshRequest {
+                            peer,
+                            session_id: 7,
+                            afi: FAMILY.0,
+                            safi: FAMILY.1,
+                            queued: Arc::default(),
+                        });
+                }
+                Event::Release => {
+                    lagged.manager.set_owed_release_open(FAMILY, true);
+                    assert!(lagged.manager.track_late_release_join(peer));
+                    lagged.manager.set_owed_release_open(FAMILY, false);
+                    lagged.tick();
+                    if turns == 1 {
+                        causes.push(("grouped_resync", "selection_release", 1.0));
+                    }
+                }
+                Event::Limit => {
+                    block_then_remove(&mut lagged, 3);
+                    causes[0].2 = 2.0;
+                }
+                Event::Read => {
+                    assert_eq!(lagged.listing(), Err(RoutePageError::ResyncInProgress));
+                }
+            }
+            lagged.settle(|_, _| {});
+            if event == Event::Refresh {
+                // The answer the client asked for, with its marker, follows
+                // the resync.
+                assert_unlimited(&lagged);
+                assert_eq!(lagged.markers, 1);
+                lagged.tick();
+                lagged.markers -= 1;
+            }
+            lagged.assert_exact();
+            assert_unlimited(&lagged);
+            assert!(lagged.listing().is_ok(), "{event:?}");
+            assert_eq!(lagged.units(), units, "{event:?} {turns}");
+            crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &causes);
+        }
+    }
+}
+
+/// A departed session keeps neither its set nor its recovery.
+fn assert_unlimited_record_gone(lagged: &Lagged) {
+    assert!(!lagged.reconciling());
+    assert!(!lagged.manager.outbound_limit_recovery_pending());
+    assert!(lagged.manager.outbound_prefix_limits.is_empty());
+}
+
+// Random limit edits and churn before every turn, from none up to a table
+// that blocks. A limit is then removed, wherever the replay is.
+#[test]
+fn random_limit_edits_during_a_reconcile_end_with_the_exact_table() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let mut paged = 0;
+    for seed in 1..=64_u64 {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let rows = 2 * u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+        let mut lagged = growing(rows);
+        let peer = lagged.peer;
+        let mut txn = 0;
+        let edit = |lagged: &mut Lagged, txn: &mut u64, cap| {
+            *txn += 1;
+            let config = limit_config(&[(peer, cap, None)], &[]);
+            if prepare(&mut lagged.manager, *txn, config).is_ok() {
+                apply(&mut lagged.manager, *txn, true).unwrap();
+            }
+        };
+        for _ in 0..3 + roll(6) {
+            for _ in 0..roll(3) {
+                let i = u16::try_from(roll(u64::from(rows) + 400)).unwrap();
+                let pref = [None, Some(150), Some(300)][usize::try_from(roll(3)).unwrap()];
+                lagged.set(i, OTHER, pref);
+            }
+            match roll(8) {
+                0..=3 => {
+                    let cap = lagged.state.len() as u64 + roll(150);
+                    edit(&mut lagged, &mut txn, Some(u32::try_from(cap).unwrap()));
+                }
+                4 | 5 => edit(&mut lagged, &mut txn, None),
+                6 => {
+                    lagged.manager.mark_outbound_dirty(peer);
+                }
+                _ => {}
+            }
+            if lagged.reconciling() {
+                lagged.turn();
+            } else {
+                lagged.tick();
+            }
+        }
+        paged += usize::from(lagged.reconciling());
+        edit(&mut lagged, &mut txn, None);
+        lagged.settle(|_, _| {});
+        // A client that was caught up at the removal gets its own recovery.
+        while lagged.manager.outbound_limit_recovery_pending() {
+            lagged.tick();
+        }
+        lagged.assert_exact();
+        assert_unlimited(&lagged);
+    }
+    assert!(paged > 16, "only {paged} removals met a live reconcile");
+}
+
+// Random edits of both families' limits on three clients of one group, with
+// full writers, churn, refreshes, slow splits and (every third seed) a
+// selection hold on one family. With all limits gone and every client
+// reading, the family without a hold must converge before the hold ends.
+//
+// Chosen from 120 seeds: 2, 7 and 8 fail if a removal does not restart the
+// pages, and 48, 84 and 120 if a recovery waits behind the other family's hold.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one random history: the fleet, its edits and the two checks"
+)]
+fn random_two_family_limit_edits_converge_before_a_hold_ends() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    const WAIT: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 222);
+    fn read(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, wire: &mut Inventory, seed: u64) {
+        while let Ok(page) = rx.try_recv() {
+            for (prefix, _) in page.unicast_withdrawals() {
+                assert!(
+                    wire.remove(prefix).is_some(),
+                    "seed {seed}: withdrew unsent {prefix}"
+                );
+            }
+            for row in page.announce.iter() {
+                if page.announce_source_exclusion != Some(row.peer) {
+                    wire.insert(row.prefix, (row.peer, row.local_pref()));
+                }
+            }
+        }
+    }
+    fn drive(m: &mut RibManager, n: u64) {
+        if n.is_multiple_of(2) && m.resync_tick_pending() {
+            m.resync_dirty_peers_bounded();
+        }
+        m.wake_initial_member_replay();
+        m.advance_pending_initial_registration();
+        drain_unicast_release(m);
+        drain_source_departure(m);
+    }
+    let v6_of = |p: &Prefix| usize::from(matches!(p, Prefix::V6(_)));
+    let (mut blocked, mut paged, mut held_seeds, mut delayed) = (0, 0, 0, Vec::new());
+    for seed in (1..=8_u64).chain([48, 84, 120]) {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut roll = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let rows = 1300_u16;
+        let (m, _tx, _) = fixture(rows);
+        let held = usize::try_from(seed / 3 % 2).unwrap();
+        let mut m = if seed % 3 == 0 {
+            m.with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_mins(5),
+                waiters: vec![SelectionDeferralWaiterConfig {
+                    peer: peer_v4(WAIT).into(),
+                    families: vec![DUAL[held]],
+                }],
+            })
+        } else {
+            m
+        };
+        m.first_group_build_min_routes = usize::MAX;
+        m.initial_member_replays.min_routes = Some(1);
+        let peers = [receiver(1), receiver(2), receiver(3)];
+        let mut slow = [false; 3];
+        let mut feeds: Vec<_> = peers
+            .iter()
+            .map(|&peer| {
+                let (tx, rx) = mpsc::channel(3);
+                let mut up = test_peer_up(peer, 7, tx);
+                if let RibUpdate::PeerUp {
+                    is_ebgp,
+                    route_reflector_client,
+                    sendable_families,
+                    ..
+                } = &mut up
+                {
+                    *is_ebgp = false;
+                    *route_reflector_client = true;
+                    *sendable_families = DUAL.to_vec();
+                }
+                m.handle_update(up);
+                (rx, Inventory::new())
+            })
+            .collect();
+        // Reach the initial table, then fall behind it with a full writer.
+        for n in 0..200 {
+            for (rx, wire) in &mut feeds {
+                read(rx, wire, seed);
+            }
+            drive(&mut m, n);
+        }
+        assert!(
+            feeds
+                .iter()
+                .all(|(_, wire)| wire.len() == 2 * usize::from(rows))
+        );
+        for i in 0..40_u16 {
+            for f in 0..2 {
+                let row = route(prefixes(i)[f], OTHER, 200);
+                m.handle_update(test_routes_received(peer_v4(OTHER), vec![row]));
+                drain_route_chunks(&mut m);
+            }
+        }
+        let grow: Vec<_> = (rows..rows + 300)
+            .flat_map(|i| prefixes(i).map(|p| route(p, OTHER, 90)))
+            .collect();
+        m.handle_update(test_routes_received(peer_v4(OTHER), grow));
+        drain_route_chunks(&mut m);
+        assert!(peers.iter().all(|p| m.dirty_peers.contains(p)));
+        for (rx, wire) in &mut feeds {
+            read(rx, wire, seed);
+        }
+        m.resync_dirty_peers_bounded();
+        if seed % 3 != 0 {
+            assert!(
+                peers.iter().any(|&p| m.is_initial_member_replay(p)),
+                "seed {seed}"
+            );
+        }
+        let mut caps = [[None::<u32>; 2]; 3];
+        let mut txn = 0;
+        let steps = 4 + roll(20);
+        let arm_at = if seed % 3 == 0 { roll(steps) } else { u64::MAX };
+        let mut waiter = None;
+        for step in 0..steps {
+            if step == arm_at {
+                m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                    peer: peer_v4(WAIT),
+                    session_id: 0,
+                    peer_restart_state: false,
+                    peer_gr_helper: true,
+                    peer_restart_time: 120,
+                    peer_gr_families: vec![DUAL[held]],
+                    peer_enhanced_refresh: true,
+                    peer_llgr_families: vec![],
+                    local_llgr_stale_time: 0,
+                });
+                let (tx, rx) = mpsc::channel(16);
+                m.handle_update(crate::manager::tests::lifecycle::session_peer_up(
+                    peer_v4(WAIT),
+                    0,
+                    tx,
+                    vec![DUAL[held]],
+                ));
+                waiter = Some(rx);
+            }
+            for _ in 0..roll(4) {
+                let i = u16::try_from(roll(u64::from(rows) + 300)).unwrap();
+                let prefix = prefixes(i)[usize::try_from(roll(2)).unwrap()];
+                let mut update = test_routes_received(peer_v4(OTHER), vec![]);
+                if let RibUpdate::RoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } = &mut update
+                {
+                    match roll(3) {
+                        0 => withdrawn.push((prefix, 0)),
+                        n => announced.push(route(
+                            prefix,
+                            OTHER,
+                            50 + 100 * u32::try_from(n).unwrap(),
+                        )),
+                    }
+                }
+                m.handle_update(update);
+                drain_route_chunks(&mut m);
+            }
+            let c = usize::try_from(roll(3)).unwrap();
+            match roll(10) {
+                0..=3 => {
+                    let f = usize::try_from(roll(2)).unwrap();
+                    let old = caps[c];
+                    let sent = feeds[c].1.keys().filter(|p| v6_of(p) == f).count() as u64;
+                    caps[c][f] = (roll(3) != 0).then(|| u32::try_from(sent + roll(80)).unwrap());
+                    if roll(4) == 0 {
+                        caps[c] = [None; 2];
+                    }
+                    txn += 1;
+                    let all: Vec<_> = peers
+                        .iter()
+                        .zip(caps)
+                        .map(|(&p, c)| (p, c[0], c[1]))
+                        .collect();
+                    if prepare(&mut m, txn, limit_config(&all, &[])).is_err()
+                        || apply(&mut m, txn, true).is_err()
+                    {
+                        caps[c] = old;
+                    }
+                }
+                4 | 5 => {
+                    if m.outbound_peers.contains_key(&peers[c]) {
+                        m.mark_outbound_dirty(peers[c]);
+                    }
+                }
+                6 => {
+                    slow[c] = !slow[c];
+                    m.handle_update(RibUpdate::PeerSlowState {
+                        peer: peers[c],
+                        session_id: 7,
+                        slow: slow[c],
+                    });
+                }
+                7 => {
+                    let (afi, safi) = DUAL[usize::try_from(roll(2)).unwrap()];
+                    m.handle_update(RibUpdate::RouteRefreshRequest {
+                        peer: peers[c],
+                        session_id: 7,
+                        afi,
+                        safi,
+                        queued: Arc::default(),
+                    });
+                }
+                _ => {}
+            }
+            for (rx, wire) in &mut feeds {
+                if roll(3) != 0 {
+                    read(rx, wire, seed);
+                }
+            }
+            for n in 1..=roll(4) {
+                drive(&mut m, n);
+            }
+        }
+        if waiter.is_some() {
+            // Half of the held seeds end with clients that caught up for the
+            // other family before the limits go.
+            for n in 0..200 * roll(2) {
+                for (rx, wire) in &mut feeds {
+                    read(rx, wire, seed);
+                }
+                drive(&mut m, n);
+            }
+        }
+        blocked += peers
+            .iter()
+            .filter(|&&p| m.outbound_prefix_limit_rows(p).iter().any(|r| r.blocking))
+            .count();
+        paged += peers
+            .iter()
+            .filter(|&&p| m.is_initial_member_replay(p))
+            .count();
+        prepare(&mut m, txn + 1, limit_config(&[], &[])).unwrap();
+        apply(&mut m, txn + 1, true).unwrap();
+        let settle =
+            |m: &mut RibManager,
+             feeds: &mut Vec<(mpsc::Receiver<OutboundRouteUpdate>, Inventory)>| {
+                for n in 0..300 {
+                    for (rx, wire) in feeds.iter_mut() {
+                        read(rx, wire, seed);
+                    }
+                    drive(m, n);
+                }
+                for (rx, wire) in feeds.iter_mut() {
+                    read(rx, wire, seed);
+                }
+            };
+        let want = |m: &RibManager| -> Inventory {
+            m.loc_rib
+                .iter()
+                .map(|r| (r.prefix, (r.peer, r.local_pref())))
+                .collect()
+        };
+        settle(&mut m, &mut feeds);
+        if waiter.is_some() && m.selection_convergence_held(DUAL[held]) {
+            held_seeds += 1;
+            let want: Inventory = want(&m)
+                .into_iter()
+                .filter(|(p, _)| v6_of(p) != held)
+                .collect();
+            for (c, (_, wire)) in feeds.iter().enumerate() {
+                let got: Inventory = wire
+                    .iter()
+                    .filter(|(p, _)| v6_of(p) != held)
+                    .map(|(p, v)| (*p, *v))
+                    .collect();
+                if got != want {
+                    delayed.push((seed, c, want.len(), got.len()));
+                }
+            }
+            m.expire_selection_deferral();
+            settle(&mut m, &mut feeds);
+        }
+        let want = want(&m);
+        for (c, (_, wire)) in feeds.iter().enumerate() {
+            assert_eq!(wire.len(), want.len(), "seed {seed} client {c}");
+            assert!(*wire == want, "seed {seed} client {c}: rows differ");
+            let rows = m.outbound_prefix_limit_rows(peers[c]);
+            for (f, name) in ["ipv4_unicast", "ipv6_unicast"].into_iter().enumerate() {
+                let row = rows.iter().find(|r| r.family == name).unwrap();
+                let n = want.keys().filter(|p| v6_of(p) == f).count() as u64;
+                assert_eq!(
+                    (row.usage, row.limit, row.blocking),
+                    (n, None, false),
+                    "seed {seed} client {c}"
+                );
+            }
+        }
+        assert!(!m.outbound_limit_recovery_pending(), "seed {seed}");
+        assert!(m.outbound_prefix_limits.is_empty(), "seed {seed}");
+        assert!(m.dirty_peers.is_empty(), "seed {seed}");
+    }
+    assert!(paged > 0 && blocked > 0 && held_seeds > 0);
+    assert!(
+        delayed.is_empty(),
+        "the other family's hold kept rows back: {delayed:?}"
+    );
 }

@@ -1,0 +1,124 @@
+# One client's outbound prefix limit
+
+An update group shares one table. A member with an outbound prefix limit, or
+one that stopped reading, holds something else. Does the daemon still know
+what, while the limit is set, lowered, removed and set again? Run
+`just check-outbound-limits` from the repository root. This optional check uses
+Bash, Java and the [shared TLC runner](../tlc.sh). Allow about half a minute.
+
+No RFC defines this limit. The rules are the documented behavior of
+`max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the
+[configuration reference](../../docs/reference/configuration.md).
+
+## What TLC checks
+
+One client, one unicast family, four prefixes and limits of one to three. In
+any order, prefixes come and go, an operator edits the limit, the client stops
+and starts reading, and a client that is behind leaves its group.
+
+`wire` is what the client was sent. The sender never reads it: it has the
+group's table, the client's own admitted set (only while a limit or its removal
+is open), a record of what a client that fell behind was sent, and candidate
+withdrawals. That record can be refused for lack of room.
+
+- `Served`: while work is pending and the client reads, the daemon can always
+  take a step of its own. No work waits for a table change or an operator.
+- `Settled`: with nothing pending, the client holds only current prefixes, and
+  as many as the limit admits. Which ones is left open.
+- `NothingLost`: the sender can always name every prefix that the client holds
+  and should lose.
+- `Within`: the client holds more than its limit only if the edit was made
+  without a record, and then a resync is pending that corrects it.
+- `Exact`: usage and the advertised list show what the client was sent. Two
+  exceptions: during a rebuild usage is reported as unknown, and a client that
+  fell behind without a limit shows its group's table.
+- `Checked`: a new limit below what the client holds is refused, and one that
+  fits is not. Without a record the promise is weaker: a grouped client is
+  checked against its group's count, a split one against nothing.
+
+TLC explores every reachable state, twice: once with resyncs in one turn, once
+with resyncs in pages where the code allows them. This is a safety check: it
+does not show that the pending work ends, or when.
+
+| Resync | Distinct states |
+|---|---|
+| In one turn | 92,889 |
+| In pages | 133,165 |
+
+## The strict rule fails
+
+Two states get past `Checked` with a limit that is too low. In both, the client
+stopped reading and there was no room to record what it was sent:
+
+- `StrictInGroup`: a prefix was withdrawn, so the group's count is lower than
+  what the client still holds.
+- `StrictAfterSplit`: the client left its group, and its private table is empty
+  until the next resync.
+
+`check.sh` requires both rules to fail, so a fix has to update this model. The
+other rules hold in these states: the next resync brings the client down to the
+limit. [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md) documents the
+gap.
+
+## Wrong versions
+
+Each breaks one rule. TLC must exit with 12 and name the invariant.
+
+| Wrong version | Caught by |
+|---|---|
+| `drop-count`: removing a limit forgets the client's own count at once, as shipped before the fix | `Exact`, `Checked` |
+| `early-resend`: the resend after a removal does not wait for a resync that is due | `Exact` |
+| `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
+| `group-count`: a check during a rebuild ignores the group's count | `Checked` |
+| `no-check`: every limit is accepted | `Within` |
+| `tombstone`: a withdrawal that the client missed is not recorded | `NothingLost` |
+| `keep-blocked`: during a rebuild a blocked prefix is not withdrawn | `Settled` |
+| `headroom`: room that opens under a limit is not used | `Settled` |
+| `serve`: the daemon never catches up by itself | `Served` |
+| `no-rewind`: the pages of a resync do not start over when a limit that withheld a prefix is removed | `Settled` |
+
+## Action map
+
+Paths start at `crates/rib/src/manager/`. The mapping is manual.
+
+| Action or state | Rust implementation |
+|---|---|
+| `cap`, `set`, `blocking`, `rebuilding`, `Max` | `outbound_prefix_limits.rs` `FamilyAdmission` and its `removed` flag; `release_family_admission` |
+| `Commits` | `outbound_prefix_limits.rs` `enforce_outbound_prefix_limits`, `admit_batch_into`; called from `distribution/mod.rs` `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
+| `Shown`, `Usage` | `outbound_prefix_limits.rs` `outbound_prefix_limit_rows`, `outbound_family_usage`, `outbound_limit_install_usage` |
+| `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
+| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory` |
+| `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
+| `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
+| `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
+| `Recover`, `Waits` | `outbound_prefix_limits.rs` `drain_outbound_limit_recovery`, `outbound_limit_recovery_ready`, `lift_for_limit_recovery`, `complete_outbound_limit_recovery`; `route_refresh.rs` `send_route_refresh_response_with_readiness` |
+| `Split` | `update_groups.rs` `handle_peer_slow_state`; `update_groups/membership.rs` `recompute_update_group_inner` |
+| `Edit` | `outbound_prefix_limits.rs` `prepare_outbound_prefix_limits`, `tightened_outbound_limit`, `install_prepared_limits` |
+| `Install`, `Unneeded` | `outbound_prefix_limits.rs` `install_outbound_limit`, `grouped_admitted_from_proof`, `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
+
+## Limits
+
+A row is a prefix: the model has no attributes, paths or second family. The
+client reads an admitted message at once. A page holds one prefix. A client that
+left its group and caught up stays readable and stays out; the
+[owed withdrawal model](../owed-withdrawals/README.md) covers private tables and
+moves between groups. Left out are selection deferral, a pending ORF, sessions
+that come up between the check and the commit of an edit, and the undo of an
+edit, which is an edit in the other direction. The model checks the client's
+prefixes, not duplicate messages.
+
+## What this model assumes about others
+
+| Assumption | Evidence |
+|---|---|
+| A client ignores the withdrawal of a prefix that it never received. The withdrawals that the daemon keeps as candidates may name such a prefix. | RFC 4271 does not say. Read in the source of the releases below: each keeps the session and its routes as they are. |
+| A replaced route does not count as another prefix. | RFC 4271 section 9: a route with the same prefix replaces the earlier one. |
+| A client reads an admitted message at once. | A simplification, see [Limits](#limits). |
+
+| Release | Withdrawal of an unknown prefix |
+|---|---|
+| FRR 10.5.1 | `bgp_withdraw` in `bgpd/bgp_route.c` logs it |
+| BIRD 2.19.3 | `rte_update2` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| BIRD 3.3.3 | `rte_import` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| GoBGP 4.6.0, 4.11.0 | `explicitWithdraw` in `internal/pkg/table/destination.go` logs it and removes nothing |
+| OpenBGPD 9.1, 9.3 | `prefix_withdraw` in `src/bgpd/rde_rib.c` returns without a change |

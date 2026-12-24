@@ -280,7 +280,13 @@ impl RibManager {
             reserved,
             &changed_keys,
         );
+        // A receiver that joined during selection deferral may lack even
+        // unchanged winners. Release enrolled its cursor before selection.
+        let release = self.selection_release_staging.is_some();
         if changed_keys.is_empty() {
+            if release {
+                self.log_owed_bgpls_rows(&affected);
+            }
             super::super::retire_hash_set(&mut affected, &mut checkpoint);
             return;
         }
@@ -405,6 +411,7 @@ impl RibManager {
                 warn!(%peer, "outbound channel full — BGP-LS update deferred");
             }
         }
+        self.log_owed_bgpls_rows(if release { &affected } else { &changed_keys });
         super::super::retire_hash_set(&mut changed_keys, &mut checkpoint);
         super::super::retire_hash_set(&mut affected, &mut checkpoint);
     }

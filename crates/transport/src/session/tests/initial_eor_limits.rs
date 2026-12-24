@@ -845,6 +845,8 @@ async fn withheld_ipv6_withdrawal_names_the_helpers_actual_path() {
             ..BASE
         };
         let (mut peer, mut relay) = session(&shape, 64, SessionIdentity::primary(id));
+        peer.config.peer.graceful_restart = true;
+        peer.fsm = Session::new(peer.config.peer.clone());
         let (local, mut wire) = connected_stream_pair().await;
         peer.test_install_stream(local);
         let mut hello = open(&shape);
@@ -1113,9 +1115,8 @@ impl Receiver {
         (session, remote)
     }
 
-    /// Forward what the session handed over. Returns the paths held per
-    /// family, and how many of them are stale.
-    async fn held(&mut self) -> ([usize; 2], usize) {
+    /// Forward what the session handed over before querying the same FIFO.
+    async fn received(&mut self) -> Vec<rustbgpd_rib::Route> {
         while let Ok(update) = self.relay.try_recv() {
             self.rib.send(update).await.unwrap();
         }
@@ -1135,7 +1136,12 @@ impl Receiver {
             })
             .await
             .unwrap();
-        let routes = page.await.unwrap().unwrap().routes;
+        page.await.unwrap().unwrap().routes
+    }
+
+    /// Paths held per family, and how many of them are stale.
+    async fn held(&mut self) -> ([usize; 2], usize) {
+        let routes = self.received().await;
         let v4 = routes
             .iter()
             .filter(|route| matches!(route.prefix, Prefix::V4(_)))
@@ -1201,6 +1207,55 @@ async fn gr_replay_path_block_withdraws_beyond_rejected_inventory() {
         assert!(session.received_eor_families.is_empty());
         assert_eq!(receiver.held().await, ([0, 0], 0), "AS {asn}");
     }
+}
+
+/// The blocked path leaves immediately. Only the path the peer hasn't
+/// repeated yet waits for End-of-RIB, and the accepted path survives both.
+#[tokio::test]
+async fn blocking_one_replayed_path_leaves_its_stale_sibling_until_end_of_rib() {
+    let mut receiver = Receiver::start();
+    let (mut first, _wire) = receiver.connect(1, false).await;
+    for id in 1..=3 {
+        first.process_update(replay_path(1, id, 65001)).await;
+    }
+    assert_eq!(receiver.held().await, ([3, 0], 0));
+    first.handle_tcp_disconnect();
+    first.drive_fsm(Event::TcpConnectionFails).await;
+
+    let (mut second, _wire) = receiver.connect(2, true).await;
+    assert_eq!(receiver.held().await, ([3, 0], 3));
+    second.config.max_prefix_action = crate::config::MaxPrefixAction::Block;
+    second.config.peer.paths_limit_receive_max = 1;
+    second.process_update(replay_path(1, 1, 65001)).await;
+    assert_eq!(receiver.held().await, ([3, 0], 2));
+    second.process_update(replay_path(1, 2, 65001)).await;
+    let routes = receiver.received().await;
+    assert_eq!(routes.len(), 2);
+    for (id, stale) in [(1, false), (3, true)] {
+        assert!(
+            routes.iter().any(|route| {
+                route.prefix == Prefix::V4(v4_prefix(1))
+                    && route.path_id == id
+                    && route.is_stale == stale
+            }),
+            "expected path {id} with stale={stale}"
+        );
+    }
+    second
+        .process_update(UpdateMessage::build(
+            &[],
+            &[],
+            &[],
+            true,
+            true,
+            Ipv4UnicastMode::Body,
+        ))
+        .await;
+    assert_eq!(receiver.held().await, ([1, 0], 0));
+    second
+        .process_update(ipv4_withdraw(v4_prefix(1), 1, true))
+        .await;
+    assert_eq!(receiver.held().await, ([0, 0], 0));
 }
 
 #[tokio::test]

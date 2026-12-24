@@ -231,6 +231,39 @@ resync. It can repeat advertisements because we do not store a list of
 withheld prefixes. A skipped replay preserves the recovery notice and
 capacity gauges but records no recovery batch.
 
+#### 2026-12-23 amendment: a removal keeps its accounting until its recovery
+
+A grouped member's table is shared, and it already holds the prefixes the old
+maximum withheld. Dropping the member's admitted set with the maximum made
+usage, the advertised listing and the preflight of a new maximum read that
+table before the member was sent those prefixes. A removal that owes a
+recovery, including the undo of a staged tightening, therefore acts as a raise
+to an unbounded maximum: it withholds nothing and is reported as no limit, but
+the family keeps its admitted set until the recovery commits. A new maximum
+set in the meantime is checked against that set, and the pending recovery then
+runs under it.
+
+Three rules keep that record right and short-lived:
+
+- The recovery of a removed maximum waits for a resync that is due or in the
+  middle of its pages. Ahead of it, the recovery would send the table a second
+  time. A selection hold on one family can keep a member's resync open after it
+  covered the other family. No resync is due then, so the recovery of the other
+  family runs at once. The exception is a withdrawal that the resync still
+  owes for a prefix the group no longer has: only the admitted set counts that
+  prefix, so the recovery waits for the resync in every case.
+- A complete resync sends everything a removed maximum withheld, so it ends the
+  recovery and frees the set, also when it goes out in pages. A maximum can be
+  set and removed between two pages. If it withheld a prefix, the pages start
+  over from the first one. Such restarts share the bound of eight that every
+  paged initial table and resync has. After that, one resync in a single turn
+  sends the table.
+- A set that is still being rebuilt, because the member's admission record was
+  refused, lacks prefixes the member was sent. A new maximum is then checked
+  against at least the group's own count, and against the count of sent routes
+  that a selection hold keeps. The latter also covers a member that left its
+  group. With neither count, a maximum that is too low can still be accepted.
+
 ### Blocking episodes, lifecycle, and observability
 
 The first blocked net-new prefix starts a family-specific blocking episode and

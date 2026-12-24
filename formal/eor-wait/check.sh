@@ -4,6 +4,11 @@ set -euo pipefail
 model=formal/eor-wait/EorWait
 # shellcheck source=formal/tlc.sh
 source formal/tlc.sh
+cases=crates/rib/src/manager/tests/eor_sources/model_cases.txt
+formal/eor-wait/cases.sh | cmp - "$cases" || {
+    echo "$cases is not current: write it with formal/eor-wait/cases.sh" >&2
+    exit 1
+}
 
 for run in roster overlap families refresh mutual host rule; do
     echo "End-of-RIB wait: $run"
@@ -15,6 +20,12 @@ control() {
     reject "$1-$2" "$3" "/^CONSTANT /{s/Run = .*/Run = \"$1\"/;s/Omit = .*/Omit = \"$2\"/;}"
 }
 control roster old RoutesFirst
+control roster listed RoutesFirst
+control overlap listed RoutesFirst
+control families partly RoutesFirst
+control roster survivor RoutesFirst
+control roster released RoutesFirst
+control roster freeze SelectionResumes
 control roster cutoff RoutesFirst
 control families data RoutesFirst
 control families reload StartupWait

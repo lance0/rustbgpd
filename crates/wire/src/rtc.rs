@@ -263,6 +263,49 @@ fn invalid_rtc_nlri<T>(detail: String, data: &[u8], len: usize) -> Result<T, Dec
     })
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Public fields need not come from the decoder. All bit patterns are
+    // safe to match; a membership longer than 96 bits never matches.
+    #[kani::proof]
+    fn rtc_matches() {
+        let nlri = RtcNlri {
+            origin_as: kani::any(),
+            route_target_bits: kani::any(),
+            prefix_len: kani::any(),
+        };
+        let rt = ExtendedCommunity::new(kani::any());
+        let matched = nlri.matches(rt);
+        kani::cover!(
+            nlri.prefix_len > 96 && rt.route_target().is_some(),
+            "long membership"
+        );
+        kani::cover!(matched, "matching membership");
+        assert!(nlri.prefix_len <= 96 || !matched);
+    }
+
+    // Negative control: the former matcher skipped the length guard. A
+    // real RT and an arbitrary length octet reach the subtraction below.
+    #[kani::proof]
+    fn old_rtc_length() {
+        let rt = ExtendedCommunity::new(0x0002_0000_0000_0001);
+        let prefix_len: u8 = kani::any();
+        let bits: u64 = kani::any();
+        kani::cover!(
+            prefix_len > 96 && rt.route_target().is_some(),
+            "long membership"
+        );
+        let _matched = rt.route_target().is_some()
+            && (prefix_len == 0
+                || (rt.as_u64() ^ bits)
+                    .checked_shr(96 - u32::from(prefix_len))
+                    .unwrap_or(0)
+                    == 0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -951,11 +951,35 @@ impl RibManager {
                 !(matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
                     || (empty_flowspec
                         && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn))))
-                    || self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
+                    || (self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
+                        && !self.held_beside_live_unicast(record, family))
             })
             // With a local RR, export to a non-client depends on each source's
             // current client status, which can change without a Loc-RIB write.
             || (self.cluster_id.is_some() && !record.is_ebgp && !record.route_reflector_client))
+    }
+
+    /// Whether a selection hold on `family` leaves this session's other
+    /// unicast family live and has no best route of its own a table walk
+    /// could send. The release then sends the held family's whole table, and
+    /// its End-of-RIB stays owed until that release.
+    fn held_beside_live_unicast(
+        &self,
+        record: &super::super::LiveSessionRecord,
+        family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
+    ) -> bool {
+        use rustbgpd_wire::{Afi, Safi};
+        let [v4, v6] = self.loc_rib.family_lens().unicast;
+        let (other, rows) = match family {
+            (Afi::Ipv4, Safi::Unicast) => (Afi::Ipv6, v4),
+            (Afi::Ipv6, Safi::Unicast) => (Afi::Ipv4, v6),
+            _ => return false,
+        };
+        rows == 0
+            && self.selection_deferral.as_ref().is_some_and(|state| {
+                state.selection_deferred(family) && !state.may_hold_family((other, Safi::Unicast))
+            })
+            && record.sendable_families.contains(&(other, Safi::Unicast))
     }
 
     /// The Loc-RIB size from which an initial table is paced.

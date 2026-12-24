@@ -347,7 +347,9 @@ that add or replace a session, including an interface-name change, still require
 fresh interface resolution before any reload effects. Configuration impact
 planning and policy-only transactions also retain the scoped peer in their
 policy targets without requiring a fresh interface lookup. Transaction edits
-that rebuild sessions still require fresh scope resolution during planning.
+that rebuild sessions still require fresh scope resolution during planning. The
+abort or timeout of a confirmed transaction does not: the restored neighbor
+waits for its interface, as at startup.
 
 ### Inbound limits and import policy
 
@@ -401,7 +403,8 @@ A refused configuration transaction, a commit-confirm abort or a timeout
 can restore a different session. After a successful rollback, rustbgpd
 also requests a restart for a neighbor stopped by the trial limit if the
 reported count fits the restored settings. This includes a change from
-`warning` to `shutdown`. A dynamic neighbor must reconnect under the
+`warning` to `shutdown`. Every count fits a restored `warning` or `block`
+action, which stops no session. A dynamic neighbor must reconnect under the
 restored range. One that exceeds the trial limit while the rollback is
 already resetting its session can stay stopped until you enable it. An
 interface-only neighbor with no address waits for its next binding. After
@@ -419,7 +422,8 @@ starts at the rollback. None starts if:
 - a session-crash latch or a dampening capacity block holds it
 - the restored settings set `admin_down`, even if an operator had enabled
   the neighbor. This also cancels a countdown that started during the change,
-  unless the stopped session was already running before it
+  unless the stopped session was already running before it or the rollback
+  does not change the neighbor's settings
 
 Confirming the change keeps the trial limit and does not restart the neighbor.
 
@@ -462,6 +466,9 @@ Confirming the change keeps the trial limit and does not restart the neighbor.
   command. A max-prefix latch also ends when its `max_prefix_restart_seconds`
   countdown runs, if the countdown is still armed; setting `admin_down` on a
   latched peer cancels it. Crashes below the latch threshold stay recorded.
+- An aborted or expired configuration transaction that had set `admin_down`
+  enables the neighbor again only if no operator disabled it, before the
+  transaction or during it.
 - While the resolved value is unchanged, a reload keeps the runtime toggle. A
   runtime `enable` of a config-down peer therefore lasts until the next
   daemon restart or a reload that changes `admin_down`; a runtime `disable`
@@ -733,7 +740,11 @@ inbound prefix limits, local GR helper timers, and export next-hop/private-AS
 knobs. SIGHUP captures each member's live prior for generation compensation;
 a lost acknowledgement or uncertain restoration fences the reload. Inheritance
 uses the group that accepted the dynamic member, and preserves its session
-identity, interface, learned ASN and administrative state.
+identity, interface, learned ASN and administrative state. A member that is
+held down takes such a SIGHUP edit too: it reports the new settings, but the
+hold time of its last session until it reconnects. While that hold time
+differs from the group's, the import policy and any prefix limits changed with
+it wait for the reconnect.
 
 If the group changes settings that require a new session, an accepted dynamic
 member keeps its running import and export policies and their dataset contents

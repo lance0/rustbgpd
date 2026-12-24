@@ -315,19 +315,7 @@ async fn during(job: &str, afi: Afi, enhanced: bool, rows: usize) {
                 families: vec![family],
             }],
         });
-        run.send(RibUpdate::SetPeerGracefulRestartContext {
-            peer: waiter,
-            session_id: 1,
-            peer_restart_state: false,
-            peer_gr_helper: true,
-            peer_restart_time: 120,
-            peer_gr_families: vec![family],
-            peer_enhanced_refresh: true,
-            peer_llgr_families: vec![],
-            local_llgr_stale_time: 0,
-        })
-        .await;
-        register_test_source(&run.rib_tx, waiter, 1).await;
+        run.register_waiter(waiter, family).await;
         m.bench_drain_primary_updates();
     }
     seed(&mut m, afi, C, 0..rows);

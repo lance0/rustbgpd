@@ -1,4 +1,4 @@
-use super::initial_member_replay::PacedFallbackCause;
+use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
@@ -8,6 +8,7 @@ use tracing::{debug, info, warn};
 
 use super::distribution::{OutboundCommitBatch, OutboundCommitFailure};
 use super::eor_hold::EorTrigger;
+use super::graceful_restart::EndOfRibSweep;
 use super::helpers::{afi_safi_label, gauge_val, prefix_family};
 use super::peer_lifecycle::{GroupReplay, MAX_JOIN_COHORT, group_replay_rs_inert};
 use super::{PolicyFilteredRouteKey, RibManager, RibUpdate};
@@ -238,7 +239,7 @@ impl RibManager {
 
     pub(super) fn handle_end_of_rib(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
         info!(%peer, ?afi, ?safi, "received End-of-RIB");
-        self.remove_unrefreshed_stale_family(peer, afi, safi);
+        self.remove_unrefreshed_stale_family_with(peer, afi, safi, false, true);
     }
 
     /// End-of-RIB stale resolution for one family: remove every route still
@@ -246,7 +247,7 @@ impl RibManager {
     /// GR/LLGR once no waiter or original deadline remains. Also used at
     /// re-establishment for a family the new OPEN no longer lists.
     pub(super) fn remove_unrefreshed_stale_family(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
-        self.remove_unrefreshed_stale_family_with(peer, afi, safi, false);
+        self.remove_unrefreshed_stale_family_with(peer, afi, safi, false, false);
     }
 
     /// Resolve a family the re-established session dropped from its GR
@@ -258,15 +259,18 @@ impl RibManager {
         afi: Afi,
         safi: Safi,
     ) {
-        self.remove_unrefreshed_stale_family_with(peer, afi, safi, true);
+        self.remove_unrefreshed_stale_family_with(peer, afi, safi, true, false);
     }
 
+    /// With `may_page` a large unicast table is left to the pages of a
+    /// departure job. A registration reads the finished table, so it may not.
     fn remove_unrefreshed_stale_family_with(
         &mut self,
         peer: PeerId,
         afi: Afi,
         safi: Safi,
         keep_llgr_stale: bool,
+        may_page: bool,
     ) {
         if let Some(expired) = self.llgr_expired_before_sync.get_mut(&peer) {
             expired.remove(&(afi, safi));
@@ -291,6 +295,19 @@ impl RibManager {
             } else {
                 StaleResolution::Llgr
             };
+            if may_page && safi == Safi::Unicast && self.needs_paged_retention(peer) {
+                let refusal =
+                    (self.ribs.get(&peer)).and_then(|rib| self.detached_input_refusal(rib));
+                let Some(cause) = refusal else {
+                    // `EndOfRib` advanced the table version first.
+                    self.stamp_received_write(peer);
+                    let family = (afi, safi);
+                    let gr = is_gr_peer;
+                    self.start_paged_end_of_rib(peer, EndOfRibSweep { family, gr });
+                    return;
+                };
+                self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
+            }
             self.with_selection_readiness(|manager| {
                 manager.resolve_end_of_rib_with_readiness(peer, (afi, safi), resolution);
             });
@@ -512,15 +529,6 @@ impl RibManager {
                 );
             }
         }
-        // End-of-RIB resolves this family's LLGR retention (routes were
-        // either re-advertised or swept just above), so its surviving
-        // original-LLST deadline — kept across the re-establishment — is
-        // retired here. A GR omission that keeps LLGR-stale paths also keeps
-        // the deadline for their later expiry or End-of-RIB.
-        if !keep_llgr_stale {
-            self.llgr_stale_deadlines.remove(&(peer, afi, safi));
-        }
-
         // FlowSpec/EVPN affected keys were collected BEFORE the sweep, so
         // removed keys are already in their sets. The unicast selection
         // inputs this EoR changes are exactly the routes the family-scoped
@@ -581,14 +589,43 @@ impl RibManager {
                 u64::try_from(stale_count_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         }
 
-        if gr {
-            if self.gr_peers.get(&peer).is_some_and(HashSet::is_empty) {
-                self.gr_peers.remove(&peer);
-                self.gr_stale_deadlines.remove(&peer);
-                self.gr_stale_timers.remove(&peer);
-            }
-        } else if self.llgr_peers.get(&peer).is_some_and(HashSet::is_empty) {
-            self.llgr_peers.remove(&peer);
+        self.settle_resolved_family(peer, family, gr, keep_llgr_stale);
+        super::retire_hash_set(&mut affected, &mut inventory);
+        super::retire_hash_set(&mut fs_affected, &mut inventory);
+        super::retire_hash_set(&mut evpn_affected, &mut inventory);
+        super::retire_hash_set(&mut vpn_affected, &mut inventory);
+        super::retire_hash_set(&mut labeled_affected, &mut inventory);
+        super::retire_hash_set(&mut bgpls_affected, &mut inventory);
+        super::retire_hash_set(&mut rtc_affected, &mut inventory);
+    }
+
+    /// End `family`'s wait for End-of-RIB once its routes are resolved, and
+    /// the peer's GR or LLGR phase with the last such family.
+    fn settle_resolved_family(
+        &mut self,
+        peer: PeerId,
+        family: (Afi, Safi),
+        gr: bool,
+        keep_llgr_stale: bool,
+    ) {
+        let waiting = if gr {
+            &mut self.gr_peers
+        } else {
+            &mut self.llgr_peers
+        };
+        remove_family_drop_empty(waiting, peer, family);
+        if gr && !self.gr_peers.contains_key(&peer) {
+            self.gr_stale_deadlines.remove(&peer);
+            self.gr_stale_timers.remove(&peer);
+        }
+        // The family's LLGR routes were either re-advertised or swept, so its
+        // surviving original-LLST deadline, kept across the
+        // re-establishment, is retired here. A GR omission that keeps
+        // LLGR-stale paths also keeps the deadline for their later expiry or
+        // End-of-RIB.
+        if !keep_llgr_stale {
+            self.llgr_stale_deadlines
+                .remove(&(peer, family.0, family.1));
         }
         // An original LLST can outlast a reconnect's GR wait.
         if !self.in_graceful_restart(peer) {
@@ -598,16 +635,16 @@ impl RibManager {
                 info!(%peer, "LLGR complete — all End-of-RIB received");
             }
             self.llgr_peer_config.remove(&peer);
+            let peer_label = peer.label();
             self.metrics.set_gr_active(&peer_label, false);
             self.metrics.set_gr_stale_routes(&peer_label, 0);
         }
-        super::retire_hash_set(&mut affected, &mut inventory);
-        super::retire_hash_set(&mut fs_affected, &mut inventory);
-        super::retire_hash_set(&mut evpn_affected, &mut inventory);
-        super::retire_hash_set(&mut vpn_affected, &mut inventory);
-        super::retire_hash_set(&mut labeled_affected, &mut inventory);
-        super::retire_hash_set(&mut bgpls_affected, &mut inventory);
-        super::retire_hash_set(&mut rtc_affected, &mut inventory);
+    }
+
+    /// The last page of a paged End-of-RIB has reached every receiver.
+    pub(super) fn finish_paged_end_of_rib(&mut self, peer: PeerId, sweep: EndOfRibSweep) {
+        self.finish_paged_retention(peer);
+        self.settle_resolved_family(peer, sweep.family, sweep.gr, false);
     }
 
     /// Lift the RFC 5291 §6 initial-advertisement gate for one family and
@@ -1185,7 +1222,7 @@ impl RibManager {
     /// grouped arms in `assemble_group_resync` and `assemble_group_vpn_resync`,
     /// and the per-peer arm from the extras a dirty leaver carried out of its
     /// group. Keyed lookups only; a clean peer leaves at the first.
-    fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
+    pub(super) fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
         if !self.dirty_peers.contains(&peer) || self.pending_group_admitted.contains_key(&peer) {
             return false;
         }
@@ -2129,6 +2166,20 @@ impl RibManager {
             // staged residue (per-peer refresh re-eval parity).
             self.apply_group_join_counters(peer, gid, Some(family));
         } else {
+            // Capacity recovery after the first scan is not a request to
+            // resend. Diff Add-Path against the same sent slots as a page.
+            // A dirty writer needs a full answer set for the withdrawal
+            // sweep below; that sweep also owns deferred ORF withdrawals.
+            let wire = self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view);
+            let add_path_view = if replay_kind == FamilyReplayKind::PrefixLimitRecovery
+                && !self.dirty_peers.contains(&peer)
+                && !self.force_outbound_peers.contains(&peer)
+                && orf_filter.is_none()
+            {
+                wire
+            } else {
+                &refresh_view
+            };
             // Pass-scoped export memo: one refresh is a single peer, but
             // routes sharing an inbound attribute set still share the
             // post-modification attributes and AS_PATH match string.
@@ -2148,8 +2199,8 @@ impl RibManager {
                     Self::distribute_multipath_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        &refresh_view,
-                        self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view),
+                        add_path_view,
+                        wire,
                         self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
                         self.peer_local_roles.get(&peer).copied().flatten(),
                         &self.peer_is_rr_client,
@@ -2179,7 +2230,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false, // route refresh re-emits all anyway via empty refresh_view
+                        false,
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,
@@ -2655,12 +2706,9 @@ impl RibManager {
                     }),
             );
         }
-        let prior_blocking =
-            matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery).then(|| {
-                let blocking = self.outbound_blocking(peer, afi);
-                self.set_outbound_blocking(peer, afi, false);
-                blocking
-            });
+        let lifted = matches!(replay_kind, FamilyReplayKind::PrefixLimitRecovery)
+            .then(|| self.lift_for_limit_recovery(peer, afi))
+            .flatten();
         // An ORF-deferred or backpressured initial dump still owes its first
         // EoR. RFC 7313 §4 forbids BoRR before that marker reaches the queue.
         let initial_eor_owed = deferred_eor || self.eor.owes(peer, family);
@@ -2798,8 +2846,8 @@ impl RibManager {
             )
         };
         if let Err(failure) = admission {
-            if let Some(blocking) = prior_blocking {
-                self.set_outbound_blocking(peer, afi, blocking);
+            if let Some(lifted) = lifted {
+                self.restore_after_limit_recovery(peer, afi, lifted);
             }
             match replay_kind {
                 FamilyReplayKind::PeerRefresh { .. } => {

@@ -491,6 +491,71 @@ fn restore_component(
     Some(value)
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Any SID, six arbitrary structure octets, optional u32 label and all
+    // caller widths. Inspect an arbitrary bit, numbered from the MSB.
+    #[kani::proof]
+    fn restore_component_bits() {
+        let sid: Srv6SidInformation = kani::any();
+        let structure: Srv6SidStructure = kani::any();
+        let label = kani::any();
+        let transposition = match kani::any::<u8>() {
+            0 => Transposition::None,
+            1 => Transposition::Function(0),
+            2 => Transposition::Function(20),
+            3 => Transposition::Function(24),
+            4 => Transposition::Argument(0),
+            _ => Transposition::Argument(24),
+        };
+        if let Some(value) = restore_component(&sid, structure, label, transposition) {
+            let original = u128::from(sid.sid_value);
+            let start = u16::from(structure.transposition_offset);
+            let len = u16::from(structure.transposition_length);
+            assert!(start + len <= 128 && len <= 24);
+            let bit = u16::from(kani::any::<u8>() % 128);
+            let mask = (1_u128 << 127) >> bit;
+            if (start..start + len).contains(&bit) {
+                let label = label.unwrap();
+                assert!(label < 1 << 24);
+                let source = (1_u32 << 23) >> (bit - start);
+                assert!((value & mask != 0) == (label & source != 0));
+                kani::cover!(value != original, "transposition changes a SID");
+            } else {
+                assert!(value & mask == original & mask);
+                kani::cover!(len == 0, "unchanged SID");
+            }
+        }
+    }
+
+    // Two arbitrary SIDs with 0..=2 structures each. The companion and
+    // labels may be absent. PMSI carries either 20 or 24 Function bits.
+    #[kani::proof]
+    fn compose_argument_total() {
+        use crate::update::Srv6ArgumentStatus as Status;
+
+        let imet = kani::any();
+        let pmsi =
+            kani::any::<Option<u32>>().map(|label| (label, if kani::any() { 20 } else { 24 }));
+        let companion: Option<Srv6SidInformation> = kani::any();
+        let ead = companion.as_ref().map(|sid| (sid, kani::any()));
+        let result = compose_argument(&imet, pmsi, ead);
+        let success = matches!(result.status, Status::Composed | Status::LocFuncOnly);
+        assert!(result.sid.is_some() == success);
+        kani::cover!(
+            result.status == Status::Composed,
+            "inserted companion argument"
+        );
+        kani::cover!(
+            result.status == Status::LocFuncOnly,
+            "locator and function only"
+        );
+        kani::cover!(result.status == Status::Ambiguous, "duplicate structures");
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use crate::PeerId;

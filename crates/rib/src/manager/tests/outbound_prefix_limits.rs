@@ -5,6 +5,7 @@
 //! tests also pin the unlimited path that every peer takes today.
 
 mod clean_release;
+mod client_view;
 mod recovery;
 
 use crate::PeerId;
@@ -989,7 +990,7 @@ pub(super) fn apply(manager: &mut RibManager, txn: u64, activate: bool) -> Resul
     rx.try_recv().expect("apply replies synchronously")
 }
 
-fn stage(manager: &mut RibManager, txn: u64) -> Result<(), String> {
+pub(super) fn stage(manager: &mut RibManager, txn: u64) -> Result<(), String> {
     let (reply, mut rx) = tokio::sync::oneshot::channel();
     manager.handle_update(RibUpdate::StageOutboundPrefixLimits { txn, reply });
     rx.try_recv().unwrap()
@@ -3709,4 +3710,246 @@ fn bmp_stat17_excludes_otc_blocked_routes_for_limited_grouped_member() {
     let (member, sibling) = assert_queries_match_wire(&mut fleet, "otc-blocked");
     assert_eq!(sent_families(&member), (3, 3));
     assert_eq!(sent_families(&sibling), (3, 3));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiverMode {
+    Grouped,
+    Private,
+    PerClientBest,
+    AddPath,
+}
+
+const RECEIVER_MODES: [ReceiverMode; 4] = [
+    ReceiverMode::Grouped,
+    ReceiverMode::Private,
+    ReceiverMode::PerClientBest,
+    ReceiverMode::AddPath,
+];
+
+impl ReceiverMode {
+    fn register(
+        self,
+        manager: &mut RibManager,
+        peer: PeerId,
+    ) -> mpsc::Receiver<OutboundRouteUpdate> {
+        if self == Self::Private {
+            manager.test_force_ungrouped = true;
+        }
+        register_peer_with_selection(
+            manager,
+            peer,
+            &ipv4_sendable(),
+            self == Self::PerClientBest,
+            if self == Self::AddPath { 2 } else { 0 },
+        )
+    }
+}
+
+type WireRows = BTreeMap<(Prefix, u32), (PeerId, u32)>;
+
+fn read_wire(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, rows: &mut WireRows) {
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for key in update.unicast_withdrawals() {
+            assert!(rows.remove(key).is_some(), "withdrew unsent route {key:?}");
+        }
+        for route in update.announce.iter() {
+            rows.insert(
+                (route.prefix, route.path_id),
+                (route.peer, route.local_pref()),
+            );
+        }
+    }
+}
+
+fn settle_limit(manager: &mut RibManager) {
+    for _ in 0..64 {
+        while manager.drain_outbound_limit_recovery() {}
+        if !manager.resync_tick_pending() {
+            break;
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+}
+
+fn distinct_prefixes(rows: &WireRows) -> BTreeSet<Prefix> {
+    rows.keys().map(|(prefix, _)| *prefix).collect()
+}
+
+fn route_with_preference(source: Ipv4Addr, n: u8, local_pref: u32) -> Route {
+    let Prefix::V4(prefix) = v4(n) else {
+        unreachable!("v4 builds an IPv4 prefix");
+    };
+    make_route_with_lp(prefix, source, local_pref)
+}
+
+fn send_route(manager: &mut RibManager, source: Ipv4Addr, n: u8, local_pref: u32) {
+    announce(
+        manager,
+        peer_v4(source),
+        vec![route_with_preference(source, n, local_pref)],
+    );
+}
+
+fn withdraw_prefix(manager: &mut RibManager, source: Ipv4Addr, n: u8) {
+    withdraw(manager, peer_v4(source), vec![(v4(n), 0)]);
+}
+
+const FIRST_SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 11);
+const SECOND_SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 12);
+
+fn receiver_manager(
+    mode: ReceiverMode,
+) -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+    let out = mode.register(&mut manager, peer);
+    (manager, peer, out)
+}
+
+#[test]
+fn a_better_path_replaces_an_admitted_prefix_and_a_worse_path_restores_it() {
+    for mode in RECEIVER_MODES {
+        let (mut manager, peer, mut out) = receiver_manager(mode);
+        install(&mut manager, 1, limit_config(&[(peer, Some(1), None)], &[]));
+        let mut rows = WireRows::new();
+        send_route(&mut manager, FIRST_SOURCE, 1, 100);
+        send_route(&mut manager, FIRST_SOURCE, 2, 100);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1)]),
+            "{mode:?}"
+        );
+        withdraw_prefix(&mut manager, FIRST_SOURCE, 2);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1)]),
+            "{mode:?}"
+        );
+        send_route(&mut manager, FIRST_SOURCE, 2, 100);
+        for preference in [200, 50] {
+            send_route(&mut manager, SECOND_SOURCE, 1, preference);
+            send_route(&mut manager, SECOND_SOURCE, 2, preference);
+            settle_limit(&mut manager);
+            read_wire(&mut out, &mut rows);
+            assert_eq!(
+                distinct_prefixes(&rows),
+                BTreeSet::from([v4(1)]),
+                "{mode:?}"
+            );
+            assert_eq!(
+                rows.len(),
+                if mode == ReceiverMode::AddPath { 2 } else { 1 },
+                "{mode:?}, preference {preference}"
+            );
+            if mode != ReceiverMode::AddPath {
+                let winner = if preference > 100 {
+                    peer_v4(SECOND_SOURCE)
+                } else {
+                    peer_v4(FIRST_SOURCE)
+                };
+                assert!(
+                    rows.values()
+                        .all(|&(source, pref)| source == winner && pref == preference.max(100)),
+                    "{mode:?}, preference {preference}: {rows:?}"
+                );
+            }
+            assert_eq!(ipv4_row(&manager, peer).usage, 1, "{mode:?}");
+        }
+        withdraw_prefix(&mut manager, FIRST_SOURCE, 1);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1)]),
+            "{mode:?}"
+        );
+        withdraw_prefix(&mut manager, SECOND_SOURCE, 1);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(2)]),
+            "{mode:?}"
+        );
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::new(true.into()),
+            peer,
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(2)]),
+            "{mode:?}"
+        );
+        install(&mut manager, 2, limit_config(&[(peer, Some(3), None)], &[]));
+        send_route(&mut manager, FIRST_SOURCE, 1, 150);
+        send_route(&mut manager, FIRST_SOURCE, 1, 90);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1), v4(2)]),
+            "{mode:?}"
+        );
+        assert_eq!(ipv4_row(&manager, peer).usage, 2, "{mode:?}");
+        assert!(
+            prepare(&mut manager, 3, limit_config(&[(peer, Some(1), None)], &[]),).is_err(),
+            "{mode:?}: lowering below usage must fail"
+        );
+    }
+}
+
+#[test]
+fn staged_limit_before_a_late_session_aborts_to_the_full_table() {
+    for mode in RECEIVER_MODES {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+        prepare(&mut manager, 1, limit_config(&[(peer, Some(1), None)], &[]))
+            .expect("prepare before the session registers");
+        let mut out = mode.register(&mut manager, peer);
+        let mut rows = WireRows::new();
+        for n in 1..=3 {
+            send_route(&mut manager, FIRST_SOURCE, n, 100);
+        }
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1), v4(2), v4(3)]),
+            "{mode:?}"
+        );
+        assert_eq!(ipv4_row(&manager, peer).limit, None, "{mode:?}");
+        stage(&mut manager, 1).expect("the prepared limit stages on the late session");
+        assert_eq!(ipv4_row(&manager, peer).limit, Some(1), "{mode:?}");
+        send_route(&mut manager, FIRST_SOURCE, 4, 100);
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1), v4(2), v4(3)]),
+            "{mode:?}"
+        );
+        assert_eq!(ipv4_row(&manager, peer).usage, 3, "{mode:?}");
+        apply(&mut manager, 1, false).expect("the staged limit aborts");
+        settle_limit(&mut manager);
+        read_wire(&mut out, &mut rows);
+        assert_eq!(
+            distinct_prefixes(&rows),
+            BTreeSet::from([v4(1), v4(2), v4(3), v4(4)]),
+            "{mode:?}"
+        );
+        assert_eq!(ipv4_row(&manager, peer).limit, None, "{mode:?}");
+        assert_eq!(ipv4_row(&manager, peer).usage, 4, "{mode:?}");
+    }
 }

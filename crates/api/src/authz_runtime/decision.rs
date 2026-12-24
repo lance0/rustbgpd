@@ -1,6 +1,5 @@
 use rustbgpd_telemetry::BgpMetrics;
 use tonic::Status;
-use tonic::body::Body;
 use tonic::codegen::http;
 use tracing::{debug, info, warn};
 
@@ -93,6 +92,24 @@ pub(super) fn records_config_principal(path: &str) -> bool {
             | "/rustbgpd.v1.ConfigService/RollbackConfigTransaction"
             | "/gnmi.gNMI/Set"
     )
+}
+
+/// Whether a call changes the saved configuration or acts on neighbors, and so
+/// has to wait until the configured neighbors are registered. Route injection,
+/// EVPN runtime control, daemon control and transaction plans do neither. A
+/// new mutating service counts as needing the neighbors until it is listed.
+pub(super) fn needs_configured_neighbors(method: &GrpcMethodAuthz) -> bool {
+    method.tier >= AuthTier::Mutating
+        && match method.service {
+            "rustbgpd.v1.InjectionService"
+            | "rustbgpd.v1.EvpnService"
+            | "rustbgpd.v1.ControlService" => false,
+            "rustbgpd.v1.ConfigService" => !matches!(
+                method.method,
+                "DiffRuntimeConfig" | "PlanConfigTransaction" | "StreamPlanConfigTransaction"
+            ),
+            _ => true,
+        }
 }
 
 pub(super) fn audit_lookup_for_path(path: &str) -> GrpcAuthAuditLookup {
@@ -223,7 +240,7 @@ pub(super) fn audit_level(tier: AuthTier, path: &str, result: &str) -> tracing::
     }
 }
 
-pub(super) fn audit_result_for_response(response: &http::Response<Body>) -> &'static str {
+pub(super) fn audit_result_for_response<B>(response: &http::Response<B>) -> &'static str {
     if let Some(status) = Status::from_header_map(response.headers()) {
         return audit_result_for_code(status.code());
     }

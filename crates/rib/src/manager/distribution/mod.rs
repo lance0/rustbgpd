@@ -365,10 +365,11 @@ pub(in crate::manager) struct SharedUnicastPrecommit<'a> {
     pub(in crate::manager) paced_job: super::initial_member_replay::PacedJob,
 }
 
-/// A paced replay page's unicast rows, none of which the member holds, with
-/// each row's position at path ID zero in the member's proof universe (the
-/// ledger's empty marker where the universe lacks the key). The commit then
-/// reserves, counts and admits the rows without looking any key up.
+/// A paced replay page's unicast rows, with each row's position at path ID
+/// zero in the member's proof universe (the ledger's empty marker where the
+/// universe lacks the key). The commit then reserves, counts and admits the
+/// rows without looking any key up. The mask bit at a position tells whether
+/// the member already holds the row, so a page may mix held and fresh rows.
 pub(in crate::manager) struct FreshUnicast {
     pub(in crate::manager) universe: SnapshotHandle,
     /// One per announced route, in order.
@@ -377,21 +378,20 @@ pub(in crate::manager) struct FreshUnicast {
 
 impl FreshUnicast {
     /// The positions a key-by-key page looked up, where its proof masks a
-    /// `universe` and the page is `fresh`: it neither resends nor withdraws
-    /// a row the member holds.
+    /// `universe` and the page `only_announces`.
     pub(in crate::manager) fn page(
         universe: Option<SnapshotHandle>,
-        fresh: bool,
+        only_announces: bool,
         positions: Vec<u32>,
     ) -> Option<Self> {
-        universe.filter(|_| fresh).map(|universe| Self {
+        universe.filter(|_| only_announces).map(|universe| Self {
             universe,
             positions: positions.into(),
         })
     }
 }
 
-/// The positions of a batch's fresh rows, while `routes` is still the
+/// The positions of a batch's rows, while `routes` is still the
 /// payload the batch arrived with and `peer`'s proof still masks the
 /// universe they were resolved against. Any gate that filtered the payload
 /// leaves the commit to its per-key lookups.
@@ -408,15 +408,39 @@ fn fresh_positions<'a>(
     .then_some(fresh.positions.as_slice())
 }
 
-/// After a fresh page's rows were admitted from their positions: the proof
-/// holds every row the member did not source and none it did, and gained
-/// exactly those keys, each in the universe mask or the overlay as its
+/// The size of `peer`'s mask and overlay once it is admitted `rows`, from
+/// their positions: each row it neither sourced nor holds adds one key.
+#[cfg(test)]
+fn shape_with_rows<'a>(
+    ledger: &AdmittedRecovery,
+    peer: PeerId,
+    rows: impl Iterator<Item = (&'a crate::route::Route, &'a u32)>,
+    source_exclusion: Option<PeerId>,
+) -> Option<[usize; 2]> {
+    use super::update_groups::admitted_recovery::uncounted;
+
+    let proof = ledger.get(&peer)?;
+    let mut shape = proof.shape();
+    uncounted(|| {
+        for (route, position) in rows {
+            let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
+            if source_exclusion != Some(route.peer) && !proof.contains(&key) {
+                shape[usize::from(AdmittedKeyView::outside(fresh_position(route, *position)))] += 1;
+            }
+        }
+    });
+    Some(shape)
+}
+
+/// After a page's rows were admitted from their positions: the proof holds
+/// every row the member did not source and none it did, and gained exactly
+/// the keys it lacked, each in the universe mask or the overlay as its
 /// position says. The reservation covered the page, so the apply succeeds.
 #[cfg(test)]
 fn assert_fresh_rows_admitted<'a>(
     ledger: &AdmittedRecovery,
     peer: PeerId,
-    before: Option<[usize; 2]>,
+    expected: Option<[usize; 2]>,
     applied: &Result<bool, super::update_groups::admitted_recovery::Failure>,
     rows: impl Iterator<Item = (&'a crate::route::Route, &'a u32)>,
     source_exclusion: Option<PeerId>,
@@ -430,21 +454,14 @@ fn assert_fresh_rows_admitted<'a>(
     );
     uncounted(|| {
         let proof = ledger.get(&peer).expect("applied proof");
-        let mut gained = [0, 0];
-        for (route, position) in rows {
+        for (route, _) in rows {
             let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
             let excluded = source_exclusion == Some(route.peer);
             assert_eq!(proof.contains(&key), !excluded, "{peer}: {}", route.prefix);
-            if !excluded {
-                gained[usize::from(AdmittedKeyView::outside(fresh_position(route, *position)))] +=
-                    1;
-            }
         }
-        let before = before.expect("proof before the apply");
-        let after = proof.shape();
         assert_eq!(
-            [after[0] - before[0], after[1] - before[1]],
-            gained,
+            proof.shape(),
+            expected.expect("proof before the apply"),
             "{peer}: the mask and the overlay gained other keys than the page's"
         );
     });
@@ -5630,16 +5647,11 @@ impl RibManager {
                 .saturating_add(affected_prefixes.len());
         }
         let readiness = self.replacement_readiness.clone();
-        let mut reconcile = |current: &mut HashMap<Prefix, HashSet<u32>>,
+        let mut reconcile = |current: &mut std::collections::BTreeMap<Prefix, HashSet<u32>>,
                              pending: &mut HashMap<(Prefix, u32), crate::route::Route>,
                              live: Option<&Self>| {
             let mut checkpoint =
                 || super::checkpoint_with_summary_reader(&readiness, None, false, live);
-            super::update_groups::ensure_map_capacity_with_checkpoint(
-                current,
-                current.len().saturating_add(prefix_bound),
-                &mut checkpoint,
-            );
             super::update_groups::ensure_map_capacity_with_checkpoint(
                 pending,
                 pending.len().saturating_add(route_bound),
@@ -6228,7 +6240,12 @@ impl RibManager {
         // Also cover ordinary sends after selection opens, and a CURRENT
         // page while the other family is still sweeping OLD. A withdrawal
         // alone does not grow the record.
-        let protect_old = self.held_policy_needs_old(peer);
+        // Likewise while a client's first table goes out in pages: the record
+        // alone names the rows they sent, and the release of its other family
+        // is an ordinary send.
+        let protect_old = self.held_policy_needs_old(peer)
+            || (batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
+                && self.is_initial_member_replay(peer));
         if (protect_old
             || (self.selection_resync_held(peer)
                 && !batch.held_policy_release_page
@@ -6283,7 +6300,12 @@ impl RibManager {
                                 .filter(|(route, _)| {
                                     batch.announce_source_exclusion != Some(route.peer)
                                 })
-                                .map(|(route, position)| fresh_position(route, *position)),
+                                .map(|(route, position)| {
+                                    (
+                                        Key::Unicast(route.prefix, route.path_id),
+                                        fresh_position(route, *position),
+                                    )
+                                }),
                             on_refusal,
                             &mut checkpoint,
                         );
@@ -7758,7 +7780,12 @@ impl RibManager {
                                 .iter()
                                 .zip(positions)
                                 .filter(|(route, _)| announce_source_exclusion != Some(route.peer))
-                                .map(|(route, position)| fresh_position(route, *position)),
+                                .map(|(route, position)| {
+                                    (
+                                        Key::Unicast(route.prefix, route.path_id),
+                                        fresh_position(route, *position),
+                                    )
+                                }),
                             on_proof_refusal,
                             &mut |force| {
                                 super::checkpoint_with_summary_reader(readiness, None, force, live);
@@ -8121,22 +8148,23 @@ impl RibManager {
                 live_families,
             )
         } else {
-            // Rows the member holds none of are counted without a lookup,
-            // while no gate above filtered them or added a withdrawal.
-            let fresh = withdraw.is_empty()
-                && vpn_withdraw.is_empty()
-                && fresh_positions(
-                    fresh_unicast.as_ref(),
-                    &self.pending_group_admitted,
-                    peer,
-                    &announce,
-                )
-                .is_some();
+            // Rows with a position are counted without a lookup, while no
+            // gate above filtered them or added a withdrawal.
+            let known = (withdraw.is_empty() && vpn_withdraw.is_empty())
+                .then(|| {
+                    fresh_positions(
+                        fresh_unicast.as_ref(),
+                        &self.pending_group_admitted,
+                        peer,
+                        &announce,
+                    )
+                })
+                .flatten();
             // A genuinely new channel whose refused cold seed kept an
             // exact-empty receipt: its first send starts from nothing, so the
             // final filtered unicast identities are its whole post-send
             // receipt. Only this exact-empty baseline is countable this way.
-            let first_send = !fresh
+            let first_send = known.is_none()
                 && self.selection_deferred_any()
                 && withdraw.is_empty()
                 && vpn_announce.is_empty()
@@ -8144,10 +8172,11 @@ impl RibManager {
                 && self.initial_group_admitted_counts(peer) == Some([0; 8])
                 && self.grouped_member_of(peer).is_some()
                 && self.initial_group_admitted(peer).is_none();
-            if (fresh || first_send) && announce.iter().all(|route| route.path_id == 0) {
+            if (known.is_some() || first_send) && announce.iter().all(|route| route.path_id == 0) {
                 self.planned_fresh_initial_group_admitted_counts(
                     peer,
                     &announce,
+                    known,
                     announce_source_exclusion,
                 )
             } else if self.initial_group_admitted(peer).is_none()
@@ -8768,7 +8797,12 @@ impl RibManager {
                 self.with_summary_recovery_ledger(None, |ledger, _, readiness, live| {
                     if let Some(positions) = known {
                         #[cfg(test)]
-                        let before = ledger.get(&peer).map(AdmittedKeyView::shape);
+                        let expected = shape_with_rows(
+                            ledger,
+                            peer,
+                            announce.iter().zip(positions),
+                            announce_source_exclusion,
+                        );
                         let applied = ledger.apply_reserved_positioned_with_checkpoint(
                             peer,
                             announce
@@ -8794,7 +8828,7 @@ impl RibManager {
                         assert_fresh_rows_admitted(
                             ledger,
                             peer,
-                            before,
+                            expected,
                             &applied,
                             announce.iter().zip(positions),
                             announce_source_exclusion,
@@ -14964,7 +14998,12 @@ impl RibManager {
                     let closing_rows = drain.as_deref().is_some_and(|drain| {
                         drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
                     });
-                    if self.is_initial_member_replay(peer) && !closing_rows {
+                    // The close stopped this resync, so no page of it sends a later
+                    // change. A clean member takes each one as any other member does.
+                    let stopped = self.resync_stopped(peer)
+                        && !self.dirty_peers.contains(&peer)
+                        && !self.force_outbound_peers.contains(&peer);
+                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -15225,8 +15264,6 @@ impl RibManager {
                         .as_deref()
                         .filter(|drain| drain.whole)
                         .map(|drain| drain.family);
-                    let whole =
-                        |family: super::outbound_owing::OwedFamily| drain_whole == Some(family);
                     installed =
                         (resync || drain_whole.is_some()) && self.begin_replacement_readiness();
                     let private_evpn_recovery = (resync && !evpn_group_owned)
@@ -15303,7 +15340,10 @@ impl RibManager {
                             .pending_extra_withdraws
                             .get(&peer)
                             .map_or(0, |extra| extra.unicast.len());
-                        capacity += self.peer_otc_blocked.get(&peer).map_or(0, HashMap::len);
+                        capacity += self
+                            .peer_otc_blocked
+                            .get(&peer)
+                            .map_or(0, std::collections::BTreeMap::len);
                         capacity += self
                             .policy_filtered_routes
                             .get(&peer)
@@ -15628,10 +15668,7 @@ impl RibManager {
                     } else {
                         None
                     };
-                    let mut effective_bgpls_keys: HashSet<crate::route::BgpLsRouteKey> = if resync
-                        || whole(super::outbound_owing::OwedFamily::BGP_LS)
-                        || whole(super::outbound_owing::OwedFamily::BGP_LS_VPN)
-                    {
+                    let mut effective_bgpls_keys = if resync {
                         self.replacement_checkpoint(true);
                         let checkpoint = || self.replacement_checkpoint(false);
                         let mut all: HashSet<crate::route::BgpLsRouteKey> = HashSet::with_capacity(
@@ -15656,13 +15693,17 @@ impl RibManager {
                         all.retain(|key| {
                             checkpoint();
                             !self.selection_deferred(key.family.to_afi_safi())
-                                && (resync
-                                    || drain_whole
-                                        == super::outbound_owing::OwedFamily::of(
-                                            key.family.to_afi_safi(),
-                                        ))
                         });
                         all
+                    } else if let Some(drain) = drain.as_deref_mut()
+                        && !drain.bgpls.is_empty()
+                        && !self.selection_deferred(drain.family.afi_safis()[0])
+                    {
+                        #[cfg(test)]
+                        {
+                            self.adj_rib_out_commit_stats.owed_drain_rows_read += drain.bgpls.len();
+                        }
+                        std::mem::take(&mut drain.bgpls)
                     } else {
                         HashSet::new()
                     };
@@ -15884,7 +15925,7 @@ impl RibManager {
                     };
 
                     let mut effective_rtc_keys: HashSet<crate::route::RtcRibRouteKey> = if resync
-                        || whole(super::outbound_owing::OwedFamily::RTC)
+                        || drain_whole == Some(super::outbound_owing::OwedFamily::RTC)
                     {
                         self.replacement_checkpoint(true);
                         let checkpoint = || self.replacement_checkpoint(false);

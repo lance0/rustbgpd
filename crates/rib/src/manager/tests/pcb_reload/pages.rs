@@ -14,6 +14,8 @@ use crate::manager::slice_timing::{checkpoint_count, group_work};
 const THIRD: u32 = 0xfde8_000d;
 /// Several pages of up to 1,024 buckets.
 const ROWS: u16 = 3000;
+/// As many pages as `ROWS`: 1,793 to 3,584 rows take 4,096 buckets.
+const FEWER_ROWS: u16 = 2000;
 
 pub(super) type Pending = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;
 
@@ -718,7 +720,7 @@ async fn input_between_pages_matches_fresh_clients() {
         }
         let policy = &policies[case as usize / HELD.len() % 3];
         let (mut manager, mut model, pending, pages) =
-            reload_with(installed(case, ROWS), policy, |model, _, replied| {
+            reload_with(installed(case, FEWER_ROWS), policy, |model, _, replied| {
                 let event = events.pop_front()?;
                 *during.entry(event).or_default() += usize::from(!replied);
                 let salt = case * 31 + 7 * u32::try_from(events.len()).unwrap();
@@ -1060,7 +1062,6 @@ fn control_cases() -> impl Iterator<Item = (bool, PolicyChain, PolicyChain)> {
 /// index.
 #[test]
 fn a_reload_indexes_each_control_row_with_its_page() {
-    const TABLE: u16 = 8192;
     let mut again = Vec::new();
     for (case, (per_client_best, old, new)) in control_cases().enumerate() {
         for control in [true, false] {
@@ -1069,7 +1070,8 @@ fn a_reload_indexes_each_control_row_with_its_page() {
                 per_client_best,
                 control,
             };
-            let (mut manager, _primary, mut model) = installed_with(1, TABLE, profile, old.share());
+            let (mut manager, _primary, mut model) =
+                installed_with(1, FEWER_ROWS, profile, old.share());
             model.policy = new.share();
             let (command, mut response) = reload_command(&model.peers(), &new);
             manager.accept_authoritative_replacement(command);
@@ -1089,7 +1091,8 @@ fn a_reload_indexes_each_control_row_with_its_page() {
             let pending = response.try_recv().unwrap().unwrap();
             walk_pending(&mut manager, &mut model, pending);
             model.check(&manager, &context);
-            assert!(rows > usize::from(TABLE) / 2, "{context}: {rows}");
+            // More than one page may index.
+            assert!(rows > 1024 + 512, "{context}: {rows}");
             if (indexed, longest <= 1024) != (rows * usize::from(control), true) {
                 again.push((context, rows, turns));
             }

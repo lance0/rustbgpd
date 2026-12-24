@@ -546,19 +546,31 @@ neighbor, its router can reconnect enabled until you retry the abort; the retry
 puts the static neighbor back disabled.
 (A caller's own Plan→Apply token does go stale on those events; re-plan.)
 Losing Route Refresh inside the window does not block it either: the rollback
-restores the prior import policy and resets each Established session whose
-peer did not negotiate Route Refresh, so the peer resends its routes under
-that policy. `rbgp config abort` and `rbgp config status` name each reset peer,
-and the rollback logs a warning with them. A policy restore that fails partway
-is not undone back to the candidate: the daemon fences and exits 70, and the
-restart boot-reverts from the retained journal (see the
-[settlement watchdog guide](../how-to/settlement-watchdog.md)). A
-rollback failure therefore points at the apply path itself — persistence
-unavailable, or the prior snapshot no longer committable — and the abort error
-and the daemon log carry the reason. A confirmed apply that itself fails without proof of a
-terminal outcome (lost persistence acknowledgement, post-persist finalization
-failure, or compound rollback failure) likewise retains the journal and blocks
-all config mutations until a restart boot-reverts.
+restores the prior import policy and applies it to the routes that the session
+kept (`retain_pre_policy`), or asks the peer to resend them. This is decided
+for each address family. An Established session is reset only if one of its
+families needs a resend and the peer did not negotiate Route Refresh. `rbgp
+config abort` and `rbgp config status` name each reset peer, and the rollback
+logs a warning with them. A policy restore that fails partway is not undone
+back to the candidate: the daemon fences and exits 70, and the restart
+boot-reverts from the retained journal (see the [settlement watchdog
+guide](../how-to/settlement-watchdog.md)). A rollback failure therefore points
+at the apply path itself — persistence unavailable, or the prior snapshot no
+longer committable — and the abort error and the daemon log carry the reason. A
+confirmed apply that itself fails without proof of a terminal outcome (lost
+persistence acknowledgement, post-persist finalization failure, or compound
+rollback failure) likewise retains the journal and blocks all config mutations
+until a restart boot-reverts.
+
+An abort or timer rollback restores the `.rpol` policies that ran before the
+transaction from memory and keeps the live datasets. It does not read their
+files, so it also works if one was edited or deleted inside the window. The next
+SIGHUP reads the files. A restart inside the window does need them: the boot
+revert refuses to start if a policy or dataset file changed or is gone, until
+you put back the earlier file.
+
+The timer runs once. After `auto_revert_failed` the daemon does not retry on its
+own.
 
 A neighbor the transaction deleted comes back from an abort or timer rollback
 with the runtime state it had when it was deleted: a runtime
@@ -569,9 +581,14 @@ neighbor had not been deleted. While the neighbor is deleted, `enable` and
 `disable` report that it does not exist, but `rbgp gshut --all` still sets or
 clears its drain. Confirming the transaction discards this state, and so does a
 restart: the boot revert starts the neighbor as the snapshot configures it, so
-set `admin_down = true` on a neighbor that must stay down across a restart. A
-neighbor the transaction only changed keeps its runtime enable or disable,
-unless the change was to `admin_down` itself.
+set `admin_down = true` on a neighbor that must stay down across a restart.
+
+A neighbor the transaction only changed keeps its runtime enable or disable. If
+the change was to `admin_down` itself, the abort or timer rollback restores that
+setting: a neighbor restored to `admin_down = true` is disabled, even if an
+operator had enabled it, and one whose `admin_down` is taken back is enabled
+again, unless an operator had disabled it before the transaction or did so
+since.
 
 The timer rollback runs under the same runtime-config coordinator as every
 other config mutation, so it waits for the current owner (a long apply, a
@@ -614,6 +631,28 @@ paths and digests. A damaged,
 unsafe, oversized, or
 mismatched locator, metadata, or raw prior refuses boot before candidate
 contents are opened and before candidate or backup mutation.
+
+One case does not restore the raw prior. If the accepted config no longer
+validates, for example because a file that it names is gone, or if that check
+does not finish in time, an abort or timeout writes the running config instead
+and drops the edits that waited for a restart. The daemon records the SHA-256
+of that config in the metadata first. If it stops before the undo ends, the
+next start uses the config file only if it has that digest. Its policy and
+dataset files must still match the journal, as for the raw prior: if one changed
+or is gone, the daemon refuses to start until you put back the earlier file. The
+error names the first file that differs, or says that the list of files differs.
+With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
+banner. A config file with another digest is not used, and the raw prior is
+restored as above.
+
+An older release does not read metadata with this digest. While the locator
+exists, the older release refuses to start: start this release again so that it
+finishes the undo. If the daemon stopped between the removal of the locator and
+the cleanup, the metadata can remain without a locator. The older release then
+starts but refuses every confirmed apply, and starting this release does not
+remove the file. With the daemon stopped and no locator present, delete
+`commit-confirm-v3-prior.toml` and `commit-confirm-v3-metadata.json` from
+`runtime_state_dir` before a downgrade.
 
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
@@ -794,16 +833,26 @@ every declared external file at plan and apply time and compares its identity
 snapshot before admitting any full-candidate change. Any drift — an edited
 dataset, a touched `.rpol` module, even a comment-only rewrite — rejects the
 transaction without mutation, and a missing or unreadable file fails the
-candidate load. Changed external content still deploys the old way: update the
+candidate load. An abort or timer rollback of a confirmed transaction does not
+read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
-whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`; a pure `[[fib_tables]]` transaction with unchanged external inputs
-remains safe and committable because it stages only the FIB table set.
+whenever they are present, even unchanged. A candidate without a config change
+still returns `NOOP`, with one exception: a direct `ApplyConfigTransaction` call
+with a `confirm_id` gets `FAILED_PRECONDITION` if a policy or dataset file is not
+the accepted one. `rbgp config apply` plans first, so after an edit of such a
+file it still prints `noop`. A transaction that changes only `[[fib_tables]]`
+stages only the FIB table set, so it commits even if a dataset has other
+contents than the accepted one. With `--confirm-id` it needs the accepted files like every other
+transaction, because a restart in the confirm window checks them. The plan does
+not know about the confirmation, so it can still say `committable`; the apply
+is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
-example `hold_time`, `max_prefixes`, policy-chain refs, or ORF receive), run
-`config plan`, then apply with the returned token. The transaction stages the
+example `hold_time`, `max_prefixes`, or ORF receive), run
+`config plan`, then apply with the returned token. A change of a neighbor's own
+import or export chain is refused in a transaction: use SIGHUP, or change the
+policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
 the change before the peer is touched; it then reconfigures that peer using the
 same delete/re-add semantics as SIGHUP and rolls back if apply or publication
@@ -827,7 +876,9 @@ Peer-group/session reshape transactions can also rebuild affected sessions
 static neighbors are reconfigured in place with captured prior peer configs and
 rollback, and live dynamic sessions covered by an affected
 `[[dynamic_neighbors]]` range are gracefully reset after persist so they
-re-accept under the committed config on reconnect (ADR-0086). Mixed-family
+re-accept under the committed config on reconnect (ADR-0086). Until a
+transaction is published, the daemon drops connections that would create a new
+dynamic peer; the peer connects again later. Mixed-family
 candidates, dynamic-range peer-group reassignments, mixed policy/session
 effective impact, and unsupported sections are rejected without mutation.
 Output is grouped into two actionable sections plus a per-neighbor
@@ -1502,7 +1553,9 @@ table add / remove / edit **hot-applies** on SIGHUP, with the in-memory
 snapshot advancing only after the reconciler acks the new desired set. Only
 *starting* the FIB subsystem from an empty config (0→N) still requires a
 restart — surfaced under "Restart-required" in `--diff` as `[[fib_tables]]
-(start FIB from an empty config)`.
+(start FIB from an empty config)`. Deleting the last table does not stop the
+reconciler, so a table can come back live. `rustbgpd --diff` compares only files
+and still reports a restart then; `rbgp config diff` asks the daemon.
 
 Use `rustbgpd --diff` to preview changes before reloading; the diff
 buckets the changes by Reload-applied / Restart-required and surfaces
@@ -1644,10 +1697,14 @@ rename.
   and the edit stays on disk.
   - A config transaction (`rbgp config apply`, rollback, gNMI `Set`)
     compensates its runtime change and returns `FAILED_PRECONDITION`.
-  - A neighbor, policy, peer-group or FIB-table RPC cannot undo its runtime
-    change. It returns `INTERNAL` and the daemon
-    [fences and exits 70](#runtime-config-settlement-fail-stop). The
-    supervisor restarts it from the edited file.
+  - A neighbor, policy, or peer-group RPC cannot undo its runtime change.
+    The daemon [fences and exits 70](#runtime-config-settlement-fail-stop),
+    so the call ends without a gRPC status. The supervisor restarts the
+    daemon from the edited file.
+  - A FIB-table RPC restores its previous table set and returns
+    `FAILED_PRECONDITION` (`FIB candidate was not published: …`); the
+    daemon keeps running. If that restoration cannot be proven, the daemon
+    fences and exits 70 in the same way.
 
 A persisted FIB-table mutation also refuses with `FAILED_PRECONDITION` while
 the accepted config file's `[[fib_tables]]` differ from the running FIB
@@ -2281,6 +2338,11 @@ a session reset. With `retain_pre_policy` and no received-prefix bound, the
 session keeps the withheld unicast ID and evaluates it again when its prefix
 has room. Under `"shutdown"`, the peer receives Cease/1 and is latched
 off as above, and the attempt counts as `"shutdown"` at any `receive_max`.
+While the session evaluates
+[kept routes](configuration.md#keep-pre-policy-routes-retain_pre_policy) again,
+an over-limit unicast ID it keeps waits for the result instead. It counts as an
+attempt also if there is room for it in the end. Evaluating a kept over-limit ID
+again is no further attempt.
 Under `"warning"`, the excess is admitted and counted as a warning only
 below a hard ceiling of `max(receive_max, 1024)` path IDs per prefix; at the
 ceiling it is withheld and counted as `"block"`. So `"warning"` warns only
@@ -2458,6 +2520,10 @@ result is `status`, and `note` gives the reason in words:
 | `session_down` | The session is not Established; `count` is absent | no | no |
 | `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
 | `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
+
+The state of the session comes first. A neighbor without a limit shows
+`no_limit` only once its session has been up for 5 minutes. Until then it shows
+`just_established`, `session_down` or `unavailable`.
 
 The daemon reports the limit in force, not where it was set. A limit inherited
 from a peer group or taken from arouteserver's general limit is judged like any
@@ -2727,7 +2793,10 @@ every route: `slot_busy` and `selection_release` as above, and
 when a new session replaces the old one before it ended, and when the restart
 timer ends after the peer has returned. A smaller table that keeps every route
 adds zero. An outbound prefix limit does not refuse these pages either, with
-the same effect on a client at its limit.
+the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
+after a restart removes the routes that did not come back in the same pages,
+and counts once for the same causes when a table of more than 1,024 slots
+cannot use them.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -2743,7 +2812,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `per_client_best_build` | A per-client-best founder's first table |
 | `reload_build` | An export-policy reload's destination table |
 | `initial_replay` | A grouped member's initial table, or the unicast initial table of a client with Add-Path send |
-| `source_departure` | Withdrawals and replacements after a source session ends, and re-selection of the routes a restart keeps |
+| `source_departure` | Withdrawals and replacements after a source session ends, re-selection of the routes a restart keeps, and removal of the ones that did not come back |
 | `release_selection` | Best-path selection during IPv4 or IPv6 unicast release |
 | `release_fanout` | Delivery of rows released by RFC 4724 selection deferral |
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
@@ -2774,7 +2843,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `ungrouped` | The member has no update group |
 | `replay_cap` | Every one of the 64 replay slots was taken |
 | `unpublished_table` | The member's group table was not published yet |
-| `prefix_limit` | The member has an outbound prefix limit |
+| `prefix_limit` | The member has an outbound prefix limit. For a paged initial table or resync under way, a limit that withheld routes from earlier pages was removed, so the pages started over |
 | `retained_proof` | The member's admitted-key proof is held while its initial table waits on selection deferral |
 | `orf_pending` | The member's initial table waits for its ORF ROUTE-REFRESH (RFC 5291) |
 | `proof_state` | A member’s proof could not start a replay or seal a complete feed. For `policy_inventory`, a retained export proof became invalid before reuse. |
@@ -2986,13 +3055,45 @@ Two fail-signal counters outside that pack also deserve an alert:
 rotations that kept the last-known-good generation (see
 [security.md](security.md)).
 
+### gRPC calls by method
+
+| Metric | What it measures |
+|--------|------------------|
+| `bgp_grpc_requests_in_flight{method}` | Calls waiting for headers or still sending a response. A watch counts until the server finishes its response body or drops it, including after a client disconnect. |
+| `bgp_grpc_request_duration_seconds{method,result}` | Time from dispatch to response headers or earlier failure or cancellation. For a watch this measures opening the stream, not how long it stays open. Histogram bounds in seconds: 0.001, 0.01, 0.1, 0.5, 2 and 10, plus `+Inf`. |
+
+`method` is the full [inventory](grpc-method-inventory.md) path, for example
+`/rustbgpd.v1.EventService/WatchEvents`. Unknown and retired paths share
+`unknown`. Series appear on first use across TCP and Unix listeners. They
+include incoming gNMI `Subscribe`, not outgoing dial-out `Publish`. Calls
+refused before dispatch, including authentication and authorization failures,
+appear only in `bgp_grpc_authz_decisions_total` among these RPC metrics.
+
+`result="response"` means the headers showed no error. Even a unary call
+can report its final status in trailers. `error` means an HTTP, gRPC or
+service error before or at headers. `cancelled` means a `CANCELLED` status
+at headers or a call dropped before headers, including a handler panic.
+Later stream errors do not change this observation.
+
+To find slow methods, compare the 95th percentile of time to headers with
+the number of calls still open. A stuck call contributes to the gauge but
+not yet to the histogram. A long-lived watch can keep the gauge high even
+when new watches open quickly. If you read these metrics through `GetMetrics`,
+the gauge includes that call. An HTTP `/metrics` scrape adds no gRPC call.
+
+```promql
+histogram_quantile(0.95, sum by (instance, method, le) (
+  rate(bgp_grpc_request_duration_seconds_bucket{result="response"}[5m])
+))
+```
+
 ### HTTP probes
 
 The telemetry HTTP listener exposes these read-only paths:
 
 | Path | Success | Failure |
 |------|---------|---------|
-| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render exceeds 5 s (the render itself keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
+| `/metrics` | `200` Prometheus text exposition | `500` if metrics encoding fails; `503` when the scrape's wait for the render slot plus the render itself exceeds 5 s (the render keeps running), or at once when 56 scrapes are already in flight (waiting, rendering or writing). Scrapes alone cannot fill the 64-connection budget, so `/livez` and `/readyz` stay reachable while a render is stuck |
 | `/livez` | `200 ok` once the listener accepts connections | No actor checks. While all 64 connections are in use, the listener closes connections that have not sent their request line within 250 ms of being accepted, oldest first, so idle or slow-sending clients cannot keep `/livez` and `/readyz` waiting for a connection |
 | `/readyz` | `200 ready` when PeerManager and RIB respond within 200 ms total and the gRPC server is not being restarted | `503 not ready: <reason>`; `gRPC server is restarting` between an unexpected gRPC server exit and its restart |
 | `/dp-readyz` (opt-in alpha) | `200 dataplane workers ready` after each configured FIB/EVPN worker has completed an initial attempt and continues making progress | `404` when disabled; `503` when not configured, starting, unavailable, closed, stale, or an EVPN L3 write remains unresolved for more than two dump intervals (`evpn kernel held L3 write`) |
@@ -3337,10 +3438,10 @@ name it.
 | `bgp_rib_stale_session_message_ignored_total{peer,kind}` | Session-scoped RIB messages discarded because they belong to a superseded session or a peer with no registered session. This includes route data and End-of-RIB or route-refresh begin/end/timeout markers from an unregistered peer whose routes are retained under Graceful Restart. A deferred `PeerUp` already owns ingress and remains accepted. `kind` labels: `routes`, `bgpls`, `vpn`, `labeled`, `rtc`, `eor`, `refresh`, `orf`, `policy_context`, `slow_peer`, `family_sendable`. These identify the combined unicast / FlowSpec / EVPN `RoutesReceived` envelope, the separate BGP-LS, VPN, labeled-unicast, and RT-Constrain route-message variants, End-of-RIB, route-refresh request / RFC 7313 BoRR/EoRR, RFC 5291 ORF push, peer-group policy identity, slow-peer state, and a family made sendable mid-session (IPv6 unicast unlocked by a reloaded `local_ipv6_nexthop`) respectively. The registered session's state is untouched |
 | `bgp_rib_outbound_registration_failover_total{peer}` | Outbound registrations handed to another live session for the same address after the active session's `PeerDown`/GR-down (the symmetric collision interleaving: the loser's `PeerUp` replaced the winner's registration before the loser went down). The exact nonzero, unambiguous survivor enters `awaiting_refresh`, is re-registered, receives the staged initial table without EoR, and is asked for an inbound ROUTE-REFRESH; matching post-failback BoRR/EoRR completes convergence |
 | `bgp_rib_dirty_resync_total{outcome}` | Dirty-peer resync timer outcomes: `still_dirty` when a tick leaves a dirty peer or another retry pending and the timer re-arms; `owing` when a tick leaves only owed private-family routes. A drain that ran out of time can resume between polls after queued updates get a turn. The RIB still polls every 10 ms for returned credit or channel capacity. A whole-family drain behind a live operation wakes when that operation completes. `cleared` means a tick drained the work, or the RIB loop noticed at the end of an iteration that a message handler such as session teardown drained it. A drain on a loop path that continues before that check is not counted, so a missing `cleared` does not prove that resync is stalled. Retries of a refused End-of-RIB marker and the paced release of markers after selection run on their own timers and record no outcome here. Every series is exported at 0 from startup |
-| `bgp_rib_outbound_owing_fallback_total` | Peers that owed private-family routes and fell back to a whole-peer resync instead: the owed routes could not be sent for a reason other than a full channel or spent credit (a missing export encoder, EVPN recovery admission), or a gated update was refused for credit, or a receiver that fell behind (it stopped reading, or read more slowly than new routes replaced old ones) had more of the list of changed unicast, labeled-unicast, VPN or EVPN routes still to read than twice the family's peak plus 4,096 routes, where the peak is the most routes one pass accounted for while a receiver was owed the family: the family's table after the pass plus the routes the pass carried. That takes one to three tables' worth of prefixes the list has not held before (three after a selection release); one large withdrawal, a peer loss or a selection release does not reach that cap. Every receiver that far behind is counted and marked for resync after the pass, and the list is cut back to the cap there. Each such resync is one whole-table operation outside the receiver's credit, in one RIB turn that grows with the table; only the resync tick runs it, one receiver per unit, and no update pass does. A receiver with a live whole-table operation or a full channel waits at the ordinary retry interval. While receivers wait for it, the other receivers' drain steps still run on every tick, for about 25 ms per resync. A ROUTE-REFRESH from a receiver waiting for it is answered after the resync and the initial End-of-RIB, with its BoRR and EoRR. The recovery build is timed in `bgp_rib_outbound_eviction_recovery_seconds`. Expected to stay at 0 |
-| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table if that [goes out in pages](rib-lifecycle.md#session-comes-up). An IPv4 or IPv6 unicast, labeled-unicast or VPN family, or EVPN, owed whole drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. Any other family (FlowSpec, BGP-LS, RT-Constrain) drains by one family-scoped diff once credit and channel capacity are available |
-| `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
-| `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of an IPv4 or IPv6 unicast, labeled-unicast or VPN family, or of EVPN, owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
+| `bgp_rib_outbound_owing_fallback_total` | Peers that owed private-family routes and fell back to a whole-peer resync instead: the owed routes could not be sent for a reason other than a full channel or spent credit (a missing export encoder, EVPN recovery admission), or a gated update was refused for credit, or a receiver that fell behind (it stopped reading, or read more slowly than new routes replaced old ones) had more of the list of changed unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS routes still to read than twice the family's peak plus 4,096 routes, where the peak is the most routes one pass accounted for while a receiver was owed the family: the family's table after the pass plus the routes the pass carried. That takes one to three tables' worth of prefixes the list has not held before (three after a selection release); one large withdrawal, a peer loss or a selection release does not reach that cap. Every receiver that far behind is counted and marked for resync after the pass, and the list is cut back to the cap there. Each such resync is one whole-table operation outside the receiver's credit, in one RIB turn that grows with the table; only the resync tick runs it, one receiver per unit, and no update pass does. A receiver with a live whole-table operation or a full channel waits at the ordinary retry interval. While receivers wait for it, the other receivers' drain steps still run on every tick, for about 25 ms per resync. A ROUTE-REFRESH from a receiver waiting for it is answered after the resync and the initial End-of-RIB, with its BoRR and EoRR. The recovery build is timed in `bgp_rib_outbound_eviction_recovery_seconds`. Expected to stay at 0 |
+| `bgp_rib_outbound_owing_flips_total` | Private families a receiver began to owe whole rather than route by route: its owed set exceeded its byte cap (a quarter of the family's Loc-RIB plus the peer's Adj-RIB-Out at the estimated per-key cost, with a 64-key floor), or a FlowSpec, BGP-LS or RT-Constrain update was deferred by spent credit or a full channel, or joined an already owed whole-family pass; an RFC 4724 selection release also owes the released family whole to each such receiver, and a client with Add-Path send starts by owing its unicast initial table if that [goes out in pages](rib-lifecycle.md#session-comes-up). Every family except RT-Constrain, owed whole, drains as bounded steps over the routes that changed since, each an ordinary update charged against the receiver's credit; its owed set (FlowSpec and BGP-LS have none) is kept and stops growing, and the family stays owed whole (so it is counted once) until that set is empty and every later change has been sent. RT-Constrain drains by one family-scoped diff once credit and channel capacity are available |
+| `bgp_rib_outbound_eviction_recovery_seconds{outcome}` | Wall-clock duration of one receiver's whole-table recovery by the resync tick: after the owed-row list cap evicts it, or after a resync inside an EVPN, BGP-LS or labeled-unicast selection hold left the rows of the held family it holds to a rebuild that follows the release. Timing starts after whole-table operation preflight and ends after that receiver's build, commit handling and cleanup. `processed` means the data commit succeeded or the diff needed no send. `commit_refused` counts a build whose data commit failed. A retry can supply another observation. Other dirty resyncs and preflight refusals supply none. Both outcomes start at zero. The debug event `owed-row cap eviction recovery built` carries the peer, elapsed duration and commit refusal flag. |
+| `bgp_rib_outbound_owed_drain_step_seconds{scope}` | Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor. The closed `scope` set is `cursor` (up to 1,024 routes of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, sent as a charged ordinary update), `keyed` (up to 1,024 routes of a receiver's owed set) and `whole` (one whole-family pass of RT-Constrain, including one sent for a waiting End-of-RIB). A step runs to completion, so every other peer's updates wait for it; a resync tick runs steps for about 25 ms. `cursor` and `keyed` steps do not grow with the table; a `whole` step does. Bucket edges include 0.05 and 0.25. Every series is exported at 0 from startup |
 | `bgp_rib_outbound_dirty_peers` | Peers currently marked dirty and awaiting outbound resync, sampled from the RIB's dirty set once per manager loop iteration. A group member whose resync reconciles in pages counts until the reconcile completes. A healthy episode returns to 0 within seconds; under steady churn it can stay above 0 while every peer keeps resyncing. `rbgp doctor` and `rbgp neighbor` identify the peers |
 | `bgp_rib_outbound_dirty_oldest_seconds` | Age in whole seconds of the oldest current dirty episode, 0 when no peer is dirty; sampled with `bgp_rib_outbound_dirty_peers`. An episode starts when a peer becomes dirty and ends when its resync completes, so the value tracks the longest-waiting peer, not churn. `BgpOutboundResyncStalled` fires at 900 seconds |
 | `bgp_rib_paced_fallback_total{job,cause}` | Paced RIB refusals, restarts, over-budget prefix selections and recovery handoffs by owning job and cause. See [Paced-job fallbacks](#paced-job-fallbacks) for the labels |
@@ -3356,6 +3457,7 @@ name it.
 | `bgp_rib_policy_transition_total{outcome}` | Terminal actor-owned policy transitions. `committed` counts each part that commits, not reloads. A group that pauses for a peer event and commits the remaining clients together counts twice. `fallback_handoff` means uncommitted cleanup succeeded and authoritative per-peer apply is required; `fallback_cleanup_error` means that cleanup failed. Empty, rejected, missing, in-progress, abandoned, continued, pre-ownership, and synthetic actor-exit paths do not increment it. `BgpPolicyTransitionFallback` fires when either fallback outcome increased in the last 15 minutes |
 | `bgp_readiness_probe_failures_total{reason}` | Failed `/readyz` probes, one per `503` response, by the closed `reason` set described under [HTTP probes](#http-probes): `deadline`, `peer_manager_unavailable`, `peer_manager_timeout`, `rib_unavailable`, `rib_timeout`, `rib_stalled`, `daemon_unavailable`. All seven series are exported at 0 from startup |
 | `bgp_management_server_crashes_total{server}` | Unexpected exits and failed starts of a management server. The daemon restarts the server in place unless it is shutting down. `server` is `metrics` (the `/metrics`, `/readyz` and `/livez` HTTP server, see [Metrics/readiness server exits unexpectedly](#metricsreadiness-server-exits-unexpectedly)) or `grpc` (the gRPC server with all its listeners, see [gRPC server dies unexpectedly](#grpc-server-dies-unexpectedly)). Both series are exported at 0 from startup. The metrics server reports its own crashes, so that increase is visible only after it is back; while it is down the signal is the failed scrape. `BgpManagementServerCrashed` fires on any increase |
+| `bgp_log_lines_dropped_total` | Log lines, `grpc_authz` audit records included, that could not be written: the reader of the daemon's output had stalled and the queue was full, or the write failed. Exported at 0 from startup. See [gRPC audit and resource guardrails](#grpc-audit-and-resource-guardrails) |
 | `bgp_rib_stalled` | 1 while the daemon's latest sample of the RIB actor (every 5 seconds, 5-second deadline, independent of `/readyz` requests) got a stalled readiness answer: a readiness owner has run for 30 seconds or more. 0 after a ready answer and at startup. A sample that gets no answer leaves the value unchanged; silence is covered by `bgp_systemd_watchdog_pings_skipped_total`. The gauge is always exported but sampled only when the telemetry listener is configured and startup completed; without a sampler it stays 0. `BgpReadinessRibStalled` fires when it reads 1 on every evaluation for ten minutes |
 | `bgp_policy_routes_total{peer,policy,direction,action}` | Routes evaluated through an import or export policy chain, attributed to the denying member (`policy`), `chain_default_permit` for a nonempty-chain Permit, or `inline` for an anonymous denial or an absent or empty chain |
 | `bgp_policy_eval_errors_total{direction,kind}` | Policy evaluation errors by `kind`. With `direction` `import` or `export`, each one denied a route (fail closed); the per-chain policy and term are in `rbgp policy stats --direction both`. `direction="condition"` is described under [Conditional advertisement state](#conditional-advertisement-state) |
@@ -3895,9 +3997,29 @@ is no per-client expiry metric or client certificate inventory.
 ADR-0064 v1 uses the daemon's structured log path plus Prometheus metrics
 as the operational gRPC authorization audit and resource-guardrail surface.
 rustbgpd does not run a separate in-daemon audit file writer or remote audit
-sink in this release. That keeps audit emission on the existing non-blocking
-logging path instead of adding a second I/O path that could wedge
-routing-control tasks if a disk, syslog daemon, or collector stalls.
+sink in this release.
+
+Every log line, audit records included, goes through a bounded in-memory queue
+to one thread that writes stdout. If the reader of stdout stops reading, for
+example because a disk, a syslog daemon or a collector stalls, only that
+thread waits. Routing, gRPC and the probes continue. The queue holds up to
+8 MiB of lines. When it is full, new lines are dropped and counted in
+`bgp_log_lines_dropped_total`, so a long stall can lose audit records. A line
+whose write fails, for example because the reader is gone, is counted too. The
+counter rises at once. Once the queue is empty again, the daemon logs one WARN
+line with the number `dropped`; with a backlog that never empties, that line
+comes late. Alert on any increase of the counter if the audit trail must be
+complete.
+
+An exit waits up to one second for the queued lines, so the last ones can still
+be lost, and are not counted, if the reader is slower. The exit with status 70
+after a failed settlement does not wait.
+
+Panic messages and the `RUST_LOG` warning of a reload go to stderr through a
+queue of their own, of 256 KiB, with the same counter. A panic is also recorded
+in `<runtime_state_dir>/crash/`. Before any session runs, the startup banner
+and startup errors are written directly and wait for a stalled reader. They
+come after the lines logged before them, for which they wait up to one second.
 
 For production, collect stdout/stderr with journald, syslog, or your log agent
 of choice and apply retention outside the daemon:
@@ -4497,6 +4619,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `fast external failover: interface down, purging routes retained from the lost connection` | WARN | A session's earlier connection had already failed and its routes were held under Graceful Restart; its interface is now down, so they are withdrawn |
 | `TCP connect failed` | INFO / WARN | First socket failure in a failed-connect episode; WARN after an Established epoch, INFO for a peer that has not established yet |
 | `TCP connect task failed` | WARN | First internal connect-task failure in a failed-connect episode |
+| `log lines were dropped because the log output could not be written` | WARN | The reader of the log output stalled long enough to fill the queue, or writes failed, and it works again; `dropped` lines are missing before this one. Logged under every `RUST_LOG` level; only a directive for the target `rustbgpd_telemetry::log_writer` or its fields can hide it. Counted in `bgp_log_lines_dropped_total` |
 | `received SIGTERM` / `received SIGINT` | INFO | Process signal received |
 | `shutdown initiated via gRPC` | INFO | `Shutdown` RPC called |
 | `termination signal received during coordinated shutdown; skipping waits that have no deadline` | WARN | A further SIGINT/SIGTERM arrived after shutdown began with no settlement owner; waits without a deadline are skipped |
@@ -4536,6 +4659,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `reload generation left runtime state uncertain; fencing` | ERROR | Generation-route compensation could not be proved; the daemon recovery-fences |
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
 | `GR restart marker` | INFO | Restart marker written or read |
+| `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
 | `max prefix exceeded` | WARN | Peer exceeded its aggregate max-prefix bound and the session closes with Cease. Per-family variants: `per-family max prefix exceeded`, `pre-policy received max prefix exceeded` and `per-prefix Add-Path receive limit exceeded`, each with `afi`/`safi` |
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down; the `error` field carries `max-prefix limit exceeded: …`. The `explicit enable required` variant means no automatic restart is configured |
@@ -5294,7 +5418,10 @@ an incomplete list. A query with `--path-id` still resolves that one path.
 `--direction export` runs the
 [export dry run](#explain-an-export-decision-why-diddidnt-route-x-go-to-peer-y)
 under the same verb (identical to `rbgp rib --prefix <cidr> advertised <peer>
---explain` without RD, labeled, or source flags); it needs no configuration.
+--explain` without RD, labeled, or source flags); it needs no
+`[policy.explain]` configuration, but the peer must be registered for outbound
+updates (a configured peer that is down or not yet registered returns
+`NOT_FOUND`).
 
 The address family is inferred from the prefix (IPv4 / IPv6 unicast).
 Each result reports an outcome:
@@ -5975,6 +6102,11 @@ rbgp rib --prefix 10.1.0.0/24 advertised 10.0.0.2 --explain --labeled
 # JSON for scripting
 rbgp --json rib --prefix 203.0.113.0/24 advertised 10.0.0.2 --explain
 ```
+
+The target peer must be registered for outbound updates. A configured peer
+that is down or whose outbound registration is still pending fails with
+`NOT_FOUND` (`not found: peer not registered for outbound updates`) rather
+than returning a ladder.
 
 The gate ladder, in live evaluation order (unicast single-best):
 `best_route` (Loc-RIB best exists) -> `split_horizon` (not sent back to
