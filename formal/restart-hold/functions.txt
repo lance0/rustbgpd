@@ -1,5 +1,7 @@
-reviewed: 1ad0c3170f4191c12e765bb3889a848ff84e5cc0
+reviewed: 657931032bd9689e7c837916487823d6852cc0b2
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::await_collision_failback_refresh
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::evaluate_family
 crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery
 crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_unicast_prefix

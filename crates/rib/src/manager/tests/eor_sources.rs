@@ -17,6 +17,8 @@ use crate::manager::eor_hold::EorHold;
 use crate::manager::eor_sources::EOR_SOURCE_RETURN_LIMIT as LIMIT;
 use crate::update::OutboundRouteUpdate;
 
+mod model_cases;
+
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 const RTC: (Afi, Safi) = (Afi::Ipv4, Safi::RtConstrain);

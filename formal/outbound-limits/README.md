@@ -83,18 +83,18 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 
 | Action or state | Rust implementation |
 |---|---|
-| `cap`, `set`, `blocking`, `rebuilding`, `Max` | `outbound_prefix_limits.rs` `FamilyAdmission` and its `removed` flag; `:1551` `release_family_admission` |
-| `Commits` | `outbound_prefix_limits.rs:858` `enforce_outbound_prefix_limits`, `:525` `admit_batch_into`; called at `distribution/mod.rs:8073` |
-| `Shown`, `Usage` | `outbound_prefix_limits.rs:1158` `outbound_prefix_limit_rows`, `:1038` `outbound_family_usage`, `:2036` `outbound_limit_install_usage` |
-| `Change` | `distribution/mod.rs:14493` `distribute_changes`; `update_groups.rs:4594` `defer_unsent_outbound_pass`, `:3133` `capture_group_admitted_keys`, `:3098` `record_group_recovery_refusal` |
-| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs:241` `assemble_group_resync`; `update_groups.rs:5422` `clear_grouped_member_synced`; `outbound_prefix_limits.rs:1262` `settle_limit_inventory` |
-| `Headroom` | `outbound_prefix_limits.rs:1451` `recover_outbound_limit_headroom` |
-| `Eligible`, `StartPages` | `initial_member_replay.rs:1081` `resync_reconcile_refusal`, `:1355` `enroll_grouped_reconcile` |
-| `Page`, `EndPages` | `initial_member_replay.rs:1713` `send_initial_member_page`, `:1950` `sweep_initial_member_page`, `:2055` `commit_initial_member_batch`, `:1604` `complete_initial_member_replay`; `initial_member_replay/changes.rs:223` `record_initial_replay_changes` |
-| `Recover`, `Waits` | `outbound_prefix_limits.rs:1610` `drain_outbound_limit_recovery`, `:1405` `outbound_limit_recovery_ready`, `:1517` `lift_for_limit_recovery`, `:1579` `complete_outbound_limit_recovery`; `route_refresh.rs:1220` `send_route_refresh_response_with_readiness` |
-| `Split` | `update_groups.rs:5834` `handle_peer_slow_state`; `update_groups/membership.rs:113` `recompute_update_group_inner` |
-| `Edit` | `outbound_prefix_limits.rs:1691` `prepare_outbound_prefix_limits`, `:1748` `tightened_outbound_limit`, `:1876` `install_prepared_limits` |
-| `Install`, `Unneeded` | `outbound_prefix_limits.rs:2145` `install_outbound_limit`, `:2009` `grouped_admitted_from_proof`, `:2090` `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
+| `cap`, `set`, `blocking`, `rebuilding`, `Max` | `outbound_prefix_limits.rs` `FamilyAdmission` and its `removed` flag; `release_family_admission` |
+| `Commits` | `outbound_prefix_limits.rs` `enforce_outbound_prefix_limits`, `admit_batch_into`; called from `distribution/mod.rs` `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
+| `Shown`, `Usage` | `outbound_prefix_limits.rs` `outbound_prefix_limit_rows`, `outbound_family_usage`, `outbound_limit_install_usage` |
+| `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
+| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory` |
+| `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
+| `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
+| `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
+| `Recover`, `Waits` | `outbound_prefix_limits.rs` `drain_outbound_limit_recovery`, `outbound_limit_recovery_ready`, `lift_for_limit_recovery`, `complete_outbound_limit_recovery`; `route_refresh.rs` `send_route_refresh_response_with_readiness` |
+| `Split` | `update_groups.rs` `handle_peer_slow_state`; `update_groups/membership.rs` `recompute_update_group_inner` |
+| `Edit` | `outbound_prefix_limits.rs` `prepare_outbound_prefix_limits`, `tightened_outbound_limit`, `install_prepared_limits` |
+| `Install`, `Unneeded` | `outbound_prefix_limits.rs` `install_outbound_limit`, `grouped_admitted_from_proof`, `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
 
 ## Limits
 
