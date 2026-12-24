@@ -194,20 +194,16 @@ impl LaunchIdentity {
             recorded_target.clone(),
             &target.directory.file,
         )?;
-        let sources_changed = |error: String| {
-            let config = if undo_file.is_some() {
-                "the policy or dataset files of the config that an interrupted undo wrote"
-            } else {
-                "journaled prior sources"
-            };
-            invalid(format!("{config} are unavailable or changed: {error}"))
+        let sources = match undo_file {
+            Some(_) => "the policy or dataset files of the config that an interrupted undo wrote",
+            None => "journaled prior sources",
         };
+        let sources_changed =
+            |error: String| invalid(format!("{sources} are unavailable or changed: {error}"));
         let accepted =
             AcceptedConfigSnapshot::load_restored(raw_toml, &recorded_target, source_target)
                 .map_err(sources_changed)?;
         if undo_file.is_some() {
-            // The digest covers the document. The transaction could not change
-            // the policy files or datasets, so the prior's manifest holds.
             config_history::verify_retained_sources(&accepted, &metadata_wire.manifest)
                 .map_err(sources_changed)?;
         } else {
