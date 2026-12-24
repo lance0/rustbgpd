@@ -84,7 +84,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Repair`, `Page`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `complete_initial_member_replay`; `recover_initial_member_replay` |
 | `Move`, `MoveAlone` | `recompute_update_group_inner`, `regroup_baseline_is_actual`, `seed_dirty_private_join_proof`; `handle_peer_slow_state`; the per-member part of an export policy change |
 | `Redirect` | `move_blocked_policy_member` |
-| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory` |
+| `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory`; for a reload built in pages `finish_reload_comparison` in `update_groups/reload_comparison.rs`, with `compare`, `forget`, `advance_reload_comparison` and `reload_comparison_settled` |
 | `Prepare`, `Change` while prepared | `begin_clean_policy_transition`, `advance_clean_policy_transition` up to `Validate`; `admit_clean_transition_seam` |
 | `Needs` | `ActionProof::compare` against the old group's table, `ActionProof::delivery` for the client's own routes, `reuse_maximum_proof` for clients that write routes alike |
 | `Commit`, `Refuse`, `Resume` | the `CommitMembers` phase with `CleanDelivery`, `commit_clean_policy_transition_member`; `discard_uncommitted_transition`; `deliver_owed_pair_keys` |
@@ -102,10 +102,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 
 The prepared move owns its shared comparison, and nothing keeps it afterward. It stays valid because both tables wait for the commit; `Validate` refuses the move if a client's session or its way of writing routes changed. If the caller is gone, the move still commits or is refused as usual.
 
+A reload that builds its table in pages also compares the two tables in pages. In the model this is still one step, `MoveTogether`: the move takes the comparison only after the old table has been read once and no change of either table is left to compare, and otherwise compares both tables itself. In the Rust tests, every paged comparison that is used is checked against a comparison in one turn.
+
 `MoveTogether` compares the two tables but not the forms that each client gets, so it may repeat a route that the client has. That is harmless, and no property forbids it.
 
 ## Left out
 
+- Each client's record of the paths that its policy denied. After a shared move it is written in pages, and a later reload of the client waits for them. It decides which denials are new events, not what a client is sent.
 - The order of jobs, page sizes, budgets and timers. The [paced RIB model](../paced-work/README.md) covers part of that. Here a page is one prefix, and it sends the row as it is now. The ordered log of changes during a first table is not modeled.
 - The paged preparation that `slow_handoff.rs` makes before a slow client moves. Here that client moves at once.
 - Groups with per-client best paths, route server control communities, OTC, ORF, conditional advertisement and routes that do not fit into a message. Outbound prefix limits have a [model of their own](../outbound-limits/README.md).
