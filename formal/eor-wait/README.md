@@ -157,6 +157,20 @@ so an event during a paged release, a full writer or a refresh request is
 not covered. The `refresh`, `mutual`, `host` and `rule` runs are not replayed,
 and IPv6 unicast stands for FlowSpec.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `RoutesFirst` | RFC 4724 §4.1 and §4.2: a helper deletes at End-of-RIB what is still stale. FlowSpec also waits for unicast, because RFC 8955 §6, revised by RFC 9117 §4.1, checks a rule against the unicast routes |
+| `SelectionResumes` | RFC 4724 §4.1. That selection does not wait for a neighbor without a session: our own [ADR-0141](../../docs/adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27) only |
+| `Once` | RFC 4724 §2: End-of-RIB marks the end of the initial update |
+| `NoCycle` | RFC 4724 §4.1, which exempts a peer that restarts too |
+| `RefreshProgress` | RFC 7313 §4: no BoRR before End-of-RIB |
+| `RemovedGone` | RFC 4271 §9.1.3. Which injected routes pass the hold: our own ADR-0141 only |
+| `RosterOnly`, `StartupWait`, the 30 seconds, disabled and deleted neighbors | Our own documentation only: the [wait for returning neighbors](../../docs/reference/configuration.md#planned-restart-wait-for-returning-neighbors) |
+| The deadline | RFC 4724 §4.1 for selection. That it also ends the wait for sources and the [grace window](../../docs/reference/configuration.md#planned-restart-end-of-rib-grace-window): our own documentation only |
+| `Eventually` | Internal consistency; no outside source |
+
 ## What this model assumes about others
 
 The model gives no evidence for these. If one is false, routes can be lost

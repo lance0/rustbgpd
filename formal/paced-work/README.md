@@ -90,6 +90,14 @@ when a temporary edit removes the boost, shares one alternator, rotates
 a stalled head, skips the join or forgets log charges. Shortening the
 normal interval must violate `FairShare` (exit 12).
 
+## Where the rules come from
+
+All rules of both models are internal consistency; there is no outside source.
+BGP does not say how an implementation divides its work. The
+[RIB lifecycle](../../docs/reference/rib-lifecycle.md) and the list of
+[paced-job fallbacks](../../docs/reference/operations.md#paced-job-fallbacks)
+describe the behavior for operators.
+
 ## What the actor did under finite input
 
 These are observations, not rate limits. An optimized Rust test on

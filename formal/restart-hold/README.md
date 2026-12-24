@@ -83,3 +83,12 @@ send routes. The [End-of-RIB model](../eor-wait/README.md) covers that wait,
 and which sources owe a table at all. Not modeled: IPv4 withdrawals over a
 link-local session without Extended Next Hop have no encoding and wait for
 another session (`helper_withdrawal_mode`).
+
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `ReplayComplete`, `MarkerLast` | RFC 4724 §4.1 and §4.2 |
+| `RemovedGone` | RFC 4271 §9.1.3 for the withdrawal. The exceptions are only in our own [known issues](../../docs/reference/known-issues.md) |
+| `InjectedKept`, `SpareKept` | Our own documentation only: [ADR-0141](../../docs/adr/0141-injection-owner-lease.md), and the RFC notes for [FlowSpec](../../docs/reference/rfc-notes.md#injected-flowspec-during-selection-deferral) and [unicast](../../docs/reference/rfc-notes.md#injected-unicast-during-selection-deferral). Sending injected routes during the hold departs from RFC 4724 §4.1 on purpose |
+| `LearnedKept` | Our own documentation only: the RFC notes for FlowSpec |
