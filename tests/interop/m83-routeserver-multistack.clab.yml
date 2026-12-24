@@ -110,7 +110,7 @@ topology:
 
     stayrtr:
       kind: linux
-      image: rpki/stayrtr:latest
+      image: rpki/stayrtr@sha256:cdb93c0b661d97179a5525e00caf7d9e693a04da3b9002f7e24bebb194d9a77b
       binds:
         - ./configs/rpki-vrps-m83.json:/data/vrps.json:ro
       cmd: -cache /data/vrps.json -bind :3323 -checktime=false -protocol 1 -refresh 30 -log.verbose
