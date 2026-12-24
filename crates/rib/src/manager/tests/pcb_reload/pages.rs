@@ -719,8 +719,11 @@ async fn input_between_pages_matches_fresh_clients() {
             events.extend([held, Event::Withdraw]);
         }
         let policy = &policies[case as usize / HELD.len() % 3];
+        let installed = full_pages(|| installed(case, FEWER_ROWS));
+        // Enough pages for every event, however many inputs one page repairs.
+        TEST_PAGE_ROWS.set(256);
         let (mut manager, mut model, pending, pages) =
-            reload_with(installed(case, FEWER_ROWS), policy, |model, _, replied| {
+            reload_with(installed, policy, |model, _, replied| {
                 let event = events.pop_front()?;
                 *during.entry(event).or_default() += usize::from(!replied);
                 let salt = case * 31 + 7 * u32::try_from(events.len()).unwrap();
@@ -732,8 +735,10 @@ async fn input_between_pages_matches_fresh_clients() {
             shared += 5 - pending.len();
             assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &[]);
         }
-        walk_pending(&mut manager, &mut model, pending);
-        model.check(&manager, &format!("case {case} {held:?}"));
+        full_pages(|| {
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&manager, &format!("case {case} {held:?}"));
+        });
     }
     let [waited, passed] = counts();
     let (waited, passed) = (waited - before[0], passed - before[1]);
