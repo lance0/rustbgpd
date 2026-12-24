@@ -560,6 +560,16 @@ terminal outcome (lost persistence acknowledgement, post-persist finalization
 failure, or compound rollback failure) likewise retains the journal and blocks
 all config mutations until a restart boot-reverts.
 
+An abort or timer rollback restores the `.rpol` policies that ran before the
+transaction from memory and keeps the live datasets. It does not read their
+files, so it also works if one was edited or deleted inside the window. The next
+SIGHUP reads the files. A restart inside the window does need them: the boot
+revert refuses to start if a policy or dataset file changed or is gone, until
+you put back the earlier file.
+
+The timer runs once. After `auto_revert_failed` the daemon does not retry on its
+own.
+
 A neighbor the transaction deleted comes back from an abort or timer rollback
 with the runtime state it had when it was deleted: a runtime
 `rbgp neighbor <addr> disable` or `enable`, a graceful-shutdown drain, and a
@@ -619,6 +629,22 @@ paths and digests. A damaged,
 unsafe, oversized, or
 mismatched locator, metadata, or raw prior refuses boot before candidate
 contents are opened and before candidate or backup mutation.
+
+One case does not restore the raw prior. If the accepted config no longer
+validates, for example because a file that it names is gone, or if that check
+does not finish in time, an abort or timeout writes the running config instead
+and drops the edits that waited for a restart. The daemon records the SHA-256
+of that config in the metadata first. If it stops before the undo ends, the
+next start uses the config file only if it has that digest. Its policy and
+dataset files must still match the journal, as for the raw prior: if one changed
+or is gone, the daemon refuses to start until you put back the earlier file. It
+leaves the config file in place, saves no candidate, and says so in the boot
+banner. A config file with another digest is not used, and the raw prior is
+restored as above. An older release does not read metadata with
+this digest. If the daemon stopped between the removal of the locator and the
+cleanup, such a file can remain, and the older release then refuses every
+confirmed apply. If no locator is present, you can delete the two
+`commit-confirm-v3-*` files in `runtime_state_dir` before a downgrade.
 
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
@@ -799,7 +825,8 @@ every declared external file at plan and apply time and compares its identity
 snapshot before admitting any full-candidate change. Any drift — an edited
 dataset, a touched `.rpol` module, even a comment-only rewrite — rejects the
 transaction without mutation, and a missing or unreadable file fails the
-candidate load. Changed external content still deploys the old way: update the
+candidate load. An abort or timer rollback of a confirmed transaction does not
+read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
 whenever they are present, even unchanged. External-input no-ops still return
