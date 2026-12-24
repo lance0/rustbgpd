@@ -428,6 +428,42 @@ fn a_list_without_room_leaves_each_client_its_own_record() {
     assert_eq!(rig.repeats()[..2], [0, 0]);
 }
 
+/// The rows an Add-Path client gets have path IDs, so none is in the list. Its
+/// record does not pay for the list.
+#[test]
+fn an_add_path_client_does_not_join_the_list() {
+    const ADD_PATH: u8 = 20;
+    let mut rig = Rig::held(ROWS, 2, &[V4]);
+    let (tx, mut rx) = mpsc::channel(64);
+    let who = peer_v4(early_client(ADD_PATH));
+    let mut up = registration_with_sender(who, 1, tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![V4];
+    *add_path_send_families = vec![(V4, 2)];
+    rig.m.handle_update(up);
+    // A hold that starts while a client is up records what it was sent.
+    assert!(rig.m.capture_group_admitted_keys(who));
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    rig.m.advance_unicast_release();
+    let records = &rig.m.pending_group_admitted;
+    assert!(records.record_pool(rig.clients[0].id()).is_some());
+    assert_eq!(records.record_pool(who), None);
+    rig.check("Add-Path", &[V4]);
+    let mut sent = 0;
+    while let Ok(batch) = rx.try_recv() {
+        assert!(batch.announce.iter().all(|row| row.path_id != 0));
+        sent += batch.announce.len();
+    }
+    assert_eq!(sent, ROWS as usize);
+}
+
 /// A client joins the list of the family it gets, not of another one that
 /// is released before.
 #[test]

@@ -687,10 +687,12 @@ impl RibManager {
         }
         let mut list = self.unicast_release.key_lists[index];
         for &peer in peers {
+            // An Add-Path client's rows have path IDs, which no listed key has.
             if self
                 .peer_sendable_families
                 .get(&peer)
                 .is_some_and(|families| families.contains(&(afi, Safi::Unicast)))
+                && self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) == 0
             {
                 let joined = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
                     ledger.join_key_list(peer, rows, list, &mut |force| {
