@@ -112,7 +112,8 @@ async fn replacement_after_a_timed_out_preparation_runs_before_release_finishes(
             assert_eq!(tables.each_ref().map(BTreeSet::len), [0, 0, 4096]);
             return;
         }
-        tokio::task::yield_now().await;
+        // A changed client gets End-of-RIB on the one-second retry timer.
+        tokio::time::advance(Duration::from_millis(10)).await;
     }
     panic!("release did not settle: applied={applied}, markers={markers:?}");
 }
@@ -165,4 +166,42 @@ async fn cleanup_shares_release_turns_without_delaying_delivery() {
             control = deliveries;
         }
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cleanup_advances_when_every_release_step_opens_a_delivery() {
+    // After an overflow, a removed best route is delivered at once. With no
+    // live path for any of these rows, no step leaves the batch seam open.
+    let (mut manager, _tx, mut receivers) = held_client_group(3, 1, false);
+    for n in 1..=8 * 1024 {
+        let route = make_indexed_route(n, SOURCE);
+        assert!(
+            manager
+                .loc_rib
+                .recompute(route.prefix, std::iter::once(&route))
+        );
+    }
+    manager.mark_deferred_selection_overflow_for_test(FAMILY);
+    manager.handle_update(source_end_of_rib());
+    let rows = 7 * crate::loc_rib::registration_page_rows() + 1;
+    manager.retire_action_payload(vec![make_indexed_route(0, SOURCE); rows]);
+    let start = cleanup_pages();
+    let mut actor = std::pin::pin!(manager.run_actor());
+    let mut markers = 0;
+    for _ in 0..1000 {
+        let before = cleanup_pages();
+        step(actor.as_mut());
+        assert!(cleanup_pages() - before <= 1);
+        for receiver in &mut receivers {
+            while let Ok(update) = receiver.try_recv() {
+                markers += usize::from(update.end_of_rib.contains(&FAMILY));
+            }
+        }
+        if cleanup_pages() - start == 8 {
+            assert_eq!(markers, 0, "cleanup waited for the whole release");
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("cleanup did not finish: {} pages", cleanup_pages() - start);
 }
