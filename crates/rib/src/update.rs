@@ -3145,6 +3145,29 @@ pub struct OutboundPrefixLimitConfig {
     pub groups: HashMap<String, OutboundPrefixLimitPair>,
 }
 
+impl OutboundPrefixLimitConfig {
+    /// Remove `owner`'s entry; whether there was one.
+    pub fn remove(&mut self, owner: &OutboundPrefixLimitOwner) -> bool {
+        match owner {
+            OutboundPrefixLimitOwner::Neighbor(endpoint) => self.neighbors.remove(endpoint),
+            OutboundPrefixLimitOwner::Interface(interface) => self.interfaces.remove(interface),
+            OutboundPrefixLimitOwner::Group(name) => self.groups.remove(name),
+        }
+        .is_some()
+    }
+}
+
+/// Whose entry of [`OutboundPrefixLimitConfig`] a runtime delete removes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OutboundPrefixLimitOwner {
+    /// A neighbor with a configured address.
+    Neighbor(PeerEndpoint),
+    /// The interface-only neighbor of this interface.
+    Interface(String),
+    /// A peer group.
+    Group(String),
+}
+
 /// One family that cannot accept its candidate limit because the peer
 /// already advertises more than it (ADR-0113: lowering is not an implicit
 /// pruning policy).
@@ -4475,6 +4498,17 @@ pub enum RibUpdate {
         /// Response channel; `Err` describes the drift that rejected it.
         reply: oneshot::Sender<Result<(), String>>,
     },
+    /// A runtime delete removed this neighbor or peer group from the running
+    /// configuration, so its outbound maximum goes too. A replacement deletes
+    /// and adds the neighbor again without this message and keeps the limit.
+    ForgetOutboundPrefixLimit {
+        /// The delete's place among the prefix-limit transactions: a later
+        /// one installed its whole table without the deleted entry, or with a
+        /// new one, and this changes nothing in it.
+        txn: u64,
+        /// The deleted neighbor or peer group.
+        owner: OutboundPrefixLimitOwner,
+    },
     /// Replace the effective export policy for a peer and resync outbound state.
     ReplacePeerExportPolicy {
         /// The target peer.
@@ -5492,6 +5526,7 @@ impl RibUpdate {
             Self::PrepareOutboundPrefixLimits { .. }
             | Self::StageOutboundPrefixLimits { .. }
             | Self::ApplyOutboundPrefixLimits { .. }
+            | Self::ForgetOutboundPrefixLimit { .. }
             | Self::ReplacePeerExportPolicy { .. }
             | Self::ReplacePeerExportPolicies { .. }
             | Self::ReplacePeerExportPoliciesAuthoritatively { .. }

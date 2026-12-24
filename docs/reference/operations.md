@@ -3390,7 +3390,8 @@ for room in a full RIB mailbox: a connection that would create a new RIB
 identity, a new dynamic neighbor or a collision candidate beside one kept for
 graceful restart, is refused until it drains, and so is any connection under
 the deleted neighbor's own `peer` label, including an interface-only neighbor
-learned from an inbound connection; the neighbor reconnects on its own timer),
+learned from an inbound connection, and, after the delete of a peer group with
+an outbound limit, any connection; the neighbor reconnects on its own timer),
 `bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
 session's BFD session could not be registered without waiting on the BFD
 actor, because a BFD membership change was in progress or the range's socket
@@ -5270,7 +5271,9 @@ reports retained routes, `unknown (stale state)` after a timed-out actor query,
 families`, `peer capable; disabled locally`, and active helper state. JSON and
 gRPC expose the same distinction with optional `negotiation_available`, an
 optional `negotiated_session` object, an optional nested `graceful_restart`
-object, and optional `effective_retention_time_seconds`. Scalar presence is
+object, and optional `effective_retention_time_seconds`. That object covers the
+ordinary phase only: it is absent for a peer that lists families just for
+long-lived restart (RFC 9494), whose routes are still kept. Scalar presence is
 meaningful: a negotiated hold or Restart Time of zero and
 `four_octet_as = false` are explicit values, not missing data.
 

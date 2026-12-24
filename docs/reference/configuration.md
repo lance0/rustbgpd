@@ -3084,7 +3084,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   End-of-RIB. After a collision, the older session may have sent it already
   and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
   family it can refresh with Enhanced Route Refresh (RFC 7313), until that
-  refresh ends.
+  refresh ends. A neighbor that is deleted and added again counts as new, also
+  when the undo of a failed reload or of a config transaction adds it: not
+  waited for, no grace window, Restart State 0.
 - **RPKI and ASPA are not waited for.** Until the first table from a cache is
   loaded, every route is `not_found` (ASPA: `unknown`). A policy that rejects
   only `invalid` loses no routes, but lets invalid ones through until then. A
@@ -4388,7 +4390,7 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
+or peer group's RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
 registered without waiting, and `session_state_unknown` counts connections
 dropped because the neighbor's existing session did not answer a state query

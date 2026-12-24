@@ -9,3 +9,6 @@
   `gr_restart_time`, or to 30 seconds if that is shorter and `llgr_stale_time`
   is set. See
   [Planned-restart window](../docs/reference/configuration.md#planned-restart-window).
+  During an upgrade from v0.90.0, a stop that lasts longer than
+  `gr_restart_time` still starts cold, because v0.90.0 does not record the
+  longer time.

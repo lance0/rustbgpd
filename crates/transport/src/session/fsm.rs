@@ -1030,11 +1030,11 @@ impl PeerSession {
             });
             let actions = self.fsm.handle_event(event.clone());
             // The FSM changes state only here.
-            // Match the effective-retention gate in answer_state_query.
             self.established.publish(
                 self.fsm.state() == SessionState::Established,
-                self.config.peer.graceful_restart
-                    && self.fsm.negotiated().is_some_and(|neg| neg.peer_gr_capable),
+                self.fsm
+                    .negotiated()
+                    .is_some_and(|negotiated| self.restart_negotiated(negotiated)),
             );
             let mut actions = self.hold_keepalive_for_collision_verdict(actions);
             if let Some(replacement) = notification.take()

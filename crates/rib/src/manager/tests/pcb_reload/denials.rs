@@ -565,10 +565,10 @@ fn renewed_denials_of_a_route_read_each_record_once() {
     crate::loc_rib::TEST_PAGE_ROWS.set(1024);
 }
 
-/// The record of a session that ends before its pages cannot serve the next
-/// one, not even if graceful restart keeps the client's routes.
+/// The record of a session, finished or not, does not serve the next one, not
+/// even if graceful restart keeps the client's routes.
 #[test]
-fn an_unfinished_record_ends_with_its_session() {
+fn a_record_ends_with_its_session() {
     for unfinished in [false, true] {
         let deny = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
         let mut exchange = installed(PER_CLIENT_BEST, 3, 1024, 1, |_, _| true, &deny);
@@ -592,10 +592,7 @@ fn an_unfinished_record_ends_with_its_session() {
         });
         assert!(manager.in_graceful_restart(client));
         assert!(!manager.denial_record_pending(client));
-        assert_eq!(
-            manager.policy_filtered_routes.contains_key(&client),
-            !unfinished
-        );
+        assert!(!manager.policy_filtered_routes.contains_key(&client));
         crate::loc_rib::TEST_PAGE_ROWS.set(1024);
     }
 }

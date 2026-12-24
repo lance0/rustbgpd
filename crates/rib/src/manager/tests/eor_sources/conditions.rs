@@ -782,3 +782,159 @@ async fn a_batch_of_conditions_offers_the_waiting_markers_once() {
         assert_eq!(offers, [WAITING; 5], "{definitions} definitions");
     }
 }
+
+/// The condition is in the family that still waits after a restart, while a
+/// reload moves every client. The end of that wait comes at any point of the
+/// move. The helper gets the route that the condition allows, as the new
+/// policy exports it, and then End-of-RIB. The clients that share a table
+/// get both of theirs.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one restart runs the same way in every case"
+)]
+async fn a_policy_move_beside_a_waiting_condition_keeps_end_of_rib_last() {
+    use super::super::exportability::ReusableExactExportEncoder;
+    use super::super::update_groups::community_chain;
+    use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+    const NEW: u32 = 0xfde8_0002;
+    let shared = [OTHER, peer_v4(Ipv4Addr::new(10, 0, 0, 5))];
+    let mut clean_moves = 0;
+    for (clean, settle, turns) in [true, false]
+        .into_iter()
+        .flat_map(|clean| [0, 5].map(|settle| (clean, settle)))
+        .flat_map(|(clean, settle)| [0, 1, 2, 4, 8, 16, 64].map(|turns| (clean, settle, turns)))
+    {
+        let case = format!("clean={clean} settle={settle} turns={turns}");
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut manager = install(manager, vec![source(X, &[V4]), source(COND, &[V6])])
+            .with_conditional_advertisements(attached(
+                ConditionalAdvertiseIf::Present,
+                settle * SEC,
+                true,
+            ));
+        manager.first_group_build_min_routes = 1;
+        manager.flush_poll_budget = Duration::ZERO;
+        let actor = tokio::spawn(manager.run());
+        let mut outputs = vec![];
+        for (peer, families) in [
+            (HELPER, &[V4][..]),
+            (shared[0], &[V4, V6]),
+            (shared[1], &[V4, V6]),
+            (X, &[V4]),
+            (COND, &[V6]),
+        ] {
+            let (messages, output) = session(peer, 1, open(families));
+            tx.send(RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: 1,
+                encoder: ReusableExactExportEncoder::new(outputs.len() as u64, 1),
+            })
+            .await
+            .unwrap();
+            for message in messages {
+                tx.send(message).await.unwrap();
+            }
+            outputs.push(output);
+        }
+        let octets: Vec<u8> = (1..=200).collect();
+        tx.send(routes(X, 1, &octets, &[])).await.unwrap();
+        tx.send(end_of_rib(X, 1, V4)).await.unwrap();
+        // The other clients get their IPv4 End-of-RIB.
+        tokio::time::sleep(SEC).await;
+        sync(&tx).await;
+        assert_eq!(
+            markers(&mut outputs[0], &mut false),
+            [] as [bool; 0],
+            "{case}"
+        );
+
+        let replacements = |peers: &[PeerId]| -> Vec<_> {
+            let replacement = |&peer| PeerExportPolicyReplacement {
+                peer,
+                export_policy: Some(community_chain(NEW)),
+                original_registration: None,
+            };
+            peers.iter().map(replacement).collect()
+        };
+        let (reply, moved) = oneshot::channel();
+        let first = RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements: replacements(&shared),
+            reply,
+        };
+        let (reply, authoritative) = oneshot::channel();
+        let everyone = [HELPER, shared[0], shared[1]];
+        let second = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: replacements(&everyone),
+            reply,
+        };
+        if clean {
+            tx.send(first).await.unwrap();
+        } else {
+            tx.send(second).await.unwrap();
+        }
+        for _ in 0..turns {
+            tokio::task::yield_now().await;
+        }
+        tx.send(announce_condition(true)).await.unwrap();
+        tx.send(end_of_rib(COND, 1, V6)).await.unwrap();
+        let mut pending = if clean {
+            let mut pending = vec![HELPER];
+            match moved.await.unwrap().unwrap() {
+                ExportPolicyCohortOutcome::Committed => clean_moves += 1,
+                ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => pending.extend(peers),
+                _ => pending.extend(shared),
+            }
+            pending
+        } else {
+            authoritative.await.unwrap().unwrap()
+        };
+        let mut cost = None;
+        while !pending.is_empty() {
+            let (reply, applied) = oneshot::channel();
+            let replacements = replacements(&pending);
+            tx.send(RibUpdate::ApplyPacedExportPolicies {
+                replacements,
+                cost,
+                reply,
+            })
+            .await
+            .unwrap();
+            let outcome = applied.await.unwrap().unwrap();
+            (pending, cost) = (outcome.pending, outcome.cost);
+        }
+        // The timer of the condition, and then the resync's.
+        tokio::time::sleep(settle * SEC + 2 * SEC).await;
+        sync(&tx).await;
+        for (output, families) in outputs.iter_mut().zip([&[V4][..], &[V4, V6], &[V4, V6]]) {
+            let mut rows = BTreeMap::new();
+            let mut ends = vec![];
+            while let Ok(update) = output.try_recv() {
+                for (i, row) in update.announce.iter().enumerate() {
+                    if update.announces(i) {
+                        rows.insert(row.prefix, row.communities().contains(&NEW));
+                    }
+                }
+                for &family in &update.end_of_rib {
+                    let sent = rows
+                        .keys()
+                        .filter(|p| crate::manager::helpers::prefix_family(p) == family)
+                        .count();
+                    ends.push((family, sent));
+                }
+            }
+            ends.sort_unstable_by_key(|(family, _)| *family != V4);
+            let all = |&family: &(Afi, Safi)| (family, if family == V4 { 200 } else { 1 });
+            assert_eq!(ends, families.iter().map(all).collect::<Vec<_>>(), "{case}");
+            assert!(
+                rows.values().all(|new| *new),
+                "{case}: an old route is left"
+            );
+        }
+        drop(tx);
+        actor.await.unwrap();
+    }
+    assert!(clean_moves > 0);
+}

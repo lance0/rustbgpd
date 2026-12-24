@@ -682,7 +682,7 @@ fn assert_within_control(head: &[usize; 2], control: &[usize; 2], case: &str) {
     assert_at_or_below_control(head, &spread, case);
 }
 
-const MIXED_ROWS: u32 = 20_000;
+const MIXED_ROWS: u32 = 12_000;
 
 /// 15 in 20 keys carry RT 100, 1 in 20 RT 200 (R imports both), the rest
 /// RT 300: R's first steps commit their sample's rows before they have

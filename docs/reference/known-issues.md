@@ -433,13 +433,14 @@ resolved.
   routes in about 24 s. The tables are right in the end and `rbgp health` stays
   fast, so do not restart the daemon.
 
-- **A joining client can get no End-of-RIB while many routes keep changing.**
-  In v0.90.0, the client has its routes, but End-of-RIB is held back until the
-  changes slow down. In one test on a busy machine, 24 clients that joined
-  together got it at 30,000 changes per second and none did at 60,000; with 100
-  clients, none did at 30,000. All got it within 1 s after the changes stopped.
-  A client that waits for End-of-RIB, for example after its own restart, waits
-  for its timer instead.
+- **A joining client can wait long for End-of-RIB while many routes keep
+  changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
+  until the changes slowed down: with 100 clients that joined together, none
+  got it within 60 s at 30,000 changes per second. A client held back in this
+  way now gets extra turns, but many clients under constant change can still
+  wait. In five runs on a busy machine with those 100 clients, two runs had
+  sent it to only 66 and 45 clients after 110 s. A client that waits for
+  End-of-RIB, for example after its own restart, waits for its timer instead.
 
 - **After a planned restart, a neighbor can drop received FlowSpec rules for a
   short time with `[flowspec] validation = "rfc9117"`.** In v0.90.0 and
@@ -451,6 +452,15 @@ resolved.
   cannot do without through the API right after the start.
 
 ## Resolved
+
+- **After a policy reload, a route-server client's advertised count could be
+  too high (affected: v0.90.0).** This concerns clients with
+  `per_client_best` that use control communities. A reload can move some
+  clients of a group first and the others a moment later. If another client
+  tagged a route to withhold it between the two moves, a client that moved
+  later could be counted as having that route. For this, its own route had to
+  be the best one for the prefix. The count was one too high for each such
+  prefix until that prefix changed again. The routes sent were right.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
@@ -490,9 +500,10 @@ resolved.
   it again later. Routes at neighbors without LLGR were gone by then in any
   case. A stop now counts as a planned restart for `gr_restart_time` plus
   `llgr_stale_time`, and End-of-RIB waits within the
-  [restart window](configuration.md#planned-restart-window). The version that
-  stops writes the marker, so a long stop during the upgrade itself still
-  starts cold. In older versions, set `gr_restart_time` above the longest
+  [restart window](configuration.md#planned-restart-window). During an upgrade
+  from v0.90.0 or older, a stop that lasts longer than `gr_restart_time` still
+  starts cold, because the older version does not record the longer time. In
+  older versions, set `gr_restart_time` above the longest
   expected stop, up to 4095 seconds. The neighbor then prefers the stale
   routes for longer too.
 

@@ -7464,6 +7464,9 @@ impl RibManager {
                 activate,
                 reply,
             } => self.handle_apply_outbound_prefix_limits(txn, LimitStep::Finish(activate), reply),
+            RibUpdate::ForgetOutboundPrefixLimit { txn, owner } => {
+                self.outbound_limit_control.forget(txn, &owner);
+            }
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
                 expected_registration,
@@ -10605,6 +10608,12 @@ impl RibManager {
                 primary_run.clear();
                 release_primary_due = true;
                 self.advance_unicast_release();
+                // The next policy command can wait for a detached table to give
+                // up the build slot. Free a page even if this step opened a
+                // delivery: in an overflowed family every step can open one.
+                if self.optional_destination_retirement_active() {
+                    self.advance_optional_destination_retirement();
+                }
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
                     self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
@@ -10726,7 +10735,11 @@ impl RibManager {
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
                 let boost = self.pcb_burst_due();
-                if !boost && registration_primary_due && self.drain_ready_updates().await {
+                if !boost
+                    && !self.catch_up_unfinished()
+                    && registration_primary_due
+                    && self.drain_ready_updates().await
+                {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;
