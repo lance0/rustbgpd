@@ -72,6 +72,11 @@ The two families share gate transitions and a marker in this model. It
 collapses a successful table pass into one envelope, assumes both clients
 can receive both keys, and stays below the helper record limit. A learned
 route has one source and one value, so a changed rule or a second source is
-left to the unit tests. It does
-not check Add-Path, policy filtering, ORF, lease ownership, packet encoding,
-or progress when a writer never drains.
+left to the unit tests. It does not check Add-Path, policy filtering, ORF,
+lease ownership, packet encoding, or progress when a writer never drains.
+
+The daemon sends the withdrawals that a returning client is owed in pages;
+here they are one step. Its marker also waits for route sources that may still
+send routes, which the [End-of-RIB model](../eor-wait/README.md) covers. Not
+modeled: IPv4 withdrawals over a link-local session without Extended Next Hop
+have no encoding and wait for another session (`helper_withdrawal_mode`).

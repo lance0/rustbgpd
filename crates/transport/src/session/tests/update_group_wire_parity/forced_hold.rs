@@ -285,19 +285,7 @@ async fn resend(family: (Afi, Safi), path: Path, enabled: bool, enhanced: bool, 
         assert!(initial.state.contains_key(&((1, 1), SIBLING.to_vec())));
     }
     check_community(&initial, start);
-    run.send(RibUpdate::SetPeerGracefulRestartContext {
-        peer: waiter,
-        session_id: 1,
-        peer_restart_state: false,
-        peer_gr_helper: true,
-        peer_restart_time: 120,
-        peer_gr_families: vec![family],
-        peer_enhanced_refresh: true,
-        peer_llgr_families: vec![],
-        local_llgr_stale_time: 0,
-    })
-    .await;
-    register_test_source(&run.rib_tx, waiter, 1).await;
+    run.register_waiter(waiter, family).await;
     if twice {
         force(&mut run, family, !enabled, sibling).await;
     }

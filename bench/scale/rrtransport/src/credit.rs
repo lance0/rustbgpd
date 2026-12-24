@@ -46,7 +46,7 @@ use rustbgpd_policy::{
     NeighborSetMatch, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications,
 };
 use rustbgpd_rib::route::{Route, RouteOrigin};
-use rustbgpd_rib::update::RibUpdate;
+use rustbgpd_rib::update::{ExactExportErrorCode, RibUpdate};
 use rustbgpd_rib::{
     AttrSet, EvpnRibRoute, FlowSpecRoute, LabeledRibRoute, PeerId, RibManager,
     SelectionDeferralConfig, SelectionDeferralWaiterConfig, VpnRibRoute,
@@ -731,10 +731,21 @@ async fn source_session_up(
             peer_restart_state,
             peer_gr_helper: true,
             peer_restart_time: 120,
-            peer_gr_families: gr_families,
+            peer_gr_families: gr_families.clone(),
             peer_enhanced_refresh: true,
             peer_llgr_families: Vec::new(),
             local_llgr_stale_time: 0,
+        })
+        .await?;
+        // A real session negotiated its restart families. The source takes no
+        // routes, so it registers them as withheld from export.
+        rib.send(RibUpdate::SetPeerWithheldFamilies {
+            peer,
+            session_id,
+            families: gr_families
+                .into_iter()
+                .map(|family| (family, ExactExportErrorCode::Encoding))
+                .collect(),
         })
         .await?;
     }

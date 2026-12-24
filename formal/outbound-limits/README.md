@@ -38,8 +38,8 @@ does not show that the pending work ends, or when.
 
 | Resync | Distinct states |
 |---|---|
-| In one turn | 95,239 |
-| In pages | 142,517 |
+| In one turn | 92,889 |
+| In pages | 133,165 |
 
 ## The strict rule fails
 
@@ -63,7 +63,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | Wrong version | Caught by |
 |---|---|
 | `drop-count`: removing a limit forgets the client's own count at once, as shipped before the fix | `Exact`, `Checked` |
-| `early-resend`: the resend after a removal does not wait for owed withdrawals | `Exact` |
+| `early-resend`: the resend after a removal does not wait for a resync that is due | `Exact` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
 | `no-check`: every limit is accepted | `Within` |
@@ -71,7 +71,7 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `keep-blocked`: during a rebuild a blocked prefix is not withdrawn | `Settled` |
 | `headroom`: room that opens under a limit is not used | `Settled` |
 | `serve`: the daemon never catches up by itself | `Served` |
-| `page-settles`: the end of a paged resync also cancels the resend of a removed limit | `Settled` |
+| `no-rewind`: the pages of a resync do not start over when a limit that withheld a prefix is removed | `Settled` |
 
 ## Action map
 
@@ -83,14 +83,14 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Commits` | `outbound_prefix_limits.rs:858` `enforce_outbound_prefix_limits`, `:525` `admit_batch_into`; called at `distribution/mod.rs:8073` |
 | `Shown`, `Usage` | `outbound_prefix_limits.rs:1158` `outbound_prefix_limit_rows`, `:1038` `outbound_family_usage`, `:2036` `outbound_limit_install_usage` |
 | `Change` | `distribution/mod.rs:14493` `distribute_changes`; `update_groups.rs:4594` `defer_unsent_outbound_pass`, `:3133` `capture_group_admitted_keys`, `:3098` `record_group_recovery_refusal` |
-| `Resync`, `Synced`, `Settle` | `mod.rs:5478` `resync_dirty_peers_bounded`; `update_groups/views.rs:241` `assemble_group_resync`; `update_groups.rs:5422` `clear_grouped_member_synced`; `outbound_prefix_limits.rs:1262` `settle_limit_inventory` |
+| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs:241` `assemble_group_resync`; `update_groups.rs:5422` `clear_grouped_member_synced`; `outbound_prefix_limits.rs:1262` `settle_limit_inventory` |
 | `Headroom` | `outbound_prefix_limits.rs:1451` `recover_outbound_limit_headroom` |
 | `Eligible`, `StartPages` | `initial_member_replay.rs:1081` `resync_reconcile_refusal`, `:1355` `enroll_grouped_reconcile` |
 | `Page`, `EndPages` | `initial_member_replay.rs:1713` `send_initial_member_page`, `:1950` `sweep_initial_member_page`, `:2055` `commit_initial_member_batch`, `:1604` `complete_initial_member_replay`; `initial_member_replay/changes.rs:223` `record_initial_replay_changes` |
 | `Recover`, `Waits` | `outbound_prefix_limits.rs:1610` `drain_outbound_limit_recovery`, `:1405` `outbound_limit_recovery_ready`, `:1517` `lift_for_limit_recovery`, `:1579` `complete_outbound_limit_recovery`; `route_refresh.rs:1220` `send_route_refresh_response_with_readiness` |
 | `Split` | `update_groups.rs:5834` `handle_peer_slow_state`; `update_groups/membership.rs:113` `recompute_update_group_inner` |
 | `Edit` | `outbound_prefix_limits.rs:1691` `prepare_outbound_prefix_limits`, `:1748` `tightened_outbound_limit`, `:1876` `install_prepared_limits` |
-| `Install`, `Unneeded` | `outbound_prefix_limits.rs:2145` `install_outbound_limit`, `:2009` `grouped_admitted_from_proof`, `:2090` `outbound_limit_recovery_unneeded` |
+| `Install`, `Unneeded` | `outbound_prefix_limits.rs:2145` `install_outbound_limit`, `:2009` `grouped_admitted_from_proof`, `:2090` `outbound_limit_recovery_unneeded`; `initial_member_replay.rs` `recover_initial_member_replay` |
 
 ## Limits
 
@@ -102,3 +102,19 @@ moves between groups. Left out are selection deferral, a pending ORF, sessions
 that come up between the check and the commit of an edit, and the undo of an
 edit, which is an edit in the other direction. The model checks the client's
 prefixes, not duplicate messages.
+
+## What this model assumes about others
+
+| Assumption | Evidence |
+|---|---|
+| A client ignores the withdrawal of a prefix that it never received. The withdrawals that the daemon keeps as candidates may name such a prefix. | RFC 4271 does not say. Read in the source of the releases below: each keeps the session and its routes as they are. |
+| A replaced route does not count as another prefix. | RFC 4271 section 9: a route with the same prefix replaces the earlier one. |
+| A client reads an admitted message at once. | A simplification, see [Limits](#limits). |
+
+| Release | Withdrawal of an unknown prefix |
+|---|---|
+| FRR 10.5.1 | `bgp_withdraw` in `bgpd/bgp_route.c` logs it |
+| BIRD 2.19.3 | `rte_update2` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| BIRD 3.3.3 | `rte_import` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| GoBGP 4.6.0, 4.11.0 | `explicitWithdraw` in `internal/pkg/table/destination.go` logs it and removes nothing |
+| OpenBGPD 9.1, 9.3 | `prefix_withdraw` in `src/bgpd/rde_rib.c` returns without a change |

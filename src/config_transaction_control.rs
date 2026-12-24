@@ -4020,7 +4020,7 @@ async fn commit_static_neighbors_locked(
     }
 
     let mut applied = Vec::new();
-    let added = match resolve_static_neighbors(candidate, &neighbor_diff.added) {
+    let added = match resolve_static_neighbors(candidate, &neighbor_diff.added, scope) {
         Ok(added) => added,
         Err(error) => {
             progress.begin_settling();
@@ -4032,7 +4032,7 @@ async fn commit_static_neighbors_locked(
             .await);
         }
     };
-    let changed = match resolve_static_neighbors(candidate, &neighbor_diff.changed) {
+    let changed = match resolve_static_neighbors(candidate, &neighbor_diff.changed, scope) {
         Ok(changed) => changed,
         Err(error) => {
             progress.begin_settling();
@@ -4226,7 +4226,8 @@ async fn commit_peer_session_reshape_locked(
         stage_preloaded_config_snapshot(peer_mgr_internal_tx, Box::new(candidate.clone()), scope)
             .await?;
 
-    let targets = match resolve_peer_session_reshape_targets(rollback.previous(), candidate) {
+    let targets = match resolve_peer_session_reshape_targets(rollback.previous(), candidate, scope)
+    {
         Ok(targets) => targets,
         Err(error) => {
             progress.begin_settling();
@@ -4369,6 +4370,7 @@ struct PeerSessionReshapeTargets {
 fn resolve_peer_session_reshape_targets(
     previous: &Config,
     candidate: &Config,
+    scope: TransactionConfigScope,
 ) -> Result<PeerSessionReshapeTargets, ConfigTransactionApplyError> {
     let diff = diff_config_with(
         previous,
@@ -4469,7 +4471,7 @@ fn resolve_peer_session_reshape_targets(
             )));
         };
         let resolved = candidate
-            .resolve_neighbor(neighbor)
+            .resolve_transaction_neighbor(neighbor, scope == TransactionConfigScope::FullRestore)
             .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))?;
         targets
             .static_targets
@@ -4616,19 +4618,23 @@ fn runtime_added_neighbor_inbound_auth_error(
 fn resolve_static_neighbors(
     candidate: &Config,
     neighbors: &[Neighbor],
+    scope: TransactionConfigScope,
 ) -> Result<Vec<PeerManagerNeighborConfig>, ConfigTransactionApplyError> {
     // The candidate has already passed `Config::validate()` at plan/apply load
     // time, which catches every config-correctness error across the full
     // neighbor set (undefined peer groups, malformed families, policy chains).
     // Resolve only the touched static neighbors here instead of rebuilding every
-    // candidate peer. `resolve_neighbor` can still surface a per-neighbor error
+    // candidate peer. The resolver can still surface a per-neighbor error
     // (e.g. an IPv6 link-local interface-index lookup), which we map to
     // `InvalidArgument`.
     neighbors
         .iter()
         .map(|neighbor| {
             let resolved = candidate
-                .resolve_neighbor(neighbor)
+                .resolve_transaction_neighbor(
+                    neighbor,
+                    scope == TransactionConfigScope::FullRestore,
+                )
                 .map_err(|error| ConfigTransactionApplyError::InvalidArgument(error.to_string()))?;
             Ok(crate::reload::build_peer_mgr_config(&resolved))
         })

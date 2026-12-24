@@ -60,7 +60,8 @@ The recipe edits temporary copies of the model and checks only the named invaria
 - Collisions that name no superseded session, registration failover, late ends that are discarded, and peer deletion.
 - The selection-deferral timer, which can count as End-of-RIB for the LLST rules.
 - Durations. The model shows that a timer runs and what its expiry does, not its length, so it does not check that a second reset keeps the earlier GR deadline with the RFC 8538 N bit.
-- `NO_LLGR` paths, Add-Path, route selection, distribution, paced sweeps and the per-family received-route gauges. All families share one set of rules here; the Rust sweeps are per family type.
+- `NO_LLGR` paths, Add-Path, route selection, distribution, the pages of a sweep and the per-family received-route gauges. All families share one set of rules here; the Rust sweeps are per family type.
+- Pages. The daemon marks, promotes and sweeps a large table in pages, and keeps later input that depends on them waiting until the last one ([model of the input order](../inbound-order/README.md)). Here each is one step.
 - A `PeerUp` without the staged OPEN context. Transport always stages it.
 - The F bit: the code [does not check it](../../docs/reference/rfc-notes.md#all-gr-families-retained).
 
@@ -82,6 +83,6 @@ Functions are in `crates/rib/src/manager/`.
 | `GrTimer` | `graceful_restart.rs`: `sweep_gr_stale` |
 | `Llst`, `SweepLlgr` | `graceful_restart.rs`: `sweep_llgr_stale`, `sweep_llgr_stale_with_readiness` |
 | `FinishExpiry`, `ReleaseIfDeparted` | `graceful_restart.rs`: `finish_llgr_expiry`, `release_peer_state_if_departed` |
-| `EndOfRib`, `Resolve` | `route_refresh.rs`: `handle_end_of_rib`, `remove_unrefreshed_stale_family_with`, `resolve_end_of_rib_with_readiness` |
+| `EndOfRib`, `Resolve` | `route_refresh.rs`: `handle_end_of_rib`, `remove_unrefreshed_stale_family_with`, `resolve_end_of_rib_with_readiness`; for a large table `start_paged_end_of_rib`, `retention_page` (`graceful_restart.rs`) and `settle_resolved_family` |
 | `Announce`, `Withdraw`, `PublishIfMoved` | `mod.rs`: `handle_update`; `graceful_restart.rs`: `republish_gr_stale_routes_if_moved` |
 | `Opens`, `Listed` | `crates/fsm/src/negotiation.rs`: `validate_open` preserves the negotiated tuples; `crates/transport/src/session/fsm.rs`: `SetPeerGracefulRestartContext` |

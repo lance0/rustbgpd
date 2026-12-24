@@ -1508,8 +1508,8 @@ peer_group = "edge"
         .expect("target neighbor must exist")
         .clone();
 
-    let resolved =
-        resolve_static_neighbors(&candidate, &[touched]).expect("target neighbor must resolve");
+    let resolved = resolve_static_neighbors(&candidate, &[touched], TransactionConfigScope::Full)
+        .expect("target neighbor must resolve");
 
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].address.to_string(), "10.0.0.3");
@@ -2640,7 +2640,8 @@ peer_group = "{group}"
 fn resolved_static_peer_configs(toml: &str) -> Vec<PeerManagerNeighborConfig> {
     let config = Config::load_toml_with_diagnostics(toml, "peer reshape test config")
         .expect("test config must load");
-    resolve_static_neighbors(&config, &config.neighbors).expect("test config peers must resolve")
+    resolve_static_neighbors(&config, &config.neighbors, TransactionConfigScope::Full)
+        .expect("test config peers must resolve")
 }
 
 fn peer_session_reshape_plan() -> RuntimeConfigTransactionPlan {
@@ -7491,13 +7492,21 @@ fn session_reshape_targets_require_missing_interface_resolution() {
         diff.effective_neighbor_impact[0].kind,
         EffectiveNeighborImpactKind::SessionReshape
     );
-    let error = resolve_peer_session_reshape_targets(&previous, &candidate)
-        .err()
-        .expect("a replacement must resolve a fresh interface before mutation");
-    let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
-        panic!("unexpected reshape error: {error:?}");
-    };
-    assert!(reason.contains("rbgp-missing"), "{reason}");
+    let forward = TransactionConfigScope::Full;
+    for error in [
+        resolve_peer_session_reshape_targets(&previous, &candidate, forward).err(),
+        resolve_static_neighbors(&candidate, &candidate.neighbors, forward).err(),
+    ] {
+        let error = error.expect("a replacement must resolve a fresh interface before mutation");
+        let ConfigTransactionApplyError::InvalidArgument(reason) = error else {
+            panic!("unexpected reshape error: {error:?}");
+        };
+        assert!(reason.contains("rbgp-missing"), "{reason}");
+    }
+    // An undo accepts what a start with that config accepts.
+    let undo = TransactionConfigScope::FullRestore;
+    assert!(resolve_peer_session_reshape_targets(&previous, &candidate, undo).is_ok());
+    assert!(resolve_static_neighbors(&candidate, &candidate.neighbors, undo).is_ok());
 }
 
 /// `fe80::5` on a missing interface (group `core`) and on `lo` (group
@@ -7544,9 +7553,12 @@ fn transaction_targets_select_one_of_same_address_neighbors() {
         .collect::<Vec<_>>();
     assert_eq!(scoped, [(Some("lo"), PolicyAction::Deny)]);
 
-    let reshape =
-        resolve_peer_session_reshape_targets(&previous, &same_address_policy_config("permit", 180))
-            .unwrap();
+    let reshape = resolve_peer_session_reshape_targets(
+        &previous,
+        &same_address_policy_config("permit", 180),
+        TransactionConfigScope::Full,
+    )
+    .unwrap();
     let reshaped = reshape
         .static_targets
         .iter()
