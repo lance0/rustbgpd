@@ -59,12 +59,23 @@
 //!
 //! | Value | Means | Set | Cleared |
 //! |---|---|---|---|
-//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change that is queued here sets its table, if that is the one in use. A request to the peer sets the datasets. It sets the tables only if a limit can close the session and the family is queued here for them, and so does a refresh that ends and makes the kept input complete | Marked `unasked` by a change that is not queued here, until the request for it |
+//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change that is queued here sets its table, if that is the one in use. A request to the peer sets the datasets, and queues the family for a change during an episode if a limit can close the session. It sets the tables only if a limit can close the session and the family is queued here for them, and so does a refresh that ends and makes the kept input complete | Marked `unasked` by a change that is not queued here, until the request for it |
+//! | `left`, in `judged` | The peer was asked for a change, and the kept routes did not go through it here. A leak then still closes the session at once | By a request that does not queue the family, whatever the limits are at that time | When `judged` is replaced, so by any evaluation of the whole family, and with the store. At the end of an episode the family is queued if a limit can close the session. The end of a refresh does not clear it: that costs one more evaluation at most |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
 //! | `inherited` | What was accepted, if over a limit, when a policy change came with new limits or during an episode; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
 //! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance, which stays while the count is over an accepted limit |
 //! | `expired` | The deadline passed with work queued here | At the deadline | When that work is done: the next change has its own allowance |
 //! | `LimitWithheld` | The family lacks input a received-prefix limit withheld. It neither opens nor extends an episode | When a route is withheld | By a complete refresh, or with the session |
+//!
+//! An overflow in the middle of an episode ends it before the peer has sent its
+//! routes again. In one family without Add-Path this closes no session over
+//! kept routes alone: the count only goes over a limit if more of them are
+//! admitted than refused, and the rejects only over their bound if more are
+//! refused than admitted. It takes new routes meanwhile, or refused ones in the
+//! other family or of further paths. How many depends on the room below the limit
+//! and below the bound on rejects: two new routes are enough if both are full.
+//! Under [`RetentionRule::All`] an evaluation adds no route, so only new ones
+//! reach the ceiling.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -329,6 +340,9 @@ pub(super) struct ImportInputs {
     datasets: Vec<u64>,
     /// Another change came, and neither happened for it yet.
     unasked: bool,
+    /// The peer was asked for a change that the kept routes did not go through.
+    /// Nothing shows when it has answered: without RFC 7313 there is no end.
+    left: bool,
 }
 
 impl PartialEq for ImportInputs {
@@ -400,7 +414,7 @@ pub(super) struct ValidationRetention {
     /// What each family's kept routes went through import policy with, or will:
     /// their re-evaluation is queued, or the peer was asked for them. `None`
     /// before the first route. Compared only when a limit is crossed.
-    judged: [Option<ImportInputs>; 2],
+    pub(super) judged: [Option<ImportInputs>; 2],
     /// Since the whole store overflowed, the peer was asked for the family.
     asked: [bool; 2],
     /// Input went before its re-evaluation and nobody can send it again: only
@@ -1685,14 +1699,19 @@ impl PeerSession {
 
     /// The peer was asked for the family. For a policy or a dataset, the kept
     /// routes count as evaluated from here on. For a table they do only when
-    /// they are evaluated here. Under `shutdown`, a path over the path limit
-    /// always is, or an outdated result would close the session.
+    /// they are evaluated here. All are, if a limit can close the session and the
+    /// limits are held or a path is over the path limit: it may close over the
+    /// result before the peer has answered. Otherwise they are `left`, and the end
+    /// of the next hold evaluates them. A request without a change queues nothing
+    /// and leaves nothing, or repeating it would raise what the limits allow.
     pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
         if self.evaluate_with_tables_in_use(afi) {
             return;
         }
-        let shutdown = self.config.max_prefix_action == MaxPrefixAction::Shutdown;
+        let can_close = self.accepted_routes_can_close(afi);
+        let holding = self.holds_import_limits();
         let mut inputs = self.import_inputs();
+        let mut queued = false;
         if let Some(store) = self.validation_retention.as_mut()
             && let Some(judged) = &mut store.judged[family_index(afi)]
         {
@@ -1703,12 +1722,18 @@ impl PeerSession {
             if !inputs.aspas.ptr_eq(&Weak::new()) {
                 inputs.aspas.clone_from(&judged.aspas);
             }
+            let changed = *judged != inputs;
+            queued =
+                changed && can_close && (holding || !store.capped[family_index(afi)].is_empty());
+            inputs.left = !queued && (changed || judged.left);
             *judged = inputs;
-            if shutdown && !store.capped[family_index(afi)].is_empty() {
+            if queued {
                 store.start_walk(afi);
             }
         }
-        self.hold_limits_for_queued_replay();
+        if queued {
+            self.hold_limits_for_queued_replay();
+        }
     }
 
     /// More routes are accepted than a limit allows. Some of them may only
@@ -1735,9 +1760,37 @@ impl PeerSession {
     /// End the hold once nothing is left to evaluate again here. What the peer
     /// was asked for does not count: it may never send it, nor say that it did.
     pub(super) async fn settle_import_replay(&mut self) {
-        if self.holds_import_limits() && !self.revalidation_pending() {
+        if self.holds_import_limits()
+            && !self.revalidation_pending()
+            && !self.evaluate_left_to_peer()
+        {
             self.settle_import_allowance().await;
         }
+    }
+
+    /// The hold is about to end. It covered evaluations in an order of our own,
+    /// so the limits must not apply to routes that wait for the peer since
+    /// before: queue those too, where they can close the session. Returns
+    /// whether that left work.
+    fn evaluate_left_to_peer(&mut self) -> bool {
+        let families = [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, self.accepted_routes_can_close(afi)));
+        let inputs = self.import_inputs();
+        let Some(store) = self
+            .validation_retention
+            .as_mut()
+            .filter(|store| store.covers_validation())
+        else {
+            return false;
+        };
+        for (afi, can_close) in families {
+            let judged = &mut store.judged[family_index(afi)];
+            if can_close && judged.as_ref().is_some_and(|judged| judged.left) {
+                *judged = Some(inputs.clone());
+                store.start_walk(afi);
+            }
+        }
+        self.hold_limits_for_queued_replay();
+        self.revalidation_pending()
     }
 
     /// Spend one run-loop turn on the store: a page of a refresh sweep, or a
