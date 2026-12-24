@@ -109,6 +109,13 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Start`, `Finish`, `Retry` in `Datasets` | `consistent` in `crates/policy/src/datasets.rs`; `CompiledChain::pin_datasets` and `PinnedFrame::pin_group` in `crates/policy/src/eval.rs` |
 | `LoadPrior`, `LoadCurrent` in `Datasets` | `DatasetHandle::pin_at` in `crates/policy/src/datasets.rs` |
 
+## What this model assumes about others
+
+| Assumption | Evidence |
+|---|---|
+| A replaced session starts with nothing of ours at the neighbor (`ReplacePeer`, `Reconnect`). | None. A neighbor that keeps stale routes over a graceful restart holds the old ones until End-of-RIB. |
+| A dataset evaluation sees loads and stores whole and in the order of the steps (`Datasets`). | None. No test explores weaker memory orderings. |
+
 ## Left out
 
 - Routes, policy verdicts and wire bytes. A mixed tuple or import pair is reported even when it would export the same routes or admit the same prefixes.

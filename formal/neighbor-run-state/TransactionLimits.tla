@@ -149,7 +149,7 @@ Restore ==
         !.left = CASE prior.down -> Off
                    [] pc = "refused" -> IF carried # Off THEN carried ELSE
                         IF Rule("refused-retime") THEN Retime(@, candidate.every, prior.every) ELSE @
-                   [] n.place = "peer" -> Off
+                   [] n.place = "peer" /\ (prior.every # candidate.every \/ ~Rule("keep-running")) -> Off
                    [] OTHER -> Retime(@, candidate.every, prior.every)]
 SettleTimer(x) ==
     IF ~x.latch \/ prior.down \/ ~x.owed
@@ -171,7 +171,7 @@ Expected ==
       [] g.last \notin {"limit", "earlier"} -> Off
       [] pc = "refused" /\ g.last = "earlier" -> g.original
       [] pc = "refused" /\ prior.every = candidate.every /\ n.left # Off -> n.left
-      [] n.place # "peer" /\ prior.every = candidate.every -> n.left
+      [] prior.every = candidate.every /\ (n.place # "peer" \/ n.left # Off) -> n.left
       [] OTHER -> prior.every
 Undo ==
     /\ Undoing /\ pc' = "undone"

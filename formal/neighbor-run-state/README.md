@@ -175,7 +175,7 @@ Rollback makes two decisions. It can request a `Start` immediately if the trial 
 
 `g` records what happened independently of the manager's trial record. An exclusion blocks **immediate** recovery for the rest of the transaction. It does not cancel a later stop's timed attempt. For example, after a timed success and a second breach, a replacing abort drops the deadline. The second stop still needs one.
 
-A refused save restores the original deadline for a stop that predates the trial. For a **new** stop, the restored interval decides what happens. If the interval is unchanged, the countdown keeps running. If it changed, the full restored interval starts at rollback. Restoring no interval or `admin_down` cancels the trial countdown, even if an operator enabled the neighbor before the breach.
+A refused save restores the original deadline for a stop that predates the trial. For a **new** stop, the restored interval decides what happens, also after an abort or a timeout. If the interval is unchanged, the countdown keeps running. If it changed, the full restored interval starts at rollback. Restoring no interval or `admin_down` cancels the trial countdown, even if an operator enabled the neighbor before the breach.
 
 ### Can a transaction keep pushing the deadline back?
 
@@ -189,11 +189,11 @@ One static or interface-only neighbor, initially running, configured down, disab
 
 `Again` starts another trial on a running or prefix-latched neighbor without a separate hold. It carries the latch, remaining time and attempts spent on that stop. Neither transactions nor events have a fixed count. The history distinguishes zero, one and two or more trial stops. A crash means reaching the session-crash latch, which the idle session of a neighbor that the trial disabled can also do. An unbound port carries its state across a change of address. Its clock can run, but a timed start needs a binding.
 
-The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, a matching receipt and a notice from the current or retiring primary. It omits dynamic admission, BFD, queues, path limits and journal recovery. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
+The static transaction replaces the session, which can run before the save succeeds. A port adopts the settings at commit and keeps a running deadline if the interval stays the same. Events can arrive after the decision to undo, up to one atomic restore and settlement step. The model assumes a clean restore, a matching receipt and a notice from the current or retiring primary. It omits dynamic admission, BFD, queues, path limits, journal recovery and an undo that fails (`cancel_trial_undo`), after which the trial goes on. See the [transaction model](../config-transaction/README.md) for persistence and recovery.
 
 ### Transaction defects
 
-The recipe checks all six invariants over 272,967 distinct states. It requires every action to run and each of the 32 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
+The recipe checks all six invariants over 272,967 distinct states. It requires every action to run and each of the 33 seeded defects to violate the named invariant in isolation. It prints the counterexample actions.
 
 | Faults | Invariant |
 |---|---|
@@ -209,6 +209,7 @@ The recipe checks all six invariants over 272,967 distinct states. It requires e
 | `later-stop`: an enable hides a later stop when the trial removed the interval | `OneAttempt` |
 | `second-timer`: after a timed success and another breach, a replacing abort loses the second countdown | `OneAttempt` |
 | `down-before-trial`: a neighbor that was `admin_down` before the trial still counts as disabled after the trial enables it, so its later stop is owed no restart | `OneAttempt` |
+| `keep-running`: an abort starts an unchanged countdown again, as shipped before the fix | `OneAttempt` |
 | `keep-added`: both interval adjustment and final settlement keep a timer that only the trial configured | `OneAttempt` |
 | `wrong-interval`, `arm-disabled`, `failed-release-spends-timer` | `OneAttempt` |
 | `no-release`, `ignore-count`, `lift-second`, `lift-crash`, `start-unbound` | `Undone` |

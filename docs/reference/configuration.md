@@ -3676,7 +3676,8 @@ accepted when one it allows arrives. Until every kept route has been evaluated
 again, the accepted-prefix limits therefore allow for the routes accepted when
 the change came, on top of the limit. Without a received-prefix limit, paths
 beyond `add_path.receive_max` wait until then too. More changes in that time
-can raise the allowance, but it ends five minutes after it began at the latest.
+can raise the allowance, but it ends five minutes after it began at the latest,
+or up to five seconds later if input is waiting for the RIB at that moment.
 Then the limits apply as configured, and an evaluation that is not done by then
 gets no more time. Only a path that was already waiting beyond
 `add_path.receive_max` is judged when that evaluation is done: it is not

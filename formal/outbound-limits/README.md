@@ -106,3 +106,19 @@ moves between groups. Left out are selection deferral, a pending ORF, sessions
 that come up between the check and the commit of an edit, and the undo of an
 edit, which is an edit in the other direction. The model checks the client's
 prefixes, not duplicate messages.
+
+## What this model assumes about others
+
+| Assumption | Evidence |
+|---|---|
+| A client ignores the withdrawal of a prefix that it never received. The withdrawals that the daemon keeps as candidates may name such a prefix. | RFC 4271 does not say. Read in the source of the releases below: each keeps the session and its routes as they are. |
+| A replaced route does not count as another prefix. | RFC 4271 section 9: a route with the same prefix replaces the earlier one. |
+| A client reads an admitted message at once. | A simplification, see [Limits](#limits). |
+
+| Release | Withdrawal of an unknown prefix |
+|---|---|
+| FRR 10.5.1 | `bgp_withdraw` in `bgpd/bgp_route.c` logs it |
+| BIRD 2.19.3 | `rte_update2` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| BIRD 3.3.3 | `rte_import` and `rte_recalculate` in `nest/rt-table.c` count it as ignored |
+| GoBGP 4.6.0, 4.11.0 | `explicitWithdraw` in `internal/pkg/table/destination.go` logs it and removes nothing |
+| OpenBGPD 9.1, 9.3 | `prefix_withdraw` in `src/bgpd/rde_rib.c` returns without a change |

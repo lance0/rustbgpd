@@ -104,4 +104,6 @@ encoding into key sets. It separates data from a refused initial marker but
 not packets within one admitted operation. It covers Enhanced Route Refresh,
 not legacy marker variants. It omits collisions, retained inbound RTC paths,
 the restarting peer's RTC exemption, Add-Path, overlapping families and
-resource limits beyond writer refusal. It does not model time in seconds.
+resource limits beyond writer refusal. It also omits the wait for route
+sources that may still send routes, which has [its own model](../eor-wait/README.md).
+It does not model time in seconds.
