@@ -84,7 +84,10 @@ use rustbgpd_wire::{
 use tracing::{info, warn};
 
 use super::pre_policy::{PrePolicyAction, PrePolicyGap};
-use super::{DEFAULT_ADD_PATH_RECEIVE_MAX, MaxPrefixAction, PeerSession, is_ipv6_link_local};
+use super::{
+    DEFAULT_ADD_PATH_RECEIVE_MAX, ExceededPath, MaxPrefixAction, PathCapKey, PeerSession,
+    is_ipv6_link_local,
+};
 use crate::{ImportRevalidation, ValidationDelta};
 
 /// Retained validation rejects per session before the store gives up and the
@@ -1883,11 +1886,23 @@ impl PeerSession {
         }
     }
 
+    /// Whether a unicast path over the path limit is kept, to be judged later.
+    pub(super) fn waits_over_path_limit(&self, path: &ExceededPath) -> bool {
+        let PathCapKey::Prefix(prefix) = path.key else {
+            return false;
+        };
+        self.validation_retention
+            .as_ref()
+            .is_some_and(|store| store.is_capped(&(prefix, path.path_id)))
+    }
+
     /// Whether paths over the path limit may only be so until a replay is done.
-    pub(super) fn capped_during_replay(&mut self) -> bool {
+    /// After the deadline that holds for the kept ones in it, which are judged
+    /// at its end, and no longer for what the peer sends.
+    pub(super) fn capped_during_replay(&mut self, from_wire: bool) -> bool {
         self.config.max_prefix_action == MaxPrefixAction::Shutdown
             && (self.holds_import_limits() || self.hold_limits_for_replay())
-            && self.import_allowance.as_ref().is_some_and(|a| !a.expired)
+            && (!from_wire || self.import_allowance.as_ref().is_some_and(|a| !a.expired))
     }
 
     /// End a session that holds routes an older policy accepted and cannot get

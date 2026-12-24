@@ -637,6 +637,13 @@ async fn a_full_prefix_closes_the_session_when_the_late_work_is_done() {
             f.drain().await;
         }
         assert_eq!(f.session.fsm.state(), SessionState::Idle, "{another}");
+        // Each path counts when it arrives, and not when it is evaluated again.
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+        let sent = if another { 2.0 } else { 1.0 };
+        assert!(
+            (attempts - sent).abs() < f64::EPSILON,
+            "{another}: {attempts}"
+        );
     }
 }
 
@@ -2749,6 +2756,12 @@ async fn a_swap_of_path_ids_at_the_path_limit_keeps_the_newly_accepted_one() {
         // Two are over the limit, however they are ordered.
         f.install(deny(&[])).await.unwrap();
         f.finish().await;
+        // Each path was over the limit once, in a replay.
+        let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", action.as_str());
+        assert!(
+            (attempts - 2.0).abs() < f64::EPSILON,
+            "{action:?}: {attempts}"
+        );
         if action == MaxPrefixAction::Shutdown {
             assert_eq!(f.session.fsm.state(), SessionState::Idle);
             continue;
@@ -4337,59 +4350,84 @@ async fn a_path_that_waits_for_a_replay_counts_as_an_attempt() {
 }
 
 /// The table changes while the first UPDATE of a family is evaluated, before the
-/// session is told. Its routes went through the older one, and the next route
+/// session is told. Its route went through the older one, and the next route
 /// must not close the session over what the newer one refuses.
 #[tokio::test]
-async fn the_first_routes_count_as_evaluated_with_the_table_they_saw() {
-    const ROUTES: usize = 700;
-    for _ in 0..20 {
-        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
-            config.max_prefix_action = MaxPrefixAction::Shutdown;
-            config.max_prefixes_ipv4 = Some(u32::try_from(ROUTES).unwrap());
-        })
-        .await;
-        without_refresh(&mut f.session);
-        let routes: Vec<_> = (0..ROUTES)
-            .map(|index| match nth(Afi::Ipv4, index) {
-                (Prefix::V4(prefix), path_id) => Ipv4NlriEntry { path_id, prefix },
-                _ => unreachable!(),
-            })
-            .collect();
-        let refused = routes.iter().map(|route| VrpEntry {
-            prefix: IpAddr::V4(route.prefix.addr),
-            prefix_len: route.prefix.len,
-            max_len: route.prefix.len,
-            origin_asn: HOLDER,
-        });
-        let next = vrps(refused.collect());
-        let attributes = [
-            PathAttribute::Origin(Origin::Igp),
-            PathAttribute::AsPath(sent_as_path(65010)),
-            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
-        ];
-        let first = UpdateMessage::build(
-            &routes,
-            &[],
-            &attributes,
-            true,
-            false,
-            Ipv4UnicastMode::Body,
-        );
+async fn the_first_route_counts_as_evaluated_with_the_table_it_saw() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(1);
+    })
+    .await;
+    without_refresh(&mut f.session);
+    let validation = f.validation.clone();
+    f.session.after_validation_read = Some(Box::new(move || {
+        validation.send_replace(vrps(covering(&[TWO])));
+    }));
+    f.announce(TWO).await;
+    assert!(f.session.after_validation_read.is_none());
+    assert_eq!(f.retained(TWO), Some(true), "accepted with the older table");
+    f.announce(ONE).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    f.drain().await;
+    f.survives(1, "the newer table refuses the first");
+    assert_eq!(f.retained(ONE), Some(true));
+}
 
-        let started = Arc::clone(f.session.import_policy.as_ref().unwrap().hit_counters());
-        let validation = f.validation.clone();
-        let publisher = std::thread::spawn(move || {
-            while started.evals() == 0 {
-                std::hint::spin_loop();
-            }
-            validation.send_replace(next);
-        });
-        f.session.process_update(first).await;
-        publisher.join().unwrap();
-        assert_eq!(f.session.known_unicast_v4, ROUTES);
-        f.announce(ONE).await;
-        assert_eq!(f.session.fsm.state(), SessionState::Established);
-        f.drain().await;
-        f.survives(1, "the newer table refuses the rest");
+/// A path that waits over the path limit when the deadline passes is judged
+/// when the evaluation is done, also if the replay comes past it before the
+/// path that the new policy refuses. It counts as an attempt once.
+#[tokio::test]
+async fn a_waiting_path_is_judged_after_the_late_work_whatever_its_order() {
+    let only_med = |med| {
+        import_chain(vec![PolicyStatement {
+            match_rpki_validation: None,
+            match_med_ge: Some(med),
+            match_med_le: Some(med),
+            ..deny_invalid_statement(true)
+        }])
+    };
+    let mut f = limited(MaxPrefixAction::Shutdown, 50_000, only_med(9)).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for index in 0..2 * REPLAY_CHUNK {
+        f.announce_path((nth(Afi::Ipv4, index).0, 1), 1).await;
+        f.rib_routes();
     }
+    let last = nth(Afi::Ipv4, 2 * REPLAY_CHUNK).0;
+    f.announce_path((last, 2), 1).await;
+    f.install(only_med(1)).await.unwrap();
+    f.replay(V4).await.unwrap();
+    f.announce_path((last, 1), 2).await;
+    tokio::time::pause();
+    tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
+    assert!(expire(&mut f.session).await);
+    tokio::time::resume();
+    f.drain().await;
+    let attempts = add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+    assert!((attempts - 1.0).abs() < f64::EPSILON, "{attempts}");
+    f.survives(1, "the new policy refuses the other path");
+}
+
+/// The accepted-prefix limit withheld both paths of a prefix. With `"shutdown"`
+/// and room for the prefix they are evaluated without an allowance, at whose end
+/// the second could be judged, so it closes the session at once.
+#[tokio::test]
+async fn a_withheld_path_over_the_path_limit_does_not_wait_without_an_allowance() {
+    let mut f = limited(MaxPrefixAction::Block, 1, deny(&[])).await;
+    f.session.config.peer.paths_limit_receive_max = 1;
+    negotiate(&mut f.session, true, true);
+    for key in [(v4(ONE), 1), (v4(TWO), 1), (v4(TWO), 2)] {
+        f.announce_path(key, 1).await;
+    }
+    f.drain().await;
+    set_limits(&mut f.session, |config| {
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes_ipv4 = Some(2);
+    })
+    .await;
+    assert_eq!(f.session.fsm.state(), SessionState::Established);
+    assert!(deadline(&f.session).is_none());
+    f.drain().await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle);
 }
