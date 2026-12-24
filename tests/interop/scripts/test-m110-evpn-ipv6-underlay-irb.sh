@@ -292,7 +292,9 @@ log "[5] PE1 L3 neighbor row maps $PE2_VTEP → PE2's router MAC $PE2_ROUTER_MAC
 # Require the exact ownership flags and PE2's runtime router MAC; an
 # `offload` or partial-flag match is not accepted.
 neigh_dump=$(pe1_neigh)
-neigh_line=$(echo "$neigh_dump" | grep -E "^${PE2_VTEP}[[:space:]]" | head -1)
+# awk exits 0 with empty output, so a missing row falls through to the
+# assertion and dump instead of aborting the script under errexit/pipefail.
+neigh_line=$(awk -v v="$PE2_VTEP" '$1 == v { print; exit }' <<<"$neigh_dump")
 if [ -n "$PE2_ROUTER_MAC" ] \
     && [ -n "$neigh_line" ] \
     && echo "$neigh_line" | grep -qF "lladdr $PE2_ROUTER_MAC" \

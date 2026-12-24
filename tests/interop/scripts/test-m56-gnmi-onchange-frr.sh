@@ -108,6 +108,81 @@ wait_neighbor_established() {
     exit 1
 }
 
+# Decode gnmic --format json response objects in order and require the
+# snapshot contract: exactly one ESTABLISHED session-state update for the
+# configured peer before one true sync-response, and no later session-state
+# updates during the quiet window.
+assert_snapshot_stream() {
+    local label=$1
+    local stream=$2
+    local detail
+    if detail=$(printf '%s' "$stream" | python3 -c '
+import json, sys
+
+peer = sys.argv[1]
+raw = sys.stdin.read()
+decoder = json.JSONDecoder()
+objects = []
+index = 0
+while index < len(raw):
+    start = raw.find("{", index)
+    if start < 0:
+        break
+    try:
+        obj, end = decoder.raw_decode(raw, start)
+    except json.JSONDecodeError:
+        index = start + 1
+        continue
+    objects.append(obj)
+    index = end
+
+before = []
+after = []
+syncs = 0
+seen_sync = False
+for obj in objects:
+    marker = obj.get("sync-response")
+    if marker is True:
+        syncs += 1
+        seen_sync = True
+        continue
+    if marker is False:
+        continue
+    for update in obj.get("updates") or []:
+        path = update.get("Path", update.get("path", ""))
+        if not path.endswith("/state/session-state"):
+            continue
+        values = update.get("values", update.get("Values", {}))
+        state = None
+        if isinstance(values, dict):
+            if "session-state" in values:
+                state = values["session-state"]
+            else:
+                for key, value in values.items():
+                    if key.endswith("/state/session-state"):
+                        state = value
+        entry = (path, state)
+        (after if seen_sync else before).append(entry)
+
+wanted = f"neighbor[neighbor-address={peer}]"
+ok = (
+    syncs == 1
+    and len(before) == 1
+    and wanted in before[0][0]
+    and before[0][1] == "ESTABLISHED"
+    and not after
+)
+if not ok:
+    print(f"sync={syncs} before={before} after={after}")
+    sys.exit(1)
+' "$RUSTBGPD_PEER"); then
+        ok "$label: exactly one ESTABLISHED update for $RUSTBGPD_PEER before sync_response, no later updates"
+    else
+        fail "$label snapshot ordering/content wrong: $detail"
+        printf '  output:\n%s\n' "$stream" >&2
+    fi
+}
+
 main() {
     log "M56 interop test: gNMI Subscribe ON_CHANGE (session-state)"
     log "Topology: $TOPO"
@@ -167,21 +242,7 @@ main() {
     initial=$(cat "$initial_log")
     rm -f "$initial_log"
 
-    if grep -Fq 'ESTABLISHED' <<<"$initial"; then
-        ok "Initial snapshot includes ESTABLISHED state for the peer"
-    else
-        fail "Initial snapshot did not include ESTABLISHED state"
-        printf '  output:\n%s\n' "$initial" >&2
-    fi
-
-    # gnmic 0.46.0 with --format json prints the marker as
-    # `"sync-response": true`. Require the true marker, not any text.
-    if grep -qE '"sync[_-]response"[[:space:]]*:[[:space:]]*true' <<<"$initial"; then
-        ok "Initial sync_response marker observed"
-    else
-        fail "Initial snapshot did not include a true sync_response marker"
-        printf '  output:\n%s\n' "$initial" >&2
-    fi
+    assert_snapshot_stream "Initial snapshot" "$initial"
 
     # --- Test 2b: Post-flap transition delivery. Subscribe in the
     # background, sleep briefly to clear the initial-sync window,
@@ -227,27 +288,45 @@ main() {
         printf '  output:\n%s\n' "$stream" >&2
     fi
 
+    # On a fast reconvergence both transitions can finish before the
+    # subscriber disconnects. Run a separate down/up cycle with no
+    # subscriber attached and verify it completes, so the disconnected
+    # window definitely contains events before Test 3 subscribes.
+    log "Flapping FRR peer with no subscriber (disconnected window)..."
+    docker exec "$FRR_PEER" ip link set eth1 down >/dev/null 2>&1 || true
+    local down=0 got
+    for i in $(seq 1 30); do
+        got=$(gnmic_mtls_timeout 3s get \
+            --encoding json_ietf \
+            --type STATE \
+            --path "$OC_BGP/neighbors/neighbor[neighbor-address=$RUSTBGPD_PEER]/state/session-state" \
+            2>/dev/null || true)
+        if [ -n "$got" ] \
+            && printf '%s' "$got" | grep -Fq 'session-state' \
+            && ! printf '%s' "$got" | grep -Fq 'ESTABLISHED'; then
+            down=1
+            break
+        fi
+        sleep 1
+    done
+    docker exec "$FRR_PEER" ip link set eth1 up >/dev/null 2>&1 || true
+    if [ "$down" -eq 1 ]; then
+        ok "neighbor left ESTABLISHED during disconnected-window flap"
+    else
+        fail "neighbor never left ESTABLISHED during disconnected-window flap"
+    fi
+    wait_frr_established "$FRR_PEER" "10.56.0.1" "M56 FRR peer after disconnected-window flap" || true
+    wait_neighbor_established
+
     # --- Test 3: Reconnect yields a FRESH initial snapshot, no replay. -------
     log "Verifying reconnect = fresh snapshot (no replay)..."
-    # Let the pre-reconnect flap finish on both sides before opening the
-    # new stream, so any old transition in it is a replay.
-    wait_frr_established "$FRR_PEER" "10.56.0.1" "M56 FRR peer after flap" || true
-    wait_neighbor_established
     local reconnect_log
     reconnect_log=$(gnmic_mtls_timeout 4s subscribe \
         --encoding json_ietf \
         --mode stream \
         --stream-mode on-change \
         --path "$OC_BGP/neighbors/neighbor[neighbor-address=*]/state/session-state" 2>&1 || true)
-    # Fresh snapshot: ESTABLISHED is the current state, and no earlier
-    # session transition appears (no old transition may be replayed).
-    if grep -Fq 'ESTABLISHED' <<<"$reconnect_log" \
-        && ! grep -qE 'IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM' <<<"$reconnect_log"; then
-        ok "Reconnect delivered current ESTABLISHED state with no old transition replay"
-    else
-        fail "Reconnect replayed an old transition or missed current ESTABLISHED state"
-        printf '  output:\n%s\n' "$reconnect_log" >&2
-    fi
+    assert_snapshot_stream "Reconnect snapshot" "$reconnect_log"
 
     print_summary
 }

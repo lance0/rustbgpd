@@ -36,6 +36,12 @@ grpc_list_received_for_peer() {
         "$GRPC_ADDR" rustbgpd.v1.RibService/ListReceivedRoutes 2>/dev/null
 }
 
+grpc_list_rejected_for_peer() {
+    grpcurl_call \
+        -d "{\"peer_address\": \"$1\"}" \
+        "$GRPC_ADDR" rustbgpd.v1.PolicyService/ListRejectedRoutes 2>/dev/null
+}
+
 grpc_list_best() {
     grpcurl_call \
         "$GRPC_ADDR" rustbgpd.v1.RibService/ListBestRoutes 2>/dev/null
@@ -181,7 +187,41 @@ test_import_deny_long_prefix() {
             -c "no ip route ${long_prefix}/${long_len} blackhole" >/dev/null 2>&1 || true
         return
     fi
-    sleep 2
+    # FRR owning the route only proves it originated the /25, not that
+    # rustbgpd processed it. Wait for rustbgpd to record the denial for
+    # this peer, prefix, and policy before trusting absence below.
+    local rejected=0 rejected_json=""
+    for i in $(seq 1 15); do
+        rejected_json=$(grpc_list_rejected_for_peer "10.0.0.2" || true)
+        if echo "$rejected_json" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+routes = data.get('routes', [])
+sys.exit(0 if any(
+    r.get('prefix') == '$long_prefix'
+    and r.get('prefixLength') == $long_len
+    and r.get('reason') == 'policy_reject'
+    and r.get('reasonDetail') == 'deny-long-prefixes'
+    for r in routes
+) else 1)
+" 2>/dev/null; then
+            rejected=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$rejected" -eq 1 ]; then
+        ok "ListRejectedRoutes records $long_prefix/$long_len denied by deny-long-prefixes"
+    else
+        fail "ListRejectedRoutes did not record $long_prefix/$long_len rejected by deny-long-prefixes"
+        echo "$rejected_json" >&2
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "router bgp 65002" -c "address-family ipv4 unicast" \
+            -c "no network ${long_prefix}/${long_len}" >/dev/null 2>&1 || true
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "no ip route ${long_prefix}/${long_len} blackhole" >/dev/null 2>&1 || true
+        return
+    fi
 
     local received
     if ! received=$(grpc_list_received); then
