@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::ops::Deref;
 
-use rustbgpd_wire::{Afi, Prefix, Safi};
+use rustbgpd_wire::{Afi, Ipv4Prefix, Prefix, Safi};
 use tracing::info;
 
 use super::helpers::{LlgrPeerConfig, gauge_val, prefix_family};
@@ -71,19 +71,22 @@ impl RetentionSkip {
     }
 }
 
-/// The mark, promotion and re-selection a source's retained unicast routes
-/// still owe. The departure job owns them, and no message or timer of the
-/// source runs meanwhile, so only the job's pages change the source's table.
+/// The mark, promotion, End-of-RIB sweep and re-selection a source's retained
+/// unicast routes still owe. The departure job owns them, and no message or
+/// timer of the source runs meanwhile, so only the job's pages change the
+/// source's table.
 pub(super) struct RetentionPages {
     /// How a page marks its routes stale. None if they are already.
     mark: Option<RetentionMark>,
-    /// Prefixes the source left in a page: the mark deleted every path, or
-    /// `NO_LLGR` did. Sorted, because the cursor moves in prefix order.
+    /// Prefixes the source left in a page: the mark, `NO_LLGR` or End-of-RIB
+    /// deleted every path. Sorted, because the cursor moves in prefix order.
     left: Vec<Prefix>,
     /// The last prefix of the source's table that has had its page.
     after: Option<Prefix>,
     /// Families whose GR-stale routes enter the LLGR phase in their page.
     promote: Vec<(Afi, Safi)>,
+    /// Set for an End-of-RIB, whose pages do nothing else.
+    end_of_rib: Option<EndOfRibSweep>,
     /// Every prefix has had its page. The last one may still be publishing.
     pub(super) done: bool,
 }
@@ -97,6 +100,14 @@ pub(super) struct RetentionMark {
     inherit: Option<u32>,
 }
 
+/// The unicast family an End-of-RIB resolves. Its LLGR-stale routes end.
+#[derive(Clone, Copy)]
+pub(super) struct EndOfRibSweep {
+    pub(super) family: (Afi, Safi),
+    /// The GR phase: GR-stale routes end too.
+    pub(super) gr: bool,
+}
+
 impl RetentionPages {
     pub(super) fn new(mark: Option<RetentionMark>, promote: Vec<(Afi, Safi)>) -> Self {
         Self {
@@ -104,8 +115,25 @@ impl RetentionPages {
             left: Vec::new(),
             after: None,
             promote,
+            end_of_rib: None,
             done: false,
         }
+    }
+
+    /// `owed` is whether the family has any route to resolve.
+    pub(super) fn for_end_of_rib(sweep: EndOfRibSweep, owed: bool) -> Self {
+        // IPv4 prefixes sort first.
+        let last_ipv4 = Prefix::V4(Ipv4Prefix::new(std::net::Ipv4Addr::BROADCAST, 32));
+        Self {
+            after: (sweep.family.0 == Afi::Ipv6).then_some(last_ipv4),
+            end_of_rib: Some(sweep),
+            done: !owed,
+            ..Self::new(None, Vec::new())
+        }
+    }
+
+    pub(super) fn end_of_rib(&self) -> Option<EndOfRibSweep> {
+        self.end_of_rib
     }
 
     #[cfg(test)]
@@ -1100,8 +1128,9 @@ impl RibManager {
         })
     }
 
-    /// Take one page of whole prefixes, mark them stale, promote those that
-    /// enter the LLGR phase, and return the ones to re-select.
+    /// Take one page of whole prefixes, mark them stale and promote those that
+    /// enter the LLGR phase, or end those that End-of-RIB left stale, and
+    /// return the ones to re-select.
     pub(super) fn retention_page(
         &mut self,
         peer: PeerId,
@@ -1127,6 +1156,12 @@ impl RibManager {
         work.done = true;
         for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
             visit();
+            if work
+                .end_of_rib
+                .is_some_and(|sweep| sweep.family != prefix_family(&prefix))
+            {
+                break;
+            }
             if !fits(paths) {
                 work.done = false;
                 break;
@@ -1137,9 +1172,13 @@ impl RibManager {
         let mut skipped = false;
         for prefix in page {
             visit();
-            let deleted = work.mark.is_some_and(|mark| {
-                rib.mark_prefix_stale(&prefix, mark.retain_gr_stale, mark.inherit, visit)
-            });
+            let deleted = match (work.end_of_rib, work.mark) {
+                (Some(sweep), _) => rib.finish_prefix_stale(&prefix, sweep.gr, visit),
+                (None, Some(mark)) => {
+                    rib.mark_prefix_stale(&prefix, mark.retain_gr_stale, mark.inherit, visit)
+                }
+                (None, None) => false,
+            };
             let promoted = work.promote.contains(&prefix_family(&prefix))
                 && rib.promote_prefix_to_llgr_stale(&prefix, &mut self.attr_intern, visit);
             if deleted || promoted {
@@ -1151,6 +1190,10 @@ impl RibManager {
                     work.left.push(prefix);
                 }
                 affected.insert(prefix);
+                continue;
+            }
+            if work.end_of_rib.is_some() {
+                // It came back, and its UPDATE re-selected it.
                 continue;
             }
             let mut paths = rib.iter_prefix(&prefix);
@@ -1168,6 +1211,9 @@ impl RibManager {
             } else {
                 affected.insert(prefix);
             }
+        }
+        if let Some(sweep) = work.end_of_rib {
+            work.done |= !rib.owes_end_of_rib(sweep.family, sweep.gr);
         }
         if skipped {
             // Distribution wakes the FIB for any other key. A stale route

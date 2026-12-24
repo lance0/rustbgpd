@@ -363,3 +363,61 @@ fn unfinished_admission_keeps_the_family_replay() {
         assert_eq!(m.outbound_limit_recovery_for(peer), [Afi::Ipv4], "{state}");
     }
 }
+
+/// A selection hold on IPv6 keeps a client dirty after its resync covered
+/// IPv4. What a removed IPv4 limit withheld does not wait for that hold.
+#[test]
+fn a_removed_limit_recovers_behind_the_hold_of_the_other_family() {
+    let waiter = receiver(2);
+    let peer = receiver(1);
+    let v6 = (Afi::Ipv6, Safi::Unicast);
+    for private in [false, true] {
+        let mut m = manager();
+        m.test_force_ungrouped = private;
+        let mut m = m.with_selection_deferral(SelectionDeferralConfig {
+            timeout: std::time::Duration::from_mins(5),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: waiter.into(),
+                families: vec![v6],
+            }],
+        });
+        let mut rx = register_peer_with_families(&mut m, peer, &dual_stack_sendable());
+        install(&mut m, 1, limit_config(&[(peer, Some(1), None)], &[]));
+        send(&mut m, &[1]);
+        send(&mut m, &[2]);
+        m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: waiter,
+            session_id: 0,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![v6],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (tx, _waiter_rx) = mpsc::channel(16);
+        m.handle_update(super::super::lifecycle::session_peer_up(
+            waiter,
+            0,
+            tx,
+            vec![v6],
+        ));
+        m.mark_outbound_dirty(peer);
+        m.resync_dirty_peers_bounded();
+        assert!(m.dirty_peers.contains(&peer) && m.selection_partial_caught_up(peer));
+        assert_eq!(wire_prefixes(&mut rx), HashSet::from([v4(1)]));
+
+        install(&mut m, 2, limit_config(&[], &[]));
+        assert!(
+            m.resync_tick_pending(),
+            "private={private}: no tick is armed"
+        );
+        m.resync_dirty_peers_bounded();
+        assert!(m.selection_convergence_held(v6));
+        assert!(
+            wire_prefixes(&mut rx).contains(&v4(2)),
+            "private={private}: the withheld route waits for the IPv6 hold"
+        );
+    }
+}
