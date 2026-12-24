@@ -4,6 +4,8 @@
 //! about 25 ms are spent. These tests set that budget to zero, so that a poll
 //! is one step.
 
+mod limit_changes;
+
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
@@ -424,14 +426,26 @@ fn an_otc_block_ends_when_its_path_leaves() {
 /// The source and attributes of each path a client holds.
 type Rows = BTreeMap<(Prefix, u32), (PeerId, Arc<[PathAttribute]>)>;
 
+/// The paths of `rows` without their IDs, by prefix and source.
+fn paths(rows: &Rows) -> Vec<(Prefix, PeerId, Arc<[PathAttribute]>)> {
+    let mut paths: Vec<_> = rows
+        .iter()
+        .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
+        .collect();
+    paths.sort_by_key(|(prefix, source, _)| (*prefix, *source));
+    paths
+}
+
 /// A manager and one client of it.
 struct Rig {
     manager: RibManager,
     peer: PeerId,
     output: mpsc::Receiver<OutboundRouteUpdate>,
     rows: Rows,
-    /// End-of-RIB markers received, apart from those of refresh answers.
+    /// IPv4 End-of-RIB markers received, apart from those of refresh answers.
     markers: usize,
+    /// The same for IPv6.
+    ipv6_markers: usize,
     /// Answers to a route refresh received.
     answers: usize,
     /// Rows an operator's refresh has still to send again.
@@ -440,6 +454,8 @@ struct Rig {
     repeated: usize,
     policy: Option<PolicyChain>,
     families: Vec<(Afi, Safi)>,
+    /// The families with Add-Path.
+    add_path: Vec<(Afi, Safi)>,
 }
 
 const TABLE: usize = 4 * REGISTRATION_PAGE_SIZE;
@@ -456,11 +472,13 @@ impl Rig {
             output: mpsc::channel(1).1,
             rows: BTreeMap::new(),
             markers: 0,
+            ipv6_markers: 0,
             answers: 0,
             unsent: HashSet::new(),
             repeated: 0,
             policy: None,
             families: vec![V4],
+            add_path: vec![V4],
         };
         rig.connect(1, limit);
         rig
@@ -533,17 +551,20 @@ impl Rig {
             session_id,
             export_policy,
             sendable_families,
+            add_path_send_families,
             ..
         } = &mut registration
         else {
             unreachable!()
         };
         *session_id = session;
+        *add_path_send_families = add_path_limits(self.add_path.clone(), limit);
         export_policy.clone_from(&self.policy);
         sendable_families.clone_from(&self.families);
         self.manager.handle_update(registration);
         (self.output, self.rows, self.markers) = (output, BTreeMap::new(), 0);
         (self.answers, self.unsent) = (0, HashSet::new());
+        self.ipv6_markers = 0;
         self.read();
     }
 
@@ -569,14 +590,16 @@ impl Rig {
             }
             // The answer to a route refresh carries its own.
             if update.refresh_markers.is_empty() {
-                let unicast = |family: &&(Afi, Safi)| **family == V4;
-                let markers = update.end_of_rib.iter().filter(unicast).count();
-                let unsent = self.unsent.len();
-                assert!(
-                    markers == 0 || unsent == 0,
-                    "End-of-RIB before {unsent} rows of an outbound refresh"
-                );
-                self.markers += markers;
+                let of = |family| update.end_of_rib.iter().filter(|&f| *f == family).count();
+                let [ipv4, ipv6] = [of(V4), of(V6)];
+                let early = |(prefix, _): &&(Prefix, u32)| match prefix {
+                    Prefix::V4(_) => ipv4 != 0,
+                    Prefix::V6(_) => ipv6 != 0,
+                };
+                let unsent = self.unsent.iter().filter(early).count();
+                assert_eq!(unsent, 0, "End-of-RIB before rows of an outbound refresh");
+                self.markers += ipv4;
+                self.ipv6_markers += ipv6;
             }
         }
     }
@@ -612,26 +635,18 @@ impl Rig {
     /// The client got one End-of-RIB and holds what one turn would send it
     /// now, with the same denied paths on record. A path keeps the ID it was first sent with, so IDs can differ.
     fn assert_as_one_turn(&mut self, limit: u32) {
-        let held = |rows: &Rows| {
-            let mut held: Vec<_> = rows
-                .iter()
-                .map(|((prefix, _), (source, attributes))| (*prefix, *source, attributes.clone()))
-                .collect();
-            held.sort_by_key(|(prefix, source, _)| (*prefix, *source));
-            held
-        };
         assert_eq!(self.markers, 1, "one End-of-RIB");
         assert_eq!(self.unsent.len(), 0, "rows a refresh did not send again");
-        let rows = held(&self.rows);
+        let rows = paths(&self.rows);
         let denied = records(&self.manager, self.peer, &[]).denied;
         self.manager.initial_member_replays.min_routes = Some(usize::MAX);
         self.manager.handle_update(RibUpdate::PeerDown {
             peer: self.peer,
-            session_id: 1,
+            session_id: self.manager.outbound_session_ids[&self.peer],
         });
-        self.connect(9, limit);
+        self.connect(u64::MAX, limit);
         assert!(!self.open());
-        let one_turn = held(&self.rows);
+        let one_turn = paths(&self.rows);
         let one_turn_denied = records(&self.manager, self.peer, &[]).denied;
         assert!(denied == one_turn_denied, "denied paths on record");
         assert!(
@@ -957,6 +972,188 @@ fn a_new_prefix_limit_caps_a_paged_table() {
     rig.assert_as_one_turn(LIMIT);
 }
 
+/// Apply a limit for one page, then remove it. A tight limit admits one
+/// more prefix; a loose one admits the whole page.
+fn limit_one_page(rig: &mut Rig, txn: u64, tight: bool) {
+    use super::local_route_export::install_prefix_limits;
+    let max = if tight {
+        rig.rows.len() / LIMIT as usize + 1
+    } else {
+        TABLE
+    };
+    install_prefix_limits(&mut rig.manager, txn, rig.peer, u32::try_from(max).unwrap());
+    rig.tick();
+    assert_eq!(rig.manager.outbound_blocking(rig.peer, V4.0), tight);
+    assert!(rig.open());
+    install_prefix_limits(&mut rig.manager, txn + 1, rig.peer, 0);
+}
+
+#[test]
+fn removing_a_mid_table_limit_does_not_duplicate_add_path_rows() {
+    for tight in [false, true] {
+        let mut rig = Rig::paged();
+        let start = candidate_paths_read();
+        limit_one_page(&mut rig, 1, tight);
+        for _ in 0..100 {
+            let before = candidate_paths_read();
+            rig.tick();
+            assert_eq!(rig.repeated, 0, "tight: {tight}");
+            assert!(
+                candidate_paths_read() - before <= REGISTRATION_PAGE_SIZE * usize::from(SOURCES)
+            );
+            if rig.markers != 0 {
+                break;
+            }
+        }
+        assert_eq!((rig.rows.len(), rig.markers), (TABLE * LIMIT as usize, 1));
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        if !tight {
+            assert!(candidate_paths_read() - start < TABLE * usize::from(SOURCES));
+        }
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+#[test]
+fn a_reinstalled_limit_does_not_repeat_the_table_after_the_marker() {
+    for prefixes in [TABLE, TABLE / 2] {
+        let mut rig = Rig::paged();
+        limit_one_page(&mut rig, 1, true);
+        let max = u32::try_from(prefixes).unwrap();
+        super::local_route_export::install_prefix_limits(&mut rig.manager, 3, rig.peer, max);
+        rig.finish();
+        assert_eq!(
+            (rig.rows.len(), rig.markers, rig.repeated),
+            (prefixes * LIMIT as usize, 1, 0)
+        );
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        assert_eq!(
+            rig.manager.outbound_blocking(rig.peer, V4.0),
+            prefixes < TABLE
+        );
+        assert_eq!(
+            rig.manager.outbound_prefix_limit_rows(rig.peer)[0].limit,
+            Some(max)
+        );
+    }
+}
+
+#[test]
+fn a_held_vpn_does_not_keep_the_unicast_recovery_open() {
+    const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+    let mut rig = Rig::hold(VPN, &[V4, VPN]);
+    rig.tick();
+    limit_one_page(&mut rig, 1, true);
+    rig.finish();
+    assert!(rig.manager.selection_deferred(VPN));
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_eq!(rig.repeated, 0);
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_limit_repair_does_not_force_the_same_pages_twice() {
+    let mut rig = Rig::paged();
+    let requested = rig.rows.len();
+    rig.refresh();
+    rig.tick();
+    assert_eq!(rig.repeated, requested);
+    limit_one_page(&mut rig, 1, true);
+    rig.finish();
+    assert_eq!(rig.repeated, requested);
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_second_limit_during_recovery_keeps_the_first_table_paged() {
+    let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    // Reinstall before the next tick. Let the scan reach new prefixes.
+    super::local_route_export::install_prefix_limits(
+        &mut rig.manager,
+        3,
+        rig.peer,
+        u32::try_from(rig.rows.len() / LIMIT as usize + 1).unwrap(),
+    );
+    for _ in 0..10 {
+        rig.tick();
+        if rig.manager.outbound_blocking(rig.peer, V4.0) {
+            break;
+        }
+    }
+    assert!(rig.open() && rig.manager.outbound_blocking(rig.peer, V4.0));
+    super::local_route_export::install_prefix_limits(&mut rig.manager, 4, rig.peer, 0);
+    rig.finish();
+    assert_eq!(rig.repeated, 0);
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[("initial_replay", "prefix_limit", 2.0)],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn a_removed_limit_follows_the_first_table_until_completion_or_abort() {
+    for abort in [false, true] {
+        let mut rig = Rig::paged();
+        limit_one_page(&mut rig, 1, true);
+        let spent = crate::OutboundCharge::new(
+            &rig.manager.outbound_credit_handle(rig.peer),
+            rig.manager.outbound_row_credit(),
+        );
+        let before = rig.rows.len();
+        rig.tick();
+        assert!(rig.open());
+        assert_eq!((rig.rows.len(), rig.markers), (before, 0));
+        drop(spent);
+        if abort {
+            fall_off_the_change_log(&mut rig);
+        }
+        rig.finish();
+        assert!(!rig.manager.outbound_limit_recovery_pending());
+        assert_eq!(rig.repeated, 0);
+        rig.assert_as_one_turn(LIMIT);
+    }
+}
+
+#[test]
+fn a_limit_rewind_past_the_restart_budget_hands_recovery_to_the_resync() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+    let mut rig = Rig::paged();
+    for i in 0..MAX_REARMS {
+        rig.reload(&[usize::from(i)]);
+        rig.tick();
+    }
+    limit_one_page(&mut rig, 1, true);
+    assert!(!rig.open());
+    rig.finish();
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+    assert_paced_fallbacks(
+        &rig.manager.metrics,
+        &[
+            ("initial_replay", "already_dirty", f64::from(MAX_REARMS)),
+            ("initial_replay", "lag", 1.0),
+        ],
+    );
+    rig.assert_as_one_turn(LIMIT);
+}
+
+#[test]
+fn reconnect_during_limit_recovery_gets_one_new_table() {
+    let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    rig.connect(2, LIMIT);
+    assert!(rig.open());
+    rig.finish();
+    assert_eq!(
+        (rig.rows.len(), rig.markers, rig.repeated),
+        (TABLE * LIMIT as usize, 1, 0)
+    );
+    assert!(!rig.manager.outbound_limit_recovery_pending());
+}
+
 /// Inserts that keep moving the Loc-RIB's buckets start the scan's shard over.
 /// Once that spent the scan's budget the table goes out in one turn, and the
 /// clients behind it get theirs.
@@ -1044,7 +1241,13 @@ fn a_refresh_waits_for_the_paged_table() {
 /// Shutdown amid the table withdraws what left and sends no End-of-RIB.
 #[test]
 fn shutdown_amid_a_paged_table_withdraws_and_sends_no_marker() {
+    shutdown_amid_a_paged_table(Rig::paged());
     let mut rig = Rig::paged();
+    limit_one_page(&mut rig, 1, true);
+    shutdown_amid_a_paged_table(rig);
+}
+
+fn shutdown_amid_a_paged_table(mut rig: Rig) {
     let gone = (0..TABLE)
         .find(|&index| rig.rows.contains_key(&(Prefix::V4(prefix(index)), 1)))
         .unwrap();
