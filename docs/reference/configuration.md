@@ -4911,6 +4911,10 @@ condition (`present`, `absent`, or `unknown`) and how long it has held, the
 applied state (`pending`, `advertise`, or `suppress`), the settle timer
 (pending with the time left, held by selection deferral, or settled), and
 the attached neighbors. `--json` prints the same fields.
+The applied state is the gate's: a neighbor is sent the routes it allows
+shortly after it changes, and later while the first table after a planned
+restart is still being sent. `rbgp rib advertised PEER` lists what the
+neighbor has been sent.
 
 **Explain.** `rbgp rib --prefix P advertised PEER --explain` reports a
 `conditional_advertisement` step just before the export policy, with code
