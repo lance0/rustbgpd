@@ -47,9 +47,11 @@ const QUIET_GROUP_KEYS_PER_PAGE: usize = super::ROUTES_RECEIVED_CHUNK_SIZE;
 /// the whole page, and each private receiver-key costs about 0.4 µs, so these
 /// pages narrow as the roster grows.
 pub(super) const QUIET_PAGE_RECEIVER_KEYS: usize = 65_536;
-/// Receiver-keys one quiet unit may visit on a private or `FlowSpec` page; at
-/// about 0.4 µs per private receiver-key this keeps a single unit near 3 ms.
-/// A wide group page takes the larger receiver-key budget instead.
+/// Receiver-keys in one quiet private or `FlowSpec` unit, or a whole quiet
+/// ranked group page (subject to the 16-key floor). An arrival waits for
+/// every member of a ranked page, including its per-client corrections, and
+/// for every ranked group that sends the family: those share
+/// [`WIDE_KEYS_PER_PAGE`].
 pub(super) const QUIET_UNIT_RECEIVER_KEYS: usize = 8_192;
 /// Wall-clock budget for consecutive quiet units in one actor turn. It sits
 /// well below the waiting-UPDATE delay bar. A unit starts only if one as long
@@ -112,6 +114,9 @@ impl PrimaryTurn {
 enum Exporters {
     Private,
     PlainGroups,
+    /// All receivers grouped, and this many groups rank per client. Each
+    /// ranks every key of a page for itself.
+    RankedGroups(usize),
     Mixed,
 }
 
@@ -270,10 +275,9 @@ impl SourceDeparture {
 
     fn next_page(&mut self, quiet: bool) -> Option<Page> {
         // An arrival waits for the pinned page to reach its entire roster:
-        // at most one visit of each member, as under pressure. A quiet group
-        // page keeps its width whatever the roster; a private page, whose
-        // receiver-keys cost far more, keeps the whole page within
-        // QUIET_PAGE_RECEIVER_KEYS. A waiting UPDATE keeps the pressured width.
+        // a plain group page keeps its width whatever the roster, but quiet
+        // private and ranked pages narrow as the roster grows. A waiting
+        // UPDATE keeps the pressured width.
         // A fenced head cannot run before the departure ends, so only an
         // empty FIFO keeps a seam for an arrival just after the empty
         // observation, even when the wider page could consume the remainder.
@@ -300,6 +304,12 @@ impl SourceDeparture {
                         page_width(keys.len(), WIDE_KEYS_PER_PAGE, QUIET_GROUP_KEYS_PER_PAGE)
                     }
                     Exporters::Private => page_width(keys.len(), KEYS_PER_PAGE, private_width),
+                    Exporters::RankedGroups(groups) => {
+                        let width = (QUIET_UNIT_RECEIVER_KEYS / self.peers.len())
+                            .min(WIDE_KEYS_PER_PAGE / groups)
+                            .max(KEYS_PER_PAGE);
+                        page_width(keys.len(), KEYS_PER_PAGE, width)
+                    }
                     Exporters::Mixed => page_width(keys.len(), KEYS_PER_PAGE, KEYS_PER_PAGE),
                 }
                 .min(self.refusals.width());
@@ -311,7 +321,8 @@ impl SourceDeparture {
                     .collect();
                 let best = page.intersection(&self.best).copied().collect();
                 let afi = [Afi::Ipv4, Afi::Ipv6][index];
-                let wide = self.exporters[index] != Exporters::Mixed;
+                // Wider ranked key pages still deliver in narrow member batches.
+                let wide = shared || self.exporters[index] == Exporters::Private;
                 return Some(Page::Unicast(Box::new(ReleaseDistribution::for_departure(
                     afi, page, best, held, shared, wide,
                 ))));
@@ -433,12 +444,15 @@ impl RibManager {
             .is_some_and(|vantage| self.orr.spf.contains_key(vantage))
     }
 
-    // Membership and capabilities are fenced for the departure. Mixed,
-    // multipath, per-client-best and ORR exporters retain narrow pages for
-    // their per-receiver candidate walks.
+    // Membership and capabilities are fenced for the departure. Grouped
+    // ranking has its own candidate budget. Private candidate walks do not.
     fn departure_exporters(&self, peers: &[PeerId], afi: Afi) -> Exporters {
         let family = (afi, Safi::Unicast);
         let mut kind = None;
+        // A group that cannot send this family ranks none of its keys.
+        let ranked = (self.group_ribs.values())
+            .filter(|group| group.per_client_best && group.sendable.contains(&family))
+            .count();
         for &peer in peers {
             if !self
                 .peer_sendable_families
@@ -447,27 +461,28 @@ impl RibManager {
             {
                 continue;
             }
-            let member = match self.grouped_member_of(peer) {
-                Some(gid)
-                    if self
-                        .group_ribs
-                        .get(&gid)
-                        .is_some_and(|group| !group.per_client_best) =>
-                {
-                    Exporters::PlainGroups
+            if let Some(gid) = self.grouped_member_of(peer) {
+                let Some(group) = self.group_ribs.get(&gid) else {
+                    return Exporters::Mixed;
+                };
+                if kind == Some(Exporters::Private) {
+                    return Exporters::Mixed;
                 }
-                None if !self
+                if group.per_client_best {
+                    kind = Some(Exporters::RankedGroups(ranked));
+                } else {
+                    kind.get_or_insert(Exporters::PlainGroups);
+                }
+            } else if kind.is_none_or(|prior| prior == Exporters::Private)
+                && !self
                     .peer_add_path_send_families
                     .get(&peer)
                     .is_some_and(|families| families.contains(&family))
-                    && !self.private_per_client_best(peer)
-                    && !self.orr_vantage_resolved(peer) =>
-                {
-                    Exporters::Private
-                }
-                _ => return Exporters::Mixed,
-            };
-            if kind.replace(member).is_some_and(|prior| prior != member) {
+                && !self.private_per_client_best(peer)
+                && !self.orr_vantage_resolved(peer)
+            {
+                kind = Some(Exporters::Private);
+            } else {
                 return Exporters::Mixed;
             }
         }

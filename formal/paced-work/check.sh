@@ -8,7 +8,7 @@ src=$PWD/formal/paced-work
 cp "$src"/Progress.{cfg,tla} "$work/"
 cd "$work"
 run_tlc() {
-    timeout 90s java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+    timeout "${TLC_TIMEOUT:-90s}" java -Djava.io.tmpdir="$work" -Xmx512m -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
         -workers 1 -cleanup -config "$1.cfg" "$2" >"$1.log" 2>&1
 }
 check() {

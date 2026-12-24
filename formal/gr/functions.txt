@@ -1,26 +1,26 @@
-reviewed: ec4d8ee8f63c83c8678dec4be2200612550f70f2
-crates/rib/src/update.rs retention_phases
-crates/rib/src/update.rs peer_stale_time
-crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families
-crates/rib/src/manager/graceful_restart.rs RibManager::reset_retention_phases
-crates/rib/src/manager/graceful_restart.rs RibManager::handle_peer_graceful_restart
-crates/rib/src/manager/graceful_restart.rs RibManager::settle_ended_session_retention
-crates/rib/src/manager/graceful_restart.rs RibManager::arm_gr_timer
-crates/rib/src/manager/graceful_restart.rs RibManager::arm_llgr_deadlines
-crates/rib/src/manager/graceful_restart.rs RibManager::sweep_gr_stale
-crates/rib/src/manager/graceful_restart.rs RibManager::sweep_expired_llgr_stale
-crates/rib/src/manager/graceful_restart.rs RibManager::start_paged_llgr_expiry
-crates/rib/src/manager/graceful_restart.rs RibManager::llst_ends_gr_stale
-crates/rib/src/manager/graceful_restart.rs RibManager::sweep_llgr_stale
-crates/rib/src/manager/graceful_restart.rs RibManager::retire_expired_llst
-crates/rib/src/manager/graceful_restart.rs RibManager::remove_unlisted_llgr_paths
-crates/rib/src/manager/graceful_restart.rs RibManager::finish_llgr_expiry
-crates/rib/src/manager/graceful_restart.rs RibManager::release_peer_state_if_departed
-crates/rib/src/manager/graceful_restart.rs RibManager::republish_gr_stale_routes_if_moved
-crates/rib/src/manager/graceful_restart.rs RibManager::enter_llgr_phase_with_readiness
-crates/rib/src/manager/graceful_restart.rs RibManager::retention_page
-crates/rib/src/manager/peer_lifecycle.rs RibManager::abort_retention
-crates/rib/src/manager/peer_lifecycle.rs RibManager::classify_session_teardown
-crates/rib/src/manager/route_refresh.rs RibManager::remove_unrefreshed_stale_family_with
-crates/rib/src/manager/route_refresh.rs RibManager::settle_resolved_family
-crates/fsm/src/negotiation.rs validate_open
+reviewed: d9606224c1707ca7
+crates/rib/src/update.rs retention_phases 378b5693fcf188c6
+crates/rib/src/update.rs peer_stale_time 06cc68c9b051b60f
+crates/rib/src/manager/helpers.rs LlgrPeerConfig::promoted_families cccb4666818373ff
+crates/rib/src/manager/graceful_restart.rs RibManager::reset_retention_phases 07d6e32e54eac2bf
+crates/rib/src/manager/graceful_restart.rs RibManager::handle_peer_graceful_restart f0cd83b5c6e6a799
+crates/rib/src/manager/graceful_restart.rs RibManager::settle_ended_session_retention 33e99226da913e3e
+crates/rib/src/manager/graceful_restart.rs RibManager::arm_gr_timer b633fe78615923cb
+crates/rib/src/manager/graceful_restart.rs RibManager::arm_llgr_deadlines 95bcfadb0304ad4b
+crates/rib/src/manager/graceful_restart.rs RibManager::sweep_gr_stale e0ea11b3b59352d7
+crates/rib/src/manager/graceful_restart.rs RibManager::sweep_expired_llgr_stale 50814ce62131c609
+crates/rib/src/manager/graceful_restart.rs RibManager::start_paged_llgr_expiry 45048df25bc90c6b
+crates/rib/src/manager/graceful_restart.rs RibManager::llst_ends_gr_stale a16f0b4bbdddd229
+crates/rib/src/manager/graceful_restart.rs RibManager::sweep_llgr_stale 466f01d9ad363d2d
+crates/rib/src/manager/graceful_restart.rs RibManager::retire_expired_llst ec997ba6251dab79
+crates/rib/src/manager/graceful_restart.rs RibManager::remove_unlisted_llgr_paths be96be061850ca96
+crates/rib/src/manager/graceful_restart.rs RibManager::finish_llgr_expiry d5afe83d0d9f60a4
+crates/rib/src/manager/graceful_restart.rs RibManager::release_peer_state_if_departed 07a38340f3b97da3
+crates/rib/src/manager/graceful_restart.rs RibManager::republish_gr_stale_routes_if_moved 7424b7c18e1f8a5a
+crates/rib/src/manager/graceful_restart.rs RibManager::enter_llgr_phase_with_readiness 47a9beff777941a5
+crates/rib/src/manager/graceful_restart.rs RibManager::retention_page 06bc8816b70ed3a0
+crates/rib/src/manager/peer_lifecycle.rs RibManager::abort_retention d25abc4b009682a1
+crates/rib/src/manager/peer_lifecycle.rs RibManager::classify_session_teardown 2aa05673cafc92f2
+crates/rib/src/manager/route_refresh.rs RibManager::remove_unrefreshed_stale_family_with a6c4f8ed87059816
+crates/rib/src/manager/route_refresh.rs RibManager::settle_resolved_family 0cc88ce4d070518c
+crates/fsm/src/negotiation.rs validate_open 14bb7b65ecde25f6

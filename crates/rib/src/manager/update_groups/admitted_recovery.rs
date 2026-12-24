@@ -414,22 +414,35 @@ impl<'a> AdmittedKeyView<'a> {
         }
     }
 
-    /// The announced keys this record lacks, `peer`'s own rows aside. It reads
-    /// the mask a word at a time, so rows the record already has cost nothing.
+    /// Up to `limit` of the announced keys this record lacks, `peer`'s own rows
+    /// aside. It reads the mask a word at a time, so rows the record already
+    /// has cost nothing.
     pub(in crate::manager) fn missing(
         self,
         peer: PeerId,
         announced: &PoolKeys,
+        limit: usize,
         checkpoint: &mut impl FnMut(bool),
     ) -> Vec<Key> {
         let own = announced.own.get(&peer).map_or(&[][..], Vec::as_slice);
+        let lacks = |key: &Key| {
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("held_policy_missing_keys", 1);
+            own.binary_search(key).is_err()
+        };
         let mut keys = Vec::new();
         for (at, word) in announced.words.iter().enumerate() {
             checkpoint(false);
             let mut new = word & !self.words.get(at).copied().unwrap_or(0);
-            while new != 0 {
-                keys.push(self.universe[at * 64 + new.trailing_zeros() as usize]);
+            while new != 0 && keys.len() < limit {
+                let key = self.universe[at * 64 + new.trailing_zeros() as usize];
+                if lacks(&key) {
+                    keys.push(key);
+                }
                 new &= new - 1;
+            }
+            if keys.len() == limit {
+                return keys;
             }
         }
         keys.extend(
@@ -437,9 +450,9 @@ impl<'a> AdmittedKeyView<'a> {
                 .outside
                 .iter()
                 .inspect(|_| checkpoint(false))
-                .filter(|key| self.sparse.binary_search(key).is_err()),
+                .filter(|key| self.sparse.binary_search(key).is_err() && lacks(key))
+                .take(limit - keys.len()),
         );
-        keys.retain(|key| own.binary_search(key).is_err());
         keys
     }
 

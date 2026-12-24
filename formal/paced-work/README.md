@@ -152,7 +152,7 @@ and bounds when the corresponding owner changes.
 | `fanout`, `selection`, `deadline` | `distribution/release_fanout.rs`: `poll_unicast_release_distribution`; `selection_deferral.rs`: `mark_release_resync`, `run_released_selection_resyncs` |
 | `limit`, `unblock` | `outbound_prefix_limits.rs`: `install_outbound_limit` |
 | `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `repair_turn`, `take_scan_page`; `take_ordered_replay_page` for a shared first table or a private reconcile, which reads the group's table in prefix order before any required buckets |
-| `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
+| `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `coalesce_rewind`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
 | `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
 | `Owed`, `CatchUpTurn`, `Borrows`, `Clients` | `initial_member_replay.rs`: `catch_up_owed`, `catch_up_initial_member`, `catch_up_unfinished`, `service_initial_member_replay` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
