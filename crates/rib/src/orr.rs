@@ -10,7 +10,7 @@
 //!
 //! Design points (ADR-0095):
 //! - Node identity is the canonical descriptor-byte
-//!   [`BgpLsNodeKey`](rustbgpd_wire::BgpLsNodeKey); no
+//!   `BgpLsNodeKey`; no
 //!   router-ID interpretation for graph construction (display only).
 //! - The BGP-LS Attribute (path attribute type 29) stays
 //!   `PathAttribute::Unknown(RawAttribute)` end-to-end and is parsed

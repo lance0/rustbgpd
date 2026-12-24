@@ -200,39 +200,6 @@ pub(crate) fn assert_tier_authorized_test_config(config: &Config) {
     assert_eq!(principal, Some(TEST_GRPC_OPERATOR_PRINCIPAL));
 }
 
-#[cfg(test)]
-mod tier_auth_tests {
-    use super::*;
-
-    #[test]
-    fn tier_auth_helper_preserves_array_table_and_validates() {
-        let source = concat!(
-            "[global]\nasn = 65000\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n",
-            "[[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65001\n",
-        );
-        let augmented = tier_authorized_uds_test_config(source);
-        let config = Config::load_toml_with_diagnostics(&augmented, "tier auth helper").unwrap();
-
-        assert_eq!(config.neighbors[0].address, "192.0.2.1");
-        assert_eq!(
-            config.neighbors[0].remote_asn,
-            crate::config::RemoteAsn::Asn(65001)
-        );
-        assert_tier_authorized_test_config(&config);
-    }
-
-    #[test]
-    fn tier_auth_helper_rejects_preexisting_auth_or_listener() {
-        for source in [
-            "[security.grpc]\nenforcement = \"tier\"\n",
-            "[global.telemetry.grpc_uds]\npath = \"/tmp/x\"\n",
-            "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n",
-        ] {
-            assert!(std::panic::catch_unwind(|| tier_authorized_uds_test_config(source)).is_err());
-        }
-    }
-}
-
 pub(crate) fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
@@ -664,5 +631,38 @@ impl rustbgpd_rib::ExactExportEncoder for AnyExport {
     }
     fn snapshot(&self) -> Arc<dyn rustbgpd_rib::ExactExportSnapshot> {
         Arc::new(Self)
+    }
+}
+
+#[cfg(test)]
+mod tier_auth_tests {
+    use super::*;
+
+    #[test]
+    fn tier_auth_helper_preserves_array_table_and_validates() {
+        let source = concat!(
+            "[global]\nasn = 65000\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n[global.telemetry]\nlog_format = \"json\"\n\n",
+            "[[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65001\n",
+        );
+        let augmented = tier_authorized_uds_test_config(source);
+        let config = Config::load_toml_with_diagnostics(&augmented, "tier auth helper").unwrap();
+
+        assert_eq!(config.neighbors[0].address, "192.0.2.1");
+        assert_eq!(
+            config.neighbors[0].remote_asn,
+            crate::config::RemoteAsn::Asn(65001)
+        );
+        assert_tier_authorized_test_config(&config);
+    }
+
+    #[test]
+    fn tier_auth_helper_rejects_preexisting_auth_or_listener() {
+        for source in [
+            "[security.grpc]\nenforcement = \"tier\"\n",
+            "[global.telemetry.grpc_uds]\npath = \"/tmp/x\"\n",
+            "[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n",
+        ] {
+            assert!(std::panic::catch_unwind(|| tier_authorized_uds_test_config(source)).is_err());
+        }
     }
 }
