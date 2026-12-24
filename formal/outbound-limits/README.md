@@ -25,6 +25,8 @@ withdrawals. That record can be refused for lack of room.
   and should lose.
 - `Within`: the client holds more than its limit only if the edit was made
   without a record, and then a resync is pending that corrects it.
+- `NoGrowth`: a message that adds a prefix never leaves the client above its
+  limit.
 - `Exact`: usage and the advertised list show what the client was sent. Two
   exceptions: during a rebuild usage is reported as unknown, and a client that
   fell behind without a limit shows its group's table.
@@ -38,8 +40,8 @@ does not show that the pending work ends, or when.
 
 | Resync | Distinct states |
 |---|---|
-| In one turn | 92,889 |
-| In pages | 133,165 |
+| In one turn | 49,133 |
+| In pages | 89,409 |
 
 ## The strict rule fails
 
@@ -62,7 +64,7 @@ No RFC defines this limit.
 
 | Rule | Source |
 |---|---|
-| `Settled`, `Within`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
+| `Settled`, `Within`, `NoGrowth`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
 | `NothingLost` | RFC 4271 §9.1.3: a route that is no longer advertised is withdrawn |
 | `Served` | Internal consistency; no outside source |
 
@@ -74,6 +76,8 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 |---|---|
 | `drop-count`: removing a limit forgets the client's own count at once, as shipped before the fix | `Exact`, `Checked` |
 | `early-resend`: the resend after a removal does not wait for a resync that is due | `Exact` |
+| `early-raise`: the resend after a raise does not wait for withdrawals that the client's own set does not count, as shipped before the fix | `NoGrowth` |
+| `early-end`: a paged resync ends the resend after a raise although the limit still withholds a prefix and has room | `Settled` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
 | `no-check`: every limit is accepted | `Within` |
@@ -93,7 +97,7 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Commits` | `outbound_prefix_limits.rs` `enforce_outbound_prefix_limits`, `admit_batch_into`; called from `distribution/mod.rs` `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `Shown`, `Usage` | `outbound_prefix_limits.rs` `outbound_prefix_limit_rows`, `outbound_family_usage`, `outbound_limit_install_usage` |
 | `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
-| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory` |
+| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory`, `settle_limit_recovery` |
 | `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
 | `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
 | `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
