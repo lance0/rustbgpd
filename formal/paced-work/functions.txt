@@ -1,4 +1,4 @@
-reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
+reviewed: dd504328da7a4b7a70e3741ecc33789a898f34ab
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent
@@ -19,6 +19,7 @@ crates/rib/src/loc_rib.rs RegistrationScan::record
 crates/rib/src/loc_rib.rs RegistrationScan::repair_turn
 crates/rib/src/loc_rib.rs LocRib::take_scan_page
 crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay
+crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member
 crates/rib/src/manager/initial_member_replay.rs RibManager::replay_writer_current
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::take_ordered_turn
