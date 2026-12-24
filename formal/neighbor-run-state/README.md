@@ -2,7 +2,7 @@
 
 Run `just check-neighbor-run-state` from the repository root to check the [model](RunState.tla) of who decides whether one neighbor runs. This is a local check, not a CI gate.
 
-Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes about a minute.
+Use a JDK (tested with OpenJDK 21), Bash and GNU coreutils; curl is needed for the first run only. [`formal/tlc.sh`](../tlc.sh) downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256. For offline use set `TLA2TOOLS_JAR` to that jar. Two TLC runs share the machine at a time, each with four workers and a 1 GiB heap. The whole recipe takes about two minutes.
 
 ## What it covers
 
@@ -13,7 +13,8 @@ One static neighbor, its session with a bounded command queue, and everything th
 - a policy walk that rolls back this neighbor's changed import, holding its session task exit until the walk ends
 - the prefix-limit latch, its countdown and its one automatic restart
 - the late stop: a `Stop` that found no room and waits in line
-- strict and non-strict BFD, with their holds and retries
+- strict and non-strict BFD, with their holds and retries, a remote AdminDown, and a reload that changes strict mode
+- a session replaced outside a reload, as a config transaction or an API edit does it, with or without `admin_down`, or failing and leaving no neighbor
 - session crashes and the crash latch
 
 TLC checks the model. It does not run the Rust code. The recipe also checks that TLC takes every action. The table at the end was made by hand; nothing checks it, so it can go stale.
@@ -23,6 +24,7 @@ TLC checks the model. It does not run the Rust code. The recipe also checks that
 | `Enabled` | The manager holds the neighbor enabled exactly when the last accepted decision was to run it and no latch holds it. |
 | `Runs` | Once the queue, the notices and BFD's reports are settled, an enabled neighbor runs and would dial again by itself, unless BFD holds it and is not up. |
 | `Gated` | Once they are settled, a neighbor with strict BFD does not dial while its BFD session is not up. |
+| `Failed` | Once they are settled, a neighbor whose BFD session failed is stopped and held until BFD permits BGP or, without strict mode, an operator enables it. Without strict mode nothing else holds it: a hold also refuses inbound connections. |
 | `StaysStopped` | Once they are settled, a disabled neighbor is stopped. With `Enabled`, only an enable starts it again. |
 | `StopFirst` | No `Start` enters the queue while an earlier `Stop` waits for room. |
 | `Undone` | An undone reload leaves the neighbor as it was: present or not, enabled or not, with its settings, its latch and its countdown. |
@@ -49,8 +51,11 @@ All but `Restarts` are invariants. `Restarts` is a temporal property and relies 
 | `strict-bfd` | 1 command | strict | all except import |
 | `countdown-ends` (`Restarts`) | 1 command | none | in place |
 | `walk-import` | 1 command | none, non-strict | import only |
+| `bfd-replaced` | 1 command | non-strict and strict, which a reload can change | in place, or strict mode alone; replacements outside a reload |
 
-The `walk-import` run uses one slot and only the import kind to keep the held-exit checks short. The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 5.5 million states and also passes, in about half a minute by itself.
+The `walk-import` run uses one slot and only the import kind to keep the held-exit checks short. The real queue holds eight commands. A stop finds no room when the queue is full, whatever its size, and two slots are enough for another command to enter ahead of a waiting one. `strict-bfd` uses one slot to keep the recipe short; the same run with two slots has 5.8 million states and also passes, in about half a minute by itself.
+
+`bfd-replaced` latches at the first crash. With two crashes and reloads that replace the session it has 7.8 million states and passes too, in about half a minute by itself.
 
 Two crashes set the crash latch instead of three (one in `countdown-ends`), and a latched neighbor does not crash again. At most two notices wait at a time. There is no limit on the number of commands, reloads or breaches, or on trace length.
 
@@ -69,9 +74,7 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `disabled-has-no-countdown` (shipped): a breach during the reload leaves a countdown on a neighbor the undo disables again, in place or rebuilt | `OneAttempt` |
 | `undone-interval-kept`: only the undone reload had configured an interval, but its countdown stays | `OneAttempt` |
 | `no-restart-after-disable` (shipped): a breach reported after a disable arms a restart | `OneAttempt` |
-| `recheck-replaces-start` (shipped): an enable replaces a `Start` that BFD still owed the session, and the next BFD failure is not sent to the session | `Gated` |
 | `undo-keeps-bfd-retry`: a reload disables a neighbor whose session has yet to take a stop from BFD, and forgets that stop; the undo then takes back the reload's own | `Gated` |
-| `undo-keeps-recheck`: BFD failed and recovered before the session took either command; the undo of a reload records the session as stopped, and the next BFD failure is not sent to it | `Gated` |
 | `crash-latch-ends-countdown`: the countdown lifts a crash latch | `Enabled` |
 | `bfd-start-not-retried`: BFD's `Start` finds no room and is forgotten | `Runs` |
 | `undo-forgets-start`: an undone disable sends no `Start` although the session took the stop | `Runs` |
@@ -79,9 +82,28 @@ Each run removes one rule or edits the model, and must fail with the named prope
 | `hold-owned-exit`: a primary exit during an import rollback is handled at once instead of held | `ExitHeld` |
 | `return-held-exit`: the walk ends without returning the held exit | `ExitReturned` |
 | `return-held-once`: the walk returns the held exit twice | `ExitReturned` |
+| `replacement-keeps-bfd` (shipped): a replacement of the BGP session restarts BFD, which forgets its failure | `Failed` |
+| `failure-holds-replacement` (shipped): without strict mode, the new session starts although BFD has failed | `Failed` |
+| `failed-replacement-ends-bfd`: a replacement that leaves no neighbor leaves BFD running, and a neighbor added later starts under the old failure | `Failed` |
+| `undo-releases-start` (shipped): an undone reload cancels or withholds the `Start` that a full queue refused before it | `Failed` |
+| `permit-ends-failure` (shipped): BFD permits BGP while the queue is full, but the hold still counts as a failure. The permit ends, and BFD's next report cancels the `Start`. A second run replaces the session instead: the new one inherits the hold and never starts | `Failed` |
+| `start-ends-hold`: a replacement gets its `Start`, but a hold that only waited for a `Start` stays | `Failed` |
+| `enable-ends-hold` (shipped): an enable starts a session that BFD holds, but inbound connections stay refused | `Failed` |
+| `enable-overrides-failure`: without strict mode, an enable waits for BFD | `Failed` |
+| `enable-cancels-stop`: the stop that a full queue refused before the enable is still sent after it | `Runs` |
+| `waiting-start-is-recheck`: a hold that waits for room to send its `Start` says that the session is stopped, so the next BFD failure is not sent to it | `Failed`, `Gated` |
 | `original-attests-undo`: a replacement session attests the import undo | `ImportOriginal` |
 
-This model found `disabled-has-no-countdown`, `undone-interval-kept`, `recheck-replaces-start` and `undo-keeps-bfd-retry`. The second never restarted the neighbor, but the rejection announced a restart. `Gated` looks at strict BFD only, but the last two rules hold without it too. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `bfd.rs` for the third, `admin_down.rs` for both rules about an undo and BFD, and `rolled_back_limit.rs` for the undone limit.
+This model found `disabled-has-no-countdown`, `undone-interval-kept`, `undo-keeps-bfd-retry`, `permit-ends-failure`, `start-ends-hold` and `enable-cancels-stop`. The second never restarted the neighbor, but the rejection announced a restart. `Gated` looks at strict BFD only, but `undo-keeps-bfd-retry` holds without it too. Under `src/peer_manager/tests`, `disable_timeout.rs` has unit tests for the first two, the late stop and the lost restart, `admin_down.rs` for `undo-keeps-bfd-retry`, `rolled_back_limit.rs` for the undone limit, and `bfd.rs` and `bfd_walk.rs` for the rules below.
+
+## Without strict BFD
+
+With strict BFD every session starts held, and BFD's next report settles it. Without it the manager starts a session at once, so it must know why a neighbor is held. One rule covers this: **without strict mode, only a BFD failure that neither a permit nor an operator's enable has followed holds a neighbor. Any other hold only waits for a `Start`.**
+
+- A replacement and an undo keep a neighbor held after such a failure. Any other `Start` that the manager sends itself ends the hold, along with the BFD command that a full queue refused.
+- A permit ends the failure even if the queue has no room for the `Start` yet. The hold is then a recheck, not an initial one: the queue can have refused the stop as well, so the session can still be up and the next failure must reach it.
+- An operator's enable overrides the failure in both directions, until BFD fails again. With strict BFD the neighbor stays held until BFD permits BGP.
+- The undo of a reload puts back only a failure. For any other hold it sends the `Start`, as a commit does.
 
 ## Action map
 
@@ -97,11 +119,15 @@ This model found `disabled-has-no-countdown`, `undone-interval-kept`, `recheck-r
 | `Enable`, `StartEnabled` | `enable_peer`, `start_enabled_peer` |
 | `DisableByOperator`, `Disable` | `disable_peer`, `disable_peer_inner` |
 | `Delete`, `Detach` | `delete_peer`, `detach_prepared`, `delete_detached_peers`, `settle_peer_delete` |
-| `ReAdd`, `Add` | `add_peer_impl`, `add_peer_with_scope_admission` |
+| `Admit` | `bfd_start_admitted` |
+| `ReAdd`, `Add` | `add_peer_impl`, `add_peer_with_scope_admission`; `bfd_failure_holds_replacement` |
+| `Rebuild`, `Replace` | `reconfigure_peer_classified`, `restore_reconfigured_peer`; `settle_peer_delete` leaves BFD alone |
 | `Timer` | `handle_due_max_prefix_restarts`, `restart_max_prefix_peers` |
 | `BfdUp`, `BfdDown`, `BfdFail`, `BfdRevoke` | `BfdStateChange`, `is_genuine_down` in `src/bfd_runtime.rs` |
+| `BfdReport` | `republish_bfd_desired`, for any neighbor |
+| `BfdLossInReload` | `serve_bfd_events`, `bfd_down_served_in_generation` |
 | `SetBfd`, `Mark` | `set_bfd_peer_disabled`; `mark_bfd_withheld`, `recheck_bfd_permission` |
-| `BfdNotice`, `Release`, `HoldBgp`, `Send` | `handle_bfd_state_change`, `release_bgp_bfd_hold`, `hold_bgp_for_bfd`, `enqueue_bfd_command` |
+| `BfdNotice`, `Handle`, `Release`, `HoldBgp`, `Send` | `handle_bfd_state_change`, `release_bgp_bfd_hold`, `hold_bgp_for_bfd`, `enqueue_bfd_command` |
 | `BfdRetry` | `retry_bfd_commands_of` |
 | `Begin` | `apply_reload_generation`, `enabled_before_change`, `capture_limit_rollback`, `prepare_bfd_reload` |
 | `ApplyLimit`, `UndoLimit` | `UpdateRuntimeConfig`, or the limits paired with an import policy install |
@@ -111,7 +137,7 @@ This model found `disabled-has-no-countdown`, `undone-interval-kept`, `recheck-r
 | `ApplyReplace`, `UndoReplace` | `reconfigure_peer_classified`, `replace_max_prefix_restart`, `restore_peer_reshape_priors` |
 | `ApplyRemove`, `UndoRemove` | steps 4 and the re-add in `unwind_reload_generation`; `install_deleted_incidents` |
 | `ApplyAdd`, `UndoAdd` | step 6 of `apply_resolved_generation`, and `unwind_reload_generation` |
-| `Commit`, `Abort` | `commit_bfd_reload_with_ack`, `abort_bfd_reload` in `bfd.rs` |
+| `Commit`, `Abort` | `commit_bfd_reload_with_ack`, `abort_bfd_reload`, `releasable_holds` in `bfd.rs` |
 | `HoldExit` | the primary-exit hold in `handle_session_task_exit` in `notifications.rs`; `rolling_back_import_of`, `hold_for_owned_walk` in `mod.rs` |
 | `Settle` | `finish_limit_rollback`; `end_owned_walk` in `mod.rs` returns a held task exit |
 
@@ -124,7 +150,7 @@ Session paths are relative to `crates/transport/src`. The BFD functions the mana
 - Failures that fence the daemon, such as an undo whose `Start` finds no room. The daemon exits, so the trace ends there. Whether every such failure is reported as one is not checked.
 - Routes and policy contents. An import change is one bit with no routes behind it. A breach can happen whenever the session is up. A neighbor stopped because an import policy that was undone let in more routes counts as a genuine prefix-limit stop: rustbgpd names it in the rejection and does not restart it.
 - Other neighbors. A reload that changes only others can still fail and be undone.
-- Edits to a neighbor's BFD settings and the BFD scope of link-local neighbors.
+- Edits to a neighbor's BFD settings other than strict mode, and the BFD scope of link-local neighbors.
 - Links. A link that goes down stops a neighbor that is enabled and has `fast_external_failover` on. A reload can disable the neighbor or turn that setting off, and is then undone: a link lost in between was not acted on. So the undo asks the session it kept to check its link. `a_link_down_during_an_undone_reload_ends_the_session` in `disable_timeout.rs` tests both.
 - Dynamic and interface-only neighbors, inbound connections and collisions, dampening, and graceful restart.
 - Peer-group edits and config transactions. The latter have a [separate check](#config-transactions) because an operator can enable or disable the neighbor while a transaction awaits confirmation.

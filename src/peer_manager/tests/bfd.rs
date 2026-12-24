@@ -1944,14 +1944,27 @@ async fn bfd_reload_ack_applies_queued_genuine_down_before_returning() {
     actor.await.unwrap();
 }
 
+// Exercise the permit transition too: a Start that has hit a full queue
+// is no longer an initial strict hold.
+async fn defer_permitted_start(mgr: &mut PeerManager, peer: IpAddr) {
+    mgr.mark_bfd_withheld(peer);
+    let commands = mgr.peers[&key(peer)].handle().commands_sender();
+    let slots = commands
+        .reserve_many(commands.max_capacity())
+        .await
+        .unwrap();
+    mgr.handle_bfd_state_change(up_ack(peer)).await;
+    assert!(mgr.bfd_retry_deadline().is_some());
+    drop(slots);
+}
+
 #[tokio::test]
 async fn bfd_retry_cancels_on_opposite_state_admin_and_replacement() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     for cancellation in ["down", "disable", "replacement", "bfd replacement"] {
         let counters = Arc::new(BfdCouplingCounters::default());
         let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
-        mgr.mark_bfd_withheld(peer);
-        mgr.schedule_bfd_retry(peer, BfdIntent::Start);
+        defer_permitted_start(&mut mgr, peer).await;
         match cancellation {
             "down" => mgr.handle_bfd_state_change(down(peer)).await,
             "disable" => mgr.set_bfd_peer_disabled(peer, true),
@@ -2013,7 +2026,7 @@ async fn bfd_retry_round_robin_reaches_peer_after_full_first_batch() {
                 .configured
                 .insert(peer, bfd_params(peer, true));
         }
-        mgr.mark_bfd_withheld(peer);
+        mgr.recheck_bfd_permission(peer);
         mgr.schedule_bfd_retry(peer, BfdIntent::Start);
     }
     let healthy = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 33));
@@ -2025,7 +2038,7 @@ async fn bfd_retry_round_robin_reaches_peer_after_full_first_batch() {
         false,
     );
     // A detached member still needs its previously failed Start retried.
-    mgr.mark_bfd_withheld(healthy);
+    mgr.recheck_bfd_permission(healthy);
     mgr.schedule_bfd_retry(healthy, BfdIntent::Start);
     mgr.retry_bfd_commands(None);
     assert!(
@@ -2099,8 +2112,7 @@ async fn bfd_retry_defers_to_queued_opposite_state() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
-    mgr.mark_bfd_withheld(peer);
-    mgr.schedule_bfd_retry(peer, BfdIntent::Start);
+    defer_permitted_start(&mut mgr, peer).await;
     let (changes, mut events) = crate::bfd_runtime::state_change_channel();
     changes.send(down(peer));
     mgr.retry_bfd_commands(Some(&events));
@@ -2110,6 +2122,7 @@ async fn bfd_retry_defers_to_queued_opposite_state() {
     mgr.handle_bfd_state_change(events.recv().await.unwrap())
         .await;
     mgr.retry_bfd_commands(Some(&events));
+    wait_counter(&counters.bfd_down, 1).await;
     assert!(mgr.bfd_retry_deadline().is_none());
     assert_eq!(counters.start.load(Ordering::SeqCst), 0);
 }
@@ -2732,6 +2745,11 @@ impl PeerManager {
         assert!(commands.try_recv().is_err(), "retired Up issued Start");
         assert!(mgr.bfd_withholding(&peer));
         assert_eq!(mgr.serve_bfd_events(1).await, 1);
+        // The first Start got through. Retirement must stop that session
+        // even though the second Start never found room. Leave the queue
+        // empty so a stale ack cannot hide a Start behind the stop.
+        let retired = commands.try_recv().unwrap();
+        assert!(matches!(retired, PeerCommand::BfdDown), "{retired:?}");
         // A level ack from before retirement must also be harmless after
         // AdminDown is consumed but before the replacement is acknowledged.
         mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
@@ -2740,6 +2758,7 @@ impl PeerManager {
         })
         .await;
         assert!(commands.try_recv().is_err(), "retired ack issued Start");
+        assert!(mgr.bfd_retry_deadline().is_none());
         assert!(mgr.bfd_withholding(&peer));
     }
 
@@ -3884,6 +3903,101 @@ async fn bfd_failed_disable_still_drains_and_requires_a_fresh_strict_up() {
             assert!(matches!(rx.try_recv(), Ok(PeerCommand::Start)));
             assert!(!mgr.bfd_withholding(&peer));
         }
+    }
+}
+
+#[tokio::test]
+async fn bfd_release_on_operator_enable_applies_to_both_directions_until_next_failure() {
+    for strict in [true, false] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let peer = remote.ip();
+        let mut mgr = test_peer_manager().with_bfd_coupling(
+            watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default()).0,
+            crate::bfd_runtime::state_change_channel().1,
+            HashMap::from([(peer, bfd_params(peer, strict))]),
+        );
+        let _rib = super::events::spawn_real_primary(&mut mgr, remote);
+        mgr.handle_bfd_state_change(down(peer)).await;
+        mgr.enable_peer(key(peer)).await.unwrap();
+        mgr.handle_bfd_state_change(down_ack(peer)).await;
+        let state = mgr.peers[&key(peer)]
+            .handle()
+            .query_state_timeout(PEER_QUERY_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(state.fsm_state == SessionState::Idle, strict);
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer), None, None).await;
+        if strict {
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        } else {
+            assert!(matches!(
+                super::collision::read_bgp_message(&mut client, &mut BytesMut::new()).await,
+                Message::Open(_)
+            ));
+        }
+        mgr.handle_bfd_state_change(up(peer)).await;
+        mgr.handle_bfd_state_change(down(peer)).await;
+        super::events::session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer), None, None).await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bfd_release_on_operator_enable_supersedes_a_waiting_stop_only_on_success() {
+    let peer = "10.0.0.2".parse().unwrap();
+    let (tx, mut queue) = mpsc::channel(1);
+    tx.try_send(PeerCommand::PurgeReset).unwrap();
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _) = coupled_mgr(peer, false, handle);
+    mgr.handle_bfd_state_change(down(peer)).await;
+    assert!(mgr.enable_peer(key(peer)).await.is_err());
+    assert!(mgr.bfd_withholding(&peer));
+    assert!(mgr.bfd_retry_deadline().is_some());
+    assert!(matches!(queue.try_recv(), Ok(PeerCommand::PurgeReset)));
+    mgr.enable_peer(key(peer)).await.unwrap();
+    assert!(matches!(queue.try_recv(), Ok(PeerCommand::Start)));
+    mgr.retry_due_bfd_commands();
+    assert!(queue.try_recv().is_err(), "stale BfdDown after enable");
+    assert!(!mgr.bfd_withholding(&peer));
+}
+
+/// A full queue can refuse both the first stop and the following Start.
+/// The session may still be up when a second failure arrives.
+#[tokio::test(start_paused = true)]
+async fn bfd_release_waiting_for_room_does_not_hide_a_new_failure() {
+    let peer = "10.0.0.2".parse().unwrap();
+    let (tx, mut queue) = mpsc::channel(1);
+    tx.try_send(PeerCommand::PurgeReset).unwrap();
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _) = coupled_mgr(peer, false, handle);
+    for change in [down(peer), up(peer), down(peer)] {
+        mgr.handle_bfd_state_change(change).await;
+    }
+    assert!(matches!(queue.try_recv(), Ok(PeerCommand::PurgeReset)));
+    mgr.retry_due_bfd_commands();
+    assert!(matches!(queue.try_recv(), Ok(PeerCommand::BfdDown)));
+    assert!(mgr.bfd_withholding(&peer));
+}
+
+#[tokio::test]
+async fn bfd_failure_holds_only_a_replacement_using_the_same_session() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _view) = coupled_mgr(peer, false, fake_bfd_peer_handle(counters));
+    mgr.current_config = bfd_reload_profile_config("fast", false, false);
+    mgr.handle_bfd_state_change(down(peer)).await;
+    let mut removed = mgr.current_config.clone();
+    removed.neighbors[0].bfd = None;
+    for candidate in [removed, bfd_reload_profile_config("slow", false, false)] {
+        let _prepared = mgr.prepare_bfd_reload(&candidate).unwrap();
+        assert!(!mgr.bfd_failure_holds_replacement(&key(peer)));
+        mgr.restore_bfd_reload_lookup();
+        assert!(mgr.bfd_failure_holds_replacement(&key(peer)));
+        mgr.abort_bfd_reload();
     }
 }
 
