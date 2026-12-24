@@ -1,24 +1,25 @@
-reviewed: 189d964af36b081eef1ffe7f58b20687a7874d06
-crates/rib/src/manager/parked_primaries.rs classify
-crates/rib/src/manager/parked_primaries.rs Ahead::could_pass
-crates/rib/src/manager/parked_primaries.rs Ahead::passes
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::admitted
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::take_candidate
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::put_classified
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::small_head
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::decide_tail
-crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::read_ahead
-crates/rib/src/manager/mod.rs RibManager::take_overtake
-crates/rib/src/manager/mod.rs RibManager::admit_fifo
-crates/rib/src/manager/source_departure.rs SourceDeparture::independent_routes
-crates/rib/src/manager/graceful_restart.rs RetentionPages::source_left
-crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies
-crates/rib/src/manager/route_refresh.rs RibManager::take_refresh_cohort
-crates/rib/src/manager/first_group_order.rs RibManager::primary_intake_for
-crates/rib/src/manager/first_group_order.rs RibManager::intake_for
-crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake
-crates/rib/src/manager/first_group_order.rs RibManager::marker_passes_retained_end
-crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of
-crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer
-crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies
-crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent
+reviewed: 1e2c39116df6a8ca
+crates/rib/src/manager/parked_primaries.rs classify 3ca0ff863e2afeb8
+crates/rib/src/manager/parked_primaries.rs Ahead::could_pass f73e3e62d014ceeb
+crates/rib/src/manager/parked_primaries.rs Ahead::passes 82bbdbd1261a7ca3
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::admitted d75e3df67205d623
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::take_candidate 6561fcb088ce8b8e
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::put_classified faae6b6b42aefb84
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::small_head 6459769c16b35522
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::decide_tail fc8185d1cd8b1669
+crates/rib/src/manager/parked_primaries.rs ParkedPrimaries::read_ahead 27ac47667c777610
+crates/rib/src/manager/mod.rs RibManager::take_overtake 80ec52b240c43f47
+crates/rib/src/manager/mod.rs RibManager::admit_fifo 76855cd0d29ce9a9
+crates/rib/src/manager/source_departure.rs SourceDeparture::independent_routes 8e643fb85055109c
+crates/rib/src/manager/graceful_restart.rs RetentionPages::source_left 5bf99eb22e769052
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies a1c3d11ab7331273
+crates/rib/src/manager/route_refresh.rs RibManager::take_refresh_cohort 47082820ea52afb2
+crates/rib/src/manager/first_group_order.rs RibManager::primary_intake_for b5dc1f1f656e3cf3
+crates/rib/src/manager/first_group_order.rs RibManager::intake_for c93df2f5f37bdd45
+crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
+crates/rib/src/manager/first_group_order.rs RibManager::marker_passes_retained_end a0ae5e2142a200eb
+crates/rib/src/manager/first_group_order.rs RibManager::holds_earlier_input_of 1e478cb7fe5267aa
+crates/rib/src/manager/first_group_order.rs RibManager::first_group_writer_affects_peer ffe28a0cc417c8fa
+crates/rib/src/manager/first_group_order.rs RibManager::parked_head_applies 474a4ecd8898088b
+crates/rib/src/manager/first_group_order.rs RibManager::take_first_group_deferred_intent 4d039a98a2d6711b
+crates/rib/src/best_path.rs stale_tier 0f3e9c19e181268f

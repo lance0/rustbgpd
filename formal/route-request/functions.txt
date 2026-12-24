@@ -1,17 +1,17 @@
-reviewed: 189d964af36b081eef1ffe7f58b20687a7874d06
-crates/rib/src/manager/mod.rs RibManager::set_rt_membership
-crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete
-crates/rib/src/manager/mod.rs RibManager::expire_eor_holds
-crates/rib/src/manager/mod.rs RibManager::release_orf_eor_hold
-crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies
-crates/rib/src/manager/eor_hold.rs RibManager::rt_membership_completed_while_deferred
-crates/rib/src/manager/eor_hold.rs RibManager::publish_rebuilt_rt_memberships
-crates/rib/src/manager/eor_hold.rs RibManager::settle_eor_as
-crates/rib/src/manager/update_groups.rs RibManager::handle_peer_family_sendable
-crates/rib/src/manager/update_groups.rs RibManager::apply_rtc_membership_delta_to_grouped_member
-crates/rib/src/manager/distribution/mod.rs RibManager::handle_peer_orf_update
-crates/rib/src/manager/route_refresh.rs RibManager::lift_orf_gate
-crates/rib/src/manager/route_refresh.rs RibManager::resume_registration_unicast_refresh
-crates/rib/src/manager/route_refresh.rs RibManager::defer_refresh_answer
-crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_marker_peer
-crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_refresh
+reviewed: 3c55d72da8ad1707
+crates/rib/src/manager/mod.rs RibManager::set_rt_membership a61a19c23905847e
+crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete fb490f6548987d21
+crates/rib/src/manager/mod.rs RibManager::expire_eor_holds 6fe89bb1489adeee
+crates/rib/src/manager/mod.rs RibManager::release_orf_eor_hold 230c728af3d60023
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies a1c3d11ab7331273
+crates/rib/src/manager/eor_hold.rs RibManager::rt_membership_completed_while_deferred 9cb52944a2127def
+crates/rib/src/manager/eor_hold.rs RibManager::publish_rebuilt_rt_memberships e480fdf7f08b84b6
+crates/rib/src/manager/eor_hold.rs RibManager::settle_eor_as 5c8df33e2b84be43
+crates/rib/src/manager/update_groups.rs RibManager::handle_peer_family_sendable abde9622efbc97df
+crates/rib/src/manager/update_groups.rs RibManager::apply_rtc_membership_delta_to_grouped_member 00515374ab9ba85c
+crates/rib/src/manager/distribution/mod.rs RibManager::handle_peer_orf_update 0c837f586819823a
+crates/rib/src/manager/route_refresh.rs RibManager::lift_orf_gate 7a793562003925fd
+crates/rib/src/manager/route_refresh.rs RibManager::resume_registration_unicast_refresh 2bd6919afd5ef7a8
+crates/rib/src/manager/route_refresh.rs RibManager::defer_refresh_answer 26f7fc2b1c0dce35
+crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_marker_peer 84f11536a81bdbec
+crates/rib/src/manager/selection_deferral.rs RibManager::finish_selection_refresh 04efa7a1d7be49f6

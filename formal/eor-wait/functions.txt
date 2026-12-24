@@ -1,32 +1,32 @@
-reviewed: 189d964af36b081eef1ffe7f58b20687a7874d06
-src/main.rs eor_grace_config
-crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait
-crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources
-crates/rib/src/manager/eor_sources.rs RibManager::eor_sources_held
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_up
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced
-crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted
-crates/rib/src/manager/eor_sources.rs RibManager::expire_eor_sources
-crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies
-crates/rib/src/manager/eor_hold.rs RibManager::flowspec_validation_unicast_family
-crates/rib/src/manager/eor_hold.rs RibManager::eor_free_for
-crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_pending_for
-crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_window_open
-crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_eor_held
-crates/rib/src/manager/flowspec_validation.rs RibManager::release_settled_flowspec_validation_eor
-crates/rib/src/manager/mod.rs RibManager::expire_eor_holds
-crates/rib/src/manager/selection_deferral/unicast_release.rs RibManager::begin_release_markers
-crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_covers
-crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_held
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::evaluate_family
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::session_down
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::peer_deleted
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::end_of_rib
-crates/rib/src/manager/selection_deferral.rs SelectionDeferral::expire
-crates/rib/src/manager/route_refresh.rs RibManager::refresh_rides_resync
-crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_family_may_hold
-crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned
-crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row
-crates/rib/src/manager/peer_lifecycle.rs RibManager::flush_ready_helper_stale_exempt
+reviewed: 35690843db8a62f9
+src/main.rs eor_grace_config 287cb5ce02f7f03d
+crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait 08dc877b1257db8b
+crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources 809ecd709478c870
+crates/rib/src/manager/eor_sources.rs RibManager::eor_sources_held d74d04c6eabf0320
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_up 7b57b52614989651
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down f10ac38a1c27452e
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced 26d92cc6cd51e423
+crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted d7dcea152962e0fe
+crates/rib/src/manager/eor_sources.rs RibManager::expire_eor_sources 47208030c7f6545a
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies a1c3d11ab7331273
+crates/rib/src/manager/eor_hold.rs RibManager::flowspec_validation_unicast_family 044cdc77f9e721cd
+crates/rib/src/manager/eor_hold.rs RibManager::eor_free_for 05b43d006b41d798
+crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_pending_for dcdb77993df2721a
+crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_window_open be942ec370ecb938
+crates/rib/src/manager/flowspec_validation.rs RibManager::flowspec_validation_eor_held 5cd26dda7d807584
+crates/rib/src/manager/flowspec_validation.rs RibManager::release_settled_flowspec_validation_eor cf72f046f43847e3
+crates/rib/src/manager/mod.rs RibManager::expire_eor_holds 6fe89bb1489adeee
+crates/rib/src/manager/selection_deferral/unicast_release.rs RibManager::begin_release_markers 9f3fc6bcaa7758e9
+crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_covers 01160b49b351ed9a
+crates/rib/src/manager/eor_grace.rs RibManager::eor_grace_held e3c4db02ba313694
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::evaluate_family 5b5a4f15d03a2911
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session 7332afe96f79ad03
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::session_down c0e2c34f2d8f7388
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::peer_deleted 68d476ef8069b95e
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::end_of_rib 76c92c85726116b4
+crates/rib/src/manager/selection_deferral.rs SelectionDeferral::expire 8d34b52ca64fb94e
+crates/rib/src/manager/route_refresh.rs RibManager::refresh_rides_resync 5a296300e325ec1b
+crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_family_may_hold 55384e6f722bd32c
+crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned c8e25fd5585a0361
+crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row ab035f05e08532fc
+crates/rib/src/manager/peer_lifecycle.rs RibManager::flush_ready_helper_stale_exempt 1c6049437b9c204c
