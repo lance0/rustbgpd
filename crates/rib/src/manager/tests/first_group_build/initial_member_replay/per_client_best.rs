@@ -72,6 +72,17 @@ fn strip_chain() -> PolicyChain {
     }])
 }
 
+/// As [`strip_chain`], but it denies every route at preference 250 or above,
+/// so a member that takes the best permitted path gets its second choice.
+fn denying_chain() -> PolicyChain {
+    let mut terms = strip_chain().policies;
+    let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    deny.prefix = None;
+    deny.match_local_pref_ge = Some(250);
+    terms[0].policy.entries.insert(0, deny);
+    PolicyChain::from_named(terms)
+}
+
 fn asn(n: u8) -> u32 {
     64_600 + u32::from(n)
 }
@@ -121,7 +132,13 @@ fn join_pcb(
     *peer_asn = asn(n);
     *per_client_best = shape.pcb;
     *sendable_families = vec![FAMILY];
-    *export_policy = shape.policy.then(strip_chain);
+    *export_policy = shape.policy.then(|| {
+        if shape.pcb {
+            denying_chain()
+        } else {
+            strip_chain()
+        }
+    });
     manager.handle_update(up);
     rx
 }
@@ -1385,6 +1402,74 @@ fn grouped_resync_reconcile_matches_the_synchronous_resync() {
             );
             assert_eq!(reference_builds, 1, "{shape:?} seed={seed}");
         }
+    }
+}
+
+// A reload that removes a client's export policy reaches its session first:
+// the session reports it to the RIB before the command that moves the client
+// arrives. A resync or route refresh between the two still sends the table of
+// the client's current group, whose policy denies routes, and counts them.
+#[test]
+fn a_resync_counts_the_denials_of_the_group_the_client_is_still_in() {
+    let run = |rs: bool, reported: bool, refresh: bool| {
+        let mut run = Run::start(
+            false,
+            Shape {
+                rs,
+                policy: true,
+                ..PCB
+            },
+        );
+        settle(&mut run.manager);
+        run.read();
+        run.manager.initial_member_replays.min_routes = Some(1);
+        let peer = receiver(1);
+        if reported {
+            run.manager
+                .handle_update(RibUpdate::SetPeerSessionExportPolicy {
+                    peer,
+                    session_id: run.manager.outbound_session_ids[&peer],
+                    export_policy: None,
+                });
+        }
+        let before = run.manager.export_policy_counters[&peer].snapshot();
+        if refresh {
+            let (reply, mut accepted) = oneshot::channel();
+            run.manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                peer,
+                reply,
+                done: None,
+            });
+            accepted.try_recv().unwrap().unwrap();
+        } else {
+            assert!(run.manager.mark_outbound_dirty(peer));
+        }
+        run.manager.resync_dirty_peers_bounded();
+        for _ in 0..1_000 {
+            if !run.replaying() && !run.manager.dirty_peers.contains(&peer) {
+                break;
+            }
+            run.turn();
+            run.manager.resync_dirty_peers_bounded();
+        }
+        assert!(!run.replaying() && !run.manager.dirty_peers.contains(&peer));
+        run.read();
+        let after = run.manager.export_policy_counters[&peer].snapshot();
+        let rejected = crate::manager::tests::retained_policy_rejection_keys(&run.manager, peer);
+        (
+            run.table,
+            rejected,
+            after.export_policy_routes_permitted - before.export_policy_routes_permitted,
+            after.export_policy_routes_denied - before.export_policy_routes_denied,
+        )
+    };
+    for (rs, refresh) in [(false, false), (false, true), (true, false), (true, true)] {
+        let reference = run(rs, false, refresh);
+        assert!(reference.2 > 0 && reference.3 > 0, "rs={rs}: {reference:?}");
+        assert!(
+            run(rs, true, refresh) == reference,
+            "rs={rs} refresh={refresh}: table, rejected routes or counters"
+        );
     }
 }
 

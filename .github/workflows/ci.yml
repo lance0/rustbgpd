@@ -571,8 +571,10 @@ jobs:
           cargo build --locked -p rustbgpctl --bin rbgp
           cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter
           cargo build --locked -p rs-config-render --bin rs-config-render
+      # A test's name picks its shard, so a new test does not move the others
+      # and the two shards stay about equally long.
       - name: Run this shard's test partition
-        run: cargo nextest run --locked --workspace --profile ci --partition count:${{ matrix.shard }}/2
+        run: cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/2
       # The harness=false allocation binary cannot be listed by nextest; the
       # ci profile's default filter excludes it and it runs under cargo test.
       # The rustdoc builds cost the most and go to the shard that finishes

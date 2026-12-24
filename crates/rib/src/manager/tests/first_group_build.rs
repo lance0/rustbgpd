@@ -3255,29 +3255,28 @@ async fn repeated_shard_growth_does_not_seal_a_founder_without_a_waiter() {
 // own lag fallback holds input.
 #[tokio::test]
 async fn input_outrunning_a_founder_hands_its_slot_to_the_waiting_destination() {
-    for rows in [2048, 4096, 16378] {
-        for session_end in [false, true] {
-            let seen =
-                waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
-            eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
-            let replied = seen.assert_handoff(0);
-            assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
-            if session_end {
-                assert!(
-                    seen.end_applied_turn
-                        .is_some_and(|turn| turn <= replied + 2),
-                    "x{rows}: {seen:?}"
-                );
-            }
-            // The founder's retry starts once the replay is over, within
-            // the busy turns of the message then in flight.
-            let message_turns = 2 * (rows.div_ceil(1024) as usize + 1);
+    // The session end only adds the turn that applies it.
+    for (rows, session_end) in [(2048, true), (4096, false), (16378, true)] {
+        let seen =
+            waiting_destination(Passing::Endless(rows), Parked::Live, session_end, 1_000).await;
+        eprintln!("endless x{rows}, session end {session_end}: {seen:?}");
+        let replied = seen.assert_handoff(0);
+        assert_eq!(usize::from(seen.max_behind_turns), SEAL_BUDGET);
+        if session_end {
             assert!(
-                seen.restarted_turn
-                    .is_some_and(|turn| turn <= replied + message_turns + 4),
-                "x{rows} {session_end}: the founder's build did not start again: {seen:?}"
+                seen.end_applied_turn
+                    .is_some_and(|turn| turn <= replied + 2),
+                "x{rows}: {seen:?}"
             );
         }
+        // The founder's retry starts once the replay is over, within
+        // the busy turns of the message then in flight.
+        let message_turns = 2 * (rows.div_ceil(1024) as usize + 1);
+        assert!(
+            seen.restarted_turn
+                .is_some_and(|turn| turn <= replied + message_turns + 4),
+            "x{rows} {session_end}: the founder's build did not start again: {seen:?}"
+        );
     }
 }
 

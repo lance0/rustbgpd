@@ -14,6 +14,8 @@ const OLD: u32 = 0xFC00_0001;
 const NEW: u32 = 0xFC00_0011;
 /// Members whose ASNs the control communities name; present at both sizes.
 const NAMED: usize = 8;
+/// Enough distinct attribute sets that a map keyed by them splits into shards.
+const DISTINCT_ROWS: usize = crate::fast_hash::SHARD_SPLIT_AT + 1024;
 
 /// Which changed rows carry a control community.
 #[derive(Clone, Copy, Debug)]
@@ -448,11 +450,11 @@ fn rs_control_reload_tagged_rows_ride_the_clean_transition() {
     }
 }
 
-/// Every row its own control set: 32,768 rule classes, each verdict taken
+/// Every row its own control set: `DISTINCT_ROWS` rule classes, each verdict taken
 /// once for the RS ASN, still flat in members.
 #[test]
 fn rs_control_reload_distinct_control_sets_stay_flat() {
-    const ROWS: usize = 32_768;
+    const ROWS: usize = DISTINCT_ROWS;
     let small = rs_control_reload(SMALL, ROWS, Tags::Distinct);
     let large = rs_control_reload(LARGE, ROWS, Tags::Distinct);
     eprintln!("distinct K={SMALL}: {}", summary(&small));
@@ -496,14 +498,14 @@ fn rs_control_reload_counts_match_the_authoritative_apply() {
 }
 
 /// The verdict pass over every rule class is paged like the inventory walk:
-/// with 32,768 distinct control sets, each phase between staging and commit
+/// with `DISTINCT_ROWS` distinct control sets, each phase between staging and commit
 /// keeps its longest turn within 1.2x the untagged clean path's, and the variant
 /// phase within 1.2x the untagged inventory turn it follows. Staging retires its
 /// export memo, one entry per distinct attribute set, in one turn; that cost
 /// is the same with or without rule classes and is not bounded here.
 #[test]
 fn rs_control_reload_pages_the_rule_verdicts() {
-    const ROWS: usize = 32_768;
+    const ROWS: usize = DISTINCT_ROWS;
     let untagged = paged_reload(SMALL, ROWS, Tags::None);
     let distinct = paged_reload(SMALL, ROWS, Tags::Distinct);
     eprintln!(
