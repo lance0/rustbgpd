@@ -194,14 +194,23 @@ impl LaunchIdentity {
             recorded_target.clone(),
             &target.directory.file,
         )?;
+        let sources_changed = |error: String| {
+            let config = if undo_file.is_some() {
+                "the policy or dataset files of the config that an interrupted undo wrote"
+            } else {
+                "journaled prior sources"
+            };
+            invalid(format!("{config} are unavailable or changed: {error}"))
+        };
         let accepted =
             AcceptedConfigSnapshot::load_restored(raw_toml, &recorded_target, source_target)
-                .map_err(|error| {
-                    invalid(format!(
-                        "journaled prior sources are unavailable or changed: {error}"
-                    ))
-                })?;
-        if undo_file.is_none() {
+                .map_err(sources_changed)?;
+        if undo_file.is_some() {
+            // The digest covers the document. The transaction could not change
+            // the policy files or datasets, so the prior's manifest holds.
+            config_history::verify_retained_sources(&accepted, &metadata_wire.manifest)
+                .map_err(sources_changed)?;
+        } else {
             verify_snapshot(&accepted, raw_toml, &metadata_wire)?;
         }
 
@@ -2684,6 +2693,75 @@ log_format = "json"
                 assert!(revert.notice.backup_suffix.is_none(), "{case}");
             }
         }
+    }
+
+    /// The digest of the config that an undo wrote does not cover its policy
+    /// files and datasets, so boot checks them against the journal. A token
+    /// file that only the prior names does not matter.
+    #[test]
+    fn boot_refuses_changed_policy_sources_of_the_config_that_an_undo_wrote() {
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+
+        let mut fixture = fixture();
+        let dir = fixture.config.parent().unwrap().to_path_buf();
+        let [rpol, dataset, token] =
+            ["members.rpol", "customers.list", "token"].map(|name| dir.join(name));
+        let policy = "dataset asn-set customers\npolicy members {\n  \
+            term known { if route.origin-as in customers { accept } }\n}\n";
+        fs::write(&rpol, policy).unwrap();
+        fs::write(&dataset, "64601\n").unwrap();
+        fs::write(&token, "0123456789abcdef0123456789abcdef\n").unwrap();
+        fs::set_permissions(&token, fs::Permissions::from_mode(0o600)).unwrap();
+        let undo = format!(
+            "{}\n[policy]\nrpol_files = [{rpol:?}]\n[policy.datasets.customers]\npath = {dataset:?}\n",
+            config_toml(64_512, &fixture.state)
+        );
+        let prior = format!(
+            "{undo}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:0\"\n\
+             token_file = {token:?}\nprincipal = \"rustbgpd://operator/test-only\"\n"
+        );
+        fs::write(&fixture.config, prior).unwrap();
+        fixture.prior = Arc::new(AcceptedConfigSnapshot::load(&fixture.config, None).unwrap());
+        fixture
+            .launch
+            .publish(&fixture.state, "undone", 9, &fixture.prior)
+            .unwrap()
+            .record_undo_document(&undo)
+            .unwrap();
+        fs::write(&fixture.config, &undo).unwrap();
+        fs::remove_file(&token).unwrap();
+
+        let paths = [
+            &fixture.config,
+            &fixture.launch.locator_path(),
+            &fixture.raw,
+            &fixture.metadata,
+        ];
+        let state =
+            || paths.map(|path| (fs::metadata(path).unwrap().ino(), fs::read(path).unwrap()));
+        let before = state();
+        for (path, original, changed) in [
+            (&rpol, policy, Some(policy.replace("accept", "reject"))),
+            (&rpol, policy, None),
+            (&dataset, "64601\n", Some("64602\n".to_string())),
+            (&dataset, "64601\n", None),
+        ] {
+            let case = format!("{}: {changed:?}", path.display());
+            match changed {
+                Some(changed) => fs::write(path, changed).unwrap(),
+                None => fs::remove_file(path).unwrap(),
+            }
+            let error = fixture.launch.boot_revert_check().err().expect(&case);
+            assert!(error.contains("interrupted undo wrote"), "{case}: {error}");
+            assert_eq!(state(), before, "{case}");
+            assert!(unconfirmed_backups(&fixture.config).is_empty(), "{case}");
+            fs::write(path, original).unwrap();
+        }
+
+        let revert = fixture.launch.boot_revert_check().unwrap().unwrap();
+        assert!(revert.notice.backup_suffix.is_none());
+        assert_eq!(fs::read_to_string(&fixture.config).unwrap(), undo);
+        assert!(!fixture.launch.locator_path().exists());
     }
 
     #[test]
