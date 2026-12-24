@@ -1330,8 +1330,9 @@ fn setting(name: &str, default: u64) -> u64 {
 }
 
 /// Histories that kept a stale route when the release of one family deleted
-/// the record of a client whose other family was still going out in pages.
-const LITTLE_ROOM: [u64; 7] = [21, 322, 795, 871, 1024, 1191, 1235];
+/// the record of a client whose other family was still going out in pages, and
+/// one (25) that finds a withdrawal sweep that stops after its first page.
+const LITTLE_ROOM: [u64; 8] = [21, 25, 322, 795, 871, 1024, 1191, 1235];
 
 /// Histories that found a planted defect no early history finds: a policy move
 /// that holds no rows back (64), or moves a client without a record of sent
@@ -1546,14 +1547,17 @@ async fn a_policy_move_in_a_hold_sends_no_held_route() {
     }
 }
 
-// A client is handed back only when the hold keeps a route from it. With none,
-// a reload in the hold keeps the shared move. Either way its live family has
-// the new policy before the release.
+// A reload in a hold keeps the shared move, whether or not the hold keeps a
+// route from the client. Its live family has the new policy before the release.
 #[tokio::test(start_paused = true)]
-async fn a_policy_move_with_no_held_route_stays_shared() {
-    for held_route in [false, true] {
+async fn a_policy_move_in_a_hold_stays_shared() {
+    for (kind, held_route) in [
+        (Kind::Plain, false),
+        (Kind::Plain, true),
+        (Kind::PerClientBest, true),
+    ] {
         let mut world = World::new(4, None);
-        world.shape.kinds = [Kind::Plain; 3];
+        world.shape.kinds = [kind; 3];
         world
             .connect(5, &BOTH[..=usize::from(held_route)], None)
             .await;
@@ -1562,7 +1566,7 @@ async fn a_policy_move_with_no_held_route_stays_shared() {
         assert!(world.holds[1].holds_rows() && !world.holds[0].holds_rows());
         let policy = Some(community_chain(0x0002_0002));
         world.connect(6, &BOTH, policy).await;
-        assert_eq!(world.drop_policy(6, Move::Batch).await, held_route);
+        assert!(!world.drop_policy(6, Move::Batch).await);
         for _ in 0..50 {
             world.poll().await;
         }

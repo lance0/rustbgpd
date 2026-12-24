@@ -418,12 +418,11 @@ fn rollback_without_a_saved_list_keeps_existing_writer_admission() {
         .unwrap();
     assert_eq!(
         result,
-        [crate::update::PeerExportPolicyRestoreReceipt::Deferred { peer: mover }]
+        [crate::update::PeerExportPolicyRestoreReceipt::Restored {
+            peer: mover,
+            original_matched: false,
+        }]
     );
-    let outcome = m
-        .apply_paced_export_policies(batch_replacements(&[mover], &next), None, true)
-        .unwrap();
-    assert_eq!(outcome.pending, []);
     client.read(&mut fleet.receivers[0]);
     assert!(m.selection_deferred(FAMILY));
     assert_eq!((client.order.as_slice(), client.markers), (&[][..], 0));
@@ -453,3 +452,4 @@ mod fallback_counts;
 mod intake;
 mod large_handback;
 mod release_growth;
+mod unrecorded_movers;

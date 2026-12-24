@@ -157,10 +157,10 @@ fn restore_hands_back_a_held_refused_member_without_a_shared_send() {
     }
 }
 
-/// Without a record of sent routes, refused or never made, the shared move
-/// cannot hold back a held route for one member.
+/// A shared move in a hold records what a clean member was sent, if nothing
+/// did before. A member whose record was refused goes back.
 #[test]
-fn cohort_diverts_only_held_members_without_a_proof() {
+fn cohort_diverts_only_held_members_with_a_refused_proof() {
     let old_policy = community_chain(0xFDE8_0103);
     let next_policy = community_chain(0xFDE8_0104);
     let (manager, peers, _writers) =
@@ -174,9 +174,9 @@ fn cohort_diverts_only_held_members_without_a_proof() {
     refuse_proof(&mut manager, refused, RecoveryFallbackCause::PeerLimit);
     let (rows, deferred, causes) = run(&mut manager, &[proved, absent, refused], &next_policy);
 
-    assert_eq!(rows, 0, "the proved mover stays shared");
-    assert_eq!(deferred, vec![absent, refused]);
-    assert!((refusal_count(&manager, "missing_proof") - 1.0).abs() < f64::EPSILON);
+    assert_eq!(rows, 0, "the proved and absent movers stay shared");
+    assert_eq!(deferred, vec![refused]);
+    assert!(manager.initial_group_admitted(absent).is_some());
     assert_eq!(causes, [1.0, 0.0, 0.0, 0.0]);
 }
 
