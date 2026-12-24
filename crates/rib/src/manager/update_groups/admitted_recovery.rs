@@ -638,7 +638,6 @@ struct Record {
     peer: PeerId,
     state: State,
     initial_replay: bool,
-    selection_hold: bool,
     keys: AdmittedKeys,
     snapshot: Option<SnapshotHandle>,
     words: Words,
@@ -2492,7 +2491,6 @@ impl AdmittedRecovery {
                 peer,
                 state,
                 initial_replay: false,
-                selection_hold: false,
                 keys: AdmittedKeys(Keys::new()),
                 snapshot: None,
                 words: Words::new(),
@@ -2919,14 +2917,6 @@ impl AdmittedRecovery {
     pub(in crate::manager) fn initial_replay_sparse_len(&self, peer: PeerId) -> Option<usize> {
         let record = &self.records[self.index(peer).ok()?];
         record.initial_replay.then_some(record.keys.0.len())
-    }
-
-    /// A client up before the hold can receive its whole table in release
-    /// pages. Its proof stays a normal capture, not a replay universe.
-    pub(super) fn retain_for_selection(&mut self, peer: PeerId) {
-        if let Ok(index) = self.index(peer) {
-            self.records[index].selection_hold = true;
-        }
     }
 
     fn grow_keys(
@@ -3501,10 +3491,8 @@ impl AdmittedRecovery {
             // re-sort per page would be quadratic over the join.
             if merge_tail && keys.capacity() - keys.len() >= keys.len() - old_len {
                 Self::merge_sorted_tail(keys, old_len, checkpoint);
-            } else if record.selection_hold
-                && keys.len() - old_len <= crate::outbound_credit::CHUNK_ROWS
-            {
-                Self::merge_release_page(keys, old_len, checkpoint);
+            } else if keys.len() - old_len <= crate::outbound_credit::CHUNK_ROWS {
+                Self::merge_page(keys, old_len, checkpoint);
             } else {
                 Self::sort_keys(keys, checkpoint);
             }
@@ -3512,17 +3500,21 @@ impl AdmittedRecovery {
         true
     }
 
-    /// The inventory advances in prefix order but a page arrives unordered.
-    /// Sort just the new, unique keys. Usually they now follow the old run.
-    /// If a prior send overlaps the page, settle both runs from the back:
-    /// rotate each displaced old segment once past the remaining page.
-    /// Only the bounded page can move more than once. No spare slots.
-    fn merge_release_page(keys: &mut [Key], mut run: usize, checkpoint: &mut impl FnMut(bool)) {
+    /// Merge at most a page of unsorted, unique new keys after `run` into the
+    /// sorted run before it, without spare slots. A selection release walks
+    /// prefixes in order, so its pages usually follow the run. Otherwise
+    /// settle both from the back: rotate each displaced segment of the run
+    /// once past the rest of the page. Only page keys can move more than once.
+    fn merge_page(keys: &mut [Key], mut run: usize, checkpoint: &mut impl FnMut(bool)) {
         checkpoint(true);
         keys[run..].sort_unstable_by(|left, right| {
             checkpoint(false);
             left.cmp(right)
         });
+        debug_assert!(
+            keys[run..].is_sorted_by(|left, right| left != right),
+            "a page names each key once"
+        );
         let mut end = keys.len();
         while run > 0 && run < end && keys[run - 1] > keys[run] {
             checkpoint(false);
@@ -5032,11 +5024,60 @@ mod tests {
     }
 
     #[test]
-    fn interleaved_held_page_fits_the_exact_union_reservation() {
+    fn merging_a_page_matches_a_plain_sort() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from((state >> 11) % limit as u64).unwrap()
+        };
+        // Three families and three path IDs; the page may be on one side of
+        // the run, interleaved with it, or either may be empty.
+        let universe: Vec<Key> = (0..=255)
+            .map(key)
+            .chain((0..64_u8).flat_map(|n| {
+                (0..3).map(move |id| {
+                    let address = Ipv6Addr::new(0x2001, 0xdb8, n.into(), 0, 0, 0, 0, 0);
+                    Key::Unicast(Prefix::V6(Ipv6Prefix::new(address, 48)), id)
+                })
+            }))
+            .chain((0..64).map(|n| {
+                let nlri = VpnRouteKey {
+                    route_distinguisher: RouteDistinguisher([0, 0, 0, 1, 0, 0, 0, n % 3]),
+                    prefix: VpnPrefix::V4 {
+                        addr: Ipv4Addr::new(10, 0, n, 0),
+                        len: 24,
+                    },
+                };
+                Key::Vpn(nlri, 0)
+            }))
+            .collect();
+        for case in 0..4_000 {
+            let mut keys = universe.clone();
+            for index in (1..keys.len()).rev() {
+                keys.swap(index, below(index + 1));
+            }
+            keys.truncate(below(120));
+            if case % 4 == 0 {
+                keys.sort_unstable();
+            } else if case % 4 == 1 {
+                keys.sort_unstable_by(|left, right| right.cmp(left));
+            }
+            let run = below(keys.len() + 1);
+            keys[..run].sort_unstable();
+            let mut expected = keys.clone();
+            expected.sort_unstable();
+            AdmittedRecovery::merge_page(&mut keys, run, &mut |_| {});
+            assert_eq!(keys, expected, "case {case}, run {run}");
+        }
+    }
+
+    #[test]
+    fn interleaved_page_fits_the_exact_union_reservation() {
         let who = peer(1);
         let mut ledger = AdmittedRecovery::new();
         capture(&mut ledger, who, &[key(2), key(4), key(5), key(7)]);
-        ledger.retain_for_selection(who);
         let page = [key(8), key(3), key(6), key(1)];
         let needed = ledger.bytes() + size_of::<Keys>() + 8 * size_of::<Key>();
         ledger.set_test_daemon_limit(needed - 1);

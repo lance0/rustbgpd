@@ -4444,7 +4444,6 @@ impl RibManager {
             } else {
                 self.capture_group_admitted_keys(peer);
             }
-            self.pending_group_admitted.retain_for_selection(peer);
             self.capture_frozen_group_locals(peer, &mut visits);
             self.retain_record_for_held_families(peer);
             if self.initial_group_admitted(peer).is_some() {
