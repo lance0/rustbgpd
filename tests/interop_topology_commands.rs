@@ -980,7 +980,7 @@ fn m86_pins_openbgpd_identity_and_preflights_every_daemon_start() {
         .unwrap_or_else(|error| panic!("read {}: {error}", workflow_path.display()));
     let m86 = workflow
         .split_once("\n  m86:\n")
-        .and_then(|(_, remainder)| remainder.split_once("\n  m25:\n").map(|(job, _)| job))
+        .and_then(|(_, remainder)| remainder.split_once("\n  m").map(|(job, _)| job))
         .expect("interop workflow has a bounded M86 job");
     for required in [
         format!("OPENBGPD_IMAGE: {IMAGE}"),
