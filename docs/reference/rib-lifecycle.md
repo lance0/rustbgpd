@@ -1717,7 +1717,7 @@ remains fails the registration over to the survivor
 **Entry into graceful restart.** Entry marks the source's retained unicast
 routes stale, with a readiness checkpoint per table slot. It also deletes
 routes that an earlier restart left stale, unless the ended session signaled a
-graceful end. Ordinary GR changes neither a route's rank nor its equal-cost
+graceful end or the family can still become long-lived stale. Ordinary GR changes neither a route's rank nor its equal-cost
 membership. The RIB copies the stale flag to the stored winner without
 selecting paths or preparing new advertisements. When the neighbor sends
 back the same path, the RIB clears the flag the same way. This applies to
@@ -1733,6 +1733,10 @@ The RIB still selects and distributes changes when entry deletes a path,
 when a path is missing at End-of-RIB, or when the restart timer expires.
 A unicast family that goes straight to long-lived staleness (restart time
 zero) needs selection at promotion, not at the preceding mark.
+
+A unicast prefix that is not selected again sends no best-changed route
+event. The FIB still reads its candidates again to pick up the new flags.
+EVPN route events and the EVPN dataplane snapshot still follow the flag.
 
 For a source with at most 1,024 physical unicast slots, all of this happens
 in one turn. For a larger table, that turn only starts the departure job
@@ -1776,8 +1780,8 @@ returned.
 table again. For a source with more than 1,024 physical unicast slots, its
 IPv4 or IPv6 unicast End-of-RIB runs in the same job. Each page removes the
 routes of that family that are still stale, re-selects and delivers their
-prefixes, and leaves the rows that came back alone: they were selected when
-their UPDATE arrived. If every route came back, there is no page. What the job
+prefixes, and leaves the rows that came back alone: their UPDATE already
+settled them. If every route came back, there is no page. What the job
 holds is the same as for the restart, with these differences:
 
 - Only the family of the End-of-RIB is held. Best-path lookups of the other
