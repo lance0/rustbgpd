@@ -28,7 +28,7 @@ control no-check Within
 control tombstone NothingLost
 control keep-blocked Settled
 control headroom Settled
-control page-settles Settled TRUE
+control no-rewind Settled TRUE
 control serve Served
 control serve Served TRUE
 

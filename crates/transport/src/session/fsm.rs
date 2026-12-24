@@ -1663,15 +1663,16 @@ impl PeerSession {
                         .collect();
 
                     let peer_restart_state = neg.peer_restart_state;
-                    // `peer_gr_capable` is cleared for a capability that lists
-                    // no usable family, but such a helper-only peer still
-                    // retains our routes across our restart (RFC 4724 §3).
-                    let peer_gr_helper = neg.peer_capabilities.iter().any(|capability| {
-                        matches!(
-                            capability,
-                            rustbgpd_wire::Capability::GracefulRestart { .. }
-                        )
-                    });
+                    // Only a peer to which we advertised GR can help us.
+                    // `peer_gr_capable` instead describes retention on *its*
+                    // restart and is false for a helper-only OPEN (§3).
+                    let peer_gr_helper = self.config.peer.graceful_restart
+                        && neg.peer_capabilities.iter().any(|capability| {
+                            matches!(
+                                capability,
+                                rustbgpd_wire::Capability::GracefulRestart { .. }
+                            )
+                        });
                     let peer_restart_time = neg.peer_restart_time;
                     let peer_gr_families = neg
                         .peer_gr_families

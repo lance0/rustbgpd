@@ -2776,8 +2776,7 @@ struct HelperStaleExempt {
 #[derive(Clone, Debug, Default)]
 struct PeerSelectionDeferralContext {
     peer_restart_state: bool,
-    /// The OPEN carried a Graceful Restart capability, even one listing no
-    /// family (helper-only, RFC 4724 §3): the peer retains our routes.
+    /// Both OPENs carried GR, even if the peer listed no families (§3).
     peer_gr_helper: bool,
     /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
     peer_restart_time: u16,
@@ -7556,7 +7555,7 @@ impl RibManager {
                         // deferred.
                         self.rtc_membership_complete(peer);
                     }
-                    self.eor_source_synced(peer, (afi, safi));
+                    self.eor_source_synced(peer, (afi, safi), false);
                 }
             }
             RibUpdate::RouteRefreshRequest {
@@ -7622,7 +7621,7 @@ impl RibManager {
                         if (afi, safi) == crate::route::RtcRibRouteKey::afi_safi() {
                             self.rtc_membership_complete(peer);
                         }
-                        self.eor_source_synced(peer, (afi, safi));
+                        self.eor_source_synced(peer, (afi, safi), true);
                     }
                 }
             }

@@ -1386,8 +1386,13 @@ stays down or never returns does not hold it. Once its current waiters are
 satisfied, excluded or down, the family releases permanently; later peers
 do not re-arm it. A re-established
 eligible session missing EoR still holds selection until completion or the
-marker-bounded selection timer expires. Peer Restart State and absent GR
-families exclude that peer/family; superseded-session EoRs are rejected.
+marker-bounded selection timer expires. For each negotiated family that
+rustbgpd advertised in its GR capability, it waits for peers that sent a
+GR capability with Restart State clear. This includes helper-only peers
+(§3) and peers that list only other families. Their lists govern stale
+retention on their own restart (§4.2). Withholding export for a negotiated
+family does not remove the wait for its incoming table. Superseded-session
+EoRs are rejected.
 The [startup selection amendment](../adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27)
 records the waiter and completion behavior.
 API-injected RTBH unicast (`/32`, `/128` or standard BLACKHOLE `65535:666`)
@@ -1407,10 +1412,11 @@ every configured Graceful Restart neighbor of the family has sent its own: 30
 seconds from process start for one without a session, the marker deadline for
 one with a session. Routes and withdrawals do not wait. End-of-RIB
 toward a receiver with Restart State does not wait for missing sources,
-because that receiver's own selection waits for it (§4.1), and neither does
-the RT-Constrain End-of-RIB, because it can gate a peer's VPN routes (RFC 4684
-§6). Every other hold on End-of-RIB still applies to both. A ROUTE-REFRESH
-from a helper is answered after the held End-of-RIB (RFC 7313 §4).
+because that receiver's own selection waits for it (§4.1). This wait also
+skips sessions where either speaker omitted GR, and RT-Constrain End-of-RIB,
+which can gate a peer's VPN routes (RFC 4684 §6). Other holds on End-of-RIB
+still apply. A ROUTE-REFRESH from a helper is answered after the held
+End-of-RIB (RFC 7313 §4).
 
 RFC 4724 has the restarting speaker send End-of-RIB once its initial update is
 complete. With the opt-in
