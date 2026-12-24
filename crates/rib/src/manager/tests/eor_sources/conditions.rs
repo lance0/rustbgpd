@@ -716,3 +716,69 @@ async fn keys_of_deleted_routes_go_with_the_window_or_the_last_definition() {
         assert!(m.hold_exempt_withdrawn.is_empty(), "reload={reload}");
     }
 }
+
+/// However many definitions one change touches, the markers that may have
+/// waited for them are walked once: after a changed route, new data, data that
+/// comes with edited definitions, and an undone reload.
+#[tokio::test(start_paused = true)]
+async fn a_batch_of_conditions_offers_the_waiting_markers_once() {
+    use super::super::conditional_advertisement_export::{data, dataset_chain};
+    use super::super::work_scaling::checkpoints_in;
+    use rustbgpd_policy::datasets::{DatasetHandle, DatasetKind};
+
+    // `X`, the first helper and two more.
+    const WAITING: usize = 4;
+    let address = Ipv4Prefix::new(Ipv4Addr::new(203, 0, CONDITION, 0), 24);
+    let swapped = ["upstreams".to_string()];
+    for definitions in [1, 8] {
+        let handle = Arc::new(DatasetHandle::new(
+            "upstreams",
+            DatasetKind::Prefix,
+            data(Some(address)),
+        ));
+        let mut set = attached(ConditionalAdvertiseIf::Present, 60 * SEC, false);
+        let mut definition = set.definitions.remove(0);
+        definition.condition_policy =
+            Some(dataset_chain("upstreams", &handle, " { accept } reject"));
+        set.definitions = (0..definitions)
+            .map(|index| ConditionalAdvertisement {
+                name: Arc::from(format!("condition-{index}")),
+                ..definition.clone()
+            })
+            .collect();
+        let names: Vec<_> = set
+            .definitions
+            .iter()
+            .map(|definition| Arc::clone(&definition.name))
+            .collect();
+        *set.attachments.values_mut().next().unwrap() = names.clone();
+        let (mut m, _out, _x) = waiting_for_the_second_source(set);
+        let _more: Vec<_> = (1..=2)
+            .map(|index| {
+                let peer = peer_v4(Ipv4Addr::new(10, 1, 0, index));
+                up(&mut m, peer, 1, open(&[V4]))
+            })
+            .collect();
+        settle(&mut m);
+
+        let mut offers = vec![];
+        let mut offered = |work: std::collections::BTreeMap<&'static str, usize>| {
+            offers.push(work.get("released_marker_queue").copied().unwrap_or(0));
+        };
+        offered(checkpoints_in(|| feed(&mut m, X, 1, &[], &[CONDITION])));
+        offered(checkpoints_in(|| feed(&mut m, X, 1, &[CONDITION], &[])));
+        handle.refresh(data(None));
+        let mut prior = None;
+        offered(checkpoints_in(|| {
+            prior = Some(m.handle_reobserve_conditional_advertisement_datasets(&swapped, &[]));
+        }));
+        handle.refresh(data(Some(address)));
+        offered(checkpoints_in(|| {
+            m.handle_restore_conditional_advertisements(prior.unwrap());
+        }));
+        offered(checkpoints_in(|| {
+            let _ = m.handle_reobserve_conditional_advertisement_datasets(&swapped, &names);
+        }));
+        assert_eq!(offers, [WAITING; 5], "{definitions} definitions");
+    }
+}
