@@ -555,7 +555,7 @@ bench package target *args:
     exec taskset -c "$core" \
         cargo bench --locked -p "$package" "${feature_args[@]}" --bench "$target" -- "$@"
 
-# A/B one Criterion target between two refs with compare-criterion.sh: four alternating attempts, pinned to RUSTBGPD_BENCH_CORE on the performance governor; later flags override these defaults.
+# A/B one Criterion target between two refs with compare-criterion.sh: four alternating attempts, pinned to RUSTBGPD_BENCH_CORE on the performance governor; rib_ops builds both sides with fixed function alignment, and --relink-control runs the placement control; later flags override these defaults.
 [positional-arguments]
 bench-compare package target base head *args:
     #!/usr/bin/env bash

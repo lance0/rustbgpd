@@ -203,6 +203,23 @@ summary, command logs, environment metadata, and raw Criterion artifacts under
 `target/bench-compare/`. Use `--features LIST` when the selected benchmark is
 feature-gated; the same Cargo feature set is applied to both refs.
 
+For `rustbgpd-rib/rib_ops`, both sides are built with fixed function alignment
+(`-C llvm-args=-align-all-functions=6`) and with symbols kept for verification;
+`metadata.txt` records `aligned_functions=1`, `bench_strip=none`, and both
+benchmark binary SHA-256 hashes. This removes linker placement as a cause of
+small-cell shifts. `--relink-control` compares `--base` against a relinked copy
+of itself instead of `--head`: fixed alignment is disabled for that control,
+a padding shim is added to the detached copy, and the symbol addresses of the
+measured `rib_ops` functions must move by a non-zero offset that is not a
+multiple of 64. If no function moves or every offset is a multiple of 64, the
+script stops with an error before timing. The control is an A/A layout check:
+a delta between its two sides means the cell depends on where the linker puts
+code. `--build-only` performs the applicable builds and symbol checks and stops
+without timing. `bench/check-symbol-shift.py` implements the symbol table checks;
+`bench/tests/test-check-symbol-shift.py` covers shifted, unshifted, 64-byte
+aligned and missing-symbol fixtures (run by
+`bench/tests/test-compare-criterion-harness.sh`).
+
 Retained fanout comparisons additionally use `--fanout-gate-out PATH`. That
 mode rejects any missing or unexpected fanout row, requires the exact pinned
 two-attempt transport matrix on a performance-governor CPU, applies every
@@ -354,6 +371,15 @@ bench/compare-criterion.sh \
   --package rustbgpd-rib \
   --bench rib_ops \
   --filter adj_rib_in_insert
+```
+
+Build-check the aligned symbols without timing, or run the placement control
+for one ref (A/A between the parent and its relinked copy):
+
+```bash
+bench/compare-criterion.sh --base origin/main --build-only --no-taskset
+bench/compare-criterion.sh --base origin/main --relink-control --core 8 \
+  --package rustbgpd-rib --bench rib_ops --filter attr_intern_manager_vpn_churn
 ```
 
 For wire-codec benches:

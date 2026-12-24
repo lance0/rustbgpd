@@ -164,6 +164,10 @@ assert_metadata "$metadata" head_installed_harness_blob "$harness_blob"
 assert_metadata "$metadata" head_installed_harness_sha256 "$harness_sha256"
 assert_metadata "$metadata" base_harness_overlay overlaid
 assert_metadata "$metadata" head_harness_overlay overlaid
+assert_metadata "$metadata" aligned_functions 1
+assert_metadata "$metadata" bench_strip none
+assert_metadata "$metadata" relink_control 0
+assert_metadata "$metadata" build_only 0
 mapfile -t measured_blobs <"$FAKE_CARGO_LOG"
 [[ ${#measured_blobs[@]} -eq 2 ]] || fail 'expected two measured harness blobs'
 [[ ${measured_blobs[0]} == "$harness_blob" && ${measured_blobs[1]} == "$harness_blob" ]] \
@@ -204,6 +208,7 @@ plain_out="${tmp}/plain"
 plain_metadata="$(find "$plain_out" -name metadata.txt -print -quit)"
 assert_metadata "$plain_metadata" harness_enabled 0
 assert_metadata "$plain_metadata" harness_ref ''
+assert_metadata "$plain_metadata" aligned_functions 0
 
 expect_failure 'must be provided together' 2 --harness-ref "$harness_sha"
 expect_failure 'must be provided together' 2 --harness-path "$harness_path"
@@ -243,5 +248,7 @@ grep -Fq "for f in bench/compare-criterion.sh bench/tests/test-compare-criterion
 grep -Fq 'shellcheck bench/compare-criterion.sh bench/tests/test-compare-criterion-harness.sh' "$ci"
 grep -Fq 'bash bench/tests/test-compare-criterion-harness.sh' "$ci"
 grep -Fq "&& \$harness_enabled == 0" "$driver"
+
+python3 "${source_root}/bench/tests/test-check-symbol-shift.py"
 
 echo 'fixed comparison harness tests passed'
