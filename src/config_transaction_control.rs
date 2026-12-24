@@ -2384,6 +2384,17 @@ impl ConfigTransactionController {
         let plan = self
             .plan_preloaded_snapshot(Arc::clone(prior), None, None, true)
             .await?;
+        // The journal holds only the accepted document. If the daemon stops
+        // after the write below, the next start must know this other one.
+        if !Arc::ptr_eq(&document, accepted)
+            && let Some(files) = &pending.v3_files
+            && let Err(error) = files.record_undo_document(document.normalized_toml())
+        {
+            warn!(
+                error_kind = ?error.kind(),
+                "failed to record the undo's config in the v3 commit-confirm metadata; if the daemon stops during this undo, it can refuse the next start"
+            );
+        }
         // The rollback restores the chains the candidate replaced; it is
         // not a forward edit, so it is not refused for a peer that lost
         // Route Refresh inside the confirm window, and it is never unwound
