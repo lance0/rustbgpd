@@ -433,8 +433,8 @@ fn shape_with_rows<'a>(
 }
 
 /// After a page's rows were admitted from their positions: the proof holds
-/// every row the member did not source and none it did, and gained exactly
-/// the keys it lacked, each in the universe mask or the overlay as its
+/// every row the member did not source, and gained exactly the keys it
+/// lacked, none of them its own, each in the universe mask or the overlay as its
 /// position says. The reservation covered the page, so the apply succeeds.
 #[cfg(test)]
 fn assert_fresh_rows_admitted<'a>(
@@ -456,8 +456,10 @@ fn assert_fresh_rows_admitted<'a>(
         let proof = ledger.get(&peer).expect("applied proof");
         for (route, _) in rows {
             let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
+            // A member still holds the older row of a key that it sources now
+            // until its next page withdraws it.
             let excluded = source_exclusion == Some(route.peer);
-            assert_eq!(proof.contains(&key), !excluded, "{peer}: {}", route.prefix);
+            assert!(excluded || proof.contains(&key), "{peer}: {}", route.prefix);
         }
         assert_eq!(
             proof.shape(),

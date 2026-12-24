@@ -709,11 +709,14 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   keys that have no row in the group table. If input adds rows ahead of the
   scan until a pass has read a quarter more than the table held at its
   start, the pass leaves the table there and reads the rest from the
-  Loc-RIB. A page none of whose keys a joiner holds goes to it as rows
-  resolved once for all of them (keys that carry an RFC 7947 control
-  community for the route server's ASN are still resolved per joiner). A
-  change to a row drops the resolved rows of the pages that hold its key,
-  not of the others. A
+  Loc-RIB. A page none of whose keys a joiner holds, or that has a changed
+  key it is owed, goes to it as rows resolved once for all of them. Rows of
+  a changed page that it has already are sent again unchanged. Keys that
+  carry an RFC 7947 control community for the route server's ASN are still
+  resolved per joiner. A change to a row drops the resolved rows of the
+  pages that hold its key, not of the others. Many small messages that
+  change prefixes all over the table can therefore still cost every turn a
+  page of work. A
   late joiner starts at the scan's position and completes when the scan
   comes back around to it. Each joiner works through the log at its own
   writer's pace; one that falls 64 pages behind the newest, or whose scan

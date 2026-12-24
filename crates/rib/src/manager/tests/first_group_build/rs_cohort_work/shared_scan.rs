@@ -398,6 +398,72 @@ fn a_rider_admits_a_shared_page_without_a_proof_lookup_per_key() {
     );
 }
 
+// Changes behind the scan, on one page of repairs: a withdrawal, a better row
+// from a rider itself, a row kept back from one rider, and plain changes. The
+// riders share the page, except for the prefixes where their own view differs.
+#[test]
+fn riders_share_a_page_of_repairs_and_keep_their_own_view() {
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published();
+    let mut riders: Vec<_> = (1..=3)
+        .map(|n| Rider::join(&mut manager, n, 1 << 12))
+        .collect();
+    run(&mut manager, &mut riders, &[], |_, riders| {
+        riders
+            .iter()
+            .all(|rider| rider.table.len() >= REGISTRATION_PAGE_SIZE)
+    });
+    let key = |index: u16| prefixes(index)[0];
+    let mut update = test_routes_received(peer_v4(SOURCE), Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.push((key(0), 0));
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let own = vec![route(key(1), MEMBER(1), 200)];
+    manager.handle_update(test_session_routes_received(receiver(1), 1, own));
+    drain_route_chunks(&mut manager);
+    let mut changed: Vec<_> = (2..100)
+        .map(|index| route(key(index), OTHER, 200))
+        .collect();
+    // Kept back from the second rider's AS.
+    AttrSet::edit(&mut changed[0].attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![64_602]));
+    });
+    manager.handle_update(test_routes_received(peer_v4(OTHER), changed));
+    drain_route_chunks(&mut manager);
+    let private: Vec<_> = riders.iter().map(|rider| rider.private).collect();
+    run(&mut manager, &mut riders, &[], |manager, riders| {
+        // What a rider is counted to hold is what it was sent.
+        for rider in riders {
+            if let Some(counts) = manager.initial_group_admitted_counts(receiver(rider.n)) {
+                assert_eq!(counts[0], rider.table.len(), "rider {}", rider.n);
+            }
+        }
+        complete(manager, riders)
+    });
+    for (rider, before) in riders.iter().zip(private) {
+        let mut expected = table_from(SOURCE, ROWS);
+        expected.remove(&key(0));
+        expected.extend((2..100).map(|index| (key(index), peer_v4(OTHER))));
+        match rider.n {
+            1 => expected.remove(&key(1)),
+            _ => expected.insert(key(1), receiver(1)),
+        };
+        if rider.n == 2 {
+            expected.remove(&key(2));
+        }
+        assert!(rider.table == expected, "rider {}", rider.n);
+        // At most the page of the prefixes that only this rider can resolve.
+        assert!(rider.private - before <= 1, "rider {}", rider.n);
+    }
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
 // A rider is the source of some rows of the pages it shares. Transport
 // drops those rows for it, and its admitted counts leave them out: after
 // every page the keys and prefixes it is counted to hold are the rows it

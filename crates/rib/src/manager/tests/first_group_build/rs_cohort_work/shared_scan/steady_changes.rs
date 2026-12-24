@@ -208,6 +208,67 @@ fn every_client_ends_while_changes_go_on() {
     }
 }
 
+// Changed rows are worked out once per page of repairs, whatever the clients.
+// Every round gives each client one turn and then changes a page of the first
+// 4,096 prefixes: all of them in turn, or a mixed choice, so that a prefix
+// often changes again while an earlier page still holds it. Route-server
+// clients send no change in order first, which each client does on its own.
+#[test]
+fn a_page_of_repairs_is_resolved_once_for_all_clients() {
+    const HOT: u32 = 4_096;
+    let mut counts = Vec::new();
+    for mixed in [false, true] {
+        for clients in [8_u8, 32] {
+            let mut joined = joined(8 * REGISTRATION_PAGE_SIZE, 0, 64);
+            joined.clients = (1..=clients)
+                .map(|n| Joiner::new(n, rs_client(&mut joined.published.manager, n, 64)))
+                .collect();
+            let count = || {
+                [
+                    work("cohort_page_resolves"),
+                    // Rows that a client resolved on its own.
+                    work("initial_member_replay_units") - work("cohort_shared_rows"),
+                ]
+            };
+            let before = count();
+            let (mut turns, mut rounds) = (0, 0_u32);
+            joined.passes(60 * usize::from(clients), |manager| {
+                turns += 1;
+                if turns % usize::from(clients) == 0 {
+                    let page = u32::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+                    let changed = (rounds * page..(rounds + 1) * page).map(|i| {
+                        let index = if mixed {
+                            i.wrapping_mul(0x9e37_79b1).rotate_left(13)
+                        } else {
+                            i
+                        };
+                        let key = prefixes(u16::try_from(index % HOT).unwrap())[0];
+                        route(key, OTHER, 200 + rounds)
+                    });
+                    let changed = test_routes_received(peer_v4(OTHER), changed.collect());
+                    rounds += 1;
+                    manager.handle_update(changed);
+                    drain_route_chunks(manager);
+                }
+                turn(manager);
+            });
+            assert_eq!(joined.fallbacks("lag"), 0.0, "{clients} clients");
+            let after = count();
+            let per_round = (after[0] - before[0]) / usize::try_from(rounds).unwrap();
+            counts.push((mixed, clients, per_round, after[1] - before[1]));
+        }
+    }
+    eprintln!("mixed, clients, rows resolved per round, rows per client alone: {counts:?}");
+    for pair in counts.chunks(2) {
+        assert!(pair[1].2 <= pair[0].2 * 3 / 2, "{counts:?}");
+        for (_, clients, _, alone) in pair {
+            // Parts of the pass whose other keys the client has as repairs.
+            let most = usize::from(*clients) * 2 * REGISTRATION_PAGE_SIZE;
+            assert!(*alone <= most, "{counts:?}");
+        }
+    }
+}
+
 // Every client starts over with most of the table sent, so its sweep is far
 // longer than four pages of repairs or eight catch-up turns. The changes fill
 // more than half of the repair log while the sweep runs.
