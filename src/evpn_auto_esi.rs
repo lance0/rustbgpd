@@ -164,19 +164,10 @@ pub(crate) async fn read_bonds(interfaces: BTreeSet<String>) -> BTreeMap<String,
 }
 
 /// Read one bond from the kernel.
-#[cfg(target_os = "linux")]
 fn read_kernel(name: &str) -> ProbeResult {
     rustbgpd_evpn_linux::read_bond_lacp_partner(name)
         .map(|p| rustbgpd_evpn::lacp_type1_esi(p.system_mac, p.port_key))
         .map_err(|e| (e.code(), e.to_string()))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn read_kernel(_name: &str) -> ProbeResult {
-    Err((
-        "unsupported",
-        "LACP partner discovery requires Linux".to_string(),
-    ))
 }
 
 /// Publish one round of bond reads and settle the probe against it.
@@ -399,7 +390,6 @@ mod tests {
 
     /// Every reason a bond read or a publish can report is a state the
     /// gauge publishes; an unlisted one would leave every series at 0.
-    #[cfg(target_os = "linux")]
     #[test]
     fn every_not_ready_reason_is_a_published_gauge_state() {
         use rustbgpd_evpn_linux::LacpPartnerError;

@@ -155,7 +155,7 @@ back) and `all-free` (one page at a time).
 | Model | Code |
 |---|---|
 | `Keep`, `OverflowOne`, `OverflowAll` | `update_validation_retention`, `insert`, `omit`, `overflow_family`, `overflow_all` in [validation_retention.rs](../../crates/transport/src/session/validation_retention.rs) |
-| `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `covers_validation` |
+| `Whole`, `Short`, `Covers`, `CoversData` | `gap`, `lacks_only_withheld`, `retained_input_covers`, `retained_input_settles`, `covers_validation` |
 | `Owe` | `refresh_unicast_after_overflow`, `reset_for_lost_replay` |
 | `Walk`, `Restart`, `WalkAll`, `Enqueue`, `Look` | `start_walk`, `restart_walks`, `walk_all`, `enqueue`, `scan_page` |
 | `Queue`, `Pass`, `Chunk`, `Offer` | `queue_withheld`, `walk_page`, `take_chunk`, `refuse_awaited`, `advance_revalidation`, `offer_siblings`, `queue_offered` |
@@ -199,6 +199,9 @@ It leaves out:
   ASPA change on an iBGP session is no change
 - a dataset and a policy that change in one operation, and a dataset change that
   is taken back
+- a dataset change while a peer that came back by graceful restart has yet to
+  send its End-of-RIB. It runs over the routes the peer sent since
+  (`retained_input_settles`). No shape combines the two
 - a refresh that an operator asks for
 - attribute groups and chunks that mix routes, and dampening
 - limits together with parked refresh markers or an overflow of the validation

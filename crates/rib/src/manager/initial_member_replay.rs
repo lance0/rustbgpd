@@ -924,6 +924,8 @@ impl RibManager {
             | Cause::ChangeOutsideScan
             | Cause::ReleaseFanout
             | Cause::SelectionRelease
+            // A removed outbound limit withheld rows from earlier pages.
+            | Cause::PrefixLimit
             | Cause::AlreadyDirty => true,
             // The paged reconcile resends only unicast. A rule admitted
             // since registration also needs fresh wire attributes on GSHUT.
@@ -1645,6 +1647,7 @@ impl RibManager {
         {
             self.clear_grouped_member_synced(peer);
         }
+        self.settle_limit_inventory(peer, None);
         self.retire_completed_initial_group_admitted(peer);
         self.settle_free_eor(peer);
         true
