@@ -27,8 +27,6 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `NothingStuck` | While something is owed or unread, some step can go on. |
 | `WorkEnds` | Every such step leaves less to do. |
 
-The rules for the hold come from two texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. The RIB contract has the hold and its release per family under [Restart](../../docs/reference/rib-lifecycle.md#restart). Its [invariants](../../docs/reference/rib-lifecycle.md#invariants) state the rest: every client converges to the table that a new session would get, End-of-RIB follows its routes, and a withdrawal names a route that the client holds. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
-
 `NothingStuck` and `WorkEnds` together mean that everything settles once no new event comes, provided that the work keeps being scheduled: the RIB takes its next step whenever it has one, and each client goes on reading its queue. That is an assumption: the specification has no fairness condition for it. A client that stops reading for good stays behind until its session ends.
 
 | Run | Clients | Events | Distinct states |
@@ -36,7 +34,7 @@ The rules for the hold come from two texts, not from the code. RFC 4724, section
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,808,889 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,804,700 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,266,572 |
 
 An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
@@ -57,6 +55,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | While End-of-RIB waits after the release, the record of what a client was sent is still in use, and the client takes no part in a shared move at once | `HoldsItsView` |
 | The same for a prepared move | `HoldsItsView` |
 | What a client was sent is recorded before the table changes | `HoldsItsView` |
+| The pages of a first table pass over a route that the release has already sent, but not once it has changed again | `HoldsItsView` |
 | If a shared move during a hold drops a client's record, the held withdrawals of the move are noted for its resync | `HoldsItsView` |
 | A client that leaves while it is behind takes the group's withdrawals along | `HoldsItsView` |
 | So does one that moves with others, and the withdrawals of the move itself | `HoldsItsView` |
@@ -66,6 +65,20 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | End-of-RIB waits for the last page | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
+
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `HoldsItsView` | RFC 4271 §9.1.3 and §9.2, and the [invariants](../../docs/reference/rib-lifecycle.md#invariants) of the RIB: every client converges to the table that a new session would get |
+| `WithdrawsWhatWasSent` | Our own documentation only: by the same invariants, a withdrawal names a route that the client holds |
+| `OneEndOfRib` | RFC 4724 §2 and §4.1: End-of-RIB follows the initial update |
+| `NothingBeforeRelease` | RFC 4724 §4.1. The hold and its release per family: [Restart](../../docs/reference/rib-lifecycle.md#restart) in the RIB contract |
+| `NoOwnRoute` | RFC 4271 §9.2 between iBGP neighbors. Toward eBGP neighbors it is our own choice |
+| The pages of a first table pass over a route that a release has sent | Our own documentation only: [Session comes up](../../docs/reference/rib-lifecycle.md#session-comes-up) |
+| `TableIsCurrent`, `NothingStuck`, `WorkEnds` | Internal consistency; no outside source |
+
+The rules for the hold were taken from these texts, not from the code. RFC 4724, section 4.1, has a restarting speaker defer route selection for an address family until it has End-of-RIB from its peers or a timer expires, and only then advertise its routes and End-of-RIB. It does not wait for peers that restart too or lack Graceful Restart. For a held family, `HoldsItsView` and `OneEndOfRib` apply from the release on, as soon as nothing of it is owed.
 
 ## Action map
 
@@ -91,6 +104,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Pages` | `paced_shape`, `held_beside_live_unicast` |
 | `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
+| `fresh` | `Replay::released`, which names the whole family: `note_replay_release`, `Replay::coalesce_rewind`, `record_initial_replay_changes`, `send_initial_member_page` |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |
 | `InUse` | `shared_policy_transition_member_ready` |
 | `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |

@@ -17,8 +17,6 @@ One static neighbor, its session with a bounded command queue, and everything th
 - a session replaced outside a reload, as a config transaction or an API edit does it, with or without `admin_down`, or failing and leaving no neighbor
 - session crashes and the crash latch
 
-The BFD rules come from RFC 5882 §4.1 and §4.2, and from the [`[neighbors.bfd]` settings](../../docs/reference/configuration.md). The other rules are rustbgpd's own operator contract. Routes that Graceful Restart keeps are not modeled, so neither is their [removal at a BFD failure](../../docs/reference/rfc-notes.md#rfc-9384--bfd-down-cease-subcode).
-
 TLC checks the model. It does not run the Rust code. The recipe also checks that TLC takes every action. The table at the end was made by hand; nothing checks it, so it can go stale.
 
 | Property | Meaning |
@@ -44,6 +42,20 @@ All but `Restarts` are invariants. `Restarts` is a temporal property and relies 
 - It reached the crash latch.
 - Its queue had no room for the restart. The rejection then names it.
 - The session that exceeded the candidate's lower limit had itself started during the reload, because the reload rebuilt it or it crashed. rustbgpd names such a neighbor in the rejection and leaves it stopped. TLC finds this at once without the exception.
+
+## Where the rules come from
+
+Only the BFD rules have an outside source. The others are rustbgpd's own operator contract.
+
+| Rule | Source |
+|---|---|
+| `Gated` | RFC 5882 §4.1, and the [BFD settings](../../docs/reference/configuration.md#bfd-rfc-5880--5881--5882--5883) |
+| `Failed` | RFC 5882 §4.2, and the BFD settings. Routes that Graceful Restart keeps are not modeled. The daemon [removes them](../../docs/reference/rfc-notes.md#rfc-9384--bfd-down-cease-subcode) at a BFD failure, which RFC 4724 §4.2 permits. RFC 5882 §4.3.2 advises against it if BFD shares fate with the control plane |
+| `Enabled`, `StaysStopped` | Our own documentation only: [administrative state](../../docs/reference/reload-matrix.md#administrative-state) |
+| `OneAttempt`, `Restarts` | Our own documentation only: `max_prefix_action` and `max_prefix_restart_seconds` under [neighbors](../../docs/reference/configuration.md#neighbors) |
+| `Undone` | Our own documentation only: [inbound limits and import policy](../../docs/reference/reload-matrix.md#inbound-limits-and-import-policy) |
+| All invariants for [config transactions](#config-transactions) | Our own documentation only: both parts of the reload matrix above, and [ADR-0076](../../docs/adr/0076-config-transaction-model.md) |
+| `Runs`, `StopFirst`, `ExitHeld`, `ExitReturned`, `ImportOriginal` | Internal consistency; no outside source |
 
 ## Bounds
 

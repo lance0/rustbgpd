@@ -4,9 +4,9 @@ Run `just check-bfd` from the repository root to check the [model](Bfd.tla) of t
 
 Use Java (tested with OpenJDK 21), Bash and GNU coreutils. The recipe downloads TLA+ tools 1.7.4 once and verifies the pinned SHA-256, or uses `TLA2TOOLS_JAR` offline with the same check. Two TLC runs go at a time, each with four workers, a 1 GiB heap and a 300-second timeout. The whole recipe takes about a minute on a machine with eight free cores.
 
-## The rules
+## Where the rules come from
 
-The rules come from RFC 5880.
+The rules for a session come from RFC 5880. The properties in the next section follow from them, unless a row here names another source.
 
 | Rule | Source |
 |---|---|
@@ -18,8 +18,10 @@ The rules come from RFC 5880.
 | An end that is not Up sends at most one packet per second. | §6.8.3 |
 | After a detection time without packets, an end forgets the other's discriminator and its requested interval. | §6.8.1, §6.8.18 |
 | After a shutdown an end sends AdminDown for the other's detection time. | §6.8.16 |
+| The other end's shutdown is not a failure, and only a session that was Up can fail (`ShutdownIsNotFailure`, `FailureOfUp`). | RFC 5882 §3.2, §4.2 |
+| Each change gives one event, and a session settles (`OneEvent`, `Settles`). | Internal consistency; no outside source |
 
-One rule is stricter than the RFC. An end in Init or Up accepts a zero Your Discriminator only with the My Discriminator that it already knows. RFC 5880 §6.8.6 does not ask for that; it keeps a forged packet from taking the session down.
+One rule is stricter than the RFC. An end in Init or Up accepts a zero Your Discriminator only with the My Discriminator that it already knows. RFC 5880 §6.8.6 does not ask for that; it keeps a forged packet from taking the session down. BIRD 2.20.1 and 3.4.1 check this while the session is Up, and GoBGP 4.12.0 once it has learned the discriminator.
 
 ## What is checked
 

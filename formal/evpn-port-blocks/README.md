@@ -28,6 +28,15 @@ Two refusals in a row count as final here, three in the daemon. The recipe fails
 
 The last four are checked from every reachable state between two passes. The fourth of the five passes makes the slow retry of refused writes. A port whose kernel still refuses the write is excused.
 
+## Where the rules come from
+
+| Rule | Source |
+|---|---|
+| `Blocks`, `Opens` | [RFC 7432 §8.5](https://www.rfc-editor.org/rfc/rfc7432#section-8.5): a non-forwarder drops multi-destination traffic toward the segment, and the forwarder unblocks it. In single-active mode only one edge may forward any traffic (§3). Closing the whole port for that is our own choice: [ADR-0085](../../docs/adr/0085-evpn-es-interface-binding.md) |
+| `OnlyOurs`, `Releases`, `CleanStop` | Our own documentation only: [ADR-0084](../../docs/adr/0084-evpn-ethernet-segment-drain.md#amendment-2026-12-21-a-drained-segment-suppresses-bum-frames) and the [troubleshooting guide](../../docs/how-to/evpn-vtep-troubleshooting.md#access-port-still-suppresses-flooding-after-a-crash) |
+| `HonestReady`, `Steady`, `ReadySettles`, the slow retry | Our own documentation only: [BUM flooding on VLAN-aware bridges](../../docs/reference/configuration.md#bum-flooding-on-vlan-aware-bridges) |
+| `ReadSoon` | Internal consistency; no outside source |
+
 ## What the daemon cannot prevent
 
 `NoWindow` is not a rule: the recipe expects its counterexample. The kernel takes a write by ifindex, without a check of the bridge. If the port moves between the last read and the write, the block lands in the other bridge. The daemon does not own that port and leaves the block there. After a crash, a block on a port without a segment also stays. Both are in the [troubleshooting guide](../../docs/how-to/evpn-vtep-troubleshooting.md#access-port-still-suppresses-flooding-after-a-crash).
