@@ -67,8 +67,8 @@ Synced(p) ==
     Headroom([p EXCEPT !.dirty = FALSE, !.proof = Refused, !.fallback = FALSE,
                        !.tomb = {}, !.extra = {}, !.paging = FALSE, !.todo = {},
                        !.set = IF Grouped(p) THEN @ ELSE {}])
-\* settle_limit_inventory for a resync in one turn. A resync in pages does not
-\* end the resend: a limit may have been set and removed between two pages.
+\* settle_limit_inventory, at the end of either resync: it sent everything that
+\* a removed limit withheld, so it ends the resend.
 Settle(p) == IF p.cap = Max THEN Release(p) ELSE [p EXCEPT !.rebuilding = FALSE]
 
 \* The sender can miss a withdrawal only while the client is behind.
@@ -131,13 +131,13 @@ Page ==
                  Put([p EXCEPT !.todo = @ \ {k}, !.proof.keys = @ \ {k}])
 EndPages ==
     /\ c.paging /\ ~c.full /\ c.todo = {}
-    /\ Put(Synced(IF Omit = "page-settles" THEN Settle(c) ELSE c))
+    /\ Put(Synced(Settle(c)))
 
 \* drain_outbound_limit_recovery, send_route_refresh_response_with_readiness:
-\* resend the family. For a removed limit it ends the client's own count, so it
-\* waits for a resync that owes withdrawals (outbound_limit_recovery_ready).
+\* resend the family. For a removed limit it waits for a resync, which sends the
+\* family and any owed withdrawals itself (outbound_limit_recovery_ready).
 Waits(p) == p.paging \/ (p.dirty /\ p.proof.known /\ p.fallback)
-            \/ (p.cap = Max /\ Owes(p) /\ Omit # "early-resend")
+            \/ (p.cap = Max /\ p.dirty /\ Omit # "early-resend")
 Recover ==
     /\ c.due /\ ~Waits(c)
     /\ IF Cardinality(Admitted(c)) > c.cap /\ c.cap # None THEN Put([c EXCEPT !.due = FALSE])
@@ -169,7 +169,8 @@ Usage(p) ==
 \* The admission record names what the client holds, or a set or table does.
 Known(p) == p.proof.known \/ ~(p.dirty \/ p.paging) \/ (p.cap # None /\ ~p.rebuilding) \/ counted
 
-\* install_outbound_limit. `Unneeded` is outbound_limit_recovery_unneeded.
+\* install_outbound_limit. `Unneeded` is outbound_limit_recovery_unneeded. If a
+\* removed limit withheld a prefix from earlier pages, the pages start over.
 Unneeded(p) == /\ ~p.blocking /\ ~p.due /\ ~p.dirty /\ ~p.paging
 Install(p, n) ==
     LET opens == p.cap # None /\ (n = None \/ n > p.cap)
@@ -182,6 +183,8 @@ Install(p, n) ==
                       !.set = IF p.cap = None THEN first ELSE @,
                       !.rebuilding = @ \/ (p.cap = None /\ refused),
                       !.blocking = n # None /\ @,
+                      !.todo = IF p.paging /\ p.blocking /\ n = None /\ Omit # "no-rewind"
+                               THEN Keys ELSE @,
                       !.due = @ \/ (opens /\ ~Unneeded(p))]
 \* prepare_outbound_prefix_limits and the same check in install_prepared_limits
 Edit ==
