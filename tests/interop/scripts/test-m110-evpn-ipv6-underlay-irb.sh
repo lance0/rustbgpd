@@ -45,7 +45,8 @@
 # The hosted kernel-dataplane job runs once, without retry; first main
 # qualification is pending.
 #
-# Prerequisites: containerlab, grpcurl, jq, and the `vrf` kernel module.
+# Prerequisites: containerlab, grpcurl, jq, and the `vrf` and `vxlan`
+# kernel modules.
 #
 # Usage:
 #   containerlab deploy -t tests/interop/m110-evpn-ipv6-underlay-irb.clab.yml
@@ -95,6 +96,10 @@ PE2_PREFIX_KEY="[5]:[0]:[64]:[2001:db8:110:2::]"
 pe1_routes() { docker exec "$PE1" ip -6 route show table "$PE1_TABLE_ID" 2>/dev/null || true; }
 pe1_neigh()  { docker exec "$PE1" ip -6 neigh show dev "$PE1_L3VXLAN" 2>/dev/null || true; }
 pe1_fdb()    { docker exec "$PE1" bridge fdb show dev "$PE1_L3VXLAN" 2>/dev/null || true; }
+pe2_router_mac() {
+    docker exec "$PE2" vtysh -c "show evpn vni ${L3VNI} json" 2>/dev/null \
+        | jq -er '.routerMac' 2>/dev/null
+}
 
 dump_state() {
     echo "--- PE1: ip -6 route show table $PE1_TABLE_ID ---" >&2
@@ -273,25 +278,49 @@ else
     dump_state
 fi
 
-log "[5] PE1 L3 neighbor row maps $PE2_VTEP → PE2's router MAC"
-# PE2's router MAC is zebra-derived from its SVI, so the value is not
-# ours to pin; the assertion is that a link-layer address resolves the
-# IPv6 VTEP and carries the ownership flags the apply path sets.
-neigh_dump=$(pe1_neigh)
-if echo "$neigh_dump" | grep -qE "^${PE2_VTEP}[[:space:]].*lladdr" \
-    && echo "$neigh_dump" | grep -E "^${PE2_VTEP}[[:space:]]" | grep -qE "PERMANENT|extern_learn|offload"; then
-    ok "neighbor row: $(echo "$neigh_dump" | grep -E "^${PE2_VTEP}[[:space:]]" | head -1)"
+PE2_ROUTER_MAC=$(pe2_router_mac) || true
+if [ -n "$PE2_ROUTER_MAC" ]; then
+    ok "PE2 router MAC: $PE2_ROUTER_MAC"
 else
-    fail "neighbor row for $PE2_VTEP missing or wrong shape"
+    fail "could not read PE2 router MAC from show evpn vni $L3VNI json"
+    dump_state
+fi
+
+log "[5] PE1 L3 neighbor row maps $PE2_VTEP → PE2's router MAC $PE2_ROUTER_MAC"
+# The L3 apply path sets NUD_PERMANENT with NTF_EXT_LEARNED (and the BGP
+# protocol stamp): iproute2 renders `extern_learn PERMANENT proto bgp`.
+# Require the exact ownership flags and PE2's runtime router MAC; an
+# `offload` or partial-flag match is not accepted.
+neigh_dump=$(pe1_neigh)
+neigh_line=$(echo "$neigh_dump" | grep -E "^${PE2_VTEP}[[:space:]]" | head -1)
+if [ -n "$PE2_ROUTER_MAC" ] \
+    && [ -n "$neigh_line" ] \
+    && echo "$neigh_line" | grep -qF "lladdr $PE2_ROUTER_MAC" \
+    && echo "$neigh_line" | grep -qw 'extern_learn' \
+    && echo "$neigh_line" | grep -qw 'PERMANENT' \
+    && ! echo "$neigh_line" | grep -qw 'offload'; then
+    ok "neighbor row: $neigh_line"
+else
+    fail "neighbor row for $PE2_VTEP missing PE2 MAC $PE2_ROUTER_MAC or exact extern_learn+PERMANENT flags"
     echo "$neigh_dump" >&2
 fi
 
-log "[6] PE1 L3VXLAN FDB row maps PE2's router MAC → dst $PE2_VTEP"
+log "[6] PE1 L3VXLAN FDB row maps PE2's router MAC $PE2_ROUTER_MAC → dst $PE2_VTEP"
 fdb_dump=$(pe1_fdb)
-if echo "$fdb_dump" | grep -F "dst $PE2_VTEP" | grep -q 'self'; then
-    ok "FDB row: $(echo "$fdb_dump" | grep -F "dst $PE2_VTEP" | head -1)"
+fdb_line=""
+expected_fdb="$PE2_ROUTER_MAC dst $PE2_VTEP self"
+while IFS= read -r line; do
+    case "$line" in
+        "$expected_fdb"|"$expected_fdb "*)
+            fdb_line=$line
+            break
+            ;;
+    esac
+done <<<"$fdb_dump"
+if [ -n "$PE2_ROUTER_MAC" ] && [ -n "$fdb_line" ]; then
+    ok "FDB row: $fdb_line"
 else
-    fail "no L3VXLAN FDB row with dst $PE2_VTEP — the encap target for the L3VNI is missing"
+    fail "no L3VXLAN FDB row for PE2 router MAC $PE2_ROUTER_MAC -> dst $PE2_VTEP self"
     echo "$fdb_dump" >&2
 fi
 

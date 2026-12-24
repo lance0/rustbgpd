@@ -18,6 +18,7 @@
 #   docker build --target dev -t rustbgpd:dev .
 #   bash tests/interop/scripts/gen-m54-certs.sh   # certs reused
 #   containerlab deploy -t tests/interop/m56-gnmi-onchange-frr.clab.yml
+#   gnmic, grpcurl and jq installed on the host
 #
 # Usage:
 #   bash tests/interop/scripts/test-m56-gnmi-onchange-frr.sh
@@ -173,15 +174,13 @@ main() {
         printf '  output:\n%s\n' "$initial" >&2
     fi
 
-    # gnmic prints `sync_response` under at least one of its output
-    # modes; some versions render it as a separate key `sync-response`.
-    if grep -qiE 'sync[_-]response' <<<"$initial"; then
+    # gnmic 0.46.0 with --format json prints the marker as
+    # `"sync-response": true`. Require the true marker, not any text.
+    if grep -qE '"sync[_-]response"[[:space:]]*:[[:space:]]*true' <<<"$initial"; then
         ok "Initial sync_response marker observed"
     else
-        # Not all gnmic versions print sync_response in --format json;
-        # treat as informational rather than a hard fail so a future
-        # gnmic upgrade doesn't break CI.
-        log "WARN: sync_response marker not visible (gnmic render quirk; acceptable)"
+        fail "Initial snapshot did not include a true sync_response marker"
+        printf '  output:\n%s\n' "$initial" >&2
     fi
 
     # --- Test 2b: Post-flap transition delivery. Subscribe in the
@@ -230,6 +229,9 @@ main() {
 
     # --- Test 3: Reconnect yields a FRESH initial snapshot, no replay. -------
     log "Verifying reconnect = fresh snapshot (no replay)..."
+    # Let the pre-reconnect flap finish on both sides before opening the
+    # new stream, so any old transition in it is a replay.
+    wait_frr_established "$FRR_PEER" "10.56.0.1" "M56 FRR peer after flap" || true
     wait_neighbor_established
     local reconnect_log
     reconnect_log=$(gnmic_mtls_timeout 4s subscribe \
@@ -237,13 +239,13 @@ main() {
         --mode stream \
         --stream-mode on-change \
         --path "$OC_BGP/neighbors/neighbor[neighbor-address=*]/state/session-state" 2>&1 || true)
-    # Fresh snapshot: ESTABLISHED appears at least once for the
-    # currently-up peer. gNMI ON_CHANGE does not replay the
-    # disconnected-window transitions.
-    if grep -Fq 'ESTABLISHED' <<<"$reconnect_log"; then
-        ok "Reconnect delivered a fresh initial snapshot with current state"
+    # Fresh snapshot: ESTABLISHED is the current state, and no earlier
+    # session transition appears (no old transition may be replayed).
+    if grep -Fq 'ESTABLISHED' <<<"$reconnect_log" \
+        && ! grep -qE 'IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM' <<<"$reconnect_log"; then
+        ok "Reconnect delivered current ESTABLISHED state with no old transition replay"
     else
-        fail "Reconnect did not deliver a fresh initial snapshot"
+        fail "Reconnect replayed an old transition or missed current ESTABLISHED state"
         printf '  output:\n%s\n' "$reconnect_log" >&2
     fi
 

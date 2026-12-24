@@ -2,14 +2,15 @@
 # M13 interop test — Policy Engine
 #
 # Validates: import/export policy actions end-to-end with FRR.
-#   - Import: set_local_pref, set_community_add, AS_PATH regex match, prefix deny
+#   - Import: set_local_pref, set_community_add, AS_PATH regex match, prefix deny (> /24)
 #   - Export: set_med, set_as_path_prepend, prefix deny filter
+#   - Plain eBGP export strips non-transitive Extended Communities
 #
 # Topology: FRR-A (AS 65002) → rustbgpd (AS 65001) → FRR-B (AS 65003)
 #
 # Prerequisites:
 #   - containerlab deployed: containerlab deploy -t tests/interop/m13-policy-frr.clab.yml
-#   - grpcurl installed on the host
+#   - grpcurl, jq and python3 installed on the host
 #
 # Usage:
 #   bash tests/interop/scripts/test-m13-policy-frr.sh
@@ -141,6 +142,89 @@ sys.exit(1)
         fail "10.10.0.0/16 missing community 65001:100"
         echo "$best" | grep -A10 "10.10.0.0" || true
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Test 8: Import policy — deny-long-prefixes rejects a prefix longer than /24
+# ---------------------------------------------------------------------------
+test_import_deny_long_prefix() {
+    log "Test 8: Import policy — deny-long-prefixes rejects 10.200.1.0/25"
+    local long_prefix="10.200.1.0"
+    local long_len=25
+    local control="192.168.1.0"
+
+    # Originate a /25 from FRR-A. The import chain's deny-long-prefixes
+    # term matches 0.0.0.0/0 ge 25 le 32 and must reject it.
+    if ! docker exec "$FRR_A" vtysh -c "configure terminal" \
+        -c "ip route ${long_prefix}/${long_len} blackhole" \
+        -c "router bgp 65002" -c "address-family ipv4 unicast" \
+        -c "network ${long_prefix}/${long_len}" >/dev/null 2>&1; then
+        fail "FRR-A could not originate ${long_prefix}/${long_len}"
+        return
+    fi
+
+    local sourced=0
+    for i in $(seq 1 15); do
+        if docker exec "$FRR_A" vtysh -c "show bgp ipv4 unicast ${long_prefix}/${long_len} json" 2>/dev/null \
+            | jq -e --arg p "${long_prefix}/${long_len}" '.prefix == $p' >/dev/null 2>&1; then
+            sourced=1
+            break
+        fi
+        sleep 1
+    done
+    if [ "$sourced" -ne 1 ]; then
+        fail "FRR-A did not originate ${long_prefix}/${long_len}"
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "router bgp 65002" -c "address-family ipv4 unicast" \
+            -c "no network ${long_prefix}/${long_len}" >/dev/null 2>&1 || true
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "no ip route ${long_prefix}/${long_len} blackhole" >/dev/null 2>&1 || true
+        return
+    fi
+    sleep 2
+
+    local received
+    if ! received=$(grpc_list_received); then
+        fail "ListReceivedRoutes query failed"
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "router bgp 65002" -c "address-family ipv4 unicast" \
+            -c "no network ${long_prefix}/${long_len}" >/dev/null 2>&1 || true
+        docker exec "$FRR_A" vtysh -c "configure terminal" \
+            -c "no ip route ${long_prefix}/${long_len} blackhole" >/dev/null 2>&1 || true
+        return
+    fi
+
+    # Prove the query returned the accepted control route before trusting
+    # absence of the denied /25.
+    if echo "$received" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+routes = data.get('routes', [])
+sys.exit(0 if any(r.get('prefix') == '$control' and r.get('prefixLength') == 24 for r in routes) else 1)
+" 2>/dev/null; then
+        ok "ListReceivedRoutes query worked and holds control route $control/24"
+    else
+        fail "ListReceivedRoutes query malformed or missing control route $control/24"
+        echo "$received" >&2
+    fi
+
+    if echo "$received" | python3 -c "
+import json, sys
+data = json.load(sys.stdin)
+routes = data.get('routes', [])
+sys.exit(1 if any(r.get('prefix') == '$long_prefix' and r.get('prefixLength') == $long_len for r in routes) else 0)
+" 2>/dev/null; then
+        ok "10.200.1.0/25 is absent from ListReceivedRoutes after deny-long-prefixes"
+    else
+        fail "10.200.1.0/25 was not rejected by deny-long-prefixes"
+        echo "$received" | grep -A6 "$long_prefix" >&2 || true
+    fi
+
+    docker exec "$FRR_A" vtysh -c "configure terminal" \
+        -c "router bgp 65002" -c "address-family ipv4 unicast" \
+        -c "no network ${long_prefix}/${long_len}" >/dev/null 2>&1 || true
+    docker exec "$FRR_A" vtysh -c "configure terminal" \
+        -c "no ip route ${long_prefix}/${long_len} blackhole" >/dev/null 2>&1 || true
 }
 
 # ---------------------------------------------------------------------------
@@ -358,6 +442,7 @@ main() {
     test_import_community_add
     test_import_local_pref_all_routes
     test_export_deny
+    test_import_deny_long_prefix
     test_export_med
     test_export_as_path_prepend
 
