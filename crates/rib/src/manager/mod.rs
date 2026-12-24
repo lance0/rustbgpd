@@ -10573,7 +10573,11 @@ impl RibManager {
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
                 let boost = self.pcb_burst_due();
-                if !boost && registration_primary_due && self.drain_ready_updates().await {
+                if !boost
+                    && !self.catch_up_unfinished()
+                    && registration_primary_due
+                    && self.drain_ready_updates().await
+                {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;

@@ -21,6 +21,11 @@ crates/rib/src/loc_rib.rs LocRib::take_scan_page
 crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member
 crates/rib/src/manager/initial_member_replay.rs RibManager::replay_writer_current
+crates/rib/src/manager/initial_member_replay.rs RibManager::service_initial_member_replay
+crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_owed
+crates/rib/src/manager/initial_member_replay.rs RibManager::count_repair_page
+crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_unfinished
+crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_initial_member
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::take_ordered_turn
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::push
 crates/rib/src/manager/source_departure.rs SourceDeparture::classify

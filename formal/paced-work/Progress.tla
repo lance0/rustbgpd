@@ -1,30 +1,72 @@
 --------------------------- MODULE Progress ---------------------------
-EXTENDS PacedWork
+EXTENDS PacedWork, Sequences
 CONSTANT Focus
-ASSUME Focus \in Jobs \cup {"large", "access"}
+ASSUME Focus \in Jobs \cup {"large", "access", "clients"}
 
 \* The producer stays runnable after completion. No fairness on its contents.
-Pair == Focus \in {"first", "replay", "access"}
+Pair == Focus \in {"first", "replay", "access", "clients"}
 Keys == {"A", "B"}
 Cost == IF Focus = "large" THEN 4 ELSE 2
 Burst == 4
 Lag == 2
-VARIABLES turn, member, behind, sealed, slots, pcb
-allVars == <<vars, turn, member, behind, sealed, slots, pcb>>
+\* A replay that sent this many pages with only repairs left is owed a
+\* catch-up. One such turn sends up to CatchUp pages; the time limit can cut
+\* it to one. The last unfinished turn takes the counted one-turn path.
+\* Rust: four pages, eight pages, eight turns.
+Repairs == 2
+CatchUp == 3
+Unfinished == 2
+Replay == [work |-> Fresh, pages |-> 0, unfinished |-> 0]
+VARIABLES turn, member, behind, sealed, slots, pcb, clients
+allVars == <<vars, turn, member, behind, sealed, slots, pcb, clients>>
 Start ==
     /\ Init /\ ~claimed
     /\ job = CASE Pair -> "first" [] Focus = "large" -> "pcb" [] OTHER -> Focus
-    /\ turn = "input" /\ member = Fresh /\ behind = 0 /\ sealed = FALSE
+    /\ turn = "input" /\ member = Replay /\ behind = 0 /\ sealed = FALSE
     /\ slots = [due |-> [open \in BOOLEAN |-> FALSE], head |-> "a",
                 joined |-> FALSE, sent |-> {}, log |-> 0, pending |-> FALSE]
     /\ pcb = [left |-> [k \in Keys |-> Cost], lost |-> [k \in Keys |-> 0],
               active |-> "A", burst |-> 0, share |-> 0, reported |-> FALSE,
               pause |-> 0, owed |-> 0, bad |-> FALSE]
+    /\ \E queue \in {<<"a", "b">>, <<"b", "a">>} :
+        clients = [at |-> [i \in {"a", "b"} |-> Replay], queue |-> queue]
 
 Write(j,s,n) ==
     IF s.phase # "scan" THEN s
     ELSE IF s.debt+n > 4 THEN Overflow(j,s)
     ELSE [s EXCEPT !.debt = @+n]
+
+\* Repairs past half the log take every page, so discovery needs the
+\* catch-up as much as the last repairs do.
+Owed(c) == c.work.phase = "scan" /\ (c.work.debt > 2 \/ c.pages = Repairs)
+Send(c) ==
+    LET s == c.work
+        repair == s.left = 0 /\ s.debt > 0 /\ c.pages < Repairs
+    IN [c EXCEPT !.work = Page(s), !.pages = IF repair THEN @+1 ELSE @]
+RECURSIVE Pages(_, _)
+Pages(c,n) == IF n = 0 \/ c.work.left+c.work.debt = 0 THEN c ELSE Pages(Send(c),n-1)
+\* Unfinished: every key was offered before, or the scan has not moved.
+CatchUpTurn(c,sent) ==
+    LET next == Pages(c,sent)
+        s == next.work
+    IN IF s.left+s.debt = 0 THEN [next EXCEPT !.work = Finish(s)]
+       ELSE IF s.left < c.work.left THEN next
+       ELSE IF c.unfinished+1 = Unfinished THEN [next EXCEPT !.work = Whole(s,"lag")]
+       ELSE [next EXCEPT !.unfinished = @+1]
+\* One page. Inside a batch it cannot finish the replay.
+PageTurn(c,open) ==
+    LET next == IF c.work.phase = "scan" THEN Send(c) ELSE c
+    IN IF c.work.phase = "scan" /\ (open \/ next.work.left+next.work.debt > 0) THEN next
+       ELSE IF open THEN c
+       ELSE [next EXCEPT !.work = Poll(c.work)]
+ReplayTurn(c,open,sent) ==
+    IF ~open /\ Owed(c) THEN CatchUpTurn(c,sent) ELSE PageTurn(c,open)
+\* A new scan has new counters.
+Changed(c,s) == IF s.phase = "scan" THEN [c EXCEPT !.work = s]
+                ELSE [Replay EXCEPT !.work = s]
+\* An unfinished catch-up borrows the next intake slot, unless its writer
+\* still holds the pages of the last one.
+Borrows(c,parked) == c.unfinished > 0 /\ Owed(c) /\ ~parked
 
 \* One slot before distribution and one at the boundary. Only the latter
 \* can publish or send the marker. Alternate independently in each class.
@@ -55,15 +97,47 @@ Access(open) ==
        /\ UNCHANGED <<work, member, sealed, pcb>>
 
 \* Dense coalescing suffix: one chunk per message, no pending distribution
-\* at admission. Retain the old cycles only if the new slots permit them.
-Shared(open) ==
-    LET founder == work.phase # "done" /\ (Founder(open) \/ member.phase = "done")
+\* at admission. An overflow of either log starts its scan over.
+Shared(input) ==
+    \E parked \in BOOLEAN, sent \in 1..CatchUp :
+    LET open == input /\ ~Borrows(member,parked)
+        founder == work.phase # "done" /\ (Founder(open) \/ member.work.phase = "done")
         page(s) == IF open THEN PrivatePage(s) ELSE Poll(s)
+        next == IF founder THEN member ELSE ReplayTurn(member,open,sent)
     IN /\ \E n \in (IF open THEN 0..1 ELSE {0}) :
           /\ work' = Write("first", IF founder THEN page(work) ELSE work, n)
-          /\ member' = Write("replay", IF founder THEN member ELSE page(member), n)
+          /\ member' = Changed(next,Write("replay",next.work,n))
        /\ slots' = [slots EXCEPT !.due = NextDue(open, founder)]
        /\ UNCHANGED <<behind, sealed, pcb>>
+
+\* Two replays take turns in step with batches that open and close, and a
+\* new client joins each time "b" ends: without the catch-up's choice, "a"
+\* can meet nothing but open batches. The changed keys fit the log, so no
+\* overflow ends a replay by restarts and lag.
+Clients(input) ==
+    \E parked \in BOOLEAN, sent \in 1..CatchUp :
+    LET queue == clients.queue
+        at == clients.at
+        open == input /\ ~Borrows(at[queue[1]],parked)
+        owed == {i \in 1..Len(queue) : ~open /\ Owed(at[queue[i]])}
+        pick == IF owed = {} THEN 1 ELSE CHOOSE i \in owed : \A k \in owed : i <= k
+        who == queue[pick]
+        rest == SubSeq(queue,1,pick-1) \o SubSeq(queue,pick+1,Len(queue))
+        served == ReplayTurn(at[who],open,sent)
+        \* A handover leaves the queue: the dirty tick runs the one turn.
+        ended == ~Active(served.work)
+        next == IF ended /\ who = "b" THEN Replay ELSE served
+        \* Only the marker is left, and it waits at the front for the boundary.
+        marker == open /\ at[who].work.phase = "scan" /\ at[who].work.left+at[who].work.debt = 0
+        full(s,n) == IF s.phase = "scan" /\ s.debt+n <= 4 THEN [s EXCEPT !.debt = @+n] ELSE s
+    IN \E n \in (IF open THEN 0..1 ELSE {0}) :
+            clients' = [
+                at |-> [i \in {"a", "b"} |->
+                    LET c == IF i = who THEN next ELSE at[i]
+                    IN [c EXCEPT !.work = full(@,n)]],
+                queue |-> CASE ended /\ who = "a" -> rest
+                            [] marker \/ next.unfinished > at[who].unfinished -> <<who>> \o rest
+                            [] OTHER -> Append(rest,who)]
 
 \* A lone founder after discovery. A changed key needs a fresh rank.
 \* Only a discarded partial rank counts; a committed key resets its count.
@@ -115,7 +189,9 @@ ReloadPoll ==
 Input ==
     /\ turn = "input" /\ turn' = "poll"
     /\ UNCHANGED <<job, claimed, offered, held, priorAge>>
+    /\ IF Focus = "clients" THEN Clients(TRUE) ELSE UNCHANGED clients
     /\ CASE Focus = "access" -> Access(TRUE)
+         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb>>
          [] Pair -> Shared(TRUE)
          [] job = "pcb" /\ Active(work) -> RankInput
          [] job = "reload" -> ReloadInput
@@ -124,7 +200,9 @@ Input ==
 Serve ==
     /\ turn = "poll" /\ turn' = "input"
     /\ UNCHANGED <<job, claimed, offered, held, priorAge>>
+    /\ IF Focus = "clients" THEN Clients(FALSE) ELSE UNCHANGED clients
     /\ CASE Focus = "access" -> Access(FALSE)
+         [] Focus = "clients" -> UNCHANGED <<work, member, behind, sealed, slots, pcb>>
          [] Pair -> Shared(FALSE)
          [] job = "pcb" /\ Active(work) -> RankPoll
          [] job = "reload" -> ReloadPoll
@@ -132,9 +210,11 @@ Serve ==
                      /\ UNCHANGED <<member, behind, sealed, slots, pcb>>
 
 Spec == Start /\ [][Input \/ Serve]_allVars /\ WF_allVars(Input) /\ WF_allVars(Serve)
-Recorded == FallbackRecorded /\ Counted("replay",member)
+Recorded == FallbackRecorded /\ Counted("replay",member.work)
+            /\ \A i \in {"a", "b"} : Counted("replay",clients.at[i].work)
 FairShare == ~pcb.bad /\ pcb.pause <= Burst /\ pcb.owed <= Burst
 Completes == <>(CASE Focus = "access" -> slots.joined /\ slots.sent = {"a","b"}
-                  [] Focus = "replay" -> member.phase = "done"
+                  [] Focus = "replay" -> member.work.phase = "done"
+                  [] Focus = "clients" -> ~Active(clients.at["a"].work)
                   [] OTHER -> work.phase = "done")
 =======================================================================

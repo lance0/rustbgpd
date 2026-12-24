@@ -76,7 +76,7 @@ const ROWS: usize = PAGES as usize * REGISTRATION_PAGE_SIZE;
 struct Published {
     manager: RibManager,
     tx: mpsc::Sender<RibUpdate>,
-    _founder: mpsc::Receiver<OutboundRouteUpdate>,
+    founder: mpsc::Receiver<OutboundRouteUpdate>,
     _dual_founder: Option<mpsc::Receiver<OutboundRouteUpdate>>,
 }
 
@@ -120,7 +120,7 @@ fn published_shape(rows: usize, dual: bool) -> Published {
     Published {
         manager,
         tx,
-        _founder: founder,
+        founder,
         _dual_founder: dual_founder,
     }
 }
@@ -144,7 +144,7 @@ async fn rejoin_within(joiners: u8, replays: Option<usize>) -> Rejoin {
     let Published {
         mut manager,
         tx,
-        _founder,
+        founder: _founder,
         ..
     } = published();
     if let Some(replays) = replays {
@@ -292,7 +292,7 @@ async fn empty_flowspec_rejoin_keeps_one_page_per_poll() {
             let Published {
                 mut manager,
                 tx,
-                _founder,
+                founder: _founder,
                 _dual_founder,
             } = published_shape(ROWS, dual);
             let clients = (1..=k)
@@ -328,7 +328,7 @@ fn check_first_rule_order(family: (Afi, Safi)) {
         let Published {
             mut manager,
             tx: _tx,
-            _founder,
+            founder: _founder,
             ..
         } = published();
         let mut rx = client(&mut manager, 1, capacity, None, &families);
@@ -402,7 +402,7 @@ async fn mixed_replay_preserves_private_withdrawals_and_forced_refresh() {
         let Published {
             mut manager,
             tx: _tx,
-            _founder,
+            founder: _founder,
             ..
         } = published();
         let peer = receiver(1);
@@ -1288,7 +1288,7 @@ async fn release_one_holder(waiters: u8, budget: bool, down: bool) {
     let Published {
         mut manager,
         tx,
-        _founder,
+        founder: _founder,
         _dual_founder,
     } = published;
     // Admission precedes the first send. Park every holder with a real
@@ -1357,7 +1357,7 @@ async fn a_failed_replay_pinning_a_shared_pool_does_not_block_a_join() {
     let Published {
         mut manager,
         tx,
-        _founder,
+        founder: _founder,
         _dual_founder,
     } = published;
     let blocked = rs_client(&mut manager, 2, 1);

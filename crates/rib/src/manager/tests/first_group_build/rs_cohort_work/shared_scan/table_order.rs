@@ -333,7 +333,7 @@ fn moving_table(anchored: bool) -> u16 {
     let Published {
         mut manager,
         tx: _tx,
-        _founder: mut founder,
+        mut founder,
         ..
     } = published_with(rows.into());
     let anchor: Vec<_> = (0..page)
