@@ -526,6 +526,10 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_unit() {
                 })
                 .unwrap();
             assert!(manager.drain_primary_unit(true).is_some());
+            // The large table leaves the sentinel to a page. Reads wait for it.
+            assert!(stale.try_recv().is_err());
+            drain_source_departure(&mut manager);
+            manager.drain_queries(2);
             assert!(stale.try_recv().unwrap().is_none());
             assert_eq!(
                 count.try_recv().unwrap(),

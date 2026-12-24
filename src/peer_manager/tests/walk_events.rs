@@ -3098,7 +3098,7 @@ async fn held_bfd_peer() -> (PeerManager, IpAddr, TcpListener) {
         .as_mut()
         .unwrap()
         .held_down
-        .insert(peer, BfdHold::Failure);
+        .insert(peer, BfdHold::Recheck);
     tokio::spawn(async move {
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             answer(update);
@@ -3123,7 +3123,6 @@ async fn a_start_retry_moves_to_the_replacement_inside_a_generation() {
         .await;
     assert_ne!(mgr.peers[&key(peer)].session_id(), crashed);
     mgr.abort_bfd_reload();
-    tokio::time::sleep(Duration::from_millis(150)).await;
     mgr.retry_due_bfd_commands();
     assert!(!mgr.bfd_withholding(&peer));
     tokio::time::timeout(Duration::from_secs(5), listener.accept())

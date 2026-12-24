@@ -56,13 +56,14 @@ pub(in crate::peer_manager) struct LimitTrial {
     receipt: Receipt,
     first_session: u64,
     incidents: BTreeMap<Owner, Incident>,
-    /// Once the rollback of the trial is staged: the interface-only neighbors
-    /// whose session settings it changes.
-    undone_ports: Option<BTreeSet<String>>,
+    /// Once an undo is staged: its first new session and the interface-only
+    /// neighbors whose session settings it changes. The session number
+    /// separates stops during this attempt from earlier stops of the trial.
+    undone_ports: Option<(u64, BTreeSet<String>)>,
     /// The priors of the neighbors the trial deleted, for whichever undo adds
     /// them back. An abort or expiry adds them from the configuration, which
     /// has no operator state and no holds.
-    deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
+    pub(super) deleted: BTreeMap<PeerKey, PeerManagerNeighborConfig>,
 }
 
 impl LimitTrial {
@@ -159,7 +160,15 @@ impl PeerManager {
 
     /// An operator's enable or disable owns the neighbor from here on.
     pub(in crate::peer_manager) fn note_trial_admin(&mut self, peer: &PeerKey, enabled: bool) {
-        if enabled || !self.peers.contains_key(peer) {
+        // A new range member can occupy a deleted neighbor's address.
+        if let Some(prior) = self
+            .limit_trial
+            .as_mut()
+            .and_then(|trial| trial.deleted.get_mut(peer))
+        {
+            super::set_saved_admin(prior, enabled);
+        }
+        if enabled {
             self.exclude_trial_restart(peer);
         } else {
             self.forfeit_max_prefix_restart(peer);
@@ -199,19 +208,51 @@ impl PeerManager {
         };
         if let Some(trial) = &mut self.limit_trial {
             let ports = restored.neighbors.interface_only().iter();
-            trial.undone_ports = Some(
+            trial.undone_ports = Some((
+                self.next_session_id,
                 ports
                     .filter_map(|port| port.interface.clone())
                     .filter(|name| settings(tried, name) != settings(restored, name))
                     .collect(),
-            );
+            ));
         }
     }
 
-    /// The staged rollback failed: its trial goes on.
-    pub(in crate::peer_manager) fn cancel_trial_undo(&mut self) {
-        if let Some(trial) = &mut self.limit_trial {
-            trial.undone_ports = None;
+    /// The staged rollback failed. Its trial goes on, including the
+    /// incident history needed by a retry. Only stops from the attempted
+    /// restore are new: earlier countdowns belong to the trial.
+    pub(in crate::peer_manager) async fn cancel_trial_undo(&mut self, restored: bool) {
+        let Some((first, _)) = self
+            .limit_trial
+            .as_mut()
+            .and_then(|trial| trial.undone_ports.take())
+        else {
+            return;
+        };
+        if restored && first != self.next_session_id {
+            let mut trial = self.limit_trial.take().expect("staged undo");
+            let report = self.settle_trial_limits(&trial, Some(first)).await;
+            // A stop lifted by this settlement cannot turn a later breach
+            // into a repeat. Earlier stops and operator exclusions still count.
+            trial.incidents.retain(|owner, incident| {
+                let Incident::First(breach) = incident else {
+                    return true;
+                };
+                breach.source < first
+                    || match owner {
+                        Owner::Peer(peer) => self.max_prefix_latches.contains_key(peer),
+                        Owner::Port(name) => {
+                            self.held_latch(name).is_some()
+                                || self
+                                    .unnumbered_bound_peer(name)
+                                    .is_some_and(|peer| self.max_prefix_latches.contains_key(&peer))
+                        }
+                    }
+            });
+            self.limit_trial = Some(trial);
+            if !report.is_empty() {
+                tracing::info!(%report, "settled prefix limits after failed transaction rollback");
+            }
         }
     }
 
@@ -230,7 +271,7 @@ impl PeerManager {
             .is_some_and(|trial| trial.disabled(&Owner::Port(name.to_owned())))
     }
 
-    fn undoing_trial(&self) -> Option<&LimitTrial> {
+    pub(super) fn undoing_trial(&self) -> Option<&LimitTrial> {
         (self.limit_trial.as_deref()).filter(|trial| trial.undone_ports.is_some())
     }
 
@@ -299,16 +340,16 @@ impl PeerManager {
 
     fn restored_trial_peer(
         &mut self,
-        owner: Owner,
+        owner: &Owner,
         breach: &Breach,
         report: &mut LimitReport<'_>,
     ) -> Option<PeerKey> {
         let name = match owner {
-            Owner::Peer(peer) => return Some(peer),
+            Owner::Peer(peer) => return Some(peer.clone()),
             Owner::Port(name) => name,
         };
-        if let Some(peer) = self.unnumbered_bound_peer(&name) {
-            if self.binding_needs_replacement(&name, &self.current_config) {
+        if let Some(peer) = self.unnumbered_bound_peer(name) {
+            if self.binding_needs_replacement(name, &self.current_config) {
                 if let Some(latch) = self.max_prefix_latches.get(&peer)
                     && latch.source_session_id == breach.source
                 {
@@ -318,24 +359,23 @@ impl PeerManager {
             }
             return Some(peer);
         }
-        #[cfg(target_os = "linux")]
-        if let Some(neighbor) = self.current_config.neighbors.interface_only_on(&name)
+        if let Some(neighbor) = self.current_config.neighbors.interface_only_on(name)
             && let Ok(resolved) = self
                 .current_config
                 .resolve_unbound_interface_neighbor(neighbor)
         {
             if resolved.admin_down.is_none()
                 && breach.covered_by(ImportLimits::from(&resolved.transport_config))
-                && self.release_held_trial_limit(&name, breach.source)
+                && self.release_held_trial_limit(name, breach.source)
             {
                 report.entry(format_args!(
                     "{name} stopped by rolled-back limit, waiting for a binding"
                 ));
             } else if let Some(latch) = self
-                .held_latch(&name)
+                .held_latch(name)
                 .filter(|latch| latch.source_session_id == breach.source)
             {
-                report.stopped(&name, latch, format_args!(": an enable needs a binding"));
+                report.stopped(name, latch, format_args!(": an enable needs a binding"));
             }
         }
         None
@@ -350,9 +390,13 @@ impl PeerManager {
         &mut self,
         first_session: u64,
         undone_ports: Option<&BTreeSet<String>>,
+        failed_undo: Option<u64>,
     ) {
         let undone_port = |name: &str| undone_ports.is_some_and(|ports| ports.contains(name));
         let settle = |latch: &mut MaxPrefixLatch, undone: bool, admin_down: bool, seconds| {
+            if failed_undo.is_some_and(|first| latch.source_session_id < first) {
+                return;
+            }
             if undone && admin_down && latch.source_session_id >= first_session {
                 latch.deadline = None;
             }
@@ -363,9 +407,9 @@ impl PeerManager {
             let Some(managed) = self.peers.get(&peer) else {
                 continue;
             };
-            // An abort or expiry cancels the countdown of a static neighbor
-            // itself when it replaces the session. A refused save leaves it
-            // running, and only the new session tells that it did.
+            // For restored admin_down, abort and expiry already canceled
+            // the static timer at replacement. A refused save can leave it
+            // running; the new session identifies the replaced neighbor.
             let session = managed.session_id();
             let mut undone = undone_ports.is_none()
                 && (self.max_prefix_latches.get(&peer))
@@ -441,7 +485,19 @@ impl PeerManager {
         }
         let trial = self.limit_trial.take().expect("matching trial");
         self.settle_trial_deleted_ports();
-        self.settle_restored_timers(trial.first_session, trial.undone_ports.as_ref());
+        self.settle_trial_limits(&trial, None).await
+    }
+
+    async fn settle_trial_limits(
+        &mut self,
+        trial: &LimitTrial,
+        failed_undo: Option<u64>,
+    ) -> String {
+        self.settle_restored_timers(
+            trial.first_session,
+            trial.undone_ports.as_ref().map(|(_, ports)| ports),
+            failed_undo,
+        );
         let mut message = String::new();
         let mut report = LimitReport {
             message: &mut message,
@@ -449,11 +505,14 @@ impl PeerManager {
             omitted: 0,
         };
         let mut due = Vec::new();
-        for (owner, incident) in trial.incidents {
+        for (owner, incident) in &trial.incidents {
             let Incident::First(breach) = incident else {
                 continue;
             };
-            let Some(peer) = self.restored_trial_peer(owner, &breach, &mut report) else {
+            if failed_undo.is_some_and(|first| breach.source < first) {
+                continue;
+            }
+            let Some(peer) = self.restored_trial_peer(owner, breach, &mut report) else {
                 continue;
             };
             let Some(latch) = self

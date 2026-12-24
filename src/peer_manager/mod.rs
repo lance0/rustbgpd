@@ -61,171 +61,7 @@ pub(crate) use dynamic::in_dynamic_range;
 pub(crate) use policy::reset_sessions_without_route_refresh;
 pub(crate) use rotation::TCP_AO_AWAITING_PEER_PREFIX;
 mod snapshot;
-#[cfg(target_os = "linux")]
 mod unnumbered;
-/// Interface-only neighbors need Linux; configuration validation refuses
-/// them elsewhere, so this stand-in is never constructed.
-#[cfg(not(target_os = "linux"))]
-mod unnumbered {
-    use rustbgpd_api::peer_types::PeerKey;
-    use std::net::IpAddr;
-
-    pub(crate) enum Unnumbered {}
-    pub(crate) enum DiscoveryEvent {}
-    pub(super) enum GtsmCompletion {}
-    #[derive(Default)]
-    pub(crate) struct UnnumberedRuntime {
-        pub(crate) config_due: bool,
-    }
-
-    impl UnnumberedRuntime {
-        pub(super) fn clear_gtsm_in_flight(&mut self) {}
-        pub(super) fn retain_trial_deleted(&mut self, _: impl Fn(&str) -> bool) {}
-        pub(super) fn set_trial_deleted_graceful_shutdown(&mut self, _: bool) {}
-    }
-
-    impl Unnumbered {
-        pub(super) async fn shutdown(self) {
-            match self {}
-        }
-
-        pub(super) fn set_held_graceful_shutdown(&mut self, _: bool, _: impl Fn(&str) -> bool) {
-            match *self {}
-        }
-    }
-
-    impl super::PeerManager {
-        pub(super) async fn receive_discovery_event(
-            _: &mut Option<Box<Unnumbered>>,
-        ) -> Option<DiscoveryEvent> {
-            std::future::pending().await
-        }
-        pub(super) fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
-            match event {}
-        }
-        pub(super) async fn receive_gtsm_completion(_: &mut UnnumberedRuntime) -> GtsmCompletion {
-            std::future::pending().await
-        }
-        pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
-            match completion {}
-        }
-        pub(super) fn unnumbered_reconcile_due(&self) -> bool {
-            false
-        }
-        pub(super) async fn reconcile_unnumbered(&mut self) {}
-        pub(super) fn feed_unnumbered_links(&mut self) {}
-        pub(super) fn note_unnumbered_session_state(
-            &mut self,
-            _: &PeerKey,
-            _: rustbgpd_fsm::SessionState,
-            _: rustbgpd_fsm::SessionState,
-        ) {
-        }
-        pub(super) fn recheck_refused_bindings(&mut self) {}
-        pub(super) fn note_unnumbered_session_idle(&mut self, _: &PeerKey) {}
-        pub(super) fn unnumbered_retry_at(&self) -> Option<tokio::time::Instant> {
-            None
-        }
-        pub(super) fn unnumbered_retry_due(&mut self) {}
-        pub(super) fn unnumbered_owner_of(&self, _: &PeerKey) -> Option<&str> {
-            None
-        }
-        pub(super) fn unnumbered_binding_endpoints(&self) -> Vec<(IpAddr, String)> {
-            Vec::new()
-        }
-        pub(super) fn binding_needs_replacement(&self, _: &str, _: &crate::config::Config) -> bool {
-            false
-        }
-        pub(super) fn unnumbered_stopped(&self, _: &PeerKey) -> bool {
-            false
-        }
-        pub(super) fn unnumbered_presence_reason(&self, _: &PeerKey) -> Option<&'static str> {
-            None
-        }
-        pub(super) fn unnumbered_bound_addresses(&self) -> std::collections::HashSet<IpAddr> {
-            std::collections::HashSet::new()
-        }
-        pub(super) fn unnumbered_bindings(&self) -> Vec<(String, std::net::Ipv6Addr, u32)> {
-            Vec::new()
-        }
-        pub(super) fn held_latches(
-            &mut self,
-        ) -> impl Iterator<Item = (&String, &mut super::MaxPrefixLatch, bool, Option<u32>)>
-        {
-            std::iter::empty()
-        }
-        pub(super) fn operator_disabled_unbound_ports(&self) -> impl Iterator<Item = &str> {
-            std::iter::empty()
-        }
-        pub(super) fn unnumbered_bound_peer(&self, _: &str) -> Option<PeerKey> {
-            None
-        }
-        pub(super) fn unnumbered_preflight(
-            &self,
-            candidate: &crate::config::Config,
-        ) -> Result<(), String> {
-            self.validate_live_shared_addresses(candidate)
-        }
-        pub(super) fn preflight_reload_generation(
-            &mut self,
-            _: &crate::config::Config,
-            _: std::sync::Weak<()>,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-        pub(super) fn release_generation_hold(&mut self) {}
-        pub(super) async fn apply_interface_only_policy_deltas(
-            &mut self,
-            _: &crate::config::Config,
-        ) -> Result<
-            Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
-            super::policy::PolicySnapshotFailure,
-        > {
-            Ok(Vec::new())
-        }
-        pub(super) async fn restore_interface_only_policies(
-            &mut self,
-            _: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
-            _: super::OperatorReadAdmission,
-        ) -> bool {
-            true
-        }
-        pub(super) fn add_interface_only_neighbor(
-            &mut self,
-            _: Box<rustbgpd_api::peer_types::PresenceAwareNeighborCreate>,
-        ) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
-            Err(rustbgpd_api::peer_types::PeerLifecycleError::Invalid(
-                "interface-only neighbors need Linux".to_string(),
-            ))
-        }
-        pub(super) fn delete_interface_only_neighbor(
-            &mut self,
-            interface: &str,
-        ) -> Result<(), rustbgpd_api::peer_types::PeerLifecycleError> {
-            Err(
-                rustbgpd_api::peer_types::PeerLifecycleError::InterfaceOnlyNotFound(
-                    interface.to_owned(),
-                ),
-            )
-        }
-        pub(super) fn unbound_interface_only_infos(
-            &self,
-        ) -> Vec<rustbgpd_api::peer_types::PeerInfo> {
-            Vec::new()
-        }
-        pub(super) fn interface_only_port_at(&self, _: u32) -> Option<String> {
-            None
-        }
-        pub(super) async fn learn_inbound_endpoint(
-            &mut self,
-            _: &str,
-            _: std::net::Ipv6Addr,
-            _: u32,
-        ) -> Option<PeerKey> {
-            None
-        }
-    }
-}
 pub(crate) use unnumbered::{Unnumbered, UnnumberedRuntime};
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -3571,9 +3407,7 @@ impl PeerManager {
                 reason,
                 reply,
             } => {
-                let result = boxed(|| self.disable_peer(peer.clone(), reason)).await;
-                // The peer is disabled even if its session failed to stop.
-                self.note_operator_admin(peer, false);
+                let result = boxed(|| self.disable_peer(peer, reason)).await;
                 let _ = reply.send(result);
             }
             PeerManagerCommand::ResetPeer {
@@ -3956,11 +3790,10 @@ impl PeerManager {
         }
     }
 
-    /// Record an operator's enable or disable of `peer` while a config stage
-    /// is open.
+    /// Record a committed operator action for rollback and any open stage.
     fn note_operator_admin(&mut self, peer: PeerKey, enabled: bool) {
         self.note_trial_admin(&peer, enabled);
-        if self.config_snapshot_staged && self.peers.contains_key(&peer) {
+        if self.config_snapshot_staged {
             self.staged_operator_admin.insert(peer, enabled);
         }
     }
@@ -4030,7 +3863,6 @@ impl PeerManager {
         rollback: TransactionConfigRollbackToken,
     ) -> Result<(), String> {
         let prior = self.staged_conditional_prior.take();
-        self.cancel_trial_undo();
         self.finish_snapshot_stage();
         self.replace_current_config(Arc::unwrap_or_clone(rollback.previous));
         self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
@@ -4038,16 +3870,20 @@ impl PeerManager {
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);
-        let imports = self.rollback_import_retention().await;
-        if rollback.live_restore_failed || imports.is_err() {
-            self.conditional_reconcile_fenced = true;
-        } else if let Some(prior) = prior
+        let mut restored = self.rollback_import_retention().await;
+        if !rollback.live_restore_failed
+            && restored.is_ok()
+            && let Some(prior) = prior
             && let Err(error) = self.restore_conditional_advertisements(*prior).await
         {
-            self.conditional_reconcile_fenced = true;
-            return Err(format!("restoring conditional advertisements: {error}"));
+            restored = Err(format!("restoring conditional advertisements: {error}"));
         }
-        imports
+        let complete = !rollback.live_restore_failed && restored.is_ok();
+        if !complete {
+            self.conditional_reconcile_fenced = true;
+        }
+        self.cancel_trial_undo(complete).await;
+        restored
     }
 
     /// Run the `PeerManager` event loop until shutdown or channel close.

@@ -558,6 +558,36 @@ pub fn decode_nlri_addpath_generic(buf: &[u8]) -> Result<Vec<NlriEntry>, DecodeE
     })
 }
 
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    // Any address and length octet: clamp the length, preserve network
+    // bits and clear host bits. Inspect an arbitrary bit from the MSB.
+    #[kani::proof]
+    fn ipv4_mask() {
+        let addr: u32 = kani::any();
+        let len: u8 = kani::any();
+        let bit = kani::any::<u8>() % 32;
+        let mask = 0x8000_0000_u32 >> bit;
+        let prefix = Ipv4Prefix::new(addr.into(), len);
+        assert!(prefix.len == len.min(32));
+        assert!(prefix.addr.to_bits() & mask == if bit < len { addr & mask } else { 0 });
+    }
+
+    // The same bit contract over all 128-bit addresses and length octets.
+    #[kani::proof]
+    fn ipv6_mask() {
+        let addr: u128 = kani::any();
+        let len: u8 = kani::any();
+        let bit = kani::any::<u8>() % 128;
+        let mask = (1_u128 << 127) >> bit;
+        let prefix = Ipv6Prefix::new(addr.into(), len);
+        assert!(prefix.len == len.min(128));
+        assert!(prefix.addr.to_bits() & mask == if bit < len { addr & mask } else { 0 });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

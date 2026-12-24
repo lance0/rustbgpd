@@ -562,6 +562,103 @@ async fn an_aborted_gate_edit_observes_a_route_injected_during_the_trial() {
     daemon.stop();
 }
 
+/// A BGP replacement is not a fresh bootstrap for non-strict BFD. No
+/// failure edge follows the replacement: the actor only repeats its level.
+#[tokio::test]
+async fn bfd_failure_holds_the_replacement_until_bfd_permits_bgp() {
+    use super::walk::Client;
+    use crate::bfd_runtime::{BfdRuntimeConfig, state_change_channel};
+    use crate::peer_manager::tests::bfd::{bfd_params, down_ack};
+    use crate::peer_manager::tests::{down, remote_admin_down, up};
+
+    async fn wait_for_idle(daemon: &Daemon, idle: bool) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while (daemon.info().await.state == SessionState::Idle) != idle {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    for (end, strict) in [
+        ("abort", false),
+        ("expiry", false),
+        ("commit", false),
+        ("abort", true),
+    ] {
+        let original = load_test_config(&format!(
+            r#"{BASE}
+[[bfd_profiles]]
+name = "fast"
+[[neighbors]]
+address = "{SOURCE}"
+remote_asn = {SOURCE_ASN}
+hold_time = 90
+families = ["ipv4_unicast", "ipv6_unicast"]
+bfd = {{profile = "fast", strict = {strict}}}
+"#
+        ));
+        let mut trial = original.clone();
+        trial.neighbors[0].hold_time = Some(45);
+        let (mut f, _socket) = Box::pin(client(&original)).await;
+        let (desired, view) = tokio::sync::watch::channel(BfdRuntimeConfig::default());
+        let (events, states) = state_change_channel();
+        f.mgr = f.mgr.with_bfd_coupling(
+            desired,
+            states,
+            std::collections::HashMap::from([(SOURCE, bfd_params(SOURCE, strict))]),
+        );
+        let mut daemon = run(f);
+        if end == "commit" {
+            daemon.commit(&trial).await;
+        } else {
+            let timeout = if end == "expiry" { 3 } else { 60 };
+            daemon
+                .apply_for(&trial, "undo", timeout, async { true })
+                .await
+                .unwrap();
+        }
+        let notify = |mut event: crate::bfd_runtime::BfdStateChange| {
+            let view = view.borrow();
+            let session = view
+                .sessions
+                .iter()
+                .find(|s| s.peer == SOURCE && s.enabled)
+                .unwrap();
+            event.revision = session.revision;
+            events.send(event);
+        };
+        notify(up(SOURCE));
+        wait_for_idle(&daemon, false).await;
+        notify(down(SOURCE));
+        wait_for_idle(&daemon, true).await;
+        assert!(Client::connect(&daemon.peers).await.is_none());
+        match end {
+            "commit" => daemon.commit(&original).await,
+            "expiry" => static_limit::expire(&mut daemon).await,
+            _ => {
+                Box::pin(daemon.abort("undo")).await.unwrap();
+            }
+        }
+        notify(down_ack(SOURCE));
+        assert!(
+            Client::connect(&daemon.peers).await.is_none(),
+            "{end}, strict={strict}"
+        );
+        let info = daemon.info().await;
+        assert_eq!((info.hold_time, info.state), (Some(90), SessionState::Idle));
+        notify(if end == "commit" {
+            remote_admin_down(SOURCE)
+        } else {
+            up(SOURCE)
+        });
+        wait_for_idle(&daemon, false).await;
+        assert!(Client::connect(&daemon.peers).await.is_some());
+        daemon.stop();
+    }
+}
+
 fn static_config(hold_time: u16) -> Config {
     load_test_config(&format!(
         r#"{BASE}

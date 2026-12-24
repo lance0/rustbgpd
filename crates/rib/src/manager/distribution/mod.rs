@@ -15034,7 +15034,12 @@ impl RibManager {
                     let closing_rows = drain.as_deref().is_some_and(|drain| {
                         drain.close && drain.family.has_cursor() && !drain.family.is_unicast()
                     });
-                    if self.is_initial_member_replay(peer) && !closing_rows {
+                    // The close stopped this resync, so no page of it sends a later
+                    // change. A clean member takes each one as any other member does.
+                    let stopped = self.resync_stopped(peer)
+                        && !self.dirty_peers.contains(&peer)
+                        && !self.force_outbound_peers.contains(&peer);
+                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -15295,8 +15300,6 @@ impl RibManager {
                         .as_deref()
                         .filter(|drain| drain.whole)
                         .map(|drain| drain.family);
-                    let whole =
-                        |family: super::outbound_owing::OwedFamily| drain_whole == Some(family);
                     installed =
                         (resync || drain_whole.is_some()) && self.begin_replacement_readiness();
                     let private_evpn_recovery = (resync && !evpn_group_owned)
@@ -15698,10 +15701,7 @@ impl RibManager {
                     } else {
                         None
                     };
-                    let mut effective_bgpls_keys: HashSet<crate::route::BgpLsRouteKey> = if resync
-                        || whole(super::outbound_owing::OwedFamily::BGP_LS)
-                        || whole(super::outbound_owing::OwedFamily::BGP_LS_VPN)
-                    {
+                    let mut effective_bgpls_keys = if resync {
                         self.replacement_checkpoint(true);
                         let checkpoint = || self.replacement_checkpoint(false);
                         let mut all: HashSet<crate::route::BgpLsRouteKey> = HashSet::with_capacity(
@@ -15726,13 +15726,17 @@ impl RibManager {
                         all.retain(|key| {
                             checkpoint();
                             !self.selection_deferred(key.family.to_afi_safi())
-                                && (resync
-                                    || drain_whole
-                                        == super::outbound_owing::OwedFamily::of(
-                                            key.family.to_afi_safi(),
-                                        ))
                         });
                         all
+                    } else if let Some(drain) = drain.as_deref_mut()
+                        && !drain.bgpls.is_empty()
+                        && !self.selection_deferred(drain.family.afi_safis()[0])
+                    {
+                        #[cfg(test)]
+                        {
+                            self.adj_rib_out_commit_stats.owed_drain_rows_read += drain.bgpls.len();
+                        }
+                        std::mem::take(&mut drain.bgpls)
                     } else {
                         HashSet::new()
                     };
@@ -15954,7 +15958,7 @@ impl RibManager {
                     };
 
                     let mut effective_rtc_keys: HashSet<crate::route::RtcRibRouteKey> = if resync
-                        || whole(super::outbound_owing::OwedFamily::RTC)
+                        || drain_whole == Some(super::outbound_owing::OwedFamily::RTC)
                     {
                         self.replacement_checkpoint(true);
                         let checkpoint = || self.replacement_checkpoint(false);
