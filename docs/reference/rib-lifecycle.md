@@ -653,10 +653,12 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   It also pages through the member's export-policy denials for routes that
   left the table meanwhile. If one unicast family leaves the startup hold
   while the other is still going out in pages, the release sends the missing
-  routes first. For a family that started empty, the rescan skips those
-  announcements while their routes remain current. A change or a failed
-  delivery can require a resend. The client can still see earlier pages
-  of the other family again. End-of-RIB follows the complete
+  routes first. The rescan then skips every row that the client already has
+  in its current form, in both families. While the client's queue has room,
+  a route change goes out at once and the rescan skips that row too.
+  Otherwise the RIB notes the changed key and the rescan sends the row again.
+  If more than about 5,000 keys are noted, or a delivery fails, the rescan
+  sends every row again. End-of-RIB follows the complete
   table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and

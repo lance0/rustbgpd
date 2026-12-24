@@ -11,6 +11,7 @@ use rustbgpd_wire::Prefix;
 use super::{PacedFallbackCause, Phase, RibManager, registration_page_rows};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
+use crate::loc_rib::REGISTRATION_REPAIR_LIMIT;
 use crate::manager::distribution::OutboundCommitBatch;
 use crate::manager::outbound_prefix_limits::OutboundPrefixLimits;
 use crate::manager::selection_deferral::retained_route_bytes;
@@ -89,7 +90,8 @@ pub(super) struct ReplayChanges {
     // exact-export rejection must not be rediscovered.
     absent: BTreeSet<Prefix>,
     // Changed keys the ordered log could not hold. Each still has its queued
-    // scan repair, which sends the current group row once the log drains.
+    // scan repair, which sends the current group row once the log drains, or
+    // is ahead of a scan that has yet to start.
     coalesced: BTreeSet<Prefix>,
     // Set by the first coalesced change for the rest of the replay.
     coalesce_new: bool,
@@ -143,6 +145,29 @@ impl ReplayChanges {
             && prefixes
                 .iter()
                 .any(|prefix| self.coalesced.contains(prefix) || self.absent.contains(prefix))
+    }
+
+    /// Name a changed key that a reconcile will visit: ahead of its first
+    /// page, or for a repair. `false` once the keys of a full repair log and
+    /// of the page taken from it are named.
+    pub(super) fn note(&mut self, prefix: Prefix) -> bool {
+        if self.coalesced.len() == REGISTRATION_REPAIR_LIMIT + registration_page_rows() {
+            return self.coalesced.contains(&prefix);
+        }
+        self.coalesced.insert(prefix);
+        true
+    }
+
+    /// Drop the names of keys without a queued repair, once every key had its
+    /// visit.
+    pub(super) fn keep_repairs(&mut self, queued: impl FnMut(&Prefix) -> bool) {
+        self.coalesced.retain(queued);
+    }
+
+    /// Every key whose current row the member may lack.
+    pub(super) fn into_unsent(self) -> impl Iterator<Item = Prefix> {
+        let pending = self.pending.into_iter().map(|change| change.prefix());
+        pending.chain(self.coalesced)
     }
 
     pub(super) fn settle_coalesced(&mut self, prefixes: &[Prefix]) {
@@ -233,8 +258,7 @@ impl RibManager {
         let preparing = matches!(replay.phase, Phase::PrepareProof);
         let ahead = preparing && !matches!(self.ride(peer), Some((_, Some(_), _)));
         let rescan = ahead || replay.rewind;
-        let mut released = replay.released;
-        if rescan && released.is_none() {
+        if rescan && replay.current == [false; 2] {
             return Ok(());
         }
         let gid = replay.gid;
@@ -267,40 +291,41 @@ impl RibManager {
                         .chain(stage.rs_priors.iter().map(|(prefix, _)| *prefix))
                         .filter(|_| rs_control),
                 );
-            // Even a pending rewind must notice a replacement at a key
-            // already filled by the release. Its proof records no attributes.
+            // The coming scan visits every key, but skips the rows that are
+            // current. Its admission proof records no attributes.
+            if rescan {
+                let replay = self.initial_member_replays.members.get_mut(&peer);
+                replay
+                    .expect("active replay")
+                    .note_changed_rows(self.pending_group_admitted.get(&peer), keys);
+                return Ok(());
+            }
+            let mut recorded = true;
             for prefix in keys {
-                if released
-                    .is_some_and(|afi| super::super::helpers::prefix_family(&prefix).0 == afi)
-                {
-                    self.initial_member_replays
-                        .members
-                        .get_mut(&peer)
-                        .expect("active replay")
-                        .released = None;
-                    released = None;
-                }
-                if rescan {
-                    if released.is_none() {
-                        break;
-                    }
-                    continue;
-                }
-                if !self.record_replay_scan_change(peer, prefix) {
-                    return Err(PacedFallbackCause::ScanRepairLimit);
+                recorded &= self.record_replay_scan_change(peer, prefix);
+                // A restarted reconcile still needs the other names.
+                if !recorded && !reconcile {
+                    break;
                 }
                 // The repair sends a member that holds nothing the current row.
                 if preparing {
                     continue;
                 }
-                self.initial_member_replays
-                    .members
-                    .get_mut(&peer)
-                    .expect("active replay")
-                    .changes
-                    .coalesce(prefix);
+                let replay = self.initial_member_replays.members.get_mut(&peer);
+                let replay = replay.expect("active replay");
+                if !reconcile {
+                    replay.changes.coalesce(prefix);
+                } else if !replay.changes.note(prefix) {
+                    replay.current = [false; 2];
+                    recorded = false;
+                    break;
+                }
             }
-            return Ok(());
+            return if recorded {
+                Ok(())
+            } else {
+                Err(PacedFallbackCause::ScanRepairLimit)
+            };
         }
         // A stage larger than one page goes to the repairs whole, so the
         // log never holds part of one publication.

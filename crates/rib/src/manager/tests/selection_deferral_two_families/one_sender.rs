@@ -17,6 +17,8 @@ struct Client {
     rows: BTreeMap<Prefix, (PeerId, IpAddr, Vec<PathAttribute>)>,
     markers: Vec<Family>,
     released: usize,
+    /// Announcements of the row that the client already had.
+    repeats: usize,
 }
 
 impl Client {
@@ -60,6 +62,7 @@ impl Client {
             rows: BTreeMap::new(),
             markers: vec![],
             released: 0,
+            repeats: 0,
         }
     }
 
@@ -78,10 +81,9 @@ impl Client {
                 assert!(!self.markers.contains(&held), "late row for {}", self.peer);
                 self.released += 1;
             }
-            self.rows.insert(
-                row.prefix,
-                (row.peer, row.next_hop, row.attributes.to_vec()),
-            );
+            let row_now = (row.peer, row.next_hop, row.attributes.to_vec());
+            let before = self.rows.insert(row.prefix, row_now.clone());
+            self.repeats += usize::from(before == Some(row_now));
         }
         self.markers.extend(&batch.end_of_rib);
     }
@@ -183,6 +185,169 @@ async fn eight_clients_get_each_released_row_once() {
 #[tokio::test(start_paused = true)]
 async fn thirty_two_clients_get_each_released_row_once() {
     Box::pin(overlap(32)).await;
+}
+
+/// Changes of both families from before the release to the end of the replay:
+/// at the first pages, between the release and the new scan, and before each
+/// round of turns.
+async fn live_feed(count: u8) {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let (tx, rx) = mpsc::channel(8);
+    let (mut m, mut live, mut held, live_source, _observer) = setup(rx, V4, false);
+    let mut clients: Vec<_> = (0..count)
+        .map(|n| Client::join(&mut m, n, 1, 256))
+        .collect();
+    let mut changes = 0;
+    let mut change = |m: &mut RibManager, held: &mut [Route], live: &mut [Route]| {
+        for (source, rows) in [(SOURCE, held), (live_source, live)] {
+            let at = changes % rows.len();
+            rows[at] = with_pref(rows[at].clone(), 1_000 + u32::try_from(changes).unwrap());
+            m.handle_update(update(source, vec![rows[at].clone()]));
+            drain_route_chunks(m);
+        }
+        changes += 1;
+    };
+    while clients.iter().any(|c| c.rows.len() < LIVE / 2) {
+        assert!(m.service_initial_member_replay());
+        for client in &mut clients {
+            client.read(V4);
+        }
+    }
+    change(&mut m, &mut held, &mut live);
+    m.handle_update(end_of_rib(CLIENT, V4));
+    drain_unicast_release(&mut m);
+    for _ in 0..3 {
+        change(&mut m, &mut held, &mut live);
+    }
+    for _ in 0..12 {
+        change(&mut m, &mut held, &mut live);
+        for _ in 0..count {
+            m.service_initial_member_replay();
+        }
+        for client in &mut clients {
+            client.read(V4);
+        }
+    }
+    let rows: Vec<_> = live.into_iter().chain(held).collect();
+    finish(m, tx, &mut clients, V4, &rows).await;
+    TEST_PAGE_ROWS.set(page);
+    let repeats: Vec<_> = clients.iter().map(|c| c.repeats).collect();
+    assert_eq!(repeats, vec![0; usize::from(count)]);
+    for client in &clients {
+        assert!((HELD..=HELD + changes).contains(&client.released));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn eight_clients_on_a_live_feed_get_each_row_once_and_its_changes() {
+    Box::pin(live_feed(8)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn thirty_two_clients_on_a_live_feed_get_each_row_once_and_its_changes() {
+    Box::pin(live_feed(32)).await;
+}
+
+/// A client with room in its queue takes each change at once. For one without
+/// room, more changed rows than a repair log and a page hold go back to a full
+/// resend.
+#[tokio::test(start_paused = true)]
+async fn only_a_full_client_gets_too_many_changes_as_a_resend() {
+    const PAGE: usize = 16;
+    const LIMIT: usize = crate::loc_rib::REGISTRATION_REPAIR_LIMIT + PAGE;
+    let page = TEST_PAGE_ROWS.replace(PAGE);
+    for (full, scanning, changed) in [
+        (true, false, LIMIT),
+        (true, false, LIMIT + 1),
+        (false, false, LIMIT + 1),
+        (false, true, LIMIT + 1),
+        (true, true, LIMIT),
+        (true, true, LIMIT + 1),
+    ] {
+        let (tx, rx) = mpsc::channel(8);
+        let (mut m, mut rows, _, _, _observer) = setup(rx, V4, false);
+        let mut held = v4_rows(u32::try_from(LIMIT + 100).unwrap());
+        m.handle_update(update(SOURCE, held.clone()));
+        drain_route_chunks(&mut m);
+        let mut client = Client::join(&mut m, 0, 1, 4096);
+        while client.rows.is_empty() {
+            assert!(m.service_initial_member_replay());
+            client.read(V4);
+        }
+        m.handle_update(end_of_rib(CLIENT, V4));
+        drain_unicast_release(&mut m);
+        client.read(V4);
+        assert_eq!(client.released, held.len());
+        for _ in 0..if scanning { 4 } else { 0 } {
+            assert!(m.service_initial_member_replay());
+        }
+        client.read(V4);
+        assert!(m.is_initial_member_replay(client.peer) && client.markers.is_empty());
+        for row in &mut held[..changed] {
+            *row = with_pref(row.clone(), 7);
+        }
+        let writer = m.outbound_peers[&client.peer].clone();
+        let taken = full.then(|| writer.try_reserve_many(writer.capacity()).unwrap());
+        m.handle_update(update(SOURCE, held[..changed].to_vec()));
+        drain_route_chunks(&mut m);
+        drop(taken);
+        rows.extend(held.iter().cloned());
+        finish(m, tx, std::slice::from_mut(&mut client), V4, &rows).await;
+        let again = if full && changed > LIMIT {
+            held.len()
+        } else {
+            changed
+        };
+        assert_eq!(client.released, held.len() + again);
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A client whose own scan started over before the release, with its changes
+/// lost, still gets the released family once. The rows it already had go out
+/// again, so the scan alone sends a change to one of them.
+#[tokio::test(start_paused = true)]
+async fn a_client_that_starts_over_gets_the_released_family_once() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ScanRepairLimit;
+    let page = TEST_PAGE_ROWS.replace(16);
+    let mut t = filled(0, plain, |m, client| {
+        assert!(m.recover_initial_member_replay(client.peer, ScanRepairLimit));
+    });
+    t.client.read(V4);
+    let sent = t.client.rows.len() - t.client.released;
+    let row = t
+        .rows
+        .iter_mut()
+        .find(|row| t.client.rows.contains_key(&row.prefix));
+    let row = row.expect("a sent row");
+    *row = with_pref(row.clone(), 7);
+    t.m.handle_update(update(V6_WAITER, vec![row.clone()]));
+    drain_route_chunks(&mut t.m);
+    t.rows.extend(t.released);
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    assert_eq!((t.client.released, t.client.repeats), (HELD, sent - 1));
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A changed row that leaves the table before the scan starts is withdrawn.
+#[tokio::test(start_paused = true)]
+async fn a_changed_row_that_goes_before_the_scan_is_withdrawn() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let mut t = filled(0, plain, |_, _| {});
+    let gone = with_pref(t.released.remove(5), 7);
+    t.m.handle_update(update(SOURCE, vec![gone.clone()]));
+    drain_route_chunks(&mut t.m);
+    let mut message = update(SOURCE, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut message else {
+        unreachable!()
+    };
+    withdrawn.push((gone.prefix, 0));
+    t.m.handle_update(message);
+    drain_route_chunks(&mut t.m);
+    t.rows.extend(t.released);
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    assert_eq!(t.client.repeats, 0);
+    TEST_PAGE_ROWS.set(page);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

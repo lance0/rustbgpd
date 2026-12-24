@@ -195,11 +195,12 @@ struct Replay {
     carry: VecDeque<Prefix>,
     mode: Mode,
     // A reconcile restarts its scan at its next turn. Until then the scan is
-    // stopped: only changes to rows filled by the release matter.
+    // stopped: only changes to rows that the member already has matter.
     rewind: bool,
-    // A selection release filled this family from zero admissions. Until
-    // its view changes, any admitted key already has its current row.
-    released: Option<Afi>,
+    // For IPv4 and IPv6: every admitted key has its current row, except the
+    // keys that `changes` names. A reconcile resends only those and the
+    // keys that lack a row.
+    current: [bool; 2],
     // Rewinds this replay took after its scan had started.
     rearms: u16,
     // The reconcile consumed a forced resync, which holds until R1 has
@@ -230,16 +231,45 @@ struct Replay {
 }
 
 impl Replay {
-    /// Successive batches of a release share one rewind. A new scan or
-    /// another recovery can no longer rely on the release's admissions.
-    fn coalesce_rewind(&mut self, cause: PacedFallbackCause, dirty: bool) -> bool {
-        if !self.rewind || dirty || cause != PacedFallbackCause::ReleaseFanout {
-            self.released = None;
+    /// Successive batches of a release share one rewind. A release leaves a
+    /// member's own changes on record, and so does a full scan log once each
+    /// change is sent or named: any other recovery may have lost some.
+    fn coalesce_rewind(&mut self, cause: PacedFallbackCause, resend: bool) -> bool {
+        use PacedFallbackCause::{ReleaseFanout, ScanRepairLimit};
+        match (cause, self.mode) {
+            (ReleaseFanout, Mode::Initial) if !resend => self.current = [true; 2],
+            (ReleaseFanout | ScanRepairLimit, Mode::Reconcile) if !resend => {}
+            _ => self.current = [false; 2],
         }
         if !self.rewind {
             self.rearms += 1;
         }
         self.rewind
+    }
+
+    /// Whether the member's row at an admitted `prefix` is the current one.
+    fn row_current(&self, prefix: &Prefix) -> bool {
+        self.current[usize::from(matches!(prefix, Prefix::V6(_)))]
+            && !self.changes.coalesced(prefix)
+    }
+
+    /// Name keys of `admitted` that changed ahead of a scan that will visit
+    /// them, or resend every row when there are too many.
+    fn note_changed_rows(
+        &mut self,
+        admitted: Option<AdmittedKeyView<'_>>,
+        prefixes: impl IntoIterator<Item = Prefix>,
+    ) {
+        let Some(admitted) = admitted else { return };
+        for prefix in prefixes {
+            if self.row_current(&prefix)
+                && admitted.locate_unicast(prefix).1
+                && !self.changes.note(prefix)
+            {
+                self.current = [false; 2];
+                self.changes = ReplayChanges::coalescing();
+            }
+        }
     }
 }
 
@@ -364,15 +394,32 @@ impl RibManager {
             .is_some_and(|replay| replay.mode == Mode::Reconcile)
     }
 
-    /// A fill only sends missing keys. On a second visit to a key it
-    /// cannot vouch for the attributes the writer accepted the first time.
-    pub(super) fn note_replay_release(&mut self, peer: PeerId, fresh: Option<Afi>) {
+    /// Whether a member of a reconcile takes a route change as any other
+    /// member does: its other rows are current, and its writer has room.
+    /// Naming the changed keys instead has a limit, and the scan may wait for
+    /// the whole release. The scan then skips the row as a current one.
+    pub(super) fn replay_takes_change(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|replay| {
+                replay.mode == Mode::Reconcile
+                    && replay.current == [true; 2]
+                    && replay.sender.capacity() >= 2
+            })
+            && !self.dirty_peers.contains(&peer)
+            && !self.force_outbound_peers.contains(&peer)
+            && !self.outbound_operation_live(peer)
+    }
+
+    /// A release filled `afi` from zero admissions.
+    pub(super) fn note_replay_release(&mut self, peer: PeerId, afi: Afi) {
         if let Some(replay) = self.initial_member_replays.members.get_mut(&peer)
             && replay.rewind
             && !replay.resync
             && !replay.forced
         {
-            replay.released = fresh;
+            replay.current[usize::from(afi == Afi::Ipv6)] = true;
         }
     }
 
@@ -709,7 +756,7 @@ impl RibManager {
                 carry: VecDeque::new(),
                 mode: Mode::Initial,
                 rewind: false,
-                released: None,
+                current: [false; 2],
                 rearms: 0,
                 forced: false,
                 refresh_done: None,
@@ -1004,7 +1051,9 @@ impl RibManager {
             if let Some(since) = episode {
                 replay.dirty_since.get_or_insert(since);
             }
-            if replay.coalesce_rewind(cause, dirty) {
+            // A release skips a member that a waiting force will resend.
+            let resend = dirty || self.force_outbound_peers.contains(&peer);
+            if replay.coalesce_rewind(cause, resend) {
                 replay.forced |= cause == Cause::ForcedResync;
                 if cause == Cause::ForcedResync {
                     self.force_outbound_peers.remove(&peer);
@@ -1018,7 +1067,9 @@ impl RibManager {
             } else {
                 replay.mode = Mode::Reconcile;
                 replay.rewind = true;
-                replay.changes = ReplayChanges::coalescing();
+                let changes = std::mem::replace(&mut replay.changes, ReplayChanges::coalescing());
+                let admitted = self.pending_group_admitted.get(&peer);
+                replay.note_changed_rows(admitted, changes.into_unsent());
                 replay.carry.clear();
                 replay.swept = None;
                 replay.sweep_done = false;
@@ -1439,7 +1490,7 @@ impl RibManager {
                 mode: Mode::Reconcile,
                 // Only clean single-family resends have already started a scan.
                 rewind: family.is_none(),
-                released: None,
+                current: [false; 2],
                 rearms,
                 forced,
                 refresh_done,
@@ -1822,7 +1873,7 @@ impl RibManager {
             }
             if let Some(entry) = slot {
                 // Still visit gaps and withdraw rows that lost their slot.
-                if sent && replay.released == Some(super::helpers::prefix_family(&prefix).0) {
+                if sent && replay.row_current(&prefix) {
                     continue;
                 }
                 // RFC 7947: prepend from the source tags, scrub the post-policy route.
@@ -2064,6 +2115,12 @@ impl RibManager {
             .members
             .get_mut(&peer)
             .expect("live replay");
+        if next.is_none() {
+            // A named key that left the table before the scan has no visit.
+            replay
+                .changes
+                .keep_repairs(|prefix| self.loc_rib.member_replay_change_recorded(peer, *prefix));
+        }
         replay.sweep_done = next.is_none();
         replay.swept = next;
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
