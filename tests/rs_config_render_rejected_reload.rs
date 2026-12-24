@@ -16,7 +16,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rs_config_render::activation::{self, Options, Status};
 use rs_config_render::ixp_manager;
@@ -100,6 +100,22 @@ fn enable_honor_graceful_shutdown(dir: &Path, checker: &Path) {
             1,
         )
     });
+}
+
+/// Read a running daemon's log only once each line is written.
+fn wait_for_log_lines(path: &Path, needles: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = fs::read_to_string(path).unwrap_or_default();
+        if needles.iter().all(|needle| log.contains(needle)) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon log never contained {needles:?}:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn rbgp(addr: &str, args: &[&str]) -> Output {
@@ -213,12 +229,16 @@ fi
     );
     enable_honor_graceful_shutdown(&candidate, daemon_bin);
     let result = run(false, 3);
-    let log = fs::read_to_string(&daemon_log).unwrap_or_default();
     assert_eq!(
         result,
         Err(activation::Error::RolledBack),
-        "receipt:\n{:#}\ndaemon log:\n{log}",
-        receipt()
+        "receipt:\n{:#}\ndaemon log:\n{}",
+        receipt(),
+        fs::read_to_string(&daemon_log).unwrap_or_default()
+    );
+    let log = wait_for_log_lines(
+        &daemon_log,
+        &["SIGHUP reload rejected without runtime effect"],
     );
     assert!(
         log.contains("SIGHUP reload rejected without runtime effect"),

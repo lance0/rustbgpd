@@ -197,6 +197,22 @@ fn write_candidate(
     });
 }
 
+/// Read a running daemon's log only once each line is written.
+fn wait_for_log_lines(path: &Path, needles: &[&str]) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = fs::read_to_string(path).unwrap_or_default();
+        if needles.iter().all(|needle| log.contains(needle)) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon log never contained {needles:?}:\n{log}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 fn rbgp(grpc_addr: &str, args: &[&str]) -> Output {
     Command::new(support::rbgp_binary())
         .arg("--addr")
@@ -572,10 +588,20 @@ fi
         initial_receipt["phases"]["runtime_equal"], true,
         "initial activation must record runtime_equal = true"
     );
-    // The daemon binds BGP before it serves the gRPC the activation waited on.
+    // The daemon binds BGP before it serves the gRPC the activation waited on,
+    // but its log line is written by the background writer thread.
+    let mut daemon_bgp_addr = None;
+    assert!(
+        wait_until(Duration::from_secs(20), || {
+            daemon_bgp_addr =
+                support::bound_bgp_addr(&fs::read_to_string(&daemon_log).unwrap_or_default());
+            daemon_bgp_addr.is_some()
+        })
+        .await,
+        "the activated daemon did not report its bound BGP listener"
+    );
     let daemon_bgp_addr =
-        support::bound_bgp_addr(&fs::read_to_string(&daemon_log).unwrap_or_default())
-            .expect("the activated daemon reports its bound BGP listener");
+        daemon_bgp_addr.expect("the activated daemon reports its bound BGP listener");
 
     // =========================================================================
     // Phase 2: Connect 2 live eBGP members and wait for Established
@@ -687,7 +713,13 @@ fi
             matches!(rejected, Err(activation::Error::RolledBack)),
             "{rejected:?}"
         );
-        let log = fs::read_to_string(&daemon_log).expect("daemon log");
+        let log = wait_for_log_lines(
+            &daemon_log,
+            &[
+                "injected reconfigure failure for 127.0.0.2",
+                "prior generation restored",
+            ],
+        );
         assert!(
             log.contains("injected reconfigure failure for 127.0.0.2"),
             "{log}"

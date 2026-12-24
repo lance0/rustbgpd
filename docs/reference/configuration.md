@@ -3706,10 +3706,11 @@ limits as always. A change that swaps which of them are accepted can then close
 a session that is close to its limit. An RPKI or ASPA change does not, as long as
 nothing is missing from what the session keeps: it then evaluates that as well,
 if an accepted-prefix limit or `add_path.receive_max` can close it. If routes are
-missing, it does so when the refresh that brings them ends. If the same change
-also lowered a limit, the routes already above it have five minutes to go. If
-some are still above it when the peer is done, the session closes at the end of
-that time, not before.
+missing, it does so when the refresh that brings them ends. If a policy change
+also lowered a limit, the routes already above it have five minutes to go. If it
+came while kept routes were still being evaluated, the routes above a limit have
+what is left of the five minutes. If some are still above the limit when the peer
+is done, the session closes at the end of that time, not at once.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 
@@ -4525,9 +4526,13 @@ Under `max_prefix_action = "shutdown"`, the prefix limits allow for this work
 as they do under
 [`retain_pre_policy`](#keep-pre-policy-routes-retain_pre_policy): a change that
 swaps which routes are accepted does not close the session, but a result above
-a limit does. Under `"block"`, a route that a limit withholds is not kept. It
-comes back with the route refresh that is requested when the limit has room, or
-when the peer announces it again.
+a limit does. For a new import policy the daemon asks the peer for its routes,
+unless `retain_pre_policy` is on. If such a policy comes during this work, routes
+above a limit at that point have what is left of the five minutes to go. A
+session that is still above the limit when the peer is done closes at the end of
+that time, not at once. Under `"block"`, a route that a limit withholds is not
+kept. It comes back with the route refresh that is requested when the limit has
+room, or when the peer announces it again.
 
 After a Cache Reset, rustbgpd requests a full table. If the merged data
 stays the same, rustbgpd skips re-evaluation. With a previous table for

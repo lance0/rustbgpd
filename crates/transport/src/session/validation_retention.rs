@@ -61,7 +61,7 @@
 //! |---|---|---|---|
 //! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change that is queued here sets its table, if that is the one in use. A request to the peer sets the datasets. It sets the tables only if a limit can close the session and the family is queued here for them, and so does a refresh that ends and makes the kept input complete | Marked `unasked` by a change that is not queued here, until the request for it |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
-//! | `inherited` | What was accepted when a policy change came with a lower limit; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
+//! | `inherited` | What was accepted, if over a limit, when a policy change came with new limits or during an episode; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
 //! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance, which stays while the count is over an accepted limit |
 //! | `expired` | The deadline passed with work queued here | At the deadline | When that work is done: the next change has its own allowance |
 //! | `LimitWithheld` | The family lacks input a received-prefix limit withheld. It neither opens nor extends an episode | When a route is withheld | By a complete refresh, or with the session |
@@ -886,12 +886,13 @@ impl ValidationRetention {
         Ok(())
     }
 
-    /// Whether a limit withholds a kept route. `None` when the store cannot
-    /// say: input is missing, or being re-sent.
+    /// Whether a limit withholds a route. `None` when the store cannot say:
+    /// input is being re-sent, or is missing and none that is kept is withheld.
     pub(super) fn withholds(&self, afi: Afi) -> Option<bool> {
         let family = family_index(afi);
-        (self.holds_family(afi) && !self.sweeps[family].is_open())
-            .then(|| !self.withheld[family].is_empty())
+        let withholds = !self.withheld[family].is_empty();
+        (!self.sweeps[family].is_open() && (withholds || self.holds_family(afi)))
+            .then_some(withholds)
     }
 
     /// Whether everything a limit withholds from the family is kept, or being
@@ -2381,6 +2382,10 @@ impl PeerSession {
         if store.is_some_and(|store| store.walks[family_index(afi)].is_none()) {
             self.gr_retained_connection
                 .end_local_import_replay(afi, safi);
+            if self.import_allowance.is_some() {
+                // The next turn settles what this family may have been last for.
+                self.hold_import_limits();
+            }
         }
         self.hold_limits_for_queued_replay();
         info!(peer = %self.peer_label, ?afi, "re-evaluating retained routes instead of a route refresh");

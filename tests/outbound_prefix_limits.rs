@@ -1418,6 +1418,24 @@ async fn outbound_prefix_limits_bound_the_wire_and_survive_reload_edits() {
     checks.eq("run.decode_errors", decode_errors, 0);
 
     // -- Bounded log-episode gates -----------------------------------------
+    // The writer thread can lag the metrics/RPC barriers above. Wait for
+    // every positive episode line before sampling the exact counts.
+    let log_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = daemon.log();
+        let ready = log.matches("outbound prefix limit reached").count() >= 4
+            && log.matches("outbound prefix limit recovered").count() >= 4
+            && log.matches("\"bucket\":\"prefix_limit.prepare\"").count() >= 1
+            && log.matches("above the requested maximum").count() >= 4;
+        if ready {
+            break;
+        }
+        assert!(
+            Instant::now() < log_deadline,
+            "prefix-limit log lines did not appear:\n{log}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     log_gates(&mut checks, &daemon.log());
 
     drop(senders);
