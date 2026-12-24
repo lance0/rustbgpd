@@ -411,7 +411,7 @@ mod tests {
         let (armed_tx, mut armed_rx) = oneshot::channel();
         let (start_tx, start_rx) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        let mut collector = Box::pin(start_after_keepalives(
+        let mut collector = std::pin::pin!(start_after_keepalives(
             &mut receiver,
             arm_rx,
             armed_tx,
@@ -447,7 +447,7 @@ mod tests {
         let (armed_tx, mut armed_rx) = oneshot::channel();
         let (_start_tx, start_rx) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(1);
-        let mut collector = Box::pin(start_after_keepalives(
+        let mut collector = std::pin::pin!(start_after_keepalives(
             &mut receiver,
             arm_rx,
             armed_tx,

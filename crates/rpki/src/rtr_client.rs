@@ -1513,7 +1513,7 @@ impl RtrClient {
         let mut refresh_sleep = Box::pin(tokio::time::sleep_until(refresh_deadline));
         let has_expiry = self.data_expires_at.is_some();
         let fallback_expiry = refresh_deadline + Duration::from_hours(24 * 365);
-        let mut expire_sleep = Box::pin(tokio::time::sleep_until(
+        let mut expire_sleep = std::pin::pin!(tokio::time::sleep_until(
             self.data_expires_at.unwrap_or(fallback_expiry),
         ));
         let mut resync_requests = Some(self.enhanced_tx.1.clone());

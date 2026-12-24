@@ -3172,7 +3172,7 @@ async fn summary_reads_during_release(
 
     let last = usize::try_from(routes - 1).unwrap();
     let peers: Vec<_> = clients.iter().map(|client| client.0).collect();
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let (mut during, mut longest, mut total) = (0, 0, 0);
     loop {
@@ -3231,8 +3231,8 @@ async fn neighbor_summaries_are_answered_between_release_batches() {
         Client::PerClientBest,
         Client::HeldSibling,
     ] {
-        let short = summary_reads_during_release(3, 4, client).await;
-        let long = summary_reads_during_release(9, 4, client).await;
+        let short = Box::pin(summary_reads_during_release(3, 4, client)).await;
+        let long = Box::pin(summary_reads_during_release(9, 4, client)).await;
         assert!(
             short.0 >= 2 && long.0 >= 8,
             "{client:?}: {short:?} {long:?}"

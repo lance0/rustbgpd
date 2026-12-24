@@ -1758,7 +1758,7 @@ async fn actor_installs_an_unrelated_update_before_the_writer_and_the_session_en
         .try_send(RibUpdate::QueryLocRibCount { reply })
         .unwrap();
 
-    let mut actor = Box::pin(manager.run());
+    let mut actor = std::pin::pin!(manager.run());
     let mut founder_rx = receivers.pop().unwrap();
     let mut incumbent_rx = receivers.pop().unwrap();
     let (mut installed, mut replied, mut ended) = (false, false, false);

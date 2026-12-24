@@ -2746,8 +2746,8 @@ mod proptests {
     proptest! {
             /// The historical oracle predates effective BGP Identifier ordering
             /// and the Add-Path identity tie. Compare only their common domain:
-            /// no ORIGINATOR_ID, equal peer identifiers, and equal path IDs.
-            /// Other attributes (including CLUSTER_LIST) remain randomized.
+            /// no `ORIGINATOR_ID`, equal peer identifiers, and equal path IDs.
+            /// Other attributes (including `CLUSTER_LIST`) remain randomized.
             #[test]
             fn best_path_cmp_matches_legacy_without_identifier_or_path_id_ties(
                 mut a in arb_route(), mut b in arb_route()

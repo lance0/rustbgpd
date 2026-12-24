@@ -594,7 +594,7 @@ mod tests {
         let (first_armed_tx, first_armed_rx) = oneshot::channel();
         let (second_armed_tx, second_armed_rx) = oneshot::channel();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut coordinator = Box::pin(arm_collectors(
+        let mut coordinator = std::pin::pin!(arm_collectors(
             vec![first_arm_tx, second_arm_tx],
             vec![first_armed_rx, second_armed_rx],
             deadline,
