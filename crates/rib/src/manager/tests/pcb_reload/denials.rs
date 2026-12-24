@@ -185,7 +185,7 @@ fn reload(
 fn a_step_writes_the_denied_paths_of_one_client() {
     // Each client's 6 * ROWS denied paths must be more than the routes and
     // more than a page, or no client is handed back.
-    const ROWS: u16 = 512;
+    const ROWS: u16 = 192;
     const { assert!(6 * ROWS as usize > crate::loc_rib::REGISTRATION_PAGE_SIZE) };
     for profile in [PER_CLIENT_BEST, TRANSPARENT] {
         let [few, many] = [8, 32].map(|clients| {

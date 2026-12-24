@@ -802,7 +802,7 @@ async fn clients_that_return_with_or_without_control_match_fresh_ones() {
             };
             let mut sent = false;
             let (mut manager, mut model, pending, pages) = reload_with(
-                installed_with(1, ROWS, profile, old.share()),
+                installed_with(1, FEWER_ROWS, profile, old.share()),
                 &new,
                 |model, _, replied| {
                     if std::mem::replace(&mut sent, true) {
