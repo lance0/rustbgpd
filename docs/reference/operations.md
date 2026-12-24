@@ -639,8 +639,9 @@ and drops the edits that waited for a restart. The daemon records the SHA-256
 of that config in the metadata first. If it stops before the undo ends, the
 next start uses the config file only if it has that digest. Its policy and
 dataset files must still match the journal, as for the raw prior: if one changed
-or is gone, the daemon refuses to start until you put back the earlier file. It
-leaves the config file in place, saves no candidate, and says so in the boot
+or is gone, the daemon refuses to start until you put back the earlier file. The
+error names the first file that differs, or says that the list of files differs.
+With the earlier files in place, it leaves the config file in place, saves no candidate, and says so in the boot
 banner. A config file with another digest is not used, and the raw prior is
 restored as above.
 
@@ -836,9 +837,16 @@ candidate load. An abort or timer rollback of a confirmed transaction does not
 read these files. Changed external content still deploys the old way: update the
 TOML and external inputs together and send SIGHUP. gNMI Set is stricter — it
 never verifies external inputs, so a gNMI full-candidate change is rejected
-whenever they are present, even unchanged. External-input no-ops still return
-`NOOP`; a pure `[[fib_tables]]` transaction with unchanged external inputs
-remains safe and committable because it stages only the FIB table set.
+whenever they are present, even unchanged. A candidate without a config change
+still returns `NOOP`, with one exception: a direct `ApplyConfigTransaction` call
+with a `confirm_id` gets `FAILED_PRECONDITION` if a policy or dataset file is not
+the accepted one. `rbgp config apply` plans first, so after an edit of such a
+file it still prints `noop`. A transaction that changes only `[[fib_tables]]`
+stages only the FIB table set, so it commits even if a dataset has other
+contents than the accepted one. With `--confirm-id` it needs the accepted files like every other
+transaction, because a restart in the confirm window checks them. The plan does
+not know about the confirmation, so it can still say `committable`; the apply
+is then refused before it changes anything.
 
 For a static-neighbor edit, change the neighbor in the candidate file (for
 example `hold_time`, `max_prefixes`, or ORF receive), run
@@ -2513,6 +2521,10 @@ result is `status`, and `note` gives the reason in words:
 | `unavailable` | The session did not answer, or the daemon is too old to report limits by family (before 0.79.0); `count` is absent, and `note` says which | no | no |
 | `no_limit` | No finite inbound limit; `family`, `stage` and `limit` are absent | no | no |
 
+The state of the session comes first. A neighbor without a limit shows
+`no_limit` only once its session has been up for 5 minutes. Until then it shows
+`just_established`, `session_down` or `unavailable`.
+
 The daemon reports the limit in force, not where it was set. A limit inherited
 from a peer group or taken from arouteserver's general limit is judged like any
 other.
@@ -2761,7 +2773,8 @@ page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
-`ineligible_shape` when they synchronously remove routes. Cleanup of an empty
+`ineligible_shape` when they synchronously remove routes, with the exceptions
+below. Cleanup of an empty
 peer adds zero.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
@@ -2784,7 +2797,8 @@ adds zero. An outbound prefix limit does not refuse these pages either, with
 the same effect on a client at its limit. An IPv4 or IPv6 unicast End-of-RIB
 after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
-cannot use them.
+cannot use them. The same holds when a long-lived stale time ends while the
+neighbor replays such a table.
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both

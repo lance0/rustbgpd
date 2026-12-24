@@ -9,9 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::Poll;
 
 mod end_of_rib;
+mod llst_model;
 
 /// One row more than a table that is still re-selected in one turn.
 const LARGE: u32 = 1025;
+/// Enough routes that a joining client's first table goes out in pages.
+const DEFERRED_ROWS: u32 = 10_240;
+const _: () = assert!(DEFERRED_ROWS as usize >= crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES);
 const SOURCE_JOB: &str = "source_departure";
 
 /// What the checks read after each actor turn.
@@ -256,11 +260,13 @@ fn rows_sent_once(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> [usize; 2] {
 }
 
 /// A second restart drops the rows the first one kept, unless the ended
-/// session signaled a graceful end. Their prefixes are re-selected in pages.
+/// session exchanged the N bit or gave the family a Long-Lived Stale Time.
+/// Their prefixes are re-selected in pages.
 #[tokio::test(start_paused = true)]
 async fn a_second_restart_re_selects_deleted_rows_in_pages() {
     let count = 4096;
-    let run = |full: bool, keep: bool| async move {
+    let run = |full: bool, n_bit: bool, llgr: bool| async move {
+        let keep = n_bit || llgr;
         let mut manager = new_manager();
         manager.full_restart_entry = full;
         let mut out = join(&mut manager, 0, Receives::Winner);
@@ -274,14 +280,19 @@ async fn a_second_restart_re_selects_deleted_rows_in_pages() {
         drain_route_chunks(&mut manager);
         while out.try_recv().is_ok() {}
         let mut again = restart(SOURCE, 2, 120, 360);
+        if llgr {
+            again = then_long_lived();
+        }
         let RibUpdate::PeerGracefulRestart {
+            session_id,
             peer_notification_gr,
             ..
         } = &mut again
         else {
             unreachable!()
         };
-        *peer_notification_gr = keep;
+        *session_id = 2;
+        *peer_notification_gr = n_bit;
         let (tx, driven) = Driven::new(manager);
         tx.try_send(again).unwrap();
         drop(tx);
@@ -306,10 +317,12 @@ async fn a_second_restart_re_selects_deleted_rows_in_pages() {
         }
         (tables(&end), wire)
     };
-    for keep in [false, true] {
-        let (reference, paged) = (run(true, keep).await, run(false, keep).await);
+    for (n_bit, llgr) in [(false, false), (true, false), (false, true)] {
+        let keep = n_bit || llgr;
+        let reference = run(true, n_bit, llgr).await;
+        let paged = run(false, n_bit, llgr).await;
         // The full entry may send a winner again that did not change.
-        assert_eq!(paged.0, reference.0, "keep={keep}");
+        assert_eq!(paged.0, reference.0, "n_bit={n_bit} llgr={llgr}");
         let withdrawn = |wire: &BTreeMap<Prefix, Option<PeerId>>| {
             wire.values().filter(|winner| winner.is_none()).count()
         };
@@ -841,9 +854,12 @@ async fn a_page_counts_every_path_of_its_prefixes() {
         let _out = join(&mut manager, 0, Receives::Winner);
         let mut end = llgr_end(SOURCE);
         let routes: Vec<_> = if lost {
-            // The first restart keeps path 0. The next session does not send
-            // it again, so the second restart removes it.
-            announce(&mut manager, SOURCE, rows(SOURCE, 4096, 100));
+            // Both restarts keep path 0, which only the first session sent.
+            // It asks not to be kept long-lived, so the promotion removes it.
+            let path_0 = rows(SOURCE, 4096, 100)
+                .into_iter()
+                .map(|route| tagged(route, rustbgpd_wire::COMMUNITY_NO_LLGR));
+            announce(&mut manager, SOURCE, path_0.collect());
             manager.handle_update(restart(SOURCE, 1, 120, 360));
             drain_source_departure(&mut manager);
             manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
@@ -1112,7 +1128,7 @@ enum ReadLane {
 async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
     let mut waited = Vec::new();
     for lane in [ReadLane::None, ReadLane::Own, ReadLane::Updates] {
-        for count in [4096, 16_384] {
+        for count in [4096, DEFERRED_ROWS] {
             let mut manager = new_manager();
             let (queries, query_rx) = mpsc::channel(8);
             manager.query_rx = query_rx;
@@ -1165,4 +1181,45 @@ async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
         }
     }
     assert_eq!(waited[0].2, waited[1].2, "{waited:?}");
+}
+
+/// Paged, a second restart decides per family too: IPv4 has a Long-Lived Stale
+/// Time and keeps its rows, IPv6 has none and loses them.
+/// Mutation-red: a page that keeps every family once one is kept.
+#[tokio::test(start_paused = true)]
+async fn a_paged_second_restart_decides_each_family() {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let mut manager = new_manager();
+    let _out = join(&mut manager, 0, Receives::Winner);
+    let source = peer_v4(SOURCE);
+    let mut table = rows(SOURCE, 4096, 100);
+    for index in 0..8u16 {
+        let network = std::net::Ipv6Addr::new(0x2001, 0xdb8, index, 0, 0, 0, 0, 0);
+        let mut route = make_v6_route(Ipv6Prefix::new(network, 48), network);
+        set_peer(&mut route, source);
+        table.push(route);
+    }
+    announce(&mut manager, SOURCE, table);
+    for (id, left) in [(1, [4096, 8]), (2, [4096, 0])] {
+        if id == 2 {
+            manager.handle_update(registering_peer_up(source, 2));
+        }
+        let mut end = then_long_lived();
+        let RibUpdate::PeerGracefulRestart {
+            session_id,
+            gr_families,
+            ..
+        } = &mut end
+        else {
+            unreachable!()
+        };
+        *session_id = id;
+        gr_families.push(V6);
+        manager.handle_update(end);
+        assert!(manager.source_departure.is_some(), "the end is paged");
+        drain_source_departure(&mut manager);
+        let rib = &manager.ribs[&source];
+        let stale = [FAMILY, V6].map(|family| rib.gr_stale_family_len(family));
+        assert_eq!(stale, left, "session {id}");
+    }
 }

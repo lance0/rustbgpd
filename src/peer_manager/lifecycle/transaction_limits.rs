@@ -271,7 +271,7 @@ impl PeerManager {
             .is_some_and(|trial| trial.disabled(&Owner::Port(name.to_owned())))
     }
 
-    pub(super) fn undoing_trial(&self) -> Option<&LimitTrial> {
+    pub(in crate::peer_manager) fn undoing_trial(&self) -> Option<&LimitTrial> {
         (self.limit_trial.as_deref()).filter(|trial| trial.undone_ports.is_some())
     }
 
@@ -385,14 +385,21 @@ impl PeerManager {
     /// automatic restart whatever came before it, and even if the rollback
     /// itself must not restart it. A neighbor restored to `admin_down` is owed
     /// none: it only keeps the countdown of a session from before the trial,
-    /// or the one it has if the rollback did not touch the neighbor.
+    /// of one that an operator enabled over the restored key, or the one it
+    /// has if the rollback did not touch the neighbor.
     fn settle_restored_timers(
         &mut self,
         first_session: u64,
-        undone_ports: Option<&BTreeSet<String>>,
+        undo: Option<&(u64, BTreeSet<String>)>,
         failed_undo: Option<u64>,
     ) {
-        let undone_port = |name: &str| undone_ports.is_some_and(|ports| ports.contains(name));
+        let undone_port = |name: &str| undo.is_some_and(|(_, ports)| ports.contains(name));
+        // Until the undo is committed, a port's new sessions still have the
+        // trial's settings. A stop of a later session is not the trial's,
+        // unless the port kept its old binding.
+        let committed = self.sessions_before_commit;
+        let since_undo =
+            |latch: &MaxPrefixLatch| undo.is_some() && latch.source_session_id >= committed;
         let settle = |latch: &mut MaxPrefixLatch, undone: bool, admin_down: bool, seconds| {
             if failed_undo.is_some_and(|first| latch.source_session_id < first) {
                 return;
@@ -411,12 +418,14 @@ impl PeerManager {
             // the static timer at replacement. A refused save can leave it
             // running; the new session identifies the replaced neighbor.
             let session = managed.session_id();
-            let mut undone = undone_ports.is_none()
+            let mut undone = undo.is_none()
                 && (self.max_prefix_latches.get(&peer))
                     .is_some_and(|latch| latch.source_session_id != session);
             let (admin_down, seconds) = if let Owner::Port(name) = self.trial_owner(&peer) {
-                undone = undone_port(&name);
                 // The port can still be bound with the trial settings.
+                undone = undone_port(&name)
+                    && (self.binding_needs_replacement(&name, &self.current_config)
+                        || !self.max_prefix_latches.get(&peer).is_some_and(since_undo));
                 let Some(restored) = self
                     .current_config
                     .neighbors
@@ -444,7 +453,8 @@ impl PeerManager {
             }
         }
         for (name, latch, admin_down, seconds) in self.held_latches() {
-            settle(latch, undone_port(name), admin_down, seconds);
+            let undone = undone_port(name) && !since_undo(latch);
+            settle(latch, undone, admin_down, seconds);
         }
         self.recompute_next_max_prefix_restart_deadline();
     }
@@ -495,7 +505,7 @@ impl PeerManager {
     ) -> String {
         self.settle_restored_timers(
             trial.first_session,
-            trial.undone_ports.as_ref().map(|(_, ports)| ports),
+            trial.undone_ports.as_ref(),
             failed_undo,
         );
         let mut message = String::new();

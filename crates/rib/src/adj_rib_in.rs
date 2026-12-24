@@ -1765,7 +1765,7 @@ impl AdjRibIn {
     }
 
     /// Mark all routes matching the given address family as stale
-    /// (RFC 4724 §4.2, without the RFC 8538 N bit).
+    /// (RFC 4724 §4.2, with neither LLGR nor the RFC 8538 N bit).
     /// Returns the prefixes of previously GR-stale routes removed at this
     /// reset. LLGR-stale routes keep their original per-family deadline.
     pub fn mark_stale(&mut self, family: (Afi, Safi)) -> Vec<Prefix> {
@@ -2429,8 +2429,9 @@ impl AdjRibIn {
 
     /// Mark all EVPN routes as stale if `family == (L2Vpn, Evpn)`.
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_evpn(&mut self, family: (Afi, Safi)) -> Vec<EvpnRouteKey> {
         self.mark_stale_evpn_with_checkpoint(family, false, &mut || {})
     }
@@ -2717,8 +2718,9 @@ impl AdjRibIn {
     /// Mark BGP-LS routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_bgpls(&mut self, family: (Afi, Safi)) -> Vec<BgpLsRouteKey> {
         self.mark_stale_bgpls_with_checkpoint(family, false, &mut || {})
     }
@@ -3074,8 +3076,9 @@ impl AdjRibIn {
     /// Mark VPN routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_vpn(&mut self, family: (Afi, Safi)) -> Vec<VpnRibRouteKey> {
         self.mark_stale_vpn_with_checkpoint(family, false, &mut || {})
     }
@@ -3425,8 +3428,9 @@ impl AdjRibIn {
     /// Mark labeled routes of the given family tuple as stale (RFC 4724 §4.2
     /// helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_labeled(&mut self, family: (Afi, Safi)) -> Vec<LabeledRibRouteKey> {
         self.mark_stale_labeled_with_checkpoint(family, false, &mut || {})
     }
@@ -3752,8 +3756,9 @@ impl AdjRibIn {
     /// Mark all RTC routes as stale if `family == (Ipv4, RtConstrain)`
     /// (RFC 4724 §4.2 helper retention on session drop).
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_rtc(&mut self, family: (Afi, Safi)) -> Vec<RtcRibRouteKey> {
         self.mark_stale_rtc_with_checkpoint(family, false, &mut || {})
     }
@@ -3980,8 +3985,9 @@ impl AdjRibIn {
 
     /// Mark `FlowSpec` routes matching the given address family as stale.
     ///
-    /// Without the RFC 8538 N bit, remove previously GR-stale routes and
-    /// return their keys for withdrawal. LLGR-stale routes stay in LLGR.
+    /// With neither LLGR nor the RFC 8538 N bit, remove previously GR-stale
+    /// routes and return their keys for withdrawal. LLGR-stale routes stay in
+    /// LLGR.
     pub fn mark_stale_flowspec(&mut self, family: (Afi, Safi)) -> Vec<FlowSpecKey> {
         self.mark_stale_flowspec_with_checkpoint(family, false, &mut || {})
     }

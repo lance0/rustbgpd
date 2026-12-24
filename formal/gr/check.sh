@@ -25,12 +25,19 @@ reject promote-zero OriginalDeadline \
     's/promoted == F \\cap Long(cfg)/promoted == F \\cap {f \\in Fam : cfg[f] \\in {"long","zero"}}/'
 # The last End-of-RIB cleared the gauges while an earlier LLST still ran.
 reject eor-gauge GaugesMatch 's/ELSE IF Retaining(d) THEN d/ELSE IF Retaining(d) \/\\ ~(gr \/\\ d.grw = Absent) THEN d/'
-# An LLST that ran out during an interrupted replay left its GR-stale paths,
-# or let the family start another one.
-reject llst-down StaleBounded 's/ended == IF s.up THEN {} ELSE due/ended == {}/'
+# An LLST that ran out left GR-stale paths, after an interrupted replay or
+# during the next one, or let the family start another one.
+reject llst-down StaleBounded 's/SweepLlgr(a, due, due, s.up)/SweepLlgr(a, due, IF s.up THEN due ELSE {}, s.up)/'
+reject llst-replay StaleBounded 's/SweepLlgr(a, due, due, s.up)/SweepLlgr(a, due, IF s.up THEN {} ELSE due, s.up)/'
 reject llst-renewed Released 's/!.cfg = Without(@, F)]/!.cfg = @]/'
+# A second session end before End-of-RIB deleted the paths still stale from
+# the first one, also in a family with a positive LLST.
+reject second-end ConsecutiveRestart \
+    's/^KeepGr(.*/KeepGr(retained, llgr, n) == IF n THEN retained ELSE {}/'
 
 # Made-up faults for the checks that no bug above reaches first.
+reject keep-without-llst ConsecutiveRestart \
+    's/^KeepGr(.*/KeepGr(retained, llgr, n) == retained/'
 reject sweep-fresh RefreshedKept 's/\[\] gr -> {"gr", "llgr"}/[] gr -> {"fresh", "gr", "llgr"}/'
 reject unpublished GaugesMatch 's/c == Publish(IF keep/c == (IF keep/'
 

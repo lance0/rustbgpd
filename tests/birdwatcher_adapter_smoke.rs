@@ -1868,7 +1868,17 @@ fn adapter_serves_birdwatcher_shaped_status_peer_accepted_filtered_and_noexport_
         metrics.contains("bgp_rejected_route_retention_evictions_total{peer=\"127.0.0.1\"} 1"),
         "live eviction counter missing"
     );
-    let daemon_log = std::fs::read_to_string(temp.path().join("rustbgpd.stdout.log")).unwrap();
+    let daemon_log_path = temp.path().join("rustbgpd.stdout.log");
+    wait_for_logged(
+        &mut daemon,
+        &daemon_log_path,
+        "the rejected-route eviction warning",
+        |logs| {
+            logs.contains("rejected-route retention evicted an older entry")
+                .then_some(())
+        },
+    );
+    let daemon_log = std::fs::read_to_string(&daemon_log_path).unwrap();
     assert_eq!(
         daemon_log
             .matches("rejected-route retention evicted an older entry")
