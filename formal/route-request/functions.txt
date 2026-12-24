@@ -1,9 +1,9 @@
-reviewed: 9681992f9c68a4a7
+reviewed: 3c55d72da8ad1707
 crates/rib/src/manager/mod.rs RibManager::set_rt_membership a61a19c23905847e
 crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete fb490f6548987d21
-crates/rib/src/manager/mod.rs RibManager::expire_eor_holds c3be9c2d10477dc3
+crates/rib/src/manager/mod.rs RibManager::expire_eor_holds 6fe89bb1489adeee
 crates/rib/src/manager/mod.rs RibManager::release_orf_eor_hold 230c728af3d60023
-crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies e650ee0d72cf61d0
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies a1c3d11ab7331273
 crates/rib/src/manager/eor_hold.rs RibManager::rt_membership_completed_while_deferred 9cb52944a2127def
 crates/rib/src/manager/eor_hold.rs RibManager::publish_rebuilt_rt_memberships e480fdf7f08b84b6
 crates/rib/src/manager/eor_hold.rs RibManager::settle_eor_as 5c8df33e2b84be43

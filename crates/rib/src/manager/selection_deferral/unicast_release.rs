@@ -651,6 +651,10 @@ impl RibManager {
         self.unicast_release
             .rejections
             .update_tracking(self.selection_deferral.as_ref());
+        if self.flowspec_validation_enabled() {
+            self.eor.queue_released_markers(&[(afi, Safi::FlowSpec)]);
+            self.schedule_release_helper_retirement();
+        }
         tracing::info!(?afi, safi = ?Safi::Unicast, reason, "RFC 4724 route-selection deferral released");
     }
 
