@@ -102,7 +102,7 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec",
 )
 # Every shard builds the full workspace test set and runs its own nextest
-# count partition; the steps nextest cannot run (the harness=false allocation
+# hash partition; the steps nextest cannot run (the harness=false allocation
 # binary, doc tests and the wire codec tests) and both rustdoc builds run once.
 # The binaries root tests start through a nested Cargo `run -p` build first,
 # one package per command, so no test compiles them inside its own timeout.

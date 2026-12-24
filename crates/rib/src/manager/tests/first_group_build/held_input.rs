@@ -207,6 +207,9 @@ async fn an_update_behind_waiting_input_does_not_wait_for_the_table() {
         for (name, messages) in &cases[..kinds] {
             case(owner, *name, messages(), 4_096).await;
         }
+        // The larger table is over the 10,000 routes at which production
+        // builds a table in pages.
+        const { assert!(2 * 8_192 > crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES) };
         for per_family in [4_096, 8_192] {
             let mut messages = vec![
                 refresh(receiver(1), V4),

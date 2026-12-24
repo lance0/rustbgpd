@@ -77,7 +77,12 @@ fn prefixes(rows: impl Iterator<Item = u32>) -> Vec<Prefix> {
 async fn missing_rows_leave_in_pages() {
     let mut measured = Vec::new();
     for receives in [Receives::Winner, Receives::ClientBest] {
-        for (count, clients) in [(4096, 8), (4096, 32), (8192, 8), (8192, 32)] {
+        for (count, clients) in [
+            (4096, 8),
+            (4096, 32),
+            (DEFERRED_ROWS, 8),
+            (DEFERRED_ROWS, 32),
+        ] {
             let mut manager = new_manager();
             let mut out: Vec<_> = (0..clients)
                 .map(|index| join(&mut manager, index, receives))
@@ -218,6 +223,7 @@ fn long_lived_families() -> Vec<rustbgpd_wire::LlgrFamily> {
 fn two_family_rows(source: Ipv4Addr, preference: u32, step: usize) -> Vec<Route> {
     // Half of each family stays away: more than one page.
     const ROWS: u32 = 2200;
+    const { assert!(ROWS as usize / 2 > PAGE) };
     let v4 = rows(source, ROWS, preference);
     let v6 = (0..ROWS).map(|row| v6_row(row, source, preference));
     let mut routes: Vec<_> = v4.into_iter().chain(v6).step_by(step).collect();

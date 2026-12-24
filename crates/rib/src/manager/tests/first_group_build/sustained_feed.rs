@@ -262,6 +262,8 @@ async fn multi_chunk_messages_never_restart_the_cold_build() {
     let mut failures = Vec::new();
     for feed in [Feed::Announce, Feed::Withdraw, Feed::Replace] {
         for rows in MULTI_CHUNK_ROWS {
+            // More chunks than the turns a build may stay behind.
+            const { assert!(96 > SEAL_BUDGET) };
             let messages = 96 / rows.div_ceil(1024);
             let c = feed_counts(feed, messages, rows, messages / 2, true).await;
             let row = format!("{feed:?} {messages}x{rows} {c:?}");

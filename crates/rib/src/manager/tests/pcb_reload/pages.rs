@@ -13,7 +13,7 @@ use crate::manager::slice_timing::{checkpoint_count, group_work};
 const THIRD: u32 = 0xfde8_000d;
 /// Several pages of up to 1,024 buckets.
 const ROWS: u16 = 3000;
-/// Fills the 4,096 buckets that `ROWS` fills, so it has as many pages.
+/// As many pages as `ROWS`: 1,793 to 3,584 rows take 4,096 buckets.
 const FEWER_ROWS: u16 = 2000;
 
 type Pending = oneshot::Receiver<Result<Vec<PeerId>, crate::RibCommandError>>;

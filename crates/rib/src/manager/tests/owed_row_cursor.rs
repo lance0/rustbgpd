@@ -2795,7 +2795,10 @@ fn stalled_staggered(count: u8, gap: u32, fresh: u32) -> (usize, usize) {
 
 #[test]
 fn stalled_cursors_more_than_a_trim_apart_keep_the_list_under_its_bound() {
-    let (longest, cap) = stalled_staggered(4, 4100, 10_000);
+    const GAP: u32 = 4100;
+    // One trim drops at most 4 * CHUNK_ROWS entries.
+    const { assert!(GAP as usize > 4 * CHUNK_ROWS) };
+    let (longest, cap) = stalled_staggered(4, GAP, 10_000);
     assert!(longest > cap / 2, "the list did grow: {longest}");
 }
 

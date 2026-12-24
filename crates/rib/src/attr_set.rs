@@ -12,7 +12,8 @@
 //! The summary cannot go stale: the attribute list is private, reads go
 //! through `Deref`, and the only mutation path, [`AttrSet::edit`], rebuilds
 //! the summary after the edit. Debug builds also check every set that enters
-//! the intern table against a fresh computation.
+//! the intern table, and tests every set that is dropped, against a fresh
+//! computation.
 
 use std::net::Ipv4Addr;
 use std::ops::Deref;
@@ -232,6 +233,15 @@ impl AttrSet {
             .iter()
             .find_map(PathAttribute::extended_communities)
             .unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+impl Drop for AttrSet {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.debug_check_cached();
+        }
     }
 }
 

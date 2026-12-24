@@ -139,6 +139,8 @@ async fn a_departure_reads_a_bounded_part_of_the_refusals_in_each_turn() {
         } else {
             2 * PAGE
         };
+        // All refusals of the larger case together are more than any limit here.
+        const { assert!(32 * 2560 > QUIET_PAGE_RECEIVER_KEYS) };
         for (clients, refused, count) in [(32, 300, 2048), (32, 2560, 2560)] {
             let peak = departure_reads(receives, grouped, stays, clients, refused, count).await;
             read.push((
