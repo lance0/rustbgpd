@@ -14290,7 +14290,7 @@ async fn confirmed_live_policy_faults_are_enumerated() {
         serde_json::from_value(baseline["interactions"].clone()).unwrap();
     assert_ne!(interactions.len(), 0);
     let actors: Vec<_> = interactions.iter().map(|(actor, _)| *actor).collect();
-    for index in 0..actors.len() {
+    let check = |index: usize| {
         // Whether a reply lost at this interaction leaves an effect
         // unconfirmed, learned from the dropped reply, which fails at once
         // where the missing one would wait. A reply that never arrives must
@@ -14321,7 +14321,15 @@ async fn confirmed_live_policy_faults_are_enumerated() {
                 assert_ne!(observed.get(index), interactions.get(index));
             }
         }
-    }
+    };
+    // A child that fences waits out its budget and grace in real time and
+    // uses almost no CPU, so the interactions run side by side.
+    std::thread::scope(|scope| {
+        for index in 0..actors.len() {
+            let check = &check;
+            scope.spawn(move || check(index));
+        }
+    });
 }
 
 /// Interface-only neighbors ride the families that stage the full candidate:

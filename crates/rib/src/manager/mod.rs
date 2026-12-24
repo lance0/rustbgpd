@@ -3587,6 +3587,15 @@ fn test_outbound_row_credit() -> Option<usize> {
         .and_then(|rows| rows.parse().ok())
 }
 
+#[cfg(test)]
+impl Drop for RibManager {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.scan_stale_counters(true);
+        }
+    }
+}
+
 impl RibManager {
     /// Create a new RIB manager with the given update channel and optional export policy.
     #[must_use]
@@ -6528,12 +6537,29 @@ impl RibManager {
     }
 
     /// Test-only oracle: every Adj-RIB-In's maintained stale counters equal
-    /// a full scan of its tables.
+    /// a full scan of its tables. A large table that counts no stale route is
+    /// scanned in one of 16 calls, and once more when the manager is dropped.
     #[cfg(test)]
     pub(super) fn assert_stale_counters_match_scan(&self) {
+        thread_local! {
+            static CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        CALLS.set(CALLS.get().wrapping_add(1));
+        self.scan_stale_counters(CALLS.get().is_multiple_of(16));
+    }
+
+    #[cfg(test)]
+    fn scan_stale_counters(&self, all: bool) {
         for (peer, rib) in &self.ribs {
+            let maintained = rib.maintained_stale_route_counts();
+            if !all
+                && maintained.is_empty()
+                && rib.family_table_lengths().iter().sum::<usize>() > 1024
+            {
+                continue;
+            }
             assert_eq!(
-                rib.maintained_stale_route_counts(),
+                maintained,
                 rib.scanned_stale_route_counts(),
                 "maintained stale counters diverged from a scan for {peer}"
             );

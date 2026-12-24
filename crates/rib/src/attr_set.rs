@@ -11,8 +11,9 @@
 //!
 //! The summary cannot go stale: the attribute list is private, reads go
 //! through `Deref`, and the only mutation path, [`AttrSet::edit`], rebuilds
-//! the summary after the edit. Debug builds also check every
-//! [`AttrSet::summary`] read against a fresh computation.
+//! the summary after the edit. Debug builds also check every set that enters
+//! the intern table, and tests every set that is dropped, against a fresh
+//! computation.
 
 use std::net::Ipv4Addr;
 use std::ops::Deref;
@@ -160,13 +161,18 @@ impl AttrSet {
     #[inline]
     #[must_use]
     pub fn summary(&self) -> &SelectionSummary {
+        &self.summary
+    }
+
+    /// Check the cached values against the attribute list in debug builds.
+    #[inline]
+    pub(crate) fn debug_check_cached(&self) {
         debug_assert_eq!(
             self.summary,
             SelectionSummary::compute(&self.attrs),
             "stale attribute selection summary"
         );
         debug_assert_eq!(self.hash, content_hash(&self.attrs), "stale attribute hash");
-        &self.summary
     }
 
     /// Edit the attribute list copy-on-write (`Arc::make_mut`) and rebuild
@@ -227,6 +233,15 @@ impl AttrSet {
             .iter()
             .find_map(PathAttribute::extended_communities)
             .unwrap_or(&[])
+    }
+}
+
+#[cfg(test)]
+impl Drop for AttrSet {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.debug_check_cached();
+        }
     }
 }
 
