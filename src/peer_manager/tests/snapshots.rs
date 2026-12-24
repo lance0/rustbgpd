@@ -88,6 +88,7 @@ async fn warm_checkpoint_capture_uses_live_actor_config_identity() {
     let addr: IpAddr = "10.0.0.2".parse().unwrap();
     let mut neighbor = config_neighbor(addr, 65002);
     neighbor.gr_restart_time = Some(17);
+    neighbor.llgr_stale_time = Some(300);
     mgr.current_config.neighbors.push(neighbor);
 
     let capture = mgr.query_warm_checkpoint_capture().await.unwrap();
@@ -97,7 +98,11 @@ async fn warm_checkpoint_capture_uses_live_actor_config_identity() {
             .effective_config_toml
             .contains("honor_blackhole = true")
     );
-    assert_eq!(capture.restart_time_secs, Some(17));
+    assert_eq!(
+        capture.restart_time_secs,
+        Some(317),
+        "the restart time and the long-lived stale time"
+    );
 }
 
 #[tokio::test]

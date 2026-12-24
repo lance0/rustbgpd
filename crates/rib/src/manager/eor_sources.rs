@@ -30,7 +30,7 @@ use crate::PeerId;
 
 /// How long after daemon start End-of-RIB waits for a configured neighbor
 /// that has no session.
-pub(super) const EOR_SOURCE_RETURN_LIMIT: Duration = Duration::from_secs(30);
+pub const EOR_SOURCE_RETURN_LIMIT: Duration = Duration::from_secs(30);
 
 /// Neighbors named in the log line at a limit.
 const NAMED_SOURCES: usize = 16;

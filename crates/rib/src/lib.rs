@@ -89,8 +89,8 @@ pub use manager::{
     bench_recovery_capture_scan,
 };
 pub use manager::{
-    EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete, SelectionDeferralConfig,
-    SelectionDeferralWaiterConfig,
+    EOR_SOURCE_RETURN_LIMIT, EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete,
+    SelectionDeferralConfig, SelectionDeferralWaiterConfig,
 };
 #[cfg(feature = "bench-internals")]
 pub use manager::{SourceDepartureProbe, SourceDepartureSnapshot};

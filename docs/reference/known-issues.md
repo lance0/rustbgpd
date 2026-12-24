@@ -483,6 +483,18 @@ resolved.
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends. In older versions, `settle_time = 0` helps if the condition is in the
   same family as the routes.
+- **A stop longer than `gr_restart_time` counted as a cold start although
+  neighbors with long-lived graceful restart still kept the routes (affected:
+  v0.90.0 and older).** End-of-RIB then went out within a second of the start.
+  The neighbor deleted every route whose source had not returned yet, and got
+  it again later. Routes at neighbors without LLGR were gone by then in any
+  case. A stop now counts as a planned restart for `gr_restart_time` plus
+  `llgr_stale_time`, and End-of-RIB waits within the
+  [restart window](configuration.md#planned-restart-window). The version that
+  stops writes the marker, so a long stop during the upgrade itself still
+  starts cold. In older versions, set `gr_restart_time` above the longest
+  expected stop, up to 4095 seconds. The neighbor then prefers the stale
+  routes for longer too.
 
 - **A restarting neighbor's routes lost to every other route (fixed after
   v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
@@ -1162,8 +1174,8 @@ resolved.
   active, the gate holds it but releases without the added peer's
   End-of-RIB. The peer did
   not have that family before the restart, so nothing stale is lost; the cost
-  is transient churn. Make family edits after the window (the largest
-  `gr_restart_time`) if that matters. See
+  is transient churn. Make family edits after the
+  [restart window](configuration.md#planned-restart-window) if that matters. See
   [operations](operations.md#graceful-restart) and the
   [ADR-0040 update](../adr/0040-gr-restarting-speaker.md#update-2026-12-07).
 - **Route Refresh cannot be disabled.** rustbgpd always advertises

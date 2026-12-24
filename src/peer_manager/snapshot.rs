@@ -807,10 +807,8 @@ impl PeerManager {
             .map_err(|error| {
                 format!("failed to resolve current neighbors for warm checkpoint: {error}")
             })?;
-        let restart_time_secs = crate::planned_restart_neighbors(&neighbors)
-            .map(|transport| u64::from(transport.peer.gr_restart_time))
-            .filter(|seconds| *seconds > 0)
-            .max();
+        let restart_time_secs =
+            crate::max_resolved_gr_seconds(&neighbors, crate::gr_retention_secs);
         let mut address_counts = HashMap::<IpAddr, usize>::new();
         for (peer, managed) in &self.peers {
             if !managed.is_dynamic {
