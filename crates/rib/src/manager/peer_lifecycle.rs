@@ -2737,8 +2737,9 @@ impl RibManager {
         // retention is the exception to the reset. A named, still-registered
         // session that this one supersedes has ended, but its end may still
         // be queued behind this `PeerUp` and will be discarded, so the
-        // consecutive-restart mark is applied here: routes already stale are
-        // deleted, its routes become stale, and this session's End-of-RIB or
+        // consecutive-restart mark is applied here: routes already GR-stale
+        // are deleted unless their family has a Long-Lived Stale Time, its
+        // routes become stale, and this session's End-of-RIB or
         // the stale timer removes what it does not re-announce. Only an
         // unnamed collision during retention leaves the routes untouched.
         // Before teardown can forget the old sender, distinguish a new
@@ -2834,8 +2835,9 @@ impl RibManager {
                 private = self.clear_replaced_input(peer);
             } else if retires_registered {
                 // RFC 4724 §4.2 consecutive restart; the mark keeps
-                // LLGR-stale routes (RFC 9494 §4.2). Deduplicated: a family
-                // marked twice would be deleted.
+                // LLGR-stale routes, and GR-stale ones of families with LLGR
+                // (RFC 9494 §4.2). Deduplicated: a family marked twice would
+                // be deleted.
                 // The retired session's OPEN decides what is retained, as at
                 // its own end: a family it completed is absent from the EoR
                 // waiters, and one it no longer retains can still be there.
@@ -2886,10 +2888,16 @@ impl RibManager {
                 let refused = self
                     .needs_paged_retention(peer)
                     .then_some(PacedFallbackCause::IneligibleShape);
+                // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
+                let keep_gr_stale = llgr_config.kept_across_restarts(&retained);
                 let original_rows = self.with_selection_readiness(|manager| {
-                    // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
                     manager.mark_gr_retention_with_readiness(
-                        peer, &retained, &llgr_only, false, inherit, false,
+                        peer,
+                        &retained,
+                        &llgr_only,
+                        &keep_gr_stale,
+                        inherit,
+                        false,
                     )
                 });
                 self.settle_ended_session_retention(

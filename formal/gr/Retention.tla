@@ -53,8 +53,12 @@ Phases(r) ==
         llgr == Without(r.open.llgr, r.expired)
     IN [gr |-> gr, llgr |-> llgr, only |-> Long(llgr) \ gr]
 
-MarkStale(r, retained, keepGr) ==
-    LET a == IF keepGr THEN r ELSE Drop(r, retained, {"gr"})
+\* The retained families whose GR-stale paths survive another session end.
+\* RFC 4724 4.2 deletes them all. The N bit (RFC 8538 4.1) keeps them, and
+\* so does a positive LLST until it runs out (RFC 9494 4.2).
+KeepGr(retained, llgr, n) == IF n THEN retained ELSE retained \cap Long(llgr)
+MarkStale(r, retained, keep) ==
+    LET a == Drop(r, retained \ keep, {"gr"})
         b == Move(a, retained, {"fresh"}, "gr")
     IN Drop(b, Fam \ retained, {"fresh", "gr", "llgr"})
 
@@ -160,7 +164,7 @@ Retire(r) ==
         kept == gr \cup ph.only
         a == [r EXCEPT !.expired = {}]
         b == IF kept = {} THEN AbortRetention(a) ELSE a
-        marked == MarkStale(b, kept, FALSE)
+        marked == MarkStale(b, kept, KeepGr(kept, ph.llgr, FALSE))
         cfg == IF \A f \in Fam : ph.llgr[f] = "no" THEN NoLlgr ELSE ph.llgr
         settled == Settle(marked, gr, ph.only, cfg)
     IN IF Retaining(b) THEN settled ELSE Drop(b, Fam, {"fresh", "gr", "llgr"})
@@ -169,6 +173,9 @@ Retire(r) ==
 \* `failed` names the postconditions the last step broke. It stays empty in
 \* a correct model, so it adds no states.
 Lost(r, t, F) == \E f \in F, p \in Paths : r.path[f][p] = "fresh" /\ t.path[f][p] # "fresh"
+\* A session end from `r` to `t` broke the rule for paths that were GR-stale.
+Consecutive(r, t, ph, n) == \E f \in ph.gr \cup ph.only, p \in Paths :
+    r.path[f][p] = "gr" /\ (t.path[f][p] = "none") = (n \/ ph.llgr[f] = "long")
 \* The recipe reads the printed names to show that every action is reached.
 Step(name, t, checks) ==
     /\ s' = [t EXCEPT !.failed = {c[1] : c \in {x \in checks : x[2]}}]
@@ -203,6 +210,7 @@ ReplacingPeerUp(o) ==
            resets == Retaining(s) /\ ph.gr \cup ph.only # {}
        IN Step("ReplacingPeerUp", t, UpChecks(r, t, o) \cup
             {<<"orphan", ~(r.llst \subseteq r.grw \cup r.llw)>>,
+             <<"consecutive", resets /\ Consecutive(s, r, ph, FALSE)>>,
              <<"lost", resets /\ \E f \in ph.gr \cup ph.only, p \in Paths :
                  s.path[f][p] = "fresh" /\ r.path[f][p] = "none">>})
 
@@ -210,12 +218,14 @@ ReplacingPeerUp(o) ==
 GracefulRestart(n) ==
     LET ph == Phases(s)
         families == ph.gr \cup ph.only
-        a == MarkStale([s EXCEPT !.expired = {}, !.up = FALSE], families, n)
+        a == MarkStale([s EXCEPT !.expired = {}, !.up = FALSE], families,
+                       KeepGr(families, ph.llgr, n))
         settled == Settle(a, ph.gr, ph.only, ph.llgr)
         t == [Publish(settled) EXCEPT !.active = TRUE, !.open = NoOpen]
     IN /\ s.up
        /\ families # {}
        /\ Step("GracefulRestart", t, {<<"orphan", ~(t.llst \subseteq families)>>,
+                   <<"consecutive", Consecutive(s, t, ph, n)>>,
                    <<"lost", \E f \in families, p \in Paths :
                       s.path[f][p] = "fresh" /\ t.path[f][p] = "none">>})
 
@@ -284,6 +294,9 @@ OriginalDeadline == "zero" \notin s.failed
 \* End-of-RIB and timers sweep no fresh path. A graceful end keeps every
 \* path the ending session refreshed.
 RefreshedKept == "lost" \notin s.failed
+\* Another session end before End-of-RIB deletes the paths that were GR-stale,
+\* except with the N bit or in a family with a positive LLST.
+ConsecutiveRestart == "consecutive" \notin s.failed
 \* Each stale path has a running timer, and none survives the timer or the
 \* End-of-RIB that ends it.
 StaleBounded ==

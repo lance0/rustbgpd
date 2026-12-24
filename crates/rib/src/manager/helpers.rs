@@ -64,6 +64,17 @@ impl LlgrPeerConfig {
         });
         promoted
     }
+
+    /// The `families` whose GR-stale routes survive another restart before
+    /// End-of-RIB. RFC 4724 §4.2 deletes them, but RFC 9494 §4.2 forbids
+    /// that before the family's Long-Lived Stale Time has run out.
+    pub(super) fn kept_across_restarts(&self, families: &[(Afi, Safi)]) -> Vec<(Afi, Safi)> {
+        if self.peer_llgr_capable && self.local_llgr_stale_time > 0 {
+            self.promoted_families(families)
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 /// Safe cast from usize to i64 for gauge metrics.

@@ -1509,19 +1509,23 @@ RFC suggestion (step 7 or later) but matches GoBGP and FRR behavior.
    config, default 360s). This is the window for the peer to send
    End-of-RIB markers.
 
-On a second GR-eligible TCP loss, the ending session's negotiated N bit
-determines whether previously GR-stale routes survive. With N, rustbgpd
-retains them and the existing End-of-RIB deadline caps both the restart
-and End-of-RIB waits. Without N, rustbgpd deletes them. Routes refreshed
-between resets become stale in either case. An ordinary NOTIFICATION
+On a second GR-eligible TCP loss before End-of-RIB, the ending session
+decides whether previously GR-stale routes survive. RFC 4724 §4.2 deletes
+them. rustbgpd retains them if that session negotiated the N bit, or, for
+each family, if it gave the family a positive Long-Lived Stale Time on both
+sides (see [Consecutive restarts with LLGR](#rfc-9494-42--consecutive-restarts-with-llgr)).
+The existing End-of-RIB deadline then caps both the restart and End-of-RIB
+waits. Routes refreshed between resets become stale in either case. An
+ordinary NOTIFICATION
 enters GR only with N. A Hard Reset purges the routes. A planned stop sends a plain Cease / Administrative Shutdown, not a Hard
 Reset, so a neighbor with N keeps the routes and one without N removes them.
 [RFC 8538 §4.1](https://www.rfc-editor.org/rfc/rfc8538.html#section-4.1)
 
 If a replacement registers before the RIB receives the retired session's end,
-it knows only the retired session ID. During active retention, this fallback
-deletes previously GR-stale routes and marks fresh routes stale until
-End-of-RIB or expiry.
+it knows only the retired session ID, not whether N applies to its end. During
+active retention, this fallback deletes previously GR-stale routes, except in
+families with a positive Long-Lived Stale Time, and marks fresh routes stale
+until End-of-RIB or expiry.
 
 **PeerUp during GR:** Routes are NOT cleared of stale flags. Outbound state
 is re-registered. Stale flags are cleared only by
@@ -1748,6 +1752,29 @@ LLGR-stale routes from an earlier restart are removed too, even if their
 original timer still runs. RFC 9494 §4.2 says of that case that "none of these
 procedures would apply (...), only those of the base BGP specification", which
 includes its rule for keeping stale routes across consecutive restarts.
+
+### RFC 9494 §4.2 — Consecutive Restarts With LLGR
+
+After a reconnect, RFC 9494 §4.2 applies the RFC 4724 procedures to the stale
+routes "irrespective of whether the stale routes are retained during the
+Restart Time period or the Long-Lived Stale Time period", with one exception:
+"in the case of consecutive restarts, the previously marked stale routes MUST
+NOT be deleted before the timer for the Long-Lived Stale Time expires."
+
+If a session ends before End-of-RIB, rustbgpd therefore keeps the GR-stale and
+the LLGR-stale routes of each family that has a positive Long-Lived Stale Time
+in that session. Further drops extend no limit. The first End-of-RIB deadline
+stays in place and starts the Long-Lived Stale Time, which then runs once.
+A neighbor that never completes End-of-RIB cannot keep a route that it no
+longer sends beyond that time.
+
+- The End-of-RIB deadline belongs to the neighbor. While one family keeps
+  GR-stale routes, it also limits the wait of the neighbor's other families,
+  as it does with N.
+- A GR-stale route that carries `NO_LLGR` is kept over the second drop too, and
+  removed when the family enters the LLGR phase.
+- Without LLGR, or with a zero Long-Lived Stale Time, RFC 4724 §4.2 applies
+  alone and the second drop deletes the routes.
 
 ### RFC 9494 §5 — Per-AFI/SAFI Configuration
 

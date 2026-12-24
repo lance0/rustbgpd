@@ -3209,6 +3209,12 @@ it with a zero time leaves the original timer running until End-of-RIB or
 expiry. If both times are zero for that family and the session drops again
 before End-of-RIB, rustbgpd withdraws all its routes from that peer at once.
 
+If the session drops again before End-of-RIB, a family with a positive
+effective stale time keeps the routes that the peer has not sent again. The
+first `gr_stale_routes_time` deadline and a running long-lived timer stay as
+they are, so repeated drops extend neither. Without LLGR, the second drop
+removes those routes unless both sides support Notification GR (RFC 8538).
+
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
 If that timer expires during replay, rustbgpd removes unrefreshed routes.
 Refreshed routes stay usable, but another reset before the family synchronizes
