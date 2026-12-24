@@ -45,7 +45,7 @@ enum InventoryEntry {
 }
 
 /// The change at one member's own slot, where the shared delta excludes it.
-enum OwnSlot<'a> {
+pub(super) enum OwnSlot<'a> {
     Same,
     /// The lane entry goes out unmodified.
     Announce(&'a RunnerUp),
@@ -55,25 +55,25 @@ enum OwnSlot<'a> {
 }
 
 /// What one destination row contributes to a shared policy move.
-struct BatchedRow<'a> {
+pub(super) struct BatchedRow<'a> {
     /// The source group stages the key too.
-    matched: bool,
+    pub(super) matched: bool,
     /// The row rides the shared delta, with `next_hop`.
-    changed: bool,
-    next_hop: Option<NextHopAction>,
+    pub(super) changed: bool,
+    pub(super) next_hop: Option<NextHopAction>,
     /// The ranked fallback list, or the entry it starts from, changed.
-    fallback_changed: bool,
+    pub(super) fallback_changed: bool,
     /// The slot of the row's own source.
-    own: OwnSlot<'a>,
+    pub(super) own: OwnSlot<'a>,
 }
 
 /// The one rule for a row of a shared policy move, read from the two tables
 /// alone, so that a walk may take rows in any order and take a row again.
-struct BatchedRowRule<'a> {
-    source: &'a GroupRibOut,
-    destination: &'a GroupRibOut,
-    rs_asns: &'a [u32],
-    rs_control: &'a dyn Fn(PeerId) -> Option<(u32, u32)>,
+pub(super) struct BatchedRowRule<'a> {
+    pub(super) source: &'a GroupRibOut,
+    pub(super) destination: &'a GroupRibOut,
+    pub(super) rs_asns: &'a [u32],
+    pub(super) rs_control: &'a dyn Fn(PeerId) -> Option<(u32, u32)>,
 }
 
 impl<'a> BatchedRowRule<'a> {
@@ -104,19 +104,20 @@ impl<'a> BatchedRowRule<'a> {
         crate::manager::distribution::otc_egress_blocked(route, self.destination.local_role)
     }
 
-    /// The control rule of a changed row, `0` for an untagged one.
-    fn class(&self, route: &Route, classes: &mut RuleClasses) -> u32 {
+    /// The control rule of a changed row, `0` for an untagged one. The walk
+    /// sees at most `rows` rows.
+    pub(super) fn class(&self, route: &Route, classes: &mut RuleClasses, rows: usize) -> u32 {
         let control = self
             .destination
             .source_control((route.prefix, route.path_id));
         let tagged = self.route_tagged(route) || self.attrs_tagged(control);
-        classes.rule_for(tagged, control, self.rs_asns, self.destination.table.len())
+        classes.rule_for(tagged, control, self.rs_asns, rows)
     }
 
     /// Compare the destination's `route` with the source's row at its key,
     /// or refuse the shared move. A caller that already found a changed
     /// fallback list passes `fallback_known` to skip that comparison.
-    fn row(
+    pub(super) fn row(
         &self,
         route: &Route,
         fallback_known: bool,
@@ -770,7 +771,10 @@ pub(super) fn retire_inventory_vec<T>(items: &mut Vec<T>, budget: &mut usize) ->
 /// entries. Hashbrown drops such a table by freeing its allocation, without
 /// iterating or clearing buckets. Only the fixed shard headers are inspected
 /// here, even when a mostly empty shard retains a large allocation.
-fn retire_plain_shards<K: Copy, V: Copy>(map: &mut ShardedMap<K, V>, budget: &mut usize) -> bool {
+pub(super) fn retire_plain_shards<K: Copy, V: Copy>(
+    map: &mut ShardedMap<K, V>,
+    budget: &mut usize,
+) -> bool {
     for shard in map.shards_mut() {
         if shard.allocation_size() == 0 {
             continue;
@@ -1763,7 +1767,7 @@ impl RibManager {
             return true;
         }
         let own: u64 = group
-            .single_best_denials
+            .denial_counts
             .labels
             .values()
             .filter_map(|(_, sources)| sources.get(&peer))
@@ -1813,9 +1817,7 @@ impl RibManager {
         if group.policy_filtered.is_empty() {
             self.clear_policy_filtered_routes_for_peer(peer);
         } else {
-            group
-                .single_best_denials
-                .extend_counter_rows(peer, &mut rows);
+            group.denial_counts.extend_counter_rows(peer, &mut rows);
             if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
                 // The verified OLD history contains no newly denied key.
                 // Remove only releases; insertions use the usual event publisher.
@@ -2419,7 +2421,7 @@ impl RibManager {
             fallback_changed |= row.fallback_changed;
             if row.changed {
                 if !rs_asns.is_empty() {
-                    let class = rule.class(route, &mut classes);
+                    let class = rule.class(route, &mut classes, destination.table.len());
                     if class != 0 || !rules.is_empty() {
                         if rules.is_empty() {
                             checkpoint(true);
@@ -2481,7 +2483,6 @@ impl RibManager {
         }
         if let Some(cause) = rejected {
             crate::manager::retire_vec(&mut rules, &mut || checkpoint(false));
-            classes.retire_with(&mut || checkpoint(false));
             if speculative {
                 // Every partial permit and supplement belongs to the source
                 // of a destination slab row. Its exclusive retirement owns
@@ -2491,11 +2492,13 @@ impl RibManager {
                     Some(Box::new(super::RejectedBatchedInventory::new(
                         announce,
                         next_hop_override,
+                        classes,
                         supplements,
                         counters,
                     ))),
                 ));
             }
+            classes.retire_with(&mut || checkpoint(false));
             checkpoint(true);
             crate::manager::retire_vec(&mut announce, &mut || checkpoint(false));
             crate::manager::retire_vec(&mut next_hop_override, &mut || checkpoint(false));
@@ -2544,8 +2547,16 @@ impl RibManager {
             checkpoint(false);
             counters.record_lane(entry.winner_source, entry.policy_label.clone());
         }
-        for (_, denials) in destination.policy_filtered.iter() {
+        let mut denied = Vec::with_capacity(destination.policy_filtered.len());
+        for prefix in source.policy_filtered.keys() {
             checkpoint(false);
+            if !destination.policy_filtered.contains_key(prefix) {
+                denied.push(*prefix);
+            }
+        }
+        for (prefix, denials) in destination.policy_filtered.iter() {
+            checkpoint(false);
+            denied.push(*prefix);
             for (&(source_peer, _), label) in denials.iter() {
                 checkpoint(false);
                 counters.record_deny(source_peer, label.clone());
@@ -2567,6 +2578,7 @@ impl RibManager {
             fallback_changed,
             withdraw,
             supplements,
+            denied,
             counters,
         })
     }

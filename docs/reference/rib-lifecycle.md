@@ -1489,23 +1489,42 @@ changed sessions to the RIB, which moves them by one of three paths.
   started, which can be lower than the routes it has since been sent, and
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
-  the destination. Inventory comparison, membership changes and outbound
-  commit still run in one shared turn. In that turn the RIB also updates
-  each client's record of denied routes. The work grows with the number
-  of clients times the number of changed denials per client. With 2,048
-  changed denials per client, one test counted about 60,000 checkpoints
-  for the shared work plus 52,000 per client. These counts measure work,
-  not elapsed time. If the new policy denies more paths than the Loc-RIB has
-  routes, which only several denied paths per route can cause, and all
-  clients together would record more than 1,024 of them, one client's count
-  comes out of the turn's limit for private corrections (the rows of both
-  tables). The first client that was not still joining when the reload began
-  always moves; clients past the limit take the remaining-members path
-  (`authoritative_cohort/ineligible_shape`), where each writes its own
-  record. One client's record is still written in one turn, however many
-  paths are denied
+  the destination. Each page also compares the rows it built with the old
+  table, and one page of rows that input changed in the old table since. The
+  commit starts only once both are used up, and takes the finished comparison
+  without reading the tables
+  ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
+  If the comparison no longer fits the tables, one turn compares them again
+  and counts the cause under `reload_build`. Membership changes and outbound
+  commit still run in one shared turn, which also completes the counters of
+  permitted and denied routes. The batch replies after the turn finishes.
+  Each client also has its own record of the paths that its policy denied,
+  which `route_policy_filtered` events follow. That turn writes one page of
+  these records and every ordinary turn after it writes another, in turn with
+  route input, until all are complete. A page holds 1,024 old and new denied
+  paths, whatever the number of clients; a route with more is written whole.
+  The build pages list the routes that either table denies a path of, and the
+  record pages read that list once for each client. A route that input denies
+  after the move goes into every record in the same turn, so it adds no entry
+  to the list, and steady input cannot hold the pages back. If the new policy
+  accepted a path that input then has denied, that is a new event, also for a
+  client whose record still had the old denial.
+  A record must be complete before its client moves again. An authoritative
+  reload, or its rollback, that names a client whose record is not waits for
+  the pages, and the wait counts against its deadline. A reload whose caller
+  gave up, or a rollback to the policy that the clients already have, does not
+  wait. Meanwhile route input and reads go on, the pages get as much time as
+  the input, and later policy commands stay in order behind the reload. Input
+  that must not pass the reload, such as the new session of a client in it,
+  stops the queue until the pages are written. Due resyncs and End-of-RIB
+  retries, and clients that are joining already, do not wait for that. A
+  clean transition of such a client is refused (`clean_transition/inventory_rejected`), so the
+  authoritative reload takes over. A client that leaves the group alone first
+  gets the rest of its record. If its session ends, the unfinished record goes
+  with it, and the next session starts a new one. A path withdrawn before its
+  page gets no event. A client that moves alone still writes its whole record
+  in its own turn
   ([`tests/pcb_reload/denials.rs`](../../crates/rib/src/manager/tests/pcb_reload/denials.rs)).
-  The batch replies after the turn finishes.
   An occupied destination already has its table, and an authoritative batch
   adopts a prepared table handed over from a classified single-group clean
   fallback instead of rebuilding it, retiring an emptied source table in pages
