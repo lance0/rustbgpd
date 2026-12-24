@@ -7,6 +7,7 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod live_family;
 mod record_in_use;
 
 use std::collections::BTreeMap;
@@ -372,6 +373,8 @@ struct World {
     context: String,
     seen: Seen,
     trace: bool,
+    /// Turns without a message after which nothing more is expected.
+    quiet: usize,
     /// Some policies deny routes.
     denying: bool,
 }
@@ -648,6 +651,7 @@ impl World {
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
         }
+        manager.actor_turn_check = Some(live_family::records_are_complete);
         let metrics = manager.metrics.clone();
         Self {
             actor: Box::pin(manager.run_actor()),
@@ -671,6 +675,7 @@ impl World {
             context: format!("seed={seed} {shape:?}"),
             seen: Seen::default(),
             trace: setting("HOLD_TRACE", 0) != 0,
+            quiet: 400,
             denying: false,
         }
     }
@@ -1510,7 +1515,7 @@ impl World {
                 0
             };
             let ended = |client: &Client| client.ends.len() == client.families.len();
-            if quiet > 400 && self.clients.iter().all(ended) {
+            if quiet > self.quiet && self.clients.iter().all(ended) {
                 return;
             }
             let state = self.clients.iter();
