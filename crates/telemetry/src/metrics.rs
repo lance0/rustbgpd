@@ -2505,8 +2505,8 @@ impl BgpMetrics {
             "Private families a peer began to owe whole: its owed-key set \
              outgrew its byte cap, a FlowSpec, BGP-LS or RT-Constrain \
              pass found the peer without credit, or a selection release \
-             owed it the family. Unicast, labeled unicast, VPN and EVPN then \
-             drain in bounded steps.",
+             owed it the family. Every family except RT-Constrain then \
+             drains in bounded steps.",
         )
         .expect("valid metric definition");
         let rib_outbound_eviction_recovery_seconds = HistogramVec::new(
@@ -2514,8 +2514,8 @@ impl BgpMetrics {
                 "bgp_rib_outbound_eviction_recovery_seconds",
                 "Wall-clock duration of one receiver's whole-table recovery build after preflight, \
                  through commit handling and cleanup, by data commit outcome (processed or commit_refused). \
-                 Covers owed-row cap evictions and post-release rebuilds for EVPN or labeled-unicast \
-                 state that a dirty resync deferred during a selection hold.",
+                 Covers owed-row cap evictions and post-release rebuilds for EVPN, BGP-LS or \
+                 labeled-unicast state that a dirty resync deferred during a selection hold.",
             )
             .buckets(actor_buckets_with_250ms()),
             &["outcome"],
@@ -2527,7 +2527,7 @@ impl BgpMetrics {
         let rib_outbound_owed_drain_step_seconds = HistogramVec::new(
             HistogramOpts::new(
                 "bgp_rib_outbound_owed_drain_step_seconds",
-                "Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor, by scope: cursor (up to 1,024 keys of a unicast, labeled-unicast, VPN or EVPN family owed whole, a charged ordinary envelope), keyed (up to 1,024 keys of an owed-key set), whole (one whole-family pass of a FlowSpec, BGP-LS or RT-Constrain family, including one absorbed for a waiting End-of-RIB).",
+                "Wall-clock duration of one owed-route drain step toward one receiver on the RIB actor, by scope: cursor (up to 1,024 keys of a unicast, labeled-unicast, VPN, EVPN, FlowSpec or BGP-LS family owed whole, a charged ordinary envelope), keyed (up to 1,024 keys of an owed-key set), whole (one whole-family pass of RT-Constrain, including one absorbed for a waiting End-of-RIB).",
             )
             .buckets(actor_buckets_with_250ms()),
             &["scope"],
