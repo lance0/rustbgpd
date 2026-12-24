@@ -1,22 +1,22 @@
-reviewed: 0df1bb1f663965de0b4448bd1ef12b7b209779a6
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate
-crates/rib/src/manager/outbound_owing.rs RibManager::mark_owed_inner
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered
-crates/rib/src/manager/outbound_owing.rs RibManager::owed_key_kept
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_step
-crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_pass
-crates/rib/src/manager/outbound_owing.rs RibManager::absorb_owed_family
-crates/rib/src/manager/outbound_owing.rs RibManager::barrier_drain
-crates/rib/src/manager/outbound_owing.rs stage_within_budget
-crates/rib/src/manager/update_groups.rs RibManager::group_capture_fresh
-crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass
-crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced
-crates/rib/src/manager/update_groups.rs GroupRibOut::visit_suppressed_rows
-crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual
-crates/rib/src/manager/update_groups/views.rs HoldHosts::collect
-crates/rib/src/manager/update_groups/views.rs GroupRibOut::visible_rejected_slot
-crates/rib/src/manager/update_groups/views.rs RibManager::refused_group_hosts
-crates/rib/src/manager/route_refresh.rs sweep_owed_withdrawals
-crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_group_withdrawals
-crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows
-crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery
+reviewed: 5015c4da017d3824
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate 242bfb27afd92f6a
+crates/rib/src/manager/outbound_owing.rs RibManager::mark_owed_inner 92a3609480381f2d
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered 3ac7af7beb063612
+crates/rib/src/manager/outbound_owing.rs RibManager::owed_key_kept 39a19144f40dabf4
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_step b69edf655beddbf6
+crates/rib/src/manager/outbound_owing.rs RibManager::owing_keyed_pass 4471a31588f51aa1
+crates/rib/src/manager/outbound_owing.rs RibManager::absorb_owed_family 4d65f9a5f71cddf1
+crates/rib/src/manager/outbound_owing.rs RibManager::barrier_drain e113109194b5ac84
+crates/rib/src/manager/outbound_owing.rs stage_within_budget 62e4b5adbec5de0e
+crates/rib/src/manager/update_groups.rs RibManager::group_capture_fresh 5f9773296b77cd30
+crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass ef186e4a6a702804
+crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
+crates/rib/src/manager/update_groups.rs GroupRibOut::visit_suppressed_rows 50151cda95ecb206
+crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual cd5657f975988a3f
+crates/rib/src/manager/update_groups/views.rs HoldHosts::collect 6646d834ecf0bae3
+crates/rib/src/manager/update_groups/views.rs GroupRibOut::visible_rejected_slot 77470fc95c7e6a90
+crates/rib/src/manager/update_groups/views.rs RibManager::refused_group_hosts 7d1c0945cd987bc8
+crates/rib/src/manager/route_refresh.rs sweep_owed_withdrawals 355d158031c8789b
+crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_group_withdrawals 660f5df613906f02
+crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows 7d34357e0b2e7110
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373
