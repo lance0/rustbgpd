@@ -3657,10 +3657,11 @@ a family is not complete, they arrive in the peer's order and count toward the
 limits as always. A change that swaps which of them are accepted can then close
 a session that is close to its limit. An RPKI or ASPA change does not, as long as
 nothing is missing from what the session keeps: it then evaluates that as well,
-if an accepted-prefix limit or `add_path.receive_max` can close it. If the same
-change also lowered a limit,
-the routes already above it have five minutes to go. If some are still above it
-when the peer is done, the session closes at the end of that time, not before.
+if an accepted-prefix limit or `add_path.receive_max` can close it. If routes are
+missing, it does so when the refresh that brings them ends. If the same change
+also lowered a limit, the routes already above it have five minutes to go. If
+some are still above it when the peer is done, the session closes at the end of
+that time, not before.
 The allowance does not wait for a peer that was asked, whether or not it
 answers.
 

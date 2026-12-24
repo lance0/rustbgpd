@@ -2176,34 +2176,43 @@ async fn an_answered_policy_change_does_not_keep_later_replays_from_ending() {
 }
 
 /// A validation change that finds the kept routes incomplete is answered by
-/// the peer. After its refresh a route leak gets no allowance for that change.
+/// the peer. After its refresh a route leak gets no allowance for that change,
+/// also when the other family is the last to be complete.
 #[tokio::test]
 async fn a_validation_change_the_peer_answered_does_not_let_a_leak_in() {
-    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
-        config.max_prefix_action = MaxPrefixAction::Shutdown;
-        config.max_prefixes_ipv4 = Some(1);
-    })
-    .await;
-    negotiate(&mut f.session, true, false);
-    f.announce(ONE).await;
-    f.session.set_retain_pre_policy(true);
-    f.session.begin_refresh_accounting(V4.0, V4.1);
-    let entries = vec![vrp(THREE, HOLDER)];
-    let table = vrps(entries.clone());
-    let delta = leading_to(&table, changed_vrps(entries));
-    f.validation.send_replace(table);
-    let answer = f.session.revalidate_import(&delta);
-    assert_eq!(answer, ImportRevalidation::Incomplete);
-    f.replay(V4).await.unwrap();
-    f.announce(ONE).await;
-    f.session.end_refresh_accounting(V4.0, V4.1);
-    f.refresh_v4(&[ONE]).await;
-    f.drain().await;
-    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
-    f.rib_routes();
-    f.announce(TWO).await;
-    assert_eq!(f.rib_routes().0, [], "leaked");
-    assert_eq!(f.session.fsm.state(), SessionState::Idle);
+    for ipv6_last in [false, true] {
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes_ipv4 = Some(1);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.session.set_retain_pre_policy(true);
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        if ipv6_last {
+            f.session.begin_refresh_accounting(V6.0, V6.1);
+        }
+        let entries = vec![vrp(THREE, HOLDER)];
+        let table = vrps(entries.clone());
+        let delta = leading_to(&table, changed_vrps(entries));
+        f.validation.send_replace(table);
+        let answer = f.session.revalidate_import(&delta);
+        assert_eq!(answer, ImportRevalidation::Incomplete);
+        f.replay(V4).await.unwrap();
+        f.announce(ONE).await;
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.refresh_v4(&[ONE]).await;
+        if ipv6_last {
+            f.session.end_refresh_accounting(V6.0, V6.1);
+        }
+        f.drain().await;
+        assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Complete);
+        f.rib_routes();
+        f.announce(TWO).await;
+        assert_eq!(f.rib_routes().0, [], "ipv6_last {ipv6_last}: leaked");
+        assert_eq!(f.session.fsm.state(), SessionState::Idle);
+    }
 }
 
 /// A limit that goes up during a replay gives the new routes room besides the
@@ -3414,8 +3423,8 @@ impl World {
             } else {
                 assert!(self.refresh, "{context}: nobody can replay {name:?}");
                 self.asked[family] = true;
-                // What a new table refuses runs here if nothing is missing.
-                if !data || !self.covered() {
+                // What a new table refuses runs here once nothing is missing.
+                if !data {
                     self.leave_to_peer(family);
                 }
             }
@@ -3588,6 +3597,14 @@ impl World {
         deltas
     }
 
+    fn switch_retain(&mut self, retain: bool) {
+        self.retain = retain;
+        self.f.session.set_retain_pre_policy(retain);
+        if retain && self.refresh {
+            self.asked = [true, self.families == 2];
+        }
+    }
+
     async fn change_validation(&mut self, med: u32, context: &str) {
         // The peer is mostly in a refresh when it is asked for a new table.
         if self.asked_only && self.refresh && !self.silent {
@@ -3598,10 +3615,31 @@ impl World {
                 }
             }
         }
+        // Or the setting has just come on, and the refresh that makes the kept
+        // input complete has sent all it has when the table changes.
+        let refills = self.switches && self.enhanced && self.rng.below(3) == 0;
+        if refills {
+            self.switch_retain(false);
+            self.switch_retain(true);
+            for family in 0..self.families as usize {
+                while self.up()
+                    && self.sending[family]
+                        .as_ref()
+                        .is_none_or(|left| !left.is_empty())
+                {
+                    self.step_refresh(family, false, context).await;
+                }
+            }
+        }
         let deltas = self.use_new_tables();
         self.tell(deltas, med, context).await;
+        for family in 0..self.families as usize {
+            while refills && self.up() && self.sending[family].is_some() {
+                self.step_refresh(family, true, context).await;
+            }
+        }
         // Often the next thing is a route over the limit.
-        if self.up() && (self.asked_only || self.rng.below(3) == 0) {
+        if self.up() && (self.asked_only || refills || self.rng.below(3) == 0) {
             while self.turn(context).await {}
             for _ in 0..4 {
                 if self.up() {
@@ -3730,11 +3768,7 @@ impl World {
                 self.step_refresh(family, false, &context).await;
             }
             79..=84 if self.switches => {
-                self.retain ^= true;
-                self.f.session.set_retain_pre_policy(self.retain);
-                if self.retain && self.refresh {
-                    self.asked = [true, self.families == 2];
-                }
+                self.switch_retain(!self.retain);
             }
             85..=90 => {
                 tokio::time::advance(Duration::from_secs(100 + u64::from(self.rng.below(200))))
@@ -4743,31 +4777,39 @@ async fn a_later_plain_refresh_evaluates_a_table_the_session_was_not_asked_for()
     }
 }
 
-/// A full change does not say which table it leads to. The session cannot answer
-/// it, and the refresh that makes the family complete ends after the request.
-/// The first route came before the change and is Invalid now.
+/// The session cannot answer a change, and the refresh that makes the family
+/// complete ends after the request. The first route came before the change and
+/// is Invalid now, whether or not the change says which table it leads to.
 #[tokio::test]
-async fn a_full_change_the_session_cannot_answer_stands_for_no_table() {
-    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
-        config.max_prefix_action = MaxPrefixAction::Shutdown;
-        config.max_prefixes_ipv4 = Some(1);
-    })
-    .await;
-    negotiate(&mut f.session, true, false);
-    f.announce(ONE).await;
-    f.session.set_retain_pre_policy(true);
-    f.session.begin_refresh_accounting(V4.0, V4.1);
-    f.announce(ONE).await;
-    f.validation.send_replace(vrps(covering(&[ONE])));
-    let answer = f.session.revalidate_import(&ValidationDelta::Rpki(None));
-    assert_eq!(answer, ImportRevalidation::Incomplete);
-    f.replay(V4).await.unwrap();
-    f.session.end_refresh_accounting(V4.0, V4.1);
-    f.finish_sweep().await;
-    f.announce(TWO).await;
-    f.drain().await;
-    f.survives(1, "only the second route is accepted");
-    assert_eq!(f.retained(TWO), Some(true));
+async fn a_change_the_session_cannot_answer_stands_for_no_table() {
+    for named in [false, true] {
+        let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+            config.max_prefix_action = MaxPrefixAction::Shutdown;
+            config.max_prefixes_ipv4 = Some(1);
+        })
+        .await;
+        negotiate(&mut f.session, true, false);
+        f.announce(ONE).await;
+        f.session.set_retain_pre_policy(true);
+        f.session.begin_refresh_accounting(V4.0, V4.1);
+        f.announce(ONE).await;
+        let table = vrps(covering(&[ONE]));
+        let delta = if named {
+            leading_to(&table, changed_vrps(covering(&[ONE])))
+        } else {
+            ValidationDelta::Rpki(None)
+        };
+        f.validation.send_replace(table);
+        let answer = f.session.revalidate_import(&delta);
+        assert_eq!(answer, ImportRevalidation::Incomplete);
+        f.replay(V4).await.unwrap();
+        f.session.end_refresh_accounting(V4.0, V4.1);
+        f.finish_sweep().await;
+        f.announce(TWO).await;
+        f.drain().await;
+        f.survives(1, &format!("named {named}: only the second is accepted"));
+        assert_eq!(f.retained(TWO), Some(true), "named {named}");
+    }
 }
 
 /// One UPDATE of a replay takes the rejects over their bound and accepts a path

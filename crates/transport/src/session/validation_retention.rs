@@ -59,7 +59,7 @@
 //!
 //! | Value | Means | Set | Cleared |
 //! |---|---|---|---|
-//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change that is queued here sets its table, if that is the one in use. A request to the peer sets the datasets. It sets the tables only if a limit can close the session and the family is queued here for them | Marked `unasked` by a change that is not queued here, until the request for it |
+//! | `judged`, per family | What the kept routes were evaluated with, or will be: they are queued or the peer was asked | First route of a family, `judge_again`, a replay of the family. A validation change that is queued here sets its table, if that is the one in use. A request to the peer sets the datasets. It sets the tables only if a limit can close the session and the family is queued here for them, and so does a refresh that ends and makes the kept input complete | Marked `unasked` by a change that is not queued here, until the request for it |
 //! | `held` | The bounds of the open episode: each limit plus what was accepted | Raised by each change | When settled; zero after the deadline |
 //! | `inherited` | What was accepted when a policy change came with a lower limit; the peer may be the one to replay it | By that change | Shrinks with the count. When settled, unless the peer owes a family of that limit, and at the deadline. The end of the peer's refresh alone does not clear it: a session still over the limit then closes at the deadline |
 //! | `deadline` | When both bounds end | With the allowance, never moved | With the allowance, which stays while the count is over an accepted limit |
@@ -1478,9 +1478,6 @@ impl PeerSession {
             // The peer will be asked: what is kept has not been evaluated with
             // this change.
             self.await_replay_request();
-            if let Some(store) = self.validation_retention.as_mut() {
-                store.judge_table(delta, &inputs);
-            }
             return ImportRevalidation::Incomplete;
         };
         store.enqueue(delta);
@@ -1645,22 +1642,46 @@ impl PeerSession {
                     && self.receives_add_path_for_family((afi, Safi::Unicast)))
     }
 
+    /// If a limit can close the session, queue the family's kept routes unless
+    /// they were evaluated with the tables in use: the next route may cross the
+    /// limit before the peer sends them again. Returns whether it did.
+    pub(super) fn evaluate_with_tables_in_use(&mut self, afi: Afi) -> bool {
+        let inputs = self.import_inputs();
+        let can_close = self.accepted_routes_can_close(afi);
+        let Some(store) = self
+            .validation_retention
+            .as_mut()
+            .filter(|store| can_close && store.covers_validation())
+        else {
+            return false;
+        };
+        // One without an address is not there, or not read.
+        let unseen = |judged: &ImportInputs| {
+            !inputs.vrps.ptr_eq(&Weak::new()) && !inputs.vrps.ptr_eq(&judged.vrps)
+                || !inputs.aspas.ptr_eq(&Weak::new()) && !inputs.aspas.ptr_eq(&judged.aspas)
+        };
+        let queued = store.judged[family_index(afi)].as_ref().is_some_and(unseen);
+        if queued {
+            store.judged[family_index(afi)] = Some(inputs);
+            store.start_walk(afi);
+            self.hold_limits_for_queued_replay();
+        }
+        queued
+    }
+
     /// The peer was asked for the family. For a policy or a dataset, the kept
     /// routes count as evaluated from here on. For a table they do only when
-    /// they are evaluated here: the next route may cross a limit before the peer
-    /// answers. So if a limit can close the session, those that were not
-    /// evaluated with the tables in use are queued. Under `shutdown` so is a
-    /// path over the path limit, whose outdated result would close it.
+    /// they are evaluated here. Under `shutdown`, a path over the path limit
+    /// always is, or an outdated result would close the session.
     pub(super) fn import_replay_left_to_peer(&mut self, afi: Afi) {
+        if self.evaluate_with_tables_in_use(afi) {
+            return;
+        }
         let shutdown = self.config.max_prefix_action == MaxPrefixAction::Shutdown;
-        let can_close = self.accepted_routes_can_close(afi);
         let mut inputs = self.import_inputs();
-        if let Some(store) = self.validation_retention.as_mut() {
-            let covered = can_close && store.covers_validation();
-            let Some(judged) = &mut store.judged[family_index(afi)] else {
-                return;
-            };
-            let current = inputs.clone();
+        if let Some(store) = self.validation_retention.as_mut()
+            && let Some(judged) = &mut store.judged[family_index(afi)]
+        {
             // One without an address is not there, or not read.
             if !inputs.vrps.ptr_eq(&Weak::new()) {
                 inputs.vrps.clone_from(&judged.vrps);
@@ -1668,9 +1689,8 @@ impl PeerSession {
             if !inputs.aspas.ptr_eq(&Weak::new()) {
                 inputs.aspas.clone_from(&judged.aspas);
             }
-            let evaluate = covered && inputs != current;
-            *judged = if evaluate { current } else { inputs };
-            if evaluate || shutdown && !store.capped[family_index(afi)].is_empty() {
+            *judged = inputs;
+            if shutdown && !store.capped[family_index(afi)].is_empty() {
                 store.start_walk(afi);
             }
         }

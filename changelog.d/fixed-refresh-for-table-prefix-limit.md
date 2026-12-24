@@ -5,3 +5,6 @@
   RPKI or ASPA change. This could happen once per change that a route refresh
   answered. If a limit can close the session, it now evaluates the routes it
   keeps as soon as it asks the neighbor for them.
+- When `retain_pre_policy` has just been turned on, an RPKI or ASPA change during
+  the route refresh that follows no longer closes a session that is within its
+  prefix limit once that refresh has ended.
