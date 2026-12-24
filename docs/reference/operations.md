@@ -620,6 +620,12 @@ unsafe, oversized, or
 mismatched locator, metadata, or raw prior refuses boot before candidate
 contents are opened and before candidate or backup mutation.
 
+One case does not restore the raw prior. If a file that the accepted config
+names is gone, an abort or timeout writes the running config instead and drops
+the edits that waited for a restart. The daemon records the SHA-256 of that
+config in the metadata first. If it stops before the undo ends, the next start
+accepts the config file only if it has that digest, and removes the locator.
+
 Abort, timeout, and boot restore durably restore the verified prior config
 while all three objects remain. They then unlink the locator and `fsync` its
 parent; only that durable locator absence is terminal. Confirm performs no

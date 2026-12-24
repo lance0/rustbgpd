@@ -180,6 +180,21 @@ impl LaunchIdentity {
         let recorded_target = path_from_wire(&locator_wire.config_target)?;
         verify_launch_target(&self.lexical_config, &recorded_target)?;
         let target = Entry::pin(&recorded_target)?;
+        if let Some(undo_sha256) = &metadata_wire.undo_sha256
+            && target.sha256_hex().is_ok_and(|found| found == *undo_sha256)
+        {
+            // The undo already wrote its config. The prior can name a file
+            // that is gone, so it must not be loaded again.
+            target.directory.file.sync_all()?;
+            locator.remove_matching(locator_identity)?;
+            locator.directory.file.sync_all()?;
+            let _ = cleanup_locator_absent_residue_pinned(&pending);
+            eprintln!(
+                "!! commit-confirm: transaction {:?} was already undone before the last shutdown; starting with the config file that the undo wrote.",
+                metadata_wire.confirm_id
+            );
+            return Ok(None);
+        }
         let raw_toml = std::str::from_utf8(&raw_bytes).map_err(invalid)?;
         // `target.replace` below writes exactly `raw_toml`.
         let source_target = rustbgpd_policy::datasets::SourceFileTarget::from_parent(
@@ -337,6 +352,7 @@ impl LaunchIdentity {
             confirm_id: confirm_id.to_string(),
             deadline_unix_seconds,
             rollback_failed: false,
+            undo_sha256: None,
             raw_name: LosslessPath(RAW_FILE_NAME.as_bytes().to_vec()),
             raw_length: raw_bytes.len() as u64,
             raw_sha256,
@@ -629,9 +645,20 @@ impl PendingFiles {
         self.state.lock().unwrap().residue_cleanup_stall = Some(stall);
     }
 
+    pub(crate) fn record_rollback_failed(&self) -> io::Result<()> {
+        self.update_metadata(|metadata| metadata.rollback_failed = true)
+    }
+
+    /// Record that the undo is about to write `document`, which is not the
+    /// raw prior. The next start then accepts exactly this file.
+    pub(crate) fn record_undo_document(&self, document: &str) -> io::Result<()> {
+        let digest = history_v2::encode_hex(&Sha256::digest(document.as_bytes()));
+        self.update_metadata(|metadata| metadata.undo_sha256 = Some(digest))
+    }
+
     /// Replace compact metadata only; locator linkage deliberately excludes
     /// metadata inode and digest, while the raw identity remains exact.
-    pub(crate) fn record_rollback_failed(&self) -> io::Result<()> {
+    fn update_metadata(&self, change: impl FnOnce(&mut Metadata)) -> io::Result<()> {
         let mut state = self
             .state
             .lock()
@@ -645,7 +672,7 @@ impl PendingFiles {
         self.raw
             .verify_raw(state.raw_identity, &state.metadata_wire)?;
         let mut updated = state.metadata_wire.clone();
-        updated.rollback_failed = true;
+        change(&mut updated);
         let bytes = encode_metadata(&updated)?;
         let identity = self.metadata.replace(&bytes)?;
         state.metadata_wire = updated;
@@ -737,6 +764,10 @@ pub(crate) struct Metadata {
     confirm_id: String,
     deadline_unix_seconds: u64,
     rollback_failed: bool,
+    /// Lowercase hex digest of the config that an undo is about to write
+    /// instead of the raw prior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    undo_sha256: Option<String>,
     raw_name: LosslessPath,
     raw_length: u64,
     #[serde(with = "history_digest")]
@@ -1048,6 +1079,15 @@ impl Entry {
         )
         .map(File::from)
         .map_err(errno)
+    }
+
+    /// Digest of a file of any mode, such as the config file.
+    fn sha256_hex(&self) -> io::Result<String> {
+        let mut bytes = Vec::new();
+        self.open_nofollow()?
+            .take(MAX_RAW_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(history_v2::encode_hex(&Sha256::digest(&bytes)))
     }
 
     fn read_bounded(&self, cap: usize) -> io::Result<(Vec<u8>, FileIdentity)> {
