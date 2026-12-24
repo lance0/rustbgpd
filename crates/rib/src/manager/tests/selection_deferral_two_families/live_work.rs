@@ -283,6 +283,95 @@ async fn policy_change_keeps_the_other_table_behind_its_marker_gate() {
     }
 }
 
+// Exercise the record kept for writers already connected at hold activation.
+fn recorded_clients() -> (RibManager, mpsc::Sender<RibUpdate>, Vec<Output>) {
+    let (mut m, tx, outputs) = setup(CLIENTS, 32);
+    m.retain_selection_group_admission(&[V6].into());
+    for i in 0..CLIENTS {
+        let peer = peer_v4(client(i));
+        assert_eq!(m.initial_group_admitted(peer).unwrap().len(), 32);
+        assert_eq!(m.initial_group_admitted_counts(peer).unwrap()[0], 32);
+    }
+    (m, tx, outputs)
+}
+
+async fn move_recorded_clients(
+    mut actor: std::pin::Pin<&mut impl Future<Output = RibManager>>,
+    tx: &mpsc::Sender<RibUpdate>,
+    tag: u32,
+) -> ExportPolicyCohortOutcome {
+    let mut reply = policy(tx, CLIENTS, tag);
+    for _ in 0..10_000 {
+        step(actor.as_mut());
+        if let Ok(result) = reply.try_recv() {
+            return result.unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("policy {tag} did not finish");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_partial_live_record_requires_authoritative_apply() {
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let (mut m, tx, mut outputs) = recorded_clients();
+    let mut tables = initial(&mut outputs);
+    // The writer lacks one live key. Both its exact proof and counts
+    // describe that smaller table; the group still wants the missing row.
+    let peer = peer_v4(client(0));
+    let (prefix, _) = tables[0].rows.pop_first().unwrap();
+    m.pending_group_admitted
+        .apply_admitted(
+            peer,
+            std::iter::empty(),
+            std::iter::once(Key::Unicast(prefix, 0)),
+        )
+        .unwrap();
+    m.seed_initial_group_admitted_counts(peer);
+    assert_eq!(m.initial_group_admitted_counts(peer).unwrap()[0], 31);
+    let mut actor = std::pin::pin!(m.run_actor());
+    let outcome = move_recorded_clients(actor.as_mut(), &tx, TAG).await;
+    assert!(matches!(
+        outcome,
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ));
+    for (table, rx) in tables.iter_mut().zip(&mut outputs) {
+        table.read(rx, true);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_attribute_moves_keep_the_live_record_until_release() {
+    let (m, tx, mut outputs) = recorded_clients();
+    let mut tables = initial(&mut outputs);
+    let mut actor = std::pin::pin!(m.run_actor());
+    for tag in [TAG, TAG + 1] {
+        assert!(
+            matches!(
+                move_recorded_clients(actor.as_mut(), &tx, tag).await,
+                ExportPolicyCohortOutcome::Committed
+            ),
+            "policy {tag} fell back"
+        );
+        let want = fresh(32, Some(tag), false);
+        for (table, rx) in tables.iter_mut().zip(&mut outputs) {
+            table.read(rx, true);
+            assert_eq!(table.rows, want.rows);
+        }
+    }
+    finish(
+        Event::End,
+        tx,
+        actor.as_mut(),
+        &mut outputs,
+        &mut tables,
+        32,
+        Some(TAG + 1),
+    )
+    .await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn authoritative_build_keeps_the_marker_behind_a_queued_release() {
     let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
