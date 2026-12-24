@@ -945,32 +945,49 @@ fn client_rows(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, expected: PeerId) -
     counts
 }
 
-/// Count actual output to an established client, not only the final table.
+/// Count actual output to established clients, not only the final table: two
+/// clients that share a table and one with its own get the same rows.
 #[tokio::test(start_paused = true)]
 async fn only_missing_paths_switch_at_end_of_rib_or_restart_expiry() {
     for long in [false, true] {
         for back in [2, 1, 0] {
             let mut manager = new_manager();
             manager.cluster_id = Some(Ipv4Addr::new(192, 0, 2, 254));
-            let (tx, mut rx) = mpsc::channel(64);
-            let mut up = peer_up(client(0), 1, Receives::Winner, tx);
-            let RibUpdate::PeerUp {
-                sendable_families,
-                route_reflector_client,
-                is_ebgp,
-                ..
-            } = &mut up
-            else {
-                unreachable!()
-            };
-            *sendable_families = FAMILIES.to_vec();
-            *route_reflector_client = true;
-            *is_ebgp = false;
-            manager.handle_update(up);
+            let mut out: Vec<_> = (0..3)
+                .map(|index| {
+                    let (tx, rx) = mpsc::channel(64);
+                    let mut up = peer_up(client(index), 1, Receives::Winner, tx);
+                    let RibUpdate::PeerUp {
+                        sendable_families,
+                        route_reflector_client,
+                        is_ebgp,
+                        export_policy,
+                        ..
+                    } = &mut up
+                    else {
+                        unreachable!()
+                    };
+                    *sendable_families = FAMILIES.to_vec();
+                    *route_reflector_client = true;
+                    *is_ebgp = false;
+                    *export_policy =
+                        (index == 2).then(super::super::super::update_groups::peer_context_chain);
+                    manager.handle_update(up);
+                    rx
+                })
+                .collect();
+            assert_eq!(
+                (0..3)
+                    .map(|index| manager.grouped_member_of(peer_v4(client(index))).is_some())
+                    .collect::<Vec<_>>(),
+                [true, true, false]
+            );
             four_tables(&mut manager, SOURCE, 1, 2);
             four_tables(&mut manager, OTHER, 1, 2);
             let source = peer_v4(SOURCE);
-            assert_eq!(client_rows(&mut rx, source), [4, 2, 2]);
+            for rx in &mut out {
+                assert_eq!(client_rows(rx, source), [4, 2, 2]);
+            }
             let mut end = restart(SOURCE, 1, 60, 360);
             let RibUpdate::PeerGracefulRestart {
                 gr_families,
@@ -998,12 +1015,12 @@ async fn only_missing_paths_switch_at_end_of_rib_or_restart_expiry() {
             manager.handle_update(end);
             finish_pages(&mut manager);
             assert_eq!(manager.retained_stale_count(source), 8);
-            assert_eq!(rx.len(), 0);
+            assert!(out.iter().all(mpsc::Receiver::is_empty));
             if back == 0 {
                 manager.sweep_gr_stale(source);
             } else {
                 four_tables(&mut manager, SOURCE, 2, back);
-                assert_eq!(rx.len(), 0);
+                assert!(out.iter().all(mpsc::Receiver::is_empty));
                 for family in FAMILIES {
                     manager.handle_update(end_of_rib(2, family));
                     finish_pages(&mut manager);
@@ -1011,11 +1028,13 @@ async fn only_missing_paths_switch_at_end_of_rib_or_restart_expiry() {
             }
             finish_pages(&mut manager);
             let missing = usize::from(2 - back);
-            assert_eq!(
-                client_rows(&mut rx, peer_v4(OTHER)),
-                [2 * missing, missing, missing],
-                "LLGR={long} back={back}"
-            );
+            for (index, rx) in out.iter_mut().enumerate() {
+                assert_eq!(
+                    client_rows(rx, peer_v4(OTHER)),
+                    [2 * missing, missing, missing],
+                    "LLGR={long} back={back} client={index}"
+                );
+            }
             assert_eq!(
                 manager.retained_stale_count(source),
                 if long && back == 0 { 8 } else { 0 }
