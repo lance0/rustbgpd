@@ -2561,7 +2561,9 @@ impl RibManager {
                     );
                 };
                 if let Some(mut blocked) = otc_blocked {
-                    crate::adj_rib_out::release_hash_map(&mut blocked, &mut checkpoint);
+                    while blocked.pop_last().is_some() {
+                        checkpoint();
+                    }
                 }
                 if let Some(mut pending) = pending_otc_blocked {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);

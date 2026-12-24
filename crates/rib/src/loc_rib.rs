@@ -1069,7 +1069,6 @@ impl LocRib {
     }
 
     /// Whether `peer`'s first table has pages to read.
-    #[cfg(test)]
     pub(crate) fn first_table_pages_left(&self, peer: PeerId) -> bool {
         self.first_table(peer)
             .is_some_and(|table| !table.scan.discovery_finished)

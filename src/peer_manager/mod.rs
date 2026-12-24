@@ -1130,7 +1130,8 @@ pub struct PeerManager {
     next_session_id: u64,
     /// `next_session_id` at the last snapshot commit, which reopens dynamic
     /// accepts. The transaction resets its dynamic members in a later
-    /// command, and leaves alone those accepted in between.
+    /// command, and leaves alone those accepted in between. An undo also
+    /// tells by it which stops of an interface-only neighbor are the trial's.
     sessions_before_commit: u64,
     /// Globally committed TCP-AO inventory generation. Protected accepts from
     /// a newer listener generation are rejected until established-session
