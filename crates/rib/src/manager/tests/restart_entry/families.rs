@@ -1,0 +1,408 @@
+//! Random restart histories of the other address families. After every event
+//! the stored best route must be the one a fresh selection finds, with its
+//! flags, and clients must be sent what the full pass sends.
+
+use super::oracle::Rng;
+use super::*;
+use crate::manager::RoutePageVersion;
+
+const SOURCES: [Ipv4Addr; 2] = [SOURCE, OTHER];
+const FAMILIES: [(Afi, Safi); 6] = [
+    (Afi::Ipv4, Safi::MplsVpn),
+    (Afi::Ipv4, Safi::LabeledUnicast),
+    (Afi::Ipv4, Safi::FlowSpec),
+    (Afi::Ipv4, Safi::RtConstrain),
+    (Afi::BgpLs, Safi::BgpLs),
+    (Afi::L2Vpn, Safi::Evpn),
+];
+const SEEDS: u64 = 40;
+
+#[derive(Clone, Copy, Debug)]
+enum Event {
+    End {
+        restart: u16,
+        llgr: bool,
+        kept: bool,
+    },
+    Up,
+    Announce {
+        row: u8,
+        preference: u32,
+        community: u32,
+    },
+    EndOfRib,
+    RestartExpiry,
+    LongLivedExpiry,
+}
+
+fn update(session_id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) -> RibUpdate {
+    let peer = peer_v4(source);
+    let (row, attributes) = match event {
+        Event::Announce {
+            row,
+            preference,
+            community,
+        } => (
+            row,
+            AttrSet::new(vec![
+                PathAttribute::Origin(Origin::Igp),
+                PathAttribute::LocalPref(preference),
+                PathAttribute::Communities(vec![community]),
+            ]),
+        ),
+        Event::Up => return registering_peer_up(peer, session_id),
+        Event::EndOfRib => {
+            return RibUpdate::EndOfRib {
+                peer,
+                session_id,
+                afi: family.0,
+                safi: family.1,
+            };
+        }
+        Event::End {
+            restart,
+            llgr,
+            kept,
+        } => {
+            return RibUpdate::PeerGracefulRestart {
+                peer,
+                session_id,
+                restart_time: restart,
+                stale_routes_time: 360,
+                gr_families: vec![family],
+                peer_notification_gr: kept,
+                peer_llgr_capable: llgr,
+                peer_llgr_families: vec![rustbgpd_wire::LlgrFamily {
+                    afi: family.0,
+                    safi: family.1,
+                    forwarding_preserved: true,
+                    stale_time: 600,
+                }],
+                llgr_stale_time: 600,
+            };
+        }
+        Event::RestartExpiry | Event::LongLivedExpiry => unreachable!("a timer"),
+    };
+    macro_rules! only {
+        ($message:ident, $route:expr) => {{
+            let mut route = $route;
+            route.attributes = attributes;
+            RibUpdate::$message {
+                session_id,
+                peer,
+                announced: vec![route],
+                withdrawn: vec![],
+            }
+        }};
+    }
+    match family.1 {
+        Safi::MplsVpn => only!(VpnRoutesReceived, make_vpn_rib_route(source, row, 100, 0)),
+        Safi::LabeledUnicast => {
+            only!(
+                LabeledRoutesReceived,
+                make_labeled_rib_route(source, row, 100, 0)
+            )
+        }
+        Safi::RtConstrain => {
+            only!(
+                RtcRoutesReceived,
+                make_rtc_rib_route(source, u16::from(row), 0)
+            )
+        }
+        Safi::BgpLs => only!(BgpLsRoutesReceived, make_bgpls_route(source, row, 0)),
+        _ => {
+            let mut message = received(source, session_id, vec![]);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced,
+                evpn_announced,
+                ..
+            } = &mut message
+            else {
+                unreachable!()
+            };
+            if family.1 == Safi::Evpn {
+                let mut route = super::super::evpn::make_evpn_macip(source, [row; 6], None, false);
+                route.attributes = attributes;
+                evpn_announced.push(route);
+            } else {
+                let mut route = make_flowspec_route(source);
+                route.attributes = attributes;
+                route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+                    rustbgpd_wire::FlowSpecPrefix::V4(prefix(row.into())),
+                )];
+                flowspec_announced.push(route);
+            }
+            message
+        }
+    }
+}
+
+/// A route as a client sees it, or as a read shows it with its flags.
+macro_rules! lines {
+    ($routes:expr) => {
+        $routes.map(|route| {
+            let attributes: Vec<_> = route.attributes.iter().collect();
+            format!("{:?} {} {attributes:?}", route.key(), route.peer)
+        })
+    };
+    ($routes:expr, flags) => {
+        $routes.map(|route| {
+            let attributes: Vec<_> = route.attributes.iter().collect();
+            let flags = [route.is_stale, route.is_llgr_stale];
+            format!("{:?} {} {flags:?} {attributes:?}", route.key(), route.peer)
+        })
+    };
+}
+
+fn table(rib: &AdjRibIn) -> Vec<String> {
+    lines!(rib.iter_vpn(), flags)
+        .chain(lines!(rib.iter_labeled(), flags))
+        .chain(lines!(rib.iter_flowspec(), flags))
+        .chain(lines!(rib.iter_rtc(), flags))
+        .chain(lines!(rib.iter_bgpls(), flags))
+        .chain(lines!(rib.iter_evpn(), flags))
+        .collect()
+}
+
+fn best_routes(loc: &LocRib) -> BTreeSet<String> {
+    lines!(loc.iter_vpn(), flags)
+        .chain(lines!(loc.iter_labeled(), flags))
+        .chain(lines!(loc.iter_flowspec(), flags))
+        .chain(lines!(loc.iter_rtc(), flags))
+        .chain(lines!(loc.iter_bgpls(), flags))
+        .chain(lines!(loc.iter_evpn(), flags))
+        .collect()
+}
+
+/// Select every key again from the received routes alone.
+fn fresh_selection(manager: &RibManager) -> BTreeSet<String> {
+    let mut loc = LocRib::new();
+    let ribs = || manager.ribs.values();
+    for rib in ribs() {
+        for route in rib.iter_vpn() {
+            let key = route.nlri.key();
+            loc.recompute_vpn(key, ribs().flat_map(|rib| rib.iter_vpn_for_nlri(&key)));
+        }
+        for route in rib.iter_labeled() {
+            let key = route.nlri.prefix;
+            loc.recompute_labeled(
+                key,
+                ribs().flat_map(|rib| rib.iter_labeled_for_prefix(&key)),
+            );
+        }
+        for route in rib.iter_flowspec() {
+            let key = route.key();
+            loc.recompute_flowspec(
+                route.selection_key(),
+                ribs().filter_map(|rib| rib.get_flowspec(&key)),
+            );
+        }
+        for route in rib.iter_rtc() {
+            let key = route.key();
+            loc.recompute_rtc(key.clone(), ribs().filter_map(|rib| rib.get_rtc(&key)));
+        }
+        for route in rib.iter_bgpls() {
+            let key = route.key();
+            loc.recompute_bgpls(key.clone(), ribs().filter_map(|rib| rib.get_bgpls(&key)));
+        }
+        for route in rib.iter_evpn() {
+            let key = route.key();
+            loc.recompute_evpn(key, ribs().filter_map(|rib| rib.get_evpn(&key)));
+        }
+    }
+    best_routes(&loc)
+}
+
+struct Side {
+    manager: RibManager,
+    clients: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+}
+
+/// What one event did: messages to each client, EVPN events.
+type Effect = (Vec<Vec<String>>, Vec<String>);
+
+impl Side {
+    fn new(family: (Afi, Safi), full: bool) -> Self {
+        let mut manager = new_manager();
+        manager.cluster_id = Some(Ipv4Addr::new(192, 0, 2, 254));
+        manager.full_restart_entry = full;
+        let add_path = matches!(family.1, Safi::MplsVpn | Safi::LabeledUnicast);
+        let clients = (0..=u32::from(add_path))
+            .map(|index| {
+                let (tx, rx) = mpsc::channel(4096);
+                let mut up = registration_with_sender(peer_v4(client(index)), 1, tx);
+                let RibUpdate::PeerUp {
+                    sendable_families,
+                    is_ebgp,
+                    route_reflector_client,
+                    add_path_send_families,
+                    ..
+                } = &mut up
+                else {
+                    unreachable!()
+                };
+                *sendable_families = vec![family];
+                *is_ebgp = false;
+                *route_reflector_client = true;
+                if index == 1 {
+                    *add_path_send_families = add_path_limits([family], 2);
+                }
+                manager.handle_update(up);
+                rx
+            })
+            .collect();
+        Self { manager, clients }
+    }
+
+    fn versions(&self) -> [Option<RoutePageVersion>; 2] {
+        let manager = &self.manager;
+        [
+            manager.route_page_table_version,
+            manager.flowspec_page_table_version,
+        ]
+    }
+
+    fn apply(&mut self, id: u64, source: Ipv4Addr, family: (Afi, Safi), event: Event) -> Effect {
+        let peer = peer_v4(source);
+        let rows = |manager: &RibManager| manager.ribs.get(&peer).map(table).unwrap_or_default();
+        let (rows_before, before) = (rows(&self.manager), self.versions());
+        let events = self.manager.next_evpn_route_event_seq;
+        match event {
+            Event::RestartExpiry => self.manager.sweep_gr_stale(peer),
+            Event::LongLivedExpiry => self.manager.sweep_llgr_stale(peer, &[family]),
+            _ => self
+                .manager
+                .handle_update(update(id, source, family, event)),
+        }
+        drain_route_chunks(&mut self.manager);
+        drain_source_departure(&mut self.manager);
+
+        assert_eq!(
+            best_routes(&self.manager.loc_rib),
+            fresh_selection(&self.manager)
+        );
+        // A read that spans the event must not mix old and new flags.
+        if rows(&self.manager) != rows_before {
+            let page = usize::from(family.1 == Safi::FlowSpec);
+            assert_ne!(self.versions()[page], before[page], "the pages are current");
+        }
+
+        let sent = (self.clients.iter_mut())
+            .map(|out| {
+                let mut lines = Vec::new();
+                while let Ok(update) = out.try_recv().map(delivered) {
+                    lines.extend(lines!(update.vpn_announce.iter()));
+                    lines.extend(lines!(update.labeled_announce.iter()));
+                    lines.extend(lines!(update.flowspec_announce.iter()));
+                    lines.extend(lines!(update.rtc_announce.iter()));
+                    lines.extend(lines!(update.bgpls_announce.iter()));
+                    lines.extend(lines!(update.evpn_announce.iter()));
+                    let gone = |key: &dyn std::fmt::Debug| format!("withdraw {key:?}");
+                    lines.extend(update.vpn_withdraw.iter().map(|key| gone(key)));
+                    lines.extend(update.labeled_withdraw.iter().map(|key| gone(key)));
+                    lines.extend(update.flowspec_withdraw.iter().map(|key| gone(key)));
+                    lines.extend(update.rtc_withdraw.iter().map(|key| gone(key)));
+                    lines.extend(update.bgpls_withdraw.iter().map(|key| gone(key)));
+                    lines.extend(update.evpn_withdraw.iter().map(|key| gone(key)));
+                }
+                lines.sort();
+                lines
+            })
+            .collect();
+        let new = self.manager.next_evpn_route_event_seq - events;
+        let mut published: Vec<_> = (self.manager.evpn_route_event_history.iter().rev())
+            .take(usize::try_from(new).unwrap())
+            .map(|event| {
+                let route =
+                    |route: &Option<EvpnRibRoute>| lines!(route.iter(), flags).collect::<Vec<_>>();
+                let (best, previous) = (route(&event.best), route(&event.previous_best));
+                format!("{:?} {best:?} {previous:?}", event.event_type)
+            })
+            .collect();
+        published.sort();
+        (sent, published)
+    }
+}
+
+#[test]
+fn random_histories_of_every_family_match_a_fresh_selection() {
+    let mut unchanged = [0_u32; FAMILIES.len()];
+    for (index, family) in FAMILIES.into_iter().enumerate() {
+        for seed in 0..SEEDS {
+            let mut rng = Rng(seed);
+            let mut sides = [true, false].map(|full| Side::new(family, full));
+            let mut sessions = [0_u64; 2];
+            let mut up = [false; 2];
+            for step in 0..60 {
+                let at = usize::try_from(rng.below(2)).unwrap();
+                let source = SOURCES[at];
+                let peer = peer_v4(source);
+                let event = if up[at] {
+                    match rng.below(12) {
+                        0 | 1 => Event::End {
+                            restart: rng.pick([120, 120, 0]),
+                            llgr: rng.pick([true, false]),
+                            kept: rng.pick([true, false]),
+                        },
+                        2 => Event::EndOfRib,
+                        3 => Event::RestartExpiry,
+                        4 => Event::LongLivedExpiry,
+                        _ => Event::Announce {
+                            row: rng.pick([1, 2]),
+                            preference: rng.pick([100, 100, 200]),
+                            community: rng.pick([
+                                1,
+                                1,
+                                1,
+                                1,
+                                rustbgpd_wire::COMMUNITY_LLGR_STALE,
+                                rustbgpd_wire::COMMUNITY_NO_LLGR,
+                            ]),
+                        },
+                    }
+                } else {
+                    rng.pick([
+                        Event::Up,
+                        Event::Up,
+                        Event::RestartExpiry,
+                        Event::LongLivedExpiry,
+                    ])
+                };
+                let manager = &sides[1].manager;
+                let due = match event {
+                    Event::RestartExpiry => manager.gr_peers.contains_key(&peer),
+                    Event::LongLivedExpiry => {
+                        let key = (peer, family.0, family.1);
+                        manager.llgr_stale_deadlines.contains_key(&key)
+                    }
+                    _ => true,
+                };
+                if !due {
+                    continue;
+                }
+                match event {
+                    Event::Up => {
+                        up[at] = true;
+                        sessions[at] += 1;
+                    }
+                    Event::End { .. } => up[at] = false,
+                    _ => {}
+                }
+                let stale = |side: &Side| {
+                    let rib = side.manager.ribs.get(&peer);
+                    rib.map_or(0, |rib| rib.gr_stale_family_len(family))
+                };
+                let before = stale(&sides[1]);
+                let [full, skip] = sides
+                    .each_mut()
+                    .map(|side| side.apply(sessions[at], source, family, event));
+                assert_eq!(full, skip, "{family:?} seed {seed} step {step} {event:?}");
+                if stale(&sides[1]) != before && skip.0.iter().all(Vec::is_empty) {
+                    unchanged[index] += 1;
+                }
+            }
+        }
+    }
+    eprintln!("flag changes that sent nothing: {unchanged:?}");
+    assert!(unchanged.iter().all(|&count| count > 50), "{unchanged:?}");
+}

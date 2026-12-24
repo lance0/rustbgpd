@@ -11,6 +11,7 @@ use super::*;
 use crate::manager::slice_timing::group_work;
 use rustbgpd_rpki::{VrpEntry, VrpTable};
 
+mod families;
 mod limits;
 mod oracle;
 mod pages;
