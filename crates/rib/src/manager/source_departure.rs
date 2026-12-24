@@ -50,7 +50,8 @@ pub(super) const QUIET_PAGE_RECEIVER_KEYS: usize = 65_536;
 /// Receiver-keys in one quiet private or `FlowSpec` unit, or a whole quiet
 /// ranked group page (subject to the 16-key floor). An arrival waits for
 /// every member of a ranked page, including its per-client corrections, and
-/// for every ranked group: those share [`WIDE_KEYS_PER_PAGE`].
+/// for every ranked group that sends the family: those share
+/// [`WIDE_KEYS_PER_PAGE`].
 pub(super) const QUIET_UNIT_RECEIVER_KEYS: usize = 8_192;
 /// Wall-clock budget for consecutive quiet units in one actor turn. It sits
 /// well below the waiting-UPDATE delay bar. A unit starts only if one as long
@@ -448,8 +449,9 @@ impl RibManager {
     fn departure_exporters(&self, peers: &[PeerId], afi: Afi) -> Exporters {
         let family = (afi, Safi::Unicast);
         let mut kind = None;
+        // A group that cannot send this family ranks none of its keys.
         let ranked = (self.group_ribs.values())
-            .filter(|group| group.per_client_best)
+            .filter(|group| group.per_client_best && group.sendable.contains(&family))
             .count();
         for &peer in peers {
             if !self

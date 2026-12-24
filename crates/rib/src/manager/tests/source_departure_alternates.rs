@@ -48,6 +48,8 @@ fn seed(manager: &mut RibManager) {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Client {
     Ranked,
+    /// Without the family that departs.
+    RankedIpv6,
     Controlled,
     Plain,
     PrivateRanked,
@@ -85,6 +87,7 @@ fn receiver(
         per_client_best,
         export_policy,
         add_path_send_families,
+        sendable_families,
         ..
     } = &mut up
     else {
@@ -95,6 +98,10 @@ fn receiver(
         Client::PrivateRanked => {
             *per_client_best = true;
             *export_policy = Some(super::update_groups::peer_context_chain());
+        }
+        Client::RankedIpv6 => {
+            *per_client_best = true;
+            *sendable_families = vec![(Afi::Ipv6, Safi::Unicast)];
         }
         Client::Ranked | Client::Controlled => *per_client_best = true,
         Client::Plain => {}
@@ -583,29 +590,52 @@ fn set_policy(m: &mut RibManager, address: Ipv4Addr, policy: rustbgpd_policy::Po
 }
 
 /// Each ranked group ranks every key of a page for itself, so the groups share
-/// the widest page. An arrival waits for all of them.
+/// the widest page. An arrival waits for all of them. A group that cannot send
+/// the family ranks nothing.
 #[test]
 fn quiet_ranked_departure_bounds_the_keys_all_groups_rank() {
-    for (groups, width) in [(1, 256), (2, 128), (4, 64), (16, 16), (20, 16)] {
+    for (groups, other_family, width) in [
+        (1, 0, 256),
+        (2, 0, 128),
+        (4, 0, 64),
+        (16, 0, 16),
+        (20, 0, 16),
+        (1, 15, 256),
+        (4, 12, 64),
+    ] {
         let mut m = manager();
-        let mut outputs: Vec<_> = (0..groups)
+        let mut outputs: Vec<_> = (0..groups + other_family)
             .map(|group: u8| {
                 let address = Ipv4Addr::new(192, 0, 2, 1 + group);
-                let rx = receiver(&mut m, address, Client::Ranked);
+                let kind = if group < groups {
+                    Client::Ranked
+                } else {
+                    Client::RankedIpv6
+                };
+                let rx = receiver(&mut m, address, kind);
                 let other = Ipv4Prefix::new(Ipv4Addr::new(198, 18, group, 0), 24);
                 set_policy(&mut m, address, deny_prefixes_chain(&[Prefix::V4(other)]));
                 rx
             })
             .collect();
         let ranked = m.group_ribs.values().filter(|group| group.per_client_best);
-        assert_eq!(ranked.count(), usize::from(groups));
+        assert_eq!(ranked.count(), usize::from(groups + other_family));
         seed(&mut m);
         for rx in &mut outputs {
             largest_envelope(rx);
         }
         depart_winner(&mut m);
-        for rx in &mut outputs {
-            assert_eq!(largest_envelope(rx), width, "{groups} groups");
+        for (index, rx) in outputs.iter_mut().enumerate() {
+            let width = if index < usize::from(groups) {
+                width
+            } else {
+                0
+            };
+            assert_eq!(
+                largest_envelope(rx),
+                width,
+                "client {index}, {groups} groups beside {other_family} of the other family"
+            );
         }
     }
 }
