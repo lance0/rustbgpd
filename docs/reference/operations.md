@@ -1538,7 +1538,9 @@ table add / remove / edit **hot-applies** on SIGHUP, with the in-memory
 snapshot advancing only after the reconciler acks the new desired set. Only
 *starting* the FIB subsystem from an empty config (0→N) still requires a
 restart — surfaced under "Restart-required" in `--diff` as `[[fib_tables]]
-(start FIB from an empty config)`.
+(start FIB from an empty config)`. Deleting the last table does not stop the
+reconciler, so a table can come back live. `rustbgpd --diff` compares only files
+and still reports a restart then; `rbgp config diff` asks the daemon.
 
 Use `rustbgpd --diff` to preview changes before reloading; the diff
 buckets the changes by Reload-applied / Restart-required and surfaces

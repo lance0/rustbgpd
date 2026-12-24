@@ -1028,6 +1028,10 @@ pub struct PeerManager {
     /// Unlike a lost *retry* acknowledgement, this is not recoverable here.
     conditional_reconcile_fenced: bool,
     local_forwarding_state: Arc<crate::forwarding_state::ForwardingState>,
+    /// The daemon starts the FIB reconciler only if its startup config has
+    /// `[[fib_tables]]`, and deleting the last table does not stop it. If it
+    /// could not start, nothing deletes the tables from `current_config`.
+    fib_reconciler_running: bool,
     /// True between typed transaction staging and the controller's
     /// persist/rollback completion signal. Dynamic inbound accepts are refused
     /// in this window so candidate-only ranges cannot create live peers before
@@ -2350,6 +2354,7 @@ impl PeerManager {
             HashSet::new()
         };
         Self {
+            fib_reconciler_running: !current_config.fib_tables.is_empty(),
             peers: PeerTable::new(&current_config),
             configured_owners: configured_owners::ConfiguredOwners::new(&current_config),
             deferred_rib: DeferredRibUpdates::default(),

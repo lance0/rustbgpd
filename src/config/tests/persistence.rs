@@ -781,6 +781,7 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
             &mut candidate,
             crate::config::ExternalInputsIdentity::Unverified,
             None,
+            false,
         )
         .unwrap_or_else(|| panic!("{label} must materialize"));
         assert_eq!(
@@ -850,6 +851,7 @@ fn rfc8212_transaction_materialization_requires_real_mutation_and_exact_posture(
                 &mut candidate,
                 crate::config::ExternalInputsIdentity::Unverified,
                 None,
+                false,
             )
             .is_none(),
             "{label}"
