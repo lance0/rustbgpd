@@ -1239,7 +1239,9 @@ pub struct RibManager {
     /// capability: they may still hold our routes stale and delete them at
     /// our next End-of-RIB (RFC 4724 §4.2). Set or cleared each time a
     /// session ends, and read by the next session, whose ORF-gated families
-    /// then keep their initial `EoR` behind the gated table.
+    /// then keep their initial `EoR` behind the gated table. After a planned
+    /// restart also set when a helper's ORF session registers before the
+    /// window ends: it may hold routes from the previous process.
     peer_may_hold_stale: HashSet<PeerId>,
     /// The [`ORF_EOR_HOLD_CAP`] deadline of a session whose ORF-gated
     /// initial `EoR` waits for the peer's refresh: armed at registration for
@@ -1264,6 +1266,11 @@ pub struct RibManager {
     /// Neighbors whose return our End-of-RIB waits for after a planned
     /// restart; `None` once nobody is awaited.
     eor_sources: Option<eor_sources::EorSources>,
+    /// Absolute end of the planned-restart window (`None` on cold starts and
+    /// once expired). Bounds [`eor_hold::EorHold::FlowSpecValidation`] so
+    /// continuous unicast churn cannot delay `FlowSpec` End-of-RIB past the
+    /// restart window.
+    planned_restart_deadline: Option<tokio::time::Instant>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
     /// While staging, retain explicitly requested retries, including cross-family
@@ -3812,6 +3819,7 @@ impl RibManager {
             eor_grace_deadlines: graceful_restart::DeadlineMap::default(),
             eor_replay: eor_grace::ReplayWait::default(),
             eor_sources: None,
+            planned_restart_deadline: None,
             selection_deferral: None,
             selection_release_staging: None,
             unicast_release: selection_deferral::UnicastReleases::default(),
@@ -4366,6 +4374,12 @@ impl RibManager {
     #[must_use]
     pub fn with_selection_deferral(mut self, config: SelectionDeferralConfig) -> Self {
         self.selection_deferral = selection_deferral::SelectionDeferral::new(config, &self.metrics);
+        if self.planned_restart_deadline.is_none() {
+            self.planned_restart_deadline = self
+                .selection_deferral
+                .as_ref()
+                .and_then(selection_deferral::SelectionDeferral::deadline);
+        }
         self.update_selection_inventory_index();
         self.initialize_release_peers();
         self.initialize_selection_marker_peers();
@@ -4545,13 +4559,15 @@ impl RibManager {
     }
 
     /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
-    /// window, or a route-source limit.
+    /// window, a route-source limit, or the planned-restart validation cap.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
             self.orf_eor_hold.min(),
             self.next_eor_grace_deadline(),
             self.next_eor_source_deadline(),
+            self.planned_restart_deadline
+                .filter(|_| self.flowspec_validation_enabled()),
         ]
         .into_iter()
         .flatten()
@@ -4569,6 +4585,19 @@ impl RibManager {
     fn expire_eor_holds(&mut self, due: tokio::time::Instant) {
         self.expire_eor_grace(due);
         self.expire_eor_sources(due);
+        if self
+            .planned_restart_deadline
+            .is_some_and(|deadline| deadline <= due)
+        {
+            self.planned_restart_deadline = None;
+            if self.flowspec_validation_enabled() {
+                self.eor.queue_released_markers(&[
+                    (Afi::Ipv4, Safi::FlowSpec),
+                    (Afi::Ipv6, Safi::FlowSpec),
+                ]);
+                self.schedule_release_helper_retirement();
+            }
+        }
         for peer in self.eor.rt_membership_caps_due(due) {
             info!(
                 %peer,

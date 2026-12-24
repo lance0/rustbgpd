@@ -930,8 +930,12 @@ class PrimerContractTests(unittest.TestCase):
                 self.assert_red(expect, (INTEROP, M1_CALL, M1_CALL.replace(old, new)))
         with self.subTest(seam="lab job loses its scenario call"):
             self.assert_red(
-                "kernel-dataplane.yml:m39: has no run-interop-test call",
-                (KERNEL, M39_GATE + "        uses: ./.github/actions/run-interop-test\n", M39_GATE + "        uses: ./.github/actions/install-containerlab\n"),
+                "kernel-dataplane.yml:m123: has no run-interop-test call",
+                (
+                    KERNEL,
+                    "      - name: Run M123 (deploy + test + destroy with retry)\n        uses: ./.github/actions/run-interop-test\n",
+                    "      - name: Run M123 (deploy + test + destroy with retry)\n        uses: ./.github/actions/install-containerlab\n",
+                ),
             )
         with self.subTest(seam="variant label is the job identifier"):
             self.assert_red(
@@ -941,7 +945,7 @@ class PrimerContractTests(unittest.TestCase):
         with self.subTest(seam="descriptive label satisfies the job name"):
             self.assertEqual(
                 [],
-                self.mutated_errors((KERNEL, "          label: M39\n", "          label: M39 crash-restart\n")),
+                self.mutated_errors((KERNEL, "          label: M123\n", "          label: M123 crash-restart\n")),
             )
 
     def test_bundles_run_every_scenario_and_name_every_failure(self):
@@ -1015,7 +1019,7 @@ class PrimerContractTests(unittest.TestCase):
             (
                 "bundle dropped from the aggregate",
                 "kernel-dataplane.yml:check needs drifted: missing m42_m50_m52_m58; extra -",
-                [(KERNEL, " m40, m42_m50_m52_m58,\n", " m40,\n")],
+                [(KERNEL, "      m42_m50_m52_m58,\n", "      m43,\n")],
             ),
             (
                 "host-setup step loses its id",
