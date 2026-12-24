@@ -135,15 +135,9 @@ async fn controlled_routes_precede_end_of_rib() {
 }
 
 /// Clients that lose nothing at End-of-RIB, or have no definition attached,
-/// do not wait for the settle time. Neither does a cold start, nor a client
-/// with only the private copy that a reload keeps of an old definition.
+/// do not wait for the settle time. Neither does a cold start.
 #[tokio::test(start_paused = true)]
 async fn other_clients_do_not_wait_for_conditions() {
-    let set = |retiring| {
-        let mut set = attached(ConditionalAdvertiseIf::Present, 5 * SEC, false);
-        set.definitions[0].retiring = retiring;
-        set
-    };
     let restarting = Open {
         restarting: true,
         ..open(&[V4])
@@ -152,19 +146,22 @@ async fn other_clients_do_not_wait_for_conditions() {
         gr: None,
         ..open(&[V4])
     };
-    for (restart, peer, client, retiring) in [
-        (true, OTHER, open(&[V4]), false),
-        (true, HELPER, restarting, false),
-        (true, HELPER, plain, false),
-        (false, HELPER, open(&[V4]), false),
-        (true, HELPER, open(&[V4]), true),
+    for (restart, peer, client) in [
+        (true, OTHER, open(&[V4])),
+        (true, HELPER, restarting),
+        (true, HELPER, plain),
+        (false, HELPER, open(&[V4])),
     ] {
         let start = if restart {
             planned(vec![source(X, &[V4])])
         } else {
             cold()
         };
-        let mut m = start.with_conditional_advertisements(set(retiring));
+        let mut m = start.with_conditional_advertisements(attached(
+            ConditionalAdvertiseIf::Present,
+            5 * SEC,
+            false,
+        ));
         let mut out = up(&mut m, peer, 1, client);
         let _x = up(&mut m, X, 1, open(&[V4]));
         m.handle_update(end_of_rib(X, 1, V4));
@@ -172,6 +169,47 @@ async fn other_clients_do_not_wait_for_conditions() {
         drain_resync_ticks(&mut m);
         assert_eq!(eors(&mut m, &mut out), [V4], "{peer}");
     }
+}
+
+/// Definitions control unicast routes only: End-of-RIB of another family
+/// does not wait for them.
+#[tokio::test(start_paused = true)]
+async fn conditions_hold_end_of_rib_for_unicast_only() {
+    let flowspec = (Afi::Ipv4, Safi::FlowSpec);
+    let set = attached(ConditionalAdvertiseIf::Present, 5 * SEC, false);
+    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(set);
+    let mut out = up(&mut m, HELPER, 1, open(&[V4, flowspec]));
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    m.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut m);
+    settle(&mut m);
+    assert_eq!(eors(&mut m, &mut out), [flowspec]);
+}
+
+/// The neighbor with the condition returns after the 30 seconds. It is no
+/// longer waited for, but selection of its family is held for its table, and
+/// End-of-RIB toward a helper that returns now follows that.
+#[tokio::test(start_paused = true)]
+async fn end_of_rib_follows_the_selection_of_a_condition_in_the_other_family() {
+    let set = attached(ConditionalAdvertiseIf::Present, Duration::ZERO, true);
+    let mut m =
+        planned(vec![source(X, &[V4]), source(COND, &[V6])]).with_conditional_advertisements(set);
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    feed(&mut m, X, 1, &[KEPT], &[]);
+    m.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut m);
+    after(&mut m, LIMIT).await;
+    let _cond = up(&mut m, COND, 1, open(&[V6]));
+    let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+    settle(&mut m);
+    let mut routed = false;
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+    m.handle_update(announce_condition(true));
+    drain_route_chunks(&mut m);
+    m.handle_update(end_of_rib(COND, 1, V6));
+    drain_unicast_release(&mut m);
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [true]);
 }
 
 /// A settle time that outlasts the restart window does not hold End-of-RIB
@@ -275,15 +313,7 @@ async fn a_reload_that_publishes_the_data_of_a_condition_holds_end_of_rib() {
     }
 }
 
-/// An injected blackhole deleted while the helper was away is withdrawn from it
-/// although only the settle time still holds End-of-RIB.
-#[tokio::test(start_paused = true)]
-async fn deleted_blackhole_leaves_a_returning_helper_while_conditions_settle() {
-    let mut set = attached(ConditionalAdvertiseIf::Absent, Duration::ZERO, false);
-    // Settled and advertising: the helper gets the injected route.
-    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(set.clone());
-    let mut out = up(&mut m, HELPER, 1, open(&[V4]));
-    let _x = up(&mut m, X, 1, open(&[V4]));
+fn inject_blackhole(m: &mut RibManager) {
     let mut injected = make_route(
         Ipv4Prefix::new(Ipv4Addr::new(203, 0, KEPT, 0), 24),
         Ipv4Addr::new(10, 0, 0, 1),
@@ -298,6 +328,18 @@ async fn deleted_blackhole_leaves_a_returning_helper_while_conditions_settle() {
     });
     let (reply, _rx) = oneshot::channel();
     m.handle_inject_route(injected, reply);
+}
+
+/// An injected blackhole deleted while the helper was away is withdrawn from it
+/// although only the settle time still holds End-of-RIB.
+#[tokio::test(start_paused = true)]
+async fn deleted_blackhole_leaves_a_returning_helper_while_conditions_settle() {
+    let mut set = attached(ConditionalAdvertiseIf::Absent, Duration::ZERO, false);
+    // Settled and advertising: the helper gets the injected route.
+    let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(set.clone());
+    let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+    let _x = up(&mut m, X, 1, open(&[V4]));
+    inject_blackhole(&mut m);
     m.handle_update(end_of_rib(X, 1, V4));
     drain_unicast_release(&mut m);
     drain_resync_ticks(&mut m);
@@ -548,4 +590,129 @@ async fn random_histories_send_allowed_routes_before_end_of_rib() {
     }
     assert_eq!(early, 0);
     assert!(waited > 100, "{waited}");
+}
+
+/// `X` is back, the helper has the kept route's table except for what the
+/// condition of `set` stops, and End-of-RIB waits only for `COND` to return.
+fn waiting_for_the_second_source(set: ConditionalAdvertisementSet) -> (RibManager, Output, Output) {
+    let mut m =
+        planned(vec![source(X, &[V4]), source(COND, &[V4])]).with_conditional_advertisements(set);
+    let out = up(&mut m, HELPER, 1, open(&[V4]));
+    let x = up(&mut m, X, 1, open(&[V4]));
+    feed(&mut m, X, 1, &[KEPT, CONDITION], &[]);
+    m.handle_update(end_of_rib(X, 1, V4));
+    drain_unicast_release(&mut m);
+    settle(&mut m);
+    (m, out, x)
+}
+
+fn settle(m: &mut RibManager) {
+    drain_resync_ticks(m);
+    tick(m);
+}
+
+/// A reload pairs an edited definition with a copy of the old one, so that
+/// both stop a route until the reload is complete, and only then sends the
+/// client its new routes. End-of-RIB waits for that too.
+#[tokio::test(start_paused = true)]
+async fn an_edited_definition_holds_end_of_rib_until_the_reload_is_complete() {
+    let installed = attached(ConditionalAdvertiseIf::Present, 60 * SEC, false);
+    let (mut m, mut out, _x) = waiting_for_the_second_source(installed.clone());
+    let mut routed = false;
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+
+    let edited = attached(ConditionalAdvertiseIf::Present, 61 * SEC, false);
+    let copy = ConditionalAdvertisement {
+        name: Arc::from("old"),
+        retiring: true,
+        ..installed.definitions[0].clone()
+    };
+    let gates = BTreeMap::from([(
+        Arc::clone(&edited.definitions[0].name),
+        Arc::clone(&copy.name),
+    )]);
+    let mut pair = edited.clone();
+    for names in pair.attachments.values_mut() {
+        names.push(Arc::clone(&copy.name));
+    }
+    pair.definitions.push(copy);
+    let _ = m.install_paired_conditional_advertisements(pair, &[], &gates);
+    // The last wait ends during the reload.
+    after(&mut m, LIMIT).await;
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+    let _ = m.handle_install_conditional_advertisements(edited, &[]);
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [true]);
+}
+
+/// A reload that is undone also takes back the settle timer it started:
+/// End-of-RIB leaves then, not at the end of the restart window.
+#[tokio::test(start_paused = true)]
+async fn an_undone_reload_releases_end_of_rib() {
+    use super::super::conditional_advertisement_export::{data, dataset_chain};
+    use rustbgpd_policy::datasets::{DatasetHandle, DatasetKind};
+
+    let listed = || {
+        let address = Ipv4Addr::new(203, 0, CONDITION, 0);
+        data(Some(Ipv4Prefix::new(address, 24)))
+    };
+    let handle = Arc::new(DatasetHandle::new(
+        "upstreams",
+        DatasetKind::Prefix,
+        listed(),
+    ));
+    let mut set = attached(ConditionalAdvertiseIf::Present, 5 * SEC, false);
+    set.definitions[0].condition_policy =
+        Some(dataset_chain("upstreams", &handle, " { accept } reject"));
+    let (mut m, mut out, _x) = waiting_for_the_second_source(set);
+    after(&mut m, 5 * SEC).await;
+    m.fire_conditional_advertisement_timers(Instant::now());
+    settle(&mut m);
+    let mut routed = false;
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+    assert!(routed, "the condition was applied");
+
+    let swapped = ["upstreams".to_string()];
+    after(&mut m, LIMIT.checked_sub(6 * SEC).unwrap()).await;
+    handle.refresh(data(None));
+    let prior = m.handle_reobserve_conditional_advertisement_datasets(&swapped, &[]);
+    after(&mut m, SEC).await;
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [] as [bool; 0]);
+    handle.refresh(listed());
+    m.handle_restore_conditional_advertisements(prior);
+    settle(&mut m);
+    assert_eq!(markers(&mut out, &mut routed), [true]);
+}
+
+/// The keys of deleted blackholes that are kept for a helper go at the end of
+/// the restart window, or with the last definition if a reload removes that.
+#[tokio::test(start_paused = true)]
+async fn keys_of_deleted_routes_go_with_the_window_or_the_last_definition() {
+    for reload in [false, true] {
+        let set = attached(ConditionalAdvertiseIf::Absent, Duration::ZERO, false);
+        let mut m = planned(vec![source(X, &[V4])]).with_conditional_advertisements(set);
+        let mut out = up(&mut m, HELPER, 1, open(&[V4]));
+        let _x = up(&mut m, X, 1, open(&[V4]));
+        inject_blackhole(&mut m);
+        m.handle_update(end_of_rib(X, 1, V4));
+        drain_unicast_release(&mut m);
+        settle(&mut m);
+        assert_eq!(markers(&mut out, &mut false), [true]);
+        let (reply, _rx) = oneshot::channel();
+        m.handle_withdraw_injected(prefix(KEPT), 0, false, "", false, reply);
+        settle(&mut m);
+        assert_eq!(m.hold_exempt_withdrawn.len(), 1);
+        if reload {
+            let _ = m.handle_install_conditional_advertisements(
+                ConditionalAdvertisementSet::default(),
+                &[],
+            );
+            settle(&mut m);
+        } else {
+            after(&mut m, MARKER).await;
+        }
+        assert!(m.hold_exempt_withdrawn.is_empty(), "reload={reload}");
+    }
 }

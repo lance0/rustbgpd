@@ -631,6 +631,8 @@ impl RibManager {
                 changed.insert(Arc::clone(name));
             }
         }
+        // Undoing a settle timer can leave nothing to apply or to resync.
+        self.offer_markers_behind_conditions();
         changed.into_iter().collect()
     }
 
@@ -1447,6 +1449,11 @@ impl RibManager {
                 dirty.extend(peers.iter().copied());
             }
         }
+        // A peer that lost its last definition may need no record of deleted
+        // routes any more.
+        if self.planned_restart_deadline.is_some() {
+            self.schedule_release_helper_retirement();
+        }
         // An explain reads the new gates before any resync.
         if gates_changed {
             self.advance_export_settings();
@@ -1541,8 +1548,7 @@ impl RibManager {
     }
 
     /// The definitions that decide which `family` routes a helper is sent
-    /// ahead of End-of-RIB. A retiring copy is never observed, so it holds
-    /// nothing back for its own sake.
+    /// ahead of End-of-RIB.
     fn restart_conditions(
         &self,
         peer: PeerId,
@@ -1571,10 +1577,14 @@ impl RibManager {
     /// Whether a condition behind `family`'s End-of-RIB toward `peer` has
     /// still to be applied, normally because its settle time runs, or to be
     /// observed once a data set is published. An `unknown` one has nothing
-    /// to apply.
+    /// to apply. A retiring copy stops routes until a policy change is
+    /// complete or its session ends; the resync at the end of the change
+    /// carries the marker.
     pub(super) fn conditions_unsettled(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         self.restart_conditions(peer, family).any(|state| {
-            state.held || Self::target(state).is_some_and(|target| target != state.applied)
+            state.held
+                || state.definition.retiring
+                || Self::target(state).is_some_and(|target| target != state.applied)
         })
     }
 
