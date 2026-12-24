@@ -254,7 +254,7 @@ gone. A partial list cannot prove deletion.
 If the mapping disappears before rustbgpd can check a write that got no
 reply, it logs `unconfirmed FDB write lost its VXLAN mapping` at that
 check. If the MAC was withdrawn while the mapping was missing, rustbgpd
-does not remove the entry when the mapping returns. Inspect the old device
+does not remove that entry when the mapping returns. Inspect the old device
 even if a later reload reports no leftovers.
 
 Entries of a `bridge_vlan` instance end in `extern_learn` and name the old
