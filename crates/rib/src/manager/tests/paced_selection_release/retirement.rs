@@ -12,9 +12,18 @@ fn cleanup_pages() -> usize {
         .unwrap_or_default()
 }
 
+fn step(mut actor: std::pin::Pin<&mut impl Future<Output = RibManager>>) {
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn replacement_after_a_timed_out_preparation_runs_before_release_finishes() {
-    let (mut manager, _tx, mut receivers) = held_client_group(3, 4096, false);
+    let (mut manager, tx, mut receivers) = held_client_group(3, 4096, false);
     manager.handle_update(source_end_of_rib());
     // Start at a batch boundary with routes still to send to the third client.
     while receivers[2].is_empty() || manager.release_delivery_pending() {
@@ -44,37 +53,55 @@ async fn replacement_after_a_timed_out_preparation_runs_before_release_finishes(
     };
     assert!(manager.admit_primary(discard).is_none());
     assert!(manager.optional_destination_retirement_active());
-    let (reply, mut answer) = oneshot::channel();
+    let replacement = |peer| PeerExportPolicyReplacement {
+        peer,
+        export_policy: policy.clone(),
+        original_registration: None,
+    };
+    let (reply, answer) = oneshot::channel();
     let replace = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-        replacements: (0..2)
-            .map(|n| PeerExportPolicyReplacement {
-                peer: client(n),
-                export_policy: policy.clone(),
-                original_registration: None,
-            })
-            .collect(),
+        replacements: vec![replacement(client(0)), replacement(client(1))],
         reply,
     };
     assert!(manager.admit_primary(replace).is_none());
+    // An authoritative reply can hand members back unchanged. Complete the
+    // peer manager's paced walk before declaring the policy applied.
+    let mut change = std::pin::pin!(async {
+        let mut pending = answer.await.unwrap().unwrap();
+        let mut cost = None;
+        while !pending.is_empty() {
+            let (reply, result) = oneshot::channel();
+            tx.try_send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: pending.into_iter().map(replacement).collect(),
+                cost,
+                reply,
+            })
+            .unwrap();
+            let outcome = result.await.unwrap().unwrap();
+            assert!(outcome.skipped.is_empty());
+            assert!(outcome.applied > 0);
+            pending = outcome.pending;
+            cost = outcome.cost;
+        }
+    });
     let mut actor = std::pin::pin!(manager.run_actor());
     let mut tables = [const { BTreeSet::new() }; 3];
     let mut markers = [0; 3];
     let mut applied = false;
     for _ in 0..1000 {
-        assert!(
-            actor
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-                .is_pending()
-        );
+        step(actor.as_mut());
         for (n, receiver) in receivers.iter_mut().enumerate() {
             while let Ok(update) = receiver.try_recv() {
                 apply(&mut tables[n], &update);
                 markers[n] += usize::from(update.end_of_rib.contains(&FAMILY));
             }
         }
-        if !applied && let Ok(result) = answer.try_recv() {
-            result.unwrap();
+        if !applied
+            && change
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        {
             assert!(
                 tables[2].len() < 4096,
                 "policy waited for the whole release"
@@ -99,7 +126,7 @@ async fn cleanup_shares_release_turns_without_delaying_delivery() {
         let (mut manager, _tx, mut receivers) = held_client_group(33, ROUTES, false);
         manager.handle_update(source_end_of_rib());
         if cleanup {
-            let rows = 8 * crate::loc_rib::registration_page_rows() - 1;
+            let rows = 7 * crate::loc_rib::registration_page_rows() + 1;
             manager.retire_action_payload(vec![make_indexed_route(0, SOURCE); rows]);
         }
         let mut actor = std::pin::pin!(manager.run_actor());
@@ -109,12 +136,7 @@ async fn cleanup_shares_release_turns_without_delaying_delivery() {
         let mut rows = 0_usize;
         for _ in 0..1000 {
             let before = cleanup_pages();
-            assert!(
-                actor
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_pending()
-            );
+            step(actor.as_mut());
             let pages = cleanup_pages() - before;
             assert!(pages <= 1);
             let mut sent = 0;
