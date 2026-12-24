@@ -584,7 +584,7 @@ impl RibManager {
         let mut transitions = Vec::new();
         for name in &names {
             self.replacement_checkpoint_at("conditional_restore_definition", false);
-            self.reobserve_definition(name, now, &mut transitions);
+            let _ = self.reobserve_definition(name, now, &mut transitions);
             let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
                 continue;
             };
@@ -631,6 +631,8 @@ impl RibManager {
                 changed.insert(Arc::clone(name));
             }
         }
+        // Undoing a settle timer can leave nothing to apply or to resync.
+        self.offer_markers_behind_conditions(true);
         changed.into_iter().collect()
     }
 
@@ -659,6 +661,7 @@ impl RibManager {
         }
         let now = Instant::now();
         let mut transitions = Vec::new();
+        let mut anew = false;
         for (name, prefixes) in touched {
             let Some(mut state) = self.conditional_advertisements.definitions.remove(&name) else {
                 continue;
@@ -685,12 +688,13 @@ impl RibManager {
                     .as_ref()
                     .is_some_and(|walk| walk.publishing_page)
             {
-                self.settle_observation(&mut state, observed, now, &mut transitions);
+                anew |= self.settle_observation(&mut state, observed, now, &mut transitions);
             }
             self.conditional_advertisements
                 .definitions
                 .insert(name, state);
         }
+        self.offer_markers_behind_conditions(anew);
         self.mark_conditional_advertisement_peers_dirty(&transitions);
         transitions
     }
@@ -813,6 +817,7 @@ impl RibManager {
         self.with_ingest_readiness(|manager| {
             let now = Instant::now();
             let mut transitions = Vec::new();
+            let mut anew = false;
             for name in &names {
                 let held = manager
                     .conditional_advertisements
@@ -821,10 +826,12 @@ impl RibManager {
                     .is_some_and(|state| state.held);
                 if held || changed.contains(name) {
                     manager.evaluate_definition_now(name, now, &mut transitions);
+                    anew = true;
                 } else {
-                    manager.reobserve_definition(name, now, &mut transitions);
+                    anew |= manager.reobserve_definition(name, now, &mut transitions);
                 }
             }
+            manager.offer_markers_behind_conditions(anew);
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
             transitions
         })
@@ -893,9 +900,11 @@ impl RibManager {
                 .collect();
             let now = Instant::now();
             let mut transitions = Vec::new();
+            let mut anew = false;
             for name in &names {
-                manager.reobserve_definition(name, now, &mut transitions);
+                anew |= manager.reobserve_definition(name, now, &mut transitions);
             }
+            manager.offer_markers_behind_conditions(anew);
             manager.mark_conditional_advertisement_peers_dirty(&transitions);
             transitions
         })
@@ -971,41 +980,53 @@ impl RibManager {
         })
     }
 
-    /// Re-observe under the debounce. A held definition is skipped: its
-    /// datasets still hold the prior contents until the publish.
-    fn reobserve_definition(&mut self, name: &Arc<str>, now: Instant, out: &mut Vec<Arc<str>>) {
+    /// Re-observe under the debounce, and return whether the observation
+    /// changed. A held definition is skipped: its datasets still hold the
+    /// prior contents until the publish.
+    #[must_use]
+    fn reobserve_definition(
+        &mut self,
+        name: &Arc<str>,
+        now: Instant,
+        out: &mut Vec<Arc<str>>,
+    ) -> bool {
         if self
             .conditional_advertisements
             .definitions
             .get(name)
             .is_none_or(|state| state.held)
         {
-            return;
+            return false;
         }
         let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
-            return;
+            return false;
         };
         state.matches = Arc::new(self.scan_condition(&state.definition));
         // A rescan during validation sees only a partial table. Keep the
         // original deadline until finish_validation_conditions compares it.
-        if self.validation_walk.is_none() {
+        let anew = self.validation_walk.is_none() && {
             let observed = state.matches.observation();
-            self.settle_observation(&mut state, observed, now, out);
-        }
+            self.settle_observation(&mut state, observed, now, out)
+        };
         self.conditional_advertisements
             .definitions
             .insert(Arc::clone(name), state);
+        anew
     }
 
-    /// Record a recomputed observation; a changed one restarts the debounce.
+    /// Record a recomputed observation, and return whether it changed: that
+    /// restarts the debounce, and the caller offers the markers behind the
+    /// conditions once, after its last definition.
+    #[must_use]
     fn settle_observation(
         &self,
         state: &mut DefinitionState,
         observed: ConditionObservation,
         now: Instant,
         out: &mut Vec<Arc<str>>,
-    ) {
-        if observed != state.observed {
+    ) -> bool {
+        let anew = observed != state.observed;
+        if anew {
             state.observed = observed;
             state.observed_since = now;
             state.deadline = None;
@@ -1016,6 +1037,7 @@ impl RibManager {
             }
             self.publish_conditional_metrics(state);
         }
+        anew
     }
 
     // A condition combines different exact keys. Hold ordinary changes until
@@ -1025,9 +1047,15 @@ impl RibManager {
         let mut definitions = std::mem::take(&mut self.conditional_advertisements.definitions);
         let now = Instant::now();
         let mut transitions = Vec::new();
+        let mut anew = false;
         for state in definitions.values_mut() {
             if !state.held && !state.definition.retiring {
-                self.settle_observation(state, state.matches.observation(), now, &mut transitions);
+                anew |= self.settle_observation(
+                    state,
+                    state.matches.observation(),
+                    now,
+                    &mut transitions,
+                );
             }
             if !state.held
                 && state.deadline.is_none()
@@ -1041,6 +1069,7 @@ impl RibManager {
             state.immediate = false;
         }
         self.conditional_advertisements.definitions = definitions;
+        self.offer_markers_behind_conditions(anew);
         self.mark_conditional_advertisement_peers_dirty(&transitions);
     }
 
@@ -1445,6 +1474,11 @@ impl RibManager {
                 dirty.extend(peers.iter().copied());
             }
         }
+        // A peer that lost its last definition may need no record of deleted
+        // routes any more.
+        if self.planned_restart_deadline.is_some() {
+            self.schedule_release_helper_retirement();
+        }
         // An explain reads the new gates before any resync.
         if gates_changed {
             self.advance_export_settings();
@@ -1521,6 +1555,72 @@ impl RibManager {
     /// Whether `peer` has any conditional advertisement attached.
     pub(super) fn peer_has_conditional_advertisements(&self, peer: PeerId) -> bool {
         self.attached_names(peer).is_some()
+    }
+
+    /// Whether a condition can hold End-of-RIB toward anyone: only during a
+    /// planned restart's window.
+    pub(super) fn condition_window_open(&self) -> bool {
+        self.planned_restart_deadline.is_some()
+            && !self.conditional_advertisements.attachments.is_empty()
+    }
+
+    /// Whether a condition can hold `family`'s End-of-RIB toward `peer`,
+    /// connected or not.
+    pub(super) fn conditions_may_hold(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.condition_window_open()
+            && super::eor_hold::UNICAST.contains(&family)
+            && self.peer_has_conditional_advertisements(peer)
+    }
+
+    /// The definitions that decide which `family` routes a helper is sent
+    /// ahead of End-of-RIB.
+    fn restart_conditions(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> impl Iterator<Item = &DefinitionState> {
+        let holds = self.conditions_may_hold(peer, family) && self.peer_holds_stale_for_eor(peer);
+        self.attached_names(peer)
+            .filter(|_| holds)
+            .into_iter()
+            .flatten()
+            .filter_map(|name| self.conditional_advertisements.definitions.get(name))
+    }
+
+    /// The families of the conditions behind `family`'s End-of-RIB toward
+    /// `peer`: an observation is final only once their tables are in.
+    pub(super) fn condition_families(
+        &self,
+        peer: PeerId,
+        family: (Afi, Safi),
+    ) -> impl Iterator<Item = (Afi, Safi)> {
+        self.restart_conditions(peer, family)
+            .flat_map(|state| &state.definition.condition_prefixes)
+            .map(|entry| prefix_family(&entry.prefix))
+    }
+
+    /// Whether a condition behind `family`'s End-of-RIB toward `peer` has
+    /// still to be applied, normally because its settle time runs, or to be
+    /// observed once a data set is published. An `unknown` one has nothing
+    /// to apply. A retiring copy stops routes until a policy change is
+    /// complete or its session ends; the resync at the end of the change
+    /// carries the marker.
+    pub(super) fn conditions_unsettled(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.restart_conditions(peer, family).any(|state| {
+            state.held
+                || state.definition.retiring
+                || Self::target(state).is_some_and(|target| target != state.applied)
+        })
+    }
+
+    /// Conditions were observed `anew`, which may leave nothing to apply: offer
+    /// the markers that may have waited for them. One that is still held stays
+    /// owed. A changed gate needs no offer: its resync carries the markers.
+    /// This walks every owed marker, so call it once per batch of definitions.
+    fn offer_markers_behind_conditions(&mut self, anew: bool) {
+        if anew && self.condition_window_open() {
+            self.eor.queue_released_markers(&super::eor_hold::UNICAST);
+        }
     }
 
     /// The `advertise_policy` of every installed definition attached to

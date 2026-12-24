@@ -136,6 +136,9 @@ impl ScanBoundary {
     }
 }
 
+/// Everything that a page of discovery moves in a scan.
+pub(crate) type ScanPlace = (Option<ScanBoundary>, usize, Option<usize>);
+
 /// Changes behind the cursor include replacements and withdrawals, so callers
 /// stage each key against the live Loc-RIB even when it now has no winner.
 #[expect(
@@ -261,6 +264,11 @@ impl RegistrationScan {
     /// Changes are arriving faster than alternate turns pick them up.
     fn behind(&self) -> bool {
         self.repairs.len() > REGISTRATION_REPAIR_LIMIT / 2
+    }
+
+    fn place(&self) -> ScanPlace {
+        let slots = self.group_slots.as_ref().map(|(_, slots)| slots.start);
+        (self.circle, self.bucket, slots)
     }
 
     fn repair_turn(&self) -> bool {
@@ -813,6 +821,11 @@ impl LocRib {
             .is_some_and(|scan| scan.discovery_finished)
     }
 
+    pub(crate) fn member_replay_place(&self, peer: PeerId) -> Option<ScanPlace> {
+        let scan = self.registration_scans.as_ref()?.members.get(&peer)?;
+        Some(scan.place())
+    }
+
     pub(crate) fn member_replay_change_recorded(&self, peer: PeerId, prefix: Prefix) -> bool {
         self.registration_scans
             .as_ref()
@@ -820,8 +833,7 @@ impl LocRib {
             .is_some_and(|scan| scan.queued.contains(&prefix))
     }
 
-    /// The member's queued repairs, for tests that bound its log.
-    #[cfg(test)]
+    /// The member's queued repairs.
     pub(crate) fn member_replay_repairs(&self, peer: PeerId) -> Option<usize> {
         self.registration_scans
             .as_ref()
@@ -992,13 +1004,17 @@ impl LocRib {
         cursor >= end && cut.is_none_or(|cut| end.position <= ScanPosition::Table(Some(cut)))
     }
 
+    pub(crate) fn cohort_replay_place(&self, id: u32) -> ScanPlace {
+        self.cohort_scan(id).place()
+    }
+
     pub(crate) fn cohort_replay_overflowed(&self, id: u32) -> bool {
         self.cohort_scan(id).overflow
     }
 
-    /// Whether cohort `id`'s scan holds changed keys no page has taken.
-    pub(crate) fn cohort_replay_repairs_pending(&self, id: u32) -> bool {
-        !self.cohort_scan(id).repairs.is_empty()
+    /// The changed keys on cohort `id`'s scan that no page has taken.
+    pub(crate) fn cohort_replay_repairs(&self, id: u32) -> usize {
+        self.cohort_scan(id).repairs.len()
     }
 
     pub(crate) fn cohort_replay_change_recorded(&self, id: u32, prefix: Prefix) -> bool {

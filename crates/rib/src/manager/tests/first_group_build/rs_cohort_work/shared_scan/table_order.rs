@@ -327,15 +327,16 @@ fn denials_that_change_before_any_turn_reach_a_client_that_starts_over() {
 /// routes behind the added ones keep the table's last prefix in place.
 /// Returns the round in which the client has its End-of-RIB. Three turns a
 /// round carry the withdrawn keys, the added keys and one page of the scan.
-fn moving_table(anchored: bool) -> u16 {
+fn moving_table(anchored: bool, budget: std::time::Duration) -> u16 {
     let page = u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
     let rows = 12 * page;
     let Published {
         mut manager,
         tx: _tx,
-        _founder: mut founder,
+        mut founder,
         ..
     } = published_with(rows.into());
+    manager.flush_poll_budget = budget;
     let anchor: Vec<_> = (0..page)
         .filter(|_| anchored)
         .map(|i| prefixes(u16::MAX - i)[0])
@@ -384,8 +385,11 @@ fn moving_table(anchored: bool) -> u16 {
 // or, if the Loc-RIB grew meanwhile, 32 pages.
 #[test]
 fn a_joiner_finishes_while_input_moves_the_end_of_the_table() {
-    let rounds = [false, true].map(moving_table);
-    eprintln!("End-of-RIB in rounds {rounds:?}");
+    // No time for a second page in a turn, and time for all of them.
+    for budget in [std::time::Duration::ZERO, std::time::Duration::MAX] {
+        let rounds = [false, true].map(|anchored| moving_table(anchored, budget));
+        eprintln!("End-of-RIB in rounds {rounds:?}");
+    }
 }
 
 // The group's first denial comes while the cohort still walks its table,
