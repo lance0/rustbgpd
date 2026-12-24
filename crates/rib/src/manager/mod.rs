@@ -20,6 +20,7 @@ mod departure_probe;
 #[cfg(feature = "bench-internals")]
 pub use departure_probe::{SourceDepartureProbe, SourceDepartureSnapshot};
 mod dampening_history;
+mod denial_records;
 mod distribution;
 mod eor_grace;
 mod eor_hold;
@@ -140,8 +141,6 @@ fn executor_handoffs() -> (usize, usize) {
 
 #[cfg(test)]
 thread_local! {
-    static DENIAL_LOC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static DENIAL_DEST_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static WITHDRAW_SCAN_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -153,18 +152,12 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn distinct_reload_visits() -> (usize, usize, usize) {
-    (
-        DENIAL_LOC_VISITS.get(),
-        DENIAL_DEST_VISITS.get(),
-        WITHDRAW_SCAN_VISITS.get(),
-    )
+fn distinct_reload_visits() -> usize {
+    WITHDRAW_SCAN_VISITS.get()
 }
 
 #[cfg(test)]
 fn reset_distinct_reload_visits() {
-    DENIAL_LOC_VISITS.set(0);
-    DENIAL_DEST_VISITS.set(0);
     WITHDRAW_SCAN_VISITS.set(0);
 }
 
@@ -1307,6 +1300,9 @@ pub struct RibManager {
     /// re-emitting on every dirty or forced outbound resync. Prefix buckets
     /// keep incremental refreshes independent of unrelated rejected routes.
     policy_filtered_routes: HashMap<PeerId, BTreeMap<Prefix, PolicyFilteredBucket>>,
+    /// Clients whose denied routes above still lack those of the table that a
+    /// policy reload moved them to.
+    denial_records: VecDeque<denial_records::DenialRecords>,
     /// The attached session's export-policy totals handle, keyed by target
     /// peer. The handle belongs to the neighbor (`PeerUp` carries it), so the
     /// totals outlive this registration; only the RIB's reference ends with
@@ -1384,6 +1380,9 @@ pub struct RibManager {
     /// Runs synchronously at the start of every applied primary update.
     #[cfg(test)]
     test_primary_update_hook: Option<PrimaryUpdateHook>,
+    /// Runs inside an admission, after its check for a due replay.
+    #[cfg(test)]
+    test_admission_hook: Option<PrimaryUpdateHook>,
     /// Rate limit of the slow actor-turn WARN.
     slow_actor_turn_log: actor_turn::SlowActorTurnLog,
     #[cfg(test)]
@@ -1500,6 +1499,8 @@ pub struct RibManager {
     /// Inert policy requests behind the current preparation, in admission
     /// order. Bounded by the primary channel capacity.
     first_group_deferred_intents: VecDeque<RibUpdate>,
+    /// Clients whose denied-path records the first of them waits for.
+    awaited_denials: HashSet<PeerId>,
     /// The oldest observed head behind the bounded intent queue, across both lanes.
     first_group_held_head: first_group_order::HeldHead,
     /// Process-local mutation versions bound into opaque route-page tokens.
@@ -3899,6 +3900,7 @@ impl RibManager {
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
             policy_filtered_routes: HashMap::new(),
+            denial_records: VecDeque::new(),
             export_policy_counters: HashMap::new(),
             route_event_history: VecDeque::new(),
             next_route_event_id: 1,
@@ -3931,6 +3933,8 @@ impl RibManager {
             test_replay_slots_after_accept: None,
             #[cfg(test)]
             test_primary_update_hook: None,
+            #[cfg(test)]
+            test_admission_hook: None,
             #[cfg(feature = "bench-internals")]
             group_capture_observer: None,
             slow_actor_turn_log: actor_turn::SlowActorTurnLog::default(),
@@ -3959,6 +3963,7 @@ impl RibManager {
             stale_expiry: None,
             first_group_commit_remaining: None,
             first_group_deferred_intents: VecDeque::new(),
+            awaited_denials: HashSet::new(),
             first_group_held_head: first_group_order::HeldHead::Open,
             parked: parked_primaries::ParkedPrimaries::default(),
             orr_rebuild_owed_updates: 0,
@@ -6049,6 +6054,10 @@ impl RibManager {
             self.parked.put_classified(primary);
             return None;
         }
+        #[cfg(test)]
+        if let Some(hook) = &self.test_admission_hook {
+            hook(&primary.update);
+        }
         let input = primary.shape.map_or_else(
             || intake::Input::new(&primary.update),
             |shape| intake::Input::parked(&primary.update, shape),
@@ -6471,6 +6480,12 @@ impl RibManager {
                 return;
             }
             self.release_primary_reads.push_back(update);
+            return;
+        }
+        let awaited = self.clients_lacking_denials(&update);
+        if !awaited.is_empty() {
+            self.awaited_denials = awaited;
+            self.first_group_deferred_intents.push_front(update);
             return;
         }
         if self.reserve_other_policy_destination(&update) {
@@ -9671,6 +9686,10 @@ impl RibManager {
         let latch_released = Arc::clone(&self.outbound_latch_released);
         let mut query_rx_open = true;
         let mut primary_run = PrimaryRunBudget::default();
+        // When a reload began to wait for pages of denied paths, moved on by
+        // the time of resyncs, and the time that its pages took since.
+        let mut awaited_since: Option<std::time::Instant> = None;
+        let mut awaited_pages = std::time::Duration::ZERO;
         // Whether the previous iteration ran a departure turn, and the longest
         // unit the live departure has run so far.
         let mut departure_turn = false;
@@ -9685,6 +9704,7 @@ impl RibManager {
         let mut handoff_due = true;
         let mut retirement_primary_due = true;
         let mut served_attr_gc = false;
+        let mut served_resync = false;
         let mut registration_search = 0;
         let mut optional_registration_due = false;
 
@@ -10067,10 +10087,14 @@ impl RibManager {
             let sealed_owner = self.first_group_commit_remaining == Some(0)
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
-            let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
+            // A wait for denied paths is no job of the writer. It keeps the
+            // turn that it has while the queue is open, only without input.
+            let mut first_group_turn = deferred_intent.is_some()
+                || (sealed_owner && self.held_for_denial_records().is_none());
             if !first_group_turn
                 && (self.validation_walk_runnable()
                     || self.flowspec_validation_runnable()
+                    || self.denial_records_runnable()
                     || self.dampening_history.retirement_pending())
                 && primary_run.take_owed_run(&self)
             {
@@ -10078,6 +10102,10 @@ impl RibManager {
                 continue;
             }
             let maintenance_progress = if first_group_turn {
+                // No reload waits now. The pages of a wait that begins later
+                // do not make up for the time before it.
+                awaited_since = None;
+                awaited_pages = std::time::Duration::ZERO;
                 false
             } else {
                 let released_read = self.serve_released_read();
@@ -10088,12 +10116,25 @@ impl RibManager {
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
-                let progressed =
-                    validated_unicast || validated_flowspec || retired_dampening || released_read;
+                let pages_started = std::time::Instant::now();
+                let recorded_denials = self.advance_denial_records();
+                let page_time = pages_started.elapsed();
+                let progressed = validated_unicast
+                    || validated_flowspec
+                    || retired_dampening
+                    || recorded_denials
+                    || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
                     tokio::task::yield_now().await;
+                }
+                if self.held_for_denial_records().is_some() {
+                    awaited_since.get_or_insert(pages_started);
+                    awaited_pages += page_time;
+                } else {
+                    awaited_since = None;
+                    awaited_pages = std::time::Duration::ZERO;
                 }
 
                 let release_pending = self.marker_release_pending();
@@ -10305,14 +10346,23 @@ impl RibManager {
                 tokio::task::yield_now().await;
                 continue;
             }
+            // One UPDATE can take a hundred times longer than a page, and the
+            // caller of a waiting reload has a deadline. The pages get as much
+            // time as everything else. Resyncs do not count: they have their
+            // own pace, and input would wait for both of them.
+            let pages_owed = awaited_since.map_or(std::time::Duration::ZERO, |since| {
+                since.elapsed().saturating_sub(awaited_pages * 2)
+            });
             let accept_primary = self.can_receive_release_primary();
             let cutoffs = &self.expiry_cutoffs;
             // A re-armed startup Stage can be parked until its deadline. Keep
             // other due timers' cutoffs when their pre-deadline FIFO is held by
             // read backpressure. Sleep until the startup timer or another
             // source can make progress instead of polling an already due timer.
+            // Behind a sealed queue, a timer also waits for what is retained.
             let schedule = |timer, due: bool| {
-                let waiting = due && !accept_primary && cutoffs.remaining(timer) > 0;
+                let waiting =
+                    due && !accept_primary && (sealed_owner || cutoffs.remaining(timer) > 0);
                 (due && !waiting && !cutoffs.yields(timer), !waiting)
             };
             let (rtc_eor_due, wake_rtc_eor) = schedule(ExpiryTimer::RtcEor, rtc_eor_due);
@@ -10321,7 +10371,8 @@ impl RibManager {
             let (gr_due, wake_gr) = schedule(ExpiryTimer::GrStale, gr_due);
             let (llgr_due, wake_llgr) = schedule(ExpiryTimer::LlgrStale, llgr_due);
             let (refresh_due, wake_refresh) = schedule(ExpiryTimer::RefreshWindow, refresh_due);
-            let selection_due = selection_due && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
+            let selection_due =
+                selection_due && !sealed_owner && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
             // Capture the cutoff before yielding: arrivals during the
             // handoff must not join the pre-deadline backlog.
             if (rtc_eor_due
@@ -10385,14 +10436,21 @@ impl RibManager {
             let retry_due = marker_retry_armed && marker_retry_sleep.deadline() <= now;
             let marker_due =
                 retry_due || (marker_release_armed && marker_release_sleep.deadline() <= now);
-            let resync_due = resync_armed && resync_sleep.deadline() <= now;
+            // A resync can be due again after every turn, for as long as a peer
+            // has no credit. Everything below gets the turn after each tick,
+            // unless the input closed: its end must not pass a due retry.
+            let resync_due = (!std::mem::take(&mut served_resync) || self.rx.is_closed())
+                && resync_armed
+                && resync_sleep.deadline() <= now;
             // Even on a delayed wake, go through the existing expiry and
             // owner alternation below. A queued primary gets the first unit;
             // without input, offer one turn, not an entire registration.
             // On close, keep an already-due shared retry, but never start
             // another continuation ahead of the remaining input and EOF.
             if resync_due && matches!(self.owed_resume, OwedResume::Ready) && !self.rx.is_closed() {
-                if self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0) {
+                let no_input =
+                    self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0);
+                if no_input || !pages_owed.is_zero() {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
@@ -10406,9 +10464,14 @@ impl RibManager {
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
                 );
+                served_resync = true;
+                let started = std::time::Instant::now();
                 let tick = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.resync_dirty_peers(false)
                 });
+                if let Some(since) = &mut awaited_since {
+                    *since += started.elapsed();
+                }
                 self.owed_resume = OwedResume::Wait;
                 if self.resync_timer_pending() {
                     self.metrics
@@ -10507,6 +10570,22 @@ impl RibManager {
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);
+                continue;
+            }
+
+            // The pages that a reload waits for catch up before the jobs below,
+            // each of which admits ordinary input. The timers above had their
+            // turn, and get another after this budget.
+            if !pages_owed.is_zero() {
+                let started = std::time::Instant::now();
+                let budget = pages_owed.min(self.flush_poll_budget);
+                while self.held_for_denial_records().is_some() && started.elapsed() < budget {
+                    self.advance_denial_records();
+                    self.drain_readiness_queries(None);
+                    self.drain_queries(QUERY_BUDGET_PER_CHUNK);
+                    tokio::task::yield_now().await;
+                }
+                awaited_pages += started.elapsed();
                 continue;
             }
 

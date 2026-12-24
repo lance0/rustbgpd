@@ -82,6 +82,7 @@ fn authoritative(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChai
         replacements: batch_replacements(peers, policy),
         reply,
     });
+    run_held_reload(manager);
     assert_eq!(result.try_recv().unwrap(), Ok(vec![]));
 }
 
@@ -323,7 +324,7 @@ async fn check_denial_work(
         let work = |stage: &str| {
             after.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
         };
-        let (loc, destination, reverse) = crate::manager::distinct_reload_visits();
+        let reverse = crate::manager::distinct_reload_visits();
         let handoffs = policy_transition_outcome_total(&metrics, "fallback_handoff");
         let shared = work("clean_denial_identity_probes");
         let targets = work("clean_target_denial_probes");
@@ -332,7 +333,7 @@ async fn check_denial_work(
         let staged = work("group_staged_key");
         println!(
             "members={members} rows={rows} staged={staged} peak={peak:?} committed={committed} handoffs={handoffs} \
-             denial_set_reads={loc}+{destination} reverse={reverse} identity_checks={shared} \
+             reverse={reverse} identity_checks={shared} \
              history_checks={targets} old_rows_retired_paged={paged} in_turn={in_turn}"
         );
         for writer in &mut writers {
@@ -340,18 +341,11 @@ async fn check_denial_work(
         }
         // Two shared comparisons and one history lookup per old denial per member.
         let observed = (
-            committed,
-            (loc, destination, reverse),
-            shared,
-            targets,
-            paged,
-            in_turn,
-            staged,
-            peak,
+            committed, reverse, shared, targets, paged, in_turn, staged, peak,
         );
         let expected = (
             true,
-            (0, 0, 0),
+            0,
             2 * new_denials,
             members * old_denials,
             rows as usize - old_denials,
@@ -1165,4 +1159,63 @@ fn check_full_writer(old: &PolicyChain, new: &PolicyChain) {
     assert_eq!(before, records(&manager));
     assert_eq!(event, manager.next_route_event_id);
     drop(held);
+}
+
+/// A clean transition copies the source's denials from the clients' records.
+/// While the records of the previous reload are still written in pages, it is
+/// refused, and the authoritative reload that replaces it ends with the
+/// routes and records of a clean transition that came later.
+#[test]
+fn a_clean_transition_waits_for_the_denial_records() {
+    const ROWS: u32 = 64;
+    let (old, denying, next) = (
+        one_prefix_chain(OLD),
+        policy(OLD, 3, "export"),
+        policy(NEW, 3, "export"),
+    );
+    let run = |early: bool| {
+        crate::loc_rib::TEST_PAGE_ROWS.set(8);
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, 3, 0, None, None);
+        manager.advance_pending_initial_registration();
+        let tags = |index| if index % 2 == 1 { vec![DENY] } else { vec![] };
+        let rows = (0..ROWS).map(|index| tagged_route(index, tags(index)));
+        churn_fixture_source(&mut manager, rows.collect(), vec![]);
+        let mut wires = vec![BTreeMap::new(); peers.len()];
+        let mut read = |writers: &mut [mpsc::Receiver<OutboundRouteUpdate>]| {
+            for (writer, wire) in writers.iter_mut().zip(&mut wires) {
+                for (announced, withdrawn, _) in envelopes(writer) {
+                    wire.extend(announced);
+                    wire.retain(|key, _| !withdrawn.contains(key));
+                }
+            }
+        };
+        read(&mut writers);
+        authoritative(&mut manager, &peers, &denying);
+        assert!(manager.denial_record_pending(peers[2]));
+        while !early && manager.advance_denial_records() {}
+        prepare_table(&mut manager, peers[0], &next);
+        let outcome = transition(&mut manager, &peers, &next);
+        if early {
+            assert_eq!(outcome, Err(PacedFallbackCause::InventoryRejected));
+            authoritative(&mut manager, &peers, &next);
+        } else {
+            assert_eq!(outcome, Ok(()));
+        }
+        while manager.advance_denial_records() {}
+        read(&mut writers);
+        let records: Vec<_> = peers
+            .iter()
+            .map(|&peer| rejected_identities(&manager, peer))
+            .collect();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.len() == ROWS as usize / 2)
+        );
+        assert!(wires.iter().all(|wire| wire.len() == ROWS as usize / 2));
+        assert_eq!(wires[0][&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        (records, wires)
+    };
+    assert_eq!(run(true), run(false));
 }

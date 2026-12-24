@@ -1220,6 +1220,8 @@ impl RibManager {
         if policy.is_some() && !group.per_client_best {
             table.prepare_policy_first_group();
         }
+        // So does the commit need its denials by source and label.
+        table.counts_denials = true;
         // The clients that move will need the control index. Keep it with the
         // pages, so the turn that commits them has no table to walk.
         if group.has_rs_members() {
