@@ -12,6 +12,9 @@ mod end_of_rib;
 
 /// One row more than a table that is still re-selected in one turn.
 const LARGE: u32 = 1025;
+/// Enough routes that a joining client's first table goes out in pages.
+const DEFERRED_ROWS: u32 = 10_240;
+const _: () = assert!(DEFERRED_ROWS as usize >= crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES);
 const SOURCE_JOB: &str = "source_departure";
 
 /// What the checks read after each actor turn.
@@ -1124,7 +1127,7 @@ enum ReadLane {
 async fn only_a_read_among_the_updates_holds_them_for_the_whole_job() {
     let mut waited = Vec::new();
     for lane in [ReadLane::None, ReadLane::Own, ReadLane::Updates] {
-        for count in [4096, 16_384] {
+        for count in [4096, DEFERRED_ROWS] {
             let mut manager = new_manager();
             let (queries, query_rx) = mpsc::channel(8);
             manager.query_rx = query_rx;
