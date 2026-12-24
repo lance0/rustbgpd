@@ -119,4 +119,6 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 - Individual policy walks within one export. The RIB takes one dataset snapshot across the active `advertise_policy` predicates and the export chain before it evaluates any of them. `Datasets` models the shared read, not the number or order of predicates. Condition observation remains separate.
 - Memory ordering. `Datasets` makes every load and store atomic and visible at once; it checks the order of the steps, not the fences in the code.
 - A closing gate install that fails and is retried later. The code keeps both gates until the retry; the model closes them before the generation ends.
+- A dynamic member that gives way to a static neighbor added at its address. The code holds and pins it like a replaced session, and an undone reload leaves the router to connect again.
+- `retain_pre_policy`, which does not change what a session accepts or exports. A reload turns it off after its last step that can fail.
 - Time, and progress under a RIB that never replies.
