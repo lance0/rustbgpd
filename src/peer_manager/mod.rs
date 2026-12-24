@@ -269,10 +269,10 @@ const RIB_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Every later update the actor sends through the ordered path
 /// (`send_rib_update`, or a flush before a direct send) goes behind them. No
-/// session starts under a label one of them reaps until it is admitted, and
-/// inbound connections are refused meanwhile (see
-/// `refuse_inbound_behind_deferred_cleanup`). An interface-only bind that
-/// would wait for mailbox room (a cleanup queued under its interface's
+/// session starts under a label one of them reaps until it is admitted, nor
+/// any session while one of them has no label. Inbound connections are refused
+/// meanwhile (see `refuse_inbound_behind_deferred_cleanup`). An
+/// interface-only bind that would wait for mailbox room (a cleanup queued under its interface's
 /// label, or no room for its `RebindPeer`) is retried on the reconcile timer
 /// or, from an inbound connection, refused.
 ///
@@ -295,12 +295,13 @@ const RIB_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// after an eviction are refused; a retained neighbor's reconnect from its
 /// own AS resumes the identity it kept. Static adds wait for the cleanup
 /// under their label. The entries are then:
-/// - at most two per identity (its `PeerDeleted` and `ReleasePeer`) that
-///   existed when the mailbox filled or that an operator or reconcile change
-///   has created since;
-/// - at most four for an interface-only neighbor being removed: a retired
-///   endpoint's deletion, the removal's final deletion, its `ReleasePeer` and
-///   its End-of-RIB grace retirement;
+/// - at most three per identity (its `PeerDeleted`, its `ReleasePeer` and the
+///   removal of its outbound limit) that existed when the mailbox filled or
+///   that an operator or reconcile change has created since;
+/// - at most five for an interface-only neighbor being removed: a retired
+///   endpoint's deletion, the removal's final deletion, its `ReleasePeer`,
+///   its End-of-RIB grace retirement and the removal of its outbound limit;
+/// - one removal of an outbound limit per peer group deleted over the API;
 /// - one `ReleasePeer` per refused operator or reconcile add, or per
 ///   interface-only bind that fails to start;
 /// - one late `PeerDown` per crash replacement made while the mailbox is
@@ -406,11 +407,13 @@ impl DeferredRibUpdates {
         })
     }
 
-    /// Whether a queued update reaps `label`.
+    /// Whether a queued update must reach the RIB before a session starts
+    /// under `label`: it reaps that label, or it has none, so that nothing
+    /// tells which sessions depend on it.
     fn reaps(&self, label: &str) -> bool {
         self.queue
             .iter()
-            .any(|(reaps, _)| reaps.as_deref() == Some(label))
+            .any(|(reaps, _)| reaps.as_deref().is_none_or(|reaped| reaped == label))
     }
 }
 
@@ -2123,7 +2126,8 @@ impl PeerManager {
 
     /// Remove the outbound maximum of a neighbor or peer group that the API
     /// deleted. A reload and a config transaction install the whole table
-    /// instead. `label` keeps a neighbor added again at once behind this.
+    /// instead. `label` keeps a neighbor added again at once behind this; a
+    /// peer group has none, and every new session stays behind it.
     fn forget_outbound_prefix_limit(
         &mut self,
         label: Option<String>,

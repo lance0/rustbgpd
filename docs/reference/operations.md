@@ -3374,7 +3374,8 @@ for room in a full RIB mailbox: a connection that would create a new RIB
 identity, a new dynamic neighbor or a collision candidate beside one kept for
 graceful restart, is refused until it drains, and so is any connection under
 the deleted neighbor's own `peer` label, including an interface-only neighbor
-learned from an inbound connection; the neighbor reconnects on its own timer),
+learned from an inbound connection, and, after the delete of a peer group, any
+connection; the neighbor reconnects on its own timer),
 `bfd_unavailable` (a `[[dynamic_neighbors]]` range runs BFD but the new
 session's BFD session could not be registered without waiting on the BFD
 actor, because a BFD membership change was in progress or the range's socket

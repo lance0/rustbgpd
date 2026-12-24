@@ -157,6 +157,43 @@ async fn a_deleted_peer_group_added_again_has_no_outbound_limit() {
     assert_eq!(limits(&rib, NEIGHBOR, None, None).await, [1]);
 }
 
+/// With a full RIB mailbox the removal of a deleted peer group's maximum
+/// waits. No session starts before it: one could be of a new group with that
+/// name and take the old maximum.
+#[tokio::test]
+async fn a_session_does_not_start_before_the_removal_of_a_groups_limit() {
+    let (mut mgr, _rib) = started().await;
+    let (rib_tx, mut rib_rx) = mpsc::channel(1);
+    let peer = PeerId::UNASSIGNED;
+    rib_tx.try_send(RibUpdate::ReleasePeer { peer }).unwrap();
+    mgr.rib_tx = rib_tx;
+    let (reply, outcome) = oneshot::channel();
+    let mutation = OwnedCatalogMutation::DeletePeerGroup {
+        name: "edge".into(),
+    };
+    let command = PeerManagerCommand::OwnedCatalogMutation { mutation, reply };
+    let _ = Box::pin(mgr.dispatch_command(command)).await;
+    let outcome = outcome.await.unwrap();
+    assert!(
+        matches!(outcome, OwnedCatalogMutationOutcome::Success),
+        "{outcome:?}"
+    );
+
+    assert!(mgr.refuse_inbound_behind_deferred_cleanup(&key(NEIGHBOR), false));
+    {
+        let mut add = Box::pin(mgr.add_peer(make_config(MEMBER, 65004), false));
+        assert!(futures::poll!(&mut add).is_pending(), "the add waits");
+        let filler = rib_rx.recv().await;
+        assert!(matches!(filler, Some(RibUpdate::ReleasePeer { .. })));
+        add.await.unwrap();
+    }
+    assert!(matches!(
+        rib_rx.try_recv(),
+        Ok(RibUpdate::ForgetOutboundPrefixLimit { .. })
+    ));
+    assert!(!mgr.refuse_inbound_behind_deferred_cleanup(&key(NEIGHBOR), false));
+}
+
 /// A replacement deletes the neighbor and adds it again, and its
 /// configuration still has the maximum.
 #[tokio::test]
