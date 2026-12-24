@@ -4763,6 +4763,37 @@ async fn a_full_change_the_session_cannot_answer_stands_for_no_table() {
     assert_eq!(f.retained(TWO), Some(true));
 }
 
+/// One UPDATE of a replay takes the rejects over their bound and accepts a path
+/// that is over the path limit. The path counts when the peer sends it again.
+#[tokio::test]
+async fn a_path_that_overflows_with_its_own_update_counts_once_it_is_sent() {
+    let refused = [1, 0, 0, 0];
+    let of = |key, origin| sent_message(key, Sent { med: 1, origin }, true);
+    let mut f = shutdown_at_one_path(false).await;
+    let store = f.session.validation_retention.as_mut().unwrap();
+    store.set_reject_limit(1);
+    f.validation.send_replace(vrps(vec![vrp(ONE, HOLDER)]));
+    f.session.process_update(of((v4(ONE), 9), HOLDER)).await;
+    for route in [refused, ONE] {
+        f.session.process_update(of((v4(route), 1), 65010)).await;
+    }
+    assert_eq!(f.retained_path(ONE, 1), Some(false), "Invalid");
+    let mut table = covering(&[refused, ONE]);
+    table.push(vrp(ONE, 65010));
+    f.validation.send_replace(vrps(table));
+    f.session.revalidate_import(&ValidationDelta::Rpki(None));
+    let attempts = |f: &Fixture| add_path_receive_attempts(&f.session, "ipv4_unicast", "shutdown");
+    assert!(attempts(&f) < 0.5);
+    f.drain().await;
+    f.survives(1, "the peer is asked for the path");
+    assert_eq!(coverage(&f.session, Afi::Ipv4), Coverage::Overflowed);
+    assert_eq!(f.next_refresh_request().await, Some(Afi::Ipv4));
+    let before = attempts(&f);
+    f.session.process_update(of((v4(ONE), 1), 65010)).await;
+    assert_eq!(f.session.fsm.state(), SessionState::Idle, "over the limit");
+    assert_eq!((before, attempts(&f)), (0.0, 1.0));
+}
+
 /// A second table comes while the kept routes are evaluated with the first, and
 /// refuses some that went through already. The session may not hear of it. Each
 /// turn takes one page.
