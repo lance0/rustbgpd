@@ -89,22 +89,28 @@ fn a_send_all_vpn_walk_sizes_its_indexes_to_what_it_accepts() {
 }
 
 /// Add-Path send-all, every row accepted, the first 64 keys with two
-/// paths and the rest with one: the route index is sized for one path a
-/// key, not the most an early key had, and the steps grow it past that.
+/// paths and the rest with one, released together from a hold (one quiet
+/// starting log): the route index is sized for one path a key, not the
+/// most an early key had, and the steps grow it past that.
 #[test]
 fn a_send_all_vpn_walk_with_uneven_paths_sizes_routes_by_the_average() {
     const ROWS: u32 = 20_000;
     const DOUBLE: u32 = 64;
-    let mut manager = manager(4 * CHUNK_ROWS);
+    let mut manager = deferral_manager(4 * CHUNK_ROWS, &[P4]);
     sources_up(&mut manager);
-    let mut receivers = vec![owing_receiver(&mut manager, &[P4], u32::MAX, None)];
-    let peer = receivers[0].peer;
     let first = (0..DOUBLE).map(|i| med_row(SOURCE, P4, i, 0)).collect();
     send(&mut manager, SOURCE, first, vec![]);
     let second = (0..DOUBLE).map(|i| med_row(SECOND, P4, i, 0)).collect();
     send(&mut manager, SECOND, second, vec![]);
     let rest = (DOUBLE..ROWS).map(|i| med_row(SOURCE, P4, i, 0)).collect();
     send(&mut manager, SOURCE, rest, vec![]);
+    let waiter = hold(&mut manager, &[P4]);
+    let joiner = Receiver::up(&mut manager, receiver(0), 4096, &[P4], u32::MAX);
+    let mut receivers = vec![joiner, waiter];
+    let peer = receivers[0].peer;
+    release(&mut manager, P4);
+    // The release logs a HashSet: put the keys with two paths first.
+    manager.owed_vpn_rows[0].sort_starting_log();
     drain(&mut manager, &mut receivers);
     assert_eq!(
         receivers[0].wire.table.len(),
@@ -112,6 +118,8 @@ fn a_send_all_vpn_walk_with_uneven_paths_sizes_routes_by_the_average() {
         "every path sent"
     );
     assert_indexes_fitted(&manager, peer, "send-all, uneven paths");
+    let estimates = manager.adj_ribs_out[&peer].walk_presizes;
+    assert_eq!(estimates, 1, "one estimate");
 }
 
 /// Two VPN AFIs in one pair of indexes: `VPNv4` 2,000 rows all accepted,

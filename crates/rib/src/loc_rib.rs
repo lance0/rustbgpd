@@ -532,6 +532,67 @@ impl LocRib {
         }
     }
 
+    pub(crate) fn copy_flowspec_staleness(&mut self, route: &FlowSpecRoute) {
+        if let Some(best) = self.flowspec_routes.get_mut(&route.selection_key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_vpn_staleness(&mut self, route: &VpnRibRoute) {
+        if let Some((best, _)) = self.vpn_routes.get_mut(&route.nlri.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_labeled_staleness(&mut self, route: &LabeledRibRoute) {
+        if let Some(best) = self.labeled_routes.get_mut(&route.nlri.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_bgpls_staleness(&mut self, route: &BgpLsRibRoute) {
+        if let Some(best) = self.bgpls_routes.get_mut(&route.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    pub(crate) fn copy_rtc_staleness(&mut self, route: &RtcRibRoute) {
+        if let Some(best) = self.rtc_routes.get_mut(&route.key())
+            && best.peer == route.peer
+            && best.path_id == route.path_id
+        {
+            best.is_stale = route.is_stale;
+        }
+    }
+
+    /// EVPN event history needs both versions of a changed winner.
+    pub(crate) fn set_evpn_gr(
+        &mut self,
+        key: &EvpnRouteKey,
+        peer: PeerId,
+        stale: bool,
+    ) -> Option<EvpnRibRoute> {
+        let best = self.evpn_routes.get_mut(key)?;
+        if best.peer != peer || best.is_stale == stale || best.is_llgr_stale {
+            return None;
+        }
+        let previous = best.clone();
+        best.is_stale = stale;
+        Some(previous)
+    }
+
     pub(crate) fn start_registration_scan(&mut self) {
         let scans = self.registration_scans.get_or_insert_with(Box::default);
         assert!(scans.build.is_none(), "one group build at a time");
