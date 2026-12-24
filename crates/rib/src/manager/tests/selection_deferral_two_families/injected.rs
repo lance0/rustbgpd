@@ -5,8 +5,10 @@ use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
+use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
 use super::*;
 use crate::manager::slice_timing::checkpoint_count;
+use rustbgpd_telemetry::reason_labels::OutboundCommitRefusal;
 
 const ROWS: u32 = 5_000;
 
@@ -253,6 +255,11 @@ enum Inside {
     Refresh,
     /// The clients lose their export policy, one half with each command.
     PolicyMove,
+    /// The same while their pages run.
+    PolicyMoveEarly,
+    /// The dataset that the policy reads changes, after the pages or in them.
+    Dataset,
+    DatasetEarly,
     /// The waiter sends every early prefix too, as a better route.
     Replaced,
     /// The release of the held family begins while the pages run.
@@ -271,6 +278,9 @@ async fn routes_from_before_the_hold_wait_for_the_release() {
         Inside::WithdrawnLate,
         Inside::Refresh,
         Inside::PolicyMove,
+        Inside::PolicyMoveEarly,
+        Inside::Dataset,
+        Inside::DatasetEarly,
         Inside::Replaced,
         Inside::ReleasedEarly,
     ];
@@ -288,8 +298,12 @@ async fn routes_from_before_the_hold_wait_for_the_release() {
 )]
 async fn early_routes_wait(change: Inside, neighbor: bool, early_client: bool) {
     let context = format!("{change:?}, neighbor {neighbor}, early client {early_client}");
-    let policy = matches!(change, Inside::PolicyMove)
-        .then(|| crate::manager::tests::update_groups::community_chain(0x0002_0001));
+    let evaluates_again = matches!(
+        change,
+        Inside::PolicyMove | Inside::PolicyMoveEarly | Inside::Dataset | Inside::DatasetEarly
+    );
+    let policy =
+        evaluates_again.then(|| crate::manager::tests::update_groups::community_chain(0x0002_0001));
     let client = |n: u8| {
         let (mut up, rx) = client_up(Ipv4Addr::new(192, 0, 2, n), &[V4, V6]);
         let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
@@ -349,8 +363,15 @@ async fn early_routes_wait(change: Inside, neighbor: bool, early_client: bool) {
     let (up, second) = client(21);
     manager.handle_update(up);
     let actor = tokio::spawn(manager.run_actor());
-    if matches!(change, Inside::ReleasedEarly) {
-        tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap();
+    match change {
+        Inside::ReleasedEarly => tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap(),
+        Inside::PolicyMoveEarly => {
+            for (n, paced) in [(20, false), (21, true)] {
+                drop_policy(&tx, n, paced).await;
+            }
+        }
+        Inside::DatasetEarly => change_dataset(&tx).await,
+        _ => {}
     }
     let mut readers = vec![(first, Seen::default()), (second, Seen::default())];
     let mut held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
@@ -375,6 +396,7 @@ async fn early_routes_wait(change: Inside, neighbor: bool, early_client: bool) {
                         drop_policy(&tx, n, paced).await;
                     }
                 }
+                Inside::Dataset => change_dataset(&tx).await,
                 Inside::Replaced => {
                     let mut rows = neighbor_rows(rows);
                     for row in &mut rows {
@@ -421,7 +443,7 @@ async fn early_routes_wait(change: Inside, neighbor: bool, early_client: bool) {
             assert_eq!(v4, usize::try_from(ROWS).unwrap(), "{context}");
             // A refresh in the hold resends in one turn, with or without pages.
             assert!(
-                seen.largest <= 1_024 || matches!(change, Inside::Refresh | Inside::PolicyMove),
+                seen.largest <= 1_024 || evaluates_again || matches!(change, Inside::Refresh),
                 "{context}: {} rows",
                 seen.largest
             );
@@ -431,10 +453,7 @@ async fn early_routes_wait(change: Inside, neighbor: bool, early_client: bool) {
             }
             // A refresh and a new policy send routes again, and so do pages
             // that run when the release changes their keys.
-            if !matches!(
-                change,
-                Inside::Refresh | Inside::PolicyMove | Inside::ReleasedEarly
-            ) {
+            if !(evaluates_again || matches!(change, Inside::Refresh | Inside::ReleasedEarly)) {
                 let again: Vec<_> = seen.sent.iter().filter(|(_, sent)| **sent > 1).collect();
                 assert!(again.is_empty(), "{context}: {again:?}");
             }
@@ -638,6 +657,20 @@ async fn a_denied_route_from_before_the_hold_is_not_counted_at_the_join() {
     assert!(!manager.policy_filtered_routes.contains_key(&peer));
 }
 
+/// The answers of the clients' policy can be different for every route.
+async fn change_dataset(tx: &mpsc::Sender<RibUpdate>) {
+    let (reply, response) = oneshot::channel();
+    let peers = [20, 21].map(|n| peer_v4(Ipv4Addr::new(192, 0, 2, n)));
+    tx.send(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: peers.to_vec(),
+        swaps: None,
+        reply,
+    })
+    .await
+    .unwrap();
+    response.await.unwrap().unwrap();
+}
+
 async fn drop_policy(tx: &mpsc::Sender<RibUpdate>, n: u8, paced: bool) {
     let replacements = vec![crate::update::PeerExportPolicyReplacement {
         peer: peer_v4(Ipv4Addr::new(192, 0, 2, n)),
@@ -774,18 +807,366 @@ async fn most_work_in_one_turn(clients: u8, early: u16) -> [(usize, usize); 2] {
 }
 
 /// On a busy machine a turn ends earlier and does less, so the limits are fixed
-/// numbers. The most is 30,120 for the joins and 247,158 for the release, with
-/// any of these numbers of clients.
+/// numbers. The most is 247,158 for the release and 30,120 for the joins with up
+/// to 3,000 early routes.
 #[tokio::test(start_paused = true)]
 async fn clients_joining_beside_a_held_family_add_no_work_to_a_turn() {
-    for early in [0, 3_000] {
-        for clients in [8, 32, 64] {
+    // With 30,000, most pages only skip routes that wait.
+    for (early, clients) in [(0, &[8, 32, 64][..]), (3_000, &[8, 32, 64]), (30_000, &[4])] {
+        for &clients in clients {
             let [joins, release] = most_work_in_one_turn(clients, early).await;
             let context = format!("{clients} clients, {early}: {joins:?}, {release:?}");
             eprintln!("{context}");
-            assert!(joins.0 <= 32_768 && joins.1 <= 1_024, "{context}");
+            // This build also reads the table once for each join, to check the
+            // counts.
+            let work = (usize::try_from(ROWS).unwrap() + usize::from(early) + 1_024).max(32_768);
+            assert!(joins.0 <= work && joins.1 <= 1_024, "{context}");
             // One step of a release serves up to 16 clients.
             assert!(release.0 <= 262_144 && release.1 <= 16 * 1_024, "{context}");
+        }
+    }
+}
+
+/// The first client's table is built in pages, without the held family's routes
+/// from before the hold. The release can come at any point of the build, and
+/// those routes do not change then. The client still gets each one once.
+#[tokio::test(start_paused = true)]
+async fn a_release_during_the_first_build_sends_the_early_routes() {
+    let mut during = 0;
+    for polls in 0..20 {
+        let (tx, rx) = mpsc::channel(64);
+        let mut manager = live_beside_injected(rx, neighbor_first(2_500), 2_500);
+        manager.first_group_build_min_routes = 1;
+        let (up, mut rx) = client_up(CLIENT, &[V4, V6]);
+        manager.handle_update(up);
+        assert!(manager.first_group_build.is_some());
+        for _ in 0..polls {
+            if manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            }
+        }
+        during += usize::from(manager.first_group_build.is_some());
+        manager.handle_update(end_of_rib(V6_WAITER, V6));
+        let metrics = manager.metrics.clone();
+        let actor = tokio::spawn(manager.run_actor());
+        let mut seen = Seen::default();
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            seen.read(&mut rx);
+        }
+        let context = format!("release after {polls} build turns");
+        let mut held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
+        held.extend(
+            neighbor_rows(2_500)
+                .iter()
+                .map(|row| (row.prefix, row.peer)),
+        );
+        assert_eq!(seen.ipv6().len(), held.len(), "{context}");
+        assert_eq!(seen.ipv6(), held, "{context}");
+        assert_eq!(
+            seen.rows.len() - held.len(),
+            usize::try_from(ROWS).unwrap(),
+            "{context}"
+        );
+        assert_eq!(seen.markers, [V4, V6], "{context}");
+        assert!(seen.largest <= 1_024, "{context}: {} rows", seen.largest);
+        assert!(seen.sent.values().all(|sent| *sent == 1), "{context}");
+        // A release takes over the pages of a client that still has some.
+        assert_paced_fallbacks_where(&metrics, |job| job != "initial_replay", &[]);
+        drop(tx);
+        actor.await.unwrap();
+    }
+    assert!((2..20).contains(&during), "{during}");
+}
+
+/// What the client that joins beside the second hold negotiated.
+#[derive(Clone, Copy, Debug)]
+enum Joiner {
+    Plain,
+    /// `FlowSpec` for both families too, without a rule.
+    FlowSpec,
+    PerClientBest,
+    AddPath,
+    /// A route filter for the held family, which the client does not send.
+    Filter,
+    /// Room for exactly the rows of each family.
+    Limited,
+}
+
+/// Both families wait and have neighbor routes from before their waits. One is
+/// released, a client joins, and then the other one is released, with its
+/// marker in the middle of the client's pages or behind them. A client that
+/// joined earlier, in both holds, is there too. In the second hold, one early
+/// route goes and one changes. Every client ends with every route, gets each
+/// one once, and gets one marker for each family.
+#[tokio::test(start_paused = true)]
+async fn the_second_familys_release_sends_each_early_route_once() {
+    for first in [V4, V6] {
+        for joiner in [
+            Joiner::Plain,
+            Joiner::FlowSpec,
+            Joiner::PerClientBest,
+            Joiner::AddPath,
+            Joiner::Filter,
+            Joiner::Limited,
+        ] {
+            for during in [false, true] {
+                release_in_turn(first, joiner, during).await;
+            }
+        }
+    }
+}
+
+/// Early routes of both families: 40 of each.
+fn early_of_both() -> [Vec<Route>; 2] {
+    let v4 = (0..40).map(|n| {
+        let mut route = make_indexed_route(0x0010_0000 + n, NEIGHBOR);
+        set_peer(&mut route, peer_v4(NEIGHBOR));
+        route
+    });
+    [v4.collect(), neighbor_rows(40)]
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history keeps both releases and their checks in order"
+)]
+async fn release_in_turn(first: (Afi, Safi), joiner: Joiner, during: bool) {
+    const TABLE: u16 = 2_500;
+    let context = format!("{first:?} first, {joiner:?}, during {during}");
+    let second = if first == V4 { V6 } else { V4 };
+    let waiter = |family| if family == V4 { SOURCE } else { V6_WAITER };
+    let (tx, rx) = mpsc::channel(64);
+    let waiters = [V4, V6].map(|family| SelectionDeferralWaiterConfig {
+        peer: peer_v4(waiter(family)).into(),
+        families: vec![family],
+    });
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(2),
+            waiters: waiters.to_vec(),
+        });
+    manager.initial_member_replays.min_routes = Some(1);
+    for update in receive_only_waiter(peer_v4(NEIGHBOR), 1, &[V4, V6]) {
+        manager.handle_update(update);
+    }
+    let early = early_of_both();
+    manager.handle_update(update(NEIGHBOR, early.concat()));
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.loc_rib.len(), 80, "{context}");
+    for family in [V4, V6] {
+        for update in receive_only_waiter(peer_v4(waiter(family)), 1, &[family]) {
+            manager.handle_update(update);
+        }
+        assert!(manager.selection_deferred(family), "{context}");
+    }
+    let (up, both) = client_up(EARLY_CLIENT, &[V4, V6]);
+    manager.handle_update(up);
+    let tables = [v4_rows(TABLE.into()), v6_rows(TABLE)];
+    for (family, rows) in [V4, V6].into_iter().zip(&tables) {
+        manager.handle_update(update(waiter(family), rows.clone()));
+        drain_route_chunks(&mut manager);
+    }
+    manager.handle_update(end_of_rib(waiter(first), first));
+    drain_unicast_release(&mut manager);
+    assert!(!manager.selection_convergence_held(first) && manager.selection_deferred(second));
+
+    let peer = peer_v4(CLIENT);
+    let (mut up, joined) = client_up(CLIENT, &[V4, V6]);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        per_client_best,
+        add_path_send_families,
+        negotiated_orf_recv,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    match joiner {
+        Joiner::Plain => {}
+        Joiner::FlowSpec => {
+            sendable_families.extend([(Afi::Ipv4, Safi::FlowSpec), (Afi::Ipv6, Safi::FlowSpec)]);
+        }
+        Joiner::PerClientBest => *per_client_best = true,
+        Joiner::AddPath => *add_path_send_families = vec![(V4, 2), (V6, 2)],
+        Joiner::Filter => *negotiated_orf_recv = vec![second],
+        Joiner::Limited => {
+            // One early route of the second family goes before its release.
+            let rows = |family| Some(u32::from(TABLE) + 40 - u32::from(family == second));
+            let limits = limit_config(&[(peer, rows(V4), rows(V6))], &[]);
+            prepare(&mut manager, 1, limits).unwrap();
+            apply(&mut manager, 1, true).unwrap();
+        }
+    }
+    manager.handle_update(up);
+    let paged = manager.is_initial_member_replay(peer);
+    let one_turn = matches!(joiner, Joiner::AddPath | Joiner::Filter | Joiner::Limited);
+    assert_ne!(paged, one_turn, "{context}");
+    let metrics = manager.metrics.clone();
+
+    // The first early route of the second family goes, the next one changes.
+    let index = usize::from(second == V6);
+    let gone = early[index][0].prefix;
+    let mut changed = early[index][1].clone();
+    let mut attributes = changed.attributes.to_vec();
+    attributes.push(PathAttribute::Med(7));
+    changed.attributes = AttrSet::new(attributes);
+    let mut change = update(NEIGHBOR, vec![changed]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut change {
+        withdrawn.push((gone, 0));
+    }
+    manager.handle_update(change);
+    if during {
+        manager.handle_update(end_of_rib(waiter(second), second));
+    }
+    let actor = tokio::spawn(manager.run_actor());
+    let mut readers = [(both, Seen::default()), (joined, Seen::default())];
+    for released in [false, true] {
+        if released && !during {
+            tx.send(end_of_rib(waiter(second), second)).await.unwrap();
+        }
+        if released && matches!(joiner, Joiner::Filter) {
+            // The first refresh ends the wait for the client's filter.
+            tx.send(RibUpdate::RouteRefreshRequest {
+                queued: Arc::default(),
+                peer,
+                session_id: 1,
+                afi: second.0,
+                safi: second.1,
+            })
+            .await
+            .unwrap();
+        }
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            for (rx, seen) in &mut readers {
+                seen.read(rx);
+            }
+        }
+        for (n, (_, seen)) in readers.iter().enumerate() {
+            let context = format!("{context}, released {released}, client {n}");
+            let mut expected: BTreeMap<_, _> = BTreeMap::new();
+            for at in 0..2 {
+                let filtered = matches!(joiner, Joiner::Filter) && n == 1 && at == index;
+                if (at != index) || released || (during && !filtered) {
+                    let rows = tables[at].iter().chain(&early[at]);
+                    expected.extend(rows.map(|row| (row.prefix, row.peer)));
+                }
+            }
+            expected.remove(&gone);
+            assert_eq!(seen.rows.len(), expected.len(), "{context}");
+            assert_eq!(seen.rows, expected, "{context}");
+            let again: Vec<_> = seen.sent.iter().filter(|(_, sent)| **sent > 1).collect();
+            assert!(again.is_empty(), "{context}: {} again", again.len());
+            assert!(!seen.sent.contains_key(&gone), "{context}");
+            let mut markers = seen.markers.clone();
+            markers.retain(|family| family.1 == Safi::Unicast);
+            if released {
+                let mut order = [first, second];
+                if during {
+                    // The end of the client's pages can owe both.
+                    markers.sort_by_key(|family| *family == V6);
+                    order = [V4, V6];
+                }
+                assert_eq!(markers, order, "{context}");
+                let flowspec = 2 * usize::from(matches!(joiner, Joiner::FlowSpec) && n == 1);
+                assert_eq!(seen.markers.len(), 2 + flowspec, "{context}");
+            }
+        }
+    }
+    // The others join in one turn, and a release takes over a client's pages.
+    let expected = |job: &str| (during || !paged) && job == "initial_replay";
+    assert_paced_fallbacks_where(&metrics, |job| !expected(job), &[]);
+    drop(tx);
+    actor.await.unwrap();
+}
+
+/// The held family's routes go out for a time, because its second session went
+/// away, and then a third session makes them wait again. Two clients have
+/// pages through all of it, and one of them is behind. The hold refuses none
+/// of their pages, and both end with every route.
+#[tokio::test(start_paused = true)]
+async fn a_hold_that_begins_again_refuses_no_page() {
+    for pages in [0, 3] {
+        for turns in [0, 1, 2, 3, 5, 8, 13, 21, 34] {
+            let context = format!("{pages} pages, {turns} turns");
+            let (tx, rx) = mpsc::channel(64);
+            let mut before = neighbor_first(2_500);
+            let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+            before.push(up);
+            let mut manager = live_beside_injected(rx, before, 2_500);
+            let mut readers = Vec::new();
+            for (n, room) in [(20, 64), (21, 2)] {
+                let (mut up, _) = client_up(Ipv4Addr::new(192, 0, 2, n), &[V4, V6]);
+                let RibUpdate::PeerUp { outbound_tx, .. } = &mut up else {
+                    unreachable!()
+                };
+                let rx;
+                (*outbound_tx, rx) = mpsc::channel(room);
+                manager.handle_update(up);
+                readers.push((rx, Seen::default()));
+            }
+            for _ in 0..pages {
+                manager.service_initial_member_replay();
+            }
+            for update in v6_collision() {
+                manager.handle_update(update);
+            }
+            assert!(!manager.selection_deferred(V6) && manager.selection_convergence_held(V6));
+            for _ in 0..turns {
+                manager.advance_unicast_release();
+                manager.wake_initial_member_replay();
+                manager.service_initial_member_replay();
+            }
+            for update in receive_only_waiter(peer_v4(V6_WAITER), 3, &[V6]) {
+                manager.handle_update(update);
+            }
+            assert!(manager.selection_deferred(V6), "{context}");
+            let metrics = manager.metrics.clone();
+            let actor = tokio::spawn(manager.run_actor());
+            for released in [false, true] {
+                if released {
+                    let mut rows = update(V6_WAITER, v6_rows(300));
+                    let mut marker = end_of_rib(V6_WAITER, V6);
+                    if let RibUpdate::RoutesReceived { session_id, .. } = &mut rows {
+                        *session_id = 3;
+                    }
+                    if let RibUpdate::EndOfRib { session_id, .. } = &mut marker {
+                        *session_id = 3;
+                    }
+                    tx.send(rows).await.unwrap();
+                    tx.send(marker).await.unwrap();
+                }
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    for (rx, seen) in &mut readers {
+                        seen.read(rx);
+                    }
+                }
+            }
+            let mut held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
+            for row in neighbor_rows(2_500).iter().chain(&v6_rows(300)) {
+                held.entry(row.prefix).or_insert(row.peer);
+            }
+            held.insert(blackhole(0).prefix, crate::PeerId::LOCAL);
+            for (n, (_, seen)) in readers.iter().enumerate() {
+                let context = format!("{context}, client {n}");
+                assert_eq!(seen.ipv6().len(), held.len(), "{context}");
+                let v4 = seen.rows.len() - held.len();
+                assert_eq!(v4, usize::try_from(ROWS).unwrap(), "{context}");
+                assert_eq!(seen.markers, [V4, V6], "{context}");
+                // Each of the two releases can start a client's pages again.
+                assert!(seen.sent.values().all(|sent| *sent <= 3), "{context}");
+            }
+            let refused = crate::manager::tests::counter_metric_value(
+                &metrics,
+                "bgp_outbound_commit_refusals_total",
+                &[("reason", OutboundCommitRefusal::SelectionGate.as_str())],
+            );
+            assert!(refused.abs() < f64::EPSILON, "{context}: {refused} refused");
+            drop(tx);
+            actor.await.unwrap();
         }
     }
 }
