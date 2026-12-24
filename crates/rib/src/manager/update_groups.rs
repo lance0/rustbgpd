@@ -4421,6 +4421,7 @@ impl RibManager {
             } else {
                 self.capture_group_admitted_keys(peer);
             }
+            self.pending_group_admitted.retain_for_selection(peer);
             self.capture_frozen_group_locals(peer, &mut visits);
             let families = self.selection_receiver_held_families(peer);
             if let Some(session) = self.outbound_session_ids.get(&peer).copied()

@@ -599,6 +599,7 @@ struct Record {
     peer: PeerId,
     state: State,
     initial_replay: bool,
+    selection_hold: bool,
     keys: AdmittedKeys,
     snapshot: Option<SnapshotHandle>,
     words: Words,
@@ -2452,6 +2453,7 @@ impl AdmittedRecovery {
                 peer,
                 state,
                 initial_replay: false,
+                selection_hold: false,
                 keys: AdmittedKeys(Keys::new()),
                 snapshot: None,
                 words: Words::new(),
@@ -2841,6 +2843,14 @@ impl AdmittedRecovery {
     pub(in crate::manager) fn initial_replay_sparse_len(&self, peer: PeerId) -> Option<usize> {
         let record = &self.records[self.index(peer).ok()?];
         record.initial_replay.then_some(record.keys.0.len())
+    }
+
+    /// A client up before the hold can receive its whole table in release
+    /// pages. Its proof stays a normal capture, not a replay universe.
+    pub(super) fn retain_for_selection(&mut self, peer: PeerId) {
+        if let Ok(index) = self.index(peer) {
+            self.records[index].selection_hold = true;
+        }
     }
 
     fn grow_keys(
@@ -3415,11 +3425,40 @@ impl AdmittedRecovery {
             // re-sort per page would be quadratic over the join.
             if merge_tail && keys.capacity() - keys.len() >= keys.len() - old_len {
                 Self::merge_sorted_tail(keys, old_len, checkpoint);
+            } else if record.selection_hold
+                && keys.len() - old_len <= crate::outbound_credit::CHUNK_ROWS
+            {
+                Self::merge_release_page(keys, old_len, checkpoint);
             } else {
                 Self::sort_keys(keys, checkpoint);
             }
         }
         true
+    }
+
+    /// The inventory advances in prefix order but a page arrives unordered.
+    /// Sort just the new, unique keys. Usually they now follow the old run.
+    /// If a prior send overlaps the page, settle both runs from the back:
+    /// rotate each displaced old segment once past the remaining page.
+    /// Only the bounded page can move more than once. No spare slots.
+    fn merge_release_page(keys: &mut [Key], mut run: usize, checkpoint: &mut impl FnMut(bool)) {
+        checkpoint(true);
+        keys[run..].sort_unstable_by(|left, right| {
+            checkpoint(false);
+            left.cmp(right)
+        });
+        let mut end = keys.len();
+        while run > 0 && run < end && keys[run - 1] > keys[run] {
+            checkpoint(false);
+            end = run + keys[run..end].partition_point(|key| *key < keys[run - 1]);
+            let at = keys[..run].partition_point(|key| *key < keys[end - 1]);
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("proof_keys_shifted_by_announce", run - at);
+            keys[at..end].rotate_left(run - at);
+            end -= run - at;
+            run = at;
+        }
+        checkpoint(true);
     }
 
     /// Remove the sorted, unique `withdrawals` from sorted `keys`. Each one
@@ -4914,6 +4953,36 @@ mod tests {
         assert!(ledger.contains_key(&peer(1)));
         assert!(ledger.contains_key(&peer(2)));
         assert_eq!(ledger.bytes(), before);
+    }
+
+    #[test]
+    fn interleaved_held_page_fits_the_exact_union_reservation() {
+        let who = peer(1);
+        let mut ledger = AdmittedRecovery::new();
+        capture(&mut ledger, who, &[key(2), key(4), key(5), key(7)]);
+        ledger.retain_for_selection(who);
+        let page = [key(8), key(3), key(6), key(1)];
+        let needed = ledger.bytes() + size_of::<Keys>() + 8 * size_of::<Key>();
+        ledger.set_test_daemon_limit(needed - 1);
+        let mut refused = ledger.clone();
+        let error = refused.reserve_admitted(who, page.into_iter()).unwrap_err();
+        assert_eq!(error.cause, FailureCause::DaemonLimit);
+        assert_eq!(error.attempted_daemon_bytes, needed);
+        assert_retained_credit(&refused);
+
+        ledger.set_test_daemon_limit(needed);
+        ledger
+            .apply_admitted(who, page.into_iter(), [].into_iter())
+            .unwrap();
+        assert_eq!(ledger.peak_bytes(), needed);
+        assert!(
+            ledger
+                .get(&who)
+                .unwrap()
+                .iter()
+                .eq((1..=8).map(|n| key(n).into()))
+        );
+        assert_retained_credit(&ledger);
     }
 
     #[test]
