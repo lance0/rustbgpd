@@ -1,6 +1,6 @@
 ### Fixed
 
 - After a planned restart, clients that connect before the first awaited
-  neighbor, or while the held routes are being sent, can receive large
-  routing tables sooner. The RIB no longer sorts all previously sent
-  routes again for each page of the table.
+  neighbor, or while routes held for the restart are being sent, can receive
+  large tables sooner. rustbgpd no longer sorts all routes it already sent
+  again for each batch of the table.

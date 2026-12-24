@@ -424,15 +424,6 @@ resolved.
   restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
   their family.
 
-- **Clients that connect early after a planned restart can wait minutes for a
-  full table.** In v0.90.0 and v0.89.1, this affects clients that connect
-  before the first neighbor that rustbgpd waits for is back. They get their
-  routes when the wait ends, and the time grows faster than the table: with 70
-  clients on one shared policy it took about 30 s at 100,000 routes and 6 to 8
-  minutes at 400,000. Clients that connect after that neighbor got 400,000
-  routes in about 24 s. The tables are right in the end and `rbgp health` stays
-  fast, so do not restart the daemon.
-
 - **A joining client can get no End-of-RIB while many routes keep changing.**
   In v0.90.0, the client has its routes, but End-of-RIB is held back until the
   changes slow down. In one test on a busy machine, 24 clients that joined
@@ -441,24 +432,27 @@ resolved.
   A client that waits for End-of-RIB, for example after its own restart, waits
   for its timer instead.
 
-- **After a planned restart, a neighbor can drop received FlowSpec rules for a
-  short time with `[flowspec] validation = "rfc9117"`.** In v0.90.0 and
-  v0.89.1, FlowSpec End-of-RIB does not wait for the unicast routes that make a
-  received rule valid. A Graceful Restart helper then removes the rules it had
-  kept, and filters nothing for them until the unicast routes are back and
-  rustbgpd announces the rules again. Rules added through the API and
-  `validation = "off"` are not affected. Have a controller add the rules you
-  cannot do without through the API right after the start.
-
 ## Resolved
 
-- **After a policy reload, a route-server client's advertised count could be
-  too high (affected: v0.90.0).** This concerns clients with
+- **Clients that connected early after a planned restart could wait minutes for
+  a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affected
+  clients that connect before the first neighbor that rustbgpd waits for is
+  back. They got their routes when the wait ended. With 70 clients on one
+  shared policy it took about 30 s at 100,000 routes and 6 to 8 minutes at
+  400,000. Clients that connect after that neighbor got 400,000 routes in
+  about 24 s. rustbgpd now merges each batch of routes it sends into the list
+  of routes it already sent, instead of sorting the whole list again for each
+  batch. In the same test, 70 clients on one shared policy with 400,000 routes
+  received their routes in about 18 s median. The tables were right in the end
+  and `rbgp health` stayed fast, so do not restart the daemon.
+
+- **After a policy reload, a route-server client's `prefixes_sent` count could
+  be too high (affected: v0.90.0).** This concerns clients with
   `per_client_best` that use control communities. A reload can move some
   clients of a group first and the others a moment later. If another client
   tagged a route to withhold it between the two moves, a client that moved
-  later could be counted as having that route. For this, its own route had to
-  be the best one for the prefix. The count was one too high for each such
+  later could be counted as having sent that route. For this, its own route had
+  to be the best one for the prefix. The count was one too high for each such
   prefix until that prefix changed again. The routes sent were right.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
