@@ -31,8 +31,8 @@
 #      the live RIB (both families): counts + per-term hits +
 #      before/after diffs.
 #   6. `rbgp policy stats` — live per-term hit counters, export AND
-#      import (--direction, #761), plus import explain traces naming
-#      the deciding source term and export explain preserving the
+#      import (--direction), plus import explain traces naming the
+#      deciding source term and export explain preserving the
 #      chain-default Permit attribution with exact modifications.
 #   7. .rpol edit under traffic (m34 pattern): flip src-default's LP
 #      100 -> 150, SIGHUP; no session flap, Route Refresh fired at
@@ -42,6 +42,7 @@
 #   8. No dataplane writes (v4 or v6).
 #
 # Prerequisites:
+#   - docker build --target dev -t rustbgpd:dev .
 #   - containerlab deployed: containerlab deploy -t tests/interop/m80-rpol-policy-parity-frr.clab.yml
 #   - grpcurl + jq installed on the host
 
