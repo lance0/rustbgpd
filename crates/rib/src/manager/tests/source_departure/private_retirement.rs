@@ -1040,7 +1040,7 @@ async fn overdue_work_waits_for_the_job(
             PENDING.get()(manager),
         ));
     });
-    let mut actor = Box::pin(timed_actor(manager));
+    let mut actor = std::pin::pin!(timed_actor(manager));
     let (mut advanced, mut seams) = (false, 0);
     for _ in 0..128 {
         assert!(

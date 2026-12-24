@@ -66,7 +66,7 @@ async fn fast_pages_do_not_restart_the_parked_writer_rotation() {
     fill(&fleet.manager, a);
     fill(&fleet.manager, b);
     let tx = mailbox(&mut fleet.manager);
-    let mut actor = Box::pin(fleet.manager.run_actor());
+    let mut actor = std::pin::pin!(fleet.manager.run_actor());
     tx.try_send(eor(FIRST, 83, FAMILY)).unwrap();
     let [healthy, _, drained] = &mut clients;
     for _ in 0..POLLS {

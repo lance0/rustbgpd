@@ -16,7 +16,7 @@ async fn ordinary_command_turn_admits_a_follower_chunk_before_returning() {
         "drain the dummy so the writer is ready"
     );
     let (reply, mut state) = oneshot::channel();
-    let mut turn = Box::pin(member.handle_ready_command(PeerCommand::QueryState { reply }));
+    let mut turn = std::pin::pin!(member.handle_ready_command(PeerCommand::QueryState { reply }));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(
         turn.as_mut().poll(&mut cx).is_pending(),
