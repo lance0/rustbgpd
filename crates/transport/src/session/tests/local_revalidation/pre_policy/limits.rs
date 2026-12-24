@@ -4980,6 +4980,39 @@ async fn the_first_route_after_a_whole_table_was_evaluated_with_the_tables_in_us
     assert_eq!(leaked, [""; 0]);
 }
 
+/// An RPKI change covers only routes that a refresh ended. There is nothing to
+/// evaluate, and with one IPv6 route the second IPv4 route is over the limit.
+#[tokio::test]
+async fn a_change_for_ended_routes_opens_no_allowance() {
+    let mut f = fixture_with(vrps(vec![]), deny_invalid(true), |config| {
+        config.local_revalidation = false;
+        config.retain_pre_policy = true;
+        config.max_prefix_action = MaxPrefixAction::Shutdown;
+        config.max_prefixes = Some(2);
+    })
+    .await;
+    negotiate(&mut f.session, true, false);
+    let sent = Sent {
+        med: 1,
+        origin: 65010,
+    };
+    let kept = sent_message((model_prefix(1, 0), 0), sent, false);
+    f.session.process_update(kept).await;
+    fill(&mut f.session, V4.0, 0..2 * REPLAY_CHUNK);
+    f.session.begin_refresh_accounting(V4.0, V4.1);
+    f.session.end_refresh_accounting(V4.0, V4.1);
+    let ended = vec![vrp([16, 0, 0, 0], HOLDER)];
+    let table = vrps(ended.clone());
+    let delta = leading_to(&table, changed_vrps(ended));
+    f.validation.send_replace(table);
+    f.session.revalidate_import(&delta);
+    f.announce(ONE).await;
+    assert_eq!(f.session.known_prefix_count(), 2);
+    f.rib_routes();
+    f.announce(TWO).await;
+    assert_eq!(f.rib_routes().0, []);
+}
+
 /// A second table comes while the kept routes are evaluated with the first, and
 /// refuses some that went through already. The session may not hear of it. Each
 /// turn takes one page.

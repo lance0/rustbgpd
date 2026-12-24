@@ -1170,7 +1170,8 @@ impl ValidationRetention {
             ValidationDelta::Rpki(None) | ValidationDelta::Aspa(None) => true,
         };
         for key in hits {
-            if self.queued.insert(key) {
+            // One that only waits to be removed is not work for the limits.
+            if !self.is_dead(&key) && self.queued.insert(key) {
                 self.pending.push_back(key);
             }
         }
@@ -1373,9 +1374,11 @@ impl ValidationRetention {
     /// Whether an ended refresh left this retained identity to be removed.
     pub(super) fn is_dead(&self, key: &RetainedKey) -> bool {
         let sweep = &self.sweeps[family_index(prefix_afi(key.0))];
-        self.family(key)
-            .get(key)
-            .is_some_and(|route| sweep.is_dead(route))
+        sweep.dead > 0
+            && self
+                .family(key)
+                .get(key)
+                .is_some_and(|route| sweep.is_dead(route))
     }
 }
 

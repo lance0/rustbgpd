@@ -11,4 +11,4 @@
 - With the same settings, a neighbor no longer gets extra routes in over its
   prefix limit when an RPKI or ASPA table changed after all its routes of a
   family had gone. The first route it announced then counted as evaluated with
-  the older table.
+  the older table, or the change queued routes that a refresh had ended.
