@@ -194,6 +194,10 @@ The recipes intentionally expose their direct commands:
   with TLC: a neighbor's routes run through a new policy or new RPKI data while
   updates, refreshes and disconnects arrive. It is optional, requires Java and
   takes about four minutes.
+- `just check-outbound-limits` checks the
+  [outbound limit model](formal/outbound-limits/README.md) with TLC: a client
+  whose prefix limit changes while it is behind. It is optional, requires Java
+  and takes about half a minute.
 - `just test-ignored` runs the `#[ignore]`d receipts that need no privileges,
   extra environment, or release build: the RIB sizing harnesses, the extended
   update-group fault corpus, the policy-set allocation receipts, the

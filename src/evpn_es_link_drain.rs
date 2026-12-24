@@ -48,8 +48,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use rustbgpd_evpn_linux::LinkCarrierMap as CarrierMap;
 use rustbgpd_telemetry::BgpMetrics;
-#[cfg(target_os = "linux")]
 use rustbgpd_telemetry::metrics::NetlinkSubscriber;
 use rustbgpd_wire::EthernetSegmentIdentifier;
 use tokio::sync::watch;
@@ -68,12 +68,6 @@ use crate::evpn_segment::EvpnSegmentRuntimeControl;
 /// at startup and re-published whenever the committed EVPN config
 /// advances (SIGHUP / `ApplyEvpnRuntime`).
 pub(crate) type EsLinkBindings = Arc<BTreeMap<EthernetSegmentIdentifier, EsLinkBinding>>;
-
-/// Carrier projection consumed by the coordinator. Structurally
-/// identical to `rustbgpd_evpn_linux::LinkCarrierMap`; aliased here so
-/// the coordinator (and its tests) stay platform-independent — only
-/// the kernel feed itself is Linux-gated.
-pub(crate) type CarrierMap = Arc<BTreeMap<String, bool>>;
 
 /// Dependency spine for applying `Link` drain mutations — the same
 /// arguments the ADR-0084 gRPC hook feeds the shared primitive.
@@ -259,7 +253,6 @@ fn watched_links(bindings: &EsLinkBindings) -> BTreeSet<String> {
 /// the fallback channel stands in whenever no monitor runs.
 struct FeedState {
     injected: bool,
-    #[cfg(target_os = "linux")]
     handle: Option<rustbgpd_evpn_linux::LinkCarrierHandle>,
     carrier_rx: watch::Receiver<CarrierMap>,
 }
@@ -276,14 +269,12 @@ impl FeedState {
         match feed {
             CarrierFeed::Kernel => Self {
                 injected: false,
-                #[cfg(target_os = "linux")]
                 handle: None,
                 carrier_rx: fallback_rx,
             },
             #[cfg(test)]
             CarrierFeed::Injected(carrier_rx) => Self {
                 injected: true,
-                #[cfg(target_os = "linux")]
                 handle: None,
                 carrier_rx,
             },
@@ -293,10 +284,7 @@ impl FeedState {
     /// Point `carrier_rx` at the fallback channel with every watched
     /// name down — the fail-closed projection.
     fn fail_closed(&mut self, watched: BTreeSet<String>, fallback_tx: &watch::Sender<CarrierMap>) {
-        #[cfg(target_os = "linux")]
-        {
-            self.handle = None;
-        }
+        self.handle = None;
         fallback_tx.send_replace(Arc::new(
             watched.into_iter().map(|name| (name, false)).collect(),
         ));
@@ -313,59 +301,50 @@ impl FeedState {
         fallback_tx: &watch::Sender<CarrierMap>,
         metrics: &BgpMetrics,
     ) {
-        #[cfg(not(target_os = "linux"))]
-        let _ = metrics;
         if self.injected {
             return;
         }
         if watched.is_empty() {
-            #[cfg(target_os = "linux")]
-            {
-                if self.handle.take().is_some() {
-                    info!(
-                        "last Ethernet Segment interface binding removed; link carrier monitor stopped"
-                    );
-                }
+            if self.handle.take().is_some() {
+                info!(
+                    "last Ethernet Segment interface binding removed; link carrier monitor stopped"
+                );
             }
             fallback_tx.send_replace(Arc::new(BTreeMap::new()));
             self.carrier_rx = fallback_tx.subscribe();
             return;
         }
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(handle) = self.handle.as_ref() {
-                if handle.replace_watched_links(watched.clone()).await {
-                    return;
-                }
-                warn!("link carrier monitor exited; respawning");
-                self.handle = None;
+        if let Some(handle) = self.handle.as_ref() {
+            if handle.replace_watched_links(watched.clone()).await {
+                return;
             }
-            let overrun_metrics = BgpMetrics::clone(metrics);
-            match rustbgpd_evpn_linux::spawn_link_carrier_monitor_with_overrun_hook(
-                watched.clone(),
-                move || {
-                    overrun_metrics
-                        .record_netlink_subscription_overrun(NetlinkSubscriber::LinkCarrier);
-                },
-            )
-            .await
-            {
-                Ok(handle) => {
-                    info!(
-                        links = %watched.iter().cloned().collect::<Vec<_>>().join(","),
-                        "link carrier monitor started for Ethernet Segment interface bindings"
-                    );
-                    self.carrier_rx = handle.subscribe();
-                    self.handle = Some(handle);
-                }
-                Err(error) => {
-                    warn!(
-                        %error,
-                        "link carrier monitor failed to start; bound Ethernet Segments \
-                         fail closed to drained until the next config change"
-                    );
-                    self.fail_closed(watched, fallback_tx);
-                }
+            warn!("link carrier monitor exited; respawning");
+            self.handle = None;
+        }
+        let overrun_metrics = BgpMetrics::clone(metrics);
+        match rustbgpd_evpn_linux::spawn_link_carrier_monitor_with_overrun_hook(
+            watched.clone(),
+            move || {
+                overrun_metrics.record_netlink_subscription_overrun(NetlinkSubscriber::LinkCarrier);
+            },
+        )
+        .await
+        {
+            Ok(handle) => {
+                info!(
+                    links = %watched.iter().cloned().collect::<Vec<_>>().join(","),
+                    "link carrier monitor started for Ethernet Segment interface bindings"
+                );
+                self.carrier_rx = handle.subscribe();
+                self.handle = Some(handle);
+            }
+            Err(error) => {
+                warn!(
+                    %error,
+                    "link carrier monitor failed to start; bound Ethernet Segments \
+                     fail closed to drained until the next config change"
+                );
+                self.fail_closed(watched, fallback_tx);
             }
         }
     }

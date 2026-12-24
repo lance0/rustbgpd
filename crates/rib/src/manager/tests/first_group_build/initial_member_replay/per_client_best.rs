@@ -1038,7 +1038,11 @@ fn outbound_limit_transitions_mid_initial_replay() {
                     assert!(!paced.manager.drain_outbound_limit_recovery());
                     assert_eq!(paced.markers, 0);
                     paced.churn(0, 0, 0);
-                    assert!(paced.manager.drain_outbound_limit_recovery());
+                    // The replay covers what a removed limit withheld.
+                    assert_eq!(
+                        paced.manager.drain_outbound_limit_recovery(),
+                        next.is_some()
+                    );
                     paced.read();
                     assert!(!paced.manager.outbound_limit_recovery_pending());
                     let r = limit_row(&paced.manager, peer);
