@@ -5947,6 +5947,12 @@ impl RibManager {
                     .inspect(|_| super::gate_row_checkpoint(self))
                     .any(|route| {
                         self.selection_deferred(prefix_family(&route.prefix))
+                            // The queued change of a page can outlive its
+                            // injected route. The withdrawal is queued behind it.
+                            && !batch
+                                .local_sources
+                                .get(&(route.prefix, route.path_id))
+                                .is_some_and(|source| source.deferral_exempt)
                             && !self.unicast_export_deferral_exempt(route, &mut unicast_deferral_exemptions)
                     })
                 // Injected FlowSpec rules pass, and so do withdrawals. Staging

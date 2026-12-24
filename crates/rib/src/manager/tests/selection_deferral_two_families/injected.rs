@@ -669,6 +669,56 @@ async fn drop_policy(tx: &mpsc::Sender<RibUpdate>, n: u8, paced: bool) {
     }
 }
 
+/// While the pages of four clients run, one injected route comes and goes, and
+/// one comes and turns ordinary. A client can still owe itself the first
+/// change when the second one is applied. It gets both in order, and its pages
+/// go on.
+#[tokio::test(start_paused = true)]
+async fn injected_routes_that_go_during_the_pages_keep_them_going() {
+    for polls in (0..40).step_by(3) {
+        let (tx, rx) = mpsc::channel(64);
+        let manager = live_beside_injected(rx, vec![], 0);
+        let metrics = manager.metrics.clone();
+        let mut readers = Vec::new();
+        for n in 0..4 {
+            let (up, rx) = client_up(Ipv4Addr::new(192, 0, 2, 10 + n), &[V4, V6]);
+            tx.try_send(up).unwrap();
+            readers.push((rx, Seen::default()));
+        }
+        let mut actor = Box::pin(manager.run_actor());
+        for turn in 0..400 {
+            if turn == polls {
+                for update in [
+                    inject(blackhole(1)),
+                    withdraw(&blackhole(1)),
+                    inject(blackhole(2)),
+                    inject(ordinary(2)),
+                ] {
+                    tx.try_send(update).unwrap();
+                }
+            }
+            poll_fn(|cx| {
+                assert!(actor.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            for (rx, seen) in &mut readers {
+                seen.read(rx);
+            }
+            tokio::task::yield_now().await;
+        }
+        let held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
+        assert_paced_fallbacks(&metrics, &[]);
+        for (n, (_, seen)) in readers.iter().enumerate() {
+            let context = format!("changes at poll {polls}, client {n}");
+            assert_eq!(seen.ipv6(), held, "{context}");
+            assert_eq!(seen.markers, [V4], "{context}");
+            assert!(seen.largest <= 1_024, "{context}: {} rows", seen.largest);
+            assert!(seen.sent.values().all(|sent| *sent == 1), "{context}");
+        }
+    }
+}
+
 /// The most work and rows in one actor turn while `clients` join at once, and
 /// in the release of the held family, which has `early` routes already.
 async fn most_work_in_one_turn(clients: u8, early: u16) -> [(usize, usize); 2] {
