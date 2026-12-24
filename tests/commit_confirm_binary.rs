@@ -2176,3 +2176,341 @@ fn doctor_pre_upgrade_stops_on_pending_confirmation_and_passes_after_settlement(
     );
     drop(daemon);
 }
+
+const MEMBERS_RPOL: &str = "dataset asn-set customers\n\
+    policy members {\n\
+    \x20   term customers { if route.origin-as in customers { accept } }\n\
+    \x20   term rest { reject }\n\
+    }\n\
+    policy closed { term rest { reject } }\n";
+
+/// A daemon whose global import chain is an `.rpol` policy that reads a
+/// dataset, and a BGP peer that announces 203.0.113.0/24. The running policy
+/// `members` accepts the route; the candidate's policy `closed` does not.
+struct PolicyLab {
+    lab: Lab,
+    rpol: PathBuf,
+    peer: std::net::Ipv4Addr,
+    _temp: tempfile::TempDir,
+}
+
+impl PolicyLab {
+    fn new(case: u8) -> Self {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        let lab = lab(temp.path());
+        let rpol = lab.dir.join("members.rpol");
+        std::fs::write(&rpol, MEMBERS_RPOL).unwrap();
+        std::fs::write(lab.dir.join("customers.list"), "64601\n").unwrap();
+        let peer = std::net::Ipv4Addr::new(127, 9, 4, case);
+        let toml = |chain: &str| {
+            let toml = base_toml(
+                lab.journal_path.parent().unwrap(),
+                &format!(
+                    "\n[[neighbors]]\naddress = \"{peer}\"\nremote_asn = 64601\n\
+                     families = [\"ipv4_unicast\"]\n\n\
+                     [policy]\nrpol_files = [{rpol:?}]\nimport_chain = [\"{chain}\"]\n\n\
+                     [policy.datasets.customers]\npath = {:?}\n",
+                    lab.dir.join("customers.list"),
+                ),
+            )
+            .replace(
+                "listen_port = 0",
+                "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]\n\
+                 ebgp_requires_policy = false",
+            );
+            format!("config_epoch = 1\n{toml}")
+        };
+        std::fs::write(&lab.config_path, toml("members")).unwrap();
+        std::fs::write(&lab.candidate_path, toml("closed")).unwrap();
+        Self {
+            lab,
+            rpol,
+            peer,
+            _temp: temp,
+        }
+    }
+
+    /// Start the daemon and the peer, and wait for the route.
+    fn start(&self) -> Daemon {
+        let daemon = self.lab.spawn("daemon.stderr.log");
+        let address = support::bound_bgp_addr(&daemon.stderr()).expect("bound BGP address");
+        let peer = self.peer;
+        thread::spawn(move || announce_from(peer, address));
+        self.wait_for_route(true, "the running policy accepts the route");
+        daemon
+    }
+
+    fn apply(&self, timeout_seconds: &str) -> Output {
+        let candidate = self.lab.candidate_path.to_str().unwrap();
+        let plan = rbgp(
+            &self.lab.grpc_addr,
+            &["--json", "config", "plan", candidate],
+        );
+        let plan: serde_json::Value = serde_json::from_slice(&plan.stdout)
+            .unwrap_or_else(|error| panic!("{error}: {plan:?}"));
+        let token = plan["runtime_snapshot_token"].as_str().unwrap();
+        #[rustfmt::skip]
+        let output = rbgp(&self.lab.grpc_addr, &[
+            "--json", "config", "apply", candidate,
+            "--expected-runtime-snapshot-token", token,
+            "--confirm-id", "policy", "--confirm-timeout", timeout_seconds,
+        ]);
+        output
+    }
+
+    fn apply_closed(&self, timeout_seconds: &str) {
+        let output = self.apply(timeout_seconds);
+        assert!(output.status.success(), "{output:?}");
+        self.wait_for_route(false, "the candidate's policy rejects the route");
+    }
+
+    fn wait_for_route(&self, present: bool, context: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let rib = rbgp(&self.lab.grpc_addr, &["--json", "rib"]);
+            assert!(rib.status.success(), "{context}: {rib:?}");
+            let found = String::from_utf8_lossy(&rib.stdout).contains("203.0.113.0");
+            if found == present {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{context}: {rib:?}\n{:?}",
+                rbgp(&self.lab.grpc_addr, &["--json", "config", "status"])
+            );
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+/// A BGP peer at `local` that announces one route, and announces it again for
+/// each ROUTE-REFRESH, until the daemon closes the connection.
+fn announce_from(local: std::net::Ipv4Addr, daemon: std::net::SocketAddr) {
+    use rustbgpd_wire::capability::{Afi, Capability, Safi};
+    use rustbgpd_wire::message::{Message, decode_message, encode_message};
+    use rustbgpd_wire::update::{Ipv4UnicastMode, UpdateMessage};
+    use rustbgpd_wire::{AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Origin, PathAttribute};
+    use std::io::{Read as _, Write as _};
+
+    let socket = nix::sys::socket::socket(
+        nix::sys::socket::AddressFamily::Inet,
+        nix::sys::socket::SockType::Stream,
+        nix::sys::socket::SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .unwrap();
+    let source = nix::sys::socket::SockaddrIn::from(std::net::SocketAddrV4::new(local, 0));
+    nix::sys::socket::bind(std::os::fd::AsRawFd::as_raw_fd(&socket), &source).unwrap();
+    let std::net::SocketAddr::V4(daemon) = daemon else {
+        panic!("IPv4 listener expected");
+    };
+    nix::sys::socket::connect(
+        std::os::fd::AsRawFd::as_raw_fd(&socket),
+        &nix::sys::socket::SockaddrIn::from(daemon),
+    )
+    .unwrap();
+    let mut stream = std::net::TcpStream::from(socket);
+    let mut reader = stream.try_clone().unwrap();
+
+    let update = Message::Update(UpdateMessage::build(
+        &[Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 0), 24),
+        }],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![64601])],
+            }),
+            PathAttribute::NextHop(std::net::Ipv4Addr::new(10, 9, 4, 1)),
+        ],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    ));
+    let open = Message::Open(rustbgpd_wire::open::OpenMessage {
+        version: 4,
+        my_as: 64601,
+        hold_time: 180,
+        bgp_identifier: std::net::Ipv4Addr::new(240, 9, 4, 1),
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn: 64601 },
+            Capability::RouteRefresh,
+        ],
+    });
+    let mut send = |message: &Message| stream.write_all(&encode_message(message).unwrap()).is_ok();
+    send(&open);
+    let mut established = false;
+    let mut header = [0; 19];
+    while reader.read_exact(&mut header).is_ok() {
+        let mut frame = header.to_vec();
+        frame.resize(usize::from(u16::from_be_bytes([header[16], header[17]])), 0);
+        if reader.read_exact(&mut frame[19..]).is_err() {
+            return;
+        }
+        match decode_message(&mut bytes::Bytes::from(frame), 4096) {
+            Ok(Message::Open(_)) => {
+                send(&Message::Keepalive);
+            }
+            Ok(Message::Keepalive) if !established => {
+                established = true;
+                send(&update);
+            }
+            Ok(Message::RouteRefresh(_)) => {
+                send(&update);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// An abort or a timeout brings back the policy that ran before, whatever
+/// happened to its file since. The undo reads no policy file.
+#[test]
+fn undo_restores_the_rpol_policy_that_ran_before() {
+    let cases = [
+        ("unchanged", true, false),
+        ("unchanged", false, false),
+        ("changed", true, false),
+        ("deleted", false, false),
+        ("changed", false, true),
+        ("deleted", true, true),
+    ];
+    thread::scope(|scope| {
+        for (index, (file, abort, waiting_edit)) in cases.into_iter().enumerate() {
+            scope.spawn(move || {
+                let case = format!("file {file}, abort {abort}, waiting edit {waiting_edit}");
+                let policy = PolicyLab::new(u8::try_from(index).unwrap() + 1);
+                let lab = &policy.lab;
+                let daemon = policy.start();
+                if waiting_edit {
+                    lab.accept_edit_that_waits_for_a_restart(&daemon);
+                }
+                let before = lab.effective();
+                policy.apply_closed(if abort { "600" } else { "3" });
+                match file {
+                    "changed" => std::fs::write(
+                        &policy.rpol,
+                        MEMBERS_RPOL.replace("{ accept }", "{ reject }"),
+                    )
+                    .unwrap(),
+                    "deleted" => std::fs::remove_file(&policy.rpol).unwrap(),
+                    _ => {}
+                }
+                if abort {
+                    let abort = rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+                    assert_eq!(
+                        abort["confirmation"]["status"], "aborted",
+                        "{case}: {abort}"
+                    );
+                } else {
+                    lab.wait_for_auto_revert();
+                }
+                policy.wait_for_route(true, &case);
+                assert_eq!(lab.effective(), before, "{case}");
+                lab.assert_no_v3_authority(&case);
+                if waiting_edit {
+                    // The comparison with the config file reads the policy.
+                    std::fs::write(&policy.rpol, MEMBERS_RPOL).unwrap();
+                    lab.assert_edit_waits(&case);
+                }
+                if file == "unchanged" {
+                    // The next transaction and its undo work too.
+                    policy.apply_closed("600");
+                    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+                    policy.wait_for_route(true, &case);
+                }
+            });
+        }
+    });
+}
+
+/// While a transaction waits for its confirmation, a reload of a changed
+/// policy file is refused. The undo still brings back the policy that ran
+/// before, and the next reload loads the changed file.
+#[test]
+fn undo_after_a_refused_reload_of_the_policy_file() {
+    let policy = PolicyLab::new(11);
+    let lab = &policy.lab;
+    let daemon = policy.start();
+    policy.apply_closed("600");
+    let changed = MEMBERS_RPOL.replace("{ accept }", "{ reject }");
+    std::fs::write(&policy.rpol, changed).unwrap();
+    let reload = || {
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+            nix::sys::signal::Signal::SIGHUP,
+        )
+        .unwrap();
+    };
+    reload();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let output = rbgp(&lab.grpc_addr, &["--json", "config", "last-reload"]);
+        if String::from_utf8_lossy(&output.stdout).contains("rejected_no_effect") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{output:?}");
+        thread::sleep(Duration::from_millis(50));
+    }
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "abort", "policy"]);
+    policy.wait_for_route(true, "the undo restores the policy that ran before");
+    reload();
+    policy.wait_for_route(false, "the reload loads the changed policy file");
+}
+
+/// A transaction cannot change which policy files are loaded, so no undo has
+/// to load one.
+#[test]
+fn a_transaction_that_changes_the_policy_files_is_refused() {
+    let policy = PolicyLab::new(12);
+    let lab = &policy.lab;
+    let _daemon = policy.start();
+    let added = lab.dir.join("added.rpol");
+    std::fs::write(&added, "policy added { term rest { reject } }\n").unwrap();
+    let candidate = std::fs::read_to_string(&lab.candidate_path).unwrap();
+    std::fs::write(
+        &lab.candidate_path,
+        candidate
+            .replace("rpol_files = [", &format!("rpol_files = [{added:?}, "))
+            .replace("[\"closed\"]", "[\"added\"]"),
+    )
+    .unwrap();
+    let file = std::fs::read(&lab.config_path).unwrap();
+    let output = policy.apply("600");
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    let answer: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(answer["status"], "rejected", "{answer}");
+    assert!(
+        answer["human_text"]
+            .as_str()
+            .unwrap()
+            .contains("[policy] external inputs"),
+        "{answer}"
+    );
+    assert_eq!(std::fs::read(&lab.config_path).unwrap(), file);
+    lab.assert_no_v3_authority("refused transaction");
+    policy.wait_for_route(true, "the running policy stays");
+}
+
+/// A confirmed transaction keeps its policy, also after a restart.
+#[test]
+fn confirm_keeps_the_new_rpol_policy() {
+    let policy = PolicyLab::new(13);
+    let lab = &policy.lab;
+    let daemon = policy.start();
+    policy.apply_closed("600");
+    rbgp_json(&lab.grpc_addr, &["--json", "config", "confirm", "policy"]);
+    lab.assert_no_v3_authority("confirmed");
+    drop(daemon);
+    let _daemon = lab.spawn("second.stderr.log");
+    assert_eq!(
+        lab.effective()["policy"]["import_chain"],
+        serde_json::json!(["closed"])
+    );
+}

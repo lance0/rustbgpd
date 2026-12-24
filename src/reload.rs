@@ -1721,10 +1721,12 @@ pub(crate) async fn runtime_config_snapshot_accepted(
 /// Reconstruct the transaction-editing document without external-source reads
 /// or policy resolution. Unlike the SIGHUP baseline above, this value is only
 /// serialized or edited before the executor performs its normal validation.
+/// The document cannot hold the compiled `.rpol` policies that run with it, so
+/// they are returned beside it for a caller that restores this config later.
 pub(crate) async fn transaction_config_snapshot_accepted(
     peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>,
     accepted: &AcceptedConfigSnapshot,
-) -> Result<Config, String> {
+) -> Result<(Config, rustbgpd_policy::rpol::RpolPolicySet), String> {
     let (reply_tx, reply_rx) = oneshot::channel();
     peer_mgr_tx
         .send(PeerManagerCommand::RuntimeConfigSnapshot { reply: reply_tx })
@@ -1733,7 +1735,9 @@ pub(crate) async fn transaction_config_snapshot_accepted(
     let snapshot = reply_rx
         .await
         .map_err(|e| format!("peer manager dropped runtime snapshot reply: {e}"))??;
-    accepted.transaction_config_without_sources(&snapshot.toml, &snapshot.rpol_files)
+    let config =
+        accepted.transaction_config_without_sources(&snapshot.toml, &snapshot.rpol_files)?;
+    Ok((config, snapshot.rpol))
 }
 
 fn fib_table_snapshots(tables: &[config::FibTableConfig]) -> Vec<FibTableSnapshot> {

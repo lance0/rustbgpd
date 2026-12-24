@@ -707,7 +707,9 @@ impl ConfigTransactionController {
             return Err("accepted-config authority unavailable".to_string());
         };
         let accepted = accepted_rx.borrow().clone();
-        transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await
+        transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted)
+            .await
+            .map(|(document, _)| document)
     }
 
     /// The accepted config file, and the running config under the same source
@@ -722,8 +724,15 @@ impl ConfigTransactionController {
             // is in flight; re-borrowing afterwards could otherwise relabel an
             // older runtime config with a newer external-source manifest.
             let accepted = accepted_rx.borrow().clone();
-            let runtime =
+            let (mut runtime, rpol) =
                 transaction_config_snapshot_accepted(&self.deps.peer_mgr_tx, &accepted).await?;
+            // The undo restores the policies that run now, also if their files
+            // change meanwhile. Its plan puts the live dataset handles back.
+            runtime.policy.rpol = rpol;
+            runtime
+                .policy
+                .dataset_bindings
+                .clone_from(&accepted.policy.dataset_bindings);
             let runtime = accepted.derive_config(runtime)?;
             return Ok((accepted, runtime));
         }

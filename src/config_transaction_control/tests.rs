@@ -1109,23 +1109,35 @@ async fn accepted_prior_snapshot_keeps_one_provenance_generation_across_await() 
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("policy.rpol");
     let config_path = dir.path().join("rustbgpd.toml");
-    std::fs::write(&source, "policy p { term rest { accept } }\n").unwrap();
+    let customers = dir.path().join("customers.list");
+    std::fs::write(&customers, "64500\n").unwrap();
+    std::fs::write(
+        &source,
+        "dataset asn-set customers\n\
+         policy p { term rest { if route.origin-as in customers { accept } } }\n",
+    )
+    .unwrap();
     std::fs::write(
         &config_path,
         base_toml(&format!(
-            "[policy]\nrpol_files = [{:?}]\n",
-            source.display().to_string()
+            "[policy]\nrpol_files = [{source:?}]\nimport_chain = [\"p\"]\n\n\
+             [policy.datasets.customers]\npath = {customers:?}\n"
         )),
     )
     .unwrap();
     let prior = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
-    std::fs::write(&source, "policy p { term rest { reject } }\n").unwrap();
+    std::fs::write(
+        &source,
+        "dataset asn-set customers\npolicy p { term rest { reject } }\n",
+    )
+    .unwrap();
     let replacement = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
     assert_ne!(prior.source_sha256(), replacement.source_sha256());
 
     let runtime_toml = prior.normalized_toml().to_string();
     let runtime_rpol_files = prior.config_ref().policy.rpol_files.clone();
     let runtime_rpol = prior.config_ref().policy.rpol.clone();
+    let expected_rpol = runtime_rpol.clone();
     let prior_source_sha256 = prior.source_sha256();
     let replacement_source_sha256 = replacement.source_sha256();
     let (accepted_tx, accepted_rx) = watch::channel(prior);
@@ -1149,7 +1161,15 @@ async fn accepted_prior_snapshot_keeps_one_provenance_generation_across_await() 
         accepted_rx,
     );
 
+    std::fs::remove_file(&source).unwrap();
+    std::fs::remove_file(&customers).unwrap();
     let (document, runtime) = controller.accepted_prior_snapshot().await.unwrap();
+    // An undo restores this config, so it holds the policies that run now.
+    assert_eq!(runtime.config_ref().policy.rpol, expected_rpol);
+    runtime
+        .config_ref()
+        .validate()
+        .expect("the running config is valid without a read of its policy files");
     for snapshot in [document, runtime] {
         assert_eq!(snapshot.source_sha256(), prior_source_sha256);
         assert_ne!(snapshot.source_sha256(), replacement_source_sha256);
