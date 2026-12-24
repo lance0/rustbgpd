@@ -4372,11 +4372,21 @@ async fn owed_resume_yields_before_an_already_due_shared_retry() {
 #[tokio::test(start_paused = true)]
 async fn a_late_owed_wake_serves_primary_then_observes_eof() {
     for expire in [false, true] {
-        Box::pin(late_owed_wake(expire)).await;
+        Box::pin(late_owed_wake(expire, false)).await;
     }
 }
 
-async fn late_owed_wake(expire: bool) {
+/// The input closes with nothing in it, right after a tick. The refresh that
+/// is due by then still goes out before the actor ends.
+#[tokio::test(start_paused = true)]
+async fn a_due_refresh_goes_out_before_an_empty_input_ends() {
+    // Without the tick, chance decides whether the end or the timer is first.
+    for _ in 0..32 {
+        Box::pin(late_owed_wake(false, true)).await;
+    }
+}
+
+async fn late_owed_wake(expire: bool, close_early: bool) {
     use std::future::poll_fn;
     use std::task::Poll;
 
@@ -4432,6 +4442,14 @@ async fn late_owed_wake(expire: bool) {
     tokio::time::advance(Duration::from_millis(11)).await;
     poll_once().await;
     assert_eq!(rows(&send_all(&mut receivers[0])), 1);
+    if close_early {
+        drop((dump, tx));
+        tokio::time::advance(Duration::from_millis(11)).await;
+        let owing = actor.await.owing_peers.len();
+        let refreshed = rows(&send_all(&mut refresh_rx));
+        assert_eq!((refreshed, owing), (1, 2), "due refresh, one tick");
+        return;
+    }
     let (reply, mut response) = oneshot::channel();
     tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
     let (reply, mut second) = oneshot::channel();
@@ -4458,18 +4476,14 @@ async fn late_owed_wake(expire: bool) {
     tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
     drop(tx);
     tokio::time::advance(Duration::from_millis(11)).await;
-    let stopped = actor.await;
+    let owing = actor.await.owing_peers.len();
     assert!(buffered.try_recv().is_ok());
     assert_eq!(
         rows(&send_all(&mut refresh_rx)),
         1,
         "due refresh before EOF"
     );
-    assert_eq!(
-        stopped.owing_peers.len(),
-        1,
-        "one shared tick, no continuation"
-    );
+    assert_eq!(owing, 1, "one shared tick, no continuation");
 }
 
 /// Owed keys drained by the actor across many poll slices: with a zero

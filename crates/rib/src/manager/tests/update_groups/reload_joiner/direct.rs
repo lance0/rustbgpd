@@ -51,6 +51,7 @@ fn accept(manager: &mut RibManager, feeds: &[Feed], policy: &PolicyChain) -> (Rx
         replacements: batch_replacements(&targets, policy),
         reply,
     });
+    run_held_reload(manager);
     (rx, before)
 }
 

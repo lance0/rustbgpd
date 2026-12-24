@@ -70,7 +70,7 @@ fn distinct_reload_restamps_new_and_retained_denials_and_withdraws_nothing_for_s
     assert_delta(&mut receivers[0], &[], &[(prefix, 0)]);
     assert!(manager.policy_filtered_routes[&peer].contains_key(&prefix));
     assert_eq!(denial_events(&manager, peer, prefix), 1);
-    assert_eq!(distinct_reload_visits(), (2, 1, 2));
+    assert_eq!(distinct_reload_visits(), 2);
 
     // Only the member's prior denial requires the scope now. Both old and new
     // offered routes are identical on the intersection, so only the added key is sent.
@@ -79,7 +79,7 @@ fn distinct_reload_restamps_new_and_retained_denials_and_withdraws_nothing_for_s
     assert_delta(&mut receivers[0], &[(prefix, 0)], &[]);
     assert!(!manager.policy_filtered_routes.contains_key(&peer));
     assert_eq!(denial_events(&manager, peer, prefix), 1);
-    assert_eq!(distinct_reload_visits(), (2, 2, 0));
+    assert_eq!(distinct_reload_visits(), 0);
 
     replace(&mut manager, peer, &deny);
     assert_delta(&mut receivers[0], &[], &[(prefix, 0)]);
@@ -124,7 +124,7 @@ fn distinct_reload_restore_restamps_the_forward_denial_history() {
     );
     assert_delta(&mut receivers[0], &[(prefix, 0)], &[]);
     assert!(!manager.policy_filtered_routes.contains_key(&peer));
-    assert_eq!(distinct_reload_visits(), (2, 2, 0));
+    assert_eq!(distinct_reload_visits(), 0);
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn distinct_reload_equal_cardinality_replacement_announces_and_withdraws() {
         &[(Prefix::V4(fixture_prefix(0)), 0)],
         &[(Prefix::V4(fixture_prefix(1)), 0)],
     );
-    assert_eq!(distinct_reload_visits(), (2, 1, 1));
+    assert_eq!(distinct_reload_visits(), 1);
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn distinct_reload_full_writer_skips_denial_scope_and_heals_the_withdrawal() {
     while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
     reset_distinct_reload_visits();
     replace(&mut manager, peer, &deny_chain(fixture_prefix(0)));
-    assert_eq!(distinct_reload_visits(), (0, 0, 2));
+    assert_eq!(distinct_reload_visits(), 2);
     assert!(manager.dirty_peers.contains(&peer));
     assert_delta(&mut receivers[0], &[], &[]);
 
@@ -179,7 +179,7 @@ fn distinct_reload_next_hop_only_change_uses_paced_replacement() {
         direct_clean_transition_manager_with_policy(&old, 1, 1, None);
     reset_distinct_reload_visits();
     assert_eq!(apply_paced_batch(&mut manager, &peers, &new), peers);
-    assert_eq!(distinct_reload_visits(), (0, 0, 0));
+    assert_eq!(distinct_reload_visits(), 0);
     let update = receivers[0].try_recv().map(delivered).unwrap();
     assert_eq!(update.announce.len(), 1);
     assert_eq!(update.announce[0].prefix, Prefix::V4(fixture_prefix(0)));
@@ -204,7 +204,7 @@ fn distinct_reload_restores_shared_wire_state_after_a_later_replacement_fails() 
         .clone();
     reset_distinct_reload_visits();
     replace(&mut manager, peer, &new);
-    assert_eq!(distinct_reload_visits(), (0, 0, 0));
+    assert_eq!(distinct_reload_visits(), 0);
     let forward = receivers[0].try_recv().map(delivered).unwrap();
     assert_eq!(forward.announce.len(), 1);
     assert_eq!(forward.announce[0].prefix, prefix);
@@ -240,7 +240,7 @@ fn distinct_reload_restores_shared_wire_state_after_a_later_replacement_fails() 
             peer
         }]
     );
-    assert_eq!(distinct_reload_visits(), (0, 0, 0));
+    assert_eq!(distinct_reload_visits(), 0);
     let undo = receivers[0].try_recv().map(delivered).unwrap();
     assert_eq!(undo.announce.len(), 1);
     let route = &undo.announce[0];
