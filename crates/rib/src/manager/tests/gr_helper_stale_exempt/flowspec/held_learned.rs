@@ -158,9 +158,8 @@ fn rule_stays_while_its_source_restarts() {
         let mut held = Held::new(afi, &[(SOURCE, 100)]);
         held.restart_source();
         assert_eq!(held.seen(), [], "{afi:?}");
-        // The stale mark counts as a change at release, so the same rule is
-        // sent once more.
-        assert_eq!(held.release(), [Some(from(SOURCE, 100))], "{afi:?}");
+        // The client already has the rule. GR status is local to the RIB.
+        assert_eq!(held.release(), [], "{afi:?}");
     }
 }
 

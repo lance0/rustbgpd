@@ -38,7 +38,8 @@ async fn an_update_between_pages_can_take_the_last_slot() {
         peer: peer_v4(SOURCE),
         session_id: 1,
     };
-    let entry = || restart(SOURCE, 1, 120, 360);
+    // Only LLGR changes the winner and opens the backup's slot.
+    let entry = || llgr_end(SOURCE);
     for (case, full, end, first) in [
         ("one turn", true, entry(), BACKUP),
         ("pages", false, entry(), NEW),

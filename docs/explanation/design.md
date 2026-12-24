@@ -456,7 +456,7 @@ Best-path rules (implemented), applied in order:
 
 | Step | Rule |
 |------|------|
-| 0 | Fresh over GR-stale over LLGR-stale; a received `LLGR_STALE` community also puts a route in the least-preferred tier |
+| 0 | Least-preferred stale tier: local LLGR-stale, or any route carrying `LLGR_STALE`. Ordinary GR-stale routes keep normal rank and compare by the remaining steps |
 | 0.5 | RPKI validation: Valid > NotFound > Invalid |
 | 0.7 | ASPA path verification: Valid = Unknown > Invalid ([ADR-0148](../adr/0148-aspa-preference-parity.md)) |
 | 1 | Highest LOCAL_PREF (default 100 if absent) |
@@ -471,7 +471,7 @@ Best-path rules (implemented), applied in order:
 | 7 | Lowest inbound Add-Path path identifier (same-peer route identity only; reported as `lower_path_id` in explain) |
 | 8 | Lowest immutable peer handle when two live handles of one neighbor share an endpoint and path identifier (reported as `lower_peer_address`, with the handle named in the detail) |
 
-Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still demotes a route without local LLGR retention. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
+Without RPKI/ASPA cache data, routes have the neutral NotFound and Unknown states. Local LLGR retention requires negotiated LLGR and a nonzero `llgr_stale_time`; a received `LLGR_STALE` community still puts a route in the least-preferred tier without local LLGR retention. Ordinary GR-stale routes keep normal rank, including ECMP grouping and EVPN Type 2 sticky selection. A GR-stale route and a fresh route that tie through the decision steps use the same final peer, path-ID and handle tie-breakers. Step 5.3 is absent from global Loc-RIB selection. A client without a resolved ORR vantage uses the standard best path.
 
 ASPA verification applies at eBGP ingress. An iBGP or local path is
 Unknown, so a Valid eBGP path cannot override its higher LOCAL_PREF at
@@ -550,7 +550,7 @@ Added 2026-04 per ADR-0050. Extends the RIB / transport / gRPC stack with a para
 
 **Reflection reuses existing RFC 4456 helper.** `stage_evpn_routes` builds a synthetic `Route` probe carrying only peer / router-id / origin-type metadata and passes it to the existing `should_suppress_ibgp_inner`. Same pattern FlowSpec uses — no EVPN-specific reflection logic.
 
-**Best-path: type-specific head + shared BGP body.** `evpn_tiebreak_simple` runs the stale rank and a Type-2-specific MAC Mobility head (sticky flag + sequence per RFC 7432 §15.1), then falls through to the same chain as unicast (LocalPref → AS_PATH → ORIGIN → MED → eBGP>iBGP → effective BGP Identifier → CLUSTER_LIST length → peer address, with a locally originated route ranked ahead of every received route at the identifier step). Type 1/4 DF-election tiebreaks are not implemented — the RR reflects, downstream VTEPs elect. Types 3/5 have no type-specific head.
+**Best-path: type-specific head + shared BGP body.** `evpn_tiebreak_simple` runs the least-preferred stale tier (local LLGR-stale or received `LLGR_STALE`; ordinary GR-stale keeps normal rank), then a Type-2-specific MAC Mobility head (sticky flag + sequence per RFC 7432 §15.1), then falls through to the same chain as unicast (LocalPref → AS_PATH → ORIGIN → MED → eBGP>iBGP → effective BGP Identifier → CLUSTER_LIST length → peer address, with a locally originated route ranked ahead of every received route at the identifier step). Type 1/4 DF-election tiebreaks are not implemented — the RR reflects, downstream VTEPs elect. Types 3/5 have no type-specific head.
 
 **Policy uses placeholder prefix.** EVPN `RouteContext` carries a synthesized `0.0.0.0/0` prefix — the existing context fields (extended communities, communities, AS_PATH, peer metadata) are what operators actually filter on. RT-based filtering works through the existing `match_community` clause. A dedicated `match_evpn_route_type` clause shipped in v0.11.0 and matches the RFC 7432 §7 / RFC 9136 route type directly.
 
@@ -852,7 +852,7 @@ This is the original planning matrix: the milestone (M0–M4) or early release i
 | Communities (standard) | 1997 | M4 | FRR | Typed decode/encode, gRPC exposure |
 | Extended communities | 4360 | v0.3.0+ | FRR | RT, RO, 4-byte AS (ADR-0025/0026) |
 | FlowSpec | 8955 | post-v0.3.0 | — | IPv4/IPv6 unicast FlowSpec implemented; speaker-mode hardening continues |
-| Graceful restart (receiving speaker) | 4724 | v0.3.0 | FRR | Stale demotion, per-family EoR, two-phase timer (ADR-0024) |
+| Graceful restart (receiving speaker) | 4724 | v0.3.0 | FRR | Ordinary GR keeps normal rank; per-family EoR, two-phase timer (ADR-0024) |
 | LLGR (two-phase GR timer) | 9494 | post-v0.3.0 | FRR | Implemented; GR-stale → LLGR-stale promotion, configurable stale time |
 | TCP-AO | 5925 | Shipped (ADR-0062) | BIRD | Static and direct dynamic-prefix keyrings; fail-closed accept validation and live API/CLI health; successor install, observation-gated RNext selection/deprecation, and later deprecated unselected-MKT deletion |
 | BMP exporter | 7854 | post-v0.3.0 | — | Implemented (ADR-0041); reconnect replay + periodic stats + coordinated-shutdown termination |

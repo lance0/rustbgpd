@@ -1110,8 +1110,7 @@ fn alternate_expiry(rows: u32) -> (bool, [KeyEvents; 2]) {
         .collect();
     m.handle_update(test_routes_received(peer_v4(OTHER), alternates));
     drain_route_chunks(&mut m);
-    // GR-stale ranks below fresh. Retaining the alternates too keeps the
-    // departing source best (address tie-break) until its own expiry.
+    // Retain both sources. The address tie-break lasts until expiry.
     m.handle_update(super::super::timer_cutoffs::restart(OTHER, 0, 2, 600));
     drain_source_departure(&mut m);
     m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));

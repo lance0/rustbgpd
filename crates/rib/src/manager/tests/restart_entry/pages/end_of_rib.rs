@@ -92,7 +92,7 @@ async fn missing_rows_leave_in_pages() {
             let backups = (1..count).step_by(4);
             let backups = backups.map(|row| make_route_with_lp(prefix(row), OTHER, 100));
             announce(&mut manager, OTHER, backups.collect());
-            // Fresh backups would win when the source restarts.
+            // Exercise a backup that is also under retention.
             manager.handle_update(restart(OTHER, 1, 600, 600));
             finish_pages(&mut manager);
             let source = come_back(&mut manager, Phase::Restart, every_other(count));
@@ -884,6 +884,180 @@ async fn an_end_of_rib_that_finds_a_job_ends_in_one_turn() {
     finish_pages(&mut manager);
     let stale = manager.retained_stale_count(peer_v4(OTHER));
     assert_eq!(stale, u64::from(LARGE));
+}
+
+const FAMILIES: [(Afi, Safi); 4] = [
+    FAMILY,
+    V6,
+    (Afi::Ipv4, Safi::MplsVpn),
+    (Afi::L2Vpn, Safi::Evpn),
+];
+
+fn four_tables(manager: &mut RibManager, address: Ipv4Addr, session: u64, count: u8) {
+    let preference = if address == SOURCE { 200 } else { 100 };
+    register_test_peer(manager, peer_v4(address), session);
+    let unicast = (0..u32::from(count))
+        .flat_map(|row| {
+            [
+                make_route_with_lp(prefix(row), address, preference),
+                v6_row(row, address, preference),
+            ]
+        })
+        .collect();
+    let mut update = received(address, session, unicast);
+    let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+        unreachable!()
+    };
+    for row in 0..count {
+        // Same IMET key, two candidate paths.
+        let mut route = make_evpn_imet(SOURCE, u32::from(row));
+        route.peer = peer_v4(address);
+        route.peer_router_id = address;
+        route.next_hop = address.into();
+        route.attributes = AttrSet::new(vec![PathAttribute::LocalPref(preference)]);
+        evpn_announced.push(route);
+    }
+    manager.handle_update(update);
+    finish_pages(manager);
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(address),
+        session_id: session,
+        announced: (0..count)
+            .map(|row| make_vpn_rib_route(address, row, 100, preference))
+            .collect(),
+        withdrawn: vec![],
+    });
+    finish_pages(manager);
+}
+
+fn client_rows(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, expected: PeerId) -> [usize; 3] {
+    let mut counts = [0; 3];
+    while let Ok(batch) = rx.try_recv().map(delivered) {
+        assert!(batch.unicast_withdrawals().next().is_none());
+        assert!(batch.vpn_withdraw.is_empty() && batch.evpn_withdraw.is_empty());
+        assert!(batch.announce.iter().all(|r| r.peer == expected));
+        assert!(batch.vpn_announce.iter().all(|r| r.peer == expected));
+        assert!(batch.evpn_announce.iter().all(|r| r.peer == expected));
+        counts[0] += batch.announce.len();
+        counts[1] += batch.vpn_announce.len();
+        counts[2] += batch.evpn_announce.len();
+    }
+    counts
+}
+
+/// Clients 0 and 1 share a table. The export policy of client 2 needs its own.
+fn four_family_client(manager: &mut RibManager, index: u32) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let peer = peer_v4(client(index));
+    let (tx, rx) = mpsc::channel(64);
+    let mut up = peer_up(client(index), 1, Receives::Winner, tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        route_reflector_client,
+        is_ebgp,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = FAMILIES.to_vec();
+    *route_reflector_client = true;
+    *is_ebgp = false;
+    let private = index == 2;
+    *export_policy = private.then(super::super::super::update_groups::peer_context_chain);
+    manager.handle_update(up);
+    assert_eq!(manager.grouped_member_of(peer).is_none(), private);
+    rx
+}
+
+/// Count actual output to established clients, not only the final table: two
+/// clients that share a table and one with its own get the same rows.
+#[tokio::test(start_paused = true)]
+async fn only_missing_paths_switch_at_end_of_rib_or_restart_expiry() {
+    for long in [false, true] {
+        for back in [2, 1, 0] {
+            let mut manager = new_manager();
+            manager.cluster_id = Some(Ipv4Addr::new(192, 0, 2, 254));
+            let mut out: Vec<_> = (0..3)
+                .map(|index| four_family_client(&mut manager, index))
+                .collect();
+            four_tables(&mut manager, SOURCE, 1, 2);
+            four_tables(&mut manager, OTHER, 1, 2);
+            let source = peer_v4(SOURCE);
+            for rx in &mut out {
+                assert_eq!(client_rows(rx, source), [4, 2, 2]);
+            }
+            let mut end = restart(SOURCE, 1, 60, 360);
+            let RibUpdate::PeerGracefulRestart {
+                gr_families,
+                peer_llgr_capable,
+                peer_llgr_families,
+                llgr_stale_time,
+                ..
+            } = &mut end
+            else {
+                unreachable!()
+            };
+            *gr_families = FAMILIES.to_vec();
+            if long {
+                *peer_llgr_capable = true;
+                *llgr_stale_time = 300;
+                *peer_llgr_families = FAMILIES
+                    .map(|(afi, safi)| rustbgpd_wire::LlgrFamily {
+                        afi,
+                        safi,
+                        forwarding_preserved: true,
+                        stale_time: 300,
+                    })
+                    .into();
+            }
+            manager.handle_update(end);
+            finish_pages(&mut manager);
+            assert_eq!(manager.retained_stale_count(source), 8);
+            assert!(out.iter().all(mpsc::Receiver::is_empty));
+            if back == 0 {
+                manager.sweep_gr_stale(source);
+            } else {
+                four_tables(&mut manager, SOURCE, 2, back);
+                assert!(out.iter().all(mpsc::Receiver::is_empty));
+                for family in FAMILIES {
+                    manager.handle_update(end_of_rib(2, family));
+                    finish_pages(&mut manager);
+                }
+            }
+            finish_pages(&mut manager);
+            let missing = usize::from(2 - back);
+            for (index, rx) in out.iter_mut().enumerate() {
+                assert_eq!(
+                    client_rows(rx, peer_v4(OTHER)),
+                    [2 * missing, missing, missing],
+                    "LLGR={long} back={back} client={index}"
+                );
+            }
+            assert_eq!(
+                manager.retained_stale_count(source),
+                if long && back == 0 { 8 } else { 0 }
+            );
+            for row in 0..2 {
+                let expected = peer_v4(if row < back { SOURCE } else { OTHER });
+                let v4 = best(&manager, u32::from(row));
+                let v6 = manager
+                    .loc_rib
+                    .get(&v6_row(u32::from(row), SOURCE, 200).prefix)
+                    .unwrap();
+                let vpn = manager
+                    .loc_rib
+                    .get_vpn(&make_vpn_rib_route(SOURCE, row, 100, 200).nlri.key())
+                    .unwrap();
+                let evpn = manager
+                    .loc_rib
+                    .get_evpn(&make_evpn_imet(SOURCE, u32::from(row)).key())
+                    .unwrap();
+                assert_eq!([v4.peer, v6.peer, vpn.peer, evpn.peer], [expected; 4]);
+                assert!(!v4.is_stale && !v6.is_stale && !vpn.is_stale && !evpn.is_stale);
+            }
+        }
+    }
 }
 
 /// The end of a long-lived time in a replay takes one turn where the pages

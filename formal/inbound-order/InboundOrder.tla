@@ -23,16 +23,18 @@ Start(shape) ==
                  [] p = "B" /\ shape = "both" -> {"x"}
                  [] OTHER -> {}]
     IN [up |-> IF waiting THEN Senders \ {"A"} ELSE Senders,
-        adj |-> rows, stale |-> [p \in Senders |-> IF shape = "stale" THEN rows[p] ELSE {}],
+        adj |-> rows, stale |-> [p \in Senders |-> IF shape \in {"stale", "llgr"} THEN rows[p] ELSE {}],
+        llgr |-> [p \in Senders |-> IF shape = "llgr" THEN rows[p] ELSE {}],
         ls |-> shape = "orr", gate |-> IF waiting THEN "waiting" ELSE "off",
         loc |-> [k \in Keys |-> "-"], wire |-> [k \in Keys |-> "-"],
         changes |-> [k \in Keys |-> <<>>], order |-> [p \in Peers |-> <<>>],
         sweeps |-> [p \in Senders |-> <<>>], answers |-> 0]
 
+\* Only a long-lived stale path ranks last. An ordinary one keeps its rank.
 Best(s, k, orr) ==
     LET paths == {p \in Senders : k \in s.adj[p]}
-        fresh == {p \in paths : k \notin s.stale[p]}
-        pool == IF fresh = {} THEN paths ELSE fresh
+        normal == {p \in paths : k \notin s.llgr[p]}
+        pool == IF normal = {} THEN paths ELSE normal
     IN IF orr /\ "B" \in pool THEN "B" ELSE
        IF "A" \in pool THEN "A" ELSE IF "B" \in pool THEN "B" ELSE "-"
 Image(s) == [k \in Keys |-> Best(s, k, s.ls)]
@@ -50,18 +52,21 @@ Apply(s, m) ==
     LET p == m.p
         release == p = "A" /\ s.gate = "armed"
     IN CASE Route(m) -> [s EXCEPT !.adj[p] = IF m.op = "drop" THEN @ \ {m.k} ELSE @ \cup {m.k},
-                                  !.stale[p] = @ \ {m.k}]
+                                  !.stale[p] = @ \ {m.k}, !.llgr[p] = @ \ {m.k}]
          [] m.op = "up" -> [s EXCEPT !.up = @ \cup {p},
                              !.gate = IF p = "A" /\ @ = "waiting" THEN "armed" ELSE @]
          [] m.op = "eor" ->
             LET kept == s.adj[p] \ s.stale[p]
             IN [s EXCEPT !.sweeps[p] = Append(@, <<s.adj[p], s.stale[p], kept>>),
-                         !.adj[p] = kept, !.stale[p] = {}, !.gate = IF release THEN "off" ELSE @]
+                         !.adj[p] = kept, !.stale[p] = {}, !.llgr[p] = {},
+                         !.gate = IF release THEN "off" ELSE @]
          [] m.op = "refresh" -> [s EXCEPT !.answers = @ + 1]
-         [] m.op \in {"restart", "promote"} -> [s EXCEPT !.up = @ \ {p}, !.stale[p] = s.adj[p]]
-         [] OTHER -> [s EXCEPT !.up = @ \ {p}, !.adj[p] = {}, !.stale[p] = {},
+         [] m.op \in {"restart", "promote"} -> [s EXCEPT !.up = @ \ {p}, !.stale[p] = s.adj[p],
+                                   !.llgr[p] = IF m.op = "promote" THEN s.adj[p] ELSE @]
+         [] OTHER -> [s EXCEPT !.up = @ \ {p}, !.adj[p] = {}, !.stale[p] = {}, !.llgr[p] = {},
                        !.ls = @ /\ p # "C", !.gate = IF release THEN "off" ELSE @]
-RemovePath(s, k) == [s EXCEPT !.adj["A"] = @ \ {k}, !.stale["A"] = @ \ {k}]
+RemovePath(s, k) == [s EXCEPT !.adj["A"] = @ \ {k}, !.stale["A"] = @ \ {k},
+                            !.llgr["A"] = @ \ {k}]
 Complete(s, m) ==
     LET t == Apply(s, m)
         u == IF m.op = "promote" THEN RemovePath(t, "x") ELSE t
@@ -99,7 +104,7 @@ Reached(name) == IF name \in TLCGet(1) THEN TRUE
                  ELSE PrintT("REACHED " \o name) /\ TLCSet(1, TLCGet(1) \cup {name})
 
 Init ==
-    /\ \E shape \in {"single", "stale", "both", "orr", "wait"} :
+    /\ \E shape \in {"single", "stale", "llgr", "both", "orr", "wait"} :
         /\ fifo = Publish(Start(shape), Keys)
         /\ script \in CASE shape = "single" -> {<<>>, Burst("detach"), Burst("restart"), Burst("promote")}
                         [] shape = "both" -> {<<>>, Return}
@@ -213,6 +218,7 @@ Next == /\ UNCHANGED script
         /\ (Arrive \/ Dispatch \/ Page \/ Finish \/ Send \/ Done)
 
 Tables == Quiet => /\ actual.adj = fifo.adj /\ actual.stale = fifo.stale
+                   /\ actual.llgr = fifo.llgr
                    /\ actual.up = fifo.up /\ actual.loc = fifo.loc /\ actual.wire = fifo.wire
                    /\ actual.answers = fifo.answers /\ actual.order = fifo.order
                    /\ actual.gate = fifo.gate /\ actual.ls = fifo.ls
