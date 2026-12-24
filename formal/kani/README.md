@@ -32,6 +32,21 @@ Each harness checks for panics, arithmetic overflow and out-of-bounds access as 
 | BFD `encode` and `decode` | All canonical diagnostics and states, nonzero Detect Mult and My Discriminator, authentication and multipoint clear, remaining fields arbitrary | Round trip through the 24-octet mandatory section. |
 | [BFD](../../crates/bfd/src/session.rs) `detect_time_us` | Both peer-seen states, any two `u32` intervals and peer multiplier 1–255 | No timer before the first packet. Afterwards the interval is positive. Only the multiplier times the local receive requirement can take it above five minutes. |
 
+## Where the rules come from
+
+That no input causes a panic, an overflow or a read out of bounds is internal consistency and has no outside source. The other properties:
+
+| Rule | Source |
+|---|---|
+| SRv6 restoration and composition | RFC 9252 §3.2.1 and §4 for the transposed bits, §6.1.1 and §6.3 for the ESI filtering argument |
+| BGP header | RFC 4271 §4.1 and §6.1, RFC 8654 for a higher limit |
+| FlowSpec prefix component and NLRI length | RFC 8956 §3.1 and RFC 8955 §4.1 |
+| RT-Constrain matching | RFC 4684 §4: a prefix has 0 to 96 bits |
+| Prefix constructors | RFC 4271 §4.3: the bits after the prefix have no meaning. Clamping a length that is too large is our own choice |
+| RTR PDUs | RFC 8210 §5.1 and §5.6 to §5.8. draft-ietf-sidrops-8210bis-31 §5.12 for ASPA, §5.9 and §5.10 for the host bits |
+| BFD packets | RFC 5880 §4.1 and §6.8.6 |
+| BFD detection time | RFC 5880 §6.8.4. The limit of five minutes is our own choice |
+
 ## Negative controls and limits
 
 - The old RTC matcher omitted the upper length guard. Its copy must fail at the subtraction from 96. The old DSCP arm allowed a two-octet operand. Its copy must fail the single-octet rule on a terminal equality, while the current decoder rejects it.
