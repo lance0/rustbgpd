@@ -12,4 +12,6 @@
   are unchanged. With BMP Loc-RIB monitoring on, or while route selection is
   held after a restart of rustbgpd itself, kept and returning routes are still
   selected again.
+  A returning unicast route is also selected again during an RPKI or ASPA
+  validation walk.
   [Details](../docs/reference/rib-lifecycle.md#session-ends).
