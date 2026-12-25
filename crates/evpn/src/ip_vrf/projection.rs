@@ -58,10 +58,8 @@
 //! IRB recursive lookup. GW-IP overlay-index Type 5 routes (non-zero
 //! Gateway Address, ESI zero) resolve that inner MAC recursively from a
 //! matching Type 2 MAC/IP route in an L2VNI linked to the target
-//! IP-VRF. ESI overlay-index Type 5 routes (non-zero ESI) resolve
-//! through scoped EAD-per-EVI protected-recursion input only when that
-//! input identifies exactly one single-active remote VTEP; all-active,
-//! ambiguous, and unresolved shapes stay fail-closed.
+//! IP-VRF. ESI overlay-index Type 5 routes (non-zero ESI) are refused
+//! ([`DropReason::UnsupportedEsiOverlayIndex`]).
 //!
 //! ## Self-origination filter
 //!
@@ -104,16 +102,11 @@ pub struct ProjectedIpPrefixRoute {
     /// non-zero values use RFC 9135 §9.2 overlay-index recursion
     /// through Type 2 MAC/IP state.
     pub gateway: IpAddr,
-    /// Type 5 Ethernet Segment Identifier. Non-zero values are RFC
-    /// 9136 §4.3 ESI overlay-index routes; projection resolves the
-    /// bounded single-active receive shape only when callers provide
-    /// scoped EAD-per-EVI protected-recursion input.
+    /// Type 5 Ethernet Segment Identifier. A non-zero value is an RFC
+    /// 9136 §4.3 ESI overlay index; such a route is never imported.
     pub esi: EthernetSegmentIdentifier,
-    /// Type 5 Ethernet Tag. The VLAN-based service-interface model
-    /// usually carries zero, but RFC 9136 §4.3 ESI overlay-index
-    /// recursion is scoped by the Type 5's Ethernet Tag and matching
-    /// EAD-per-EVI state, so the receive-side DTO must preserve it
-    /// for single-active ESI overlay-index protected recursion.
+    /// Type 5 Ethernet Tag. Zero in the VLAN-based service-interface
+    /// model; a route with a non-zero tag is never imported.
     pub ethernet_tag: EthernetTagId,
     /// L3VNI from the route's MPLS label slot (RFC 8365: VXLAN VNI
     /// carried in the MPLS label field).
@@ -1191,6 +1184,68 @@ mod tests {
                     "label {label}, {router_mac:?}"
                 );
             }
+        }
+    }
+
+    /// The checks that every Type 5 route passes first keep their reasons for
+    /// a route with an ESI. Each IP-VRF that the route matches counts its own.
+    #[test]
+    fn earlier_checks_name_the_drop_of_an_esi_route() {
+        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
+        vrfs.insert(vrf_with("green", 6000, "10.0.0.1", &["65000:6000"]))
+            .unwrap();
+        let both: &[&str] = &["65000:5000", "65000:6000"];
+        for (next_hop, rts, label, tag, want) in [
+            ("10.0.0.1", both, 5000, 0, vec![("blue", "self_originated")]),
+            (
+                "10.0.0.2",
+                &["65000:1"],
+                5000,
+                0,
+                vec![(UNSCOPED_DROP_VRF_LABEL, "no_matching_ip_vrf")],
+            ),
+            (
+                "10.0.0.2",
+                both,
+                5000,
+                0,
+                vec![
+                    ("blue", "unsupported_esi_overlay_index"),
+                    ("green", "l3vni_mismatch"),
+                ],
+            ),
+            (
+                "10.0.0.2",
+                both,
+                0,
+                0,
+                vec![
+                    ("blue", "unsupported_esi_overlay_index"),
+                    ("green", "unsupported_esi_overlay_index"),
+                ],
+            ),
+            (
+                "10.0.0.2",
+                both,
+                0,
+                10,
+                vec![
+                    ("blue", "non_zero_ethernet_tag"),
+                    ("green", "non_zero_ethernet_tag"),
+                ],
+            ),
+        ] {
+            let mut r = route(v4([10, 1, 0, 0], 24), next_hop, rts);
+            r.esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+            r.l3vni = label;
+            r.ethernet_tag = EthernetTagId(tag);
+            let table = project_ip_prefix_routes(&vrfs, vec![r]);
+            assert!(table.is_empty());
+            let want: BTreeMap<_, _> = want
+                .into_iter()
+                .map(|(vrf, reason)| ((vrf.to_string(), reason), 1))
+                .collect();
+            assert_eq!(table.drop_counts_by_vrf_reason(), want);
         }
     }
 

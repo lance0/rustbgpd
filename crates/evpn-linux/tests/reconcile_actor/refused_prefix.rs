@@ -1,8 +1,11 @@
 //! Kernel rows of a prefix that the L3 plan refuses. In one run the refusal
 //! removes them; after a restart the cleanup of old rows must do the same.
 
+use std::collections::BTreeSet;
+
 use super::*;
 use rustbgpd_evpn::ip_vrf::RemoteIpPrefixKind;
+use rustbgpd_evpn_linux::dataplane::KernelNexthopKind;
 use rustbgpd_evpn_linux::in_memory::{
     InMemoryL3Neighbor, InMemoryL3Route, InMemoryL3VxlanFdb, InMemoryL3VxlanFdbTarget,
 };
@@ -401,5 +404,129 @@ async fn rows_of_an_esi_prefix_from_an_earlier_version_go_away() {
             fresh.shutdown().await;
             h.shutdown().await;
         }
+    }
+}
+
+/// Gateways of the group behind each group row. Every object must exist.
+fn group_gateways(handle: &InMemoryHandle) -> BTreeMap<(u32, MacAddress), BTreeSet<IpAddr>> {
+    let nexthops = handle.nexthop_ops();
+    let mut groups = BTreeMap::new();
+    for (key, row) in handle.l3_vxlan_fdb() {
+        let InMemoryL3VxlanFdbTarget::Nhg { nh_id } = row.target else {
+            continue;
+        };
+        let KernelNexthopKind::Group { member_ids } = &nexthops[&nh_id].kind else {
+            panic!("{nh_id:#x} is not a group");
+        };
+        let gateways = member_ids.iter().map(|id| match nexthops[id].kind {
+            KernelNexthopKind::Member { gateway } => gateway,
+            _ => panic!("{id:#x} is not a member"),
+        });
+        groups.insert(key, gateways.collect());
+    }
+    groups
+}
+
+/// An ordinary route replaces one of two old group rows. The other group
+/// shares its VTEPs, or its Router MAC on another L3VNI, and stays whole until
+/// the cleanup removes its row.
+#[tokio::test(start_paused = true)]
+async fn a_replaced_group_leaves_the_other_group_whole() {
+    const OTHER_IFINDEX: u32 = L3_IFINDEX + 1;
+    let other_vrf_id = IpVrfId::new(102).unwrap();
+    let mut vrfs = l3_ip_vrfs();
+    vrfs.insert(
+        IpVrf::new(
+            "vrf102".to_string(),
+            other_vrf_id,
+            "65000:102".parse().unwrap(),
+            vec!["65000:102".parse().unwrap()],
+            ipa("10.0.0.1"),
+            l3_local_mac(),
+            "vrf102".to_string(),
+            "l3vxlan102".to_string(),
+            L3_TABLE_ID + 1,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let spawn = |deferral| {
+        let h = Harness::spawn(ReconcileActorConfig {
+            l3_adoption_reap_deferral: deferral,
+            ..ReconcileActorConfig::for_tests()
+        });
+        h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+        h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+        h.handle.set_ip_vrf_status(
+            other_vrf_id,
+            IpVrfStatus::Ready {
+                vrf_ifindex: OTHER_IFINDEX + 100,
+                l3vxlan_ifindex: OTHER_IFINDEX,
+                table_id: L3_TABLE_ID + 1,
+                local_vtep_ip: ipa("10.0.0.1"),
+                router_mac: l3_local_mac(),
+            },
+        );
+        h.handle.set_l3vxlan_ifindex(other_vrf_id, OTHER_IFINDEX);
+        h
+    };
+    let group = |vrf_id: IpVrfId, prefix, vteps: [&str; 2], router_mac| {
+        let vteps = vteps.map(ipa);
+        let entry = RemoteIpPrefixEntry::all_active(prefix, vteps, vrf_id.as_u32(), router_mac);
+        (vrf_id, entry.unwrap())
+    };
+    let publish = |h: &Harness, entries: &[(IpVrfId, RemoteIpPrefixEntry)]| {
+        let mut prefixes = RemoteIpPrefixTable::new();
+        for (vrf_id, entry) in entries {
+            prefixes.insert_resolved(*vrf_id, entry.clone());
+        }
+        h.intent_tx
+            .send(l3_intent(1, vrfs.clone(), prefixes))
+            .unwrap();
+    };
+    let vteps = ["10.0.0.2", "10.0.0.3"];
+    let replaced = group(l3_vrf_id(), refused(), vteps, l3_router_mac());
+    let ordinary_route = (l3_vrf_id(), ordinary(refused(), "10.0.0.2"));
+    for (name, ifindex, other) in [
+        (
+            "both VTEPs",
+            L3_IFINDEX,
+            group(l3_vrf_id(), l3_prefix(), vteps, appliance_mac()),
+        ),
+        (
+            "one VTEP",
+            L3_IFINDEX,
+            group(
+                l3_vrf_id(),
+                l3_prefix(),
+                ["10.0.0.3", "10.0.0.4"],
+                appliance_mac(),
+            ),
+        ),
+        (
+            "Router MAC on another L3VNI",
+            OTHER_IFINDEX,
+            group(other_vrf_id, refused(), vteps, l3_router_mac()),
+        ),
+    ] {
+        let whole = BTreeMap::from([(
+            (ifindex, other.1.router_mac),
+            other.1.route_next_hops().iter().copied().collect(),
+        )]);
+        let mut first = spawn(Duration::ZERO);
+        publish(&first, &[replaced.clone(), other.clone()]);
+        wait_for_generation(&mut first, 1).await;
+        let old = first.crash();
+        assert_eq!(group_gateways(&old).len(), 2, "{name}");
+        let mut h = spawn(Duration::from_secs(150));
+        copy_l3_kernel_state(&old, &h.handle);
+        publish(&h, std::slice::from_ref(&ordinary_route));
+        wait_for_generation(&mut h, 1).await;
+        checks(&mut h, 1).await;
+        assert_eq!(group_gateways(&h.handle), whole, "{name}, before");
+        checks(&mut h, 6).await;
+        assert!(group_gateways(&h.handle).is_empty(), "{name}, after");
+        assert!(h.handle.nexthop_ops().is_empty(), "{name}, after");
+        h.shutdown().await;
     }
 }
