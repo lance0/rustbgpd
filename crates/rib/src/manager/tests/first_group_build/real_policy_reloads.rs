@@ -1164,10 +1164,8 @@ fn multi_path_pcb_client(
     (manager, tx, feed, anchor)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "runs one multi-path per_client_best authoritative reload and captures per-poll evals, lookups, and final table state"
-)]
+/// One reload: most evaluations, staged keys and peer lookups in a turn, its
+/// pages, its fallbacks and the final table.
 async fn run_multi_path_pcb_reload(
     rows: u32,
     paths_per_prefix: u32,

@@ -3665,7 +3665,7 @@ fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
             for i in 0..rows {
                 let paths = if peer == peers[0].1 {
                     1 + u32::try_from(next_u64(&mut rng) % 3).unwrap() // 1..=3 paths on primary
-                } else if next_u64(&mut rng) % 3 != 0 {
+                } else if !next_u64(&mut rng).is_multiple_of(3) {
                     1 + u32::try_from(next_u64(&mut rng) % 2).unwrap()
                 } else {
                     0
@@ -3675,7 +3675,7 @@ fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
                     let mut r = make_route_with_lp(prefix(i), ip, lp);
                     r.path_id = path_id;
                     batch.push(r);
-                    if path_id > 0 && next_u64(&mut rng) % 5 == 0 {
+                    if path_id > 0 && next_u64(&mut rng).is_multiple_of(5) {
                         withdraw.push((Prefix::V4(prefix(i)), path_id));
                     }
                 }
@@ -3749,7 +3749,7 @@ fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
                 manager.handle_update(super::lifecycle::test_peer_up(src_peer, 2, out));
                 let mut refreshed = Vec::new();
                 for i in 0..rows {
-                    if next_u64(&mut rng) % 3 == 0 {
+                    if next_u64(&mut rng).is_multiple_of(3) {
                         let lp = 120 + u32::try_from(next_u64(&mut rng) % 100).unwrap();
                         refreshed.push(make_route_with_lp(prefix(i), src_ip, lp));
                     }
@@ -3789,7 +3789,7 @@ fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
                 manager.handle_update(super::lifecycle::test_peer_up(src_peer, 2, out));
                 let mut r2 = Vec::new();
                 for i in 0..rows {
-                    if next_u64(&mut rng) % 2 == 0 {
+                    if next_u64(&mut rng).is_multiple_of(2) {
                         r2.push(make_route_with_lp(prefix(i), src_ip, 260));
                     }
                 }
