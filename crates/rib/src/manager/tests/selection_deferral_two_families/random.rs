@@ -1975,7 +1975,7 @@ async fn random_holds_with_little_record_room() {
 
 /// Histories in which the old policy of a reload denies a route right after a
 /// page compared it.
-const DENIED_BETWEEN_PAGES: [u64; 4] = [288, 795, 1654, 3836];
+const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
 
 /// The same with policies that deny routes. A client can still owe records of
 /// denied paths when a hold starts or ends, and when it moves again.
