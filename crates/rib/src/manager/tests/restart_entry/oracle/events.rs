@@ -267,6 +267,7 @@ impl Side {
         self.set_limit(1, limited.address, limit).await;
     }
 
+    #[expect(clippy::too_many_lines, reason = "one arm for each event")]
     async fn event(&mut self, event: Event, long_lived: bool) {
         match event {
             Event::Nothing => {}
@@ -479,6 +480,10 @@ async fn until(reached: impl Fn() -> bool) {
 
 /// `event` after `turns` turns of the job ends like the full entry, before
 /// and after every timer. Returns whether pages were left behind it.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one sequence runs against both managers"
+)]
 async fn check(
     job: Job,
     event: Event,

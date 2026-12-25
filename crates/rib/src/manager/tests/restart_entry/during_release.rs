@@ -133,6 +133,7 @@ enum Leaves {
 
 /// `[selected, staged]` by the pages in total and in their longest turn, for a
 /// source with `count` rows, `clients` groups and a second family that waits.
+#[expect(clippy::too_many_lines, reason = "one setup serves every way to leave")]
 async fn leave_in_pages(
     leaves: Leaves,
     releasing: bool,

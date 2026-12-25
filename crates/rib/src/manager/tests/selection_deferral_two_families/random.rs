@@ -744,6 +744,10 @@ impl World {
         })
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one manager with every choice of the seed"
+    )]
     fn shaped(
         seed: u64,
         record_limit: Option<usize>,
