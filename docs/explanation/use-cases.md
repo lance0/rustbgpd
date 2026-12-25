@@ -812,8 +812,7 @@ than reflected; see the
   ADR-0059 (v0.19.0) adds receive-path aliasing-ECMP via FDB
   nexthop groups (M40 FRR-validated). Shipped since: receive-side
   RFC 9135 overlay-index Type 5 recursion, native GW-IP + ESI
-  overlay-index Type 5 origination, single-active (M71) / all-active
-  (M72) ESI overlay-index Type 5 receive. Supported decomposable runtime edits
+  overlay-index Type 5 origination. Supported decomposable runtime edits
   commit live; L3VNI/device/table IP-VRF identity changes remain restart-required. See the
   [runtime convergence contract](../project/evpn-enablement.md#gate-7b--kernel-reconciliation--origination)
   for dependency-cycle rejection and mid-sequence fail-stop behavior.
@@ -898,8 +897,7 @@ measurement path.
   (v0.19.0) adds receive-path aliasing-ECMP via FDB nexthop
   groups (M40 FRR-validated). Shipped since: receive-side RFC 9135
   overlay-index Type 5 recursion, native GW-IP + ESI overlay-index
-  Type 5 origination, single-active (M71) / all-active (M72) ESI
-  overlay-index Type 5 receive; remaining EVPN work includes
+  Type 5 origination; remaining EVPN work includes
   Linux softswitch local-bias and
   service-provider route families. See
   [docs/project/evpn-enablement.md](../project/evpn-enablement.md)
@@ -1013,9 +1011,7 @@ Be honest about where rustbgpd isn't the right tool:
   FRR-validated). Auto-derived RTs, Type 5 gRPC injection
   including non-zero Gateway Address, receive-side RFC 9135
   overlay-index recursion, native GW-IP overlay-index Type 5
-  origination, single-active ESI overlay-index Type 5 receive
-  with M71 GoBGP proof, all-active ESI overlay-index Type 5
-  receive with M72 GoBGP proof, duplicate-MAC remote suppression +
+  origination, duplicate-MAC remote suppression +
   manual clear, and production-default DF/non-DF BUM suppression
   have also shipped. **Still missing for full VTEP parity:**
   Linux softswitch local-bias split-horizon,

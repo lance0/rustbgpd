@@ -156,4 +156,5 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - How a hold starts and ends: which peers it waits for, and the timer. The [End-of-RIB wait model](../eor-wait/README.md) covers that.
 - The first table of a client with Add-Path send, which never joins a group. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
 - VPN, EVPN, FlowSpec and other families besides IPv4 and IPv6 unicast, which keep records of their own.
+- A client that connects while a release runs. The code gives it the rest of its table in pages behind the release, and treats the routes that it was already sent as current. The RIB tests in [late_clients.rs](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/late_clients.rs) cover it.
 - A policy that changes while a client is down, and failures between the RIB and the client's socket.

@@ -587,9 +587,9 @@ controller-driven injection for Type 2 / Type 3. What remains:
   originator from a 5 s poll to a push-notified RIB broadcast for
   sub-second mobility convergence. Later EVPN work added remote
   duplicate-MAC suppression + manual clear, native GW-IP overlay-index
-  Type 5 origination, single-active ESI overlay-index Type 5 receive
-  (M71), all-active ESI overlay-index Type 5 receive (M72), and
-  receive-side overlay-index recursion. The remaining VTEP tail is the
+  Type 5 origination and receive-side GW-IP overlay-index recursion. Type 5
+  routes with an ESI overlay index are reflected but not installed. The
+  remaining VTEP tail is the
   ADR-0063 mixed-edit runtime boundary, the Linux softswitch local-bias
   split-horizon gap, the unsupported parts of VLAN-aware bundle service
   (tag-scoped multi-homing, locally assigned VNIs and Type 5 routes with a

@@ -2347,17 +2347,26 @@ class RetirementReceiptTests(unittest.TestCase):
                 with self.assertRaises(receipt.InvalidReceipt):
                     receipt.validate_retirement_log(self.log(row), "full-vpn", "retirement-full", measured=measured)
 
+    def test_retirement_accepts_one_call_per_vpn_group_and_no_other_count(self):
+        for calls, groups, valid in ((1, 1, True), (1, 2, True), (2, 2, True),
+                                     (0, 1, False), (2, 1, False), (3, 2, False)):
+            with self.subTest(calls=calls, groups=groups):
+                row = self.row()
+                row["vpn_stage"].update(calls=calls, groups=groups)
+                if valid:
+                    receipt.validate_retirement_log(self.log(row), "full-vpn", "retirement-full")
+                else:
+                    with self.assertRaises(receipt.InvalidReceipt):
+                        receipt.validate_retirement_log(self.log(row), "full-vpn", "retirement-full")
+
     def test_retirement_control_changes_only_the_existing_stage_retirement(self):
         source = Path(receipt.__file__).resolve().parents[2] / receipt.RETIREMENT_SOURCE
         original = source.read_text()
         changed = receipt.retirement_control(original)
-        self.assertIn("        drop(vpn_group_stage);\n", changed)
-        # The control's end anchor, spelled the same way the receipt does.
-        anchor = ("        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut || {\n"
-                  "            self.replacement_checkpoint_at(\"selection_vpn\", false);\n"
-                  "        });\n")
-        self.assertEqual(changed.split("        drop(vpn_group_stage);\n", 1)[1],
-                         original.split(anchor, 1)[1])
+        self.assertNotIn("stage.retire_with(", changed)
+        anchor = "            drop(stage);\n"
+        before, after = original.split(anchor)
+        self.assertEqual(changed, before[:before.index("            stage.retire_with(")] + anchor + after)
         with self.assertRaises(receipt.InvalidReceipt):
             receipt.retirement_control(changed)
 

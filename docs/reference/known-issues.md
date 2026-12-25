@@ -11,42 +11,30 @@ resolved.
 
 ## Open issues
 
-- **Taking back a policy reload that denied very many routes can take longer.**
-  This affects v0.90.1. After an export policy reload denies routes to clients
-  of an update group, the RIB writes a record for every denied route and client
-  in the background. The next reload that gives these clients another policy
-  starts only when the records are complete. Other neighbors' updates go on
-  meanwhile. In a test with 70 clients and 400,000 denied routes, writing the
-  records took 44 seconds. The test undid the deny 5 seconds after it was sent:
+- **A policy reload soon after one that changed very many routes can wait.**
+  This affects v0.90.1, and mostly an undo of a reload that denied most routes.
+  After an export policy reload denies routes to clients of an update group, or
+  allows them again, the RIB updates a record for every such route and client in
+  the background. The next reload that gives these clients another policy
+  starts only when the records are complete. Until then the clients keep the
+  routes they have, and other neighbors' updates go on. In tests with 70 clients
+  and 400,000 denied routes, the records took 44 to 54 seconds. The deny was
+  taken back 5 seconds after it was sent, three times with each version:
 
   | | v0.90.0 | v0.90.1 |
   |---|---|---|
-  | All clients have their routes again, counted from the deny | 37 s | 50 s |
-  | Longest wait of another neighbor's update | 28 s | 2.6 s |
+  | All clients have their routes again, counted from the deny | 36 to 40 s | 49 to 67 s |
+  | Longest wait of another neighbor's update | 28 to 30 s | 2.6 to 3.1 s |
 
-  In v0.90.1 the deny reaches all clients within seconds, so they are also
-  without the routes for longer than most were in v0.90.0. An undo sent 75
-  seconds after the deny had arrived took 4 seconds. The wait grows with the
-  number of denied routes times the number of clients, so ordinary policy
+  In v0.90.1 the deny reaches all clients within seconds, so most of them are
+  also without the routes for longer than in v0.90.0. An undo sent 75 seconds or
+  more after the deny had arrived took about 5 seconds. The wait grows with the
+  number of changed routes times the number of clients, so ordinary policy
   changes hardly notice it. A reload that waits for more than 2 minutes fails,
   and the clients keep the policy they have. **What to do:** before you reload a
   policy that could deny most routes, see what it would remove with
   [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
   send it again.
-
-- **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
-  This affects a rustbgpd VTEP that receives such prefixes, for example from a
-  sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
-  shown as installed and no drop counter rises. Its packets go out with the
-  L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
-  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
-  route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
-  that A-D route, so receivers refuse their prefixes and count them as
-  `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
-  `overlay_index_mode = "interface_less"` on the sender. `"gateway_ip"` works
-  too if the receiver is newer than v0.90.0. Such a receiver refuses an ESI
-  prefix (`router_mac_conflict`) when its VTEP also has ordinary prefixes with
-  another Router MAC.
 
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
@@ -457,6 +445,18 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
+- **A route source that drops while route selection resumes after a planned
+  restart can hold the RIB for a long time.** For a source that keeps its
+  routes through Graceful Restart, from more than 1,024 routes, all of its
+  prefixes are then checked against export policy again in one step. The step
+  grows with the source's routes, the policy statements and the number of
+  update groups: about 7 s for 100,000 routes, 10,500 statements and one group
+  on a busy machine. Sessions stay up and `/readyz` stays 200, but updates from
+  other neighbors wait for the step and for part of the remaining release. Look
+  for `slow RIB actor turn` with `kind` `peer_lifecycle` in the log and
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
+  It ends by itself, so do not restart the daemon.
+
 - **Some forced outbound resends beside a waiting family still take one step.**
   After a planned restart, while one unicast family still waits for End-of-RIB,
   a forced resend (for example `rbgp gshut`) runs in one step for clients that
@@ -492,6 +492,19 @@ resolved.
   waits for End-of-RIB, for example after its own restart, uses its own timer.
 
 ## Resolved
+
+- **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
+  (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
+  such a prefix, for example from a sender with `overlay_index_mode = "esi"`,
+  and no drop counter rose. Its packets went out with the L3VNI and the MAC in
+  the route (`overlay_index_mac`). A Linux VTEP drops them unless that MAC is
+  its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D
+  per EVI route. rustbgpd now keeps the route in the BGP table and reflects it,
+  but does not install it, and counts it in `evpn_ip_vrf_remote_prefix_drops`
+  with the reason `unsupported_esi_overlay_index`. A route for the same prefix
+  without an ESI is installed. On the sender, use
+  `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
+  receiver runs v0.90.1 or later.
 
 - **A client without a sent-route record could get the same routes many times
   while an address family waited after a restart (affected: v0.90.1).** The
