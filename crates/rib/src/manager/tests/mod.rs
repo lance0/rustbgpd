@@ -2187,6 +2187,7 @@ mod update_groups_oracle;
 mod update_groups_recovery;
 mod vpn;
 mod vpn_flowspec;
+mod vpn_group_histories;
 mod work_scaling;
 
 mod llgr_add_path_retention;
