@@ -129,7 +129,7 @@ impl RibManager {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
-            ribs,
+            ref ribs,
             rib_out,
             peer_is_rr_client,
             target_is_ebgp,
@@ -148,7 +148,6 @@ impl RibManager {
         // `None` for group staging: split horizon is applied per member
         // at emit time by the VPN source-flip matrix.
         let split_horizon_peer = target.split_horizon_peer();
-        let mut nonempty_vpn_ribs = None;
         for key in keys {
             checkpoint.borrow_mut()();
             let family = vpn_afi_safi(key);
@@ -210,12 +209,8 @@ impl RibManager {
                 // Adj-RIB-In entry for the identity, any received path ID,
                 // that survives SRv6 eligibility, split horizon and RFC 4456 reflection),
                 // rank it, and stage the top N with path IDs 1..=N.
-                let mut candidates: Vec<&VpnRibRoute> = nonempty_vpn_ribs
-                    .get_or_insert_with(|| {
-                        ribs.values()
-                            .filter(|rib| rib.vpn_len() > 0)
-                            .collect::<Vec<_>>()
-                    })
+                let mut candidates: Vec<&VpnRibRoute> = ribs
+                    .with_vpn()
                     .iter()
                     .copied()
                     .flat_map(|rib| {
@@ -402,12 +397,8 @@ impl RibManager {
             // with the vantage's interior cost to each candidate's
             // next-hop. A plain peer keeps the Loc-RIB best, unchanged.
             let best = if let Some((orr_topology, orr_spf)) = orr_ctx {
-                let winner = nonempty_vpn_ribs
-                    .get_or_insert_with(|| {
-                        ribs.values()
-                            .filter(|rib| rib.vpn_len() > 0)
-                            .collect::<Vec<_>>()
-                    })
+                let winner = ribs
+                    .with_vpn()
                     .iter()
                     .copied()
                     .flat_map(|rib| {
@@ -1293,7 +1284,7 @@ impl RibManager {
 
             let context = crate::manager::VpnLabeledStagingContext {
                 loc_rib: &self.loc_rib,
-                ribs: &self.ribs,
+                ribs: crate::manager::StagingRibs::new(&self.ribs),
                 rib_out,
                 peer_is_rr_client: &self.peer_is_rr_client,
                 target_is_ebgp,

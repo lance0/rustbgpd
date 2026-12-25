@@ -708,33 +708,42 @@ impl RtcMembership {
         &EMPTY
     }
 
-    /// Build from unsorted NLRI entries, sorting and deduping them before
-    /// partitioning into the exact list and short list.
     #[cfg(test)]
-    fn from_entries(has_default: bool, mut entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
-        entries.sort_unstable();
-        entries.dedup();
-        Self::from_sorted_entries(has_default, entries)
+    fn from_entries(has_default: bool, entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
+        Self::from_entries_with_checkpoint(has_default, entries, &mut || {})
     }
 
-    /// Build from entries that were already sorted and deduped under the
-    /// caller's readiness checkpoints. The single ownership boundary: every
-    /// lookup value is derived here and never mutated afterwards.
-    fn from_sorted_entries(
+    /// Split unsorted entries into the exact and the short list, and sort and
+    /// dedup each, with a checkpoint per entry and comparison. The single
+    /// ownership boundary: every lookup value is derived here and never
+    /// mutated afterwards.
+    fn from_entries_with_checkpoint(
         has_default: bool,
-        entries: impl IntoIterator<Item = rustbgpd_wire::RtcNlri>,
+        entries: Vec<rustbgpd_wire::RtcNlri>,
+        checkpoint: &mut impl FnMut(),
     ) -> Self {
+        fn sort_and_dedup<T: Ord>(list: &mut Vec<T>, checkpoint: &mut impl FnMut()) {
+            list.sort_unstable_by(|left, right| {
+                checkpoint();
+                left.cmp(right)
+            });
+            list.dedup_by(|left, right| {
+                checkpoint();
+                left == right
+            });
+        }
         let mut exact = Vec::new();
         let mut short = Vec::new();
         for entry in entries {
+            checkpoint();
             if entry.prefix_len == 96 {
                 exact.push(entry.route_target_bits);
             } else {
                 short.push(entry);
             }
         }
-        exact.sort_unstable();
-        exact.dedup();
+        sort_and_dedup(&mut exact, checkpoint);
+        sort_and_dedup(&mut short, checkpoint);
         Self(std::sync::Arc::new(RtcMembershipInner {
             has_default,
             exact,
@@ -783,10 +792,6 @@ impl RtcMembership {
         if inner.has_default {
             return true;
         }
-        if rts.is_empty() {
-            return false;
-        }
-        checkpoint();
         for &rt in rts {
             let bits = rt.as_u64();
             let is_rt = rt.route_target().is_some();
@@ -794,6 +799,7 @@ impl RtcMembership {
             if !is_rt && !is_es_import {
                 continue;
             }
+            checkpoint();
             let found = inner.exact.binary_search_by(|entry| {
                 #[cfg(test)]
                 record_rtc_membership_entry_inspected();
@@ -827,6 +833,45 @@ impl RtcMembership {
     }
 }
 
+/// The neighbors' tables, and those with VPN or labeled-unicast routes, each
+/// listed when a pass first needs them. A pass that stages one key at a time
+/// uses the same list for all of its keys.
+struct StagingRibs<'a> {
+    ribs: &'a HashMap<PeerId, AdjRibIn>,
+    vpn: std::cell::OnceCell<Vec<&'a AdjRibIn>>,
+    labeled: std::cell::OnceCell<Vec<&'a AdjRibIn>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAGING_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> StagingRibs<'a> {
+    fn new(ribs: &'a HashMap<PeerId, AdjRibIn>) -> Self {
+        Self {
+            ribs,
+            vpn: std::cell::OnceCell::new(),
+            labeled: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn with_vpn(&self) -> &[&'a AdjRibIn] {
+        self.vpn.get_or_init(|| self.list(|rib| rib.vpn_len() > 0))
+    }
+
+    fn with_labeled(&self) -> &[&'a AdjRibIn] {
+        self.labeled
+            .get_or_init(|| self.list(|rib| rib.labeled_len() > 0))
+    }
+
+    fn list(&self, has_routes: impl Fn(&AdjRibIn) -> bool) -> Vec<&'a AdjRibIn> {
+        #[cfg(test)]
+        STAGING_LISTS_BUILT.set(STAGING_LISTS_BUILT.get() + 1);
+        self.ribs.values().filter(|rib| has_routes(rib)).collect()
+    }
+}
+
 /// Shared immutable inputs for VPN and labeled-unicast export staging.
 #[expect(
     clippy::struct_excessive_bools,
@@ -834,7 +879,7 @@ impl RtcMembership {
 )]
 struct VpnLabeledStagingContext<'a> {
     loc_rib: &'a LocRib,
-    ribs: &'a HashMap<PeerId, AdjRibIn>,
+    ribs: StagingRibs<'a>,
     rib_out: &'a AdjRibOut,
     peer_is_rr_client: &'a HashMap<PeerId, bool>,
     target_is_ebgp: bool,
@@ -9351,15 +9396,9 @@ impl RibManager {
                 }
             }
         }
-        entries.sort_unstable_by(|left, right| {
+        RtcMembership::from_entries_with_checkpoint(has_default, entries, &mut || {
             self.replacement_checkpoint_at("rtc_membership_sort", false);
-            left.cmp(right)
-        });
-        entries.dedup_by(|left, right| {
-            self.replacement_checkpoint_at("rtc_membership_sort", false);
-            left == right
-        });
-        RtcMembership::from_sorted_entries(has_default, entries)
+        })
     }
 
     /// Membership equality with a publication checkpoint per compared entry.

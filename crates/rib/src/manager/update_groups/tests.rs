@@ -8868,16 +8868,17 @@ fn rtc_membership_lookup_work_is_constant_and_default_and_short_entries_stay_saf
     };
     let one = exact_membership(1..2);
     let thousand = exact_membership(200..1200);
-    let work = |membership: &RtcMembership| {
+    let work_for = |membership: &RtcMembership, queries: &[ExtendedCommunity]| {
         let mut lookups = 0usize;
         crate::manager::reset_rtc_membership_entries_inspected();
-        let hit = membership.matches_any_with_checkpoint(&[query], &mut || lookups += 1);
+        let hit = membership.matches_any_with_checkpoint(queries, &mut || lookups += 1);
         (
             hit,
             lookups,
             crate::manager::rtc_membership_entries_inspected(),
         )
     };
+    let work = |membership: &RtcMembership| work_for(membership, &[query]);
     let one_work = work(&one);
     let thousand_work = work(&thousand);
     assert_eq!(one_work, (false, 1, 1));
@@ -8890,6 +8891,10 @@ fn rtc_membership_lookup_work_is_constant_and_default_and_short_entries_stay_saf
         thousand.shares_storage(&thousand.clone()),
         "a membership clone must share the indexed lookup tables"
     );
+
+    // Each target that is looked up answers readiness.
+    let misses = [100, 101, 102].map(|value| ExtendedCommunity::new(rt(value)));
+    assert_eq!(work_for(&one, &misses), (false, 3, 3));
 
     // Each short prefix is compared, and answers readiness.
     let short = |value: u64| rustbgpd_wire::RtcNlri::new(0, rt(value * 2), 95).unwrap();

@@ -1085,7 +1085,7 @@ impl RibManager {
             let mut ignored_otc_blocked = Vec::new();
             let context = crate::manager::VpnLabeledStagingContext {
                 loc_rib: &self.loc_rib,
-                ribs: &self.ribs,
+                ribs: crate::manager::StagingRibs::new(&self.ribs),
                 rib_out: &group.table,
                 peer_is_rr_client: &self.peer_is_rr_client,
                 target_is_ebgp: group.is_ebgp,
