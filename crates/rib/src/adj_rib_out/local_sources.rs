@@ -60,7 +60,13 @@ impl LocalSources {
 
     /// Set the row, returning whether the key was or is now absent.
     pub(super) fn set(&mut self, key: RouteRowKey, source: Option<LocalExportSource>) -> bool {
+        let shared = self.shared.as_ref().and_then(|rows| rows.rows.get(&key));
         let shadowed = self.shared_row(&key).is_some();
+        if source.is_some() && shared == source.as_ref() {
+            // The shared row serves again, without a copy.
+            let hidden = self.hidden.remove(&key);
+            return !self.own.remove(&key) && hidden;
+        }
         if shadowed {
             self.hidden.insert(key);
         }
@@ -188,6 +194,11 @@ mod tests {
             assert_eq!(rows.iter().len(), plain.len(), "step {step}");
             assert_eq!(rows.is_empty(), plain.is_empty());
         }
+        for n in 0..4 {
+            rows.set(key(n), Some(source(1, true)));
+        }
+        assert_eq!((rows.own.len(), rows.hidden.len()), (0, 0), "no copies");
+        assert_eq!(rows.len(), 4);
         rows.share(Some(shared));
         assert_eq!((rows.len(), rows.get(&key(0))), (4, Some(&source(1, true))));
         rows.clear();

@@ -2254,7 +2254,6 @@ impl RibManager {
             destination,
             page_source_retirement,
             source_batch,
-            true,
         );
     }
 
@@ -2293,7 +2292,7 @@ impl RibManager {
         destination: usize,
     ) {
         let last = self.group_ribs[&source].members.len() == 1;
-        self.transfer_policy_member(peer, source, destination, last, None, false);
+        self.transfer_policy_member(peer, source, destination, last, None);
         self.group_ribs
             .get_mut(&destination)
             .expect("installed group")
@@ -2310,10 +2309,9 @@ impl RibManager {
         destination: usize,
         page_source_retirement: bool,
         source_batch: Option<u64>,
-        ledger_moved: bool,
     ) {
         // Every mover can leave the source control index for the retiring table.
-        if self.leave_group_keeping_table(source, peer, page_source_retirement, ledger_moved) {
+        if self.leave_group_keeping_table(source, peer, page_source_retirement) {
             let paged = page_source_retirement
                 && match self.detach_transition_source(source, source_batch) {
                     Ok(()) => true,

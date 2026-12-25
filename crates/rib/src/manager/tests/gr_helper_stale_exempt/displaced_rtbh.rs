@@ -271,8 +271,7 @@ fn an_rtbh_sent_by_a_policy_change_leaves_in_a_hold() {
 }
 
 /// Reading which routes a policy change injected into its clients' tables
-/// costs one walk of those routes, however many clients move together. The
-/// next change does not copy the withdrawn ones for each client either.
+/// costs one walk of those routes, however many clients move together.
 #[test]
 fn a_shared_policy_change_reads_injected_routes_once_for_all_clients() {
     const ROUTES: usize = 64;
@@ -297,18 +296,13 @@ fn a_shared_policy_change_reads_injected_routes_once_for_all_clients() {
         let mut work = Vec::new();
         for denied in [&denied[..], &[], &denied[..1]] {
             let read = || {
-                let count = |work: super::super::work_scaling::Work, stage| {
-                    work.get(stage).copied().unwrap_or(0)
-                };
-                [
-                    count(crate::manager::slice_timing::group_work(), "moved_source"),
-                    count(crate::manager::slice_timing::checkpoints(), "group_leave"),
-                ]
+                let work = crate::manager::slice_timing::group_work();
+                work.get("moved_source").copied().unwrap_or(0)
             };
             let before = read();
             set_policy_of(&mut manager, &peers, denied, clean);
             let after = read();
-            work.push([after[0] - before[0], after[1] - before[1]]);
+            work.push(after - before);
             for client in &mut receivers {
                 while client.try_recv().is_ok() {}
             }
@@ -318,6 +312,310 @@ fn a_shared_policy_change_reads_injected_routes_once_for_all_clients() {
     for clean in [false, true] {
         let (small, large) = (measure(8, clean), measure(32, clean));
         assert_eq!(small, large, "clean={clean}");
-        assert!(small[1][0] >= ROUTES, "clean={clean}: {small:?}");
+        assert!(small[1] >= ROUTES, "clean={clean}: {small:?}");
+    }
+}
+
+/// Connect a restart-helper client of AS `asn` under `policy`; `controls`
+/// makes it a per-client-best client that follows control communities.
+fn connect_under(
+    manager: &mut RibManager,
+    address: Ipv4Addr,
+    policy: &[Prefix],
+    asn: u32,
+    controls: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let peer = peer_v4(address);
+    let session_id = u64::from(address.octets()[3]);
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![FAMILY],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    if controls {
+        manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id,
+            rs_control_asn: Some(65000),
+        });
+    }
+    let (tx, rx) = mpsc::channel(64);
+    let mut up = super::super::lifecycle::test_peer_up(peer, session_id, tx);
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        export_policy,
+        per_client_best,
+        peer_asn,
+        is_ebgp,
+        ..
+    } = &mut up
+    {
+        *sendable_families = vec![FAMILY];
+        *export_policy = (!policy.is_empty()).then(|| deny_prefixes_chain(policy));
+        *per_client_best = controls;
+        *peer_asn = asn;
+        *is_ebgp = true;
+    }
+    manager.handle_update(up);
+    rx
+}
+
+/// End `address`'s session, take the learned route away, and let the client
+/// return in a hold. Returns whether it still has `key` in the hold.
+fn has_key_in_the_next_hold(
+    manager: &mut RibManager,
+    address: Ipv4Addr,
+    key: (Prefix, u32),
+    end: impl FnOnce(&mut RibManager),
+    reconnect: impl FnOnce(&mut RibManager) -> mpsc::Receiver<OutboundRouteUpdate>,
+) -> bool {
+    clean_end_of(manager, address, u64::from(address.octets()[3]));
+    end(manager);
+    let _waiter = connect_waiter_for(manager, WAITER, &[FAMILY]);
+    assert!(manager.selection_deferred(FAMILY));
+    let mut new = reconnect(manager);
+    let mut rib = PeerRib::from([(key, true)]);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut new, &mut rib, None), 0, "in the hold");
+    }
+    rib.contains_key(&key)
+}
+
+/// Two clients that had an RTBH join the group of one that never had it. A
+/// learned route follows at the same prefix. After the clients' next flap,
+/// the RTBH leaves those that had it, and the third keeps the learned route
+/// until the release.
+#[test]
+fn a_client_that_never_had_an_rtbh_keeps_the_learned_route_after_others_join_it() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 87);
+    let other = [Prefix::V4(host(7, 1))];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    for clean in [false, true] {
+        for (client, had_rtbh) in [(THIRD, false), (OBSERVER, true)] {
+            let mut manager = manager_with_dormant_waiter();
+            let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+            let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+            let _client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+            inject_rtbh(&mut manager, prefix);
+            delete(&mut manager, prefix);
+            let _third = connect_under(&mut manager, THIRD, &other, 65002, false);
+            let group = manager.grouped_member_of(peer_v4(THIRD));
+            assert_ne!(group, manager.grouped_member_of(peer_v4(MATE)));
+            set_policy_of(
+                &mut manager,
+                &[peer_v4(OBSERVER), peer_v4(MATE)],
+                &other,
+                clean,
+            );
+            for peer in [OBSERVER, MATE, THIRD] {
+                assert_eq!(manager.grouped_member_of(peer_v4(peer)), group);
+            }
+            announce(&mut manager, [prefix]);
+            let has = has_key_in_the_next_hold(
+                &mut manager,
+                client,
+                key,
+                |manager| withdraw_received(manager, prefix),
+                |manager| connect_under(manager, client, &other, 65002, false),
+            );
+            assert_eq!(has, !had_rtbh, "{client} clean={clean}");
+        }
+    }
+}
+
+/// A control community hides the learned winner from one client, which gets
+/// the RTBH behind it. A policy change denies both, and the client drops
+/// before it reads that. The RTBH must leave it inside the hold.
+#[test]
+fn an_rtbh_behind_a_route_hidden_by_controls_leaves_after_a_policy_change() {
+    let prefix = host(9, 1);
+    let key = (Prefix::V4(prefix), 0);
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+    let mut mate = connect_under(&mut manager, MATE, &[], 65005, true);
+    let mut client = connect_under(&mut manager, OBSERVER, &[], 65004, true);
+    let mut route = make_route_with_lp(prefix, SOURCE, 100);
+    AttrSet::edit(&mut route.attributes, |attributes| {
+        attributes.push(PathAttribute::Communities(vec![65004]));
+    });
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: u64::from(SOURCE.octets()[3]),
+        announced: vec![route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let mut local = make_route_with_lp(prefix, SOURCE, 50);
+    set_peer(&mut local, crate::PeerId::LOCAL);
+    local.origin_type = crate::route::RouteOrigin::Local;
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectRoute {
+        route: local,
+        reply,
+    });
+    result.try_recv().unwrap().unwrap();
+    for (rx, injected) in [(&mut mate, false), (&mut client, true)] {
+        let last = std::iter::from_fn(|| rx.try_recv().ok())
+            .flat_map(|update| update.announce.to_vec())
+            .last()
+            .unwrap();
+        assert_eq!(last.peer == crate::PeerId::LOCAL, injected);
+    }
+    set_policy(&mut manager, &[key.0]);
+    let has = has_key_in_the_next_hold(
+        &mut manager,
+        OBSERVER,
+        key,
+        |manager| {
+            delete(manager, prefix);
+            withdraw_received(manager, prefix);
+        },
+        |manager| connect_under(manager, OBSERVER, &[key.0], 65004, true),
+    );
+    assert!(!has, "the denied RTBH stays");
+}
+
+/// The encoder refuses an injected route for one client. A policy change
+/// that leaves the route alone does not record it as sent.
+#[test]
+fn a_policy_change_does_not_record_a_refused_injected_route_as_sent() {
+    let mut manager = manager_with_dormant_waiter();
+    let (refused, sent) = (host(1, 1), host(1, 2));
+    let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+    let encoder = super::super::exportability::MockExactExportEncoder::accepting(1);
+    encoder.set_profile(2, [ExactExportKey::Unicast(Prefix::V4(refused), 0)]);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: peer_v4(OBSERVER),
+        session_id: u64::from(OBSERVER.octets()[3]),
+        encoder,
+    });
+    let _client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+    inject_rtbh(&mut manager, refused);
+    inject_rtbh(&mut manager, sent);
+    let recorded = |manager: &RibManager| {
+        [refused, sent].map(|prefix| {
+            manager.adj_ribs_out[&peer_v4(OBSERVER)]
+                .local_export_source(&Prefix::V4(prefix), 0)
+                .is_some()
+        })
+    };
+    assert_eq!(recorded(&manager), [false, true]);
+    set_policy(&mut manager, &[Prefix::V4(host(7, 1))]);
+    assert!(manager.peer_unexportable.contains_key(&peer_v4(OBSERVER)));
+    assert_eq!(recorded(&manager), [false, true], "after the change");
+}
+
+/// In a per-client-best group the paths of one injected prefix share a slot:
+/// more paths cost no more lookups.
+#[test]
+fn a_policy_change_reads_each_injected_prefix_once() {
+    let measure = |paths: u32| {
+        let mut manager = manager_with_dormant_waiter();
+        let clients = [OBSERVER, MATE];
+        let _rx = clients.map(|peer| connect_under(&mut manager, peer, &[], 65002, true));
+        for path_id in 1..=paths {
+            let mut route = make_route(host(1, 1), SOURCE);
+            set_peer(&mut route, crate::PeerId::LOCAL);
+            route.origin_type = crate::route::RouteOrigin::Local;
+            route.path_id = path_id;
+            let (reply, mut result) = oneshot::channel();
+            manager.handle_update(RibUpdate::InjectRoute { route, reply });
+            result.try_recv().unwrap().unwrap();
+        }
+        let read = || {
+            let work = crate::manager::slice_timing::group_work();
+            work.get("moved_source").copied().unwrap_or(0)
+        };
+        let before = read();
+        set_policy(&mut manager, &[Prefix::V4(host(7, 1))]);
+        read() - before
+    };
+    let one = measure(1);
+    assert!(one > 0);
+    assert_eq!(measure(8), one);
+}
+
+/// Reading the injected rows can use up the poll: no client moves in it.
+#[test]
+fn a_policy_change_yields_after_reading_the_injected_routes() {
+    let mut manager = manager_with_dormant_waiter();
+    let peers = [OBSERVER, MATE];
+    let _rx = peers.map(|peer| connect_under(&mut manager, peer, &[], 65002, false));
+    inject_rtbh(&mut manager, host(1, 1));
+    manager.flush_poll_budget = Duration::ZERO;
+    let policy = deny_prefixes_chain(&[Prefix::V4(host(7, 1))]);
+    let mut response = super::super::update_groups::start_clean_transition(
+        &mut manager,
+        &peers.map(peer_v4),
+        &policy,
+    );
+    let read = || {
+        let work = crate::manager::slice_timing::group_work();
+        ["moved_source", "shared_transition_member_commits"]
+            .map(|stage| work.get(stage).copied().unwrap_or(0))
+    };
+    let mut steps = Vec::new();
+    while manager.pending_clean_policy_transition.is_some() {
+        let before = read();
+        super::super::update_groups::step_parked_transition(&mut manager);
+        let after = read();
+        steps.push([after[0] > before[0], after[1] > before[1]]);
+    }
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::ExportPolicyCohortOutcome::Committed)
+    );
+    assert!(
+        steps.contains(&[true, false]) && steps.contains(&[false, true]),
+        "{steps:?}"
+    );
+    assert!(!steps.contains(&[true, true]), "{steps:?}");
+}
+
+/// Clients that had an RTBH join an empty group. Then others that never had
+/// it join the same group.
+#[test]
+fn a_second_cohort_that_never_had_an_rtbh_keeps_the_learned_route() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 87);
+    const FOURTH: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 88);
+    let (other, before) = ([Prefix::V4(host(7, 1))], [Prefix::V4(host(7, 2))]);
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    for clean in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+        let _client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+        inject_rtbh(&mut manager, prefix);
+        delete(&mut manager, prefix);
+        let _third = connect_under(&mut manager, THIRD, &before, 65002, false);
+        let _fourth = connect_under(&mut manager, FOURTH, &before, 65002, false);
+        for pair in [[OBSERVER, MATE], [THIRD, FOURTH]] {
+            set_policy_of(&mut manager, &pair.map(peer_v4), &other, clean);
+        }
+        let group = manager.grouped_member_of(peer_v4(THIRD));
+        assert_eq!(group, manager.grouped_member_of(peer_v4(MATE)));
+        announce(&mut manager, [prefix]);
+        let has = has_key_in_the_next_hold(
+            &mut manager,
+            THIRD,
+            key,
+            |manager| withdraw_received(manager, prefix),
+            |manager| connect_under(manager, THIRD, &other, 65002, false),
+        );
+        assert!(has, "clean={clean}: the client never had the RTBH");
     }
 }

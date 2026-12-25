@@ -5274,23 +5274,30 @@ impl RibManager {
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
+                // Reading the injected rows can take the whole poll.
+                let first = moved.is_none();
                 let moved =
                     moved.unwrap_or_else(|| manager.moved_sources(source, destination));
-                while !prepared.as_slice().is_empty() {
+                let ledger_rows = manager.moved_ledger_rows(source, &moved);
+                let mut spent = first && manager.poll_budget_spent(poll_start);
+                while !spent && !prepared.as_slice().is_empty() {
                     checkpoint();
-                    // Whole members, charged for changed denials and keys
-                    // their rs-control install visits, until one route slice or
-                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
-                    // bounded when every member installs a large control
-                    // index. A member with no install work costs nothing.
+                    // Whole members, charged for changed denials, withdrawn
+                    // blackholes and keys their rs-control install visits,
+                    // until one route slice or COMMIT_MEMBERS_PER_POLL
+                    // members, so one stride stays bounded when every member
+                    // installs a large control index. A member with no install
+                    // work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
                     for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
+                        charged += ledger_rows;
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
+                                + manager.group_ribs[&source].rs_posting_count(rs_control)
                         });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;
@@ -5298,14 +5305,14 @@ impl RibManager {
                     }
                     for member in prepared.by_ref().take(batch) {
                         checkpoint();
-                        manager.commit_clean_policy_transition_member(
+                        manager.commit_moved_member(
                             member.peer,
-                            source,
-                            destination,
+                            (source, destination),
                             page_source,
                             pending.source_batch,
+                            &moved,
+                            true,
                         );
-                        manager.install_moved_sources(member.peer, &moved);
                         manager.record_session_export_policy(
                             member.peer,
                             None,
@@ -5379,9 +5386,7 @@ impl RibManager {
                         manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
-                    if manager.poll_budget_spent(poll_start) {
-                        break;
-                    }
+                    spent = manager.poll_budget_spent(poll_start);
                 }
                 if !prepared.as_slice().is_empty() {
                     pending.phase = Some(CleanPolicyTransitionPhase::CommitMembers {
@@ -11438,20 +11443,20 @@ impl RibManager {
                     self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
                 }
             }
-            self.commit_clean_policy_transition_member(
+            let lags = lagging.contains(&peer);
+            self.commit_moved_member(
                 peer,
-                source,
-                destination,
+                (source, destination),
                 page_source,
                 source_batch,
+                &moved,
+                !lags && !held_peers.contains_key(&peer),
             );
             receipt.membership_moves += 1;
-            if lagging.contains(&peer) {
+            if lags {
                 // Re-flag into the destination's dirty set (the leave
                 // above dropped the source-side flag).
                 self.mark_outbound_dirty(peer);
-            } else if !held_peers.contains_key(&peer) {
-                self.install_moved_sources(peer, &moved);
             }
         }
         if shared_sources.is_some() {

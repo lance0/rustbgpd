@@ -1913,7 +1913,7 @@ impl GroupRibOut {
         });
     }
 
-    fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
+    pub(in crate::manager) fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
         self.rs_all.len() + named(member) + if rs == member { 0 } else { named(rs) }
     }
@@ -5811,20 +5811,18 @@ impl RibManager {
     }
 
     fn leave_group_without_gauge_refresh(&mut self, gid: usize, peer: PeerId) {
-        if self.leave_group_keeping_table(gid, peer, false, false) {
+        if self.leave_group_keeping_table(gid, peer, false) {
             self.remove_group_with_readiness(gid);
         }
     }
 
     /// Leave `gid` and return whether its table is now memberless. The caller
-    /// owns the empty table's removal. With `ledger_moved`, the group that
-    /// the peer joins already has this one's hold ledger.
+    /// owns the empty table's removal.
     fn leave_group_keeping_table(
         &mut self,
         gid: usize,
         peer: PeerId,
         retire_with_table: bool,
-        ledger_moved: bool,
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         self.settle_denial_record(peer);
@@ -5832,8 +5830,7 @@ impl RibManager {
         // reached it; the member's own hold ledger keeps it for a flap after
         // the move. A session teardown has already deregistered the peer and
         // carried what it needs, so it skips the copy.
-        if !ledger_moved
-            && self.outbound_peers.contains_key(&peer)
+        if self.outbound_peers.contains_key(&peer)
             && let Some(group_ledger) = self
                 .hold_exempt_withdrawn
                 .get(&super::HoldWithdrawOwner::Group(gid))
@@ -5906,7 +5903,7 @@ impl RibManager {
                     .group_ribs
                     .get(&gid)
                     .is_some_and(|g| g.members.len() == 1);
-            if self.leave_group_keeping_table(gid, peer, last, false) {
+            if self.leave_group_keeping_table(gid, peer, last) {
                 if let Some(tables) = private
                     && !self.group_ribs[&gid].owns_evpn_routes()
                 {
