@@ -1207,11 +1207,11 @@ async fn native_reload_batch_acknowledgements_preserve_nonexclusive_serials() {
 }
 
 /// Register the harness peers in a real RIB as two update groups that share
-/// the harness's export policy pair: group A is IPv4-only, group B also
-/// negotiates IPv6.
+/// the harness's export policy pairs: the peers at `dual_stack` positions, in
+/// address order, also negotiate IPv6.
 async fn register_split_inventory(
     harness: &mut GenerationHarness,
-    group_a: usize,
+    dual_stack: impl Fn(usize) -> bool,
 ) -> (
     mpsc::Sender<RibUpdate>,
     Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
@@ -1244,7 +1244,7 @@ async fn register_split_inventory(
         .unwrap();
         let (mut registration, receiver) =
             generation_peer_up(peer, session_id, managed.export_policy.clone());
-        if index >= group_a
+        if dual_stack(index)
             && let RibUpdate::PeerUp {
                 sendable_families, ..
             } = &mut registration
@@ -1402,18 +1402,69 @@ async fn installed_chains(
     rows
 }
 
+/// One RIB command of the split walk, as the relay saw it.
+#[derive(Debug, PartialEq)]
+enum SplitStep {
+    Prepare,
+    Clean(usize),
+    Query(usize),
+    Batch(Vec<IpAddr>),
+}
+
+/// Relay the manager's commands to `tx`. Preparations are dropped, so no pair
+/// is promoted, and each update-group query and authoritative batch is held
+/// for `hold` first.
+fn relay_split_steps(
+    harness: &mut GenerationHarness,
+    tx: &mpsc::Sender<RibUpdate>,
+    hold: Duration,
+) -> (Arc<Mutex<Vec<SplitStep>>>, tokio::task::JoinHandle<()>) {
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let steps = Arc::new(Mutex::new(Vec::new()));
+    let (seen, downstream) = (Arc::clone(&steps), tx.clone());
+    let relay = tokio::spawn(async move {
+        while let Some(update) = relay_rx.recv().await {
+            let step = match &update {
+                RibUpdate::PrepareExportPolicyDestination { .. } => {
+                    seen.lock().unwrap().push(SplitStep::Prepare);
+                    continue;
+                }
+                RibUpdate::ReplacePeerExportPolicies { replacements, .. } => {
+                    Some(SplitStep::Clean(replacements.len()))
+                }
+                RibUpdate::QueryNeighborRibSnapshots { peers, .. } => {
+                    tokio::time::sleep(hold).await;
+                    Some(SplitStep::Query(peers.len()))
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                    tokio::time::sleep(hold).await;
+                    Some(SplitStep::Batch(
+                        replacements.iter().map(|r| r.peer.addr()).collect(),
+                    ))
+                }
+                _ => None,
+            };
+            seen.lock().unwrap().extend(step);
+            if downstream.send(update).await.is_err() {
+                break;
+            }
+        }
+    });
+    (steps, relay)
+}
+
 #[tokio::test]
-async fn split_policy_batch_work_count_is_one_page_for_both_group_sizes() {
-    let mut peaks = Vec::new();
-    for group_size in [8usize, 32usize] {
+async fn split_policy_batch_builds_every_group_in_pages() {
+    for group_size in [8usize, 32] {
         let size = (group_size * 2).to_string();
         let fixture = generated_scenario_fixture(&size, &size, &[]);
         let mut harness = GenerationHarness::new(&fixture.load());
-        let (rib_tx, mut receivers) = register_split_inventory(&mut harness, group_size).await;
-        let _source = seed_inventory(&rib_tx, 32_768).await;
-        drain_initial_counts(&mut receivers, 32_768).await;
-        let _ = rustbgpd_rib::bench_group_build_max_step_rows();
-        rustbgpd_rib::bench_group_build_observe_task(Some(harness.rib.id()));
+        let (rib_tx, mut receivers) =
+            register_split_inventory(&mut harness, |index| index >= group_size).await;
+        let _source = seed_inventory(&rib_tx, 12_000).await;
+        drain_initial_counts(&mut receivers, 12_000).await;
+        let pages_before = rustbgpd_rib::authoritative_reload_build_pages();
         std::fs::copy(
             fixture.dir.path().join("gen-b.rpol"),
             fixture.dir.path().join("member.rpol"),
@@ -1424,22 +1475,109 @@ async fn split_policy_batch_work_count_is_one_page_for_both_group_sizes() {
             matches!(outcome, ReloadGenerationOutcome::Applied(_)),
             "group_size={group_size}: {outcome:?}"
         );
-        let peak = rustbgpd_rib::bench_group_build_max_step_rows();
-        rustbgpd_rib::bench_group_build_observe_task(None);
-        peaks.push(peak);
+        assert_eq!(
+            ineligible_reload_fallbacks(&harness.mgr.metrics),
+            0,
+            "group_size={group_size}: a mixed batch built its tables in one RIB step"
+        );
+        // A page visits at most 1,024 rows, and both groups need every row.
+        let pages = rustbgpd_rib::authoritative_reload_build_pages() - pages_before;
+        assert!(
+            pages >= 2 * 12_000 / 1_024,
+            "group_size={group_size}: only {pages} pages"
+        );
         harness.rib.abort();
         harness.shutdown().await;
     }
-    assert_eq!(
-        peaks[0], peaks[1],
-        "the largest RIB step must not depend on client count"
-    );
+}
+
+/// The cohort takes the first export pair. The second one, whose preparation
+/// is refused too, takes the ordinary walk, which splits it as well.
+#[tokio::test]
+async fn ordinary_walk_splits_a_pair_by_update_group() {
+    let fixture = generated_scenario_fixture("8", "8", &[("GEN_EXPORT_PAIRS", "2")]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    // Each pair holds four consecutive peers: two of each update group.
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index % 2 == 1).await;
+    let _source = seed_inventory(&tx, 12_000).await;
+    drain_initial_counts(&mut receivers, 12_000).await;
+    let mut peers: Vec<IpAddr> = harness.mgr.peers.keys().map(|key| key.address).collect();
+    peers.sort();
+    let old_chains = installed_chains(&tx, &harness).await;
+    let (steps, relay) = relay_split_steps(&mut harness, &tx, Duration::ZERO);
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
     assert!(
-        peaks[0] <= 1_024,
-        "a RIB step evaluated {} rows, more than one page",
-        peaks[0]
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
     );
-    assert!(peaks[0] > 0, "the work counter saw no staged rows");
+    let batch = |first: usize| SplitStep::Batch(vec![peers[first], peers[first + 2]]);
+    assert_eq!(
+        *steps.lock().unwrap(),
+        [
+            SplitStep::Prepare,
+            SplitStep::Clean(4),
+            SplitStep::Query(4),
+            batch(0),
+            batch(1),
+            SplitStep::Prepare,
+            SplitStep::Query(4),
+            batch(4),
+            batch(5),
+        ]
+    );
+    assert_eq!(ineligible_reload_fallbacks(&harness.mgr.metrics), 0);
+    for ((peer, old), (_, new)) in old_chains
+        .iter()
+        .zip(&installed_chains(&tx, &harness).await)
+    {
+        assert_ne!(old, new, "{peer} moved to the new policy");
+    }
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
+}
+
+/// The query and each batch take 100 seconds: together more than the two
+/// minutes the walk waits, but each answer renews them.
+#[tokio::test(start_paused = true)]
+async fn an_answered_update_group_query_renews_the_walk_budget() {
+    let fixture = generated_scenario_fixture("4", "4", &[]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
+    let _source = seed_inventory(&tx, 16).await;
+    drain_initial_counts(&mut receivers, 16).await;
+    let (steps, relay) = relay_split_steps(&mut harness, &tx, Duration::from_secs(100));
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    let steps = std::mem::take(&mut *steps.lock().unwrap());
+    assert!(
+        matches!(
+            steps[..],
+            [
+                ..,
+                SplitStep::Query(4),
+                SplitStep::Batch(_),
+                SplitStep::Batch(_)
+            ]
+        ),
+        "{steps:?}"
+    );
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
 }
 
 #[tokio::test]
@@ -1450,7 +1588,7 @@ async fn split_policy_batch_work_count_is_one_page_for_both_group_sizes() {
 async fn stale_update_group_label_loses_only_paging() {
     let fixture = generated_scenario_fixture("4", "4", &[]);
     let mut harness = GenerationHarness::new(&fixture.load());
-    let (tx, mut receivers) = register_split_inventory(&mut harness, 2).await;
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
     let _source = seed_inventory(&tx, 16).await;
     let mut tables = drain_initial_inventory(&mut receivers, 16).await;
     std::fs::copy(
@@ -1562,7 +1700,7 @@ async fn stale_update_group_label_loses_only_paging() {
 async fn refused_second_group_restores_first_group_policy_and_routes_once() {
     let fixture = generated_scenario_fixture("4", "4", &[]);
     let mut harness = GenerationHarness::new(&fixture.load());
-    let (tx, mut receivers) = register_split_inventory(&mut harness, 2).await;
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
     let _source = seed_inventory(&tx, 16).await;
     let mut tables = drain_initial_inventory(&mut receivers, 16).await;
     let old_chains = installed_chains(&tx, &harness).await;

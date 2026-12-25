@@ -5156,6 +5156,9 @@ impl PeerManager {
         self.await_with_readiness(transition, operator_reads).await
     }
 
+    /// The update-group label of each member, in order. `None` when the query
+    /// fails: a dropped reply leaves the budget to one unsplit command, but a
+    /// query that times out has spent it, and that command then fails the walk.
     async fn peer_policy_update_groups(
         &mut self,
         peer_keys: &[PeerKey],
@@ -5199,11 +5202,20 @@ impl PeerManager {
             self.serve_walk_events(budget).await;
             Some(labels)
         } else {
-            debug!("update-group query failed; applying the pair batch as one command");
+            debug!("update-group query failed; not splitting the batch");
             None
         }
     }
 
+    /// Send one authoritative batch per current update group, so the RIB can
+    /// build each destination in pages. A later chunk of the pair joins the
+    /// destinations an earlier one built.
+    ///
+    /// A failure leaves it unknown which members of its batch the RIB moved,
+    /// and the groups before it may already be committed. The rollback
+    /// restores every captured prior either way, since a member can also
+    /// register with the RIB mid-walk and that registration installs the
+    /// chain its session already holds.
     async fn apply_authoritative_batches_by_group(
         &mut self,
         peer_keys: &[PeerKey],
@@ -5240,8 +5252,8 @@ impl PeerManager {
     /// Complete a cohort handoff through the batched authoritative RIB seam.
     ///
     /// Session chains were already applied during cohort setup. One RIB
-    /// command carries every replacement of the cohort: the RIB recomputes
-    /// the memberships together, shares the destination-group build and the
+    /// command carries every replacement of this batch, normally the members
+    /// of one update group: the RIB recomputes the memberships together, shares the destination-group build and the
     /// old→new wire delta across the cohort, and runs ONE distribution pass
     /// — instead of one full-table resync per member. Peers no longer
     /// registered in the RIB are skipped inside the batch (a reconnect

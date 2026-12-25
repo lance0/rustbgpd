@@ -232,9 +232,8 @@ async fn skip_destination_prestage(rib_rx: &mut mpsc::Receiver<RibUpdate>) {
     let _ = reply.send(Err("test: prestage skipped".to_string()));
 }
 
-/// The next RIB command, after handing back a rollback's clean restore
-/// ([`RibUpdate::RestorePeerExportPolicies`]) with no member moved: for a
-/// mock written against the authoritative restore that then follows.
+/// A neighbor snapshot that names no update group, so the walk sends its
+/// members as one batch.
 fn ungrouped_snapshot_response(
     peers: Vec<rustbgpd_rib::PeerId>,
 ) -> rustbgpd_rib::NeighborRibSnapshotResponse {
@@ -262,6 +261,9 @@ fn ungrouped_snapshot_response(
     }
 }
 
+/// The next RIB command, after handing back a rollback's clean restore
+/// ([`RibUpdate::RestorePeerExportPolicies`]) with no member moved: for a
+/// mock written against the authoritative restore that then follows.
 async fn recv_after_clean_restore_raw(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
     loop {
         let update = rib_rx.recv().await?;
@@ -275,6 +277,8 @@ async fn recv_after_clean_restore_raw(rib_rx: &mut mpsc::Receiver<RibUpdate>) ->
     }
 }
 
+/// As [`recv_after_clean_restore_raw`], also answering the update-group query
+/// before an authoritative batch.
 async fn recv_after_clean_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
     loop {
         let update = recv_after_clean_restore_raw(rib_rx).await?;

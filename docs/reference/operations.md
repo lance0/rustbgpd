@@ -1273,8 +1273,9 @@ until its Route Refresh, its session applies the new import policy to every
 UPDATE that arrives, while the routes it sent earlier stay in its Adj-RIB-In
 as the old import policy accepted them; the refresh has the peer resend
 them, and they are then accepted or dropped under the new policy. That
-state lasts for the one step, a RIB batch and the step's refreshes, not for
-the whole change. If the change fails part-way, only the peers of the steps
+state lasts for the one step, its RIB batches and its refreshes, not for
+the whole change. A step sends one RIB batch per update group, so its groups
+can move at different moments. If the change fails part-way, only the peers of the steps
 it reached were touched, and only those are restored.
 
 Elapsed time does not roll the change back, and no walk has a total deadline.
