@@ -1,5 +1,6 @@
 use super::super::super::outbound_prefix_limits::limit_config;
 use super::*;
+use crate::manager::source_departure::departure_page_in_progress;
 use std::cell::Cell;
 
 fn input_visits() -> usize {
@@ -145,10 +146,6 @@ async fn loss_finishes_before_the_waiting_familys_release() {
 }
 
 thread_local! {
-    /// Queued messages applied so far.
-    static APPLIED: Cell<usize> = const { Cell::new(0) };
-    /// `APPLIED` at the end of the last turn, if a page was open then.
-    static IN_PAGE: Cell<Option<usize>> = const { Cell::new(None) };
     /// Turns that left messages in the queue for an open page.
     static WAITED: Cell<usize> = const { Cell::new(0) };
 }
@@ -160,24 +157,27 @@ thread_local! {
 async fn nothing_else_runs_in_an_open_page() {
     let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
     let mut tables = initial(&mut outputs);
-    m.test_primary_update_hook = Some(Arc::new(|_| APPLIED.set(APPLIED.get() + 1)));
+    // A page can end, and a message rightly run, within one turn.
+    m.test_primary_update_hook = Some(Arc::new(|_| {
+        assert!(
+            !departure_page_in_progress(),
+            "a message ran in an open page"
+        );
+    }));
     m.actor_turn_check = Some(|m| {
-        let now = m.departure_page_open().then(|| APPLIED.get());
-        if let (Some(before), Some(now)) = (IN_PAGE.replace(now), now) {
-            assert_eq!(before, now, "a message ran in an open page");
-            WAITED.set(WAITED.get() + usize::from(m.primary_backlog() > 0));
-        }
+        let waits = m.departure_page_open() && m.primary_backlog() > 0;
+        WAITED.set(WAITED.get() + usize::from(waits));
     });
     tx.try_send(down(SOURCE)).unwrap();
     let mut actor = std::pin::pin!(m.run_actor());
     for _ in 0..100 {
         step(actor.as_mut());
-        if IN_PAGE.get().is_some() {
+        if departure_page_in_progress() {
             break;
         }
         tokio::task::yield_now().await;
     }
-    assert!(IN_PAGE.get().is_some(), "no turn ended in a page");
+    assert!(departure_page_in_progress(), "no turn ended in a page");
     let peer = peer_v4(client(0));
     tx.try_send(RibUpdate::RefreshPeerOutbound {
         peer,
