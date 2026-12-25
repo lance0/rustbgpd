@@ -2627,6 +2627,13 @@ out at once. Look for
 `bgp_update_group_recovery_fallback_total` by cause and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
 
+IPv4 and IPv6 unicast are released separately. A client without a sent-route
+record gets the released family right away, although the other one is still
+held: every route once, and conservative withdrawals for everything else that
+it may have. After that it gets only changes. Its resync stays pending until
+the other family is released, and that resync may send the same withdrawals
+again.
+
 If the client changes or leaves its update group before the new policy's
 routes reach it, rustbgpd may send route attributes again after the hold,
 including unchanged attributes.
