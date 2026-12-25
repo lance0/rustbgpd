@@ -114,17 +114,35 @@ struct ReloadSource {
     gid: usize,
     vrp: Option<std::sync::Weak<rustbgpd_rpki::VrpTable>>,
     aspa: Option<std::sync::Weak<rustbgpd_rpki::AspaTable>>,
+    datasets: Vec<u64>,
+}
+
+impl ReloadSource {
+    fn datasets_current(&self, group_ribs: &std::collections::HashMap<usize, GroupRibOut>) -> bool {
+        if self.datasets.is_empty() {
+            return true;
+        }
+        group_ribs
+            .get(&self.gid)
+            .and_then(|group| group.export_chain.as_ref())
+            .is_some_and(|chain| {
+                chain
+                    .compiled()
+                    .referenced_datasets()
+                    .map(|slot| slot.handle.pin().generation)
+                    .eq(self.datasets.iter().copied())
+            })
+    }
 }
 
 pub(super) fn page_memo(memo: &mut ExportMemo) -> &mut ExportMemo {
     // Keep common modified attributes shared across discovery and repair.
     // Each single-best page can add at most one source and one outcome per
-    // key. A reload policy yields at most two outcomes per source, but a
-    // first-group policy can yield one per prefix-specific term. Resetting
-    // above one page of sources or two pages of outcomes bounds retention,
-    // the per-route outcome scan and the drop at three pages; it never
-    // triggers before the source bound for a reload policy. A per-client-best
-    // poll adds at most one of each per candidate unit it spends.
+    // key. Policies with prefix-specific terms can yield multiple outcomes per
+    // source. Resetting above one page of sources or two pages of outcomes
+    // bounds retention, the per-route outcome scan and the drop at three
+    // pages. A per-client-best poll adds at most one of each per candidate
+    // unit it spends.
     if memo.len() > registration_page_rows() || memo.outcomes() > 2 * registration_page_rows() {
         *memo = ExportMemo::default();
     }
@@ -208,17 +226,21 @@ impl FirstGroupPolicy {
         true
     }
 
+    fn datasets_current(&self, chain: &PolicyChain) -> bool {
+        chain
+            .compiled()
+            .referenced_datasets()
+            .map(|slot| slot.handle.pin().generation)
+            .eq(self.datasets.iter().copied())
+    }
+
     fn finish(&self, chain: &mut PolicyChain) -> bool {
         // Generation numbers are monotonic, so this also detects a swap
         // during a page or between an original and its inverse evaluation.
         // Two surviving errors can have different diagnoses. Only the
         // authoritative traversal determines which becomes last_error.
         chain.hit_counters().eval_errors() <= 1
-            && chain
-                .compiled()
-                .referenced_datasets()
-                .map(|slot| slot.handle.pin().generation)
-                .eq(self.datasets.iter().copied())
+            && self.datasets_current(chain)
             && self
                 .superseded
                 .as_ref()
@@ -411,10 +433,23 @@ impl RibManager {
             let table = self.reload_group_table(source, first.export_policy.as_ref());
             let comparison =
                 self.begin_reload_comparison(source, replacements.iter().map(|r| r.peer));
+            let source_datasets = self
+                .group_ribs
+                .get(&source)
+                .and_then(|group| group.export_chain.as_ref())
+                .map(|chain| {
+                    chain
+                        .compiled()
+                        .referenced_datasets()
+                        .map(|slot| slot.handle.pin().generation)
+                        .collect()
+                })
+                .unwrap_or_default();
             let source = Box::new(ReloadSource {
                 gid: source,
                 vrp: self.vrp_table.as_ref().map(std::sync::Arc::downgrade),
                 aspa: self.aspa_table.as_ref().map(std::sync::Arc::downgrade),
+                datasets: source_datasets,
             });
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
@@ -1522,6 +1557,65 @@ impl RibManager {
                     >= BEHIND_TURNS_BEFORE_SEAL)
     }
 
+    fn job_datasets_current(&self, job: &FirstGroupBuild) -> bool {
+        job.reload
+            .as_ref()
+            .is_none_or(|source| source.datasets_current(&self.group_ribs))
+            && job.policy.as_ref().is_none_or(|policy| {
+                policy.datasets_current(
+                    job.table
+                        .export_chain
+                        .as_ref()
+                        .expect("private policy build"),
+                )
+            })
+    }
+
+    fn stage_first_group_non_pcb_page(
+        &mut self,
+        mut job: Box<FirstGroupBuild>,
+    ) -> Result<Box<FirstGroupBuild>, Box<FirstGroupBuild>> {
+        if job.reload.is_some() && !self.job_datasets_current(&job) {
+            return Err(job);
+        }
+        let mut page = self.take_first_group_page();
+        if let Some(policy) = &mut job.policy
+            && !policy.prepare_page(&job.table, &mut page)
+        {
+            return Err(job);
+        }
+        if !page.keys.is_empty() {
+            let prefixes = page.keys.into_iter().collect();
+            if let Some(comparison) = &mut job.comparison {
+                self.forget_reload_rows(comparison, &job.table, &prefixes);
+            }
+            let memo = page_memo(&mut job.memo);
+            job.table = if job.reload.is_some() {
+                #[cfg(any(test, feature = "bench-internals"))]
+                RELOAD_BUILD_PAGES.with(|pages| pages.set(pages.get() + 1));
+                self.stage_private_group_page(job.gid, job.table, &prefixes, true, memo)
+            } else {
+                self.stage_first_group_page(job.gid, job.table, &prefixes, memo)
+            };
+            if let Some(comparison) = &mut job.comparison {
+                self.compare_reload_rows(comparison, &job.table, &prefixes);
+            }
+        }
+        // Errors are never subtracted, so a second one already decides the
+        // fallback at publication. Stop before staging the rest of the table.
+        if job.policy.is_some()
+            && job
+                .table
+                .export_chain
+                .as_ref()
+                .is_some_and(|chain| chain.hit_counters().eval_errors() > 1)
+        {
+            Err(job)
+        } else {
+            Ok(job)
+        }
+    }
+
     /// Stage one bounded page. A completed scan can publish only after all
     /// admitted routes and their distribution have reached the commit frontier.
     fn advance_first_group_page(
@@ -1548,41 +1642,12 @@ impl RibManager {
                 return;
             }
         } else {
-            let mut page = self.take_first_group_page();
-            if let Some(policy) = &mut job.policy
-                && !policy.prepare_page(&job.table, &mut page)
-            {
-                self.fallback_policy_first_group(job);
-                return;
-            }
-            if !page.keys.is_empty() {
-                let prefixes = page.keys.into_iter().collect();
-                if let Some(comparison) = &mut job.comparison {
-                    self.forget_reload_rows(comparison, &job.table, &prefixes);
+            match self.stage_first_group_non_pcb_page(job) {
+                Ok(staged) => job = staged,
+                Err(aborted) => {
+                    self.fallback_policy_first_group(aborted);
+                    return;
                 }
-                let memo = page_memo(&mut job.memo);
-                job.table = if job.reload.is_some() {
-                    #[cfg(any(test, feature = "bench-internals"))]
-                    RELOAD_BUILD_PAGES.with(|pages| pages.set(pages.get() + 1));
-                    self.stage_private_group_page(job.gid, job.table, &prefixes, true, memo)
-                } else {
-                    self.stage_first_group_page(job.gid, job.table, &prefixes, memo)
-                };
-                if let Some(comparison) = &mut job.comparison {
-                    self.compare_reload_rows(comparison, &job.table, &prefixes);
-                }
-            }
-            // Errors are never subtracted, so a second one already decides the
-            // fallback at publication. Stop before staging the rest of the table.
-            if job.policy.is_some()
-                && job
-                    .table
-                    .export_chain
-                    .as_ref()
-                    .is_some_and(|chain| chain.hit_counters().eval_errors() > 1)
-            {
-                self.fallback_policy_first_group(job);
-                return;
             }
         }
         let discovered = self.loc_rib.registration_discovery_finished();
@@ -1741,13 +1806,15 @@ impl RibManager {
     fn finish_first_group_build(&mut self, mut job: Box<FirstGroupBuild>) {
         #[cfg(test)]
         let work = super::slice_timing::GroupBuildWork::start();
-        if let Some(policy) = &job.policy
-            && !policy.finish(
-                job.table
-                    .export_chain
-                    .as_mut()
-                    .expect("private policy build"),
-            )
+        if !self.job_datasets_current(&job)
+            || job.policy.as_ref().is_some_and(|policy| {
+                !policy.finish(
+                    job.table
+                        .export_chain
+                        .as_mut()
+                        .expect("private policy build"),
+                )
+            })
         {
             self.fallback_policy_first_group(job);
             return;

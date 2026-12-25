@@ -5,41 +5,6 @@ use super::{
 };
 use crate::PeerId;
 
-/// The static tag policies used for grouped reloads have one or two literal
-/// community additions. Allow one scalar or inline-prefix deciding term
-/// before the tag. Inspect the compiled terms so TOML and rpol share the gate.
-fn bounded_reload_policy(chain: &PolicyChain) -> bool {
-    use rustbgpd_policy::RouteModifications;
-    use rustbgpd_policy::ir::{MatchExpr, TermAction};
-
-    let compiled = chain.compiled();
-    compiled.referenced_datasets().next().is_none()
-        && compiled.policies.len() <= 1
-        && compiled.policies.iter().all(|policy| {
-            policy.terms.len() <= 2
-                && policy.terms.iter().all(|term| {
-                    matches!(
-                        term.guard,
-                        MatchExpr::True
-                            | MatchExpr::PrefixEq { .. }
-                            | MatchExpr::LocalPref(_)
-                            | MatchExpr::Med(_)
-                            | MatchExpr::RpkiIs(_)
-                    ) && match &term.action {
-                        TermAction::Deny => true,
-                        TermAction::Permit(mods) | TermAction::Done(mods) => {
-                            mods.communities_add.len() <= 2
-                                && mods.same_as(&RouteModifications {
-                                    communities_add: mods.communities_add.clone(),
-                                    ..RouteModifications::default()
-                                })
-                        }
-                        _ => false,
-                    }
-                })
-        })
-}
-
 impl RibManager {
     /// Planning and allocation share one ownership decision without installing
     /// the destination table before the last OLD member has left.
@@ -1148,10 +1113,6 @@ impl RibManager {
             || crate::manager::distribution::otc_role_blocks(group.local_role)
             || (self.cluster_id.is_some() && !group.is_ebgp && !group.is_rr_client)
             || group.export_chain.as_ref() == policy
-            || [group.export_chain.as_ref(), policy]
-                .into_iter()
-                .flatten()
-                .any(|chain| !bounded_reload_policy(chain))
         {
             return None;
         }

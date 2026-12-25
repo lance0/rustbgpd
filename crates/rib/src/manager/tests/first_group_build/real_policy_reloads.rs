@@ -1,15 +1,15 @@
-//! Measurement tests for ordinary route-server export-policy reloads:
+//! Path matrix and regression tests for ordinary route-server export-policy reloads:
 //! - Part 1: path taken, refusal cause, and peak rows in one actor turn across
-//!   policies (a)-(e), three reload changes, 8/32 clients, 4,096/32,768 routes,
-//!   and `per_client_best` off/on.
-//! - Part 2: wall-clock guide for one 1,024-row build page on policies (a), (b),
-//!   and (e) (single-best and 3-path per-client-best).
+//!   policies (a)-(e), three reload changes, above/below threshold, 4/16 clients,
+//!   and `per_client_best` off/on (all five policies use `paged_build` on
+//!   authoritative paths above the threshold).
+//! - Part 2: 1-page candidate and evaluation counts for `per_client_best` with
+//!   8, 32, and 64 paths per prefix.
 //! - Part 3: mixed update groups sharing one export policy moving as one batch
 //!   vs split by update group.
 
 use std::future::{Future, poll_fn};
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use rustbgpd_policy::{NamedPolicy, PolicyChain, rpol::RpolFile, sets::SetStore};
 use rustbgpd_wire::{AsPath, AsPathSegment, PathAttribute};
@@ -24,6 +24,9 @@ use crate::update::{
 };
 
 const PAGE: usize = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+const MATRIX_THRESHOLD: usize = 1_500;
+const MATRIX_ROWS: u32 = 2_048;
+const BELOW_ROWS: u32 = 1_024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PolicyShape {
@@ -35,7 +38,7 @@ enum PolicyShape {
     TwoPolicyChain,
     /// (d) 2 terms with one prefix set.
     TwoTermsWithPrefixSet,
-    /// (e) today's 2-term scalar policy (control; `bounded_reload_policy == true`).
+    /// (e) 2-term scalar policy (control).
     ControlTwoTerms,
 }
 
@@ -108,7 +111,9 @@ fn build_policy(shape: PolicyShape, change: Option<ReloadChange>, rows: u32) -> 
         ""
     };
     let deny5_set = if change == Some(ReloadChange::DenyFivePercent) {
-        if rows <= 4_096 {
+        if rows <= 2_048 {
+            "10.7.0.0/17 ge 24 le 24"
+        } else if rows <= 4_096 {
             "10.15.0.0/16 ge 24 le 24"
         } else {
             "10.120.0.0/14 ge 24 le 24, 10.124.0.0/15 ge 24 le 24"
@@ -209,7 +214,7 @@ policy rs-out {{
             compile_chain(&src, &["rs-out"])
         }
         PolicyShape::ControlTwoTerms => {
-            // Bounded 2-term scalar policy (`bounded_reload_policy == true`):
+            // 2-term scalar control policy:
             // - Base: `route.local-pref >= 250` denies 0 routes (routes have LP 100 or 170).
             // - DenyFivePercent: `route.local-pref >= 150` denies the 5% of routes with LP 170.
             // - AddPrefixInSet: inline exact prefix `route.prefix == 10.0.0.0/24` (MatchExpr::PrefixEq).
@@ -347,8 +352,9 @@ fn setup_manager(
     let (tx, rx) = mpsc::channel(64);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     super::super::distribution_window::untimed_window(&mut manager);
-    // Keep production threshold (10,000 routes) so 4,096 and 32,768 behave as in production.
-    manager.first_group_build_min_routes = crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    // Scaled threshold (`1_500`) keeps 2,048 rows above the gate (2 pages) and
+    // 1,024 rows below it so the full matrix runs in a few seconds in debug.
+    manager.first_group_build_min_routes = MATRIX_THRESHOLD;
     manager.initial_member_replays.min_routes = Some(usize::MAX);
     manager.outbound_row_credit_override = None;
 
@@ -649,10 +655,6 @@ async fn measure_reload(
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "matrix test runs the 5x3 policy/change sweep, 4,096-row threshold check, and 32-client scaling check together"
-)]
 async fn part1_real_policy_reload_path_matrix() {
     let shapes = [
         PolicyShape::FiveTermsWithSets,
@@ -667,22 +669,7 @@ async fn part1_real_policy_reload_path_matrix() {
         ReloadChange::DenyFivePercent,
     ];
 
-    eprintln!(
-        "\n{:<20} | {:<9} | {:>5} | {:>3} | {:<14} | {:<21} | {:>7} | {:>7} | {:>7} | {:>5} | {:>5} | refusals",
-        "policy",
-        "change",
-        "rows",
-        "cli",
-        "mode",
-        "path",
-        "max_bld",
-        "max_evl",
-        "max_inv",
-        "polls",
-        "pages"
-    );
-
-    // 1. Core 32,768-row matrix across all 5 policies x 3 changes, K=8 clients:
+    // 1. Core above-threshold matrix across all 5 policies x 3 changes, K=4 clients:
     //    - non-PCB (clean path as PeerManager drives it)
     //    - non-PCB (direct authoritative, as on datasets/rollback/mixed fallback)
     //    - PCB (direct authoritative, as PeerManager drives it)
@@ -693,143 +680,92 @@ async fn part1_real_policy_reload_path_matrix() {
                 (false, false, "nonpcb:auth"),
                 (true, false, "pcb:auth"),
             ] {
-                let m = measure_reload(32_768, 8, pcb, try_clean, shape, change).await;
-                eprintln!(
-                    "{:<20} | {:<9} | {:>5} | {:>3} | {:<14} | {:<21} | {:>7} | {:>7} | {:>7} | {:>5} | {:>5} | {:?}",
-                    shape.label(),
-                    change.label(),
-                    32_768,
-                    8,
-                    mode_lbl,
-                    m.path,
-                    m.max_build_rows_turn,
-                    m.max_evals_turn,
-                    m.max_inv_rows_turn,
-                    m.polls,
-                    m.reload_pages,
-                    m.refusals,
+                let m = measure_reload(MATRIX_ROWS, 4, pcb, try_clean, shape, change).await;
+                let ctx = format!("{} {} {mode_lbl}", shape.label(), change.label());
+                assert!(
+                    m.max_rows_turn > 0 && m.max_evals_turn > 0 && m.polls > 0,
+                    "{ctx}: {m:?}"
                 );
-                assert!(m.max_rows_turn > 0, "{m:?}");
-                // Key structural assertions:
-                if shape == PolicyShape::ControlTwoTerms {
-                    if !try_clean {
-                        assert_eq!(m.path, "paged_build", "control must run paged_build");
-                        assert!(m.max_build_rows_turn <= PAGE, "{m:?}");
-                    } else if change == ReloadChange::DenyFivePercent {
-                        // 5% of 32,768 = 1,639 denied (>1,024); verify exact path taken.
-                        assert!(
-                            matches!(m.path, "clean_shared" | "prestage+one_step_inv"),
-                            "{m:?}"
-                        );
-                    } else {
-                        assert_eq!(m.path, "clean_shared", "{m:?}");
-                    }
-                } else if !try_clean {
-                    // Policies (a)-(d) all fail `bounded_reload_policy` on authoritative path!
-                    assert_eq!(m.path, "one_step", "{shape:?} {change:?} {mode_lbl}: {m:?}");
-                    assert_eq!(m.max_build_rows_turn, 32_768, "{m:?}");
+                assert!(m.max_inv_rows_turn > 0, "{ctx}: {m:?}");
+                assert_eq!(
+                    m.dest_builds + m.dest_adoptions + usize::from(m.path == "clean_shared"),
+                    1,
+                    "{ctx}: {m:?}"
+                );
+                if try_clean {
+                    assert_eq!(m.path, "clean_shared", "{ctx}: {m:?}");
+                } else {
+                    // All five policies (a)-(e) now take the paged reload build.
+                    assert_eq!(m.path, "paged_build", "{ctx}: {m:?}");
+                    assert!(m.max_build_rows_turn <= PAGE, "{ctx}: {m:?}");
+                    assert!(m.reload_pages >= 2, "{ctx}: {m:?}");
                     assert!(
-                        m.refusals
+                        !m.refusals
                             .iter()
                             .any(|(j, c, _)| j == "reload_build" && c == "ineligible_shape"),
-                        "expected reload_build/ineligible_shape: {m:?}"
+                        "{ctx}: unexpected reload_build/ineligible_shape: {m:?}"
                     );
                 }
             }
         }
     }
 
-    // 2. 4,096-row check (< INITIAL_DUMP_DEFER_MIN_ROUTES=10,000): proves threshold effect
-    //    on (a) 5-term and (e) control; (b)/(c)/(d) repeat (a) identically below 10,000.
+    // 2. Below-threshold check (< MATRIX_THRESHOLD): confirms one-step with no
+    //    `reload_build` fallback on (a) 5-term and (e) control.
     for &shape in &[PolicyShape::FiveTermsWithSets, PolicyShape::ControlTwoTerms] {
         for &change in &[ReloadChange::AddCommunity, ReloadChange::DenyFivePercent] {
-            for (pcb, try_clean, mode_lbl) in
-                [(false, true, "nonpcb:clean"), (true, false, "pcb:auth")]
-            {
-                let m = measure_reload(4_096, 8, pcb, try_clean, shape, change).await;
-                eprintln!(
-                    "{:<20} | {:<9} | {:>5} | {:>3} | {:<14} | {:<21} | {:>7} | {:>7} | {:>7} | {:>5} | {:>5} | {:?}",
-                    shape.label(),
-                    change.label(),
-                    4_096,
-                    8,
-                    mode_lbl,
-                    m.path,
-                    m.max_build_rows_turn,
-                    m.max_evals_turn,
-                    m.max_inv_rows_turn,
-                    m.polls,
-                    m.reload_pages,
-                    m.refusals,
-                );
+            for (pcb, try_clean) in [(false, true), (true, false)] {
+                let m = measure_reload(BELOW_ROWS, 4, pcb, try_clean, shape, change).await;
                 if pcb {
-                    // Below 10,000 routes, even (e) control takes one-step (no reload_build fallback).
-                    assert_eq!(m.path, "one_step", "{shape:?} {change:?} 4096 pcb: {m:?}");
-                    assert_eq!(m.max_build_rows_turn, 4_096);
+                    assert_eq!(m.path, "one_step", "{shape:?} {change:?} below pcb: {m:?}");
+                    assert_eq!(m.max_build_rows_turn, usize::try_from(BELOW_ROWS).unwrap());
+                    assert_eq!(m.refusals, [], "{m:?}");
                 }
             }
         }
     }
 
-    // 3. 32-client scaling check vs 8-client on (a), (b), and (e) at 32,768 routes:
-    //    confirms path & per-turn row count are identical at K=32 vs K=8.
+    // 3. Multi-client check (K=16) on (a), (b), and (e) confirms paged build
+    //    row bounds do not grow with client count.
     for &shape in &[
         PolicyShape::FiveTermsWithSets,
         PolicyShape::TwentyTermsWithSets,
         PolicyShape::ControlTwoTerms,
     ] {
-        for (pcb, try_clean, mode_lbl) in [(false, true, "nonpcb:clean"), (true, false, "pcb:auth")]
-        {
-            let m = measure_reload(
-                32_768,
-                32,
-                pcb,
-                try_clean,
-                shape,
-                ReloadChange::AddCommunity,
-            )
-            .await;
-            eprintln!(
-                "{:<20} | {:<9} | {:>5} | {:>3} | {:<14} | {:<21} | {:>7} | {:>7} | {:>7} | {:>5} | {:>5} | {:?}",
-                shape.label(),
-                "+comm",
-                32_768,
-                32,
-                mode_lbl,
-                m.path,
-                m.max_build_rows_turn,
-                m.max_evals_turn,
-                m.max_inv_rows_turn,
-                m.polls,
-                m.reload_pages,
-                m.refusals,
-            );
-            assert_eq!(
-                m.dest_builds + m.dest_adoptions + usize::from(m.path == "clean_shared"),
-                1
-            );
-        }
+        let m = measure_reload(
+            MATRIX_ROWS,
+            16,
+            true,
+            false,
+            shape,
+            ReloadChange::AddCommunity,
+        )
+        .await;
+        assert_eq!(m.path, "paged_build", "{shape:?} k=16: {m:?}");
+        assert!(m.max_build_rows_turn <= PAGE, "{m:?}");
+        assert!(m.reload_pages >= 2, "{m:?}");
     }
 }
 
 #[test]
-fn part2_page_cost_guide_1024_rows_policies_a_b_e() {
-    // Guide timing for one 1,024-row build page (shared box; run under `--release`).
-    // Measures both single-best (1 candidate/prefix) and PCB (3 candidates/prefix).
+fn part2_pcb_many_candidate_paths_page_counts() {
+    // Verify 1-page row and policy-evaluation counts for per_client_best with
+    // 8, 32, and 64 candidate paths per prefix across permit and deny-all shapes.
     let rows = u32::try_from(PAGE).unwrap();
     let prefixes_set: HashSet<Prefix> = (0..rows).map(|i| Prefix::V4(v4_prefix(i))).collect();
 
-    for (pcb, sources) in [(false, 1u32), (true, 3u32)] {
+    for paths in [8u32, 32u32, 64u32] {
         let (mut manager, _tx, _) = fixture(0);
-        let src_ips = [SOURCE, OTHER, Ipv4Addr::new(192, 0, 2, 3)];
-        for (s_idx, &sip) in src_ips
-            .iter()
-            .take(usize::try_from(sources).unwrap())
-            .enumerate()
-        {
+        for s_idx in 0..paths {
+            let sip = Ipv4Addr::new(
+                192,
+                0,
+                2 + u8::try_from(s_idx / 200).unwrap(),
+                1 + u8::try_from(s_idx % 200).unwrap(),
+            );
             register_test_peer(&mut manager, peer_v4(sip), 0);
-            let lp = 120 - u32::try_from(s_idx).unwrap() * 10;
-            let asn = 65101 + u32::try_from(s_idx).unwrap();
+            let lp = 200 - s_idx;
+            let asn = 65101 + s_idx;
             let batch: Vec<_> = (0..rows)
                 .map(|i| make_rs_route(i, sip, asn, lp, (asn << 16) + 100))
                 .collect();
@@ -837,7 +773,6 @@ fn part2_page_cost_guide_1024_rows_policies_a_b_e() {
             drain_route_chunks(&mut manager);
         }
 
-        // Register one anchor peer so `reload_group_table` creates the exact private table shape.
         let anchor = receiver(1);
         let (out, mut rx) = mpsc::channel(64);
         let mut up = test_peer_up(anchor, 1, out);
@@ -850,7 +785,7 @@ fn part2_page_cost_guide_1024_rows_policies_a_b_e() {
             unreachable!()
         };
         *peer_asn = 65201;
-        *pcb_flag = pcb;
+        *pcb_flag = true;
         manager.handle_update(up);
         while manager.first_group_build.is_some() || manager.registration_runnable() {
             if manager.first_group_build.is_some() {
@@ -862,44 +797,31 @@ fn part2_page_cost_guide_1024_rows_policies_a_b_e() {
         while rx.try_recv().map(delivered).is_ok() {}
         let source_gid = manager.grouped_member_of(anchor).expect("grouped anchor");
 
-        for &shape in &[
-            PolicyShape::ControlTwoTerms,
-            PolicyShape::FiveTermsWithSets,
+        let permit_20t = build_policy(
             PolicyShape::TwentyTermsWithSets,
+            Some(ReloadChange::AddCommunity),
+            MATRIX_ROWS,
+        );
+        let deny_all_2t = compile_chain(
+            "policy p { term d { if route.local-pref >= 10 { reject } } term ok { add community 65000:1; accept } }",
+            &["p"],
+        );
+
+        for (label, pol, expected_evals) in [
+            ("20t_permit", permit_20t, 2 * PAGE),
+            (
+                "2t_deny_all",
+                deny_all_2t,
+                PAGE * usize::try_from(paths).unwrap(),
+            ),
         ] {
-            let pol = build_policy(shape, Some(ReloadChange::AddCommunity), 32_768);
-            // Warm up once, then time 10 single-page stages and report min/median/max us.
-            let mut samples_us = Vec::with_capacity(10);
-            let mut evals_per_page = 0usize;
-            for run in 0..11 {
-                let table = manager.reload_group_table(source_gid, Some(&pol));
-                let mut memo = ExportMemo::default();
-                let before_evals = group_work().get("group_policy_evals").copied().unwrap_or(0);
-                let t0 = Instant::now();
-                let table =
-                    manager.stage_private_group_page(999, table, &prefixes_set, true, &mut memo);
-                let dt = t0.elapsed();
-                let after_evals = group_work().get("group_policy_evals").copied().unwrap_or(0);
-                assert!(!table.table.is_empty());
-                if run > 0 {
-                    samples_us.push(dt.as_micros());
-                    evals_per_page = after_evals - before_evals;
-                }
-            }
-            samples_us.sort_unstable();
-            let median = samples_us[samples_us.len() / 2];
-            let min = samples_us[0];
-            let max = samples_us[samples_us.len() - 1];
-            eprintln!(
-                "PAGE_COST_GUIDE (shared box) | {:<20} | pcb={:<5} (paths={}) | evals={:>4} | min={:>5}us median={:>5}us max={:>5}us",
-                shape.label(),
-                pcb,
-                sources,
-                evals_per_page,
-                min,
-                median,
-                max,
-            );
+            let table = manager.reload_group_table(source_gid, Some(&pol));
+            let mut memo = ExportMemo::default();
+            let before_evals = group_work().get("group_policy_evals").copied().unwrap_or(0);
+            let _table =
+                manager.stage_private_group_page(999, table, &prefixes_set, true, &mut memo);
+            let evals = group_work().get("group_policy_evals").copied().unwrap_or(0) - before_evals;
+            assert_eq!(evals, expected_evals, "paths={paths} {label}");
         }
     }
 }
@@ -923,7 +845,7 @@ async fn part3_mixed_update_groups_sharing_one_policy_refuse_stepped_paths() {
     // and `batched_export_pairs` do), rebuilding 2 * 32,768 = 65,536 rows in 1 turn.
     // Splitting the exact same 8 clients into 2 per-group batches lets BOTH take
     // stepped paths (<= 1,024 rows/turn).
-    let rows = 32_768u32;
+    let rows = MATRIX_ROWS;
     let initial = build_policy(PolicyShape::ControlTwoTerms, None, rows);
     let candidate = build_policy(
         PolicyShape::ControlTwoTerms,
@@ -936,7 +858,7 @@ async fn part3_mixed_update_groups_sharing_one_policy_refuse_stepped_paths() {
         ("mixed_llgr_and_non_llgr", true),
     ] {
         let (mut manager, tx, _) = fixture(0);
-        manager.first_group_build_min_routes = crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+        manager.first_group_build_min_routes = MATRIX_THRESHOLD;
         manager.initial_member_replays.min_routes = Some(usize::MAX);
         manager.outbound_row_credit_override = None;
 

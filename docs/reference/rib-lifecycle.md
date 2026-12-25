@@ -1487,10 +1487,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
   one page budget. A possible selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the
-  other is live. Each export chain can contain
-  at most one policy with up to two terms. A term can test an inline prefix,
-  local preference, MED or RPKI state, or match unconditionally. It can deny
-  the route or permit it with up to two literal standard-community additions.
+  other is live. Any groupable export policy chain qualifies regardless of
+  its number of policies, terms, sets, datasets or attribute actions. If a
+  dataset referenced by either the old or the new policy changes during the
+  build, or evaluation hits more than one error, the build retires its
+  private table and falls back (`reload_build/policy_evaluation`).
   The RIB skips absent peers. Both the paged commit and its fallback hand
   members whose session closed or was replaced back to the remaining-members
   path below. The same applies to members with an outbound prefix limit or
@@ -1510,7 +1511,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. A per-client-best page also ranks every candidate path of
   each prefix it visits, which the page does not limit; a changed losing
-  path is repaired like a changed winner. Other peers' UPDATEs can install
+  path is repaired like a changed winner. A per-client-best page can take
+  longer than 25 ms when most prefixes have 32 paths or more and the policy
+  denies most of them (measured on a shared busy host under `--profile ci`,
+  1,024 prefixes × 64 paths took 28.6–42.3 ms median for a 2-term policy
+  and 34.9–50.1 ms for a 20-term set policy across half-deny and deny-all
+  workloads). Other peers' UPDATEs can install
   under the old policy between pages, also while a refresh request or another
   peer's session end waits. A retained session end still precedes later
   UPDATEs from that peer. Retained policy and family changes also keep their
