@@ -213,8 +213,34 @@ async fn a_neighbor_that_is_taken_after_its_adoption_and_wanted_holds_back_nothi
     h.shutdown().await;
 }
 
-/// The prefix itself goes to the new VTEP, but its old route is not removed yet.
-/// The MAC stays at the old VTEP as long as that route does.
+/// The prefix goes to the new VTEP together with the MAC, but its old route
+/// stays for now. Its packets already belong to the new VTEP, so nothing waits.
+#[tokio::test(start_paused = true)]
+async fn an_old_route_that_goes_along_does_not_hold_back_the_mac() {
+    for restarted in [false, true] {
+        for shared in [false, true] {
+            let mut h = start(&before()).await;
+            if restarted {
+                h = restart(h);
+            }
+            take_neighbor(&h);
+            h.handle.inject_failure_io(Some(remove_route()));
+            let mut want = after(false);
+            want.insert((0, 0), hop(1, MOVED));
+            if shared {
+                want.insert((0, 2), hop(0, NEW));
+            }
+            change(&mut h, &want).await;
+            let sent = (sent_to(&h, 0), sent_to(&h, 1));
+            let new = Some(vtep(1));
+            assert_eq!(sent, (new, new), "restarted {restarted}, shared {shared}");
+            h.shutdown().await;
+        }
+    }
+}
+
+/// The prefix goes to a third VTEP, but its old route is not removed yet. The
+/// MAC stays at the old VTEP as long as that route does.
 #[tokio::test(start_paused = true)]
 async fn a_route_that_is_not_removed_yet_holds_back_the_mac() {
     let since = tokio::time::Instant::now();
@@ -225,11 +251,13 @@ async fn a_route_that_is_not_removed_yet_holds_back_the_mac() {
     }
     take_neighbor(&h);
     h.handle.inject_failure_io(Some(remove_route()));
-    change(&mut h, &[((0, 0), hop(1, MOVED))].into()).await;
-    assert!(has_route(&h, 0));
-    assert_eq!(sent_to(&h, 0), Some(vtep(0)));
+    let mut want = after(false);
+    want.insert((0, 0), hop(2, NEW));
+    change(&mut h, &want).await;
+    assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (Some(vtep(0)), None));
     next_periodic_report(&mut h).await;
-    assert_eq!(sent_to(&h, 0), Some(vtep(1)));
+    let sent = (sent_to(&h, 0), sent_to(&h, 1));
+    assert_eq!(sent, (Some(vtep(2)), Some(vtep(1))));
     h.shutdown().await;
 }
 
@@ -278,6 +306,46 @@ async fn a_route_with_a_new_mac_does_not_hold_back_the_old_one() {
         next_periodic_report(&mut h).await;
         let sent = (sent_to(&h, 0), sent_to(&h, 1));
         assert_eq!(sent, (Some(vtep(0)), Some(vtep(1))));
+        h.shutdown().await;
+    }
+}
+
+/// The old VTEP announces another prefix with its new MAC. That does not end the
+/// need of the left-over route for the old one.
+#[tokio::test(start_paused = true)]
+async fn another_prefix_of_the_old_vtep_does_not_release_the_mac() {
+    let mut h = restart(start(&before()).await);
+    take_neighbor(&h);
+    let mut want = after(false);
+    want.insert((0, 2), hop(0, NEW));
+    let since = tokio::time::Instant::now();
+    change(&mut h, &want).await;
+    while !has_route(&h, 1) {
+        assert!(since.elapsed() < Duration::from_secs(150 + 65));
+        assert!([None, Some(vtep(0))].contains(&sent_to(&h, 0)));
+        h.report_rx.recv().await.unwrap();
+    }
+    assert!(since.elapsed() > Duration::from_secs(150));
+    assert_eq!((has_route(&h, 0), sent_to(&h, 1)), (false, Some(vtep(1))));
+    h.shutdown().await;
+}
+
+/// The other program writes the MAC of another VTEP into the neighbor. The route
+/// over it is as announced, so nothing would ever end a wait for it.
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_route_over_a_foreign_neighbor_does_not_hold_back_the_mac() {
+    let unchanged = ((0, 0), hop(0, NEW));
+    let old = Want::from([unchanged, ((0, 2), hop(2, MOVED))]);
+    for restarted in [false, true] {
+        let mut h = start(&old).await;
+        if restarted {
+            h = restart(h);
+        }
+        take_neighbor(&h);
+        let want = Want::from([unchanged, ((0, 1), hop(1, MOVED))]);
+        change(&mut h, &want).await;
+        next_periodic_report(&mut h).await;
+        assert_eq!(sent_to(&h, 1), Some(vtep(1)), "{restarted}");
         h.shutdown().await;
     }
 }
