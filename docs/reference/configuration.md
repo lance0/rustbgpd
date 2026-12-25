@@ -3060,7 +3060,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
   checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
   also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
-  the IPv6 ones, at the latest until the restart window ends. The
+  the IPv6 ones. If validation is still running when the restart window ends,
+  that family's FlowSpec End-of-RIB waits at most 10 seconds longer; the
+  unicast End-of-RIB still goes out when the window ends. The
   second exception is
   [conditional advertisements](#conditional-advertisements).
 - **Conditional advertisements.** Toward a helper with
@@ -4340,7 +4342,8 @@ address, and a link-local originator is compared together with its interface,
 so neighbors that share a link-local address on different interfaces are
 different originators. After a planned restart, FlowSpec End-of-RIB
 [waits for the unicast routes](#planned-restart-wait-for-returning-neighbors)
-that the rules are checked against. See
+that the rules are checked against, and for pending validation at most 10
+seconds after the restart window ends. See
 [ADR-0135](../adr/0135-flowspec-feasibility.md) for the exact validation and
 revalidation semantics.
 
