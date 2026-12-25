@@ -941,3 +941,175 @@ fn tied_evpn_speakers_select_the_same_route_in_either_order() {
         assert_eq!(best, lower);
     }
 }
+
+/// Build a `RibManager` with `empty_clients` connected neighbors whose
+/// Adj-RIB-In holds only a single IPv4 unicast prefix (zero VPN, EVPN,
+/// labeled-unicast, or `FlowSpec` routes).
+fn manager_with_unicast_only_clients(empty_clients: usize) -> RibManager {
+    let mut manager = manager();
+    for client_idx in 0..empty_clients {
+        let [hi, lo] = u16::try_from(client_idx + 1).unwrap().to_be_bytes();
+        let addr = Ipv4Addr::new(198, 51, hi, lo);
+        let peer = peer_v4(addr);
+        register_test_peer(&mut manager, peer, 0);
+        let unicast = make_route_with_as_path(
+            Ipv4Prefix::new(Ipv4Addr::new(10, 200, hi, lo), 32),
+            addr,
+            vec![65001],
+        );
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![unicast],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        let rib = &manager.ribs[&peer];
+        assert_eq!(
+            (
+                rib.vpn_len(),
+                rib.evpn_len(),
+                rib.labeled_len(),
+                rib.flowspec_len()
+            ),
+            (0, 0, 0, 0)
+        );
+    }
+    assert_eq!(manager.ribs.len(), empty_clients);
+    manager
+}
+
+/// Selection checkpoints for one batch of `keys` routes in each of
+/// `[vpn, evpn, labeled, flowspec, vpn_flowspec]` with `empty_clients`
+/// unicast-only neighbors.
+fn selection_work_with_empty_clients(empty_clients: usize, keys: u8) -> [usize; 5] {
+    let mut manager = manager_with_unicast_only_clients(empty_clients);
+
+    let src = source(0);
+    let src_peer = peer_v4(src);
+    register_test_peer(&mut manager, src_peer, 0);
+    let stage = |work: &super::work_scaling::Work, name| work.get(name).copied().unwrap_or(0);
+
+    let vpn_routes: Vec<_> = (0..keys).map(|k| vpn_route(0, k, 0, 0)).collect();
+    let vpn_work = checkpoints_in(|| receive_vpn(&mut manager, 0, vpn_routes, vec![]));
+
+    let evpn_routes: Vec<_> = (0..keys)
+        .map(|k| make_evpn_imet(src, u32::from(k)))
+        .collect();
+    let evpn_work = checkpoints_in(|| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: src_peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: evpn_routes,
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+    });
+
+    let labeled_routes: Vec<_> = (0..keys).map(|k| labeled_route(0, k, 0, 0)).collect();
+    let labeled_work = checkpoints_in(|| receive_labeled(&mut manager, 0, labeled_routes, vec![]));
+
+    let make_fs = |k: u8, rd: Option<RouteDistinguisher>| {
+        let mut route = crate::test_support::make_flowspec_route(src);
+        route.peer = src_peer;
+        route.rd = rd;
+        route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 1, k, 0), 24)),
+        )];
+        route
+    };
+    let fs_routes: Vec<_> = (0..keys).map(|k| make_fs(k, None)).collect();
+    let fs_work = checkpoints_in(|| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer: src_peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: fs_routes,
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+    });
+
+    // Enable RFC 9117 validation and exercise VPN FlowSpec (rd.is_some()),
+    // which still scans Adj-RIBs-In directly.
+    let mut validated_manager = manager.with_flowspec_validation(65_000);
+    let vpn_rd = Some(RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]));
+    let vpn_fs_routes: Vec<_> = (0..keys).map(|k| make_fs(k, vpn_rd)).collect();
+    let vpn_fs_work = checkpoints_in(|| {
+        validated_manager.handle_update(RibUpdate::RoutesReceived {
+            peer: src_peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vpn_fs_routes,
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut validated_manager);
+    });
+
+    let lens = validated_manager.loc_rib.family_lens();
+    let n = usize::from(keys);
+    assert_eq!(lens.vpn[0], n);
+    assert_eq!(validated_manager.loc_rib.evpn_len(), n);
+    assert_eq!(lens.labeled[0], n);
+    assert_eq!(lens.flowspec[0], n);
+    assert_eq!(lens.flowspec_vpn[0], n);
+
+    [
+        stage(&vpn_work, "selection_vpn"),
+        stage(&evpn_work, "selection_evpn"),
+        stage(&labeled_work, "selection_labeled"),
+        stage(&fs_work, "selection_flowspec"),
+        stage(&vpn_fs_work, "selection_flowspec"),
+    ]
+}
+
+/// Per-key selection work must stay flat from 8 to 128 neighbors whose
+/// Adj-RIB-In holds no routes of the selected family.
+#[test]
+fn selection_skips_empty_neighbor_tables() {
+    let per_key = |clients: usize| {
+        let small = selection_work_with_empty_clients(clients, 16);
+        let large = selection_work_with_empty_clients(clients, 48);
+        let mut slope = [0usize; 5];
+        for i in 0..5 {
+            let delta = large[i] - small[i];
+            assert_eq!(
+                delta % 32,
+                0,
+                "non-integer per-key checkpoints for family {i} at {clients} clients: {small:?} -> {large:?}"
+            );
+            slope[i] = delta / 32;
+        }
+        slope
+    };
+    let at_8 = per_key(8);
+    let at_128 = per_key(128);
+    assert_eq!(
+        at_8, at_128,
+        "selection checkpoints per key grew with empty neighbors (8 vs 128 clients): {at_8:?} -> {at_128:?}"
+    );
+    for (i, &count) in at_128.iter().enumerate() {
+        assert!(
+            (1..=4).contains(&count),
+            "unexpected per-key selection checkpoints for family {i}: {count} ({at_128:?})"
+        );
+    }
+}

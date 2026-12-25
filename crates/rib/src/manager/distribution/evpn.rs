@@ -1033,13 +1033,20 @@ impl RibManager {
             });
         #[cfg(test)]
         let reserved = changed_keys.capacity();
+        let evpn_peers: Vec<PeerId> = if affected.is_empty() {
+            Vec::new()
+        } else {
+            self.ribs
+                .iter()
+                .filter_map(|(peer, rib)| (rib.evpn_len() > 0).then_some(*peer))
+                .collect()
+        };
         for key in affected {
             checkpoint();
-            let candidates: Vec<&EvpnRibRoute> = self
-                .ribs
-                .values()
+            let candidates: Vec<&EvpnRibRoute> = evpn_peers
+                .iter()
                 .inspect(|_| checkpoint())
-                .filter_map(|rib| rib.get_evpn(key))
+                .filter_map(|peer| self.ribs.get(peer)?.get_evpn(key))
                 .collect();
             // Capture old state BEFORE recompute_evpn so the event-type
             // derivation below distinguishes Added / Withdrawn /
