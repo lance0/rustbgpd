@@ -1269,6 +1269,9 @@ pub struct RibManager {
     /// neither continuous unicast churn nor a long settle time can delay
     /// End-of-RIB past the restart window.
     planned_restart_deadline: Option<tokio::time::Instant>,
+    /// End of the validation grace after that window, for `FlowSpec` End-of-RIB
+    /// only.
+    flowspec_validation_grace: Option<tokio::time::Instant>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
     /// While staging, retain explicitly requested retries, including cross-family
@@ -1879,6 +1882,8 @@ const RTC_EOR_HOLD_CAP: std::time::Duration = std::time::Duration::from_secs(60)
 /// [`RTC_EOR_HOLD_CAP`]: a peer that never refreshes then deletes its stale
 /// routes, as it would at an immediate End-of-RIB.
 const ORF_EOR_HOLD_CAP: std::time::Duration = RTC_EOR_HOLD_CAP;
+/// Upper bound after the restart window for `FlowSpec` validation to finish.
+const FLOWSPEC_EOR_VALIDATION_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Only an interrupted owed drain may use idle time before the next
 /// credit poll. Other work on the same timer keeps its retry cadence.
@@ -3827,6 +3832,7 @@ impl RibManager {
             eor_replay: eor_grace::ReplayWait::default(),
             eor_sources: None,
             planned_restart_deadline: None,
+            flowspec_validation_grace: None,
             selection_deferral: None,
             selection_release_staging: None,
             unicast_release: selection_deferral::UnicastReleases::default(),
@@ -4579,6 +4585,7 @@ impl RibManager {
             self.next_eor_source_deadline(),
             self.planned_restart_deadline
                 .filter(|_| self.flowspec_validation_enabled() || self.condition_window_open()),
+            self.flowspec_validation_grace,
         ]
         .into_iter()
         .flatten()
@@ -4601,11 +4608,23 @@ impl RibManager {
             .is_some_and(|deadline| deadline <= due)
         {
             let followers = self.eor_followers(&eor_hold::UNICAST);
-            self.planned_restart_deadline = None;
+            let deadline = self.planned_restart_deadline.take().expect("due deadline");
+            if self.flowspec_validation_enabled() {
+                self.flowspec_validation_grace = Some(deadline + FLOWSPEC_EOR_VALIDATION_GRACE);
+            }
             if !followers.is_empty() {
                 self.eor.queue_released_markers(&followers);
                 self.schedule_release_helper_retirement();
             }
+        }
+        if self
+            .flowspec_validation_grace
+            .take_if(|deadline| *deadline <= due)
+            .is_some()
+        {
+            self.eor
+                .queue_released_markers(&[Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::FlowSpec)));
+            self.schedule_release_helper_retirement();
         }
         for peer in self.eor.rt_membership_caps_due(due) {
             info!(
