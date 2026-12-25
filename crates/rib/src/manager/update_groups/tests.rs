@@ -8881,14 +8881,20 @@ fn rtc_membership_lookup_work_is_constant_and_default_and_short_entries_stay_saf
     let one_work = work(&one);
     let thousand_work = work(&thousand);
     assert_eq!(one_work, (false, 1, 1));
-    assert_eq!(
-        thousand_work, one_work,
-        "exact-entry lookup work must not grow with membership entries"
+    assert_eq!((thousand_work.0, thousand_work.1), (false, 1));
+    assert!(
+        (1..=12).contains(&thousand_work.2),
+        "an exact lookup must not visit every entry: {thousand_work:?}"
     );
     assert!(
         thousand.shares_storage(&thousand.clone()),
         "a membership clone must share the indexed lookup tables"
     );
+
+    // Each short prefix is compared, and answers readiness.
+    let short = |value: u64| rustbgpd_wire::RtcNlri::new(0, rt(value * 2), 95).unwrap();
+    let short = RtcMembership::from_entries(false, (200..1200).map(short).collect());
+    assert_eq!(work(&short), (false, 1001, 1000));
 
     // Short-prefix entries and the default NLRI keep their older covering
     // rule; a /32 matches every Route Target and the ES-Import RT.
@@ -9045,8 +9051,8 @@ fn l3vpn_rt_filter_looks_at_the_same_number_of_entries_for_1_and_1000() {
     let one = work(1);
     let thousand = work(1000);
     assert!(one > 0);
-    assert_eq!(
-        one, thousand,
-        "L3VPN RT filtering must inspect the same entries per route for 1 and 1000 entries"
+    assert!(
+        (1..=12 * one).contains(&thousand),
+        "L3VPN RT filtering must not visit every entry: {thousand} for 1000, {one} for 1"
     );
 }

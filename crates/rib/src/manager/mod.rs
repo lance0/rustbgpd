@@ -794,12 +794,13 @@ impl RtcMembership {
             if !is_rt && !is_es_import {
                 continue;
             }
-            if !inner.exact.is_empty() {
+            let found = inner.exact.binary_search_by(|entry| {
                 #[cfg(test)]
                 record_rtc_membership_entry_inspected();
-                if inner.exact.binary_search(&bits).is_ok() {
-                    return true;
-                }
+                entry.cmp(&bits)
+            });
+            if found.is_ok() {
+                return true;
             }
             for nlri in &inner.short {
                 checkpoint();
