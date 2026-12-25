@@ -478,7 +478,8 @@ resolved.
   neighbor's End-of-RIB, normally the end of its first table. Without one it
   stays until `gr_stale_routes_time` ends (360 s by default), and longer with
   long-lived graceful restart. A configured neighbor is affected only if its
-  new session crashes before it is up (`bgp_session_task_crashes_total`).
+  new session crashes while it comes up or just after
+  (`bgp_session_task_crashes_total`).
   Neighbors that set the Restart State bit when they come back are not
   affected. On these versions, `rbgp neighbor ADDRESS reset` removes the old
   route, but it also interrupts the neighbor's other routes for a moment.
