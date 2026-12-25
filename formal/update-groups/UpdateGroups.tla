@@ -716,6 +716,7 @@ Settled ==
 NothingStuck == Settled \/ ENABLED Protocol
 
 \* Without new events the work always becomes less, so it ends.
+\* The step that gives up a record can send one message.
 RECURSIVE Sum(_, _)
 Sum(f, set) == IF set = {} THEN 0 ELSE LET c == CHOOSE c \in set : TRUE IN f[c] + Sum(f, set \ {c})
 Work(S) ==
@@ -723,7 +724,7 @@ Work(S) ==
         one == [c \in Clients |-> Len(S.net[c].q) + 3 * Cardinality(k(c).todo)
                     + 2 * Cardinality(k(c).waits) + 2 * Cardinality(k(c).eor)
                     + (IF k(c).dirty THEN 10 ELSE 0) + (IF k(c).replay # "off" THEN 2 ELSE 0)
-                    + (IF k(c).proof.k = "lost" THEN 0 ELSE 1)]
+                    + (IF k(c).proof.k = "lost" THEN 0 ELSE 2)]
     IN Sum(one, Clients) + (IF S.move.on THEN 100 ELSE 0) + 100 * Cardinality(S.held) + 50 * Cardinality(S.held \cup S.late)
         + 100 * Cardinality({p \in Prefixes : Src(S.best[p]) \in Clients /\ ~S.cl[S.best[p]].on})
 WorkEnds == [][left' = left => Work(s') < Work(s)]_vars
