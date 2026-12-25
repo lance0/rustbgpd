@@ -140,7 +140,8 @@ fn dormant_second_family_does_not_page_a_joining_client() {
     drop(tx);
 }
 
-/// Two armed gates are both holds. A joining client's shape cannot be paged.
+/// Two armed gates are both holds. A joining client gets what may pass them,
+/// here injected routes, at once.
 #[test]
 fn second_armed_family_keeps_a_joining_client_on_the_synchronous_table() {
     let (tx, rx) = mpsc::channel(64);
@@ -149,15 +150,21 @@ fn second_armed_family_keeps_a_joining_client_on_the_synchronous_table() {
         m.handle_update(msg);
     }
     assert!(m.selection_deferred(V4) && m.selection_deferred(V6));
+    for i in 0..ROWS {
+        let mut route = v6_blackhole();
+        route.prefix = Prefix::V6(Ipv6Prefix::new(Ipv6Addr::from(u128::from(i) + 1), 128));
+        m.handle_update(RibUpdate::InjectRoute {
+            route,
+            reply: oneshot::channel().0,
+        });
+    }
     m.initial_member_replays.min_routes = Some(1);
     let mut out = join(&mut m, client(0), None);
-    let peer = peer_v4(client(0));
-    let record = m.live_sessions.get(&peer).unwrap().last().unwrap();
-    assert!(!m.paced_session_shape(record));
+    assert!(!m.is_initial_member_replay(peer_v4(client(0))));
     let mut table = Table::default();
     table.read(&mut out, false);
-    assert!(!m.is_initial_member_replay(peer));
-    assert!(table.rows.is_empty());
+    assert_eq!(table.rows.len(), ROWS as usize);
+    assert_eq!(table.markers, [] as [(Afi, Safi); 0]);
     drop(tx);
 }
 
@@ -181,9 +188,9 @@ fn single_family_client_does_not_page_beside_the_live_other_family() {
     assert!(table.rows.is_empty());
 }
 
-/// A hold on a third family counts too for `sole_waiting_family`:
-/// with IPv6 and `FlowSpec` both active, the IPv4 source loss does not pick
-/// one of them.
+/// A hold on a third family counts too for `sole_waiting_family`: IPv4 is
+/// released, but IPv6 and `FlowSpec` both wait. The lost IPv4 source must not
+/// go in pages as if only IPv6 did.
 #[test]
 fn flow_spec_hold_keeps_the_sole_waiting_family_unset() {
     let (tx, rx) = mpsc::channel(64);
@@ -207,11 +214,23 @@ fn flow_spec_hold_keeps_the_sole_waiting_family_unset() {
     for msg in receive_only_waiter(peer_v4(flow), 1, &[(Afi::Ipv4, Safi::FlowSpec)]) {
         m.handle_update(msg);
     }
-    assert!(m.selection_deferred(V6));
-    assert!(m.selection_deferred((Afi::Ipv4, Safi::FlowSpec)));
-    assert_eq!(
-        m.selection_deferral.as_ref().unwrap().sole_waiting_family(),
-        None
+    for msg in receive_only_waiter(peer_v4(SOURCE), 1, &[V4]) {
+        m.handle_update(msg);
+    }
+    m.handle_update(update(SOURCE, v4_rows(ROWS)));
+    drain_route_chunks(&mut m);
+    m.handle_update(end_of_rib(SOURCE, V4));
+    drain_unicast_release(&mut m);
+    let state = m.selection_deferral.as_ref().unwrap();
+    assert!(!state.may_hold_family(V4));
+    assert!(state.selection_deferred(V6));
+    assert!(state.selection_deferred((Afi::Ipv4, Safi::FlowSpec)));
+    assert_eq!(state.sole_waiting_family(), None);
+    m.handle_update(down(SOURCE));
+    assert_paced_fallbacks_where(
+        &m.metrics,
+        |job| job == "source_departure",
+        &[("source_departure", "selection_release", 1.0)],
     );
     drop(tx);
 }
