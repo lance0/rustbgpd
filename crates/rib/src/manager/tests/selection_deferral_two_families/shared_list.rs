@@ -3,10 +3,11 @@
 
 use super::early_clients::{Table, early_client};
 use super::*;
-use crate::manager::update_groups::admitted_recovery::AdmittedRecovery;
+use crate::manager::update_groups::admitted_recovery::{AdmittedRecovery, SnapshotHandle};
 
 const ROWS: u32 = 4_096;
 const MARKER_CLIENT: u8 = 200;
+const FEED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
 
 struct Client {
     n: u8,
@@ -15,6 +16,8 @@ struct Client {
     table: Table,
     /// Rows it was sent although it already had them unchanged.
     repeats: usize,
+    /// It has no record any more, so a resync can withdraw a row twice.
+    lost_record: bool,
 }
 
 impl Client {
@@ -35,6 +38,7 @@ impl Client {
             rx,
             table: Table::new(),
             repeats: 0,
+            lost_record: false,
         }
     }
 
@@ -45,7 +49,10 @@ impl Client {
     fn read(&mut self) {
         while let Ok(batch) = self.rx.try_recv() {
             for key in batch.unicast_withdrawals() {
-                assert!(self.table.remove(key).is_some(), "withdrew unsent {key:?}");
+                assert!(
+                    self.table.remove(key).is_some() || self.lost_record,
+                    "withdrew unsent {key:?}"
+                );
             }
             for row in batch.announce.iter() {
                 let new = (row.peer, row.next_hop);
@@ -72,24 +79,33 @@ impl Rig {
     /// `count` clients with `families` are up before both awaited sources.
     /// Nothing is released yet.
     fn held(rows: u32, count: u8, families: &[(Afi, Safi)]) -> Self {
+        Self::held_after(vec![], rows, &vec![families; usize::from(count)])
+    }
+
+    /// The same after a neighbor that nobody waits for sent `early`.
+    fn held_after(early: Vec<Route>, rows: u32, clients: &[&[(Afi, Safi)]]) -> Self {
         let (_tx, rx) = mpsc::channel(8);
         let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
             .with_selection_deferral(SelectionDeferralConfig {
                 timeout: Duration::from_mins(2),
                 waiters: vec![waiter(SOURCE, V4), waiter(V6_WAITER, V6)],
             });
-        let clients = (0..count)
-            .map(|n| Client::up(&mut m, n, 1, families))
-            .collect();
+        register_test_peer(&mut m, peer_v4(FEED), 1);
+        let clients = (0..).zip(clients);
+        let clients = clients.map(|(n, families)| Client::up(&mut m, n, 1, families));
+        let clients = clients.collect();
+        let mut rig = Self { m, clients };
+        rig.feed(early);
+        let m = &mut rig.m;
         for (source, family) in [(SOURCE, V4), (V6_WAITER, V6)] {
             for event in receive_only_waiter(peer_v4(source), 1, &[family]) {
                 m.handle_update(event);
             }
         }
         m.handle_update(update(SOURCE, v4_rows(rows)));
-        drain_route_chunks(&mut m);
+        drain_route_chunks(m);
         assert!(m.selection_deferred(V4) && m.selection_deferred(V6));
-        Self { m, clients }
+        rig
     }
 
     /// The IPv4 release has sent some of its pages.
@@ -159,9 +175,10 @@ impl Rig {
             self.m.handle_update(end_of_rib(source, family));
         }
         self.settle();
-        let mut fresh = Client::up(&mut self.m, MARKER_CLIENT, 1, families);
+        let fresh = Client::up(&mut self.m, MARKER_CLIENT, 1, families);
+        self.clients.push(fresh);
         self.settle();
-        fresh.read();
+        let fresh = self.clients.pop().unwrap();
         for client in &self.clients {
             assert!(!self.m.dirty_peers.contains(&client.id()), "{what}");
             let sizes = (client.table.len(), fresh.table.len());
@@ -219,6 +236,80 @@ impl Rig {
             reply,
             done: None,
         });
+    }
+
+    /// A neighbor that nobody waits for sends `rows`. They stay when an
+    /// awaited one connects again.
+    fn feed(&mut self, mut rows: Vec<Route>) {
+        for row in &mut rows {
+            set_peer(row, peer_v4(FEED));
+        }
+        self.m.handle_update(update(FEED, rows));
+        drain_route_chunks(&mut self.m);
+    }
+
+    /// The awaited IPv4 neighbor opens a second connection. IPv4 waits again.
+    fn second_connection(&mut self, session: u64) {
+        for event in receive_only_waiter(peer_v4(SOURCE), session, &[V4]) {
+            self.m.handle_update(event);
+        }
+        assert!(!self.m.unicast_release_runnable(), "the walk goes on");
+    }
+
+    /// The second connection comes and goes. The first one then owes a
+    /// refresh. What is selected goes out all the same.
+    fn falls_back(&mut self, session: u64) {
+        self.second_connection(session);
+        self.connection_goes(session);
+    }
+
+    fn connection_goes(&mut self, session_id: u64) {
+        let peer = peer_v4(SOURCE);
+        self.m
+            .handle_update(RibUpdate::PeerDown { peer, session_id });
+    }
+
+    fn refreshed(&mut self) {
+        let (peer, session_id, (afi, safi)) = (peer_v4(SOURCE), 1, V4);
+        for event in [
+            RibUpdate::BeginRouteRefresh {
+                peer,
+                session_id,
+                afi,
+                safi,
+            },
+            RibUpdate::EndRouteRefresh {
+                peer,
+                session_id,
+                afi,
+                safi,
+            },
+        ] {
+            self.m.handle_update(event);
+        }
+    }
+
+    /// The key list that the record of client `at` is on.
+    fn list_of(&self, at: usize) -> Option<SnapshotHandle> {
+        let records = &self.m.pending_group_admitted;
+        records.record_pool(self.clients[at].id())
+    }
+
+    /// The clients `at` miss what `step` sends, behind full writers.
+    fn missed_by(&mut self, at: &[usize], step: impl FnOnce(&mut Self)) {
+        let late: Vec<_> = at.iter().map(|at| self.clients[*at].id()).collect();
+        let writers: Vec<_> = late
+            .iter()
+            .map(|client| self.m.outbound_peers[client].clone())
+            .collect();
+        let blocked: Vec<_> = writers
+            .iter()
+            .map(|writer| writer.try_reserve_many(writer.capacity()).unwrap())
+            .collect();
+        step(self);
+        self.read();
+        drop(blocked);
+        assert!(late.iter().all(|c| self.m.dirty_peers.contains(c)));
     }
 
     fn source_down(&mut self) {
@@ -484,61 +575,21 @@ fn a_release_of_another_family_leaves_the_record_for_the_list() {
 /// it is gone after the second release.
 #[test]
 fn a_canceled_release_goes_on_with_its_list() {
-    const FEED: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 3);
     let mut rig = Rig::held(0, 3, &[V4]);
-    register_test_peer(&mut rig.m, peer_v4(FEED), 1);
-    let rows = |hop| {
-        let mut rows = v4_rows(ROWS);
-        for row in &mut rows {
-            set_peer(row, peer_v4(FEED));
-            row.next_hop = IpAddr::V4(hop);
-        }
-        rows
-    };
-    rig.m.handle_update(update(FEED, rows(FEED)));
-    drain_route_chunks(&mut rig.m);
-    let mut session = 1;
-    // A second connection comes and goes: the first one owes a refresh.
-    let mut falls_back = |rig: &mut Rig| {
-        session += 1;
-        for event in receive_only_waiter(peer_v4(SOURCE), session, &[V4]) {
-            rig.m.handle_update(event);
-        }
-        let blocked = rig.m.unicast_release_runnable();
-        rig.m.handle_update(RibUpdate::PeerDown {
-            peer: peer_v4(SOURCE),
-            session_id: session,
-        });
-        blocked
-    };
-    falls_back(&mut rig);
+    rig.feed(v4_rows(ROWS));
+    rig.falls_back(2);
     rig.advance_past(0);
     let sent = rig.clients[0].table.len();
     assert!(sent < ROWS as usize);
     assert_eq!(rig.m.pending_group_admitted.stored_keys(), sent);
-    assert!(!falls_back(&mut rig), "the walk goes on");
+    rig.falls_back(3);
     rig.advance_past(sent);
     assert_eq!(
         (rig.lists(), rig.m.pending_group_admitted.stored_keys()),
         (1, 2 * sent)
     );
     let bytes = rig.m.pending_group_admitted.peak_bytes();
-    for event in [
-        RibUpdate::BeginRouteRefresh {
-            peer: peer_v4(SOURCE),
-            session_id: 1,
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-        },
-        RibUpdate::EndRouteRefresh {
-            peer: peer_v4(SOURCE),
-            session_id: 1,
-            afi: Afi::Ipv4,
-            safi: Safi::Unicast,
-        },
-    ] {
-        rig.m.handle_update(event);
-    }
+    rig.refreshed();
     rig.check("canceled", &[V4]);
     assert_eq!(rig.m.pending_group_admitted.peak_bytes(), bytes);
     assert_eq!(rig.repeats(), [0; 3]);
@@ -606,4 +657,272 @@ fn far_apart_withdrawals_cost_the_same_in_a_long_list() {
         cost
     });
     assert!(long < short + 200, "{short} then {long}");
+}
+
+/// Clients that missed an injected route in the hold share the list of the
+/// IPv6 release, and get their table in pages after it. IPv4 is released beside
+/// those, rows come, and it waits again. The pages pass over rows that the
+/// clients lack. If one replaces a row that they have, the record cannot tell
+/// the two apart, and the pages stop. Either way the record stays on the list
+/// until the last release brings the rest.
+#[test]
+fn pages_beside_a_second_hold_keep_the_record_on_the_list() {
+    let families = [V4, V6];
+    for sent in [false, true] {
+        let mut rig = Rig::held(0, 0, &families);
+        rig.m.initial_member_replays.min_routes = Some(1);
+        for n in 0..3 {
+            let client = Client::up(&mut rig.m, n, 1, &families);
+            rig.clients.push(client);
+        }
+        let clients: Vec<_> = rig.clients.iter().map(Client::id).collect();
+        let paged = |rig: &Rig| {
+            let paged = |client: &&PeerId| rig.m.is_initial_member_replay(**client);
+            clients.iter().filter(paged).count()
+        };
+        rig.missed_by(&[0, 1, 2], |rig| {
+            let (route, reply) = (v6_blackhole(), oneshot::channel().0);
+            rig.m.handle_update(RibUpdate::InjectRoute { route, reply });
+        });
+        rig.m.handle_update(update(V6_WAITER, v6_rows(4_000)));
+        drain_route_chunks(&mut rig.m);
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        drain_unicast_release(&mut rig.m);
+        let list = rig.list_of(0);
+        assert!(list.is_some() && rig.lists() == 1);
+        for _ in 0..4 {
+            rig.m.resync_dirty_peers_bounded();
+        }
+        assert_eq!(paged(&rig), 3);
+        if sent {
+            while rig.clients.iter().any(|client| client.table.is_empty()) {
+                assert!(rig.m.service_initial_member_replay());
+                rig.read();
+            }
+        }
+        let mut rows = v4_rows(40);
+        if sent {
+            rig.feed(rows.clone());
+        }
+        rig.falls_back(2);
+        drain_unicast_release(&mut rig.m);
+        rig.read();
+        if sent {
+            rows.truncate(1);
+            rows[0].next_hop = IpAddr::V4(FEED);
+        }
+        rig.feed(rows.clone());
+        rig.second_connection(3);
+        let key = (rows[0].prefix, 0);
+        assert!(rig.m.selection_deferred(V4) && paged(&rig) == 3);
+        while paged(&rig) != 0 {
+            rig.m.service_initial_member_replay();
+            rig.read();
+        }
+        for (at, client) in clients.iter().enumerate() {
+            let next_hop = rig.clients[at].table.get(&key).map(|row| row.1);
+            assert_eq!(next_hop.is_some(), sent);
+            assert_ne!(next_hop, Some(IpAddr::V4(FEED)));
+            assert_eq!(rig.m.dirty_peers.contains(client), sent);
+            assert_eq!(rig.list_of(at), list);
+        }
+        rig.connection_goes(3);
+        rig.refreshed();
+        rig.check(&format!("sent {sent}"), &families);
+        if !sent {
+            assert_eq!(rig.repeats(), [0; 3]);
+        }
+    }
+}
+
+/// Another client joins beside the IPv6 hold and gets IPv4 in pages. They
+/// either pass over IPv6 routes from before the hold and end, or still run
+/// when IPv6 is released to the clients on the list. Then it takes changes and
+/// released rows beside its pages. Its record is not on the list, and every
+/// client gets each row once.
+#[test]
+fn a_first_table_beside_the_list_takes_each_row_once() {
+    const V6_ROWS: usize = 4_000;
+    for during in [false, true] {
+        let mut rows = v6_rows(u16::try_from(V6_ROWS).unwrap());
+        let early = rows.split_off(V6_ROWS - 40);
+        let mut rig = Rig::held_after(early, ROWS, &[&[V4, V6], &[V6], &[V6]]);
+        rig.m.initial_member_replays.min_routes = Some(1);
+        rig.m.handle_update(update(V6_WAITER, rows.clone()));
+        drain_route_chunks(&mut rig.m);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        drain_unicast_release(&mut rig.m);
+        let client = Client::up(&mut rig.m, 3, 1, &[V4, V6]);
+        rig.clients.push(client);
+        let joiner = rig.clients[3].id();
+        while if during {
+            rig.clients[3].table.is_empty()
+        } else {
+            rig.m.is_initial_member_replay(joiner)
+        } {
+            assert!(rig.m.service_initial_member_replay());
+            rig.read();
+        }
+        assert!(during || rig.clients[3].table.len() == ROWS as usize);
+        let own = rig.list_of(3);
+        assert!(own.is_some());
+        rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+        rig.advance_past(rig.clients[0].table.len());
+        assert!(rig.list_of(1).is_some() && rig.list_of(1) == rig.list_of(2));
+        assert!(rig.list_of(3) == own && rig.list_of(1) != own);
+        assert_eq!(rig.m.replay_takes_change(joiner), during);
+
+        for known in [true, false] {
+            let has = |row: &&Route| rig.clients[1].table.contains_key(&(row.prefix, 0)) == known;
+            let mut row = rows.iter().find(has).unwrap().clone();
+            row.next_hop = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1));
+            rig.m.handle_update(update(V6_WAITER, vec![row]));
+            drain_route_chunks(&mut rig.m);
+            rig.read();
+            assert_eq!(rig.m.replay_takes_change(joiner), during);
+        }
+        let mut row = v4_rows(1).remove(0);
+        row.next_hop = IpAddr::V4(FEED);
+        rig.change(vec![row], vec![]);
+        while rig.m.unicast_release_runnable() || rig.m.is_initial_member_replay(joiner) {
+            if rig.m.unicast_release_runnable() {
+                rig.m.advance_unicast_release();
+            }
+            rig.m.service_initial_member_replay();
+            rig.read();
+        }
+        assert_eq!(rig.repeats(), [0; 4], "during {during}");
+        let [joiner, first] = [3, 0].map(|at| rig.clients.remove(at));
+        let fresh = Client::up(&mut rig.m, 51, 1, &[V4, V6]);
+        rig.clients.push(fresh);
+        rig.settle();
+        let fresh = rig.clients.pop().unwrap();
+        assert!(joiner.table == fresh.table && first.table == fresh.table);
+        assert_eq!(fresh.table.len(), V6_ROWS + ROWS as usize);
+        rig.check(&format!("during {during}"), &[V6]);
+    }
+}
+
+/// The record of a client that missed a page has no room for new rows while
+/// IPv6 waits. A row that left goes from the client before the record does,
+/// also if the client leaves its group. The others go on with the list.
+#[test]
+fn a_record_that_leaves_the_list_first_withdraws_what_left() {
+    for slow in [false, true] {
+        let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(300)));
+        drain_route_chunks(&mut rig.m);
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.advance_past(0);
+        let list = rig.list_of(1);
+        assert!(list.is_some());
+        let [left, _] = rig.sent_and_unsent();
+        rig.missed_by(&[1], |rig| {
+            rig.change(vec![], vec![(left.prefix, 0)]);
+            apply(rig, Event::NewPrefixes, &[V4, V6]);
+            drain_unicast_release(&mut rig.m);
+        });
+        let late = rig.clients[1].id();
+        assert!(rig.clients[1].table.contains_key(&(left.prefix, 0)));
+        rig.m.pending_group_admitted.set_test_peer_limit(1);
+        if slow {
+            rig.m.handle_update(RibUpdate::PeerSlowState {
+                peer: late,
+                session_id: 1,
+                slow: true,
+            });
+            assert!(rig.m.grouped_member_of(late).is_none());
+        }
+        for _ in 0..4 {
+            rig.m.resync_dirty_peers_bounded();
+            rig.read();
+        }
+        assert!(!rig.clients[1].table.contains_key(&(left.prefix, 0)));
+        assert_eq!(rig.list_of(1), None, "slow {slow}: the record had room");
+        assert!(rig.m.selection_deferred(V6));
+        for at in [0, 2] {
+            assert_eq!(rig.list_of(at), list, "slow {slow}");
+            assert!(!rig.m.dirty_peers.contains(&rig.clients[at].id()));
+        }
+        rig.clients[1].lost_record = true;
+        rig.m.pending_group_admitted.set_test_peer_limit(1 << 20);
+        rig.check(&format!("slow {slow}"), &[V4, V6]);
+        assert_eq!([rig.repeats()[0], rig.repeats()[2]], [0; 2]);
+    }
+}
+
+/// Injected blackholes pass a hold that stops the release. Each client notes
+/// the ones it lacked itself, and the list then leaves those prefixes out. One
+/// of them can go again, or turn into a route that waits.
+#[test]
+fn injected_routes_in_a_stopped_release_stay_out_of_the_list() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Then {
+        Stays,
+        Goes,
+        Waits,
+    }
+    let blackhole = |prefix| {
+        let mut route = v6_blackhole();
+        route.prefix = prefix;
+        route.next_hop = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        route
+    };
+    let inject = |rig: &mut Rig, route| {
+        let reply = oneshot::channel().0;
+        rig.m.handle_update(RibUpdate::InjectRoute { route, reply });
+        rig.read();
+    };
+    for then in [Then::Stays, Then::Goes, Then::Waits] {
+        let mut rig = Rig::held(0, 3, &[V4]);
+        rig.feed(v4_rows(ROWS));
+        rig.falls_back(2);
+        rig.advance_past(0);
+        rig.second_connection(3);
+        let list = rig.list_of(0);
+        assert!(list.is_some() && rig.m.selection_deferred(V4));
+        let sent = rig.clients[0].table.len();
+        let [listed, unlisted] = rig.sent_and_unsent().map(|row| row.prefix);
+        let new = make_indexed_route(ROWS + 9, FEED).prefix;
+        for prefix in [listed, unlisted, new] {
+            inject(&mut rig, blackhole(prefix));
+            for client in &rig.clients {
+                assert_eq!(client.table[&(prefix, 0)].0, crate::PeerId::LOCAL);
+            }
+        }
+        // Two of them, noted by each of three clients.
+        assert_eq!(rig.m.pending_group_admitted.stored_keys(), sent + 6);
+        match then {
+            Then::Stays => {}
+            Then::Goes => {
+                for prefix in [listed, unlisted, new] {
+                    rig.m.handle_update(RibUpdate::WithdrawInjected {
+                        prefix,
+                        path_id: 0,
+                        allow_missing: false,
+                        owner: String::new(),
+                        override_owner: false,
+                        reply: oneshot::channel().0,
+                    });
+                }
+            }
+            Then::Waits => {
+                for prefix in [listed, unlisted, new] {
+                    let mut route = blackhole(prefix);
+                    let mut attributes = route.attributes.to_vec();
+                    attributes.pop();
+                    route.attributes = AttrSet::new(attributes);
+                    route.next_hop = IpAddr::V4(FEED);
+                    inject(&mut rig, route);
+                }
+            }
+        }
+        rig.read();
+        rig.connection_goes(3);
+        rig.advance_past(sent + 2);
+        assert!((0..3).all(|at| rig.list_of(at) == list), "{then:?}");
+        rig.refreshed();
+        rig.check(&format!("{then:?}"), &[V4]);
+        assert_eq!(rig.repeats(), [0; 3], "{then:?}");
+    }
 }
