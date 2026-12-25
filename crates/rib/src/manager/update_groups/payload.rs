@@ -204,6 +204,16 @@ pub(in crate::manager) fn may_suppress(communities: &[u32], large: &[LargeCommun
     communities.iter().any(|&c| c >> 16 == 0) || large.iter().any(|lc| lc.local_data1 == 0)
 }
 
+/// Which members held a key that leaves their group's table.
+#[derive(Clone, Copy)]
+pub(in crate::manager) struct WithdrawnSlot {
+    /// The one member without it, the source of the route. `None` if that
+    /// member had another path instead.
+    pub(super) without: Option<PeerId>,
+    /// A member with control communities must search for its own answer.
+    pub(super) rs_search: bool,
+}
+
 /// Content equality of two exception-lane payloads, including the SOURCE
 /// control communities that drive rs-control verdicts.
 pub(in crate::manager) fn runner_up_equal(old: &RunnerUp, new: &RunnerUp) -> bool {
