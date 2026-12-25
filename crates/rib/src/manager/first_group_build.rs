@@ -1878,7 +1878,7 @@ impl RibManager {
         self.retire_first_group_page(job);
     }
 
-    /// One attempt per accepted command. Finish previously admitted route
+    /// The accepted command's last attempt. Finish previously admitted route
     /// chunks, then dispose the uninstalled table before the exact fallback.
     fn retire_reload_build(&mut self, mut job: Box<FirstGroupBuild>, cause: PacedFallbackCause) {
         self.note_paced_fallback(PacedJob::ReloadBuild, cause, job.peer);
@@ -1930,8 +1930,13 @@ impl RibManager {
         job.comparison = self.begin_reload_comparison(source, peers.into_iter());
         let table = self.reload_group_table(source, job.table.export_chain.as_ref());
         job.table = table;
+        // The next overflow retires another table, so it needs a new owner.
+        job.retiring = None;
         job.behind_turns = 0;
         self.loc_rib.start_registration_scan();
+        if job.table.per_client_best {
+            self.loc_rib.track_registration_candidates();
+        }
         job.policy = job
             .table
             .export_chain
@@ -2056,6 +2061,14 @@ impl RibManager {
     pub(super) fn first_group_retiring_slots(&self) -> Option<usize> {
         let job = self.first_group_build.as_ref()?;
         matches!(job.phase, FirstGroupPhase::Retiring).then(|| job.table.table.unicast_slot_count())
+    }
+
+    /// Rows that a retiring build still owns.
+    #[cfg(test)]
+    pub(super) fn first_group_retiring_rows(&self) -> Option<usize> {
+        let job = self.first_group_build.as_ref()?;
+        let owned = job.retiring.as_ref().map_or(0, |o| o.visible_entries());
+        matches!(job.phase, FirstGroupPhase::Retiring).then(|| job.table.table.len() + owned)
     }
 
     #[cfg(test)]
