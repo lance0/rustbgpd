@@ -755,3 +755,114 @@ fn a_policy_change_in_a_hold_keeps_the_record_of_the_routes_that_stay() {
         .collect();
     assert_eq!(recorded, [stays_key]);
 }
+
+/// A client that joins a group after the group lost an RTBH never had it.
+#[test]
+fn a_client_that_joins_after_an_rtbh_left_keeps_the_learned_route() {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+    let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+    inject_rtbh(&mut manager, prefix);
+    delete(&mut manager, prefix);
+    let mut client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+    announce(&mut manager, [prefix]);
+    let mut rib = PeerRib::new();
+    apply(&mut client, &mut rib, None);
+    assert!(rib.contains_key(&key));
+    let has = has_key_in_the_next_hold(
+        &mut manager,
+        OBSERVER,
+        key,
+        |manager| withdraw_received(manager, prefix),
+        |manager| connect_under(manager, OBSERVER, &[], 65002, false),
+    );
+    assert!(has, "the client never had the RTBH");
+}
+
+/// An RTBH came and went before two clients connected. They then leave for
+/// another group, which must not give them the old group's withdrawal.
+#[test]
+fn clients_that_change_groups_in_a_hold_keep_the_learned_route() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 87);
+    let other = [Prefix::V4(host(7, 1))];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    for clean in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+        inject_rtbh(&mut manager, prefix);
+        delete(&mut manager, prefix);
+        let _client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+        let _third = connect_under(&mut manager, THIRD, &[], 65002, false);
+        let group = |manager: &RibManager, peer| manager.grouped_member_of(peer_v4(peer)).unwrap();
+        assert_eq!(group(&manager, OBSERVER), group(&manager, MATE));
+        announce(&mut manager, [prefix]);
+        set_policy_of(&mut manager, &[OBSERVER, THIRD].map(peer_v4), &other, clean);
+        assert_ne!(group(&manager, OBSERVER), group(&manager, MATE));
+        let has = has_key_in_the_next_hold(
+            &mut manager,
+            OBSERVER,
+            key,
+            |manager| withdraw_received(manager, prefix),
+            |manager| connect_under(manager, OBSERVER, &other, 65002, false),
+        );
+        assert!(has, "clean={clean}: the client never had the RTBH");
+    }
+}
+
+/// A control community hides the RTBH from one client, which gets the learned
+/// route behind it.
+#[test]
+fn a_client_that_an_rtbh_is_hidden_from_keeps_the_learned_route() {
+    let prefix = host(9, 1);
+    let key = (Prefix::V4(prefix), 0);
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+    let _mate = connect_under(&mut manager, MATE, &[], 65005, true);
+    let mut client = connect_under(&mut manager, OBSERVER, &[], 65004, true);
+    announce_with_lp(&mut manager, prefix, 50);
+    suppress_member_rtbh(&mut manager, prefix);
+    let last = std::iter::from_fn(|| client.try_recv().ok())
+        .flat_map(|update| {
+            assert_eq!(update.unicast_withdrawals().count(), 0);
+            update.announce.to_vec()
+        })
+        .last()
+        .unwrap();
+    assert_eq!(last.peer, peer_v4(SOURCE));
+    let table = &manager.group_ribs[&manager.grouped_member_of(peer_v4(OBSERVER)).unwrap()].table;
+    assert!(
+        table
+            .local_export_source(&key.0, 0)
+            .is_some_and(|source| source.deferral_exempt)
+    );
+    let has = has_key_in_the_next_hold(
+        &mut manager,
+        OBSERVER,
+        key,
+        |manager| {
+            delete(manager, prefix);
+            withdraw_received(manager, prefix);
+        },
+        |manager| connect_under(manager, OBSERVER, &[], 65004, true),
+    );
+    assert!(has, "the client never had the RTBH");
+}
+
+fn announce_with_lp(manager: &mut RibManager, prefix: Ipv4Prefix, local_pref: u32) {
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: peer_v4(SOURCE),
+        session_id: u64::from(SOURCE.octets()[3]),
+        announced: vec![make_route_with_lp(prefix, SOURCE, local_pref)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(manager);
+}

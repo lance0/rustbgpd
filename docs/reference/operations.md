@@ -2634,19 +2634,10 @@ out at once. Look for
 IPv4 and IPv6 unicast are released separately. A client without a sent-route
 record gets the released family right away, although the other one is still
 held: every route once, and conservative withdrawals for everything else that
-it may have. After that it usually gets only changes. Its resync stays pending
-until the other family is released, and that resync may send the same
-withdrawals again.
-
-In three cases, the client gets all routes of its released families again after
-each change, until the last family is released:
-
-- a VPN route changes while IPv4 or IPv6 unicast is held;
-- an IPv4 or IPv6 route changes while a VPN family is held;
-- a local blackhole route of the held family changes that is not a host route.
-
-Changes that come together cost one such pass. With a sent-route record, the
-client gets only the changes in these cases too.
+it may have. After that it gets only changes, those of its VPN routes
+included. The same applies while a VPN family is held and unicast is released.
+Its resync stays pending until the last family is released. That resync sends
+the routes again, and it may send the same withdrawals again.
 
 If the client changes or leaves its update group before the new policy's
 routes reach it, rustbgpd may send route attributes again after the hold,
@@ -2721,11 +2712,12 @@ negotiated coincide.
 A third exception applies if you change export policy during the hold and
 the client's sent-route record cannot grow. The RIB keeps that record to
 withdraw routes the new policy denies. A new RTBH host route that needs
-space in the record, or an RTBH withdrawal in the same update as an
-announcement that needs space, can wait until the hold ends and the RIB
-finishes sweeping the old routes. A standalone withdrawal needs no extra
-space. The same wait can apply if a paged first table stopped for lack of space
-and more than 1,024 routes of the held family still have to be withdrawn. Check
+space in the record, or the withdrawal of another route in the same update as
+an announcement that needs space, can wait until the hold ends and the RIB
+finishes sweeping the old routes. The same wait can apply if a paged first
+table stopped for lack of space and more than 1,024 routes of the held family
+still have to be withdrawn. A deleted RTBH route does not wait for that. If the
+other address family is being released, it waits at most for that release. Check
 `bgp_update_group_recovery_fallback_total` and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 

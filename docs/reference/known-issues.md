@@ -478,6 +478,16 @@ resolved.
   9117 FlowSpec validation takes one step with or without a planned restart,
   counted as `ineligible_shape`.
 
+- **Some forced outbound resends beside a waiting family still take one step.**
+  After a planned restart, while one unicast family still waits for End-of-RIB,
+  a forced resend (for example `rbgp gshut`) runs in one step for clients that
+  keep a record of sent routes until the wait ends. The other clients get it in
+  pages. If the wait ends in the middle of these pages and the client has got
+  more than 1,024 new routes since they began, the resend starts again in one
+  step, and the client can get some routes twice.
+  `bgp_rib_paced_fallback_total{job="grouped_resync",cause="group_changed"}`
+  counts this.
+
 - **Many clients that join together can wait long for their first table while
   many routes keep changing.** The RIB then sends the changes and the tables in
   turns, and clients that fall too far behind the others no longer share the
@@ -516,6 +526,15 @@ resolved.
   without an ESI is installed. On the sender, use
   `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
   receiver runs v0.90.1 or later.
+
+- **A client without a sent-route record could get the same routes many times
+  while an address family waited after a restart (affected: v0.90.1).** The
+  daemon had no space left to record what it sent to the client, and one family
+  was already released. The client then got all routes of its released families
+  again after each change of a VPN route while IPv4 or IPv6 unicast waited, of
+  an IPv4 or IPv6 route while a VPN family waited, or of a local blackhole
+  route of the waiting family that is not a host route. The routes were right,
+  but this cost CPU time and bandwidth until the last family was released.
 
 - **Clients that joined during a planned restart could hold the RIB for a long
   time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
@@ -696,6 +715,15 @@ resolved.
   its injection was withdrawn at once. FlowSpec rules were not affected. In the
   opposite case, where reloads replaced a denied blackhole by a learned route,
   the withdrawal of that route could go out before the wait ended.
+
+- **A client that had fallen behind could wait for a route refresh until the end
+  of a planned restart (affected: v0.88.0 to v0.90.1).** If the export policy
+  changed while one address family
+  [waited for its neighbors](configuration.md#planned-restart-wait-for-returning-neighbors),
+  and the client's full queue then refused an update, a route refresh got no
+  answer and a raised or removed outbound prefix limit sent no more routes
+  until the last family was released. New changes still went out, and the
+  client's routes were right after the wait.
 
 - **A dynamic neighbor's old route could stay in use after a reconnect although
   rustbgpd refused the new version (fixed in v0.90.1).** In v0.90.0 and
@@ -1161,28 +1189,29 @@ resolved.
   for such a peer, without that note, after the RIB sends it a change the RIB
   cannot count.
 
-  A withdrawal can also wait if you change export policy during the hold
+  Other changes can also wait if you change export policy during the hold
   and the client's sent-route record cannot grow. The RIB keeps the record
-  to withdraw routes the new policy denies. A new RTBH host route or a
-  withdrawal batched with an announcement that needs more space can wait
-  through the remaining selection window and the sweep of old routes.
-  A standalone withdrawal needs no extra space. See
+  to withdraw routes the new policy denies. A new RTBH host route, or the
+  withdrawal of another route together with an announcement that needs more
+  space, can wait through the remaining selection window and the sweep of old
+  routes. A deleted RTBH route does not wait for that: its withdrawal goes out
+  as soon as the client can take it, or once a release of the other address
+  family that is still running has ended. Until the hold ends and the old
+  routes are swept, such a client can still keep an RTBH route that a second
+  policy change denies while its outbound queue is full, and an injected host
+  route that only loses its `BLACKHOLE` community can keep that community
+  there. If the policy changes before the first family is released, the client
+  can miss most routes of that family, or keep their old attributes, until the
+  other family is released too. If the record names more than 1,024 routes to
+  withdraw, a route refresh for a released family can get no answer, and new
+  changes then also wait, until the last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
-- **A client without a sent-route record can get the same routes many times
-  while an address family waits after a restart.** The daemon had no space left
-  for the record, as above, and one family is already released. Then the client
-  gets all routes of its released families again after each change of a VPN
-  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
-  family waits, or of a local blackhole route of the waiting family that is not
-  a host route. Changes that come together cost one such pass. The routes are
-  right, but this costs CPU time and bandwidth until the last family is
-  released.
-
-  The advertised route count of such a client can be wrong during the wait. The
-  routes that it gets do not depend on this count, but a new or lower
-  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
-  against it.
+- **The advertised route count of a client without a sent-route record can be
+  wrong while an address family waits after a restart.** The daemon had no
+  space left for the record, as above. The routes that the client gets do not
+  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
+  `max_prefixes_out_ipv6_unicast` is checked against it.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
