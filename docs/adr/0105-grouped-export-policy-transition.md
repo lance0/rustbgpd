@@ -1295,9 +1295,10 @@ limit are unchanged.
 
 **Amended:** 2026-12-25 — a rollback also restores one old update group per
 command, using the labels the forward walk already fetched. Among members that
-return to the same prior chain, groups keep the forward order, so a group that
-had committed is restored before the refused one. A member without a label
-joins the last batch, as an ungrouped member does. The label only decides which
+return to the same prior chain, groups keep the forward order, except that the
+group whose command failed goes after the other labeled groups: its restore can
+fail too, and the committed groups should be back by then. A member without a
+label joins the last batch, as an ungrouped member does. The label only decides which
 members share a command: every captured prior is still restored exactly once.
 Each finished command still renews the two-minute stall timeout. If a restore
 command fails, the rollback stops there with the same failure code as before,

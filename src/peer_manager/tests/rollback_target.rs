@@ -45,28 +45,12 @@ async fn resume_without_a_batch_id_hands_the_suffix_back_before_prepare() {
     ));
 }
 
-/// Labels only decide which clients share a command. Clients without one, in
-/// no group or in a group larger than one command are each restored once, and
-/// groups keep the forward order.
-#[tokio::test]
-async fn restore_sends_every_client_once_whatever_its_label() {
-    let peer = |index: u8| PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, index));
-    let labels: Vec<(usize, String)> = (0..204_u8)
-        .map(|index| match index {
-            0 => String::new(),
-            1 => "slow_peer".to_string(),
-            _ if index % 2 == 1 => "group:9".to_string(),
-            _ => "group:4".to_string(),
-        })
-        .map(|label| (0, label))
-        .collect();
-    let replacements = (0..204)
-        .map(|index| PeerExportPolicyReplacement {
-            peer: peer(index),
-            export_policy: None,
-            original_registration: None,
-        })
-        .collect();
+/// Run the RIB half of a rollback: the clients of each command, and the
+/// receipts.
+async fn restore_by_label(
+    replacements: Vec<PeerExportPolicyReplacement>,
+    labels: Vec<(usize, String)>,
+) -> (Vec<Vec<PeerId>>, Vec<PeerExportPolicyRestoreReceipt>) {
     let (rib_tx, mut rib_rx) = tokio::sync::mpsc::channel(1);
     let (enqueued, _enqueued) = oneshot::channel();
     let (progress, _progress) = tokio::sync::watch::channel(None);
@@ -111,6 +95,115 @@ async fn restore_sends_every_client_once_whatever_its_label() {
             _ => panic!("unexpected RIB command"),
         }
     }
+    (commands, task.await.unwrap().unwrap())
+}
+
+/// A later chunk can list the groups in another order. The group whose command
+/// failed there, by a refusal or without an answer, still goes back last.
+#[tokio::test(start_paused = true)]
+async fn failed_group_is_restored_after_the_groups_of_earlier_chunks() {
+    for refused in [true, false] {
+        let mut manager = crate::peer_manager::tests::test_peer_manager();
+        let (rib_tx, mut rib_rx) = tokio::sync::mpsc::channel(1);
+        manager.rib_tx = rib_tx;
+        let rib = tokio::spawn(async move {
+            let mut chunks = [["group:1", "group:2"], ["group:2", "group:1"]].into_iter();
+            let mut commands = 0;
+            let mut unanswered = None;
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. } => {
+                        let mut response =
+                            crate::peer_manager::tests::ungrouped_snapshot_response(peers);
+                        for (row, label) in
+                            response.snapshots.iter_mut().zip(chunks.next().unwrap())
+                        {
+                            row.outbound.update_group = label.to_string();
+                        }
+                        let _ = reply.send(response);
+                    }
+                    RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
+                        commands += 1;
+                        if commands < 3 {
+                            let _ = reply.send(Ok(Vec::new()));
+                        } else if refused {
+                            let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                                "batch refused",
+                            )));
+                        } else {
+                            unanswered = Some(reply);
+                        }
+                    }
+                    _ => panic!("unexpected RIB command"),
+                }
+            }
+            drop(unanswered);
+            commands
+        });
+        let peer = |index: u8| PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, index));
+        let replacements: Vec<_> = (0..4)
+            .map(|index| PeerExportPolicyReplacement {
+                peer: peer(index),
+                export_policy: None,
+                original_registration: None,
+            })
+            .collect();
+        let keys: Vec<PeerKey> = (replacements.iter())
+            .map(|row| PeerKey::new(row.peer.addr(), None))
+            .collect();
+        let mut labels = BTreeMap::new();
+        let mut budget = LazyRibBudget::default();
+        let mut results = Vec::new();
+        for (keys, chunk) in keys.chunks(2).zip(replacements.chunks(2)) {
+            results.push(
+                manager
+                    .apply_authoritative_batches_by_group(
+                        keys,
+                        chunk,
+                        &mut budget,
+                        OperatorReadAdmission::Served,
+                        &mut labels,
+                    )
+                    .await
+                    .is_ok(),
+            );
+        }
+        assert_eq!(results, [true, false], "refused={refused}");
+        drop(manager);
+        assert_eq!(rib.await.unwrap(), 3);
+        let labels = (0..4).map(|index| labels[&peer(index)].clone()).collect();
+        let (commands, _) = restore_by_label(replacements, labels).await;
+        assert_eq!(
+            commands,
+            [[peer(0), peer(3)], [peer(1), peer(2)]],
+            "refused={refused}"
+        );
+    }
+}
+
+/// Labels only decide which clients share a command. Clients without one, in
+/// no group or in a group larger than one command are each restored once, and
+/// groups keep the forward order.
+#[tokio::test]
+async fn restore_sends_every_client_once_whatever_its_label() {
+    let peer = |index: u8| PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, index));
+    let labels: Vec<(usize, String)> = (0..204_u8)
+        .map(|index| match index {
+            0 => String::new(),
+            1 => "slow_peer".to_string(),
+            _ if index % 2 == 1 => "group:9".to_string(),
+            _ => "group:4".to_string(),
+        })
+        .map(|label| (0, label))
+        .collect();
+    let replacements = (0..204)
+        .map(|index| PeerExportPolicyReplacement {
+            peer: peer(index),
+            export_policy: None,
+            original_registration: None,
+        })
+        .collect();
+    let (commands, receipts) = restore_by_label(replacements, labels).await;
     // Forward order inside a command, newest clients first across commands.
     assert_eq!(
         commands,
@@ -122,7 +215,6 @@ async fn restore_sends_every_client_once_whatever_its_label() {
             vec![peer(0), peer(1)],
         ]
     );
-    let receipts = task.await.unwrap().unwrap();
     assert!(
         (receipts.iter().map(PeerExportPolicyRestoreReceipt::peer)).eq((0..204).rev().map(peer))
     );

@@ -770,9 +770,10 @@ struct PolicySnapshotContext {
     /// Shared by every per-peer RIB command of the authoritative forward walk.
     forward: LazyRibBudget,
     /// The update group each peer was in when the forward walk last asked,
-    /// after that group's place in the walk: a rollback can lack its first
-    /// peer. The rollback only batches by them: every peer is restored whatever
-    /// the label says, so a missing or outdated one can only mix groups.
+    /// after that group's place in the walk (a rollback can lack its first
+    /// peer), or `usize::MAX` once its command failed. The rollback only
+    /// batches by them: every peer is restored whatever the label says, so a
+    /// missing or outdated one can only mix groups.
     forward_labels: BTreeMap<PeerId, (usize, String)>,
     /// A blocked preparation gets one timeout, not one per remaining pair.
     preparation_timed_out: bool,
@@ -5256,9 +5257,11 @@ impl PeerManager {
             None
         };
         let start = forward_labels.len();
-        for (replacement, label) in replacements.iter().zip(labels.iter().flatten()) {
-            let first = labels.iter().flatten().position(|other| other == label);
-            let place = start + first.unwrap_or_default();
+        let mut places = BTreeMap::new();
+        for (index, (replacement, label)) in
+            (replacements.iter().zip(labels.iter().flatten())).enumerate()
+        {
+            let place = *places.entry(label).or_insert(start + index);
             forward_labels.insert(replacement.peer, (place, label.clone()));
         }
         for group in Self::planned_update_group_batches(replacements.len(), labels.as_deref()) {
@@ -5270,13 +5273,23 @@ impl PeerManager {
                 .iter()
                 .map(|&index| replacements[index].clone())
                 .collect();
-            self.apply_export_policy_replacements_authoritatively(
-                &keys,
-                &batch,
-                budget,
-                operator_reads,
-            )
-            .await?;
+            let applied = self
+                .apply_export_policy_replacements_authoritatively(
+                    &keys,
+                    &batch,
+                    budget,
+                    operator_reads,
+                )
+                .await;
+            if applied.is_err() {
+                // Restored last: its restore can fail for the same reason.
+                for replacement in &batch {
+                    if let Some((place, _)) = forward_labels.get_mut(&replacement.peer) {
+                        *place = usize::MAX;
+                    }
+                }
+                return applied;
+            }
         }
         Ok(())
     }
