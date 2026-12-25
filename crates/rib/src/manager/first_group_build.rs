@@ -1571,7 +1571,8 @@ impl RibManager {
         if job.reload.is_some() && !Self::job_datasets_current(&job) {
             return Err(job);
         }
-        let mut page = self.take_first_group_page();
+        let mut page =
+            self.take_first_group_page(job.reload.is_some() && job.table.per_client_best);
         if let Some(policy) = &mut job.policy
             && !policy.prepare_page(&job.table, &mut page)
         {
@@ -1732,8 +1733,20 @@ impl RibManager {
         }
     }
 
-    fn take_first_group_page(&mut self) -> crate::loc_rib::RegistrationPage {
-        let page = self.loc_rib.take_registration_page();
+    fn take_first_group_page(
+        &mut self,
+        candidate_bounded: bool,
+    ) -> crate::loc_rib::RegistrationPage {
+        let page = if candidate_bounded {
+            let multi_path = self.has_unicast_multi_path();
+            let ribs = &self.ribs;
+            let prefix_peers = &self.unicast_prefix_peers;
+            self.loc_rib.take_registration_page_bounded(|prefix| {
+                Self::unicast_candidate_count_in(ribs, prefix_peers, prefix, multi_path)
+            })
+        } else {
+            self.loc_rib.take_registration_page()
+        };
         #[cfg(test)]
         {
             super::slice_timing::record_work("first_group_discovery", page.bucket_visits);

@@ -13466,10 +13466,42 @@ impl RibManager {
                     .into_iter()
                     .flatten(),
             )
-            .filter_map(move |peer| ribs.get(&peer))
+            .filter_map(move |peer| {
+                #[cfg(test)]
+                super::slice_timing::record_work("unicast_candidate_peer_lookups", 1);
+                ribs.get(&peer)
+            })
             .flat_map(move |rib| rib.iter_prefix(prefix))
             .filter(move |route| !local_only || unicast_deferral_exempt(route))
             .filter(|route| crate::srv6::unicast_eligible(route))
+    }
+
+    pub(in crate::manager) fn has_unicast_multi_path(&self) -> bool {
+        self.ribs.values().any(AdjRibIn::unicast_multi_path_seen)
+    }
+
+    /// Count candidate paths for `prefix` from the reverse announcer index,
+    /// probing per-peer tables only when some peer holds multiple Add-Path
+    /// paths for a unicast prefix.
+    pub(in crate::manager) fn unicast_candidate_count_in(
+        ribs: &HashMap<PeerId, AdjRibIn>,
+        prefix_peers: &UnicastPrefixPeers,
+        prefix: &Prefix,
+        multi_path: bool,
+    ) -> usize {
+        if multi_path {
+            prefix_peers
+                .peers(prefix)
+                .filter_map(|peer| {
+                    #[cfg(test)]
+                    super::slice_timing::record_work("unicast_candidate_peer_lookups", 1);
+                    ribs.get(&peer)
+                })
+                .map(|rib| rib.prefix_path_count(prefix))
+                .sum()
+        } else {
+            prefix_peers.epochs(prefix).count()
+        }
     }
 
     fn exported_local_source(
@@ -14470,6 +14502,8 @@ impl RibManager {
                     self.unicast_prefix_peers.prune_to_live(prefix, |peer| {
                         checkpoint();
                         let before = candidates.len();
+                        #[cfg(test)]
+                        super::slice_timing::record_work("unicast_candidate_peer_lookups", 1);
                         if let Some(rib) = ribs.get(&peer) {
                             candidates.extend(rib.iter_prefix(prefix).inspect(|_| checkpoint()));
                         }

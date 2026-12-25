@@ -92,7 +92,10 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
 * **Reload:** the same four-page suffix with one input page per poll at most.
   Closing discovery seals intake (empty residual frontier here); 64 behind
   turns cause counted retirement and fallback. An overflow starts the scan
-  over with no behind turns, at most three times. All paths finish. The build
+  over with no behind turns, at most three times. All paths finish. One page
+  of repairs covers a full chunk of input at any number of paths per prefix:
+  the candidate limit of per-client-best pages ends only discovery pages,
+  which come before this suffix and are more with it. The build
   pages also compare the new table with the old one, which the model leaves
   out: the old table is read once, and behind the sealed intake nothing adds
   to its change log.
