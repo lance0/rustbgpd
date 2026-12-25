@@ -3069,6 +3069,7 @@ impl RibManager {
             selection_initial_pending: false,
             release_missing_admitted: [false; 2],
             held_policy_page: [None; 2],
+            held_policy_resync_due: false,
             suspended_policy_duties: None,
             selection_partial_pending: [false; 4],
             selection_initial_admitted: [0; 8],

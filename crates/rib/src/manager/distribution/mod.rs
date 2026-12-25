@@ -6326,6 +6326,11 @@ impl RibManager {
         let admission = match admission {
             Ok(admission) => admission,
             Err(failure) => {
+                if self.held_policy_retry_parked(peer)
+                    && !self.refused_blackholes(peer, &batch).is_empty()
+                {
+                    self.set_held_policy_resync_due(peer, true);
+                }
                 batch.retire_with(
                     &mut || self.replacement_checkpoint(false),
                     #[cfg(test)]
@@ -6457,10 +6462,24 @@ impl RibManager {
                     Ok(true) => held_proof_reserved = true,
                     Ok(false) => {}
                     Err(error) => {
+                        // A refused page parks a resync that has not run yet
+                        // and may withdraw a deleted blackhole. Once parked,
+                        // it stays so: page and resync would take turns.
+                        let resync_due = batch.held_policy_release_page
+                            && self.dirty_peers.contains(&peer)
+                            && !self.selection_partial_caught_up(peer)
+                            && !self.held_policy_retry_parked(peer);
+                        self.set_held_policy_resync_due(peer, resync_due);
                         self.record_group_recovery_refusal(peer, error, false);
                         let mut stop = protect_old;
-                        if resync_owes {
-                            let withdraw = self.recorded_withdrawals(peer, &batch);
+                        if protect_old || resync_owes {
+                            // The sweep of the old policy withdraws the other
+                            // rows, but a hold does not keep a blackhole back.
+                            let withdraw = if resync_owes {
+                                self.recorded_withdrawals(peer, &batch)
+                            } else {
+                                self.refused_blackholes(peer, &batch)
+                            };
                             withdrawals_only = !withdraw.is_empty();
                             if withdrawals_only {
                                 // Withdrawing needs no room, and makes some. The
@@ -6477,7 +6496,8 @@ impl RibManager {
                                 shared_unicast_precommit = None;
                                 fresh_unicast = None;
                                 held_proof_reserved = true;
-                            } else {
+                                stop = false;
+                            } else if resync_owes {
                                 stop = !self.owe_recorded_withdrawals(peer, error);
                             }
                         }
@@ -14087,6 +14107,21 @@ impl RibManager {
             .collect()
     }
 
+    fn withdraw_replaced_exempt_rows(
+        &self,
+        peer: PeerId,
+        batch: &mut OutboundCommitBatch<'_>,
+        keep: &[bool],
+    ) {
+        let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, keep);
+        if !replaced.is_empty() {
+            if let Some(shared) = batch.shared_withdraw.take() {
+                batch.withdraw = shared.to_vec();
+            }
+            batch.withdraw.extend(replaced);
+        }
+    }
+
     /// The unicast families that a resync or a replay to a member without a
     /// record settles, each of them even if it has no row for the member. A
     /// slow member that left its group without a record is one too. A change
@@ -14181,13 +14216,7 @@ impl RibManager {
             .collect();
         let mut partial = keep.iter().any(|keep| !keep);
         if partial {
-            let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, &keep);
-            if !replaced.is_empty() {
-                if let Some(shared) = batch.shared_withdraw.take() {
-                    batch.withdraw = shared.to_vec();
-                }
-                batch.withdraw.extend(replaced);
-            }
+            self.withdraw_replaced_exempt_rows(peer, batch, &keep);
             batch
                 .unicast
                 .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
@@ -15479,6 +15508,7 @@ impl RibManager {
                         if self.unicast_pass_reaches(peer, best_changed, all_affected) {
                             // Keep withdrawals missed while shared staging
                             // advanced the desired table until the final resync.
+                            self.unpark_resync_of_deleted_blackhole(peer, all_affected);
                             self.defer_unsent_outbound_pass(
                                 peer,
                                 member_of,
@@ -15537,6 +15567,9 @@ impl RibManager {
                         && !parked_delta
                         && self.dirty_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer);
+                    if change_event && is_dirty && member_of.is_none() {
+                        self.unpark_resync_of_deleted_blackhole(peer, all_affected);
+                    }
                     // `is_force` peers are dirty-equivalent for prefix enumeration AND
                     // bypass the AdjRibOut equality suppression in the per-prefix
                     // helpers — see `RibUpdate::RefreshPeerOutbound` rationale on
