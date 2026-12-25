@@ -2124,37 +2124,6 @@ impl VpnGroupDelta {
     }
 }
 
-#[cfg(test)]
-pub(in crate::manager) mod vpn_stage_peak {
-    use std::cell::Cell;
-
-    thread_local! {
-        static LIVE: Cell<usize> = const { Cell::new(0) };
-        static PEAK: Cell<usize> = const { Cell::new(0) };
-    }
-
-    pub(in crate::manager) fn reset() {
-        LIVE.set(0);
-        PEAK.set(0);
-    }
-
-    pub(in crate::manager) fn peak() -> usize {
-        PEAK.get()
-    }
-
-    pub(in crate::manager) fn note_created() {
-        let next = LIVE.get() + 1;
-        LIVE.set(next);
-        if next > PEAK.get() {
-            PEAK.set(next);
-        }
-    }
-
-    pub(super) fn note_dropped() {
-        LIVE.set(LIVE.get().saturating_sub(1));
-    }
-}
-
 /// Result of one shared VPN staging pass over a group: deltas (already
 /// committed to the group table) plus the accumulated export-policy
 /// verdicts for per-member counter replay. Clean members with the complete
@@ -2515,5 +2484,36 @@ pub(in crate::manager) fn emit_evpn_group_deltas_for_member_with_checkpoint(
             Some(EvpnMemberDelta::Withdraw) => withdraw.push(delta.key),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::manager) mod vpn_stage_peak {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::manager) fn reset() {
+        LIVE.set(0);
+        PEAK.set(0);
+    }
+
+    pub(in crate::manager) fn peak() -> usize {
+        PEAK.get()
+    }
+
+    pub(in crate::manager) fn note_created() {
+        let next = LIVE.get() + 1;
+        LIVE.set(next);
+        if next > PEAK.get() {
+            PEAK.set(next);
+        }
+    }
+
+    pub(super) fn note_dropped() {
+        LIVE.set(LIVE.get().saturating_sub(1));
     }
 }
