@@ -9,7 +9,7 @@ use crate::loc_rib::{labeled_tiebreak, labeled_tiebreak_orr, vpn_tiebreak, vpn_t
 use crate::manager::VpnLabeledStagingContext;
 use crate::manager::distribution::ExportTarget;
 use crate::orr::OrrTopology;
-use crate::orr::fixtures::square_topology;
+use crate::orr::fixtures::{X, square_topology};
 use crate::route::{LabeledRibRoute, VpnRibRoute};
 use crate::test_support::peer_v4;
 use crate::update::NeighborPolicyStats;
@@ -24,6 +24,8 @@ use std::time::Instant;
 const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
 const LABELED: (Afi, Safi) = (Afi::Ipv4, Safi::LabeledUnicast);
 const SITE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+/// An address of a router that the vantage reaches.
+const REACHABLE: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 0, X, 1));
 const ROUTER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 254);
 
 #[derive(Clone, Copy)]
@@ -109,14 +111,16 @@ fn fixture(empty_neighbors: usize, key_count: u8) -> Fixture {
         let a_ip = Ipv4Addr::new(10, 0, 0, 1);
         let b_ip = Ipv4Addr::new(10, 0, 0, 2);
         let a = vpn_route(sources[0], a_ip, index, 0);
-        let b = vpn_route(sources[1], b_ip, index, 0);
+        let mut b = vpn_route(sources[1], b_ip, index, 0);
+        b.next_hop = REACHABLE;
         let vpn_key = a.nlri.key();
         ribs.get_mut(&sources[0]).unwrap().insert_vpn(a);
         ribs.get_mut(&sources[1]).unwrap().insert_vpn(b);
         keys_vpn.push(vpn_key);
         let idx = u8::try_from(index).unwrap();
         let la = labeled_route(sources[0], a_ip, idx + 10, 0);
-        let lb = labeled_route(sources[1], b_ip, idx + 10, 0);
+        let mut lb = labeled_route(sources[1], b_ip, idx + 10, 0);
+        lb.next_hop = REACHABLE;
         let labeled_key = la.nlri.key();
         ribs.get_mut(&sources[0]).unwrap().insert_labeled(la);
         ribs.get_mut(&sources[1]).unwrap().insert_labeled(lb);
@@ -145,6 +149,13 @@ fn fixture(empty_neighbors: usize, key_count: u8) -> Fixture {
     let topo = OrrTopology::build(routes.iter());
     let vantage = IpAddr::V4(Ipv4Addr::new(10, 0, 1, 3));
     let spf = topo.spf(topo.resolve_node(vantage).unwrap());
+    // The second source ranks second, but only its next hop has a cost. So ORR
+    // has to pick another route than the ordinary ranking.
+    assert!(spf.cost_to(&topo, REACHABLE).is_some());
+    assert_eq!(
+        spf.cost_to(&topo, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+        None
+    );
     Fixture {
         manager,
         sources,
@@ -182,7 +193,7 @@ fn stage_vpn(
     };
     let context = VpnLabeledStagingContext {
         loc_rib: &fx.manager.loc_rib,
-        ribs: &fx.manager.ribs,
+        ribs: crate::manager::StagingRibs::new(&fx.manager.ribs),
         rib_out: &fx.manager.adj_ribs_out[&fx.client],
         peer_is_rr_client: &fx.peer_is_rr_client,
         target_is_ebgp: false,
@@ -241,7 +252,7 @@ fn stage_labeled(
     };
     let context = VpnLabeledStagingContext {
         loc_rib: &fx.manager.loc_rib,
-        ribs: &fx.manager.ribs,
+        ribs: crate::manager::StagingRibs::new(&fx.manager.ribs),
         rib_out: &fx.manager.adj_ribs_out[&fx.client],
         peer_is_rr_client: &fx.peer_is_rr_client,
         target_is_ebgp: false,
@@ -364,6 +375,19 @@ fn addpath_and_orr_look_only_at_nonempty_family_tables_and_stay_flat() {
 
 #[test]
 fn addpath_and_orr_match_the_old_walk_on_random_histories() {
+    let fx = fixture(0, 1);
+    let key = (fx.keys_vpn[0], fx.keys_labeled[0]);
+    let best = (
+        fx.manager.loc_rib.get_vpn(&key.0).unwrap().peer,
+        fx.manager.loc_rib.get_labeled(&key.1).unwrap().peer,
+    );
+    assert_eq!(best, (fx.sources[0], fx.sources[0]));
+    let sent = (
+        stage_vpn(&fx, &[key.0], Mode::Orr).0[0].peer,
+        stage_labeled(&fx, &[key.1], Mode::Orr).0[0].peer,
+    );
+    assert_eq!(sent, (fx.sources[1], fx.sources[1]));
+
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     for seed in 0..24usize {
         let mut fx = fixture(usize::try_from(rng.below(7)).unwrap(), 6);

@@ -3298,6 +3298,7 @@ fn review_p2_vpn_add_path_pass_budgets_with_the_family_cap() {
             })
         })
         .collect();
+    super::super::STAGING_LISTS_BUILT.set(0);
     manager.handle_update(RibUpdate::VpnRoutesReceived {
         peer: peer_v4(source_address),
         session_id: 0,
@@ -3311,6 +3312,11 @@ fn review_p2_vpn_add_path_pass_budgets_with_the_family_cap() {
         .map(|update| update.vpn_announce.len() + update.vpn_withdraw.len())
         .sum();
     assert_eq!(rows, credit, "the pass uses exactly the available credit");
+    assert_eq!(
+        super::super::STAGING_LISTS_BUILT.get(),
+        1,
+        "the keys of one pass share the list of neighbors"
+    );
     assert!(
         rows <= credit + 2 * PATHS as usize,
         "{rows} VPN rows queued against {credit}"
@@ -3947,6 +3953,7 @@ fn labeled_add_path_pass_budgets_with_the_family_cap() {
             })
         })
         .collect();
+    super::super::STAGING_LISTS_BUILT.set(0);
     manager.handle_update(RibUpdate::LabeledRoutesReceived {
         peer: peer_v4(source_address),
         session_id: 0,
@@ -3960,6 +3967,11 @@ fn labeled_add_path_pass_budgets_with_the_family_cap() {
         .map(|update| update.labeled_announce.len() + update.labeled_withdraw.len())
         .sum();
     assert_eq!(rows, credit, "the pass uses exactly the available credit");
+    assert_eq!(
+        super::super::STAGING_LISTS_BUILT.get(),
+        1,
+        "the keys of one pass share the list of neighbors"
+    );
     assert!(
         rows <= credit + 2 * PATHS as usize,
         "{rows} labeled rows queued against {credit}"
