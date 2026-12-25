@@ -3044,17 +3044,30 @@ impl AdmittedRecovery {
         }
         let mut retiring_pools = 0;
         let mut stays_shared = shared.is_some();
+        // Users each pool keeps: other records, and lists linked to it.
+        let mut users: SmallVec<[usize; MAX_JOIN_COHORT]> =
+            self.snapshots.iter().map(|pool| pool.references).collect();
         owners.sort_unstable();
         for refs in owners.chunk_by(|a, b| a == b) {
-            let pool = &self.snapshots[refs[0]];
-            // Count a keyed universe once, or a private unindexed allocation
-            // with its sole owner. Group capture pools are not replay credit.
-            if refs.len() == pool.references && (pool.keyed || (!pool.indexed && refs.len() == 1)) {
+            let mut index = refs[0];
+            users[index] -= refs.len();
+            // As in `release_snapshot`: a list goes with its last user, and
+            // then the one linked to it has one user less.
+            while users[index] == 0 {
+                let pool = &self.snapshots[index];
+                // Count a keyed universe once, or a private unindexed allocation
+                // with its sole owner. Group capture pools are not replay credit.
+                if !pool.keyed && (pool.indexed || refs.len() != 1) {
+                    break;
+                }
                 replays += pool.charge() - size_of::<Snapshot>();
                 retiring_pools += 1;
                 if shared.is_some_and(|s| s.handle == pool.handle) {
                     stays_shared = false;
                 }
+                let Some((next, _)) = pool.next else { break };
+                index = self.snapshot_index(next).expect("linked universe");
+                users[index] -= 1;
             }
         }
         if retiring_pools == self.snapshots.len() {
@@ -5235,6 +5248,94 @@ mod tests {
                 ReplayRoom::AfterReplays
             );
             ledger.check_accounting();
+        }
+    }
+
+    /// The lowest daemon limits at which a joiner of `rows` rows fits now, and
+    /// at which it waits for the replays of `ending`.
+    fn room_from(ledger: &mut AdmittedRecovery, rows: usize, ending: &[PeerId]) -> [usize; 2] {
+        let limits = [ReplayRoom::Fits, ReplayRoom::AfterReplays].map(|wanted| {
+            let (mut low, mut high) = (0, DAEMON_LIMIT_BYTES);
+            while low < high {
+                let limit = low.midpoint(high);
+                ledger.set_test_daemon_limit(limit);
+                let room =
+                    ledger.initial_replay_room(peer(200), rows, None, |p| ending.contains(&p));
+                if room == wanted || room == ReplayRoom::Fits {
+                    high = limit;
+                } else {
+                    low = limit + 1;
+                }
+            }
+            low
+        });
+        ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
+        limits
+    }
+
+    /// End the replays of `ending`. A joiner waited for exactly the bytes that
+    /// this frees, which are returned.
+    fn end_replays(
+        ledger: &mut AdmittedRecovery,
+        rows: usize,
+        ending: &[PeerId],
+        what: &str,
+    ) -> usize {
+        let [now, later] = room_from(ledger, rows, ending);
+        let used = ledger.bytes();
+        for who in ending {
+            assert!(ledger.remove(who), "{what}");
+        }
+        ledger.check_accounting();
+        assert_eq!(now - later, used - ledger.bytes(), "{what}");
+        now - later
+    }
+
+    /// A joiner waits for the bytes that go with the running replays, to the
+    /// byte. A linked list goes with the last list that links to it, but not
+    /// while another client uses it.
+    #[test]
+    fn a_join_waits_for_a_linked_list_that_goes_with_the_replays() {
+        const ROWS: usize = 4_096;
+        let link = |ledger: &mut AdmittedRecovery, n, shared| {
+            let joined = ledger.join_key_list(peer(n), Some(Afi::Ipv6), ROWS, shared, &mut |_| {});
+            let list = joined.unwrap();
+            assert!(list.is_some());
+            list
+        };
+        let list = ROWS * size_of::<Key>() + key_index_len(ROWS) * size_of::<u32>();
+        // Clients of one first table, or of one each.
+        for one_table in [true, false] {
+            let ledger = |user: bool| {
+                let mut ledger = AdmittedRecovery::new();
+                let (mut first, mut second) = (None, None);
+                for n in 1..=2 {
+                    ledger.insert_empty(peer(n)).unwrap();
+                    let shared = first.filter(|_| one_table);
+                    first = ledger.begin_initial_replay(peer(n), ROWS, shared).unwrap();
+                    second = link(&mut ledger, n, second);
+                }
+                if user {
+                    // A client of the second list alone, without a replay.
+                    ledger.insert_empty(peer(3)).unwrap();
+                    assert_eq!(link(&mut ledger, 3, second), second);
+                }
+                assert_eq!(ledger.linked_lists(), if one_table { 1 } else { 2 });
+                ledger
+            };
+            let what = |case: &str| format!("one table {one_table}: {case}");
+            let both = [peer(1), peer(2)];
+            let firsts = if one_table { 1 } else { 2 };
+            let freed = end_replays(&mut ledger(false), ROWS, &both, &what("both"));
+            assert!(freed > (firsts + 1) * list, "{freed}");
+            // The client that stays keeps the second list, and its first one.
+            let freed = end_replays(&mut ledger(false), ROWS, &both[..1], &what("one"));
+            assert!(freed < firsts * list, "{freed}");
+            let freed = end_replays(&mut ledger(true), ROWS, &both, &what("a user"));
+            assert!(
+                freed > firsts * list && freed < (firsts + 1) * list,
+                "{freed}"
+            );
         }
     }
 
