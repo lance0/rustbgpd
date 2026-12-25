@@ -256,7 +256,7 @@ impl SourceDeparture {
     }
 
     /// Whether some of the source's prefixes have not been selected yet.
-    fn input_pending(&self) -> bool {
+    pub(super) fn input_pending(&self) -> bool {
         self.detached.is_some() || self.retention.as_ref().is_some_and(|work| !work.done)
     }
 
@@ -747,6 +747,7 @@ impl RibManager {
         }
         let multi_path = self.has_unicast_multi_path();
         let candidate_budget = crate::loc_rib::page_candidate_budget();
+        let rows = self.retention_page_rows();
         let ribs = &self.ribs;
         let prefix_peers = &self.unicast_prefix_peers;
         let work = self
@@ -758,7 +759,7 @@ impl RibManager {
         #[cfg(feature = "bench-internals")]
         let retirement = super::bench_support::retirement_begin(|| (rib.len(), 0));
         let done = rib.retire_unicast_departure_page(
-            super::ROUTES_RECEIVED_CHUNK_SIZE,
+            rows,
             candidate_budget,
             &mut affected,
             &mut work.retired_prefixes,

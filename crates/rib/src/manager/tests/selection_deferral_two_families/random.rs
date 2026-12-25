@@ -382,7 +382,9 @@ struct Shape {
     stale: Option<u8>,
     /// Only neighbor 8 is awaited.
     late_hold: bool,
-    /// Rows per page of a restart, or `None` to take each table in one turn
+    /// BMP is told each change of the Loc-RIB.
+    monitored: bool,
+    /// Rows per page of a restart or of a lost table, or `None` to take each table in one turn
     /// and select all of it again.
     restart_page: Option<usize>,
     /// Rows from which a client's first table waits for a quiet turn. With a
@@ -470,6 +472,11 @@ struct World {
     stale: BTreeMap<u8, BTreeSet<(Prefix, u32)>>,
     /// The families of the neighbors that are restarting.
     restarting: BTreeMap<u8, Vec<Family>>,
+    /// When the restart time of those that are away ends.
+    restart_ends: BTreeMap<u8, tokio::time::Instant>,
+    /// Prefixes whose routes left with a restart time that the actor may not
+    /// have handled yet: its timers have no place in the message order.
+    expiring: BTreeSet<Prefix>,
     /// What the clients that are away still have.
     away: BTreeMap<u8, returning_client::Kept>,
     /// How many of the keys are in use.
@@ -775,6 +782,7 @@ impl World {
             deny: false,
             stale: None,
             late_hold: false,
+            monitored: false,
             restart_page: Some(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
             defer: 0,
         };
@@ -796,6 +804,10 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
+        if shape.monitored {
+            // Nothing reads what BMP is told; only the work for it matters.
+            manager = manager.with_bmp_tx(mpsc::channel(1).0);
+        }
         shape.set_page_sizes(&mut manager);
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
@@ -810,6 +822,8 @@ impl World {
             clients: Vec::new(),
             stale: BTreeMap::new(),
             restarting: BTreeMap::new(),
+            restart_ends: BTreeMap::new(),
+            expiring: BTreeSet::new(),
             away: BTreeMap::new(),
             keys: KEYS,
             senders: BTreeMap::new(),
@@ -896,6 +910,7 @@ impl World {
         self.read();
         if idle && self.tx.capacity() == self.tx.max_capacity() {
             self.applied = self.sent;
+            self.expiring.clear();
             // A hold starts with the session. One that takes over withdraws
             // what the last one sent, right before the hold starts.
             let started = !self.starting;
@@ -1020,6 +1035,7 @@ impl World {
                 ends.iter().any(|end| slot(*end) == slot_of(prefix))
                     && !hold.holds_rows()
                     && !refreshing
+                    && !self.expiring.contains(*prefix)
                     && (self.touched.get(prefix).is_none_or(|at| *at < since)
                         || self
                             .changed_by
@@ -1225,6 +1241,15 @@ impl World {
     }
 
     async fn join(&mut self, n: u8) {
+        // A session that is handled before a restart time that is over keeps
+        // the routes.
+        for _ in 0..200_000 {
+            if self.expiring.is_empty() {
+                break;
+            }
+            self.poll().await;
+        }
+        assert!(self.expiring.is_empty(), "{}", self.context);
         self.clock += 1;
         self.sessions += 1;
         let session = self.sessions;
@@ -1232,11 +1257,13 @@ impl World {
             self.log(|| format!("{n} up"));
             self.senders.insert(n, session);
             self.restarting.remove(&n);
+            self.restart_ends.remove(&n);
             self.session_up(n, &BOTH, false);
             self.settle_holds();
             for message in receive_only_waiter(id(n), session, &BOTH) {
                 self.send(message).await;
             }
+            self.meet_restart_time(n, None).await;
             return;
         }
         let families = match self.next(6) {
@@ -1245,6 +1272,7 @@ impl World {
             _ => &BOTH[..],
         };
         let back = self.restarting.remove(&n);
+        self.restart_ends.remove(&n);
         let families = back.as_deref().unwrap_or(families);
         let policy = (self.next(3) == 0).then(|| community_chain(0x0002_0000));
         let (out, rx) = mpsc::channel([1, 2, 64][self.next(3)]);
@@ -1273,6 +1301,7 @@ impl World {
         for message in registration(n, session, out, self.shape, families, policy, true) {
             self.send(message).await;
         }
+        self.meet_restart_time(n, None).await;
     }
 
     fn end_client(&mut self, n: u8, delete: bool) {
@@ -1789,9 +1818,10 @@ impl World {
         }
     }
 
-    /// The startup timer can end both holds on the way.
+    /// The startup timer can end both holds on the way, and restart times end.
     async fn advance(&mut self, by: Duration) {
         tokio::time::advance(by).await;
+        self.end_restart_times();
         if self.started.elapsed() >= Duration::from_mins(2) && !self.expired {
             self.expired = true;
             self.clock += 1;

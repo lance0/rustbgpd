@@ -12,7 +12,7 @@ use super::*;
 
 /// Decode a synthesized Loc-RIB PDU with the fabricated-OPEN session
 /// parameters (4-octet ASN, no Add-Path).
-fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
+pub(super) fn decode_pdu(pdu: &bytes::Bytes) -> rustbgpd_wire::ParsedUpdate {
     let mut buf = pdu.clone();
     let header =
         rustbgpd_wire::BgpHeader::decode(&mut buf, rustbgpd_wire::EXTENDED_MAX_MESSAGE_LEN)

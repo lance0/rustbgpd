@@ -4,6 +4,8 @@
 use super::super::super::outbound_prefix_limits::limit_config;
 use super::*;
 
+mod held;
+
 /// Rows of the restarting source, and rows per page.
 const ROWS: u32 = 64;
 const PAGE: usize = 4;
@@ -32,6 +34,9 @@ enum Event {
     OtherFamilyEndsOfRib,
     OtherHoldEnds,
     TimersDue,
+    HoldTimeEnds,
+    LocalRoutes,
+    LimitChanges,
 }
 
 /// What the pages belong to.
@@ -46,6 +51,8 @@ enum Job {
     /// The end of session 1 in the middle of a selection release. IPv6 is
     /// held too, and stays so if `ipv6_waits`.
     Release { ipv6_waits: bool },
+    /// A step that selects, beside a hold.
+    Held(held::Step, held::Phase),
 }
 
 /// Awaited for the End-of-RIB of IPv4 and of IPv6. They send no routes.
@@ -65,7 +72,7 @@ thread_local! {
 fn count_release_page_turn(manager: &RibManager) {
     count_page_turn(manager);
     ENTERED.set(manager.gr_peers.contains_key(&peer_v4(SOURCE)));
-    if manager.paging_retention() && manager.unicast_release_in_progress(Afi::Ipv4) {
+    if paging_source(manager) && manager.unicast_release_in_progress(Afi::Ipv4) {
         PAGES_IN_RELEASE.set(PAGES_IN_RELEASE.get() + 1);
     }
 }
@@ -142,8 +149,9 @@ fn other_rows() -> Vec<Route> {
 
 impl Side {
     /// A manager that waits for both of [`AWAITED`].
-    async fn held(entry: Entry) -> Self {
+    async fn held(entry: Entry, monitored: bool) -> Self {
         crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
+        let (bmp, monitor) = mpsc::channel(4096);
         let mut side = Self::with(entry, |manager| {
             let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
                 timeout: Duration::from_mins(5),
@@ -155,8 +163,12 @@ impl Side {
                     .into(),
             });
             manager.actor_turn_check = Some(count_release_page_turn);
+            if monitored {
+                manager = manager.with_bmp_tx(bmp);
+            }
             manager
         });
+        side.bmp = monitored.then_some(monitor);
         for (address, family) in AWAITED {
             for message in receive_only_waiter(peer_v4(address), 1, &[family]) {
                 side.send(message).await;
@@ -221,6 +233,25 @@ impl Side {
         self.wires.remove(&address);
     }
 
+    async fn set_limit(&mut self, txn: u64, address: Ipv4Addr, limit: u32) {
+        let (reply, prepared) = oneshot::channel();
+        self.send(RibUpdate::PrepareOutboundPrefixLimits {
+            txn,
+            config: limit_config(&[(peer_v4(address), Some(limit), None)], &[]),
+            reply,
+        })
+        .await;
+        prepared.await.unwrap().unwrap();
+        let (reply, applied) = oneshot::channel();
+        self.send(RibUpdate::ApplyOutboundPrefixLimits {
+            txn,
+            activate: true,
+            reply,
+        })
+        .await;
+        applied.await.unwrap().unwrap();
+    }
+
     /// Two more clients that take the same routes, one of them up to `limit`.
     async fn join_limited(&mut self, limit: u32) {
         let limited = Limited {
@@ -233,34 +264,20 @@ impl Side {
                 .await;
         }
         self.limited = Some(limited);
-        let (reply, prepared) = oneshot::channel();
-        self.send(RibUpdate::PrepareOutboundPrefixLimits {
-            txn: 1,
-            config: limit_config(&[(peer_v4(limited.address), Some(limit), None)], &[]),
-            reply,
-        })
-        .await;
-        prepared.await.unwrap().unwrap();
-        let (reply, applied) = oneshot::channel();
-        self.send(RibUpdate::ApplyOutboundPrefixLimits {
-            txn: 1,
-            activate: true,
-            reply,
-        })
-        .await;
-        applied.await.unwrap().unwrap();
+        self.set_limit(1, limited.address, limit).await;
     }
 
     async fn event(&mut self, event: Event, long_lived: bool) {
         match event {
             Event::Nothing => {}
-            Event::SourceReturns => self.returns(2, long_lived).await,
+            Event::SourceReturns => self.returns(self.returning, long_lived).await,
             Event::SourceReturnsAndEndsAgain { keep } => {
-                self.up(Session::new(SOURCE, 2, long_lived, Receives::Winner))
+                let id = self.returning;
+                self.up(Session::new(SOURCE, id, long_lived, Receives::Winner))
                     .await;
                 let routes = source_rows().into_iter().step_by(4).collect();
-                self.send(received(SOURCE, 2, routes)).await;
-                self.send(ended(SOURCE, 2, long_lived, keep)).await;
+                self.send(received(SOURCE, id, routes)).await;
+                self.send(ended(SOURCE, id, long_lived, keep)).await;
                 self.wires.remove(&SOURCE);
             }
             Event::SourceDeleted => self.deleted(SOURCE).await,
@@ -350,6 +367,24 @@ impl Side {
             Event::OtherHoldEnds => self.awaited_end(1).await,
             // Past the wait for End-of-RIB and the long-lived stale time.
             Event::TimersDue => tokio::time::advance(Duration::from_secs(70)).await,
+            Event::HoldTimeEnds => tokio::time::advance(Duration::from_mins(5)).await,
+            Event::LocalRoutes => {
+                for row in [2, 200] {
+                    let mut route = make_route_with_lp(prefix(row), SOURCE, 400);
+                    set_peer(&mut route, crate::PeerId::LOCAL);
+                    route.origin_type = crate::route::RouteOrigin::Local;
+                    let (reply, injected) = oneshot::channel();
+                    self.send(RibUpdate::InjectRoute { route, reply }).await;
+                    injected.await.unwrap().unwrap();
+                }
+            }
+            Event::LimitChanges => {
+                let mut limited = self.limited.expect("a client with a limit");
+                limited.limit += 8;
+                self.set_limit(2, limited.address, u32::try_from(limited.limit).unwrap())
+                    .await;
+                self.limited = Some(limited);
+            }
             _ => self.returned_source(event, long_lived).await,
         }
     }
@@ -455,12 +490,12 @@ async fn check(
     // A client at its limit gets the withheld routes within a second or so.
     let settled = Duration::from_millis(if limit.is_some() { 3000 } else { 100 });
     let mut met_pages = false;
-    let mut reference: Option<Vec<Outcome>> = None;
+    let mut reference: Option<Vec<(Outcome, _)>> = None;
     for entry in [Entry::Full, Entry::Paged(PAGE)] {
-        let mut side = if matches!(job, Job::Release { .. }) {
-            Side::held(entry).await
-        } else {
-            Side::new(entry)
+        let mut side = match job {
+            Job::Release { .. } => Side::held(entry, false).await,
+            Job::Held(step, _) => Side::held(entry, step == held::Step::Monitored).await,
+            _ => Side::new(entry),
         };
         for (index, receives) in [Receives::Winner, Receives::Winner, ranks]
             .into_iter()
@@ -481,7 +516,18 @@ async fn check(
         }
         tokio::time::sleep(settled).await;
         side.outcome().await;
-        if let Job::Release { ipv6_waits } = job {
+        if let Job::Held(step, _) = job {
+            side.before_the_hold_ends(step).await;
+            tokio::time::sleep(settled).await;
+            side.outcome().await;
+        }
+        if let Job::Held(_, held::Phase::OtherWaits) = job {
+            side.awaited_end(0).await;
+            tokio::time::sleep(settled).await;
+            side.outcome().await;
+        } else if let Job::Release { ipv6_waits }
+        | Job::Held(_, held::Phase::Releasing { ipv6_waits }) = job
+        {
             assert!(side.wires.values().all(|(_, table)| table.is_empty()));
             if !ipv6_waits {
                 side.awaited_end(1).await;
@@ -492,8 +538,18 @@ async fn check(
         let mut before = PAGE_TURNS.get()[0];
         let in_release = PAGES_IN_RELEASE.get();
 
-        side.send(ended(SOURCE, 1, long_lived, false)).await;
-        side.wires.remove(&SOURCE);
+        if let Job::Held(step, _) = job {
+            side.start(step).await;
+            if turns > 0 && matches!(entry, Entry::Paged(_)) {
+                until(|| PAGE_TURNS.get()[0] != before).await;
+            } else if turns > 0 {
+                // The step has started before the event here too.
+                barrier(&side.tx).await;
+            }
+        } else {
+            side.send(ended(SOURCE, 1, long_lived, false)).await;
+            side.wires.remove(&SOURCE);
+        }
         if job == Job::EndOfRib {
             side.half_returns(2, long_lived).await;
             tokio::time::sleep(settled).await;
@@ -518,16 +574,27 @@ async fn check(
         let at_event = PAGE_TURNS.get()[0];
         side.event(event, long_lived).await;
         let mut outcomes = Vec::new();
+        if let Job::Held(..) = job {
+            // The first table of a source that returned: each page waits until
+            // it has read the one before.
+            for _ in 0..ROWS {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                side.fold_wires();
+            }
+        }
         for wait in [settled, Duration::from_secs(70)] {
             tokio::time::sleep(wait).await;
-            outcomes.push(side.outcome().await.0);
+            outcomes.push((side.outcome().await.0, side.monitored()));
         }
         if matches!(entry, Entry::Paged(_)) {
             assert!(PAGE_TURNS.get()[0] > before, "{event:?} the entry is paged");
             assert!(turns == 0 || at_event > before, "{event:?} meets a page");
             met_pages = PAGE_TURNS.get()[0] > at_event;
             assert!(
-                !matches!(job, Job::Release { .. }) || PAGES_IN_RELEASE.get() > in_release,
+                !matches!(
+                    job,
+                    Job::Release { .. } | Job::Held(_, held::Phase::Releasing { .. })
+                ) || PAGES_IN_RELEASE.get() > in_release,
                 "{event:?} no page in the release"
             );
         }
