@@ -3854,6 +3854,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 if l3_mac_change_held(
                     op,
+                    l3_ops_to_apply,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -4568,7 +4569,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 })
                 .flat_map(|(ifindex, router_mac)| {
                     let owned = &self.state.l3_owned;
-                    neighbors_naming(owned, &failed_neighbor_keys, ifindex, router_mac).copied()
+                    neighbors_naming(owned, &failed_neighbor_keys, ifindex, router_mac)
+                        .chain(foreign_neighbors_naming(
+                            l3_live.as_ref(),
+                            ifindex,
+                            router_mac,
+                        ))
+                        .copied()
                 })
                 .collect();
             self.reap_adopted_l3(
@@ -4585,6 +4592,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for (op, key) in held_fdb {
                 if !l3_mac_change_held(
                     op,
+                    l3_ops_to_apply,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -14904,13 +14912,28 @@ fn neighbors_naming<'a>(
     })
 }
 
+/// The neighbors of other programs that name `router_mac`.
+fn foreign_neighbors_naming(
+    live: Option<&crate::l3_adoption::L3AdoptionDump>,
+    ifindex: u32,
+    router_mac: MacAddress,
+) -> impl Iterator<Item = &(u32, IpAddr)> {
+    let rows = live.into_iter().flat_map(|live| &live.foreign_neighbors);
+    rows.filter(move |(row, mac)| row.0 == ifindex && **mac == Some(router_mac))
+        .map(|(row, _)| row)
+}
+
 /// Routes stay while the Router MAC of their next hop changes, so the old
 /// neighbor and FDB rows must work until the new ones do. True for a neighbor
 /// that would name a MAC whose FDB row this pass could not write, and for the
 /// removal of the FDB row that such a neighbor, or one that this pass could
-/// not write, still uses, also if that is now the row of another program.
+/// not write, still uses, also if that is now the row of another program. True
+/// too if `op` sends an FDB row to another VTEP while a route uses it like this,
+/// but not if `ops` want its next hop: that has this MAC and follows it, or has
+/// another one, and then the route is broken anyway.
 fn l3_mac_change_held(
     op: &DataplaneOp,
+    ops: &[DataplaneOp],
     state: &ActorState,
     live: Option<&crate::l3_adoption::L3AdoptionDump>,
     failed_neighbor_keys: &std::collections::HashSet<(u32, IpAddr)>,
@@ -14919,14 +14942,15 @@ fn l3_mac_change_held(
     let owned = &state.l3_owned;
     let named_by_failed =
         |ifindex, mac| neighbors_naming(owned, failed_neighbor_keys, ifindex, mac);
-    let has_route = |&(ifindex, next_hop): &(u32, IpAddr)| {
-        let written = owned.installs.values().filter(|it| it.route_installed);
-        let adopted = state.adopted_l3_routes.values();
-        written
-            .map(|it| (it.l3vxlan_ifindex, it.targets.next_hops()))
-            .chain(adopted.map(|it| (it.l3vxlan_ifindex, &it.next_hops[..])))
-            .any(|(device, hops)| device == ifindex && hops.contains(&next_hop))
+    let route_over = |&(ifindex, next_hop): &(u32, IpAddr), left_over: &dyn Fn(_) -> bool| {
+        let uses = |device, hops: &[IpAddr]| device == ifindex && hops.contains(&next_hop);
+        let mut written = owned.installs.values().filter(|it| it.route_installed);
+        let mut adopted = state.adopted_l3_routes.iter();
+        written.any(|it| uses(it.l3vxlan_ifindex, it.targets.next_hops()))
+            || adopted
+                .any(|(route, it)| uses(it.l3vxlan_ifindex, &it.next_hops) && left_over(*route))
     };
+    let has_route = |row: &(u32, IpAddr)| route_over(row, &|_| true);
     match op {
         DataplaneOp::AddL3Neighbor {
             l3vxlan_ifindex,
@@ -14948,20 +14972,36 @@ fn l3_mac_change_held(
         DataplaneOp::AddL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
+            dst,
             ..
-        } => named_by_failed(*l3vxlan_ifindex, *router_mac).any(has_route),
+        } => {
+            let fdb = (*l3vxlan_ifindex, *router_mac);
+            let written = owned.kernel_fdb.get(&fdb).map(|row| row.value != *dst);
+            let same = AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(*dst) };
+            let adopted = state.adopted_l3_fdb.get(&fdb);
+            let moves = written.or_else(|| adopted.map(|row| row.value != same));
+            let wanted = std::cell::LazyCell::new(|| {
+                let keys = ops.iter().filter_map(l3_op_key);
+                keys.map(L3RowKey::of_op).collect::<BTreeSet<_>>()
+            });
+            // The cleanup keeps a wanted route, so the takeover time ends the wait.
+            let open = state.l3_adoption_open();
+            let left_over = |route| open || !wanted.contains(&L3RowKey::Route(route));
+            named_by_failed(fdb.0, fdb.1).any(has_route)
+                || moves == Some(true)
+                    && foreign_neighbors_naming(live, fdb.0, fdb.1)
+                        .filter(|row| !wanted.contains(&L3RowKey::Neighbor(**row)))
+                        .any(|row| route_over(row, &left_over))
+        }
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
             ..
         } => {
-            let mut foreign = live.iter().flat_map(|live| &live.foreign_neighbors);
             named_by_failed(*l3vxlan_ifindex, *router_mac)
                 .next()
                 .is_some()
-                || foreign.any(|(row, mac)| {
-                    (row.0, *mac) == (*l3vxlan_ifindex, Some(*router_mac)) && has_route(row)
-                })
+                || foreign_neighbors_naming(live, *l3vxlan_ifindex, *router_mac).any(has_route)
         }
         _ => false,
     }
