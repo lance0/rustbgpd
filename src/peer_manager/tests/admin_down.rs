@@ -1133,7 +1133,7 @@ async fn queued_admin_down_precedes_daemon_shutdown() {
     // Poll the worker inline before the woken Stop task can run. Its
     // reservation leaves other slots free for Shutdown to overtake it.
     assert!(commands.capacity() > 0);
-    tokio::task::unconstrained(PeerManager::shutdown_managed_peer(peer, managed)).await;
+    tokio::task::unconstrained(PeerManager::shutdown_managed_peer(peer, managed, false)).await;
     assert_eq!(
         stops.try_recv().unwrap(),
         Some(rustbgpd_wire::notification::encode_shutdown_communication(

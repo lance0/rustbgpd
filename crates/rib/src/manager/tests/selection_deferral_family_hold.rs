@@ -283,11 +283,16 @@ fn removed_ipv6_limit_recovers_while_the_other_family_is_held() {
         let keys = wire.keys().filter(|(p, _)| matches!(p, Prefix::V6(_)));
         keys.count() as u64
     };
+    let mut times = 0;
     for _ in 0..8 {
         manager.resync_dirty_peers_bounded();
-        apply_wire(&mut writer, &mut wire);
+        for update in apply_wire(&mut writer, &mut wire) {
+            let rows = update.announce.iter();
+            times += rows.filter(|row| row.prefix == blocked).count();
+        }
         assert!(usage(&manager) >= held(&wire));
     }
+    assert_eq!(times, 1, "the resync sent the recovery's routes too");
     assert!(manager.selection_deferred(FAMILY));
     assert!(wire.contains_key(&(blocked, 0)) && !wire.contains_key(&(sent, 0)));
     assert_eq!((usage(&manager), held(&wire)), (1, 1));

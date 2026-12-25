@@ -61,6 +61,7 @@ pub(in crate::manager) use evpn::PendingEvpnFanout;
 mod export_memo;
 mod flowspec;
 mod labeled;
+mod moved_sources;
 mod pcb_rank;
 pub(super) mod release_denials;
 mod release_fanout;
@@ -1883,6 +1884,8 @@ enum CleanPolicyTransitionPhase {
         /// session task encodes the shared inventory and the rest reuse the
         /// bytes (transport proves wire-equivalence before reusing).
         shared_encode: Arc<crate::update::SharedGroupEncode>,
+        /// Read from the pair by the first batch.
+        moved: Option<moved_sources::MovedSources>,
     },
 }
 
@@ -5240,6 +5243,7 @@ impl RibManager {
                     full_probe_count,
                     cursor: 0,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
+                    moved: None,
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
@@ -5251,6 +5255,7 @@ impl RibManager {
                 full_probe_count,
                 cursor,
                 shared_encode,
+                moved,
             } => {
                 // Validation happened once, in `Validate`; between these
                 // batches the actor fence admits the read-only readiness lane
@@ -5273,21 +5278,33 @@ impl RibManager {
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
-                while !prepared.as_slice().is_empty() {
+                // Reading the injected rows can take the whole poll.
+                let first = moved.is_none();
+                let moved =
+                    moved.unwrap_or_else(|| manager.moved_sources(source, destination));
+                let ledger_rows = manager.moved_ledger_rows(source, &moved);
+                let mut spent =
+                    first && !moved.is_empty() && manager.poll_budget_spent(poll_start);
+                while !spent && !prepared.as_slice().is_empty() {
                     checkpoint();
-                    // Whole members, charged for changed denials and keys
-                    // their rs-control install visits, until one route slice or
-                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
-                    // bounded when every member installs a large control
-                    // index. A member with no install work costs nothing.
+                    // Whole members, charged for changed denials, withdrawn
+                    // blackholes and keys their rs-control install visits,
+                    // until one route slice or COMMIT_MEMBERS_PER_POLL
+                    // members, so one stride stays bounded when every member
+                    // installs a large control index. A member with no install
+                    // work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
                     for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
+                        charged += ledger_rows + moved.behind_own_rows(member.peer);
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
+                        });
+                        charged += manager.displacing_controls(member.peer).map_or(0, |controls| {
+                            manager.group_ribs[&source].rs_posting_count(controls)
                         });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;
@@ -5295,12 +5312,13 @@ impl RibManager {
                     }
                     for member in prepared.by_ref().take(batch) {
                         checkpoint();
-                        manager.commit_clean_policy_transition_member(
+                        manager.commit_moved_member(
                             member.peer,
-                            source,
-                            destination,
+                            (source, destination),
                             page_source,
                             pending.source_batch,
+                            &moved,
+                            true,
                         );
                         manager.record_session_export_policy(
                             member.peer,
@@ -5375,9 +5393,7 @@ impl RibManager {
                         manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
-                    if manager.poll_budget_spent(poll_start) {
-                        break;
-                    }
+                    spent = manager.poll_budget_spent(poll_start);
                 }
                 if !prepared.as_slice().is_empty() {
                     pending.phase = Some(CleanPolicyTransitionPhase::CommitMembers {
@@ -5388,6 +5404,7 @@ impl RibManager {
                         full_probe_count,
                         cursor: cursor + flushed,
                         shared_encode,
+                        moved: Some(moved),
                     });
                     return CleanPolicyTransitionAdvance::Continue(pending);
                 }
@@ -8273,15 +8290,18 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                self.proofless_admitted_counts(
-                    peer,
-                    receipt,
-                    without_record.unwrap_or_default(),
-                    &announce,
-                    &withdraw,
-                    announce_source_exclusion,
-                )
-                .filter(|_| vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                    .then(|| {
+                        self.proofless_admitted_counts(
+                            peer,
+                            receipt,
+                            without_record.unwrap_or_default(),
+                            &announce,
+                            &withdraw,
+                            announce_source_exclusion,
+                        )
+                    })
+                    .flatten()
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -8753,6 +8773,18 @@ impl RibManager {
             && let Some(rib) = self.adj_ribs_out.get(&peer)
         {
             initial_admitted_counts = Some(rib.admitted_counts());
+        } else if let Some(complete) = without_record
+            && self.grouped_member_of(peer).is_none()
+            && let Some(counts) = &mut initial_admitted_counts
+            && let Some(rib) = self.adj_ribs_out.get(&peer)
+        {
+            // Of a family sent whole, the private table is the wire.
+            let own = rib.admitted_counts();
+            for at in (0..2).filter(|&at| complete[at]) {
+                for at in [at, 4 + at, 6 + at] {
+                    counts[at] = own[at];
+                }
+            }
         }
 
         let update_baseline = |base: &mut super::update_groups::RegroupBaseline, live| {
@@ -11163,6 +11195,10 @@ impl RibManager {
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
         // The same for the routes that records of sent routes gain.
         let mut record_growth = correction_visits;
+        // And for the withdrawn blackholes looked up for each member, which
+        // a small table does not limit.
+        let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
+        let moved = self.moved_sources(source, destination);
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11263,6 +11299,17 @@ impl RibManager {
                     &mut probe_cache,
                 )
             };
+            if handback.is_some() && result.is_ok() {
+                let rows = self.withdrawn_rows(peer, &moved);
+                if let Some(left) = withdrawn_lookups.checked_sub(rows) {
+                    withdrawn_lookups = left;
+                } else {
+                    result = Err((
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn looks up no further member's withdrawn blackholes",
+                    ));
+                }
+            }
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
                 // A member is handed back once its list is too long, and that
@@ -11450,15 +11497,17 @@ impl RibManager {
                     self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
                 }
             }
-            self.commit_clean_policy_transition_member(
+            let lags = lagging.contains(&peer);
+            self.commit_moved_member(
                 peer,
-                source,
-                destination,
+                (source, destination),
                 page_source,
                 source_batch,
+                &moved,
+                !lags && !held_peers.contains_key(&peer),
             );
             receipt.membership_moves += 1;
-            if lagging.contains(&peer) {
+            if lags {
                 // Re-flag into the destination's dirty set (the leave
                 // above dropped the source-side flag).
                 self.mark_outbound_dirty(peer);
@@ -13745,7 +13794,8 @@ impl RibManager {
     ///
     /// Of a `complete` family the send names every row that the peer should
     /// have, so its announcements are the count. A resync behind a regroup
-    /// baseline leaves out the rows that the peer already has.
+    /// baseline leaves out the rows that the peer already has. So does one
+    /// outside a group, where the caller reads the count from the peer's table.
     pub(in crate::manager) fn proofless_admitted_counts(
         &self,
         peer: PeerId,
@@ -13780,11 +13830,14 @@ impl RibManager {
             }
             final_keys.insert(key);
         }
-        let mut withdraw = withdraw.to_vec();
-        withdraw.retain(|(prefix, _)| {
-            self.replacement_checkpoint(false);
-            !complete[slot(prefix)]
-        });
+        let mut withdraw = Cow::Borrowed(withdraw);
+        if complete.contains(&true) {
+            let rows = withdraw.iter().filter(|(prefix, _)| {
+                self.replacement_checkpoint(false);
+                !complete[slot(prefix)]
+            });
+            withdraw = Cow::Owned(rows.copied().collect());
+        }
         let mut counts = receipt;
         if !final_keys.is_empty() || (!withdraw.is_empty() && receipt != [0; 8]) {
             let rib = self.adj_ribs_out.get(&peer);
@@ -13931,9 +13984,10 @@ impl RibManager {
     }
 
     /// The unicast families that a resync or a replay to a member without a
-    /// record settles, or `None` if it has nothing but held rows. Of those it
-    /// keeps the local RTBH rows that it can place on the wire or off it, and
-    /// that changed. The others wait for the release.
+    /// record settles, each of them even if it has no row for the member. A
+    /// slow member that left its group without a record is one too. Of
+    /// the held ones it keeps the local RTBH rows that it can place on the
+    /// wire or off it, and that changed. The others wait for the release.
     /// [`Self::filter_deferred_unicast_recovery`] has dropped the frozen rows.
     fn released_without_record(
         &self,
@@ -13942,25 +13996,19 @@ impl RibManager {
         staged: bool,
     ) -> Option<[bool; 2]> {
         let complete = batch.complete?;
-        if self.grouped_member_of(peer).is_none()
+        if (self.grouped_member_of(peer).is_none()
+            && !self.private_common_admission_incomplete(peer))
             || !self.selection_resync_held(peer)
             || self.pending_group_admitted.contains_key(&peer)
         {
             return None;
         }
-        let held = |prefix: &Prefix| {
-            super::gate_row_checkpoint(self);
-            self.selection_deferred(prefix_family(prefix))
-        };
-        let mut released = !batch.vpn_announce.is_empty()
-            || !batch.vpn_withdraw.is_empty()
-            || (batch.unicast_withdrawals().iter()).any(|(prefix, _)| !held(prefix));
         let rows = batch.unicast.announce.iter();
         let rows = rows.zip(batch.unicast.next_hop_override.iter()).enumerate();
         let keep: Vec<_> = rows
             .map(|(at, (route, action))| {
-                if !held(&route.prefix) {
-                    released = true;
+                super::gate_row_checkpoint(self);
+                if !self.selection_deferred(prefix_family(&route.prefix)) {
                     return true;
                 }
                 let action = action.as_ref();
@@ -13970,11 +14018,11 @@ impl RibManager {
                     .is_some_and(|sent| !sent || changed())
             })
             .collect();
-        if released && keep.contains(&false) {
+        if keep.contains(&false) {
             (batch.unicast).retain_keep(&keep, &mut || self.replacement_checkpoint(false));
         }
         let held = [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)));
-        released.then(|| [0, 1].map(|at| complete[at] && !held[at]))
+        Some([0, 1].map(|at| complete[at] && !held[at]))
     }
 
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
@@ -15300,6 +15348,22 @@ impl RibManager {
                         && self.selection_local_source_changed(peer, all_affected)
                     {
                         self.set_selection_partial_caught_up(peer, false);
+                        if member_of.is_some()
+                            && self.force_outbound_peers.contains(&peer)
+                            && !self.dirty_peers.contains(&peer)
+                            && !self.pending_group_admitted.contains_key(&peer)
+                        {
+                            // Its record was refused, so a force-only resync
+                            // cannot name what this pass withdraws. The dirty
+                            // resync reads the tombstones.
+                            self.defer_unsent_outbound_pass(
+                                peer,
+                                member_of,
+                                group_stage,
+                                &mut deferred_groups,
+                            );
+                            break 'member;
+                        }
                     }
                     // A drain never runs a peer's resync, even when the
                     // close flush checks a dirty receiver's sent rows.
@@ -15491,6 +15555,9 @@ impl RibManager {
                     // finished, unless it leaves the rows to them.
                     let is_force =
                         is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    if resync && !first_table_paged {
+                        self.begin_limit_recheck(peer);
+                    }
                     // A drain can send unicast rows again without a resync.
                     let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {
@@ -17653,7 +17720,7 @@ impl RibManager {
                             && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
                             && self.admission_proof_refused(peer)
                             && self.has_live_unicast_sibling(peer)
-                            && !self.peer_has_outbound_limit_recovery(peer)
+                            && !self.owes_live_limit_recovery(peer)
                             && self.selection_resync_held(peer)
                             && !self.pending_regroup_baseline.contains_key(&peer);
                         let lazy_group_prior_eligible = !resync

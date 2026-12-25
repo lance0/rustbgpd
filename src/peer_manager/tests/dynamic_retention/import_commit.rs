@@ -167,12 +167,12 @@ async fn transaction(persist: bool) {
 
 #[tokio::test]
 async fn transaction_withdraws_at_commit() {
-    transaction(true).await;
+    Box::pin(transaction(true)).await;
 }
 
 #[tokio::test]
 async fn failed_transaction_preserves_retention_and_deadline() {
-    transaction(false).await;
+    Box::pin(transaction(false)).await;
 }
 
 async fn wait_for_retired_member_with_stale(

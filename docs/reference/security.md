@@ -245,6 +245,7 @@ interface.
 That includes privileged RPCs such as:
 
 - `Shutdown`
+- `PrepareRestart`
 - `AddNeighbor` / `DeleteNeighbor`
 - `EnableNeighbor` / `DisableNeighbor` / `ResetNeighbor`
 - `SoftResetIn`

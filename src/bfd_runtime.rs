@@ -857,6 +857,8 @@ mod linux {
     use std::io::IoSliceMut;
     use std::net::{IpAddr, SocketAddr};
     use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
 
     use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
@@ -884,6 +886,9 @@ mod linux {
     /// BFD multihop control port (RFC 5883 §5).
     const BFD_MULTIHOP_CONTROL_PORT: u16 = 4784;
     const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+    /// See [`BfdRuntimeHandle::repeat_final_admin_down`].
+    const FINAL_ADMIN_DOWN_COPIES: u32 = 3;
+    const FINAL_ADMIN_DOWN_GAP: Duration = Duration::from_millis(20);
     /// Max datagrams pulled off one receive socket per actor turn. Bounds the
     /// work a packet flood can pin the actor to before the `select!` loop gets
     /// back to the shutdown / desired-set / timer arms; leftover datagrams keep
@@ -893,10 +898,21 @@ mod linux {
     /// Join handle for daemon shutdown.
     pub struct BfdRuntimeHandle {
         shutdown: CancellationToken,
+        repeat_admin_down: Arc<AtomicBool>,
         task: tokio::task::JoinHandle<()>,
     }
 
     impl BfdRuntimeHandle {
+        /// Send the final `AdminDown` three times. After a prepared restart
+        /// one lost packet would let the peer take the silence for a failed
+        /// path and drop the routes it keeps for us. RFC 5880 §6.8.16 wants a
+        /// whole detection time of them, which a restart does not have; this
+        /// adds 40 ms to the stop. The actor drains as soon as the peer
+        /// manager is gone, so call this before.
+        pub fn repeat_final_admin_down(&self) {
+            self.repeat_admin_down.store(true, Ordering::Release);
+        }
+
         /// Signal the actor to drain (emit `AdminDown`) and stop.
         pub async fn shutdown(self) {
             self.shutdown.cancel();
@@ -1083,6 +1099,8 @@ mod linux {
     ) -> BfdRuntimeHandle {
         let prepared = prepared.unwrap_or_default();
         let task_shutdown = shutdown.clone();
+        let repeat_admin_down = Arc::new(AtomicBool::new(false));
+        let task_repeat = Arc::clone(&repeat_admin_down);
         let task = tokio::spawn(async move {
             run(
                 prepared,
@@ -1093,11 +1111,16 @@ mod linux {
                 &event_tx,
                 &state_change_tx,
                 &task_shutdown,
+                &task_repeat,
                 links,
             )
             .await;
         });
-        BfdRuntimeHandle { shutdown, task }
+        BfdRuntimeHandle {
+            shutdown,
+            repeat_admin_down,
+            task,
+        }
     }
 
     /// One running session plus its provenance.
@@ -1317,6 +1340,7 @@ mod linux {
         event_tx: &broadcast::Sender<BfdRuntimeEvent>,
         state_change_tx: &BfdStateChangeSender,
         shutdown: &CancellationToken,
+        repeat_admin_down: &AtomicBool,
         links: LinkStateFeed,
     ) {
         let PreparedRuntime {
@@ -1363,10 +1387,7 @@ mod linux {
             let sleep = next_timer_sleep(&actor.timers);
             tokio::select! {
                 biased;
-                () = shutdown.cancelled() => {
-                    actor.drain(metrics, status_tx);
-                    return;
-                }
+                () = shutdown.cancelled() => break,
                 Some(command) = reload_rx.recv() => {
                     // A timed-out caller can already have published a newer
                     // admin state. Drop its reserved sockets with the command.
@@ -1404,8 +1425,7 @@ mod linux {
                 changed = desired_rx.changed() => {
                     if changed.is_err() {
                         // The desired-set sender is gone (daemon shutting down).
-                        actor.drain(metrics, status_tx);
-                        return;
+                        break;
                     }
                     let desired = desired_rx.borrow_and_update().clone();
                     actor.reconcile(&desired, metrics, status_tx);
@@ -1419,6 +1439,15 @@ mod linux {
                     if let Ok(rx) = guard {
                         service_rx(&mut actor, rx, multihop, metrics, status_tx);
                     }
+                }
+            }
+        }
+        let last = actor.drain(metrics, status_tx);
+        if repeat_admin_down.load(Ordering::Acquire) {
+            for _ in 1..FINAL_ADMIN_DOWN_COPIES {
+                tokio::time::sleep(FINAL_ADMIN_DOWN_GAP).await;
+                for (peer, interface, destination, multihop, packet) in &last {
+                    actor.send_packet(*peer, interface, *destination, *multihop, packet, metrics);
                 }
             }
         }
@@ -2107,14 +2136,26 @@ mod linux {
             SendOutcome::Sent
         }
 
-        fn drain(&mut self, metrics: &BgpMetrics, status_tx: &watch::Sender<Vec<BfdStatus>>) {
+        /// Returns each active session's final packet with where it went.
+        fn drain(
+            &mut self,
+            metrics: &BgpMetrics,
+            status_tx: &watch::Sender<Vec<BfdStatus>>,
+        ) -> Vec<(IpAddr, String, SocketAddr, bool, ControlPacket)> {
             let peers: Vec<IpAddr> = self.sessions.keys().copied().collect();
+            let mut last = Vec::new();
             for peer in peers {
-                let actions = self
-                    .sessions
-                    .get_mut(&peer)
-                    .map(Entry::retire)
-                    .unwrap_or_default();
+                let Some(entry) = self.sessions.get_mut(&peer) else {
+                    continue;
+                };
+                let actions = entry.retire();
+                if let Some(packet) = actions.iter().find_map(|action| match action {
+                    Action::SendPacket(packet) => Some(packet.clone()),
+                    _ => None,
+                }) {
+                    let interface = entry.peer_interface.clone();
+                    last.push((peer, interface, entry.destination, entry.multihop, packet));
+                }
                 self.apply(peer, actions, metrics);
             }
             // Daemon shutdown keeps today's bounded behavior: one final
@@ -2135,6 +2176,7 @@ mod linux {
             // Clear status — the actor is gone.
             let _ = status_tx.send(Vec::new());
             info!("BFD actor drained");
+            last
         }
 
         fn publish_status(&self, status_tx: &watch::Sender<Vec<BfdStatus>>) {
@@ -5363,6 +5405,55 @@ mod linux {
                 "BFD actor failed to service shutdown under a packet flood"
             );
             handle.shutdown().await;
+        }
+
+        /// After a prepared restart one lost packet must not look like a
+        /// failed path to the peer. Every other stop sends one, as before.
+        #[tokio::test]
+        async fn only_a_prepared_restart_repeats_the_final_admin_down() {
+            let _port = BFD_PORT.lock().await;
+            for (prepared_restart, expected) in [(false, 1), (true, 3)] {
+                let config = BfdRuntimeConfig {
+                    sessions: vec![session("127.0.0.9")],
+                };
+                // Bound to the exact address, so it gets the peer's packets
+                // and not the actor, which has the same port on every address.
+                let peer = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)
+                    .unwrap();
+                peer.set_reuse_address(true).unwrap();
+                peer.bind(&config.sessions[0].destination.into()).unwrap();
+                let peer = std::net::UdpSocket::from(peer);
+                peer.set_nonblocking(true).unwrap();
+                let prepared = prepare_runtime(&config).expect("actor sockets open");
+                let (status_tx, mut status_rx) = watch::channel(Vec::new());
+                let (event_tx, _event_rx) = broadcast::channel(64);
+                let (desired_tx, desired_rx) = watch::channel(config);
+                let (state_change_tx, _state_change_rx) = state_change_channel();
+                let handle = spawn_prepared(
+                    prepared,
+                    desired_rx,
+                    BgpMetrics::with_registry(Registry::new()),
+                    status_tx,
+                    event_tx,
+                    state_change_tx,
+                    CancellationToken::new(),
+                )
+                .expect("actor spawns with one session");
+                assert!(wait_status(&mut status_rx, false, Duration::from_secs(5)).await);
+                if prepared_restart {
+                    handle.repeat_final_admin_down();
+                }
+                // The peer manager ends first and takes the desired set along.
+                drop(desired_tx);
+                handle.shutdown().await;
+                let mut packet = [0; 64];
+                let mut admin_down = 0;
+                while let Ok(length) = peer.recv(&mut packet) {
+                    assert!(length >= 24);
+                    admin_down += u32::from(packet[1] >> 6 == 0);
+                }
+                assert_eq!(admin_down, expected, "prepared: {prepared_restart}");
+            }
         }
 
         /// A sustained flood on the single-hop IPv4 receive socket must not

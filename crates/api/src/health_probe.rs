@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +41,15 @@ struct DaemonGateInner {
     shutting_down: AtomicBool,
     initial_roster_pending: AtomicBool,
     grpc_server_down: AtomicBool,
+    prepared_restart: Mutex<PreparedRestart>,
+}
+
+#[derive(Debug, Default)]
+struct PreparedRestart {
+    until: Option<Instant>,
+    /// Raised by every request, cancel and stop, so that a request still
+    /// waiting for its checks can't undo a later one.
+    latest_request: u64,
 }
 
 impl DaemonGate {
@@ -97,6 +106,65 @@ impl DaemonGate {
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.inner.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// End the current preparation, and tell the numbered request that did.
+    fn end_prepared_restart(&self) -> (bool, u64) {
+        let mut prepared = self
+            .inner
+            .prepared_restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        prepared.latest_request += 1;
+        let in_force = prepared
+            .until
+            .take()
+            .is_some_and(|until| Instant::now() < until);
+        (in_force, prepared.latest_request)
+    }
+
+    /// Begin a request to prepare a restart. It ends an earlier preparation:
+    /// an operator whose second request is refused or fails expects an
+    /// ordinary stop. The number is for [`Self::prepare_restart`].
+    #[must_use]
+    pub fn begin_prepare_restart(&self) -> u64 {
+        self.end_prepared_restart().1
+    }
+
+    /// Whether no later request, cancel or stop has begun since this request.
+    #[must_use]
+    pub fn is_latest_prepare_request(&self, request: u64) -> bool {
+        self.inner
+            .prepared_restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest_request
+            == request
+    }
+
+    /// Prepare the next SIGTERM or SIGINT within `window` as a planned
+    /// restart. `false`, and nothing prepared, once a later request, a cancel
+    /// or the shutdown has begun: a caller told `true` is one the stop has
+    /// honored.
+    #[must_use]
+    pub fn prepare_restart(&self, request: u64, window: Duration) -> bool {
+        let mut prepared = self
+            .inner
+            .prepared_restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_shutting_down() || prepared.latest_request != request {
+            return false;
+        }
+        prepared.until = Some(Instant::now() + window);
+        true
+    }
+
+    /// End a preparation, by a cancel or by the stop it was made for;
+    /// whether it was still in force.
+    #[must_use]
+    pub fn take_prepared_restart(&self) -> bool {
+        self.end_prepared_restart().0
     }
 
     /// Record that the gRPC server ended on its own (`true`) or that its
@@ -572,6 +640,16 @@ impl std::error::Error for CoreReadinessError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_restart_expires() {
+        let gate = DaemonGate::new();
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::ZERO));
+        assert!(!gate.take_prepared_restart());
+        // Preparing again starts a new time.
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_mins(5)));
+        assert!(gate.take_prepared_restart());
+    }
 
     fn probe_with_closed_peer_manager() -> CoreReadinessProbe {
         let (peer_tx, peer_rx) = mpsc::channel(1);

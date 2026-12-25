@@ -409,7 +409,8 @@ Daemon restart-required fields stay pinned to their live values on every route.
    up to five seconds for it to accept the request.
 4. EVPN originators drain and locally originated IMET routes are swept while
    BGP sessions are still up.
-5. The PeerManager `Shutdown` command sends NOTIFICATION/Cease (Administrative
+5. The restart marker is written again, so that its time starts now. The
+   PeerManager `Shutdown` command sends NOTIFICATION/Cease (Administrative
    Shutdown) and tears the peer sessions down.
 6. BLACKHOLE discard routes, general FIB routes, BFD sessions, and the EVPN
    Linux dataplane drain.

@@ -715,6 +715,22 @@ async fn cold_start_sends_end_of_rib_at_once() {
     }
 }
 
+/// A second restart before the first is finished loses routes: the helper
+/// still holds stale ones, and what a source has not sent yet is missing.
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_restart_is_reported_until_the_helpers_have_every_route() {
+    assert_eq!(cold().restart_recovery(), None);
+    let mut manager = planned(vec![source(X, &[V4])]);
+    assert!(manager.restart_recovery().is_some(), "nobody is back");
+    let mut helper = up(&mut manager, HELPER, 1, helper_only());
+    let _x = up(&mut manager, X, 1, open(&[V4]));
+    feed(&mut manager, X, 1, &[7], &[]);
+    assert!(manager.restart_recovery().is_some(), "X has not finished");
+    manager.handle_update(end_of_rib(X, 1, V4));
+    assert_eq!(eors(&mut manager, &mut helper), [V4]);
+    assert_eq!(manager.restart_recovery(), None);
+}
+
 /// `/readyz` asks the RIB for this count and needs only an answer.
 #[tokio::test(start_paused = true)]
 async fn readiness_is_answered_during_the_wait() {
@@ -1938,6 +1954,7 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
             .collect::<Vec<_>>(),
         vec![EorHold::RestartInputs]
     );
+    assert!(manager.restart_recovery().is_some(), "the helper waits");
 
     // Withdrawing the rule cancels its pending validation immediately inside
     // `sync_flowspec_validation` and wakes FlowSpec EoR without another step.
@@ -1945,6 +1962,9 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
     drain_route_chunks(&mut manager);
     assert!(!manager.flowspec_validation_pending_for(Afi::Ipv4));
     assert_eq!(eors(&mut manager, &mut helper), [V4_FS]);
+    // Nothing is left to do, though the restart window is still open.
+    assert!(manager.flowspec_validation_window_open());
+    assert_eq!(manager.restart_recovery(), None);
 }
 
 #[tokio::test(start_paused = true)]

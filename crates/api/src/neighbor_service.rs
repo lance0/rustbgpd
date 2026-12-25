@@ -6342,6 +6342,7 @@ mod tests {
     fn peer_info_to_proto_preserves_negotiated_session_presence_and_values() {
         let mut info = peer_info("10.0.0.2".parse().unwrap());
         info.negotiated_session = Some(rustbgpd_transport::NegotiatedSessionState {
+            prepared_restart: rustbgpd_transport::PreparedRestartClose::default(),
             restart_negotiated: false,
             bmp_peer_up_pending: false,
             local_address: Some("127.0.0.1".parse().unwrap()),

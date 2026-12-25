@@ -82,6 +82,9 @@ _rbgp() {
             rbgp,policy)
                 cmd="rbgp__subcmd__policy"
                 ;;
+            rbgp,prepare-restart)
+                cmd="rbgp__subcmd__prepare__subcmd__restart"
+                ;;
             rbgp,reload)
                 cmd="rbgp__subcmd__reload"
                 ;;
@@ -633,6 +636,9 @@ _rbgp() {
                 ;;
             rbgp__subcmd__help,policy)
                 cmd="rbgp__subcmd__help__subcmd__policy"
+                ;;
+            rbgp__subcmd__help,prepare-restart)
+                cmd="rbgp__subcmd__help__subcmd__prepare__subcmd__restart"
                 ;;
             rbgp__subcmd__help,reload)
                 cmd="rbgp__subcmd__help__subcmd__reload"
@@ -1487,7 +1493,7 @@ _rbgp() {
 
     case "${cmd}" in
         rbgp)
-            opts="-s -j -h -V --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help --version global config reload neighbor summary bfd rpki rib topology orr diff flowspec evpn watch events health doctor metrics shutdown mrt-dump gshut top policy neighbor-set peer-group dynamic-neighbor fib-table completions man help"
+            opts="-s -j -h -V --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --json-version --json-lines --no-color --pager --help --version global config reload neighbor summary bfd rpki rib topology orr diff flowspec evpn watch events health doctor metrics shutdown prepare-restart mrt-dump gshut top policy neighbor-set peer-group dynamic-neighbor fib-table completions man help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -7145,7 +7151,7 @@ _rbgp() {
             return 0
             ;;
         rbgp__subcmd__help)
-            opts="global config reload neighbor bfd rpki rib topology orr diff flowspec evpn watch events health doctor metrics shutdown mrt-dump gshut top policy neighbor-set peer-group dynamic-neighbor fib-table completions man help"
+            opts="global config reload neighbor bfd rpki rib topology orr diff flowspec evpn watch events health doctor metrics shutdown prepare-restart mrt-dump gshut top policy neighbor-set peer-group dynamic-neighbor fib-table completions man help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -8799,6 +8805,20 @@ _rbgp() {
         rbgp__subcmd__help__subcmd__policy__subcmd__test)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 4 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__help__subcmd__prepare__subcmd__restart)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -12318,6 +12338,48 @@ _rbgp() {
                     ;;
                 --json-version)
                     COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        rbgp__subcmd__prepare__subcmd__restart)
+            opts="-s -j -h --cancel --addr --token-file --tls-ca --tls-cert --tls-key --tls-server-name --json --no-color --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --addr)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                -s)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --token-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-ca)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-cert)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-key)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --tls-server-name)
+                    COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
                 *)
