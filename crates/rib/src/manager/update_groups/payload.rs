@@ -2124,6 +2124,8 @@ impl VpnGroupDelta {
     }
 }
 
+type ProbedSession = Arc<dyn crate::update::ExactExportSnapshot>;
+
 /// Result of one shared VPN staging pass over a group: deltas (already
 /// committed to the group table) plus the accumulated export-policy
 /// verdicts for per-member counter replay. Clean members with the complete
@@ -2134,6 +2136,9 @@ pub(in crate::manager) struct VpnGroupStageOutput {
     pub(in crate::manager) evals: GroupEvalAccumulator,
     pub(in crate::manager) shared_announce: std::sync::OnceLock<std::sync::Arc<Vec<VpnRibRoute>>>,
     pub(in crate::manager) shared_encode: std::sync::Arc<crate::update::SharedGroupEncode>,
+    /// The sessions whose exact probes accepted all of `shared_announce`,
+    /// one per wire encoding, each with the longest message among them.
+    pub(in crate::manager) shared_probes: std::cell::RefCell<Vec<(ProbedSession, usize)>>,
     #[cfg(test)]
     pub(in crate::manager) tracked: bool,
 }
@@ -2156,6 +2161,48 @@ pub(in crate::manager) struct VpnMemberStage<'a> {
 }
 
 impl VpnMemberStage<'_> {
+    /// Whether `announce` is the pass's complete shared payload.
+    pub(in crate::manager) fn announces_all(self, announce: &Arc<Vec<VpnRibRoute>>) -> bool {
+        self.stage
+            .shared_announce
+            .get()
+            .is_some_and(|shared| Arc::ptr_eq(shared, announce))
+    }
+
+    /// The result for the shared payload's longest message under `target`,
+    /// if a session that encodes as it does accepted the whole payload and
+    /// `target` accepts that length. It then accepts every other route too.
+    pub(in crate::manager) fn reuse_probe(
+        self,
+        target: &dyn crate::update::ExactExportSnapshot,
+    ) -> Option<crate::update::ExactExportResult> {
+        self.stage
+            .shared_probes
+            .borrow()
+            .iter()
+            .find_map(|(source, longest)| {
+                target.reuse_successful_probes(source.as_ref(), &[*longest])
+            })
+            .and_then(|results| match results.as_slice() {
+                [Ok(result)] => Some(*result),
+                _ => None,
+            })
+    }
+
+    /// Keep the probes of `session`, which accepted the whole payload. A
+    /// session past `limit` encodings is not kept; its equals probe alone.
+    pub(in crate::manager) fn keep_probe(
+        self,
+        session: &ProbedSession,
+        longest: usize,
+        limit: usize,
+    ) {
+        let mut probes = self.stage.shared_probes.borrow_mut();
+        if probes.len() < limit {
+            probes.push((Arc::clone(session), longest));
+        }
+    }
+
     /// The keys of this pass whose previous route `member` was eligible for.
     pub(in crate::manager) fn prior_keys(
         self,
@@ -2187,6 +2234,7 @@ impl VpnGroupStageOutput {
             evals: GroupEvalAccumulator::default(),
             shared_announce: std::sync::OnceLock::new(),
             shared_encode: std::sync::Arc::default(),
+            shared_probes: std::cell::RefCell::default(),
             #[cfg(test)]
             tracked: true,
         }

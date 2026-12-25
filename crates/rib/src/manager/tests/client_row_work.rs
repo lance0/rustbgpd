@@ -249,3 +249,83 @@ fn only_a_client_with_a_refused_vpn_route_collects_what_it_held() {
     assert_eq!(update.vpn_announce.len(), routes - 1);
     assert_eq!(update.vpn_withdraw, vec![]);
 }
+
+/// Clients that share one VPN payload and one wire encoding probe it once.
+/// A client that encodes differently, one that takes shorter messages and
+/// one with a refused route still get an answer of their own.
+#[test]
+fn vpn_clients_with_one_wire_encoding_probe_a_shared_payload_once() {
+    use super::exportability::ReusableExactExportEncoder;
+    let mut edit = super::update_groups::deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    edit.prefix = None;
+    edit.action = PolicyAction::Permit;
+    edit.modifications.set_med = Some(7);
+    let (mut manager, mut receivers) = Fleet {
+        source_is_client: true,
+        policy: Some(PolicyChain::new(vec![Policy {
+            entries: vec![edit],
+            default_action: PolicyAction::Deny,
+        }])),
+        ..Fleet::clients(vpn_sendable())
+    }
+    .start();
+    let routes = usize::from(ROUTES);
+    let clients = usize::from(CLIENTS);
+    let install = |manager: &mut RibManager, n: u8, encoder: &Arc<ReusableExactExportEncoder>| {
+        let encoder: Arc<dyn crate::update::ExactExportEncoder> = encoder.clone();
+        manager.peer_export_encoders.insert(client(n), encoder);
+    };
+    let same: Vec<_> = (0..CLIENTS)
+        .map(|n| ReusableExactExportEncoder::new(u64::from(n), 1))
+        .collect();
+    for (n, encoder) in (0..).zip(&same) {
+        install(&mut manager, n, encoder);
+    }
+    let probes = |encoders: &[Arc<ReusableExactExportEncoder>]| {
+        encoders
+            .iter()
+            .map(|encoder| encoder.probe_count())
+            .sum::<usize>()
+    };
+    // The group edits its one attribute set once, and the edited payload is
+    // the one that is probed.
+    let edits = units("export_intern_lookups", || {
+        receive_vpn_with(&mut manager, 100);
+    });
+    assert_eq!(edits, 1);
+    assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
+    assert_eq!(probes(&same), routes);
+    // The answer holds for one pass: the next one probes its own payload.
+    receive_vpn_with(&mut manager, 110);
+    assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
+    assert_eq!(probes(&same), 2 * routes);
+
+    let differs = ReusableExactExportEncoder::new(20, 2);
+    let short = ReusableExactExportEncoder::with_limits(21, 1, 64, 63);
+    install(&mut manager, 3, &differs);
+    install(&mut manager, 5, &short);
+    receive_vpn_with(&mut manager, 120);
+    assert_eq!(probes(&same), 3 * routes);
+    assert_eq!(
+        (differs.probe_count(), short.probe_count()),
+        (routes, routes)
+    );
+    for (n, outbound) in receivers.iter_mut().enumerate() {
+        let update = outbound.try_recv().map(delivered).unwrap();
+        let sent = (update.vpn_announce.len(), update.vpn_withdraw.len());
+        let expected = if n == 5 { (0, routes) } else { (routes, 0) };
+        assert_eq!(sent, expected, "client {n}");
+    }
+
+    // The refused client's session now takes longer messages. Its record of
+    // refused routes has to be settled route by route, so it probes them.
+    let longer = ReusableExactExportEncoder::new(22, 1);
+    install(&mut manager, 5, &longer);
+    receive_vpn_with(&mut manager, 130);
+    assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
+    assert_eq!(longer.probe_count(), routes);
+    assert!(!manager.peer_unexportable.contains_key(&client(5)));
+    receive_vpn_with(&mut manager, 140);
+    assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
+    assert_eq!(longer.probe_count(), routes);
+}

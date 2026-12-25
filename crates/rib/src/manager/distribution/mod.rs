@@ -7232,13 +7232,29 @@ impl RibManager {
                 })
                 .flatten()
                 .and_then(Result::ok);
+            // The members of a VPN group that share one payload prove it the
+            // same way, from an equal member's probes of this pass.
+            let shared_vpn_stage = vpn_member_stage.filter(|member| {
+                !vpn_announce.is_empty()
+                    && family_lengths.iter().sum::<usize>() == vpn_announce.len()
+                    && member.announces_all(&vpn_announce)
+                    && !self.peer_unexportable.contains_key(&peer)
+            });
+            #[cfg(test)]
+            let shared_vpn_stage =
+                shared_vpn_stage.filter(|_| !self.test_force_exact_export_slow_path);
+            let reused_maximum = reused_maximum.or_else(|| {
+                shared_vpn_stage.and_then(|member| member.reuse_probe(snapshot.as_ref()))
+            });
+            #[cfg(any(test, feature = "bench-internals"))]
+            let reused_rows = announce.len() + vpn_announce.len();
             if reused_maximum.is_some() {
                 #[cfg(any(test, feature = "bench-internals"))]
                 {
                     self.adj_rib_out_commit_stats.exact_probe_cache_reuses = self
                         .adj_rib_out_commit_stats
                         .exact_probe_cache_reuses
-                        .saturating_add(announce.len());
+                        .saturating_add(reused_rows);
                 }
             }
             let candidates = if reused_maximum.is_some() {
@@ -7337,6 +7353,17 @@ impl RibManager {
                     &candidates,
                     &mut || self.replacement_checkpoint(true),
                 );
+                if let Some(member) = shared_vpn_stage
+                    && cardinality_correct
+                    && let Some(longest) = results
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .try_fold(0, |longest: usize, result| {
+                            result.as_ref().ok().map(|ok| longest.max(ok.encoded_len))
+                        })
+                {
+                    member.keep_probe(snapshot, longest, MAX_SHARED_UNICAST_PROBE_COHORTS);
+                }
                 if cache_eligible
                     && cardinality_correct
                     && results
@@ -7397,7 +7424,7 @@ impl RibManager {
                                 })
                                 .count()
                         },
-                        |result| usize::from(result.encoded_len > 0) * announce.len(),
+                        |result| usize::from(result.encoded_len > 0) * reused_rows,
                     ));
             }
 
