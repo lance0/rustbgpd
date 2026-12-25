@@ -8417,6 +8417,7 @@ async fn run<T>(
         info!(
             "prepared restart: neighbors with plain graceful restart are closed without a NOTIFICATION and keep the routes"
         );
+        bfd_runtime_handle.repeat_final_admin_down();
     }
 
     // The sessions close in batches. From here the RIB sends nothing more, so

@@ -6378,8 +6378,8 @@ daemon's log give the time left. The neighbor's own limits can be shorter.
 - A neighbor that restarted shortly before, so that its OPEN still has the
   Restart State bit, isn't held until every source is back. It can lose the
   routes of a source that returns later.
-- With BFD, the daemon sends AdminDown after the BGP sessions are closed,
-  so that the neighbor doesn't take the silence for a failed path.
+- With BFD, the daemon sends AdminDown after the BGP sessions are closed, three
+  times, so that the neighbor doesn't take the silence for a failed path.
 - Finish a pending confirmed commit first. The next start goes back to the
   configuration before it.
 - To make neighbors drop the kept routes early, start the daemon, wait until

@@ -8,5 +8,7 @@
   **Operator-visible:** the command lists which neighbors keep the routes, for
   how long, and why the others don't. Run
   `rbgp prepare-restart && systemctl restart rustbgpd`; `--cancel` ends it.
+  With BFD, the last AdminDown packet is sent three times on such a stop, which
+  makes it 40 ms longer.
   Without the command, every stop is as before. `rbgp shutdown` never uses it.
   [Details](../docs/reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors).
