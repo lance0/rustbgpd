@@ -1127,7 +1127,8 @@ fn change_preferred(manager: &mut RibManager, prefix: Prefix) {
 /// The maximum is raised to the size of the table between two pages. A later
 /// page sends what an earlier one withheld, because the routes changed or the
 /// pages started over. Nothing is withheld at the end, so the blocking episode
-/// ends. Pages that started over know that; otherwise the recovery finds out.
+/// ends. The client then holds every route its group has for it, so the recovery
+/// does not send the table again.
 #[test]
 fn a_raise_to_the_table_size_between_pages_ends_the_episode() {
     let peer = receiver(1);
@@ -1146,37 +1147,36 @@ fn a_raise_to_the_table_size_between_pages_ends_the_episode() {
             paced.churn(0, 0, 0);
             let case = format!("{shape:?}, starts over: {starts_over}");
             assert_eq!(paced.table.len(), full.len(), "{case}");
-            assert_eq!(
-                paced.manager.drain_outbound_limit_recovery(),
-                !starts_over,
-                "{case}"
-            );
-            paced.read();
             assert!(!paced.manager.outbound_limit_recovery_pending(), "{case}");
             assert!(!limit_row(&paced.manager, peer).blocking, "{case}");
         }
     }
 }
 
-/// The pages of a resync fill a raised maximum and withhold the rest. Then a
-/// withdrawal makes room, a change sends one withheld route into it, and the
-/// other withheld routes go away. The table fits exactly, so the recovery must
-/// still run after the last page: it ends the blocking episode.
+/// The pages of a resync fill a raised maximum and withhold the rest. Then the
+/// withheld routes go away, except `left` of them. With `refill`, a withdrawal
+/// also makes room and a change sends one withheld route into it. No recovery
+/// stays queued, and the blocking episode ends only if the client holds the
+/// whole table.
 #[test]
-fn a_withdrawal_between_pages_leaves_the_episode_to_the_recovery() {
+fn withheld_routes_that_leave_between_pages_end_the_episode() {
     let peer = receiver(1);
-    for shape in [PCB_RS, RS] {
+    for (shape, (refill, left)) in [PCB_RS, RS]
+        .into_iter()
+        .flat_map(|shape| [(false, 0), (false, 1), (true, 0), (true, 1)].map(|case| (shape, case)))
+    {
+        let case = format!("{shape:?}, refill {refill}, {left} left");
         let full = reference(shape, &[]);
         let limit = 1_800;
         let mut paced = raised_between_pages(shape, limit);
         while paced.table.len() < limit {
             paced.turn();
         }
-        assert!(paced.replaying(), "{shape:?}");
+        assert!(paced.replaying(), "{case}");
         let mut withheld = full.keys().filter(|key| !paced.table.contains_key(key));
-        let sent_now = *withheld.next().unwrap();
-        let sent = *paced.table.keys().next().unwrap();
-        let gone: Vec<Prefix> = withheld.copied().chain([sent]).collect();
+        let sent_now = refill.then(|| *withheld.next().unwrap());
+        let sent = refill.then(|| *paced.table.keys().next().unwrap());
+        let gone: Vec<Prefix> = withheld.skip(left).copied().chain(sent).collect();
         for prefix in gone {
             for source in 0..3 {
                 let change = Change {
@@ -1188,14 +1188,20 @@ fn a_withdrawal_between_pages_leaves_the_episode_to_the_recovery() {
                 change.apply(&mut paced.manager);
             }
         }
-        change_preferred(&mut paced.manager, sent_now);
+        if let Some(prefix) = sent_now {
+            change_preferred(&mut paced.manager, prefix);
+        }
         paced.churn(0, 0, 0);
-        assert_eq!(paced.table.len(), limit, "{shape:?}");
-        assert!(paced.table.contains_key(&sent_now), "{shape:?}");
-        paced.manager.drain_outbound_limit_recovery();
+        assert_eq!(paced.table.len(), limit, "{case}");
+        while paced.manager.drain_outbound_limit_recovery() {}
         paced.read();
-        assert!(!paced.manager.outbound_limit_recovery_pending());
-        assert!(!limit_row(&paced.manager, peer).blocking, "{shape:?}");
+        assert_eq!(paced.table.len(), limit, "{case}");
+        assert!(!paced.manager.outbound_limit_recovery_pending(), "{case}");
+        assert_eq!(
+            limit_row(&paced.manager, peer).blocking,
+            left != 0,
+            "{case}"
+        );
     }
 }
 

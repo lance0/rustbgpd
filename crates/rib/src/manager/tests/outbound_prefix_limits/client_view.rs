@@ -908,3 +908,63 @@ fn a_recovery_waits_for_the_withdrawals_a_resync_owes() {
         }
     }
 }
+
+/// The withheld route goes away. The client then holds the whole table at its
+/// maximum, but no message to it says so, and the blocking episode stays open.
+/// A complete resync withholds nothing and ends it, and so do a refresh by the
+/// operator, a raise, and room under the maximum after a resync behind a gate.
+/// The next withheld route opens a new episode.
+#[test]
+fn a_resync_ends_the_episode_of_a_withheld_route_that_went_away() {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    for (mode, end) in MODES
+        .into_iter()
+        .flat_map(|mode| ["resync", "refresh-out", "raise", "gate"].map(|end| (mode, end)))
+    {
+        let case = format!("{mode:?}, {end}");
+        let mut m = setup(mode);
+        let mut c = Client::up(&mut m, mode, 1, 1, 0, false, None);
+        install(&mut m, 1, config(Some(1)));
+        send(&mut m, FIRST, 1, 100);
+        send(&mut m, FIRST, 2, 100);
+        c.settle(&mut m);
+        m.mark_outbound_dirty(c.peer);
+        c.settle(&mut m);
+        assert!(ipv4_row(&m, c.peer).blocking, "{case}: a route is withheld");
+
+        gone(&mut m, FIRST, 2);
+        assert!(!m.outbound_limit_recovery_pending(), "{case}");
+        assert!(ipv4_row(&m, c.peer).blocking, "{case}");
+        match end {
+            "refresh-out" => {
+                let (reply, mut rx) = oneshot::channel();
+                m.handle_update(RibUpdate::RefreshPeerOutbound {
+                    peer: c.peer,
+                    reply,
+                    done: None,
+                });
+                rx.try_recv().unwrap().unwrap();
+            }
+            "raise" => install(&mut m, 2, config(Some(2))),
+            "gate" => {
+                m.peer_orf_pending.insert(c.peer, HashSet::from([family]));
+                m.mark_outbound_dirty(c.peer);
+                c.settle(&mut m);
+                assert!(ipv4_row(&m, c.peer).blocking, "{case}: not yet known");
+                m.peer_orf_pending.remove(&c.peer);
+                gone(&mut m, FIRST, 1);
+            }
+            _ => {
+                m.mark_outbound_dirty(c.peer);
+            }
+        }
+        c.settle(&mut m);
+        assert!(!ipv4_row(&m, c.peer).blocking, "{case}");
+        for n in 1..=4 {
+            send(&mut m, FIRST, n, 100);
+        }
+        c.settle(&mut m);
+        assert!(ipv4_row(&m, c.peer).blocking, "{case}: a new episode");
+        c.check(&mut m, if end == "raise" { 2 } else { 1 }, &case);
+    }
+}

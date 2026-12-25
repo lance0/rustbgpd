@@ -549,8 +549,11 @@ which does not count a prefix that the client holds and is about to lose. The
 recovery of a later raise therefore waits for the resync that owes such a
 withdrawal. Ahead of it, the recovery would fill the new maximum and leave the
 client above it. A complete resync also ends the recovery of a raise when it
-withheld nothing or filled the new maximum. If it withheld nothing, it ends the
-blocking episode too, also when the table exactly fits the new maximum. When a
-raise or a withdrawal makes room between two pages of a resync, an earlier page
-may have withheld a prefix that a later one sends. If no later page withheld a
-prefix, the recovery still runs and decides.
+withheld nothing or filled the new maximum. Every complete resync that withheld
+nothing ends the blocking episode, also when the table exactly fits the maximum
+and no recovery is owed. An earlier page of a resync may have withheld a prefix
+that a later one sends, or that went away since. A grouped client's episode
+therefore also ends after the last page if the client holds as many prefixes as
+its group has for it. A client on its own has no such count: after the pages of
+its first table, the episode can stay open until the next complete resync or
+until the client has room.

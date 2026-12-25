@@ -24,7 +24,9 @@ control early-resend Exact
 control early-raise NoGrowth
 control early-end Settled TRUE
 control keep-mark Marked
-control sure Marked TRUE
+control no-count Marked TRUE
+control blind Honest
+control blind Honest TRUE
 control seed Exact
 control seed Checked
 control group-count Checked

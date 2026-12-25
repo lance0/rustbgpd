@@ -17,12 +17,10 @@ Proof(keys) == [known |-> TRUE, keys |-> keys]
 \* proof    PendingGroupAdmitted; fallback: it was refused
 \* tomb     group tombstones; extra: withdrawal candidates of a split client
 \* due      the resend a raised or removed limit owes (recovery)
-\* unsure   nothing was blocked since a raise or a withdrawal made room, but an
-\*          earlier page may have blocked a prefix (LimitRecheck::Room)
 \* paging   a resync in pages is under way; todo: keys it still visits
 Client == [wire |-> {}, home |-> "group", full |-> FALSE,
            cap |-> None, set |-> {}, own |-> {}, blocking |-> FALSE,
-           rebuilding |-> FALSE, due |-> FALSE, unsure |-> FALSE, dirty |-> FALSE,
+           rebuilding |-> FALSE, due |-> FALSE, dirty |-> FALSE,
            proof |-> Refused, fallback |-> FALSE, tomb |-> {}, extra |-> {},
            paging |-> FALSE, todo |-> {}]
 Grouped(p) == p.home = "group"
@@ -55,13 +53,12 @@ Commits(p, send, withdraw) ==
                      !.own = IF Grouped(p) THEN {} ELSE (@ \ gone) \cup sent,
                      !.set = IF p.cap # None /\ BySet(p) THEN kept \cup took ELSE @,
                      !.blocking = IF p.cap # None /\ blocked # {} THEN TRUE ELSE @,
-                     !.unsure = blocked = {} /\ (@ \/ free),
                      !.due = @ \/ (Omit # "headroom" /\ free /\ after < p.cap)]
         : took \in {s \in SUBSET new : Cardinality(s) = fits}}
 
 \* release_family_admission: no limit, no accounting.
 Release(p) == [p EXCEPT !.cap = None, !.set = {}, !.blocking = FALSE,
-                        !.rebuilding = FALSE, !.due = FALSE, !.unsure = FALSE]
+                        !.rebuilding = FALSE, !.due = FALSE]
 \* recover_outbound_limit_headroom, at the end of either resync.
 Headroom(p) ==
     [p EXCEPT !.due = @ \/ (Omit # "headroom" /\ p.blocking /\ Cardinality(Admitted(p)) < p.cap)]
@@ -72,16 +69,18 @@ Synced(p) ==
                        !.set = IF Grouped(p) THEN @ ELSE {}])
 \* settle_limit_inventory, at the end of either resync: it sent everything that
 \* a raised or removed limit withheld, so it ends the resend. A limit that still
-\* withholds a prefix and has room keeps it, and so do pages that cannot tell
-\* whether it does (settle_limit_recovery).
+\* withholds a prefix and has room keeps it. If the client's own set is as large
+\* as its group's table, the limit withholds nothing (settle_limit_recovery).
 Settle(p) == IF p.cap = Max THEN Release(p)
-             ELSE LET due == /\ p.due /\ p.blocking /\ Omit # "early-end"
-                             /\ \/ Cardinality(Admitted(p)) < p.cap
-                                \/ p.unsure /\ Omit # "sure"
-                  IN [p EXCEPT !.rebuilding = FALSE, !.due = due, !.unsure = @ /\ due]
+             ELSE LET whole == /\ Grouped(p) /\ Omit # "no-count"
+                               /\ Cardinality(p.set) = Cardinality(table)
+                      kept == p.blocking /\ ~whole /\ Omit # "blind"
+                  IN [p EXCEPT !.rebuilding = FALSE, !.blocking = kept,
+                               !.due = /\ @ /\ kept /\ Omit # "early-end"
+                                       /\ Cardinality(Admitted(p)) < p.cap]
 \* begin_limit_recheck: a resync in one turn decides itself whether the limit
 \* still withholds a prefix, so it can end the blocking episode.
-Recheck(p) == [p EXCEPT !.blocking = @ /\ (~p.due \/ Omit = "keep-mark"), !.unsure = FALSE]
+Recheck(p) == [p EXCEPT !.blocking = @ /\ Omit = "keep-mark"]
 
 \* The sender can miss a withdrawal only while the client is behind.
 Losses(p, t) == IF p.proof.known THEN p.proof.keys \ t
@@ -95,12 +94,12 @@ Pending(p) == p.dirty \/ p.paging \/ p.due
 \* Once it had the client's own count, it may drop that count only when the
 \* client is level with the table; `counted` remembers that it had one. `grew`:
 \* a message added a prefix and left the client above its limit. `marked`: a
-\* resync ended the resend and left the blocking mark, although the client has
-\* the whole table and the limit blocked no prefix since it had room.
+\* resync left the blocking mark and no resend, although the client has the
+\* whole table.
 Step(p, t) ==
     /\ c' = p /\ table' = t
     /\ grew' = (~(p.wire \subseteq c.wire) /\ limit # None /\ Cardinality(p.wire) > limit)
-    /\ marked' = (c.due /\ ~Pending(p) /\ p.blocking /\ p.wire = t /\ (c.unsure \/ ~c.paging))
+    /\ marked' = ((c.dirty \/ c.paging) /\ ~Pending(p) /\ p.blocking /\ p.wire = t)
     /\ counted' = IF p.cap # None /\ ~p.rebuilding THEN TRUE
                   ELSE IF p.rebuilding \/ p.wire = t THEN FALSE ELSE counted
 Put(p) == Step(p, table) /\ UNCHANGED <<limit, edit>>
@@ -162,9 +161,9 @@ Waits(p) == p.paging \/ (Owes(p) /\ p.rebuilding /\ Omit # "early-raise") \/ (p.
             \/ (p.cap = Max /\ p.dirty /\ Omit # "early-resend")
 Recover ==
     /\ c.due /\ ~Waits(c)
-    /\ IF Cardinality(Admitted(c)) > c.cap /\ c.cap # None THEN Put([c EXCEPT !.due = FALSE, !.unsure = FALSE])
+    /\ IF Cardinality(Admitted(c)) > c.cap /\ c.cap # None THEN Put([c EXCEPT !.due = FALSE])
        ELSE /\ ~c.full
-            /\ LET lifted == [c EXCEPT !.blocking = FALSE, !.unsure = FALSE, !.cap = Configured(c)]
+            /\ LET lifted == [c EXCEPT !.blocking = FALSE, !.cap = Configured(c)]
                    lost == (c.own \cup (IF c.dirty /\ c.proof.known THEN c.proof.keys ELSE {})) \ table
                IN \E p \in Commits(lifted, table, lost), room \in BOOLEAN :
                     LET q == [p EXCEPT !.due = FALSE,
@@ -205,7 +204,6 @@ Install(p, n) ==
                       !.set = IF p.cap = None THEN first ELSE @,
                       !.rebuilding = @ \/ (p.cap = None /\ refused),
                       !.blocking = n # None /\ @,
-                      !.unsure = (@ \/ opens) /\ n # None /\ p.blocking,
                       !.todo = IF p.paging /\ p.blocking /\ n = None /\ Omit # "no-rewind"
                                THEN Keys ELSE @,
                       !.due = @ \/ (opens /\ ~Unneeded(p))]
@@ -253,9 +251,11 @@ Within == limit # None /\ Cardinality(c.wire) > limit => c.rebuilding /\ c.dirty
 \* A client above its limit gets no further prefix. A refused record that an
 \* edit found is no exception: the resync first withdraws what it owes.
 NoGrowth == ~grew
-\* A resync that ends the resend after a raise and blocks nothing also ends the
-\* blocking mark, even if the table exactly fits the limit.
+\* A resync that leaves the client with the whole table and no resend also ends
+\* the blocking mark, even if the table exactly fits the limit.
 Marked == ~marked
+\* With nothing pending, a client that lacks a prefix is marked as blocking.
+Honest == ~Pending(c) /\ ~(table \subseteq c.wire) => c.blocking
 \* What the daemon shows is what the client was sent. It says so when it does
 \* not know (`rebuilding`), and an unlimited client that is behind shows its
 \* group's table.
