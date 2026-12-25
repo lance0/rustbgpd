@@ -35,6 +35,17 @@ fn private_tempdir() -> tempfile::TempDir {
     temp
 }
 
+/// On tmpfs where there is one: a sync on a busy disk can take longer than
+/// the daemon waits for the restart marker.
+fn restart_marker_tempdir() -> tempfile::TempDir {
+    let mut builder = tempfile::Builder::new();
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    builder
+        .tempdir_in("/dev/shm")
+        .or_else(|_| builder.tempdir())
+        .expect("create temp dir")
+}
+
 struct Daemon {
     child: Child,
     stdout_path: PathBuf,
@@ -3908,7 +3919,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
     ];
     for stop in stops {
         let name = stop.name;
-        let temp = private_tempdir();
+        let temp = restart_marker_tempdir();
         let (mut daemon, port) = start_sources_and_keepers(temp.path(), 0, 1);
         let (mut keeper, _) =
             establish_gr_bgp_as(port, [127, 0, 2, 1], 65003, stop.notification_gr).await;
@@ -3937,9 +3948,10 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
             nix::sys::signal::kill(pid, signal).unwrap();
         }
         let notified = notified_before_close(&mut keeper);
-        assert_eq!(notified, stop.cease, "{name}\n{}", daemon.logs());
         drop(keeper);
         let status = daemon.wait_within(Duration::from_secs(30));
+        // Only now is the log complete, with any error of the marker.
+        assert_eq!(notified, stop.cease, "{name}\n{}", daemon.logs());
         assert_eq!(status.code(), Some(0), "{name}\n{}", daemon.logs());
         if stop.cease {
             continue;

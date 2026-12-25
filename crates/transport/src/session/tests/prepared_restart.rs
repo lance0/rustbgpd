@@ -270,6 +270,74 @@ async fn a_prepared_restart_does_not_wait_for_a_neighbor_that_never_closes() {
     drop(peer);
 }
 
+/// Our kernel takes 200 updates also when the neighbor no longer reads. That
+/// neighbor may lack the last of them, so the log must not call it clean.
+#[tokio::test]
+async fn a_prepared_restart_warns_about_a_neighbor_that_does_not_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let warnings = Arc::new(AtomicUsize::new(0));
+    let _subscriber = tracing::subscriber::set_default(super::next_hop::SuppressionWarnCapture(
+        Arc::clone(&warnings),
+        "closed without a NOTIFICATION for the prepared restart, but",
+    ));
+    // The first round only reaches the log line, so that a sibling test that
+    // got there first without a subscriber can't hide it from the others.
+    for (round, reads) in [false, true, false].into_iter().enumerate() {
+        let (mut session, _rib_rx, mut peer) = graceful_restart_session().await;
+        for number in 0..200 {
+            session
+                .enqueue_bulk_encoded(numbered_update(number), false)
+                .unwrap();
+        }
+        let neighbor = tokio::spawn(async move {
+            if reads {
+                peer.read_to_end(&mut Vec::new()).await.unwrap();
+            } else {
+                std::future::pending::<()>().await;
+            }
+        });
+        let _ = session
+            .handle_command(PeerCommand::ShutdownForRestart)
+            .await;
+        neighbor.abort();
+        let warned = warnings.swap(0, Ordering::SeqCst);
+        if round == 0 {
+            tracing::callsite::rebuild_interest_cache();
+        } else {
+            assert_eq!(warned, usize::from(!reads), "the neighbor reads: {reads}");
+        }
+    }
+}
+
+/// What the RIB handed to the session, but the session had not yet encoded,
+/// goes out before the FIN too.
+#[tokio::test]
+async fn a_prepared_restart_sends_what_the_rib_already_handed_over() {
+    let (mut session, _rib_rx, mut peer) = graceful_restart_session().await;
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(session.publish_export_profile());
+    update.next_hop_override = vec![None].into();
+    update.announce = Arc::new(vec![make_sourced_route(
+        Ipv4Addr::new(10, 53, 0, 1),
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        64_601,
+    )]);
+    session.outbound_tx.try_send(update).unwrap();
+    let neighbor = tokio::spawn(async move {
+        let mut wire = Vec::new();
+        peer.read_to_end(&mut wire).await.unwrap();
+        parse_wire_frames(&wire)
+    });
+    let _ = session
+        .handle_command(PeerCommand::ShutdownForRestart)
+        .await;
+    let frames = neighbor.await.unwrap();
+    assert!(!frames.iter().any(|(kind, _)| *kind == NOTIFICATION));
+    let updates = frames.iter().filter(|(kind, _)| *kind == 2).count();
+    assert_eq!(updates, 1, "the queued route must arrive: {frames:?}");
+}
+
 /// A session that is down has nothing to keep open; the stop just ends it.
 #[tokio::test]
 async fn a_prepared_restart_ends_a_session_that_is_not_established() {

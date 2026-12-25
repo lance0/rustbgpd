@@ -6363,8 +6363,16 @@ then they forward on routes that nobody updates, so don't prepare a stop that
 isn't a restart: `systemctl stop` is a SIGTERM too. The last lines of the
 daemon's log give the time left. The neighbor's own limits can be shorter.
 
-- Run it again to start a new 5 minutes. `rbgp prepare-restart --cancel` ends
-  it. It is kept in memory only, so the next start doesn't know it.
+- Neighbors also keep FlowSpec rules. A rule that is withdrawn while the daemon
+  is down stays active at the neighbor until the daemon's End-of-RIB, or until
+  the restart time is over.
+- Routes and rules injected over the API are gone after the restart until their
+  controller adds them again. The neighbors keep them only until the daemon's
+  End-of-RIB. To hold that back for the controller, set
+  [`gr_eor_grace_time` and `gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window).
+- Run it again to start a new 5 minutes. If that is refused or fails, the
+  earlier preparation has ended too. `rbgp prepare-restart --cancel` ends it.
+  It is kept in memory only, so the next start doesn't know it.
 - It is refused (`FAILED_PRECONDITION`) while the last start isn't finished:
   neighbors would remove the routes that aren't back yet.
 - `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after
@@ -6372,8 +6380,8 @@ daemon's log give the time left. The neighbor's own limits can be shorter.
 - If the restart marker can't be written, every neighbor gets the Cease and the
   log has a WARN.
 - The daemon decides again at the stop, for the sessions that are up then.
-- A neighbor that doesn't take the queued updates within the usual closing time
-  (half a second) is closed anyway, with a WARN. It may keep routes that
+- A neighbor that doesn't read the queued updates and close its side within the
+  usual closing time (half a second) is closed anyway, with a WARN. It may keep routes that
   changed last until the daemon is back.
 - A neighbor that restarted shortly before, so that its OPEN still has the
   Restart State bit, isn't held until every source is back. It can lose the

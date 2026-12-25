@@ -386,10 +386,7 @@ impl PeerSession {
             keeps_routes_for,
             reason,
         };
-        let Some(keeps) = self
-            .helper_keeps_ours_for(negotiated)
-            .filter(|keeps| !keeps.is_zero())
-        else {
+        let Some(keeps) = self.helper_keeps_ours_for(negotiated) else {
             return close(false, Duration::ZERO, "no graceful restart");
         };
         if negotiated.peer_notification_gr {
@@ -458,25 +455,36 @@ impl PeerSession {
                 None => false,
             }
         };
+        // Whether the peer ended its side in time. A finished flush only says
+        // that our kernel took the data; a peer that answers with a FIN, not a
+        // reset, has read it.
         let discard_input = async {
             let Some(mut read_half) = read_half else {
-                return;
+                return false;
             };
             let mut input = vec![0_u8; 16 * 1024];
-            let until_peer_closes =
-                async { while matches!(read_half.read(&mut input).await, Ok(read) if read > 0) {} };
-            let _ = tokio::time::timeout_at(
+            let until_peer_closes = async {
+                loop {
+                    match read_half.read(&mut input).await {
+                        Ok(0) => break true,
+                        Ok(_) => {}
+                        Err(_) => break false,
+                    }
+                }
+            };
+            tokio::time::timeout_at(
                 started + super::writer::CLOSE_WRITE_LIMIT,
                 until_peer_closes,
             )
-            .await;
+            .await
+            .unwrap_or(false)
         };
         // Both at once: a peer blocked on its own writes may not read ours.
-        let (flushed, ()) = tokio::join!(flush, discard_input);
-        if drained && flushed {
+        let (flushed, peer_closed) = tokio::join!(flush, discard_input);
+        if drained && flushed && peer_closed {
             info!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart");
         } else {
-            warn!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart, before every queued update was sent; the neighbor may keep changed routes until it has this daemon's routes again");
+            warn!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart, but the neighbor did not read every queued update and close its side in time; it may keep changed routes until it has this daemon's routes again");
         }
         self.latch_local_no_notification();
         self.record_transport_cause("closed for a prepared restart".to_owned());

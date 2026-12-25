@@ -1451,7 +1451,8 @@ ManualStop send a Cease; this deliberately doesn't, for the one stop the
 operator prepared. The daemon keeps reading until the neighbor closes its side
 or 450 ms have passed, because unread input would turn the FIN into a reset.
 Neighbors whose routes the daemon installs in the kernel, and EVPN neighbors,
-still get the Cease: their forwarding state ends with the daemon.
+still get the Cease: their forwarding state ends with the daemon. The daemon
+holds no forwarding state for FlowSpec, so FlowSpec neighbors keep the rules.
 
 ### §4.2 — Procedures for the Receiving Speaker
 
