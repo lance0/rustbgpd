@@ -1559,11 +1559,14 @@ fn typed_export_receivers(
                 EXPORT_COMMUNITY_A
             },
         );
-        term.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: Vec::new(),
-            remote_asns: vec![*peer_asn],
-            peer_groups: Vec::new(),
-        });
+        term.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: Vec::new(),
+                remote_asns: vec![*peer_asn],
+                peer_groups: Vec::new(),
+            }
+            .into(),
+        );
         if modify {
             *export_policy = Some(add_community_chain(vec![term]));
         } else if i % 2 == 0 {

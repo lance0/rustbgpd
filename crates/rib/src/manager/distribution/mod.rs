@@ -578,6 +578,10 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) bgpls_withdraw: Vec<crate::route::BgpLsRouteKey>,
     pub(in crate::manager) vpn_announce: Arc<Vec<crate::route::VpnRibRoute>>,
     pub(in crate::manager) vpn_withdraw: Vec<crate::route::VpnRibRouteKey>,
+    /// The group pass the VPN rows come from. What the member held before it
+    /// is read only if an exact probe fails, so no other member builds a set
+    /// of those keys.
+    pub(in crate::manager) vpn_member_stage: Option<super::update_groups::VpnMemberStage<'a>>,
     pub(in crate::manager) labeled_announce: Vec<crate::route::LabeledRibRoute>,
     pub(in crate::manager) labeled_withdraw: Vec<crate::route::LabeledRibRouteKey>,
     pub(in crate::manager) rtc_announce: Vec<crate::route::RtcRibRoute>,
@@ -4045,12 +4049,28 @@ impl<'a> ExportTarget<'a> {
     /// an explain dry run takes the IR-level non-counting evaluation so
     /// a one-shot operator query cannot skew `rbgp policy stats` — the
     /// two are pinned to agree by the policy crate's parity tests.
-    fn evaluate_export_chain(
+    ///
+    /// `ctx` runs only if something reads it: a live target with no chain
+    /// permits the route as it is, and the context is several attribute
+    /// scans for every route and receiver.
+    fn evaluate_export_chain<'r>(
         &mut self,
         export_pol: Option<&PolicyChain>,
-        ctx: &RouteContext<'_>,
+        ctx: impl FnOnce() -> RouteContext<'r>,
     ) -> (rustbgpd_policy::PolicyResult, PolicyEvaluation) {
-        self.evaluate_export_chain_in(export_pol, ctx, None)
+        if export_pol.is_none() && self.trace().is_none() {
+            return (
+                rustbgpd_policy::PolicyResult::permit(),
+                PolicyEvaluation {
+                    action: PolicyAction::Permit,
+                    matched_policy: None,
+                    eval_error: None,
+                },
+            );
+        }
+        #[cfg(test)]
+        super::slice_timing::record_work("export_policy_context", 1);
+        self.evaluate_export_chain_in(export_pol, &ctx(), None)
     }
 
     fn evaluate_export_chain_in(
@@ -6949,6 +6969,7 @@ impl RibManager {
             mut bgpls_withdraw,
             mut vpn_announce,
             mut vpn_withdraw,
+            vpn_member_stage,
             mut labeled_announce,
             mut labeled_withdraw,
             mut rtc_announce,
@@ -7236,13 +7257,29 @@ impl RibManager {
                 })
                 .flatten()
                 .and_then(Result::ok);
+            // The members of a VPN group that share one payload prove it the
+            // same way, from an equal member's probes of this pass.
+            let shared_vpn_stage = vpn_member_stage.filter(|member| {
+                !vpn_announce.is_empty()
+                    && family_lengths.iter().sum::<usize>() == vpn_announce.len()
+                    && member.announces_all(&vpn_announce)
+                    && !self.peer_unexportable.contains_key(&peer)
+            });
+            #[cfg(test)]
+            let shared_vpn_stage =
+                shared_vpn_stage.filter(|_| !self.test_force_exact_export_slow_path);
+            let reused_maximum = reused_maximum.or_else(|| {
+                shared_vpn_stage.and_then(|member| member.reuse_probe(snapshot.as_ref()))
+            });
+            #[cfg(any(test, feature = "bench-internals"))]
+            let reused_rows = announce.len() + vpn_announce.len();
             if reused_maximum.is_some() {
                 #[cfg(any(test, feature = "bench-internals"))]
                 {
                     self.adj_rib_out_commit_stats.exact_probe_cache_reuses = self
                         .adj_rib_out_commit_stats
                         .exact_probe_cache_reuses
-                        .saturating_add(announce.len());
+                        .saturating_add(reused_rows);
                 }
             }
             let candidates = if reused_maximum.is_some() {
@@ -7341,6 +7378,17 @@ impl RibManager {
                     &candidates,
                     &mut || self.replacement_checkpoint(true),
                 );
+                if let Some(member) = shared_vpn_stage
+                    && cardinality_correct
+                    && let Some(longest) = results
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .try_fold(0, |longest: usize, result| {
+                            result.as_ref().ok().map(|ok| longest.max(ok.encoded_len))
+                        })
+                {
+                    member.keep_probe(snapshot, longest, MAX_SHARED_UNICAST_PROBE_COHORTS);
+                }
                 if cache_eligible
                     && cardinality_correct
                     && results
@@ -7401,7 +7449,7 @@ impl RibManager {
                                 })
                                 .count()
                         },
-                        |result| usize::from(result.encoded_len > 0) * announce.len(),
+                        |result| usize::from(result.encoded_len > 0) * reused_rows,
                     ));
             }
 
@@ -7499,6 +7547,17 @@ impl RibManager {
                         .and_then(|precommit| precommit.lazy_group_prior)
                     {
                         previously_advertised.extend(materialize_clean_group_prior(self, lazy));
+                    }
+                    if let Some(member) = vpn_member_stage {
+                        let rejected = self.peer_unexportable.get(&peer);
+                        previously_advertised.extend(
+                            member
+                                .prior_keys(peer, || {
+                                    self.replacement_checkpoint_at("selection_vpn", false);
+                                })
+                                .map(ExactExportKey::Vpn)
+                                .filter(|key| !rejected.is_some_and(|keys| keys.contains(key))),
+                        );
                     }
                     if let Some(rib_out) = self.adj_ribs_out.get(&peer) {
                         previously_advertised.extend(

@@ -210,6 +210,74 @@ fn vpn_refresh_follows_the_owed_withdrawal(shape: VpnRefresh) {
     assert!(!manager.resync_tick_pending());
 }
 
+/// A group member announces better routes for two keys that it holds from
+/// another source, so both leave its view while the group keeps them. It has
+/// no record of what it was sent. The withdrawal of the first key is refused
+/// while the member is in sync, and the second key leaves while the member
+/// waits for its resync with a full writer. The resync has to withdraw both.
+#[test]
+fn grouped_vpn_member_withdraws_the_keys_it_took_over_while_it_missed_sends() {
+    use std::collections::HashSet;
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let address = Ipv4Addr::new(192, 0, 2, 30);
+    let member = peer_v4(address);
+    let (writer, mut receiver) = mpsc::channel(8);
+    let mut up = super::update_groups_recovery::peer_up(member, writer.clone(), None);
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        is_ebgp,
+        ..
+    } = &mut up
+    {
+        sendable_families.push((Afi::Ipv4, Safi::MplsVpn));
+        *is_ebgp = true;
+    }
+    manager.handle_update(up);
+    let group = manager.vpn_grouped_member_of(member).unwrap();
+    while receiver.try_recv().map(delivered).is_ok() {}
+
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let rows = [1, 2, 3].map(|n| make_vpn_rib_route(source, n, 100, 100));
+    let [first, second, kept] = rows.each_ref().map(VpnRibRoute::key);
+    manager.handle_vpn_routes_received(peer_v4(source), rows.into(), vec![]);
+    let (held, _) = drain_vpn_delta(&mut receiver);
+    let mut held: HashSet<_> = held.iter().map(VpnRibRoute::key).collect();
+    assert_eq!(held.len(), 3);
+
+    let take_over = |manager: &mut RibManager, n, key| {
+        let better = make_vpn_rib_route(address, n, 100, 200);
+        manager.handle_vpn_routes_received(member, vec![better], vec![]);
+        let table = &manager.group_ribs[&group].table;
+        assert_eq!(table.get_vpn(key).unwrap().peer, member);
+        assert!(manager.dirty_peers.contains(&member));
+    };
+    // No route is sent without an export encoder.
+    let encoder = manager.peer_export_encoders.remove(&member).unwrap();
+    assert!(!manager.dirty_peers.contains(&member));
+    take_over(&mut manager, 1, &first);
+    manager.peer_export_encoders.insert(member, encoder);
+    let permits = writer.try_reserve_many(writer.max_capacity()).unwrap();
+    take_over(&mut manager, 2, &second);
+    assert!(manager.pending_group_admitted.get(&member).is_none());
+    drop(permits);
+
+    for _ in 0..8 {
+        if !manager.resync_tick_pending() {
+            break;
+        }
+        manager.resync_dirty_peers_bounded();
+        while let Ok(update) = receiver.try_recv().map(delivered) {
+            for key in &update.vpn_withdraw {
+                held.remove(key);
+            }
+            held.extend(update.vpn_announce.iter().map(VpnRibRoute::key));
+        }
+    }
+    assert!(!manager.dirty_peers.contains(&member));
+    assert_eq!(held, HashSet::from([kept]));
+}
+
 #[test]
 fn grouped_vpn_refresh_settles_refused_proof_withdrawal_before_eorr() {
     vpn_refresh_follows_the_owed_withdrawal(VpnRefresh::RefusedProof);

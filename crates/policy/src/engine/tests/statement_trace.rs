@@ -189,11 +189,14 @@ fn scalar_and_validation_conditions_render_stable_labels() {
 #[test]
 fn neighbor_set_condition_reports_the_admitting_member_kind() {
     let mut statement = stmt(None, PolicyAction::Permit, vec![]);
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65002],
-        peer_groups: vec!["spines".to_string()],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65002],
+            peer_groups: vec!["spines".to_string()],
+        }
+        .into(),
+    );
     let chain = PolicyChain::from_named(vec![named(
         "nbr",
         policy(vec![statement], PolicyAction::Deny),

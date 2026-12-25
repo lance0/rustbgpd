@@ -431,24 +431,18 @@ pub(super) fn should_suppress_ibgp_inner(
     if origin_type != crate::route::RouteOrigin::Ibgp {
         return false;
     }
-    // At this point: route is iBGP-learned, target is iBGP
-    match cluster_id {
-        Some(_) => {
-            // RR mode: check if source was a client
-            let source_is_client = peer_is_rr_client.get(&source).copied().unwrap_or(false);
-            if source_is_client {
-                // Client route → reflect to all (clients + non-clients)
-                false
-            } else {
-                // Non-client route → reflect to clients only
-                !target_is_rr_client
-            }
-        }
-        None => {
-            // Standard iBGP split-horizon: suppress all iBGP-learned
-            true
-        }
+    // The route is iBGP-learned and the target is iBGP. Without reflection,
+    // split horizon suppresses it. A client gets every route, so only a
+    // non-client target needs to know whether the source is a client.
+    if cluster_id.is_none() {
+        return true;
     }
+    if target_is_rr_client {
+        return false;
+    }
+    #[cfg(test)]
+    super::slice_timing::record_work("rr_source_lookup", 1);
+    !peer_is_rr_client.get(&source).copied().unwrap_or(false)
 }
 
 /// The covering prefix of a VRP entry: the routes whose RFC 6811 outcome
