@@ -185,9 +185,7 @@ impl World {
     }
 }
 
-/// A write that the change from `old` to `new` may do. Not the removal of a
-/// route: if that fails while its MAC goes to another VTEP, the route stays and
-/// follows the MAC.
+/// A write that the change from `old` to `new` may do.
 fn random_write(r: &mut Rng, old: &Want, new: &Want) -> Option<DataplaneOp> {
     let remove = r.one_in(3);
     let hops = if remove { old } else { new };
@@ -221,8 +219,15 @@ fn random_write(r: &mut Rng, old: &Want, new: &Want) -> Option<DataplaneOp> {
             l3vxlan_ifindex,
             router_mac,
         },
-        (true, _) => DataplaneOp::RemoveL3Neighbor {
+        (true, 3) => DataplaneOp::RemoveL3Neighbor {
             vrf_id,
+            l3vxlan_ifindex,
+            next_hop,
+        },
+        (true, _) => DataplaneOp::RemoveRemoteIpRoute {
+            vrf_id,
+            prefix: prefix(i),
+            table_id,
             l3vxlan_ifindex,
             next_hop,
         },
@@ -367,18 +372,17 @@ impl Foreign {
     }
 }
 
-/// After every single write before a restart, no prefix goes to a wrong VTEP.
-/// Rows of another program always stay. When all is quiet again, the kernel holds what a
+/// After every single write, no prefix goes to a wrong VTEP, also after a restart
+/// or when the removal of a route fails. Rows of another program always stay. When all is quiet again, the kernel holds what a
 /// daemon that starts with the last table writes, and nothing is reported.
 #[tokio::test(start_paused = true)]
 async fn random_changes_end_like_a_fresh_start() {
-    for seed in 1..=500_u64 {
+    for seed in 1..=1000_u64 {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let mut h = spawn(150);
         let mut world = World::new(&mut r);
         let mut foreign = Foreign::default();
         let mut want = Want::new();
-        let mut restarted = false;
         // Of each next hop: the VTEP itself, or all that a gateway was behind.
         let mut vteps: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for step in 1..=7 {
@@ -415,11 +419,7 @@ async fn random_changes_end_like_a_fresh_start() {
             }
             for op in &h.handle.l3_op_log()[written..] {
                 rows.apply(op);
-                // A new daemon does not know which MAC the old rows had, so a
-                // MAC that goes to another VTEP then takes their routes along.
-                if !restarted {
-                    rows.check(&vteps, &format!("{context} after {op:?}"));
-                }
+                rows.check(&vteps, &format!("{context} after {op:?}"));
             }
             assert_eq!(rows, Rows::of(&h.handle), "{context}");
             foreign.check(&rows, &context);
@@ -427,7 +427,6 @@ async fn random_changes_end_like_a_fresh_start() {
                 foreign.remove(&h.handle);
             }
             if r.one_in(8) {
-                restarted = true;
                 let kernel = h.crash();
                 h = spawn([0, 150][r.below(2)]);
                 copy_l3_kernel_state(&kernel, &h.handle);
@@ -453,3 +452,6 @@ async fn random_changes_end_like_a_fresh_start() {
         fresh.crash();
     }
 }
+
+#[path = "router_mac_moves.rs"]
+mod router_mac_moves;
