@@ -50,8 +50,8 @@ All but `Settles` are invariants. The fields `dumped`, `hollow`, `lost` and `pas
 
 | Run | Events | Distinct states |
 |---|---|---|
-| `configured-neighbor` | 3, of every kind | 564,108 |
-| `range-member` | 4, of every kind | 506,581 |
+| `configured-neighbor` | 3, of every kind | 564,214 |
+| `range-member` | 4, of every kind | 507,897 |
 | `full-mailbox` | 4: arriving and lost connections, a full RIB mailbox | 3,055,659 |
 | `late-answers` | 4: arriving and lost connections, answers that come too late | 1,544,053 |
 | `configured-neighbor-settles`, `range-member-settles` | as the first two, for `Settles` | the same |

@@ -150,9 +150,7 @@ impl Config {
     /// ADR-0112 RFC 8212 external classification for a configured remote ASN.
     ///
     /// `0` is the accept-any dynamic sentinel, not AS 0 and never an iBGP
-    /// match, so it always classifies external. This is deliberately separate
-    /// from the RFC 8326 / RFC 7999 implicit-tail `is_ebgp` gate, which keeps
-    /// its plain `remote_asn != global.asn` comparison.
+    /// match, so it always classifies external.
     #[must_use]
     pub fn rfc8212_external_asn(&self, remote_asn: u32) -> bool {
         remote_asn == 0 || remote_asn != self.global.asn
@@ -435,9 +433,8 @@ impl Config {
     /// exists for one case: a child accepted by an accept-any (`remote_asn =
     /// 0`) dynamic range. The peer manager replaces that sentinel with the ASN
     /// learned from OPEN, so a later re-resolution would otherwise be able to
-    /// reclassify a live session as iBGP and drop its enforcement. The flag
-    /// deliberately does **not** feed the RFC 8326 / RFC 7999 implicit-tail
-    /// gate, which keeps reading the record's `remote_asn`.
+    /// reclassify a live session as iBGP and drop its enforcement and its
+    /// implicit receiver rules.
     ///
     /// # Errors
     /// Returns [`ConfigError`] when the neighbor references an undefined peer
@@ -815,14 +812,21 @@ impl Config {
         // earlier operator policy modifications. Operator denies still
         // short-circuit.
         //
-        // FUTURE: when confederation support lands, the EBGP gate
-        // should key off an explicit `is_external_neighbor()` helper
-        // that knows about confederation sub-AS topology rather than
-        // the simple `remote_asn != global.asn` shortcut. Tracked in
-        // ROADMAP under "RFC 8326 confederation gating".
-        let is_ebgp = neighbor.remote_asn.resolve(self.global.asn) != self.global.asn;
+        // FUTURE: when confederation support lands, `external` must know
+        // about confederation sub-AS topology rather than compare
+        // `remote_asn` with `global.asn`. Tracked in ROADMAP under
+        // "RFC 8326 confederation gating".
+        //
+        // ADR-0112 external classification, the one input to both these
+        // rules and the RFC 8212 deny below. `remote_asn = 0` is the
+        // accept-any dynamic sentinel, never AS 0 and never a real iBGP match,
+        // so it is always external; `external_pinned` keeps a session that was
+        // accepted through such a range external after OPEN overwrote the
+        // sentinel with a learned ASN.
+        let external = external_pinned
+            || self.rfc8212_external_asn(neighbor.remote_asn.resolve(self.global.asn));
         let import =
-            if (self.global.honor_graceful_shutdown || self.global.honor_blackhole) && is_ebgp {
+            if (self.global.honor_graceful_shutdown || self.global.honor_blackhole) && external {
                 let mut chain = import.unwrap_or_default();
                 if self.global.honor_graceful_shutdown {
                     chain
@@ -839,13 +843,6 @@ impl Config {
                 import
             };
 
-        // ADR-0112 RFC 8212 external classification. `remote_asn = 0` is the
-        // accept-any dynamic sentinel, never AS 0 and never a real iBGP match,
-        // so it is always external; `external_pinned` keeps a session that was
-        // accepted through such a range external after OPEN overwrote the
-        // sentinel with a learned ASN.
-        let external = external_pinned
-            || self.rfc8212_external_asn(neighbor.remote_asn.resolve(self.global.asn));
         let enforced = self.rfc8212_posture().policy_effective && external;
         // Substituting the whole direction (rather than prepending) keeps the
         // reserved deny unambiguous: nothing an operator can name or configure
@@ -1784,9 +1781,17 @@ impl Config {
     /// `rustbgpd_telemetry`: the key a session's `peer` span carries. That
     /// is an interface-only neighbor's stable `interface:<name>` label, so
     /// the level follows every address it binds; otherwise the neighbor's
-    /// address in the canonical form the span records as `peer_addr`.
+    /// address in the canonical form the span records as `peer_addr`. A
+    /// group's own level is listed too, for the members of a dynamic range.
     pub fn per_peer_log_levels(&self) -> Vec<(String, String)> {
-        let mut levels = Vec::new();
+        let mut levels: Vec<_> = self
+            .peer_groups
+            .iter()
+            .filter_map(|(name, group)| {
+                let level = group.log_level.clone()?;
+                Some((rustbgpd_telemetry::peer_group_level_key(name), level))
+            })
+            .collect();
         for neighbor in self.neighbors.all() {
             let level = neighbor.log_level.as_deref().or_else(|| {
                 neighbor

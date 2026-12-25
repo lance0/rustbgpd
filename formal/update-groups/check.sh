@@ -60,12 +60,14 @@ hold='s/Start = .*/Start = {"a"}/;s/Sources = .*/Sources = {}/;s/Plain = .*/Plai
 hold+=";s/Tagged = .*/Tagged = {\"p\", \"q\"}/;$(events '"hold", "sessions", "pages", "alone", "together"')"
 again="$hold;$(events '"hold", "again", "sessions", "pages"')"
 late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
+injected="$hold;$(events '"hold", "inject", "sessions", "pages"')"
 prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
     PageAfterRelease ChangeBesidePages MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
 start accept hold-again "$again" JoinInPages GiveUp Hold ResyncInHold Release
+start accept hold-injected "$injected" Inject JoinInPagesWithInjected JoinInPagesWithHeldRow ChangeHeld Release Sweep ResyncInHold GiveUp
 heap=2g start accept hold-prepared "$prepared" PrepareInHold Commit Refuse ResyncInHold Release Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Complete Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
@@ -94,6 +96,8 @@ start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alo
 start reject record-after-change HoldsItsView '"record-before-change"' "$sessions"
 start reject change-after-release HoldsItsView '"change-is-sent"' "$hold"
 start reject held-withdrawal-lost HoldsItsView '"full-record-owes"' "$hold"
+start reject pages-with-held-rows NothingBeforeRelease '"pages-skip-held-rows"' "$injected"
+start reject passed-row-forgotten HoldsItsView '"passed-row-keeps-record"' "$injected"
 start reject prepared-beside-routes NothingBeforeRelease '"clean-beside-empty"' "$prepared"
 start reject prepared-changes-record HoldsItsView '"recorded-prefixes-stay"' "$prepared"
 start reject group-withdrawals HoldsItsView '"carry-withdrawals"' "$alone"

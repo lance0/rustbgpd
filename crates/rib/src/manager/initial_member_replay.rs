@@ -119,6 +119,10 @@ struct SharedRows {
     // Page keys without a winner, each with its position in the universe: a
     // member that holds one is owed its withdrawal.
     gone: Vec<(Prefix, u32)>,
+    // Page keys whose row a selection hold keeps back, and the families that
+    // waited then.
+    held_back: Vec<(Prefix, u32)>,
+    waiting: [bool; 2],
     // The group table's count of writes that these rows include.
     written: u64,
     encode: Arc<crate::update::SharedGroupEncode>,
@@ -148,6 +152,11 @@ impl SharedRows {
         });
         let mut own = self.private.clone();
         own.extend(sourced.map(|(route, _)| route.prefix));
+        // The member may hold the older row of a key that is kept back now.
+        // Its own visit of the key then hands over to a resync.
+        let held_back = self.held_back.iter();
+        let held_back = held_back.filter(|(prefix, position)| held(*position, *prefix));
+        own.extend(held_back.map(|(prefix, _)| *prefix));
         let gone = self.gone.iter();
         let gone = gone.filter(|(prefix, position)| held(*position, *prefix));
         (own, gone.map(|(prefix, _)| (*prefix, 0)).collect())
@@ -267,6 +276,10 @@ struct Replay {
     current: [bool; 2],
     // Rewinds this replay took after its scan had started.
     rearms: u16,
+    // A page skipped a row of a held family. The group already has that row,
+    // so its release changes nothing there: the member must keep its record
+    // of sent routes until then, which alone names the rows it lacks.
+    held_back: bool,
     // Turns that found only repairs left, up to the count that owes a
     // catch-up, and pages of catch-up turns that did not finish. Both are the
     // scan's.
@@ -853,6 +866,7 @@ impl RibManager {
                 rewind: false,
                 current: [false; 2],
                 rearms: 0,
+                held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
                 first_table: FirstTable::default(),
@@ -1696,6 +1710,7 @@ impl RibManager {
                 rewind: family.is_none(),
                 current: [false; 2],
                 rearms,
+                held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
                 first_table: FirstTable::default(),
@@ -1935,6 +1950,7 @@ impl RibManager {
         debug_assert!(!job.changes.unsent(), "a coalesced key outlived its repair");
         let job_gid = job.gid;
         let universe = job.universe;
+        let held_back = job.held_back;
         // End-of-RIB waits for the rest of an UPDATE whose first chunks applied,
         // and goes out on this side's first turn after it.
         if !self.pending_route_batches.is_empty() {
@@ -1955,6 +1971,12 @@ impl RibManager {
         self.abort_initial_member_replay(peer);
         #[cfg(feature = "bench-internals")]
         self.observe_initial_replay(peer, BenchReplayEvent::Completed);
+        if held_back
+            && let Some(session) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, session)
+        {
+            record.selection_initial_pending = true;
+        }
         self.complete_initial_selection_replay(peer);
         // A reconcile that took over a dirty member's resync also retires
         // the residue the group kept for it, as a completed resync does.
@@ -2069,6 +2091,7 @@ impl RibManager {
             return;
         }
         let rs_control = self.rs_control_context(peer);
+        let waiting = self.held_unicast();
         let replay = self
             .initial_member_replays
             .members
@@ -2107,27 +2130,29 @@ impl RibManager {
             if rs_control.is_some() {
                 units += group.rs_fallback_searched(&prefix, slot.as_ref());
             }
-            if let Some(entry) = slot {
-                // Still visit gaps and withdraw rows that lost their slot.
-                if sent && replay.row_current(&prefix) {
+            let current = sent && replay.row_current(&prefix);
+            match slot {
+                Some(entry) if entry.held_back(waiting) => {
+                    if sent && !current {
+                        // The family waits again, and this row may have changed
+                        // since it was sent. The record names keys only, so the
+                        // release would take the old row for the current one. A
+                        // resync sends the row then.
+                        self.recover_initial_member_replay(peer, PacedFallbackCause::CommitRefused);
+                        return;
+                    }
+                    replay.held_back = true;
                     continue;
                 }
-                // RFC 7947: prepend from the source tags, scrub the post-policy route.
-                let (_, source_large) =
-                    group.source_control_for_route(entry.route, entry.source_attrs);
-                let mut route = entry.route.clone();
-                super::distribution::rs_control::rs_control_route_rewrite(
-                    &mut route,
-                    source_large,
-                    rs_control,
-                );
-                routes.push(route);
-                positions.push(position);
-                actions.push(entry.nh.cloned());
-            } else if sent {
-                withdraw.push((prefix, 0));
-            } else {
-                continue;
+                Some(_) if current => continue,
+                Some(entry) => {
+                    routes.push(group.rewritten_entry_route(entry, rs_control));
+                    positions.push(position);
+                    actions.push(entry.nh.cloned());
+                }
+                // Still visit gaps and withdraw rows that lost their slot.
+                None if sent => withdraw.push((prefix, 0)),
+                None => continue,
             }
             if sent {
                 prior.insert(ExactExportKey::Unicast(prefix, 0));
@@ -2229,7 +2254,7 @@ impl RibManager {
                     continue;
                 };
                 if let Some(rs) = rs_control {
-                    rewritten.push((group.rewritten_entry_route(entry, rs), entry.nh));
+                    rewritten.push((group.rewritten_entry_route(entry, Some(rs)), entry.nh));
                 } else {
                     candidates.push(ExactExportCandidate::Unicast {
                         route: entry.route,
@@ -2912,7 +2937,8 @@ impl RibManager {
         operation: &mut OutboundOperation,
     ) {
         // Rows stay as resolved until the group table is written at one of
-        // the page's keys.
+        // the page's keys, or a selection hold begins or ends.
+        let waiting = self.held_unicast();
         let writes = self
             .group_ribs
             .get_mut(&gid)
@@ -2923,7 +2949,11 @@ impl RibManager {
         let page = &mut self.initial_member_replays.cohorts[index].log[at];
         let shared = page.shared.as_mut().expect("resolved page");
         match &mut shared.rows {
-            Some(rows) if !writes.touched(rows.written, &shared.prefixes) => rows.written = count,
+            Some(rows)
+                if rows.waiting == waiting && !writes.touched(rows.written, &shared.prefixes) =>
+            {
+                rows.written = count;
+            }
             _ => {
                 let rows = self.resolve_cohort_rows(gid, index, at, count);
                 let page = &mut self.initial_member_replays.cohorts[index].log[at];
@@ -2944,6 +2974,10 @@ impl RibManager {
         let admitted = self.pending_group_admitted.get(&peer);
         let per_client_best = self.group_ribs[&gid].per_client_best;
         let (carry, withdraw) = rows.own_view(peer, admitted, per_client_best);
+        if !rows.held_back.is_empty() {
+            let replay = self.initial_member_replays.members.get_mut(&peer);
+            replay.expect("live replay").held_back = true;
+        }
         #[cfg(test)]
         {
             super::slice_timing::record_work("initial_member_replay_units", routes.len());
@@ -3025,11 +3059,17 @@ impl RibManager {
         let mut actions = Vec::with_capacity(keys.len());
         let mut private = Vec::new();
         let mut gone = Vec::new();
+        let mut held_back = Vec::new();
+        let waiting = self.held_unicast();
         for (prefix, position) in keys.iter().zip(resolved) {
             let Some(entry) = group.replay_winner(prefix) else {
                 gone.push((*prefix, *position));
                 continue;
             };
+            if entry.held_back(waiting) {
+                held_back.push((*prefix, *position));
+                continue;
+            }
             // RFC 7947 decides on the source's control communities and
             // scrubs the post-policy route's. A winner that carries neither
             // for the view's RS ASN is the same row toward every member.
@@ -3059,6 +3099,8 @@ impl RibManager {
             actions: actions.into(),
             private,
             gone,
+            held_back,
+            waiting,
             written,
             encode: Arc::default(),
             probes: SharedUnicastProbeCache::default(),

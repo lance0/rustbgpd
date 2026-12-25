@@ -455,6 +455,40 @@ fn release_failure_after_disable_is_reported_not_disabled() {
     assert!(active("bond0").is_empty(), "series go once nothing fails");
 }
 
+/// The table and the binding leave together, and the kernel does not answer
+/// the first release. The fault is reported until a later pass finds the
+/// member up.
+#[tokio::test]
+async fn a_failed_release_after_removal_ends_with_the_release() {
+    let mut controller = controller_with_three_members();
+    controller.receipt.truncate(1);
+    let mut removed = snapshot("bond0", Some(esi(1)));
+    controller.apply_config(Arc::new(removed.clone()));
+    controller.publish_states();
+    removed.settings = None;
+    removed.bindings.clear();
+    controller.apply_config(Arc::new(removed));
+    controller.links = Some(kernel(vec![Err(libc::ENOMEM)]));
+    let failed = |controller: &Controller| {
+        let families = controller.deps.metrics.registry().gather();
+        families
+            .iter()
+            .filter(|family| family.name() == "evpn_es_core_isolation_state")
+            .flat_map(prometheus::proto::MetricFamily::get_metric)
+            .any(|series| series.get_gauge().get_value() > 0.0)
+    };
+    for (admin_up, fault) in [(false, true), (true, false)] {
+        let links = [
+            link(3, "bond0", None, true),
+            link(7, "m0", Some(3), admin_up),
+        ];
+        controller.act(&links).await;
+        controller.publish_states();
+        assert_eq!(controller.receipt.is_empty(), !fault);
+        assert_eq!(failed(&controller), fault);
+    }
+}
+
 /// Disabling or removing the table clears the signal gauge, and an
 /// unbound interface loses its state series.
 #[test]

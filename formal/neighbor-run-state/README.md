@@ -129,7 +129,7 @@ With strict BFD every session starts held, and BFD's next report settles it. Wit
 | `Breach` | the prefix-limit close in `session/mod.rs`, which sends `MaxPrefixExceeded` |
 | `Crash` | a session task that ends without a shutdown request (`TaskExited`) |
 | `BreachNotice` | `handle_one_session_notification`, `finish_notification_round` in `notifications.rs`; `install_max_prefix_latch` |
-| `CrashNotice` | `handle_session_task_exit`, `latch_crashed_peer` in `notifications.rs`; `keep_bfd_hold_across_replacement` |
+| `CrashNotice` | `handle_session_task_exit`, `latch_crashed_peer` in `notifications.rs`; `repeat_bfd_down`, `keep_bfd_hold_across_replacement` |
 | `Enable`, `StartEnabled` | `enable_peer`, `start_enabled_peer` |
 | `DisableByOperator`, `Disable` | `disable_peer`, `disable_peer_inner` |
 | `Delete`, `Detach` | `delete_peer`, `detach_prepared`, `delete_detached_peers`, `settle_peer_delete` |

@@ -404,14 +404,21 @@ async fn reconcile(
         .map(|vrf| (vrf.id, vrf))
         .collect();
 
-    // Compute `want` — every observation for a Ready VRF.
+    // Compute `want` — for each Ready VRF, the route of each prefix that
+    // the kernel uses: the lowest metric, then the first in the listing.
     let mut want: BTreeMap<(IpVrfId, EvpnIpPrefixValue), LocalIpRouteObservation> = BTreeMap::new();
     for (vrf_id, vrf) in &ready_vrfs {
         let Some(obs_vec) = observations.get(vrf_id) else {
             continue;
         };
         for obs in obs_vec {
-            want.insert((*vrf_id, obs.prefix), *obs);
+            want.entry((*vrf_id, obs.prefix))
+                .and_modify(|kept| {
+                    if obs.metric < kept.metric {
+                        *kept = *obs;
+                    }
+                })
+                .or_insert(*obs);
         }
         let _ = vrf; // silence clippy::needless_pass_by_value-style hints
     }
@@ -909,6 +916,7 @@ mod tests {
             prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::from(prefix_octets), len)),
             source: RouteSource::Static,
             via: None,
+            metric: 0,
         }
     }
 
@@ -920,6 +928,7 @@ mod tests {
             prefix: EvpnIpPrefixValue::V4(Ipv4Prefix::new(Ipv4Addr::from(prefix_octets), len)),
             source: RouteSource::Connected,
             via: None,
+            metric: 0,
         }
     }
 
@@ -2188,6 +2197,92 @@ mod tests {
             vec![IpAddr::V4(Ipv4Addr::UNSPECIFIED)],
             "the connected subnet route must stay interface-less",
         );
+    }
+
+    /// The kernel forwards through the route with the lowest metric, so its
+    /// via is the one to advertise, in any listing order. The others count
+    /// once it is gone.
+    #[tokio::test]
+    async fn gateway_mode_advertises_the_via_of_the_lowest_metric() {
+        let id = IpVrfId::new(100).unwrap();
+        for v6 in [false, true] {
+            let net = |addr: &str| match addr.parse().unwrap() {
+                IpAddr::V4(addr) => EvpnIpPrefixValue::V4(Ipv4Prefix::new(addr, 24)),
+                IpAddr::V6(addr) => EvpnIpPrefixValue::V6(rustbgpd_wire::Ipv6Prefix::new(addr, 64)),
+            };
+            let (vtep, subnet, prefix, primary, backup) = if v6 {
+                (
+                    "2001:db8::1",
+                    net("2001:db8:1::"),
+                    net("2001:db8:50::"),
+                    "2001:db8:1::5",
+                    "2001:db8:1::9",
+                )
+            } else {
+                (
+                    "10.0.0.1",
+                    net("10.1.1.0"),
+                    net("192.168.50.0"),
+                    "10.1.1.5",
+                    "10.1.1.9",
+                )
+            };
+            let row = |prefix, source, via: Option<&str>, metric| LocalIpRouteObservation {
+                vrf_id: id,
+                prefix,
+                source,
+                via: via.map(|via| via.parse().unwrap()),
+                metric,
+            };
+            let connected = row(subnet, RouteSource::Connected, None, 0);
+            let to = |via, metric| row(prefix, RouteSource::Static, via, metric);
+            let none = if v6 { "::" } else { "0.0.0.0" };
+
+            for (name, passes) in [
+                (
+                    "primary listed first, then removed",
+                    vec![
+                        (vec![to(Some(primary), 10), to(Some(backup), 200)], primary),
+                        (vec![to(Some(backup), 200)], backup),
+                    ],
+                ),
+                (
+                    "backup listed first",
+                    vec![(vec![to(Some(backup), 200), to(Some(primary), 10)], primary)],
+                ),
+                (
+                    // The kernel uses the first one.
+                    "equal metrics",
+                    vec![(vec![to(Some(primary), 10), to(Some(backup), 10)], primary)],
+                ),
+                (
+                    "multipath primary",
+                    vec![(vec![to(None, 10), to(Some(backup), 200)], none)],
+                ),
+            ] {
+                let vrf = gw_vrf(100, vtep.parse().unwrap());
+                let status = ready_status_for(&vrf);
+                let mut h = Harness::new(vec![vrf]);
+                let (log, _resp) = recording_rib_responder(&mut h.cfg);
+                h.status_tx.send_replace(vec![status]);
+                let mut originated = BTreeMap::new();
+                for (mut rows, expected) in passes {
+                    rows.insert(0, connected);
+                    h.obs_tx.send_replace(Arc::new(HashMap::from([(id, rows)])));
+                    originated = Harness::drive_one(originated, &mut h.cfg).await;
+                    let sent = log.lock().unwrap().iter().rev().find_map(|m| match m {
+                        RibUpdate::InjectEvpn { route, .. } => match &route.route {
+                            rustbgpd_wire::EvpnRoute::IpPrefix(p) if p.prefix == prefix => {
+                                Some(p.gateway)
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    assert_eq!(sent, Some(expected.parse().unwrap()), "{name}, IPv6 {v6}");
+                }
+            }
+        }
     }
 
     /// A via outside every connected subnet falls back to

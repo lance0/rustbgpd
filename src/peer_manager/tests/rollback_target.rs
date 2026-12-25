@@ -169,7 +169,7 @@ impl PeerManager {
 fn open_publishing_during_the_owner_read_supplies_the_concrete_restore_target() {
     let addr = "192.0.2.9".parse().unwrap();
     let id = PeerId::from_addr(addr);
-    let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(id, 65002);
+    let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(id, 65002, false);
     assert_eq!(slot.current(addr), PeerId::UNASSIGNED);
     let snapshot = freeze_rollback_target(
         || {
