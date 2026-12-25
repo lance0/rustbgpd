@@ -177,6 +177,25 @@ async fn a_foreign_neighbor_is_reported() {
     finish(h, 3).await;
 }
 
+/// The same with the old MAC in its row: the routes still work, so the old FDB
+/// row stays too.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_neighbor_with_the_old_mac_keeps_its_fdb_row() {
+    let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+    h.handle
+        .pre_load_l3_neighbor(L3_IFINDEX, hop(), l3_router_mac(), false);
+    let mut report = change_mac(&mut h).await;
+    for _ in 0..2 {
+        assert_eq!(report, (2, 2));
+        assert_eq!(sent_with(&h.handle), l3_router_mac());
+        assert!(!h.handle.l3_neighbors()[&(L3_IFINDEX, hop())].marked);
+        report = counts(&next_periodic_report(&mut h).await);
+    }
+    h.handle.force_remove_l3_neighbor(L3_IFINDEX, hop());
+    assert_eq!(counts(&next_periodic_report(&mut h).await), (2, 0));
+    finish(h, 3).await;
+}
+
 /// Another program took over the key of one route. Its route stays, and the
 /// other prefix changes its MAC.
 #[tokio::test(start_paused = true)]

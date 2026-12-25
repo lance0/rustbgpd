@@ -78,7 +78,7 @@ impl ReceiptScope {
                     && !live.routes.contains_key(&(self.owner, prefix))
             }
             ReceiptKey::Neighbor(slot) => {
-                live.foreign_neighbors.contains(&slot) && !live.neighbors.contains_key(&slot)
+                live.foreign_neighbors.contains_key(&slot) && !live.neighbors.contains_key(&slot)
             }
             ReceiptKey::Fdb(slot) => {
                 live.foreign_fdb.contains(&slot) && !live.l3vxlan_fdb.contains_key(&slot)
@@ -267,6 +267,18 @@ pub(super) fn resolves_standing_route(
     else {
         return false;
     };
+    // A neighbor leaves a MAC before the FDB row of that MAC is written. A
+    // foreign FDB row blocks that write.
+    if let L3RowKey::Neighbor(key) = row
+        && let Some(neighbor) = owned.kernel_neighbors.get(&key)
+        && !owned.foreign_fdb.contains(&(key.0, neighbor.value))
+        && ops.iter().any(|op| {
+            matches!(op, DataplaneOp::AddL3VxlanFdb { l3vxlan_ifindex, router_mac, .. }
+                if (*l3vxlan_ifindex, *router_mac) == (key.0, neighbor.value))
+        })
+    {
+        return false;
+    }
     live.has_resolution(row)
         && held
             .get_or_insert_with(|| resolution_of_standing_routes(ops, owned))
@@ -446,6 +458,7 @@ impl ActorState {
             .map(|vrf| vrf.id)
             .collect();
         let owned = &mut self.l3_owned;
+        owned.foreign_fdb.clone_from(&live.foreign_fdb);
         let routes = owned.installs.iter();
         let routes = routes.map(|(&key, install)| (install.vrf_id, L3RowKey::Route(key)));
         let neighbors = owned.kernel_neighbors.iter();
