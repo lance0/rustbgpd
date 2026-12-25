@@ -376,8 +376,11 @@ does not count.
 
 iBGP peers (`remote_asn == global.asn`) are exempt because `LOCAL_PREF` is
 preserved within an AS; re-applying the demotion per iBGP hop would clobber
-values set legitimately at the upstream EBGP edge. Confederation gating is
-tracked in [`docs/project/roadmap.md`](../project/roadmap.md) as a follow-up.
+values set legitimately at the upstream EBGP edge. A client of an accept-any
+[dynamic range](#dynamic_neighbors) (`remote_asn = 0`) counts as EBGP for its
+whole session, even when its OPEN shows the local ASN. Set `remote_asn` to the
+local ASN on the range to exempt its clients. Confederation gating is tracked in
+[`docs/project/roadmap.md`](../project/roadmap.md) as a follow-up.
 
 Off by default — the operator opt-in is deliberate, RFC 8326 §4 says receivers
 SHOULD apply this, not MUST.
@@ -443,6 +446,12 @@ bypass the implicit tail rule, and the added `NO_ADVERTISE` cannot be removed
 at export. Deliberately propagating a blackhole request to selected peers
 requires leaving `honor_blackhole` off (its default) and scoping the
 community in operator policy instead.
+
+As for `honor_graceful_shutdown`, a client of an accept-any
+[dynamic range](#dynamic_neighbors) counts as EBGP here even when it is in the
+local AS. A `BLACKHOLE` route from such a client gets `NO_ADVERTISE`, but is
+not installed as a discard route (`not_ebgp`): that step follows the AS in the
+client's OPEN.
 
 By default this does **not** install a kernel discard/null route. To turn
 local RTBH enforcement on, set both:
@@ -621,8 +630,9 @@ does not satisfy the requirement.
 Because rustbgpd's policy model is neighbor-wide, one directional verdict covers
 every configured and negotiated family on that peer. iBGP sessions are not
 affected. A `[[dynamic_neighbors]]` range with `remote_asn = 0` uses a
-wildcard, not AS 0. For RFC 8212, rustbgpd treats every accepted child as
-external for the whole session, even if the OPEN reveals the local ASN.
+wildcard, not AS 0. For RFC 8212, and for the `honor_graceful_shutdown` and
+`honor_blackhole` rules, rustbgpd treats every accepted child as external for
+the whole session, even if the OPEN reveals the local ASN.
 Groups with eBGP-only settings refuse that OPEN. Set `remote_asn` to the
 local ASN on a range without those settings if you need iBGP treatment.
 
