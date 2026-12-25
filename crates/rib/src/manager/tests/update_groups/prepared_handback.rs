@@ -27,9 +27,8 @@ fn deny_block_statement(block: u32) -> PolicyStatement {
 }
 
 /// Ten-term export filter (1 `/13` block deny covering 2,048 `/24`s + 8 exact
-/// prefix tag permits + 1 default tagged permit): exceeds both the clean
-/// transition's 1,024 changed-denial cap and `bounded_reload_policy`'s 2-term
-/// cap, so rebuilding in authoritative fallback would be synchronous.
+/// prefix tag permits + 1 default tagged permit): exceeds the clean
+/// transition's 1,024 changed-denial cap.
 fn ten_term_filter(denied_block: u32, default_tag: u32) -> PolicyChain {
     let mut entries = Vec::with_capacity(10);
     entries.push(deny_block_statement(denied_block));
@@ -1103,11 +1102,11 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
     }
 }
 
-/// Two-term filter eligible for `bounded_reload_policy` (1 `/13` block deny
-/// covering 2,048 `/24`s + 1 default permit with 1 standard community): exceeds
-/// the clean transition's 1,024 changed-denial cap, and above
-/// `INITIAL_DUMP_DEFER_MIN_ROUTES` (10,000), authoritative fallback without
-/// handover uses the paced builder and retires the old source table in pages.
+/// Two-term filter (1 `/13` block deny covering 2,048 `/24`s + 1 default
+/// permit with 1 standard community): exceeds the clean transition's 1,024
+/// changed-denial cap, and above `INITIAL_DUMP_DEFER_MIN_ROUTES` (10,000),
+/// authoritative fallback without handover uses the paced builder and retires
+/// the old source table in pages.
 fn two_term_filter(denied_block: u32, tag: u32) -> PolicyChain {
     let mut permit = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
     permit.prefix = None;
@@ -1120,12 +1119,12 @@ fn two_term_filter(denied_block: u32, tag: u32) -> PolicyChain {
 }
 
 /// 6a. At 12,288 routes (>= `INITIAL_DUMP_DEFER_MIN_ROUTES`) and 8 clients,
-/// both 2-term (`bounded_reload_policy == true`) and 10-term policies with
-/// prepared-table handover build the destination once, retire the emptied
-/// source table in pages (never synchronously in the commit turn), and keep
-/// peak single-turn checkpoints at or below the non-handover value. Both arms
-/// sort the same denials, but each set iterates in its own random order, so the
-/// sort's comparison count is left out of the peak.
+/// both 2-term and 10-term policies with prepared-table handover build the
+/// destination once, retire the emptied source table in pages (never
+/// synchronously in the commit turn), and keep peak single-turn checkpoints
+/// at or below the non-handover value. Both arms sort the same denials, but
+/// each set iterates in its own random order, so the sort's comparison count
+/// is left out of the peak.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,

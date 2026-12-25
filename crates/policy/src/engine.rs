@@ -2226,6 +2226,20 @@ impl PolicyChain {
         true
     }
 
+    /// Fold this chain's staged counts into `target` and adopt `target` as
+    /// this chain's counter instance, preserving counter identity across
+    /// dataset rebinds and rollbacks when a paged build commits.
+    pub fn merge_counters_into(&mut self, target: Arc<PolicyHitCounters>) -> bool {
+        if let Some(staged) = self.hits.get()
+            && !Arc::ptr_eq(staged, &target)
+            && !staged.merge_into(&target)
+        {
+            return false;
+        }
+        self.hits = OnceLock::from(target);
+        true
+    }
+
     /// The hit counters if this instance already created them, without
     /// compiling or creating anything. Read paths use this so a statistics
     /// read never compiles a chain; installers create the counters with
