@@ -79,9 +79,9 @@ fn proofless_inventory_follows_the_limited_family_not_the_group_or_writer() {
             assert_eq!(wire.len(), 2);
             assert_eq!(wire, advertised(&mut m, peer));
         } else {
-            // Only the IPv4 raise/removal queued a family recovery.
-            assert!(m.drain_outbound_limit_recovery());
-            // A replay doesn't cover the baseline a regroup left for resync.
+            // Only the IPv4 raise/removal queued a family recovery. It waits
+            // for the baseline that a regroup left for the resync.
+            assert_eq!(m.drain_outbound_limit_recovery(), !regroup);
             assert_eq!(rebuilding(&m, peer, Afi::Ipv4), regroup);
             assert!(rebuilding(&m, peer, Afi::Ipv6));
             receive(&mut rx, &mut wire);
@@ -512,60 +512,134 @@ fn a_fleet_removal_leaves_no_whole_table_sets() {
 }
 
 /// A selection hold parks the resync that owes a withdrawal, and with it the
-/// recovery of the removed limit. The release ends both.
+/// recovery of the removed or raised limit. The release ends both.
 #[test]
 fn a_recovery_behind_an_owed_withdrawal_ends_with_the_selection_hold() {
     use super::super::selection_deferral_dirty_rtbh::{
         WAITER, connect, manager_with_dormant_waiter,
     };
-    let ip = Ipv4Addr::new(192, 0, 2, 81);
-    let obs = Ipv4Addr::new(192, 0, 2, 82);
-    let peer = peer_v4(obs);
-    let mut m = manager_with_dormant_waiter();
-    let _source = connect(&mut m, ip, 64, false, false);
-    let received =
-        |routes| super::super::lifecycle::test_session_routes_received(peer_v4(ip), 81, routes);
-    let mut rx = connect(&mut m, obs, 8, false, false);
-    install(&mut m, 1, limit_config(&[(peer, Some(1), None)], &[]));
-    for n in [1, 2] {
-        m.handle_update(received(source_routes(ip, &[n])));
+    // A raise waits only if the client's first limit found no record of it.
+    for raise in [false, true] {
+        let ip = Ipv4Addr::new(192, 0, 2, 81);
+        let obs = Ipv4Addr::new(192, 0, 2, 82);
+        let peer = peer_v4(obs);
+        let limit = |limit| limit_config(&[(peer, Some(limit), None)], &[]);
+        let mut m = manager_with_dormant_waiter();
+        let _source = connect(&mut m, ip, 64, false, false);
+        let received =
+            |routes| super::super::lifecycle::test_session_routes_received(peer_v4(ip), 81, routes);
+        let mut rx = connect(&mut m, obs, 8, false, false);
+        if !raise {
+            install(&mut m, 1, limit(1));
+        }
+        for n in [1, 2] {
+            m.handle_update(received(source_routes(ip, &[n])));
+            drain_route_chunks(&mut m);
+        }
+        let mut wire = Received::new();
+        receive(&mut rx, &mut wire);
+        assert_eq!(wire.len(), if raise { 2 } else { 1 });
+        m.pending_group_admitted.set_test_peer_limit(0);
+        let full = fill_writer(&m, peer);
+        let mut gone = received(vec![]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone {
+            withdrawn.extend(wire.keys().take(1).copied());
+        }
+        m.handle_update(gone);
         drain_route_chunks(&mut m);
+        assert!(m.dirty_peers.contains(&peer));
+        if raise {
+            install(&mut m, 1, limit(1));
+            assert!(rebuilding(&m, peer, Afi::Ipv4));
+            // A second raise joins the recovery of the first.
+            install(&mut m, 2, limit(2));
+            install(&mut m, 3, limit(3));
+        } else {
+            install(&mut m, 2, limit_config(&[], &[]));
+        }
+        let _waiter = connect(&mut m, WAITER, 64, true, false);
+        drop(full);
+        for _ in 0..8 {
+            m.resync_dirty_peers_bounded();
+            receive(&mut rx, &mut wire);
+            assert!(raise || ipv4_row(&m, peer).usage >= wire.len() as u64);
+        }
+        assert!(m.peer_has_outbound_limit_recovery(peer), "raise {raise}");
+        m.handle_update(RibUpdate::EndOfRib {
+            peer: peer_v4(WAITER),
+            session_id: 83,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        drain_unicast_release(&mut m);
+        for _ in 0..8 {
+            m.resync_dirty_peers_bounded();
+            receive(&mut rx, &mut wire);
+        }
+        assert!(!m.peer_has_outbound_limit_recovery(peer) && !m.dirty_peers.contains(&peer));
+        assert_eq!(m.outbound_prefix_limits.contains_key(&peer), raise);
+        assert!(!rebuilding(&m, peer, Afi::Ipv4));
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire, advertised(&mut m, peer));
+        assert_eq!(ipv4_row(&m, peer).usage, 1);
     }
-    let mut wire = Received::new();
-    receive(&mut rx, &mut wire);
-    assert_eq!(wire.len(), 1);
-    m.pending_group_admitted.set_test_peer_limit(0);
-    let full = fill_writer(&m, peer);
-    let mut gone = received(vec![]);
-    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone {
-        withdrawn.extend(wire.keys().copied());
-    }
-    m.handle_update(gone);
-    drain_route_chunks(&mut m);
-    assert!(m.dirty_peers.contains(&peer));
-    install(&mut m, 2, limit_config(&[], &[]));
-    let _waiter = connect(&mut m, WAITER, 64, true, false);
-    drop(full);
-    for _ in 0..8 {
-        m.resync_dirty_peers_bounded();
+}
+
+/// A client behind its writer still holds a prefix whose withdrawal its resync
+/// owes. Raising the maximum also schedules a replay, which must not fill the
+/// maximum with other prefixes while the client keeps that one. The resync
+/// sends all that the raise allows, so the client gets each prefix once.
+#[test]
+fn a_raised_limit_waits_for_the_withdrawals_a_resync_owes() {
+    for private in [false, true] {
+        let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+        let ip = Ipv4Addr::new(192, 0, 2, 113);
+        let source = peer_v4(ip);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut rx = register_peer(&mut m, peer);
+        let mut wire = Received::new();
+        let send = |m: &mut RibManager, rows: std::ops::Range<u32>| {
+            let rows = rows.map(|n| make_route_with_lp(prefix(n), ip, 100));
+            announce(m, source, rows.collect());
+        };
+        send(&mut m, 0..2);
         receive(&mut rx, &mut wire);
-        assert!(ipv4_row(&m, peer).usage >= wire.len() as u64);
+        assert_eq!(wire.len(), 2);
+        m.pending_group_admitted.set_test_peer_limit(0);
+        let full = fill_writer(&m, peer);
+        withdraw(&mut m, source, vec![(Prefix::V4(prefix(0)), 0)]);
+        send(&mut m, 2..3);
+        if private {
+            m.handle_update(RibUpdate::PeerSlowState {
+                peer,
+                session_id: 0,
+                slow: true,
+            });
+        }
+        assert_eq!(m.grouped_member_of(peer).is_none(), private);
+        install(&mut m, 1, limit_config(&[(peer, Some(2), None)], &[]));
+        assert!(rebuilding(&m, peer, Afi::Ipv4));
+        send(&mut m, 3..5);
+        install(&mut m, 2, limit_config(&[(peer, Some(3), None)], &[]));
+        assert!(m.peer_has_outbound_limit_recovery(peer));
+        drop(full);
+        let mut announced = 0;
+        while m.resync_tick_pending() {
+            m.resync_dirty_peers_bounded();
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                for key in update.unicast_withdrawals() {
+                    wire.remove(key);
+                }
+                announced += update.announce.len();
+                let rows = update.announce.iter();
+                wire.extend(rows.map(|row| ((row.prefix, row.path_id), row.local_pref())));
+                assert!(wire.len() <= 3, "private {private}: {wire:?}");
+            }
+        }
+        assert_eq!((wire.len(), announced), (3, 3), "private {private}");
+        assert_eq!(wire, advertised(&mut m, peer));
+        assert_eq!(ipv4_row(&m, peer).usage, 3);
+        assert!(!m.peer_has_outbound_limit_recovery(peer));
     }
-    assert!(m.peer_has_outbound_limit_recovery(peer));
-    m.handle_update(RibUpdate::EndOfRib {
-        peer: peer_v4(WAITER),
-        session_id: 83,
-        afi: Afi::Ipv4,
-        safi: Safi::Unicast,
-    });
-    drain_unicast_release(&mut m);
-    for _ in 0..8 {
-        m.resync_dirty_peers_bounded();
-        receive(&mut rx, &mut wire);
-    }
-    assert!(!m.peer_has_outbound_limit_recovery(peer) && !m.dirty_peers.contains(&peer));
-    assert!(!m.outbound_prefix_limits.contains_key(&peer));
-    assert_eq!(wire.len(), 1);
-    assert_eq!(wire, advertised(&mut m, peer));
-    assert_eq!(ipv4_row(&m, peer).usage, 1);
 }

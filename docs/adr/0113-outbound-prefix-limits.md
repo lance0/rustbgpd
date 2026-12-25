@@ -541,3 +541,12 @@ had that prefix, so the old route cannot survive the rejected update.
 
 Selection deferral still freezes an old route. During a hold, such a
 withdrawal waits for the release.
+
+### 2026-12-24 amendment — a raise without a record of sent routes
+
+A first maximum installed without that record starts with an empty admitted set,
+which does not count a prefix that the client holds and is about to lose. The
+recovery of a later raise therefore waits for the resync that owes such a
+withdrawal. Ahead of it, the recovery would fill the new maximum and leave the
+client above it. A complete resync also ends the recovery of a raise when it
+withheld nothing or filled the new maximum.

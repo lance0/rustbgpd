@@ -21,6 +21,8 @@ control() {
 control drop-count Exact
 control drop-count Checked
 control early-resend Exact
+control early-raise NoGrowth
+control early-end Settled TRUE
 control seed Exact
 control seed Checked
 control group-count Checked

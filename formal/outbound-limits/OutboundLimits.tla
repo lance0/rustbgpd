@@ -3,7 +3,7 @@
 \* prefixes without attributes: which prefixes the client holds, not which path.
 EXTENDS Naturals, FiniteSets, TLC
 CONSTANTS Keys, Limits, Paged, Omit
-VARIABLES table, c, limit, counted, edit
+VARIABLES table, c, limit, counted, grew, edit
 
 None == 0       \* no limit
 Max == 9        \* a removed limit whose resend is owed (NonZeroU32::MAX)
@@ -68,8 +68,12 @@ Synced(p) ==
                        !.tomb = {}, !.extra = {}, !.paging = FALSE, !.todo = {},
                        !.set = IF Grouped(p) THEN @ ELSE {}])
 \* settle_limit_inventory, at the end of either resync: it sent everything that
-\* a removed limit withheld, so it ends the resend.
-Settle(p) == IF p.cap = Max THEN Release(p) ELSE [p EXCEPT !.rebuilding = FALSE]
+\* a raised or removed limit withheld, so it ends the resend. A limit that still
+\* withholds a prefix and has room keeps it (settle_limit_recovery).
+Settle(p) == IF p.cap = Max THEN Release(p)
+             ELSE [p EXCEPT !.rebuilding = FALSE,
+                            !.due = /\ @ /\ p.blocking /\ Omit # "early-end"
+                                    /\ Cardinality(Admitted(p)) < p.cap]
 
 \* The sender can miss a withdrawal only while the client is behind.
 Losses(p, t) == IF p.proof.known THEN p.proof.keys \ t
@@ -79,14 +83,17 @@ Owes(p) == p.dirty /\ ~p.proof.known /\ (p.tomb # {} \/ p.extra # {})
 
 \* Every step records whether the daemon still knows what the client holds.
 \* Once it had the client's own count, it may drop that count only when the
-\* client is level with the table; `counted` remembers that it had one.
+\* client is level with the table; `counted` remembers that it had one. `grew`:
+\* a message added a prefix and left the client above its limit.
 Step(p, t) ==
     /\ c' = p /\ table' = t
+    /\ grew' = (~(p.wire \subseteq c.wire) /\ limit # None /\ Cardinality(p.wire) > limit)
     /\ counted' = IF p.cap # None /\ ~p.rebuilding THEN TRUE
                   ELSE IF p.rebuilding \/ p.wire = t THEN FALSE ELSE counted
 Put(p) == Step(p, table) /\ UNCHANGED <<limit, edit>>
 
-Init == /\ table \in SUBSET Keys /\ limit = None /\ counted = FALSE /\ edit = "ok"
+Init == /\ table \in SUBSET Keys /\ limit = None /\ edit = "ok"
+        /\ counted = FALSE /\ grew = FALSE
         /\ c = [Client EXCEPT !.wire = table]
 
 \* distribute_changes. A clean client whose writer is full captures what it
@@ -131,12 +138,14 @@ Page ==
                  Put([p EXCEPT !.todo = @ \ {k}, !.proof.keys = @ \ {k}])
 EndPages ==
     /\ c.paging /\ ~c.full /\ c.todo = {}
-    /\ Put(Synced(Settle(c)))
+    /\ Put(Settle(Synced(c)))
 
 \* drain_outbound_limit_recovery, send_route_refresh_response_with_readiness:
 \* resend the family. For a removed limit it waits for a resync, which sends the
-\* family and any owed withdrawals itself (outbound_limit_recovery_ready).
-Waits(p) == p.paging \/ (p.dirty /\ p.proof.known /\ p.fallback)
+\* family and any owed withdrawals itself. For a raised one it waits for owed
+\* withdrawals that the client's set does not count
+\* (outbound_limit_recovery_ready).
+Waits(p) == p.paging \/ (Owes(p) /\ p.rebuilding /\ Omit # "early-raise") \/ (p.dirty /\ p.proof.known /\ p.fallback)
             \/ (p.cap = Max /\ p.dirty /\ Omit # "early-resend")
 Recover ==
     /\ c.due /\ ~Waits(c)
@@ -194,7 +203,7 @@ Edit ==
             refuse == tightens /\ Usage(c) > n /\ Omit # "no-check"
         IN IF refuse
            THEN /\ Known(c) /\ held <= n /\ edit' = "refused a limit that fits"
-                /\ UNCHANGED <<table, c, limit, counted>>
+                /\ UNCHANGED <<table, c, limit, counted, grew>>
            ELSE /\ Step(Install(c, n), table) /\ limit' = n
                 /\ edit' = IF ~tightens \/ held <= n THEN "ok"
                            ELSE IF Known(c) THEN "accepted a known excess"
@@ -228,6 +237,9 @@ NothingLost == c.wire \ table \subseteq
      ELSE IF c.dirty THEN c.tomb \cup c.extra \cup c.own ELSE {})
 \* Above the limit only when no record existed at the edit, until the resync.
 Within == limit # None /\ Cardinality(c.wire) > limit => c.rebuilding /\ c.dirty
+\* A client above its limit gets no further prefix. A refused record that an
+\* edit found is no exception: the resync first withdraws what it owes.
+NoGrowth == ~grew
 \* What the daemon shows is what the client was sent. It says so when it does
 \* not know (`rebuilding`), and an unlimited client that is behind shows its
 \* group's table.

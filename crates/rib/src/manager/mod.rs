@@ -219,6 +219,7 @@ pub use conditional_advertisement::{
     ConditionalAdvertisementCapture, ConditionalAdvertisementSet, ConditionalAdvertisementStatus,
 };
 pub use eor_grace::{EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete};
+pub use eor_sources::EOR_SOURCE_RETURN_LIMIT;
 use helpers::{DIRTY_RESYNC_INTERVAL, LlgrPeerConfig, gauge_val, prefix_family};
 pub use selection_deferral::{SelectionDeferralConfig, SelectionDeferralWaiterConfig};
 

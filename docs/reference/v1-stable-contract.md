@@ -196,14 +196,15 @@ withhold or delay an export. See the API contracts for
 `NeighborState.selection_deferral` shows per-family startup state. Ordinary
 competition resumes when selection becomes available, including when
 collision failback stages selection while completion markers remain held.
-The marker-bounded window lasts at most the maximum effective
-`gr_restart_time`, counted from shutdown (120 seconds by default). An eligible
+The [restart window](configuration.md#planned-restart-window) lasts at most the
+maximum effective `gr_restart_time` (120 seconds by default), or 30 seconds if
+that is shorter and `llgr_stale_time` is set. An eligible
 re-established peer missing End-of-RIB still holds selection until that
 completion or the bound. End-of-RIB follows release selection and all existing
 completion gates; toward Graceful Restart helpers it also
 [waits](configuration.md#planned-restart-wait-for-returning-neighbors) for the
 configured Graceful Restart neighbors: up to 30 seconds from start for one that
-has not returned, and up to the end of the marker-bounded window for one that
+has not returned, and up to the end of the restart window for one that
 returned but has not sent End-of-RIB. `MarkReplayComplete` releases only the
 separate
 [End-of-RIB grace window](configuration.md#planned-restart-end-of-rib-grace-window);

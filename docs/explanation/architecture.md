@@ -291,7 +291,8 @@ The ordering is a contract, asserted by
 1. `main.rs` loads and validates the TOML config, initializes logging and
    metrics, and checks the GR restart marker
    (`runtime_state_dir/gr-restart.toml`). If the marker is present and not
-   expired, static peers advertise `R=1` in OPEN.
+   expired, static peers advertise `R=1` in OPEN during the
+   [restart window](../reference/configuration.md#planned-restart-window).
 2. It resolves the complete static-peer and policy/EVPN startup state, then
    binds the BGP listener socket(s) and optional metrics/readiness socket. This
    reserves every configured address and fails fast, but neither accept loop is

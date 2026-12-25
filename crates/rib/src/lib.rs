@@ -89,8 +89,8 @@ pub use manager::{
     bench_recovery_capture_scan,
 };
 pub use manager::{
-    EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete, SelectionDeferralConfig,
-    SelectionDeferralWaiterConfig,
+    EOR_SOURCE_RETURN_LIMIT, EorGraceConfig, EorGracePeerConfig, EorGraceTarget, ReplayComplete,
+    SelectionDeferralConfig, SelectionDeferralWaiterConfig,
 };
 #[cfg(feature = "bench-internals")]
 pub use manager::{SourceDepartureProbe, SourceDepartureSnapshot};
@@ -131,7 +131,7 @@ pub use update::{
     OutboundPrefixLimitViolation, OutboundResyncState, OutboundRouteUpdate, PacedApplyOutcome,
     PacedMemberCost, PageSource, PeerExportPolicyReplacement, PeerExportPolicyRestoreReceipt,
     PeerOutboundState, PeerRetention, PlannedGroupability, ReceivedFlowSpecRoute, RetainedEnd,
-    RibCommandError, RibReadinessError, RibReadinessQuery, RibRowFilter, RibRowsPage,
+    RetainedRows, RibCommandError, RibReadinessError, RibReadinessQuery, RibRowFilter, RibRowsPage,
     RibSummaryQuery, RibUpdate, RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter,
     RouteQueryKey, RouteQueryPlanKind, RouteQueryScope, RouteSourceIdentity, RpkiValidationCounts,
     RtcRouteQueryKey, RuleExclusion, SelectionDeferralPeerFamilyState, SharedGroupEncode,
