@@ -434,19 +434,28 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
-- **A joining client can wait long for End-of-RIB while many routes keep
-  changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
-  until the changes slowed down: with 100 clients that joined together, none
-  got it within 60 s at 30,000 changes per second. Now End-of-RIB does not wait
-  for changes that come after the table, and a client held back gets extra
-  turns. On a busy machine, tests with those 100 clients then took a few
-  seconds or, in about half of the runs, much longer: in the worst one, 23
-  clients had it after 90 s. This happens when clients fall so far behind that
-  they no longer share the work, and more often with changes in random order. A
-  client whose connection takes changes more slowly than they arrive also gets
-  End-of-RIB now, but until the changes slow down it stays one of at most 64
-  clients that get their first table in pages. A client that waits for
-  End-of-RIB, for example after its own restart, waits for its timer instead.
+- **Many clients that join together can wait long for their first table while
+  many routes keep changing.** The RIB then sends the changes and the tables in
+  turns, and clients that fall too far behind the others no longer share the
+  work. The last routes of the table are late then, not only End-of-RIB. With
+  100,000 routes and 100 clients on a busy machine, all clients had the full
+  table after 2 to 3 s at up to 10,000 changes per second. At 20,000 to 30,000,
+  the last one had it after 40 to 55 s. In other tests at 30,000, where the
+  same 4,096 routes kept changing, some runs took a few seconds, and in the
+  worst one only 23 clients had End-of-RIB after 90 s. Some clients can wait
+  until the changes slow down. It ends then at the latest, and the tables are
+  right, so do not restart the daemon.
+  `bgp_rib_paced_fallback_total{job="initial_replay"}` rises with the causes
+  `cohort_lag`, `scan_repair_limit` and `lag`. If you can, connect fewer
+  clients at a time: at 30,000 changes per second, 32 clients took up to 16 s,
+  and 8 clients less than 1 s. In v0.90.0, none of the 100 clients got
+  End-of-RIB within 60 s at that rate, because it waited until the changes
+  slowed down.
+
+  A client whose connection takes changes more slowly than they arrive now gets
+  End-of-RIB too once it has the table. Until the changes slow down, it stays
+  one of at most 64 clients that get their first table in pages. A client that
+  waits for End-of-RIB, for example after its own restart, uses its own timer.
 
 ## Resolved
 

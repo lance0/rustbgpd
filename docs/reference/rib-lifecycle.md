@@ -551,9 +551,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       while the changes go on. A client that falls 64 pages behind the others
       leaves their scan and works out its pages alone. With 100 clients at
       30,000 changes/s on a busy machine, runs without that took a few
-      seconds; in others, up to 77 clients had no End-of-RIB after 90 s. Every
-      catch-up turn delays the other peers' updates by that much. The first
-      build for another group takes its turns between those of the clients.
+      seconds. In others the last client had its full table after 40 to 55 s,
+      or up to 77 clients had no End-of-RIB after 90 s. Every catch-up turn
+      delays the other peers' updates by that much. The first build for
+      another group takes its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
       still force the RIB to rank a prefix again for the client. After
       discovery, a first member with no competing claim on the build slot
