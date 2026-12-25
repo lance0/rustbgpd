@@ -282,6 +282,46 @@ async fn a_route_with_a_new_mac_does_not_hold_back_the_old_one() {
     }
 }
 
+/// The old VTEP announces another prefix with its new MAC. That does not end the
+/// need of the left-over route for the old one.
+#[tokio::test(start_paused = true)]
+async fn another_prefix_of_the_old_vtep_does_not_release_the_mac() {
+    let mut h = restart(start(&before()).await);
+    take_neighbor(&h);
+    let mut want = after(false);
+    want.insert((0, 2), hop(0, NEW));
+    let since = tokio::time::Instant::now();
+    change(&mut h, &want).await;
+    while !has_route(&h, 1) {
+        assert!(since.elapsed() < Duration::from_secs(150 + 65));
+        assert!([None, Some(vtep(0))].contains(&sent_to(&h, 0)));
+        h.report_rx.recv().await.unwrap();
+    }
+    assert!(since.elapsed() > Duration::from_secs(150));
+    assert_eq!((has_route(&h, 0), sent_to(&h, 1)), (false, Some(vtep(1))));
+    h.shutdown().await;
+}
+
+/// The other program writes the MAC of another VTEP into the neighbor. The route
+/// over it is as announced, so nothing would ever end a wait for it.
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_route_over_a_foreign_neighbor_does_not_hold_back_the_mac() {
+    let unchanged = ((0, 0), hop(0, NEW));
+    let old = Want::from([unchanged, ((0, 2), hop(2, MOVED))]);
+    for restarted in [false, true] {
+        let mut h = start(&old).await;
+        if restarted {
+            h = restart(h);
+        }
+        take_neighbor(&h);
+        let want = Want::from([unchanged, ((0, 1), hop(1, MOVED))]);
+        change(&mut h, &want).await;
+        next_periodic_report(&mut h).await;
+        assert_eq!(sent_to(&h, 1), Some(vtep(1)), "{restarted}");
+        h.shutdown().await;
+    }
+}
+
 /// The prefix of the left-over route is at a third VTEP now, whose neighbor is
 /// foreign too. So the route cannot change, and the cleanup keeps it because the
 /// prefix is wanted. The takeover time still ends the wait.
