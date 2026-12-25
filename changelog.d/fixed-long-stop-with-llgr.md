@@ -10,6 +10,3 @@
   `gr_restart_time`; a neighbor with `llgr_stale_time` set counts with at least
   30 seconds. See
   [Planned-restart window](../docs/reference/configuration.md#planned-restart-window).
-  During an upgrade from v0.90.0, a stop that lasts longer than
-  `gr_restart_time` still starts cold, because v0.90.0 does not record the
-  longer time.
