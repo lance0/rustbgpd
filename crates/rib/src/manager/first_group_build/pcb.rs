@@ -130,7 +130,7 @@ impl FirstGroupPcb {
                     if took_page {
                         return true;
                     }
-                    self.page = manager.take_first_group_page().keys.into();
+                    self.page = manager.take_first_group_page(false).keys.into();
                     took_page = true;
                 }
                 let Some(&prefix) = self.page.front() else {

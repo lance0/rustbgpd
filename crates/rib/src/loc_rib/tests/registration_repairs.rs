@@ -1071,3 +1071,52 @@ fn random_changes_between_private_pages_reach_the_client() {
     eprintln!("[buckets, list] behind the table: {ends:?}");
     assert!(ends.iter().all(|&n| n > 20), "{ends:?}");
 }
+
+#[test]
+fn candidate_bounded_scan_counts_actual_rewound_discovery_pages() {
+    const INITIAL: u32 = 300;
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+    let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(64));
+
+    // Seed a single-shard table (below the 2,048-entry shard split threshold).
+    let mut loc = LocRib::with_capacity(INITIAL as usize);
+    for i in 0..INITIAL {
+        let route = registration_route(i);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+    }
+    loc.start_registration_scan();
+
+    // Each prefix reports 16 candidates, so each discovery page takes 4 prefixes
+    // (64 candidates) and visits far fewer than 1,024 buckets.
+    let mut total_buckets = 0usize;
+    let mut pages_taken = 0usize;
+    while pages_taken < 5 {
+        let page = loc.take_registration_page_bounded(|_| 16);
+        assert_eq!(page.keys.len(), 4);
+        total_buckets += page.bucket_visits;
+        pages_taken += 1;
+    }
+    assert!(
+        total_buckets < REGISTRATION_PAGE_SIZE,
+        "all 5 candidate-bounded pages must stay inside one bucket-page ({total_buckets})"
+    );
+    assert_eq!(loc.registration_scan_rewinds(), 0);
+
+    // Grow shard 0 until a rehash rewinds the cursor.
+    let mut next_id = INITIAL;
+    while loc.registration_scan_rewinds() == 0 {
+        let route = registration_route(next_id);
+        assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        next_id += 1;
+        assert!(next_id < 4_096, "expected shard 0 to rehash and rewind");
+    }
+    assert_eq!(loc.registration_scan_rewinds(), 1);
+    // Bucket math alone (`total_buckets.div_ceil(1024)`) would report 1 page;
+    // the scan must account for all 5 discarded candidate-bounded pages.
+    assert_eq!(loc.registration_rewound_pages(), pages_taken);
+}

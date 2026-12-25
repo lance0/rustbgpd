@@ -889,6 +889,11 @@ pub struct AdjRibIn {
     /// Set once a `FlowSpec` route with a non-zero Add-Path ID is stored.
     /// While clear, every stored `FlowSpec` key has path ID 0.
     flowspec_add_path_seen: bool,
+    /// Set once any unicast prefix stores more than one Add-Path path.
+    /// Monotonic (`false` -> `true`) until [`Self::clear`], so a peer that
+    /// once held two paths for a prefix keeps taking the per-peer lookup path
+    /// afterward.
+    unicast_multi_path_seen: bool,
     /// EVPN routes keyed by RFC 7432 route identity.
     evpn_routes: EvpnSlab,
     /// BGP-LS routes keyed by opaque RFC 9552 route identity.
@@ -1056,6 +1061,7 @@ impl AdjRibIn {
             flowspec_counts: [[0; 2]; 2],
             flowspec_llgr_stale_local_tags: ShardedMap::default(),
             flowspec_add_path_seen: false,
+            unicast_multi_path_seen: false,
             evpn_routes: EvpnSlab::default(),
             bgpls_routes: StaleTracked::default(),
             vpn_routes: PathSlab::default(),
@@ -1221,6 +1227,7 @@ impl AdjRibIn {
             }
             let handle = self.routes.insert(route);
             ids.insert(path_id, handle);
+            self.unicast_multi_path_seen |= ids.len() > 1;
             false
         }
     }
@@ -1293,6 +1300,7 @@ impl AdjRibIn {
         self.inherited = None;
         self.unicast_stale = StaleCounters::default();
         self.prefix_index.clear();
+        self.unicast_multi_path_seen = false;
         self.rpki_counts_v4 = RpkiValidationCounts::default();
         self.rpki_counts_v6 = RpkiValidationCounts::default();
         self.clear_flowspec();
@@ -1724,6 +1732,10 @@ impl AdjRibIn {
     /// Number of stored paths for one exact prefix.
     pub(crate) fn prefix_path_count(&self, prefix: &Prefix) -> usize {
         self.prefix_index.get(prefix).map_or(0, PathIndex::len)
+    }
+
+    pub(crate) fn unicast_multi_path_seen(&self) -> bool {
+        self.unicast_multi_path_seen
     }
 
     /// Iterate all paths of one exact prefix through its existing index.

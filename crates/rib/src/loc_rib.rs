@@ -29,6 +29,9 @@ const ORDERED_JOURNAL_MIN_CAP: usize = 64;
 
 /// One registration turn discovers buckets or services previously changed keys.
 pub(crate) const REGISTRATION_PAGE_SIZE: usize = 1024;
+/// Candidate paths one paged scan or departure input turn may gather before
+/// ending at the next prefix boundary.
+pub(crate) const PAGE_CANDIDATE_BUDGET: usize = 16_384;
 pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
 /// The rows that one turn of a paged table scan reads.
@@ -42,11 +45,25 @@ pub(crate) fn registration_page_rows() -> usize {
     TEST_PAGE_ROWS.get()
 }
 
+/// Candidate paths one turn of a candidate-bounded paged walk may gather.
+#[cfg(not(test))]
+pub(crate) const fn page_candidate_budget() -> usize {
+    PAGE_CANDIDATE_BUDGET
+}
+
+#[cfg(test)]
+pub(crate) fn page_candidate_budget() -> usize {
+    TEST_PAGE_CANDIDATES.get()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Lets a test with a small table send it in many pages.
     pub(crate) static TEST_PAGE_ROWS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(REGISTRATION_PAGE_SIZE) };
+    /// Lets a test exercise the candidate-per-page cap on smaller tables.
+    pub(crate) static TEST_PAGE_CANDIDATES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(PAGE_CANDIDATE_BUDGET) };
     /// Physical (bucket probes, repair pops), independently of the page's reported budget.
     pub(crate) static REGISTRATION_VISITS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
@@ -138,6 +155,7 @@ impl ScanBoundary {
 
 /// Everything that a page of discovery moves in a scan.
 pub(crate) type ScanPlace = (Option<ScanBoundary>, usize, Option<usize>);
+type CandidateLimit<'a> = (usize, &'a mut dyn FnMut(&Prefix) -> usize);
 
 /// Changes behind the cursor include replacements and withdrawals, so callers
 /// stage each key against the live Loc-RIB even when it now has no winner.
@@ -160,6 +178,7 @@ pub(crate) struct RegistrationScan {
     // the keys behind it.
     cut: Option<Prefix>,
     rewinds: u16,
+    discovery_pages: usize,
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
     repair_due: bool,
@@ -209,10 +228,12 @@ impl RegistrationScan {
             && routes.insert_may_move_buckets(&prefix, self.shard)
         {
             // A split of the original single table rewinds its only cursor, shard 0.
-            self.rewound_pages = self
-                .rewound_pages
-                .saturating_add(self.bucket.div_ceil(registration_page_rows()));
+            let pages = self
+                .discovery_pages
+                .max(self.bucket.div_ceil(registration_page_rows()));
+            self.rewound_pages = self.rewound_pages.saturating_add(pages);
             self.bucket = 0;
+            self.discovery_pages = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
     }
@@ -783,13 +804,27 @@ impl LocRib {
     }
 
     pub(crate) fn take_registration_page(&mut self) -> RegistrationPage {
+        self.take_registration_page_inner(None)
+    }
+
+    pub(crate) fn take_registration_page_bounded(
+        &mut self,
+        mut candidate_count: impl FnMut(&Prefix) -> usize,
+    ) -> RegistrationPage {
+        self.take_registration_page_inner(Some((page_candidate_budget(), &mut candidate_count)))
+    }
+
+    fn take_registration_page_inner(
+        &mut self,
+        candidate_limit: Option<CandidateLimit<'_>>,
+    ) -> RegistrationPage {
         let scan = self
             .registration_scans
             .as_mut()
             .and_then(|scans| scans.build.as_mut())
             .expect("registration owns a scan");
         let skip_queued = scan.displaced.is_some() || scan.track_candidates;
-        Self::take_scan_page(&self.routes, scan, skip_queued, true)
+        Self::take_scan_page(&self.routes, scan, skip_queued, true, candidate_limit)
     }
 
     pub(crate) fn start_policy_discovery(&mut self, gid: usize) {
@@ -886,7 +921,7 @@ impl LocRib {
             .expect("active replay");
         if scan.overflow || scan.repair_turn() {
             // A repair includes withdrawals, even for keys no longer in the Loc-RIB.
-            return Self::take_scan_page(&self.routes, scan, true, true);
+            return Self::take_scan_page(&self.routes, scan, true, true, None);
         }
         if let Some((_, slots)) = &mut scan.group_slots {
             let visits = slots.len().min(registration_page_rows());
@@ -1071,7 +1106,7 @@ impl LocRib {
             .and_then(|scans| scans.cohorts.get_mut(&id))
             .expect("live cohort scan");
         if scan.overflow || !discover || scan.repair_turn() {
-            return Self::take_scan_page(&self.routes, scan, true, discover);
+            return Self::take_scan_page(&self.routes, scan, true, discover, None);
         }
         Self::take_ordered_replay_page(&self.routes, scan, table, buckets, |_| true)
     }
@@ -1127,10 +1162,10 @@ impl LocRib {
         if !buckets && scan.cut.is_none() {
             // The last member that needed the buckets has left.
             cursor.next_pass();
-            (scan.shard, scan.bucket) = (0, 0);
+            (scan.shard, scan.bucket, scan.discovery_pages) = (0, 0, 0);
             return page;
         }
-        page = Self::take_scan_page(routes, scan, true, true);
+        page = Self::take_scan_page(routes, scan, true, true, None);
         // The table part of the pass covers these. Reading them twice would
         // send each member that sourced routes its table twice.
         page.keys.retain(|prefix| {
@@ -1230,7 +1265,7 @@ impl LocRib {
             self.stop_first_table_scan(peer);
             return Some(Vec::new());
         }
-        Some(Self::take_scan_page(&self.routes, scan, false, true).keys)
+        Some(Self::take_scan_page(&self.routes, scan, false, true, None).keys)
     }
 
     /// Whether a scan ended.
@@ -1261,6 +1296,7 @@ impl LocRib {
         scan: &mut RegistrationScan,
         skip_queued: bool,
         discover: bool,
+        mut candidate_limit: Option<CandidateLimit<'_>>,
     ) -> RegistrationPage {
         let mut page = RegistrationPage {
             keys: Vec::new(),
@@ -1279,7 +1315,22 @@ impl LocRib {
         // on which the log is at most half full, at least one per message.
         if !discover || scan.repair_turn() {
             scan.repair_due = false;
-            let count = scan.repairs.len().min(registration_page_rows());
+            let max_repairs = scan.repairs.len().min(registration_page_rows());
+            let count = match candidate_limit {
+                Some((limit, count_for)) => {
+                    let mut candidates = 0usize;
+                    scan.repairs
+                        .iter()
+                        .take(max_repairs)
+                        .enumerate()
+                        .take_while(|&(i, key)| {
+                            candidates = candidates.saturating_add(count_for(key));
+                            i == 0 || candidates <= limit
+                        })
+                        .count()
+                }
+                None => max_repairs,
+            };
             page.keys.reserve_exact(count);
             // Changes to just-serviced keys rejoin behind older outstanding repairs.
             for key in scan.take_repairs(count) {
@@ -1294,31 +1345,47 @@ impl LocRib {
             page.repairs = count;
             return page;
         }
+        let mut candidates = 0usize;
+        let mut stopped = false;
         let shards = routes.shards();
         while let Some(shard) = shards.get(scan.shard) {
             let end = shard.num_buckets();
             let count = (end - scan.bucket).min(registration_page_rows() - page.bucket_visits);
+            let mut visited = 0;
             for index in scan.bucket..scan.bucket + count {
-                #[cfg(test)]
-                REGISTRATION_VISITS
-                    .with(|visits| visits.update(|(buckets, repairs)| (buckets + 1, repairs)));
                 if let Some((key, _)) = shard.get_bucket(index)
                     && (!skip_queued || !scan.queued.contains(key))
                 {
+                    if let Some((limit, ref mut count_for)) = candidate_limit {
+                        let cost = count_for(key);
+                        if !page.keys.is_empty() && candidates.saturating_add(cost) > limit {
+                            stopped = true;
+                            break;
+                        }
+                        candidates = candidates.saturating_add(cost);
+                    }
                     // A pending repair owns this winner for policy accounting
                     // or delivery. The normal discovery page must not emit it first.
                     page.keys.push(*key);
                 }
+                #[cfg(test)]
+                REGISTRATION_VISITS
+                    .with(|visits| visits.update(|(buckets, repairs)| (buckets + 1, repairs)));
+                visited += 1;
             }
-            page.bucket_visits += count;
-            scan.bucket += count;
+            page.bucket_visits += visited;
+            scan.bucket += visited;
             if scan.bucket == end {
                 scan.shard += 1;
                 scan.bucket = 0;
+                scan.discovery_pages = 0;
             }
-            if page.bucket_visits == registration_page_rows() {
+            if stopped || page.bucket_visits == registration_page_rows() {
                 break;
             }
+        }
+        if scan.bucket != 0 {
+            scan.discovery_pages = scan.discovery_pages.saturating_add(1);
         }
         if let Some(cursor) = &mut scan.circle {
             if scan.shard == shards.len() {
