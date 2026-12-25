@@ -40,7 +40,7 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `hold-prepared`: route and session changes, pages and prepared moves only | 2 | 4 | 2,355,322 |
 | `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 3,165,110 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,772,303 |
-| `hold-injected`: route and session changes, pages and injected routes that pass the hold only | 2 | 4 | 3,199,480 |
+| `hold-injected`: route and session changes, pages and injected routes that pass the hold only | 2 | 4 | 3,238,038 |
 
 An event is a route change, a session change, a move, giving up the pages, the start of a hold, or an injected route that comes or goes in it. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
@@ -150,7 +150,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - In the runs with a hold: a client's own routes, and a table of its own. The RIB takes no route change at all while a move is prepared in a hold; the model allows one of the live family. With End-of-RIB still waiting, resyncs in pages. The run with injected routes has no moves at all. What a client read of such a route before its connection ended has a [model of its own](../restart-hold/README.md). So the model does not cover what a client that is behind takes along when it leaves its group for a resync in a hold: the withdrawals that only its record names. The RIB test `a_client_that_turns_slow_still_withdraws_its_paged_routes` does.
 - More than one prefix per family, so a release is one step and a later batch cannot meet an earlier one. A withdrawal of a held route before the release is not checked either.
 - A resync in pages during a hold. The code allows it to a client that joined during the hold; the model sends that resync in one message. In the model, a client whose record is full gives it up and then gets the live family. The code sends to one that joined during the hold right away, and still uses the old record for the withdrawals.
-- When an injected route reaches a client without a record. The model sends it with the next whole pass, and no property asks for it before the release. The code leaves it out if it cannot tell whether the client already has it.
+- When an injected route reaches a client without a record. The model sends it with another whole pass or leaves it for the release, and no property asks for it before that. The code sends it alone, or leaves it for the release if it cannot tell whether the client already has it.
 - More noted withdrawals of a held family than fit in a page. The code then keeps the record, and the client's other updates wait for the release.
 - A second hold that starts while a client's first table still goes out in pages. In the model the pages stop first. If a route that the client has changes before that hold, the code stops the pages too, and the RIB test `a_change_before_a_second_hold_reaches_the_client_at_the_release` covers it.
 - How a hold starts and ends: which peers it waits for, and the timer. The [End-of-RIB wait model](../eor-wait/README.md) covers that.
