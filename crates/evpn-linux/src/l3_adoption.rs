@@ -190,8 +190,8 @@ pub struct L3AdoptionDump {
     /// noarp state without our markers, or a non-BGP `NDA_PROTOCOL`
     /// stamp). Transient kernel-dynamic ARP/ND cache entries are NOT
     /// classified foreign — our control-plane replace of a volatile
-    /// cache entry is normal operation.
-    pub foreign_neighbors: BTreeSet<(u32, IpAddr)>,
+    /// cache entry is normal operation. The value is the MAC in the row.
+    pub foreign_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
     /// Still foreign for adoption. Only a lost unstamped write needs this evidence.
     pub unstamped_neighbors: BTreeMap<(u32, IpAddr), Option<MacAddress>>,
     /// Foreign `(l3vxlan_ifindex, router_mac)` FDB keys on managed
@@ -252,7 +252,7 @@ impl L3AdoptionDump {
                     || self.foreign_routes.contains(&key)
             }
             L3RowKey::Neighbor(key) => {
-                self.neighbors.contains_key(&key) || self.foreign_neighbors.contains(&key)
+                self.neighbors.contains_key(&key) || self.foreign_neighbors.contains_key(&key)
             }
             L3RowKey::Fdb(key) => {
                 self.l3vxlan_fdb.contains_key(&key) || self.foreign_fdb.contains(&key)

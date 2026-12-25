@@ -1510,6 +1510,7 @@ impl RibManager {
                     shared_group_encode,
                     vpn_announce,
                     vpn_withdraw,
+                    clean_sibling_delta: !self.resync_pending(peer),
                     vpn_member_stage: Some(crate::manager::update_groups::VpnMemberStage {
                         stage,
                         filter: member_filter.as_ref(),

@@ -17,16 +17,6 @@ pub(super) struct Kept {
     pub(super) stale: BTreeMap<(Prefix, u32), (String, bool)>,
     /// Keys at which it was ever sent an injected route.
     pub(super) injected: BTreeSet<(Prefix, u32)>,
-    /// Keys of the injected routes that its groups had while it was in them
-    /// or before: a group's record of withdrawn routes serves all its clients.
-    pub(super) grouped: BTreeSet<(Prefix, u32)>,
-}
-
-impl Kept {
-    /// Whether an early withdrawal at `key` can be for an injected route.
-    pub(super) fn may_be_injected(&self, key: &(Prefix, u32)) -> bool {
-        self.injected.contains(key) || self.grouped.contains(key)
-    }
 }
 
 impl Client {
@@ -52,26 +42,6 @@ impl Client {
     }
 }
 
-/// Whether `policy` has no statement that denies `prefix` by its address.
-fn permits(policy: Option<&PolicyChain>, prefix: &Prefix) -> bool {
-    let cut = |len| match prefix {
-        Prefix::V4(prefix) => Prefix::V4(Ipv4Prefix::new(prefix.addr, len)),
-        Prefix::V6(prefix) => Prefix::V6(Ipv6Prefix::new(prefix.addr, len)),
-    };
-    let len = |prefix: &Prefix| match prefix {
-        Prefix::V4(prefix) => prefix.len,
-        Prefix::V6(prefix) => prefix.len,
-    };
-    let policies = policy.into_iter().flat_map(|chain| &chain.policies);
-    let mut entries = policies.flat_map(|policy| &policy.policy.entries);
-    !entries.any(|entry| {
-        entry.action == rustbgpd_policy::PolicyAction::Deny
-            && entry.prefix.is_some_and(|denied| {
-                denied == *prefix || (entry.le.is_some() && denied == cut(len(&denied)))
-            })
-    })
-}
-
 impl World {
     /// What `n` still has when it returns with `families`.
     pub(super) fn kept_by(&mut self, n: u8, families: &[Family]) -> Kept {
@@ -79,44 +49,6 @@ impl World {
         let has = |key: &(Prefix, u32)| families.contains(&BOTH[slot_of(&key.0)]);
         kept.stale.retain(|key, _| has(key));
         kept
-    }
-
-    /// Some clients have new policies. One policy is one group, which starts
-    /// with the injected routes of that moment.
-    pub(super) fn note_joined_groups(&mut self) {
-        let old = std::mem::take(&mut self.groups);
-        for client in &mut self.clients {
-            let policy = &client.policy;
-            let mut at = self.groups.iter().position(|(other, _)| other == policy);
-            if at.is_none() {
-                let had = old.iter().find(|(other, _)| other == policy);
-                let keys = had.map_or_else(
-                    || {
-                        let injected = self.input.get(&LOCAL);
-                        let keys = injected.into_iter().flat_map(BTreeMap::keys);
-                        let sent = keys.filter(|key| permits(policy.as_ref(), &key.0));
-                        sent.copied().collect()
-                    },
-                    |(_, keys)| keys.clone(),
-                );
-                at = Some(self.groups.len());
-                self.groups.push((policy.clone(), keys));
-            }
-            client.kept.grouped.extend(&self.groups[at.unwrap()].1);
-        }
-    }
-
-    pub(super) fn note_injected(&mut self, prefix: Prefix) {
-        for (policy, keys) in &mut self.groups {
-            if permits(policy.as_ref(), &prefix) {
-                keys.insert((prefix, 0));
-                for client in &mut self.clients {
-                    if client.policy == *policy {
-                        client.kept.grouped.insert((prefix, 0));
-                    }
-                }
-            }
-        }
     }
 
     /// A route that was injected and is gone leaves the clients inside the

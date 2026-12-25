@@ -233,6 +233,43 @@ async fn a_refused_repair_is_tried_in_each_pass() {
     }
 }
 
+/// The kernel loses the neighbor or FDB row of a route and refuses it back, so
+/// the route drops packets. That is a failed write, not a Router MAC change.
+#[tokio::test(start_paused = true)]
+async fn a_refused_repair_does_not_count_as_an_old_router_mac() {
+    let (log, _guards) = capture_logs("failed");
+    for neighbor in [true, false] {
+        log.lines.lock().unwrap().clear();
+        let mut h = spawn_l3();
+        let routes = l3_desired_prefixes(&l3_ip_vrfs());
+        pass(&mut h, 1, &routes).await;
+        let writes = h.handle.l3_op_log().into_iter();
+        let mut lost = writes.filter(|op| match op {
+            DataplaneOp::AddL3Neighbor { .. } => neighbor,
+            DataplaneOp::AddL3VxlanFdb { .. } => !neighbor,
+            _ => false,
+        });
+        h.handle
+            .inject_failure_permission_denied(Some(lost.next().unwrap()));
+        if neighbor {
+            let (ifindex, next_hop) = *h.handle.l3_neighbors().keys().next().unwrap();
+            h.handle.force_remove_l3_neighbor(ifindex, next_hop);
+        } else {
+            let (ifindex, mac) = *h.handle.l3_vxlan_fdb().keys().next().unwrap();
+            let _ = h.handle.force_remove_l3_vxlan_fdb(ifindex, mac);
+        }
+        let report = pass(&mut h, 2, &routes).await;
+        assert_eq!(l3_kernel_rows(&h.handle), (true, !neighbor, neighbor));
+        assert_eq!(report.ip_vrf_install_drop_counts, BTreeMap::new());
+        let refused = (Some(vni(l3_vrf_id().as_u32())), "l3", "permanent");
+        assert_eq!(report.current_apply_failures, [(refused, 1)].into());
+        let lines = log.lines.lock().unwrap().clone();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].1.contains("drift: "), "{lines:?}");
+        h.shutdown().await;
+    }
+}
+
 /// The probe still finds the VRF ready, and the read right after it does not.
 #[tokio::test(start_paused = true)]
 async fn nothing_is_written_to_a_device_that_just_went_down() {

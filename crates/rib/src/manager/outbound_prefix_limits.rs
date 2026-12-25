@@ -1585,7 +1585,9 @@ impl RibManager {
     /// IPv4 precedes IPv6 within a peer, matching [`LIMITED_FAMILIES`].
     /// Empty/corrupt entries and closed/departed peers are discarded rather than
     /// parking the queue. Gate-blocked entries remain in place while the
-    /// first runnable sibling is selected.
+    /// first runnable sibling is selected. A peer whose channel is full keeps
+    /// its entry and place for a later tick; a family above its limit stays
+    /// selectable so its recovery can finish without a send.
     fn take_next_outbound_limit_recovery(&mut self) -> Option<(PeerId, Afi)> {
         let outbound_peers = &self.outbound_peers;
         self.outbound_limit_control
@@ -1607,7 +1609,13 @@ impl RibManager {
         let mut selected = None;
         'peers: for (&peer, families) in &self.outbound_limit_control.recovery {
             for afi in LIMITED_FAMILIES {
-                if families.contains(&afi) && self.outbound_limit_recovery_ready(peer, afi) {
+                if families.contains(&afi)
+                    && self.outbound_limit_recovery_ready(peer, afi)
+                    && (!self.outbound_channel_full(peer)
+                        || self
+                            .compare_outbound_usage(peer, afi)
+                            .is_some_and(std::cmp::Ordering::is_gt))
+                {
                     wrapped.get_or_insert((peer, afi));
                     if cursor.is_none_or(|cursor| peer > cursor) {
                         selected = Some((peer, afi));
@@ -1734,19 +1742,15 @@ impl RibManager {
             return false;
         };
         // A raise can leave a family above its limit. It has no headroom to
-        // recover, and a replay would end the blocking episode. A withdrawal
-        // that brings usage below the limit schedules another recovery.
+        // recover, and a replay would end the blocking episode. Complete it
+        // without a send even when the writer is full; a withdrawal that
+        // brings usage below the limit schedules another recovery.
         if self
             .compare_outbound_usage(peer, afi)
             .is_some_and(std::cmp::Ordering::is_gt)
         {
             self.complete_outbound_limit_recovery(peer, afi);
             return true;
-        }
-        // Advance the rotating cursor even when this peer cannot accept a
-        // replay, but retain its family intent for the ordinary retry timer.
-        if self.outbound_channel_full(peer) {
-            return false;
         }
         let started = std::time::Instant::now();
         let outcome = self.send_route_refresh_response_inner(

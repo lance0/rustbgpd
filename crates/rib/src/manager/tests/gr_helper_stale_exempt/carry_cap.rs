@@ -14,19 +14,27 @@ fn padding(index: usize) -> Key {
     (Prefix::V4(Ipv4Prefix::new(address, 32)), 0)
 }
 
-// Seed admission provenance for the padding alone. The two overflow routes
-// use real injection, paced staging and outbound admission on the old session.
+// Seed admission provenance for the padding alone, in the shared table and
+// each member's own record. The two overflow routes use real injection, paced
+// staging and outbound admission on the old session.
 fn add_padding(manager: &mut RibManager, gid: usize, indices: std::ops::Range<usize>) {
-    let table = &mut manager.group_ribs.get_mut(&gid).unwrap().table;
-    assert!(table.uses_ordered_local_sources());
-    for index in indices.rev() {
-        table.set_local_export_source(
-            padding(index),
-            Some(LocalExportSource {
-                path_id: 0,
-                deferral_exempt: true,
-            }),
-        );
+    let source = LocalExportSource {
+        path_id: 0,
+        deferral_exempt: true,
+    };
+    let members: Vec<_> = manager.group_ribs[&gid].members.iter().copied().collect();
+    {
+        let table = &mut manager.group_ribs.get_mut(&gid).unwrap().table;
+        assert!(table.uses_ordered_local_sources());
+        for index in indices.clone().rev() {
+            table.set_local_export_source(padding(index), Some(source));
+        }
+    }
+    for member in members {
+        let record = manager.adj_ribs_out.get_mut(&member).unwrap();
+        for index in indices.clone().rev() {
+            record.set_local_export_source(padding(index), Some(source));
+        }
     }
 }
 
@@ -49,12 +57,19 @@ fn flap_and_check(
         llgr_stale_time: 0,
     });
     let keys = &manager.helper_stale_exempt[&peer].keys;
-    let expected = (0..padding_rows).map(padding).chain(sentinels).take(CAP);
-    assert_eq!(keys.len(), (padding_rows + 2).min(CAP));
-    assert!(
-        keys.iter().cloned().eq(expected.map(Into::into)),
-        "exact carry for {peer}"
-    );
+    let expected: BTreeSet<_> = (0..padding_rows)
+        .map(padding)
+        .chain(sentinels)
+        .map(Into::into)
+        .collect();
+    assert_eq!(keys.len(), expected.len().min(CAP));
+    if expected.len() <= CAP {
+        assert!(keys.iter().cloned().eq(expected), "exact carry for {peer}");
+    } else {
+        // The per-client record is unordered; at the cap any full subset of
+        // the client's own keys is equally safe.
+        assert!(keys.is_subset(&expected), "only seeded keys for {peer}");
+    }
 }
 
 // The helper retains stale rows until their own family's End-of-RIB.
@@ -222,10 +237,9 @@ fn a_second_flap_keeps_a_full_carry_at_the_limit() {
     let peer = peer_v4(OBSERVER);
     for (session_id, keys) in [(82, 0..CAP - 1), (182, CAP - 2..CAP + 1)] {
         let _session = register(&mut manager, session_id, false, true);
-        manager.hold_exempt_withdrawn.insert(
-            super::super::HoldWithdrawOwner::Peer(peer),
-            keys.map(|index| padding(index).into()).collect(),
-        );
+        manager
+            .hold_exempt_withdrawn
+            .insert(peer, keys.map(|index| padding(index).into()).collect());
         clean_end(&mut manager, session_id);
     }
     let carried = &manager.helper_stale_exempt[&peer].keys;
@@ -237,4 +251,51 @@ fn a_second_flap_keeps_a_full_carry_at_the_limit() {
         "one new key fits, {} carried",
         carried.len()
     );
+}
+
+/// Carrying a session reads each client's own record, not the group table
+/// that also holds rows the client never received.
+#[test]
+fn carry_reads_the_clients_own_record_not_the_group_table() {
+    for size in [8usize, 32] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        let addresses: Vec<_> = (0..size)
+            .map(|index| Ipv4Addr::new(192, 0, 2, 100 + u8::try_from(index).unwrap()))
+            .collect();
+        let _clients: Vec<_> = addresses
+            .iter()
+            .map(|&address| connect_waiter_for(&mut manager, address, &[FAMILY]))
+            .collect();
+        let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 9), 32);
+        inject_rtbh(&mut manager, rtbh);
+        let gid = manager.grouped_member_of(peer_v4(addresses[0])).unwrap();
+        assert!(
+            addresses
+                .iter()
+                .all(|&address| manager.grouped_member_of(peer_v4(address)) == Some(gid))
+        );
+        {
+            let table = &mut manager.group_ribs.get_mut(&gid).unwrap().table;
+            for index in 0..64 {
+                table.set_local_export_source(
+                    padding(index),
+                    Some(LocalExportSource {
+                        path_id: 0,
+                        deferral_exempt: true,
+                    }),
+                );
+            }
+        }
+        let work = super::super::work_scaling::checkpoints_in(|| {
+            for &address in &addresses {
+                clean_end_of(&mut manager, address, u64::from(address.octets()[3]));
+            }
+        });
+        let carry = work.get("helper_stale_carry").copied().unwrap_or(0);
+        assert!(
+            carry <= size * 2,
+            "own-record rows only, no shared-table rows: size {size}: {work:?}"
+        );
+    }
 }

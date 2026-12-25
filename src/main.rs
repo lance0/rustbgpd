@@ -218,6 +218,25 @@ type ApplyFailureMetricLabel = (
     &'static str,
 );
 
+/// Remote Type 5 drops for the API: those of the projection, and those of the
+/// kernel install from the last dataplane report. Their reasons differ.
+fn remote_ip_prefix_drops(
+    projection: &evpn_dataplane::RemoteIpPrefixDropCounts,
+    install: &evpn_dataplane::RemoteIpPrefixDropCounts,
+) -> Vec<rustbgpd_api::evpn_service::RemoteIpPrefixDropCount> {
+    projection
+        .iter()
+        .chain(install)
+        .map(
+            |((vrf, reason), count)| rustbgpd_api::evpn_service::RemoteIpPrefixDropCount {
+                vrf: vrf.clone(),
+                reason: reason.clone(),
+                count: *count,
+            },
+        )
+        .collect()
+}
+
 fn update_current_apply_failure_metrics(
     metrics: &BgpMetrics,
     previous: &mut BTreeSet<ApplyFailureMetricLabel>,
@@ -6427,6 +6446,9 @@ async fn run<T>(
             rustbgpd_evpn::IpVrfId,
             u32,
         >::new()));
+    // Remote Type 5 drops at kernel install, from the same reports.
+    let (evpn_ip_vrf_install_drops_tx, evpn_ip_vrf_install_drops_rx) =
+        tokio::sync::watch::channel(evpn_dataplane::RemoteIpPrefixDropCounts::new());
     // Latest owned FDB nexthop-group state (ADR-0059). The reconciler
     // publishes the actor-owned group/refcount snapshot on every
     // report; gRPC reads this watch channel lock-free for
@@ -6522,6 +6544,8 @@ async fn run<T>(
                         }
                         evpn_ip_vrf_installed_routes_tx
                             .send_replace(std::sync::Arc::new(report.ip_vrf_installed_routes));
+                        evpn_ip_vrf_install_drops_tx
+                            .send_replace(report.ip_vrf_install_drop_counts);
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // The reconcile actor emits at most one report
@@ -6993,19 +7017,9 @@ async fn run<T>(
             })
         },
         evpn_remote_ip_prefix_drop_counts: {
-            let rx = evpn_remote_ip_prefix_drop_counts_rx.clone();
-            Arc::new(move || {
-                rx.borrow()
-                    .iter()
-                    .map(|((vrf, reason), count)| {
-                        rustbgpd_api::evpn_service::RemoteIpPrefixDropCount {
-                            vrf: vrf.clone(),
-                            reason: reason.clone(),
-                            count: *count,
-                        }
-                    })
-                    .collect()
-            })
+            let projection = evpn_remote_ip_prefix_drop_counts_rx.clone();
+            let install = evpn_ip_vrf_install_drops_rx.clone();
+            Arc::new(move || remote_ip_prefix_drops(&projection.borrow(), &install.borrow()))
         },
         evpn_l2_remote_route_drop_counts: {
             let rx = evpn_l2_remote_route_drop_counts_rx.clone();
@@ -10044,6 +10058,28 @@ mod tests {
             foreign_state_counters: rustbgpd_evpn::ForeignStateCounters::default(),
             managed_netdevs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn api_drops_include_those_of_the_kernel_install() {
+        let one = |vrf: &str, reason: &str, count| {
+            BTreeMap::from([((vrf.to_string(), reason.to_string()), count)])
+        };
+        let rows = remote_ip_prefix_drops(
+            &one("blue", "self_originated", 1),
+            &one("blue", "router_mac_not_updated", 3),
+        );
+        let rows: Vec<_> = rows
+            .iter()
+            .map(|row| (row.vrf.as_str(), row.reason.as_str(), row.count))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("blue", "self_originated", 1),
+                ("blue", "router_mac_not_updated", 3)
+            ]
+        );
     }
 
     fn ip_vrf_metric(

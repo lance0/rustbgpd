@@ -864,6 +864,64 @@ fn distribution_clones_metrics_once_per_pass() {
     }
 }
 
+/// What a chain's statements read is worked out when the chain is compiled.
+/// Sending more routes to a group asks again for each route, but must not
+/// walk the statements again.
+#[test]
+fn distribution_walks_no_policy_statements_per_route() {
+    let walks = |routes: u8| {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peers = [1, 2].map(|host| peer_v4(Ipv4Addr::new(10, 63, 2, host)));
+        let mut outbound = peers.map(|peer| {
+            let (outbound_tx, outbound_rx) = mpsc::channel(8);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65_000,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: Some(deny_chain(Ipv4Prefix::new(
+                    Ipv4Addr::new(198, 18, 0, 0),
+                    24,
+                ))),
+                sendable_families: ipv4_sendable(),
+                is_ebgp: false,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            });
+            outbound_rx
+        });
+        assert!(
+            peers
+                .iter()
+                .all(|&peer| manager.grouped_member_of(peer).is_some())
+        );
+        let before = rustbgpd_policy::ir::CHAIN_READ_WALKS.get();
+        distribute_direct_routes(
+            &mut manager,
+            Ipv4Addr::new(192, 0, 2, 6),
+            (0..routes).map(|index| Ipv4Prefix::new(Ipv4Addr::new(203, 0, index, 0), 24)),
+        );
+        let walks = rustbgpd_policy::ir::CHAIN_READ_WALKS.get() - before;
+        for receiver in &mut outbound {
+            let mut announced = 0;
+            while let Ok(update) = receiver.try_recv().map(delivered) {
+                announced += update.announce.len();
+            }
+            assert_eq!(announced, usize::from(routes));
+        }
+        walks
+    };
+    assert_eq!([walks(8), walks(32)], [0, 0]);
+}
+
 /// A plain route-server-shaped group whose members are also route sources
 /// must keep the ordinary delta on the shared fanout path. Split horizon is
 /// represented by transport-side source exclusion, so one announce `Arc`,
@@ -22938,65 +22996,6 @@ async fn canceled_optional_preparation_returns_the_healthy_scan_to_the_founder()
         }
     }
     assert_eq!(ends, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
-    let (manager, members, _receivers) = direct_clean_transition_manager(1, 0, None);
-    let mut manager = manager.with_eor_grace(super::eor_grace::grace(&members));
-    manager.outbound_row_credit_override = None;
-    distribute_direct_routes(&mut manager, OVERLAP_SOURCE, (0..2050).map(overlap_prefix));
-    manager.first_group_build_min_routes = 1;
-    let _founder = join_overlap_founder(&mut manager, 1);
-    let (reply, mut prepared) = oneshot::channel();
-    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
-        preparation: None,
-        peer: members[0],
-        export_policy: None,
-        reply,
-    });
-    competing_policy_destination::compare_handed_off_destination(&mut manager);
-    prepared.try_recv().unwrap().unwrap();
-    let gid = manager.paced_policy_destination.unwrap();
-    assert_eq!(manager.prepared_destination, Some(gid));
-
-    let route = super::eor_grace::local_route(88);
-    let prefix = route.prefix;
-    let (reply, mut injected) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute { route, reply });
-    drain_route_chunks(&mut manager);
-    injected.try_recv().unwrap().unwrap();
-    assert!(manager.group_ribs[&gid].table.get(&prefix, 0).is_some());
-    let (reply, mut removed) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawInjected {
-        prefix,
-        path_id: 0,
-        allow_missing: false,
-        owner: String::new(),
-        override_owner: false,
-        reply,
-    });
-    drain_route_chunks(&mut manager);
-    assert!(removed.try_recv().unwrap().unwrap().removed);
-    let owner = super::super::HoldWithdrawOwner::Group(gid);
-    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0).into()));
-
-    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
-        prepared_batch: None,
-        peer: members[0],
-        export_policy: None,
-    });
-    assert!(!manager.hold_exempt_withdrawn.contains_key(&owner));
-    assert!(!manager.group_ribs.contains_key(&gid));
-    assert_eq!(
-        manager.advance_optional_destination_retirement(),
-        crate::loc_rib::REGISTRATION_PAGE_SIZE
-    );
-    assert!(!manager.first_group_slot_available());
-    while manager.optional_destination_retirement_active() {
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(manager.first_group_slot_available());
 }
 
 mod action_repair;
