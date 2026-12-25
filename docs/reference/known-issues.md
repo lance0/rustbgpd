@@ -1155,17 +1155,22 @@ resolved.
   for such a peer, without that note, after the RIB sends it a change the RIB
   cannot count.
 
-  A withdrawal can also wait if you change export policy during the hold
+  Other changes can also wait if you change export policy during the hold
   and the client's sent-route record cannot grow. The RIB keeps the record
-  to withdraw routes the new policy denies. A new RTBH host route or a
-  withdrawal batched with an announcement that needs more space can wait
-  through the remaining selection window and the sweep of old routes.
-  A standalone withdrawal needs no extra space. If the policy changes before
-  the first family is released, the client can miss most routes of that family,
-  or keep their old attributes, until the other family is released too. If the
-  record names more than 1,024 routes to withdraw, a route refresh for a
-  released family can get no answer, and new changes then also wait, until the
-  last family is released. See
+  to withdraw routes the new policy denies. A new RTBH host route, or the
+  withdrawal of another route together with an announcement that needs more
+  space, can wait through the remaining selection window and the sweep of old
+  routes. A deleted RTBH route does not wait for that: its withdrawal goes out
+  as soon as the client can take it, or once a release of the other address
+  family that is still running has ended. Until the hold ends and the old
+  routes are swept, such a client can still keep an RTBH route that a second
+  policy change denies while its outbound queue is full, and an injected host
+  route that only loses its `BLACKHOLE` community can keep that community
+  there. If the policy changes before the first family is released, the client
+  can miss most routes of that family, or keep their old attributes, until the
+  other family is released too. If the record names more than 1,024 routes to
+  withdraw, a route refresh for a released family can get no answer, and new
+  changes then also wait, until the last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
 - **The advertised route count of a client without a sent-route record can be

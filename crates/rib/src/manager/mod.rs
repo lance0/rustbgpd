@@ -2591,6 +2591,9 @@ pub(super) struct LiveSessionRecord {
     release_missing_admitted: [bool; 2],
     /// Per-family progress over the existing proof and current group after a held move.
     held_policy_page: [Option<distribution::HeldPolicyPage>; 2],
+    /// This writer's full record parks its resync, but a deleted blackhole can
+    /// still wait for one.
+    held_policy_resync_due: bool,
     /// Per-family refresh and marker duties of this exact displaced writer.
     /// All route evidence remains inside the existing charged ledger.
     suspended_policy_duties: Option<u8>,
@@ -2659,6 +2662,7 @@ impl LiveSessionRecord {
             selection_initial_pending: false,
             release_missing_admitted: [false; 2],
             held_policy_page: [None; 2],
+            held_policy_resync_due: false,
             suspended_policy_duties: None,
             selection_partial_pending: [false; 4],
             selection_initial_admitted: [0; 8],

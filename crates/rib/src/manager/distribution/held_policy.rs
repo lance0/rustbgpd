@@ -83,7 +83,36 @@ impl RibManager {
     // The sweep has its own producer. Don't rebuild the same refused table
     // every tick while that producer still needs the exact record.
     pub(in crate::manager) fn held_policy_retry_parked(&self, peer: PeerId) -> bool {
-        self.held_policy_needs_old(peer) && self.group_recovery_fallback(peer).is_some()
+        self.held_policy_needs_old(peer)
+            && self.group_recovery_fallback(peer).is_some()
+            && !self.outbound_session_ids.get(&peer).is_some_and(|id| {
+                self.live_sessions
+                    .get(&peer)
+                    .and_then(|sessions| sessions.last())
+                    .is_some_and(|record| record.session_id == *id && record.held_policy_resync_due)
+            })
+    }
+
+    /// Let a parked resync of `peer` run once more, or park it again.
+    pub(super) fn set_held_policy_resync_due(&mut self, peer: PeerId, due: bool) {
+        if let Some(id) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, id)
+        {
+            record.held_policy_resync_due = due;
+        }
+    }
+
+    /// This pass can end before it withdraws a deleted blackhole, and a parked
+    /// resync would not. A refused resync parks again.
+    pub(super) fn unpark_resync_of_deleted_blackhole(
+        &mut self,
+        peer: PeerId,
+        changed: &std::collections::HashSet<Prefix>,
+    ) {
+        if self.held_policy_retry_parked(peer) && self.selection_local_source_changed(peer, changed)
+        {
+            self.set_held_policy_resync_due(peer, true);
+        }
     }
 
     pub(in crate::manager) fn held_policy_mask(&self, peer: PeerId) -> usize {
@@ -291,6 +320,39 @@ impl RibManager {
             .collect()
     }
 
+    /// The blackholes at `peer` that a refused `batch` was to withdraw, or to
+    /// replace by a route that is none.
+    pub(super) fn refused_blackholes(
+        &self,
+        peer: PeerId,
+        batch: &super::OutboundCommitBatch<'_>,
+    ) -> Vec<(Prefix, u32)> {
+        let Some(rib) = self
+            .adj_ribs_out
+            .get(&peer)
+            .filter(|rib| rib.has_local_export_sources())
+        else {
+            return Vec::new();
+        };
+        let replaced = batch.unicast.announce.iter().filter(|route| {
+            self.replacement_checkpoint(false);
+            !self
+                .exported_local_source(peer, route, &batch.local_sources)
+                .is_some_and(|source| source.deferral_exempt)
+        });
+        batch
+            .unicast_withdrawals()
+            .iter()
+            .copied()
+            .chain(replaced.map(|route| (route.prefix, route.path_id)))
+            .filter(|(prefix, id)| {
+                self.replacement_checkpoint(false);
+                rib.local_export_source(prefix, *id)
+                    .is_some_and(|source| source.deferral_exempt)
+            })
+            .collect()
+    }
+
     /// Give up `peer`'s record, which has no room to grow. Note the rows it
     /// names that have left the group's table, for the next resync. False
     /// if they are more than a page: then the record stays.
@@ -408,7 +470,7 @@ impl RibManager {
         if !held.contains(&true) || self.initial_group_admitted(peer).is_none() {
             return false;
         }
-        let before = batch.unicast.announce.len() + batch.unicast_withdrawals().len();
+        let mut suppressed = false;
         let keep = |row: &crate::route::Route| {
             self.replacement_checkpoint(false);
             !held[usize::from(matches!(row.prefix, Prefix::V6(_)))]
@@ -419,11 +481,14 @@ impl RibManager {
         };
         if batch.unicast.announce.iter().any(|r| !keep(r)) {
             let keep_rows: Vec<bool> = batch.unicast.announce.iter().map(keep).collect();
+            self.withdraw_replaced_exempt_rows(peer, batch, &keep_rows);
+            suppressed = true;
             batch
                 .unicast
                 .retain_keep(&keep_rows, &mut || self.replacement_checkpoint(false));
             batch.shared_group_encode = None;
         }
+        let before = batch.unicast_withdrawals().len();
         let can_withdraw = |&(prefix, id): &(Prefix, u32)| {
             self.replacement_checkpoint(false);
             let family = prefix_family(&prefix);
@@ -447,7 +512,7 @@ impl RibManager {
         } else {
             batch.withdraw.retain(can_withdraw);
         }
-        before != batch.unicast.announce.len() + batch.unicast_withdrawals().len()
+        suppressed || before != batch.unicast_withdrawals().len()
     }
 
     /// Up to `limit` of the keys these envelopes add to `peer`'s record. `view`
