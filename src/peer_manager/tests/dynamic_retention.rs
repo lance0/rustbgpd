@@ -1092,6 +1092,10 @@ async fn establish_with_open(
 
 /// One UPDATE from the member announcing `count` /24s from `first`.
 async fn announce_burst(client: &mut TcpStream, first: u8, count: u8) {
+    announce_with_path(client, first, count, vec![MEMBER_ASN]).await;
+}
+
+async fn announce_with_path(client: &mut TcpStream, first: u8, count: u8, as_path: Vec<u32>) {
     use rustbgpd_wire::{
         AsPath, AsPathSegment, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin, PathAttribute,
         UpdateMessage,
@@ -1108,7 +1112,7 @@ async fn announce_burst(client: &mut TcpStream, first: u8, count: u8) {
         &[
             PathAttribute::Origin(Origin::Igp),
             PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(vec![MEMBER_ASN])],
+                segments: vec![AsPathSegment::AsSequence(as_path)],
             }),
             PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
         ],
@@ -3397,6 +3401,181 @@ async fn member_reconnect_while_established_replaces_old_session() {
     assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 2);
     drop(new);
     rib_task.abort();
+}
+
+/// A range whose members run with `settings` on top of IPv4 unicast.
+fn set_group(mgr: &mut PeerManager, settings: &str) {
+    mgr.current_config.peer_groups.insert(
+        "ix-members".to_string(),
+        toml::from_str(&format!("families = [\"ipv4_unicast\"]\n{settings}")).unwrap(),
+    );
+}
+
+/// The member's identity, once its OPEN validated.
+fn member_peer(mgr: &PeerManager) -> PeerId {
+    mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap()
+}
+
+/// Establish, announce 10.1.0.0/24, then lose the connection: the RIB keeps
+/// that one route as stale.
+async fn member_with_a_stale_route(
+    mgr: &mut PeerManager,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+) -> PeerId {
+    let mut client = accept(mgr).await;
+    establish_restarting(mgr, &mut client).await;
+    let peer = member_peer(mgr);
+    announce_burst(&mut client, 1, 1).await;
+    until_retention(rib_tx, peer, |installed, _| installed == 1).await;
+    drop_until_idle(mgr, client).await;
+    settle(mgr).await;
+    assert_eq!(retention(rib_tx, peer).await.stale_routes, 1);
+    peer
+}
+
+/// A member of a range with `settings` returns and announces its route again
+/// with `as_path`, after another one with `other_first`. Its session refuses
+/// the route, so the stale version goes at once, not at End-of-RIB.
+async fn refused_version_replaces_the_stale_one(
+    settings: &str,
+    as_path: Vec<u32>,
+    other_first: bool,
+) {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    set_group(&mut mgr, settings);
+    let peer = member_with_a_stale_route(&mut mgr, &rib_tx).await;
+    let mut client = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut client).await;
+    assert_eq!(member_peer(&mgr), peer, "the same RIB peer");
+    let others = usize::from(other_first);
+    if other_first {
+        announce_burst(&mut client, 2, 1).await;
+        until_retention(&rib_tx, peer, |installed, _| installed == 2).await;
+    }
+    announce_with_path(&mut client, 1, 1, as_path).await;
+    until_retention(&rib_tx, peer, |installed, held| {
+        installed == others && held.stale_routes == 0
+    })
+    .await;
+    drop(client);
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn a_returning_members_looped_route_ends_its_stale_version() {
+    refused_version_replaces_the_stale_one("", vec![MEMBER_ASN, 65001], false).await;
+}
+
+#[tokio::test]
+async fn a_returning_members_denied_route_ends_its_stale_version() {
+    let policy = r#"import_policy = [{ action = "deny", match_as_path = "65099" }]"#;
+    refused_version_replaces_the_stale_one(policy, vec![MEMBER_ASN, 65099], false).await;
+}
+
+/// The limit has room for one route, which the other prefix takes.
+#[tokio::test]
+async fn a_returning_members_blocked_route_ends_its_stale_version() {
+    let limit = "max_prefixes_ipv4_unicast = 1\nmax_prefix_action = \"block\"";
+    refused_version_replaces_the_stale_one(limit, vec![MEMBER_ASN], true).await;
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Return {
+    /// A first connection closes before its OPEN.
+    LostBeforeOpen,
+    /// An operator disables and enables a first connection before its OPEN.
+    Disabled,
+    /// A second session announces the route and drops before End-of-RIB.
+    SecondDrop,
+    /// The same AS with another router ID: the RIB keeps the routes for it.
+    NewRouterId,
+    /// The second of two connections wins the collision.
+    CollisionWinner,
+}
+
+/// What the RIB kept is known to whichever session finally returns.
+async fn refused_version_after(way: Return) {
+    use super::collision::{read_bgp_message, send_bgp_message};
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = member_with_a_stale_route(&mut mgr, &rib_tx).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    let mut loser = None;
+    match way {
+        Return::LostBeforeOpen => {
+            let client = accept(&mut mgr).await;
+            drop_until_idle(&mut mgr, client).await;
+        }
+        Return::Disabled => {
+            let _client = accept(&mut mgr).await;
+            mgr.disable_peer(key(MEMBER), None).await.unwrap();
+            mgr.drain_ready_session_notifications(None).await;
+            mgr.enable_peer(key(MEMBER)).await.unwrap();
+            wait_until_member_leaves(&mut mgr).await;
+        }
+        Return::SecondDrop => {
+            let mut client = accept(&mut mgr).await;
+            establish_restarting(&mut mgr, &mut client).await;
+            announce_burst(&mut client, 1, 1).await;
+            until_retention(&rib_tx, peer, |installed, held| {
+                installed == 1 && held.stale_routes == 0
+            })
+            .await;
+            drop_until_idle(&mut mgr, client).await;
+        }
+        Return::NewRouterId => open.bgp_identifier = Ipv4Addr::new(10, 0, 0, 3),
+        Return::CollisionWinner => loser = Some(accept(&mut mgr).await),
+    }
+    let mut client = if loser.is_some() {
+        let (mut client, candidate) = established_takeover::start_takeover(&mut mgr, open).await;
+        assert_eq!(mgr.peers[&key(MEMBER)].session_id(), candidate);
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            read_bgp_message(&mut client, &mut buf).await,
+            Message::Keepalive
+        ));
+        send_bgp_message(&mut client, &Message::Keepalive).await;
+        client
+    } else {
+        let mut client = accept(&mut mgr).await;
+        establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+        client
+    };
+    assert_eq!(member_peer(&mgr), peer, "{way:?}: the same RIB peer");
+    let kept = retention(&rib_tx, peer).await.stale_routes;
+    assert_eq!(kept, 1, "{way:?}: the RIB keeps the route");
+    announce_with_path(&mut client, 1, 1, vec![MEMBER_ASN, 65001]).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 0).await;
+    drop((client, loser));
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn a_connection_lost_before_its_open_leaves_the_stale_routes_known() {
+    refused_version_after(Return::LostBeforeOpen).await;
+}
+
+#[tokio::test]
+async fn a_disabled_connection_leaves_the_stale_routes_known() {
+    refused_version_after(Return::Disabled).await;
+}
+
+#[tokio::test]
+async fn a_second_drop_leaves_the_stale_routes_known() {
+    refused_version_after(Return::SecondDrop).await;
+}
+
+#[tokio::test]
+async fn a_new_router_id_leaves_the_stale_routes_known() {
+    refused_version_after(Return::NewRouterId).await;
+}
+
+#[tokio::test]
+async fn a_collision_winner_knows_the_stale_routes() {
+    refused_version_after(Return::CollisionWinner).await;
 }
 
 mod established_takeover;

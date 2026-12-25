@@ -483,6 +483,20 @@ resolved.
   these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
   routes again.
 
+- **A dynamic neighbor's old route could stay in use after a reconnect although
+  rustbgpd refused the new version (fixed after v0.90.0).** In v0.90.0 and
+  v0.89.1, this affects neighbors from `[[dynamic_neighbors]]` that use graceful
+  restart, lose their connection and come back. If such a neighbor announces a
+  route again and a prefix limit with `max_prefix_action = "block"`, import
+  policy or the check for our own AS in the path refuses it, the route from
+  before the reconnect stays in use with its old next hop. It goes at the
+  neighbor's End-of-RIB, normally the end of its first table. Without one it
+  stays until `gr_stale_routes_time` ends (360 s by default), and longer with
+  long-lived graceful restart. Configured neighbors are not affected, nor are
+  neighbors that set the Restart State bit when they come back. On these
+  versions, `rbgp neighbor ADDRESS reset` removes the old route, but it also
+  interrupts the neighbor's other routes for a moment.
+
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
   `[flowspec] validation = "rfc9117"`).** FlowSpec End-of-RIB could reach a
@@ -596,6 +610,17 @@ resolved.
   update to the client corrects it. On these versions, wait until
   `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
   limit.
+
+- **With EVPN Type 5 routes from two PEs for one prefix, the kernel route could
+  point to the wrong PE (fixed after v0.90.0).** This affects a VTEP with
+  `[[evpn_ip_vrfs]]` when both PEs use their own RD, in v0.90.0, v0.89.1 and
+  older versions. LOCAL_PREF and the other best-path steps were ignored, and the
+  choice could change when unrelated routes were added. If one PE was down and
+  its route was long-lived stale, the kernel route could stay on that PE until
+  the long-lived stale time ended, although the other PE worked. On these
+  versions, let only one PE advertise the prefix, or accept only one of the
+  routes in the import policy. Newer versions use the
+  [best-path order](../how-to/evpn-vtep-setup.md#several-type-5-routes-for-one-prefix).
 
 - **With a primary and a backup static route, the EVPN Type 5 route carried the
   backup's gateway (fixed after v0.90.0).** In v0.90.0, v0.89.1 and older
