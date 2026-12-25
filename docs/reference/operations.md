@@ -2784,7 +2784,10 @@ members without a build does not count. A paged build that starts and
 then stops early counts its cancellation cause instead. If its repair log
 overflows, the build starts over in pages, at most three times, and the
 fourth overflow ends in the one-turn build. Each overflow counts
-`scan_repair_limit` once, so one reload can add up to four.
+`scan_repair_limit` once, so one reload can add up to four. The build doesn't
+start over once no client is left in the old group, for example because
+slow-peer isolation moved them: it counts `source_changed` and ends in one
+turn.
 
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages, including when an outbound prefix

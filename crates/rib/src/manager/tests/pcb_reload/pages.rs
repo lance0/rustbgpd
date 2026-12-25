@@ -284,6 +284,17 @@ fn installed_with(
     profile: Profile,
     old: PolicyChain,
 ) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
+    installed_clients(5, seed, rows, profile, old)
+}
+
+/// [`installed_with`] for clients 1 to `clients` only.
+fn installed_clients(
+    clients: u8,
+    seed: u32,
+    rows: u16,
+    profile: Profile,
+    old: PolicyChain,
+) -> (RibManager, mpsc::Sender<RibUpdate>, Model) {
     let Exchange {
         mut manager,
         primary,
@@ -302,12 +313,15 @@ fn installed_with(
         refreshes: Vec::new(),
         replies: Vec::new(),
     };
-    for n in 1..=5 {
+    for n in 1..=clients {
         for message in model.join(n, 1) {
             manager.handle_update(message);
         }
     }
     for source in 1..=5 {
+        if !model.sources.contains_key(&source) {
+            continue;
+        }
         for i in 0..rows {
             if let Some(route) = model.path(seed, i, source) {
                 model.paths.insert((i, source), route);
@@ -907,6 +921,100 @@ fn a_restarted_build_frees_its_pages_and_repairs_losing_paths() {
             walk_pending(&mut manager, &mut model, pending);
             model.check(&manager, &context);
         });
+    }
+}
+
+/// The clients of a reload can leave their group during its scan: a slow one
+/// moves out in pages of its own, a session can end. The last one takes the
+/// table along that a restarted scan would compare with. An overflow after
+/// that, or before it with the restart still to come, ends in the one-turn
+/// commit.
+#[test]
+fn an_overflow_without_the_old_group_commits_in_one_turn() {
+    const TABLE: u16 = 8192;
+    for (clients, slow, overflows_first) in [1, 2]
+        .into_iter()
+        .flat_map(|n| [true, false].map(|slow| (n, slow)))
+        .flat_map(|(n, slow)| [true, false].map(|first| (n, slow, first)))
+    {
+        let context = format!("clients={clients} slow={slow} overflows_first={overflows_first}");
+        let profile = Profile {
+            per_client_best: false,
+            control: false,
+        };
+        let (mut manager, _primary, mut model) =
+            installed_clients(clients, 1, TABLE, profile, community_chain(OLD));
+        manager.initial_member_replays.min_routes = Some(1);
+        let peers = model.peers();
+        let old = manager.grouped_member_of(peers[0]).unwrap();
+        model.policy = community_chain(NEW);
+        let isolate = |manager: &mut RibManager| {
+            for &peer in &peers {
+                manager.handle_update(RibUpdate::PeerSlowState {
+                    peer,
+                    session_id: 1,
+                    slow,
+                });
+            }
+        };
+        // Slow clients leave one after another. The actor serves those that
+        // wait between the pages of a build that started after them. A lone
+        // client waits like that behind one of another group.
+        if slow && clients > 1 {
+            isolate(&mut manager);
+            assert!(manager.slow_handoff_runnable(), "{context}");
+        }
+        let (command, mut response) = reload_command(&peers, &model.policy);
+        manager.accept_authoritative_replacement(command);
+        for _ in 0..4 {
+            manager.advance_first_group_build();
+        }
+        assert!(manager.first_group_build.is_some(), "{context}");
+        let leave = |manager: &mut RibManager, model: &mut Model| {
+            assert!(manager.group_ribs.contains_key(&old), "{context}");
+            if slow {
+                if clients == 1 {
+                    isolate(manager);
+                }
+                while manager.slow_handoff_runnable() {
+                    manager.advance_slow_handoff();
+                }
+            } else {
+                for n in 1..=clients {
+                    let end = model.leave(n);
+                    manager.handle_update(end);
+                }
+            }
+            assert!(!manager.group_ribs.contains_key(&old), "{context}");
+        };
+        let overflow = |manager: &mut RibManager, model: &mut Model| {
+            for source in 3..=5 {
+                manager.handle_update(model.touch(source, 7));
+                drain_route_chunks(manager);
+            }
+            manager.advance_first_group_build();
+            assert!(manager.first_group_retiring_rows().is_some(), "{context}");
+        };
+        if overflows_first {
+            overflow(&mut manager, &mut model);
+            leave(&mut manager, &mut model);
+        } else {
+            leave(&mut manager, &mut model);
+            overflow(&mut manager, &mut model);
+        }
+        assert!(response.try_recv().is_err(), "{context}");
+        build(&mut manager);
+        let mut fallbacks = vec![("reload_build", "source_changed", 1.0)];
+        if overflows_first {
+            fallbacks.insert(0, ("reload_build", "scan_repair_limit", 1.0));
+        }
+        assert_paced_fallbacks_where(&manager.metrics, |job| job == "reload_build", &fallbacks);
+        let pending = response.try_recv().unwrap().unwrap();
+        walk_pending(&mut manager, &mut model, pending);
+        if slow {
+            assert!(model.clients.keys().copied().eq(1..=clients));
+            model.check(&manager, &context);
+        }
     }
 }
 
