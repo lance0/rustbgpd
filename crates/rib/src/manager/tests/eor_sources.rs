@@ -307,6 +307,66 @@ async fn returning_source_reaches_the_helper_before_end_of_rib() {
     }
 }
 
+/// A route refresh that came during the wait is answered right behind the
+/// End-of-RIB, not at the next one-second resync tick. With `sources` false
+/// only route selection waits, and the refresh with it.
+#[tokio::test(start_paused = true)]
+async fn refresh_inside_the_wait_is_answered_behind_end_of_rib() {
+    let families = [V4, (Afi::L2Vpn, Safi::Evpn), (Afi::Ipv4, Safi::MplsVpn)];
+    for (family, sources) in families.into_iter().flat_map(|f| [(f, true), (f, false)]) {
+        let (tx, rx) = mpsc::channel(64);
+        let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let waiters = vec![source(X, &[family]), source(HELPER, &[family])];
+        let manager = if sources {
+            install(manager, waiters)
+        } else {
+            manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: MARKER,
+                waiters,
+            })
+        };
+        let actor = tokio::spawn(manager.run());
+        let (helper, mut output) = session(HELPER, 1, open(&[family]));
+        let (returned, _x) = session(X, 1, open(&[family]));
+        for message in helper.into_iter().chain(returned) {
+            tx.send(message).await.unwrap();
+        }
+        tx.send(end_of_rib(HELPER, 1, family)).await.unwrap();
+        tx.send(RibUpdate::RouteRefreshRequest {
+            peer: HELPER,
+            session_id: 1,
+            afi: family.0,
+            safi: family.1,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        })
+        .await
+        .unwrap();
+        // Between two ticks, so that neither one is due by chance.
+        tokio::time::sleep(Duration::from_millis(5_300)).await;
+        while let Ok(update) = output.try_recv() {
+            assert!(update.end_of_rib.is_empty() && update.refresh_markers.is_empty());
+        }
+        let end = Instant::now();
+        tx.send(end_of_rib(X, 1, family)).await.unwrap();
+        let mut marker = false;
+        loop {
+            let update = output.recv().await.unwrap();
+            marker |= update.end_of_rib.contains(&family);
+            if !update.refresh_markers.is_empty() {
+                break;
+            }
+        }
+        assert!(marker, "{family:?}, {sources}: answered before End-of-RIB");
+        let waited = end.elapsed();
+        assert!(
+            waited <= Duration::from_millis(20),
+            "{family:?}, {sources}: {waited:?}"
+        );
+        drop(tx);
+        actor.await.unwrap();
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn source_that_flaps_before_its_end_of_rib_is_waited_for_again() {
     let mut manager = planned(vec![source(X, &[V4])]);

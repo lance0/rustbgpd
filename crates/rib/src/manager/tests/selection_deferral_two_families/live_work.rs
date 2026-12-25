@@ -12,6 +12,7 @@ mod conditions;
 mod loss;
 mod prepared_reload;
 mod reload_release;
+mod waiting_clients;
 
 const TAG: u32 = 0xfde8_0001;
 

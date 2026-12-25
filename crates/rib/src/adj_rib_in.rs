@@ -1412,7 +1412,12 @@ impl AdjRibIn {
     }
 
     pub(crate) fn unicast_prefix_count(&self) -> usize {
-        self.prefix_index.family_len(Afi::Ipv4) + self.prefix_index.family_len(Afi::Ipv6)
+        self.unicast_prefix_counts().iter().sum()
+    }
+
+    /// Distinct prefixes, `[IPv4, IPv6]`. O(1).
+    pub(crate) fn unicast_prefix_counts(&self) -> [usize; 2] {
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| self.prefix_index.family_len(afi))
     }
 
     /// Every allocated unicast slot, vacancies included, so a checkpointed

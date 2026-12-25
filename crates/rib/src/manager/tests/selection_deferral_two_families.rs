@@ -1,6 +1,7 @@
 //! A startup hold on one unicast family beside the other family's sessions.
 
 mod early_clients;
+mod late_joiners;
 
 use super::*;
 

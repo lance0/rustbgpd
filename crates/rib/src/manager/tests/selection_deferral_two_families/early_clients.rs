@@ -171,6 +171,7 @@ fn early_clients_match_a_fresh_table_after_mid_release_changes() {
 fn proof_work_of_a_client_joining_mid_release_is_bounded_by_the_page() {
     let peaks = [4_096, 16_384].map(|rows| {
         let (mut manager, mut clients) = held(rows, 1);
+        manager.initial_member_replays.min_routes = Some(1);
         let mut early = Table::new();
         manager.handle_update(end_of_rib(SOURCE, V4));
         while early.len() < rows as usize / 2 || manager.release_delivery_pending() {
@@ -186,14 +187,25 @@ fn proof_work_of_a_client_joining_mid_release_is_bounded_by_the_page() {
             manager.advance_unicast_release();
             peak = peak.max(proof_visits() - before);
         }
+        // The half that it lacks goes out in pages.
+        manager.resync_dirty_peers_bounded();
+        let late_peer = peer_v4(early_client(1));
+        assert!(manager.is_initial_member_replay(late_peer));
         let mut joined = Table::new();
-        drain_resync_ticks(&mut manager);
+        let mut markers = receive(&mut late, &mut joined);
+        for _ in 0..200 {
+            manager.wake_initial_member_replay();
+            let before = proof_visits();
+            manager.service_initial_member_replay();
+            peak = peak.max(proof_visits() - before);
+            markers += receive(&mut late, &mut joined);
+        }
+        assert!(!manager.is_initial_member_replay(late_peer));
         receive(&mut clients[0], &mut early);
-        let markers = receive(&mut late, &mut joined);
         assert_eq!((joined.len(), markers), (rows as usize, 1));
         assert_eq!(joined, early);
         peak
     });
-    // Both clients take the page in one turn.
+    // Both clients take a page of the release in one turn.
     assert!(peaks[1] <= 2 * peaks[0], "record visits {peaks:?}");
 }

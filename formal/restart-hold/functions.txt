@@ -1,9 +1,9 @@
-reviewed: fbe2359b5967fe9d
+reviewed: d0dab20d521b62d4
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::classify_session 7332afe96f79ad03
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::await_collision_failback_refresh 4687c43d88354cdb
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::evaluate_family 5b5a4f15d03a2911
 crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows 7d34357e0b2e7110
-crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 0cb82e890d6457cc
 crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_unicast_prefix fad7c94c7795c966
 crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row ab035f05e08532fc
 crates/rib/src/manager/peer_lifecycle.rs RibManager::advertises_exempt_row 49d438981bbb6f06
