@@ -193,6 +193,8 @@ struct Receiver {
     /// Its session if it is back in a group after it was slow.
     rejoined: Option<u64>,
     rows: BTreeMap<Prefix, Vec<u32>>,
+    /// Those of `rows` that are from its last session.
+    kept: BTreeSet<Prefix>,
     received: usize,
 }
 
@@ -261,6 +263,17 @@ impl Lab {
     }
 
     fn with_early_v6(room: usize, early_v6: Vec<Route>, context: String) -> Self {
+        Self::after(room, early_v6, context, |_| LATE)
+    }
+
+    /// `before` happens when the clients have their routes and no hold began.
+    /// It says how many IPv4 routes come in the hold.
+    fn after(
+        room: usize,
+        early_v6: Vec<Route>,
+        context: String,
+        before: impl FnOnce(&mut Self) -> u32,
+    ) -> Self {
         let (_tx, rx) = mpsc::channel(64);
         let waiter = |address, family| SelectionDeferralWaiterConfig {
             peer: peer_v4(address).into(),
@@ -287,13 +300,14 @@ impl Lab {
         lab.routes(OTHER, 100_000..100_000 + EARLY, 0..0, 1);
         lab.m.handle_update(update(OTHER, lab.early_v6.clone()));
         drain_route_chunks(&mut lab.m);
+        let late = before(&mut lab);
         lab.m.pending_group_admitted.set_test_daemon_limit(room);
         for (source, family) in [(SOURCE, V4), (V6_WAITER, V6)] {
             for update in receive_only_waiter(peer_v4(source), 1, &[family]) {
                 lab.m.handle_update(update);
             }
         }
-        lab.routes(SOURCE, 0..LATE, 0..0, 1);
+        lab.routes(SOURCE, 0..late, 0..0, 1);
         lab.m.handle_update(update(V6_WAITER, v6_rows(30)));
         drain_route_chunks(&mut lab.m);
         lab.m.handle_update(end_of_rib(SOURCE, V4));
@@ -318,6 +332,19 @@ impl Lab {
         };
         *sendable_families = vec![V4, V6];
         *export_policy = denied.then(deny_some);
+        // It keeps its routes when its session ends.
+        self.m
+            .handle_update(RibUpdate::SetPeerGracefulRestartContext {
+                peer: peer_v4(CLIENTS[at]),
+                session_id: session,
+                peer_restart_state: false,
+                peer_gr_helper: true,
+                peer_restart_time: 120,
+                peer_gr_families: vec![V4, V6],
+                peer_enhanced_refresh: true,
+                peer_llgr_families: vec![],
+                local_llgr_stale_time: 0,
+            });
         self.m.handle_update(up);
         let new = Receiver {
             rx,
@@ -327,6 +354,7 @@ impl Lab {
             early,
             rejoined: None,
             rows: BTreeMap::new(),
+            kept: BTreeSet::new(),
             received: 0,
         };
         if at < self.clients.len() {
@@ -511,7 +539,14 @@ impl Lab {
                 }
                 for row in update.announce.iter() {
                     client.received += 1;
+                    client.kept.remove(&row.prefix);
                     client.rows.insert(row.prefix, row.communities().to_vec());
+                }
+                for end in &update.end_of_rib {
+                    let gone = client.kept.extract_if(.., |key| prefix_family(key) == *end);
+                    for prefix in gone {
+                        client.rows.remove(&prefix);
+                    }
                 }
                 let v4 = client.v4();
                 assert!(v4 <= most, "{}: {v4} of {most}", self.context);
@@ -1214,17 +1249,22 @@ fn a_replay_beside_a_hold_counts_the_withdrawals_that_the_client_missed() {
 fn an_empty_released_family_costs_one_pass() {
     use super::super::grouped_move_work::measured;
     for room in [0, usize::MAX] {
-        for first in [false, true] {
-            let mut lab = Lab::new(room, format!("room {room}, blackhole first {first}"));
-            if first {
-                lab.step(Step::Wide);
-            }
-            lab.routes(SOURCE, 0..0, 0..LATE, 1);
-            lab.routes(OTHER, 0..0, 100_000..100_000 + EARLY, 1);
-            if !first {
+        for left in [false, true] {
+            let context = format!("room {room}, its routes left in the hold {left}");
+            let mut lab = Lab::after(room, early_v6(), context, |lab| {
+                if left {
+                    return LATE;
+                }
+                lab.routes(OTHER, 0..0, 100_000..100_000 + EARLY, 1);
                 lab.settle();
-                lab.step(Step::Wide);
+                0
+            });
+            if left {
+                lab.routes(SOURCE, 0..0, 0..LATE, 1);
+                lab.routes(OTHER, 0..0, 100_000..100_000 + EARLY, 1);
+                lab.settle();
             }
+            lab.step(Step::Wide);
             lab.settle();
             // The count that reads show has that route.
             assert!(lab.clients.iter().all(|client| client.v4() == 0));
@@ -1332,6 +1372,213 @@ fn a_slow_client_without_a_record_follows_the_released_family() {
                 assert!(after.0 - before.0 < 0.5, "{steps:?}: refused again");
                 assert_eq!(after.1, before.1, "{steps:?}: sent again");
                 lab.finish(&steps);
+            }
+        }
+    }
+}
+
+/// A blackhole host route, IPv4 or IPv6.
+fn host_blackhole(slot: usize) -> Route {
+    let mut row = blackhole(false);
+    let address = Ipv6Addr::new(0x2001, 0xdb8, 0xfffd, 0, 0, 0, 0, 1);
+    row.prefix = [
+        Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32)),
+        Prefix::V6(Ipv6Prefix::new(address, 128)),
+    ][slot];
+    if slot == 0 {
+        row.next_hop = Ipv4Addr::LOCALHOST.into();
+    }
+    row
+}
+
+impl Lab {
+    /// A new export policy that denies blackholes or allows them, for all
+    /// clients `together` or for the first one.
+    fn blackhole_policy(&mut self, denied: bool, together: bool) {
+        use super::super::update_groups::{
+            batch_replacements, deny_statement, finish_paced_replacements,
+        };
+        let mut policy = deny_prefixes_chain(&[]);
+        if denied {
+            let mut deny = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+            deny.prefix = None;
+            deny.match_community = vec![rustbgpd_policy::CommunityMatch::Standard {
+                value: rustbgpd_wire::COMMUNITY_BLACKHOLE,
+            }];
+            policy.policies[0].policy.entries.push(deny);
+        }
+        if together {
+            let (reply, mut response) = oneshot::channel();
+            self.m
+                .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: batch_replacements(&CLIENTS.map(peer_v4), &policy),
+                    reply,
+                });
+            let pending = response.try_recv().unwrap().unwrap();
+            finish_paced_replacements(&mut self.m, pending, &policy);
+        } else {
+            let (reply, _) = oneshot::channel();
+            self.m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                peer: peer_v4(CLIENTS[0]),
+                expected_registration: None,
+                export_policy: Some(policy),
+                reply,
+            });
+        }
+    }
+
+    fn delete(&mut self, prefix: Prefix) {
+        let (reply, _) = oneshot::channel();
+        self.m.handle_update(RibUpdate::WithdrawInjected {
+            prefix,
+            path_id: 0,
+            allow_missing: true,
+            owner: String::new(),
+            override_owner: false,
+            reply,
+        });
+    }
+}
+
+/// What happens to the client after a new policy has denied its blackhole.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum After {
+    Stays,
+    /// It reads the change late.
+    FullWriter,
+    /// Its session ends before it reads the change, and it returns in the hold.
+    Returns,
+    /// The same, but the change was never queued.
+    FullWriterAndReturns,
+}
+
+/// A new policy denies blackholes in the hold. The client loses its one at
+/// once, also in the family that is held, with a record of sent routes and
+/// without. A learned route at the same prefix follows as soon as its family
+/// is released.
+fn a_denied_blackhole_leaves(room: usize, early: bool, slot: usize, together: bool, after: After) {
+    use super::super::outbound_prefix_limits::fill_writer;
+    let peer = peer_v4(CLIENTS[0]);
+    for learned in [false, true] {
+        let context = format!(
+            "room {room}, before the hold {early}, slot {slot}, together {together}, {after:?}, \
+             learned {learned}"
+        );
+        let mut lab = Lab::new(room, context.clone());
+        if !early {
+            lab.step(Step::Reconnect);
+            lab.settle();
+        }
+        let row = host_blackhole(slot);
+        let prefix = row.prefix;
+        lab.inject(row.clone());
+        lab.settle();
+        assert!(lab.clients[0].rows.contains_key(&prefix), "{context}");
+        let has_record = lab.m.initial_group_admitted(peer).is_some();
+        assert_eq!(has_record, room > 0, "{context}");
+
+        let full = [After::FullWriter, After::FullWriterAndReturns].contains(&after);
+        let full = full.then(|| fill_writer(&lab.m, peer));
+        lab.blackhole_policy(true, together);
+        lab.m.resync_dirty_peers_bounded();
+        if learned {
+            let mut route = row;
+            set_peer(&mut route, peer_v4(OTHER));
+            route.origin_type = crate::route::RouteOrigin::Ibgp;
+            route.attributes = v6_rows(1)[0].attributes.clone();
+            lab.m.handle_update(update(OTHER, vec![route]));
+            drain_route_chunks(&mut lab.m);
+        }
+        lab.delete(prefix);
+        let returns = [After::Returns, After::FullWriterAndReturns].contains(&after);
+        if returns {
+            let kept = std::mem::take(&mut lab.clients[0].rows);
+            lab.step(Step::Reconnect);
+            lab.clients[0].kept = kept.keys().copied().collect();
+            lab.clients[0].rows = kept;
+        }
+        drop(full);
+        lab.settle();
+        assert!(lab.m.selection_deferred(V6), "{context}");
+        let has = lab.clients[0].rows.contains_key(&prefix);
+        // What a returned client has may be the learned route, so it stays
+        // until the family is released.
+        if !(returns && learned && slot == 1) {
+            assert_eq!(has, learned && slot == 0, "{context}: in the hold");
+        }
+        lab.m.handle_update(end_of_rib(V6_WAITER, V6));
+        drain_unicast_release(&mut lab.m);
+        lab.settle();
+        let has = lab.clients[0].rows.get(&prefix);
+        let want = learned.then(Vec::new);
+        assert_eq!(has, want.as_ref(), "{context}: at the end");
+        assert!(!lab.m.dirty_peers.contains(&peer), "{context}");
+    }
+}
+
+#[test]
+fn a_denied_blackhole_leaves_a_client_without_a_record_in_the_hold() {
+    for room in [0, usize::MAX] {
+        for early in [false, true] {
+            for slot in [0, 1] {
+                for together in [false, true] {
+                    for after in [
+                        After::Stays,
+                        After::FullWriter,
+                        After::Returns,
+                        After::FullWriterAndReturns,
+                    ] {
+                        a_denied_blackhole_leaves(room, early, slot, together, after);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A policy change sends all clients a blackhole, and then the hold begins. No
+/// record says so, but the local route's own mark on each client does. When the
+/// blackhole is deleted or denied, it leaves in the hold.
+#[test]
+fn a_blackhole_from_a_policy_change_before_the_hold_leaves_without_a_record() {
+    for room in [0, usize::MAX] {
+        for slot in [0, 1] {
+            for slow in [false, true] {
+                for denied in [false, true] {
+                    let context =
+                        format!("room {room}, slot {slot}, slow {slow}, denied again {denied}");
+                    let row = host_blackhole(slot);
+                    let prefix = row.prefix;
+                    let mut lab = Lab::after(room, early_v6(), context.clone(), |lab| {
+                        lab.blackhole_policy(true, true);
+                        lab.inject(row);
+                        lab.settle();
+                        assert!(!lab.clients[0].rows.contains_key(&prefix));
+                        lab.blackhole_policy(false, true);
+                        LATE
+                    });
+                    let peer = peer_v4(CLIENTS[0]);
+                    let has = |lab: &Lab| lab.clients[0].rows.contains_key(&prefix);
+                    assert!(has(&lab), "{context}");
+                    let has_record = lab.m.initial_group_admitted(peer).is_some();
+                    assert_eq!(has_record, room > 0, "{context}");
+                    if slow {
+                        lab.step(Step::Slow(true));
+                    }
+                    if denied {
+                        lab.blackhole_policy(true, true);
+                    } else {
+                        lab.delete(prefix);
+                    }
+                    lab.settle();
+                    assert!(lab.m.selection_deferred(V6), "{context}");
+                    assert!(!has(&lab), "{context}: in the hold");
+                    lab.m.handle_update(end_of_rib(V6_WAITER, V6));
+                    drain_unicast_release(&mut lab.m);
+                    lab.settle();
+                    assert!(!has(&lab), "{context}: at the end");
+                    assert!(!lab.m.dirty_peers.contains(&peer), "{context}");
+                }
             }
         }
     }
