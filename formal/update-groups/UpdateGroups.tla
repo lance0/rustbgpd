@@ -185,9 +185,10 @@ ToMember(S, c, t0, t1, lose) ==
          \* A change of a family that it has whole reaches it as if it were in step.
          [] k.replay = "off" /\ k.dirty ->
               LET now == Part(part, k.ahead)
-                  \* An injected route of a held family asks for all of it again.
+                  \* An injected route of a held family goes out with all of the other
+                  \* one again, or waits for the release if `lose`.
                   behind == [k EXCEPT !.extras = @ \cup flips,
-                                      !.ahead = IF changed \cap S.held = {} THEN @ ELSE {}]
+                                      !.ahead = IF changed \cap S.held = {} \/ lose THEN @ ELSE {}]
               IN IF Empty(now) THEN [cl |-> behind, net |-> n]
                  ELSE IF ~Room(n) THEN [cl |-> [behind EXCEPT !.ahead = {}], net |-> n]
                  ELSE [cl |-> [behind EXCEPT !.base = Moved(@, new, k.ahead)], net |-> Put(c, n, now, new, TRUE)]

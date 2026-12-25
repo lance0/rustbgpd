@@ -36,20 +36,6 @@ resolved.
   [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
   send it again.
 
-- **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
-  This affects a rustbgpd VTEP that receives such prefixes, for example from a
-  sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
-  shown as installed and no drop counter rises. Its packets go out with the
-  L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
-  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
-  route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
-  that A-D route, so receivers refuse their prefixes and count them as
-  `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
-  `overlay_index_mode = "interface_less"` on the sender. `"gateway_ip"` works
-  too if the receiver is newer than v0.90.0. Such a receiver refuses an ESI
-  prefix (`router_mac_conflict`) when its VTEP also has ordinary prefixes with
-  another Router MAC.
-
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -459,6 +445,28 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
+- **A route source that drops while route selection resumes after a planned
+  restart can hold the RIB for a long time.** For a source that keeps its
+  routes through Graceful Restart, from more than 1,024 routes, all of its
+  prefixes are then checked against export policy again in one step. The step
+  grows with the source's routes, the policy statements and the number of
+  update groups: about 7 s for 100,000 routes, 10,500 statements and one group
+  on a busy machine. Sessions stay up and `/readyz` stays 200, but updates from
+  other neighbors wait for the step and for part of the remaining release. Look
+  for `slow RIB actor turn` with `kind` `peer_lifecycle` in the log and
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
+  It ends by itself, so do not restart the daemon.
+
+- **Some forced outbound resends beside a waiting family still take one step.**
+  After a planned restart, while one unicast family still waits for End-of-RIB,
+  a forced resend (for example `rbgp gshut`) runs in one step for clients that
+  keep a record of sent routes until the wait ends. The other clients get it in
+  pages. If the wait ends in the middle of these pages and the client has got
+  more than 1,024 new routes since they began, the resend starts again in one
+  step, and the client can get some routes twice.
+  `bgp_rib_paced_fallback_total{job="grouped_resync",cause="group_changed"}`
+  counts this.
+
 - **Many clients that join together can wait long for their first table while
   many routes keep changing.** The RIB then sends the changes and the tables in
   turns, and clients that fall too far behind the others no longer share the
@@ -484,6 +492,28 @@ resolved.
   waits for End-of-RIB, for example after its own restart, uses its own timer.
 
 ## Resolved
+
+- **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
+  (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
+  such a prefix, for example from a sender with `overlay_index_mode = "esi"`,
+  and no drop counter rose. Its packets went out with the L3VNI and the MAC in
+  the route (`overlay_index_mac`). A Linux VTEP drops them unless that MAC is
+  its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D
+  per EVI route. rustbgpd now keeps the route in the BGP table and reflects it,
+  but does not install it, and counts it in `evpn_ip_vrf_remote_prefix_drops`
+  with the reason `unsupported_esi_overlay_index`. A route for the same prefix
+  without an ESI is installed. On the sender, use
+  `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
+  receiver runs v0.90.1 or later.
+
+- **A client without a sent-route record could get the same routes many times
+  while an address family waited after a restart (affected: v0.90.1).** The
+  daemon had no space left to record what it sent to the client, and one family
+  was already released. The client then got all routes of its released families
+  again after each change of a VPN route while IPv4 or IPv6 unicast waited, of
+  an IPv4 or IPv6 route while a VPN family waited, or of a local blackhole
+  route of the waiting family that is not a host route. The routes were right,
+  but this cost CPU time and bandwidth until the last family was released.
 
 - **Clients that joined during a planned restart could hold the RIB for a long
   time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
@@ -664,6 +694,15 @@ resolved.
   its injection was withdrawn at once. FlowSpec rules were not affected. In the
   opposite case, where reloads replaced a denied blackhole by a learned route,
   the withdrawal of that route could go out before the wait ended.
+
+- **A client that had fallen behind could wait for a route refresh until the end
+  of a planned restart (affected: v0.88.0 to v0.90.1).** If the export policy
+  changed while one address family
+  [waited for its neighbors](configuration.md#planned-restart-wait-for-returning-neighbors),
+  and the client's full queue then refused an update, a route refresh got no
+  answer and a raised or removed outbound prefix limit sent no more routes
+  until the last family was released. New changes still went out, and the
+  client's routes were right after the wait.
 
 - **A dynamic neighbor's old route could stay in use after a reconnect although
   rustbgpd refused the new version (fixed in v0.90.1).** In v0.90.0 and
@@ -1129,28 +1168,29 @@ resolved.
   for such a peer, without that note, after the RIB sends it a change the RIB
   cannot count.
 
-  A withdrawal can also wait if you change export policy during the hold
+  Other changes can also wait if you change export policy during the hold
   and the client's sent-route record cannot grow. The RIB keeps the record
-  to withdraw routes the new policy denies. A new RTBH host route or a
-  withdrawal batched with an announcement that needs more space can wait
-  through the remaining selection window and the sweep of old routes.
-  A standalone withdrawal needs no extra space. See
+  to withdraw routes the new policy denies. A new RTBH host route, or the
+  withdrawal of another route together with an announcement that needs more
+  space, can wait through the remaining selection window and the sweep of old
+  routes. A deleted RTBH route does not wait for that: its withdrawal goes out
+  as soon as the client can take it, or once a release of the other address
+  family that is still running has ended. Until the hold ends and the old
+  routes are swept, such a client can still keep an RTBH route that a second
+  policy change denies while its outbound queue is full, and an injected host
+  route that only loses its `BLACKHOLE` community can keep that community
+  there. If the policy changes before the first family is released, the client
+  can miss most routes of that family, or keep their old attributes, until the
+  other family is released too. If the record names more than 1,024 routes to
+  withdraw, a route refresh for a released family can get no answer, and new
+  changes then also wait, until the last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
-- **A client without a sent-route record can get the same routes many times
-  while an address family waits after a restart.** The daemon had no space left
-  for the record, as above, and one family is already released. Then the client
-  gets all routes of its released families again after each change of a VPN
-  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
-  family waits, or of a local blackhole route of the waiting family that is not
-  a host route. Changes that come together cost one such pass. The routes are
-  right, but this costs CPU time and bandwidth until the last family is
-  released.
-
-  The advertised route count of such a client can be wrong during the wait. The
-  routes that it gets do not depend on this count, but a new or lower
-  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
-  against it.
+- **The advertised route count of a client without a sent-route record can be
+  wrong while an address family waits after a restart.** The daemon had no
+  space left for the record, as above. The routes that the client gets do not
+  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
+  `max_prefixes_out_ipv6_unicast` is checked against it.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

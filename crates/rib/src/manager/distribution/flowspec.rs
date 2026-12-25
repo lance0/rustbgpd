@@ -751,6 +751,7 @@ impl RibManager {
             });
         #[cfg(test)]
         let reserved = changed_keys.capacity();
+        let mut flowspec_ribs = None;
 
         for key in affected {
             checkpoint();
@@ -789,6 +790,7 @@ impl RibManager {
                 self.flowspec_validation.selection_candidates(
                     key,
                     &self.ribs,
+                    &mut flowspec_ribs,
                     &self.loc_rib,
                     &checkpoint,
                 )

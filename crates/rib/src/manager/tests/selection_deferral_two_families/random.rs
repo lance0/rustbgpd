@@ -7,6 +7,7 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod late_clients;
 mod live_family;
 mod record_in_use;
 mod returning_client;
@@ -273,7 +274,7 @@ impl Client {
             }
             for key in update.unicast_withdrawals() {
                 let stale = self.kept.stale.remove(key);
-                let stale = stale.filter(|_| !self.kept.may_be_injected(key));
+                let stale = stale.filter(|_| !self.kept.injected.contains(key));
                 let old = self.rows.remove(key).or(stale.map(|(row, _)| row));
                 self.owed.remove(key);
                 self.exempt.remove(key);
@@ -380,6 +381,9 @@ struct Shape {
     stale: Option<u8>,
     /// Only neighbor 8 is awaited.
     late_hold: bool,
+    /// Rows from which a client's first table waits for a quiet turn. With a
+    /// large value a client connects in the middle of a release.
+    defer: usize,
 }
 
 /// An export policy that tags with `tag` and denies what `bits` choose.
@@ -440,9 +444,6 @@ enum Extra {
     Denials,
 }
 
-/// A policy, and the injected routes that its group has had.
-type PolicyGroup = (Option<PolicyChain>, BTreeSet<(Prefix, u32)>);
-
 struct World {
     actor: Pin<Box<dyn Future<Output = RibManager>>>,
     tx: mpsc::Sender<RibUpdate>,
@@ -451,9 +452,6 @@ struct World {
     clients: Vec<Client>,
     /// What the clients that are away still have.
     away: BTreeMap<u8, returning_client::Kept>,
-    /// Each policy that clients have, and the injected routes that their
-    /// group has had.
-    groups: Vec<PolicyGroup>,
     /// How many of the keys are in use.
     keys: usize,
     /// The sessions of the neighbors that only send.
@@ -755,6 +753,7 @@ impl World {
             deny: false,
             stale: None,
             late_hold: false,
+            defer: 0,
         };
         adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);
@@ -774,7 +773,7 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
-        manager.initial_dump_defer_min_routes = 0;
+        manager.initial_dump_defer_min_routes = shape.defer;
         manager.first_group_build_min_routes = shape.build;
         manager.initial_member_replays.min_routes = Some(shape.threshold);
         TEST_PAGE_ROWS.set(shape.page);
@@ -790,7 +789,6 @@ impl World {
             shape,
             clients: Vec::new(),
             away: BTreeMap::new(),
-            groups: Vec::new(),
             keys: KEYS,
             senders: BTreeMap::new(),
             input: Input::new(),
@@ -1182,7 +1180,6 @@ impl World {
         self.touch(prefix);
         let rows = self.input.entry(LOCAL).or_default();
         rows.insert((prefix, 0), row.clone());
-        self.note_injected(prefix);
         self.log(|| format!("local {prefix:?}"));
         self.send(inject(row)).await;
     }
@@ -1245,7 +1242,6 @@ impl World {
             self.seen.joins_beside_injected += usize::from(injected);
         }
         self.clients.push(client);
-        self.note_joined_groups();
         for message in registration(n, session, out, self.shape, families, policy, true) {
             self.send(message).await;
         }
@@ -1489,8 +1485,6 @@ impl World {
             }
         }
         self.log(|| format!("reload {only:?} undo {undo:?} two {}", other != policy));
-        let groups = self.groups.clone();
-        self.note_joined_groups();
         if replacements.is_empty() {
             return;
         }
@@ -1546,9 +1540,6 @@ impl World {
             client.policy.clone_from(&old[&client.n]);
             replacement.export_policy.clone_from(&old[&client.n]);
         }
-        // The groups from before it are still there.
-        self.groups.splice(..0, groups);
-        self.note_joined_groups();
         let (reply, response) = oneshot::channel();
         self.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: replacements.clone(),

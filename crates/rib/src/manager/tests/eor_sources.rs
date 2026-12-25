@@ -1180,7 +1180,7 @@ async fn the_end_of_the_wait_frees_kept_routes_in_bounded_pages() {
             };
             outputs.push(up(&mut manager, peer, 1, open));
             manager.record_hold_exempt_withdrawn(
-                crate::manager::HoldWithdrawOwner::Peer(peer),
+                peer,
                 (0..ROWS).map(|index| {
                     let host = Ipv4Prefix::new(Ipv4Addr::from(0x0a02_0000 + index), 32);
                     (Prefix::V4(host), 0)
@@ -1260,7 +1260,7 @@ async fn source_lost_after_the_limit_ends_the_wait_behind_its_paged_restart() {
     let mut helper = up(&mut manager, HELPER, 1, helper_only());
     let mut table = Table::stale(&octets);
     assert_eq!(table.read(&mut helper, &octets), 0);
-    let owner = crate::manager::HoldWithdrawOwner::Peer(HELPER);
+    let owner = HELPER;
     let host = |index| Ipv4Prefix::new(Ipv4Addr::from(0x0a02_0000 + index), 32);
     manager.record_hold_exempt_withdrawn(
         owner,

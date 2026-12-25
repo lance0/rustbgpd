@@ -77,7 +77,6 @@ impl RibManager {
     }
 
     #[expect(
-        clippy::too_many_lines,
         clippy::too_many_arguments,
         reason = "VPN staging mirrors unicast multipath/single-best distribution context for RR/export parity"
     )]
@@ -93,6 +92,40 @@ impl RibManager {
     ) {
         let mut export = None;
         let mut start_export = || TypedExport::new(partition.take(), keys.len());
+        Self::stage_vpn_routes_with_export(
+            context,
+            keys.iter(),
+            target,
+            rtc_filter,
+            vpn_announce,
+            vpn_withdraw,
+            &mut export,
+            &mut start_export,
+            checkpoint,
+        );
+        if let Some(export) = export {
+            export.retire(checkpoint);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "VPN staging mirrors unicast multipath/single-best distribution context for RR/export parity"
+    )]
+    pub(in crate::manager) fn stage_vpn_routes_with_export<'a, 'e, I>(
+        context: &crate::manager::VpnLabeledStagingContext<'_>,
+        keys: I,
+        target: &mut super::ExportTarget<'_>,
+        rtc_filter: Option<&crate::manager::RtcMembership>,
+        vpn_announce: &mut Vec<VpnRibRoute>,
+        vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        export: &mut Option<TypedExport<'e>>,
+        start_export: &mut impl FnMut() -> TypedExport<'e>,
+        checkpoint: &mut impl FnMut(),
+    ) where
+        I: IntoIterator<Item = &'a VpnRouteKey>,
+    {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
@@ -266,13 +299,13 @@ impl RibManager {
                         continue;
                     }
 
-                    let aspath_str = if needs_as_path_string {
-                        candidate
-                            .as_path()
-                            .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
-                    } else {
-                        String::new()
-                    };
+                    let aspath_str = needs_as_path_string.then(|| {
+                        export.get_or_insert_with(&mut *start_export).aspath_str(
+                            &candidate.attributes,
+                            candidate.as_path(),
+                            &mut || checkpoint.borrow_mut()(),
+                        )
+                    });
                     let aspath_len = candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len);
                     let origin_asn = candidate
                         .as_path()
@@ -284,7 +317,7 @@ impl RibManager {
                         extended_communities: candidate.extended_communities(),
                         communities: candidate.communities(),
                         large_communities: candidate.large_communities(),
-                        as_path_str: &aspath_str,
+                        as_path_str: aspath_str.as_deref().unwrap_or(""),
                         as_path: candidate.as_path(),
                         as_path_len: aspath_len,
                         origin_asn,
@@ -311,7 +344,7 @@ impl RibManager {
                     modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
-                        let nh = export.get_or_insert_with(&mut start_export).apply(
+                        let nh = export.get_or_insert_with(&mut *start_export).apply(
                             &mut modified.attributes,
                             &result.modifications,
                             &mut || checkpoint.borrow_mut()(),
@@ -622,12 +655,13 @@ impl RibManager {
                 continue;
             }
 
-            let aspath_str = if needs_as_path_string {
-                best.as_path()
-                    .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
-            } else {
-                String::new()
-            };
+            let aspath_str = needs_as_path_string.then(|| {
+                export.get_or_insert_with(&mut *start_export).aspath_str(
+                    &best.attributes,
+                    best.as_path(),
+                    &mut || checkpoint.borrow_mut()(),
+                )
+            });
             let aspath_len = best.as_path().map_or(0, rustbgpd_wire::AsPath::len);
             let origin_asn = best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn);
             // Group staging passes no peer-context fields: a chain that
@@ -640,7 +674,7 @@ impl RibManager {
                 extended_communities: best.extended_communities(),
                 communities: best.communities(),
                 large_communities: best.large_communities(),
-                as_path_str: &aspath_str,
+                as_path_str: aspath_str.as_deref().unwrap_or(""),
                 as_path: best.as_path(),
                 as_path_len: aspath_len,
                 origin_asn,
@@ -707,7 +741,7 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
-                let nh = export.get_or_insert_with(&mut start_export).apply(
+                let nh = export.get_or_insert_with(&mut *start_export).apply(
                     &mut modified.attributes,
                     &result.modifications,
                     &mut || checkpoint.borrow_mut()(),
@@ -785,9 +819,6 @@ impl RibManager {
                     });
                 }
             }
-        }
-        if let Some(export) = export {
-            export.retire(checkpoint.into_inner());
         }
     }
 
@@ -875,6 +906,7 @@ impl RibManager {
             });
         #[cfg(test)]
         let reserved = changed_keys.capacity();
+        let mut vpn_ribs = None;
         for key in &affected_nlri {
             checkpoint();
             // RFC 9069 Loc-RIB tap: keep the previous best's NLRI so a
@@ -927,11 +959,17 @@ impl RibManager {
                     .inspect(|_| checkpoint());
                 self.loc_rib.challenge_vpn(*key, challengers)
             } else {
+                let vpn_ribs = vpn_ribs.get_or_insert_with(|| {
+                    self.ribs
+                        .values()
+                        .filter(|rib| rib.vpn_len() > 0)
+                        .collect::<Vec<_>>()
+                });
                 // Collected first: selecting straight from the nested
                 // iterator measured slower for a key with one stored path.
-                let candidates: Vec<&VpnRibRoute> = self
-                    .ribs
-                    .values()
+                let candidates: Vec<&VpnRibRoute> = vpn_ribs
+                    .iter()
+                    .copied()
                     .inspect(|_| checkpoint())
                     .flat_map(|rib| rib.iter_vpn_for_nlri(key))
                     .inspect(|_| checkpoint())
@@ -1049,34 +1087,11 @@ impl RibManager {
             return;
         }
 
-        // Update-group shared VPN staging: ONE export-tail pass per
-        // (VPN-staging group, changed identity), committed to the group
-        // tables. The per-peer loop below emits the deltas per member via
-        // the RT-pass source-flip matrix (Φ applied at emit for RTC
-        // groups); ungrouped peers take the per-peer staging path exactly
-        // as before.
-        let blocked: Vec<_> = self
-            .outbound_peers
-            .keys()
-            .copied()
-            .filter(|peer| {
-                targeted(peer)
-                    && self.grouped_member_of(*peer).is_some()
-                    && (self.outbound_channel_full(*peer)
-                        || self.selection_release_resync_pending(*peer))
-            })
-            .collect();
-        let mut speculative_group_admitted = Vec::new();
-        for peer in blocked {
-            if self.selection_release_resync_pending(peer) {
-                // Preserve OLD and enable tombstones before the shared table moves.
-                self.mark_outbound_dirty(peer);
-            } else if self.capture_group_admitted_keys(peer) {
-                speculative_group_admitted.push(peer);
-            }
-        }
-        let mut vpn_group_stage = self.stage_vpn_update_groups(changed_keys, targets);
-
+        // Partition targeted receivers into grouped VPN members (by group ID)
+        // and private receivers so each VPN group can be staged, emitted to
+        // its members, and retired before the next group is allocated.
+        let mut grouped_members: super::HashMap<usize, Vec<PeerId>> = super::HashMap::new();
+        let mut private_peers: Vec<PeerId> = Vec::new();
         let peers: Vec<PeerId> = self
             .outbound_peers
             .keys()
@@ -1084,15 +1099,79 @@ impl RibManager {
             .filter(|peer| targeted(peer))
             .copied()
             .collect();
-        // Per key set a peer may stage: the AFIs it carries.
-        let mut carried_afis = [None, None];
         for peer in peers {
+            if let Some(gid) = self.vpn_grouped_member_of(peer) {
+                grouped_members.entry(gid).or_default().push(peer);
+            } else {
+                private_peers.push(peer);
+            }
+        }
+
+        // Update-group shared VPN staging: ONE export-tail pass per
+        // (VPN-staging group, changed identity), committed to the group
+        // table, emitted to that group's members via the RT-pass source-flip
+        // matrix (Φ applied at emit for RTC groups), and immediately retired
+        // so at most one group's stage output is live at once.
+        let gids = self.vpn_staging_group_ids(changed_keys, targets);
+        let mut speculative_group_admitted = Vec::new();
+        for gid in gids {
             self.replacement_checkpoint_at("selection_vpn", false);
-            // VPN ingest applies each UPDATE here without a readiness owner,
-            // and one member's work can be large (a dirty member's recovery
-            // bookkeeping). Service the dedicated read-only lane at each peer
-            // boundary, as unicast cold ingest does; while an owner holds the
-            // lane this is a no-op and its checkpoints serve instead.
+            let members = grouped_members.remove(&gid).unwrap_or_default();
+            for &peer in &members {
+                if self.selection_release_resync_pending(peer) {
+                    // Preserve OLD and enable tombstones before the shared table moves.
+                    self.mark_outbound_dirty(peer);
+                } else if self.outbound_channel_full(peer) && self.capture_group_admitted_keys(peer)
+                {
+                    speculative_group_admitted.push(peer);
+                }
+            }
+            let mut stage = self.stage_group_vpn_keys(gid, changed_keys);
+            for peer in members {
+                self.replacement_checkpoint_at("selection_vpn", false);
+                // VPN ingest applies each UPDATE here without a readiness owner,
+                // and one member's work can be large (a dirty member's recovery
+                // bookkeeping). Service the dedicated read-only lane at each peer
+                // boundary, as unicast cold ingest does; while an owner holds the
+                // lane this is a no-op and its checkpoints serve instead.
+                let transition_elapsed = self
+                    .pending_clean_policy_transition
+                    .as_ref()
+                    .map(super::PendingCleanPolicyTransition::elapsed);
+                self.drain_readiness_queries(transition_elapsed);
+                if self.outbound_channel_gone(peer) {
+                    self.drop_gone_dirty_peer(peer);
+                    continue;
+                }
+                self.emit_vpn_group_member(peer, gid, &stage, &readiness_checkpoint);
+            }
+            if !speculative_group_admitted.is_empty() {
+                self.release_speculative_group_admitted_keys(&speculative_group_admitted);
+                speculative_group_admitted.clear();
+            }
+            #[cfg(feature = "bench-internals")]
+            let retirement =
+                super::super::bench_support::retirement_begin(|| (stage.deltas.len(), 1));
+            #[cfg(test)]
+            if let Some(observer) = &retirement_observer {
+                observer("vpn_group_stage_retirement_before");
+            }
+            stage.retire_with(&mut |force| {
+                self.replacement_checkpoint_at("vpn_group_stage_retirement", force);
+            });
+            #[cfg(test)]
+            if let Some(observer) = &retirement_observer {
+                observer("vpn_group_stage_retirement_after");
+            }
+            drop(stage);
+            #[cfg(feature = "bench-internals")]
+            super::super::bench_support::retirement_end(0, retirement);
+        }
+
+        // Per key set a private peer may stage: the AFIs it carries.
+        let mut carried_afis = [None, None];
+        for peer in private_peers {
+            self.replacement_checkpoint_at("selection_vpn", false);
             let transition_elapsed = self
                 .pending_clean_policy_transition
                 .as_ref()
@@ -1100,227 +1179,6 @@ impl RibManager {
             self.drain_readiness_queries(transition_elapsed);
             if self.outbound_channel_gone(peer) {
                 self.drop_gone_dirty_peer(peer);
-                continue;
-            }
-            if let Some(gid) = self.vpn_grouped_member_of(peer) {
-                let Some(stage) = vpn_group_stage.get(&gid) else {
-                    continue;
-                };
-                // Per-member export-policy counters from the group
-                // verdict — integer adds, `totals − own-sourced`. RTC
-                // note: the per-peer path's RT gate precedes its policy
-                // eval, but group staging defers the gate to emit, so
-                // the accumulator holds one eval per key regardless of
-                // Φ — the per-key deviation for Φ-failing keys is the
-                // documented ADR carve-out (counters are aggregates,
-                // never compared by the oracle).
-                self.apply_group_policy_counters(peer, &stage.evals);
-                let member_filter = self.member_rt_filter(peer);
-                // A dirty member with a full channel or a pending release
-                // resync skips this delta. Keep its recovery bookkeeping
-                // without building a send: no emission, count delta or
-                // prior-key set, and no drop counted.
-                // Staging already recorded this pass's withdrawals as VPN
-                // tombstones (`dirty_members` was non-empty), so only the
-                // member-scoped withdraws, which keep the key IN the
-                // table, need a record. Outside release, a dirty member
-                // with room takes the incremental send below, widening its
-                // admitted-key proof with what it actually received.
-                if (self.outbound_channel_full(peer) || self.selection_release_resync_pending(peer))
-                    && self
-                        .group_ribs
-                        .get(&gid)
-                        .is_some_and(|group| group.dirty_members.contains(&peer))
-                {
-                    let member_emits = stage.deltas.iter().any(|delta| {
-                        self.replacement_checkpoint_at("selection_vpn", false);
-                        let had = delta.old.as_ref().is_some_and(|old| {
-                            old.peer != peer
-                                && crate::manager::update_groups::rt_passes(
-                                    member_filter.as_ref(),
-                                    delta.old_rt_ecs(),
-                                )
-                        });
-                        let gets = delta.new.as_ref().is_some_and(|new| {
-                            new.peer != peer
-                                && crate::manager::update_groups::rt_passes(
-                                    member_filter.as_ref(),
-                                    delta.new_rt_ecs(),
-                                )
-                        });
-                        if delta.post_policy_unchanged {
-                            had != gets
-                        } else {
-                            had || gets
-                        }
-                    });
-                    if !member_emits {
-                        continue;
-                    }
-                    if !self.pending_group_admitted.contains_key(&peer) {
-                        self.set_group_recovery_fallback(
-                            peer,
-                            super::super::update_groups::RecoveryFallbackCause::MissingProof,
-                        );
-                    }
-                    self.mark_outbound_dirty_inner(peer, false);
-                    let lost: Vec<VpnRouteKey> = stage
-                        .member_scoped_withdraws(peer, member_filter.as_ref(), || {
-                            self.replacement_checkpoint(false);
-                        })
-                        .collect();
-                    if !lost.is_empty() {
-                        self.pending_extra_withdraws
-                            .entry(peer)
-                            .or_default()
-                            .vpn
-                            .extend(lost);
-                        self.refresh_group_residue_gauge();
-                    }
-                    continue;
-                }
-                #[cfg(test)]
-                {
-                    self.vpn_group_member_emits += 1;
-                }
-                // Share only the complete announce view. Source exclusions,
-                // RTC filtering and recovery keep their per-member payloads.
-                let shared_announce = (!self.dirty_peers.contains(&peer)
-                    && !self.outbound_channel_full(peer)
-                    && stage.deltas.iter().all(|delta| {
-                        self.replacement_checkpoint_at("selection_vpn", false);
-                        !delta.post_policy_unchanged
-                            && delta.new.as_ref().is_none_or(|route| {
-                                route.peer != peer
-                                    && crate::manager::update_groups::rt_passes(
-                                        member_filter.as_ref(),
-                                        delta.new_rt_ecs(),
-                                    )
-                            })
-                    }))
-                .then(|| {
-                    std::sync::Arc::clone(stage.shared_announce.get_or_init(|| {
-                        stage
-                            .deltas
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
-                            .filter_map(|delta| delta.new.clone())
-                            .collect::<Vec<_>>()
-                            .into()
-                    }))
-                });
-                let shared_group_encode = shared_announce
-                    .as_ref()
-                    .filter(|announce| !announce.is_empty())
-                    .map(|_| std::sync::Arc::clone(&stage.shared_encode));
-                let mut vpn_announce = Vec::new();
-                let mut vpn_withdraw = Vec::new();
-                let count_delta =
-                    crate::manager::update_groups::emit_vpn_group_deltas_for_member_with_checkpoint(
-                        &stage.deltas,
-                        peer,
-                        member_filter.as_ref(),
-                        &mut |route| {
-                            if shared_announce.is_none() {
-                                vpn_announce.push(route.clone());
-                            }
-                        },
-                        &mut vpn_withdraw,
-                        &mut || self.replacement_checkpoint(false),
-                    );
-                let vpn_announce = shared_announce.unwrap_or_else(|| vpn_announce.into());
-                if vpn_announce.is_empty() && vpn_withdraw.is_empty() {
-                    continue;
-                }
-                // Optimistic per-member count maintenance (RTC groups
-                // only): a failed send below marks the member dirty and
-                // the resync recompute restores exactness.
-                if let Some(group) = self.group_ribs.get_mut(&gid) {
-                    group.apply_vpn_member_count_delta(peer, count_delta);
-                }
-                let rejected = self.peer_unexportable.get(&peer);
-                let group_prior = stage
-                    .deltas
-                    .iter()
-                    .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
-                    .filter_map(|delta| {
-                        let key = crate::route::VpnRibRouteKey {
-                            nlri_key: delta.key,
-                            path_id: 0,
-                        };
-                        (delta.old.as_ref().is_some_and(|old| {
-                            old.peer != peer
-                                && crate::manager::update_groups::rt_passes(
-                                    member_filter.as_ref(),
-                                    delta.old_rt_ecs(),
-                                )
-                        }) && !rejected.is_some_and(|keys| {
-                            keys.contains(&crate::update::ExactExportKey::Vpn(key.clone()))
-                        }))
-                        .then_some(crate::update::ExactExportKey::Vpn(key))
-                    })
-                    .collect();
-                if self
-                    .try_send_and_commit_outbound_update_with_group_prior(
-                        peer,
-                        OutboundCommitBatch {
-                            shared_group_encode,
-                            vpn_announce,
-                            vpn_withdraw,
-                            ..OutboundCommitBatch::default()
-                        },
-                        group_prior,
-                        None,
-                    )
-                    .is_err()
-                {
-                    if !self.pending_group_admitted.contains_key(&peer) {
-                        self.set_group_recovery_fallback(
-                            peer,
-                            super::super::update_groups::RecoveryFallbackCause::MissingProof,
-                        );
-                    }
-                    // Warn on the clean→dirty transition only: a member
-                    // that stays blocked would otherwise warn every pass.
-                    let newly_dirty = !self.dirty_peers.contains(&peer);
-                    if self.mark_outbound_dirty_inner(peer, false) && newly_dirty {
-                        #[cfg(test)]
-                        {
-                            self.vpn_member_deferral_warnings += 1;
-                        }
-                        warn!(%peer, "outbound VPN update deferred without admission");
-                    }
-                    // The member missed this pass's withdrawals: record
-                    // them as VPN tombstones so its resync can
-                    // heal only actually admitted identities.
-                    if let Some(group) = self.group_ribs.get_mut(&gid) {
-                        group.vpn_tombstones.extend(
-                            stage
-                                .deltas
-                                .iter()
-                                .inspect(|_| readiness_checkpoint())
-                                .filter(|d| d.new.is_none())
-                                .map(|d| d.key),
-                        );
-                    }
-                    // Member-scoped withdraws (source flip onto this
-                    // member / RT mutation out of its Φ) keep the key
-                    // IN the table — invisible to tombstones. Ride the
-                    // member's extra-withdraw residue instead.
-                    let lost: Vec<VpnRouteKey> = stage
-                        .member_scoped_withdraws(peer, member_filter.as_ref(), || {
-                            self.replacement_checkpoint(false);
-                        })
-                        .collect();
-                    if !lost.is_empty() {
-                        self.pending_extra_withdraws
-                            .entry(peer)
-                            .or_default()
-                            .vpn
-                            .extend(lost);
-                    }
-                    self.refresh_group_residue_gauge();
-                }
                 continue;
             }
             // A peer bound to a vantage that resolved this pass takes the
@@ -1501,37 +1359,237 @@ impl RibManager {
                 warn!(%peer, "outbound channel full — VPN update deferred");
             }
         }
-        self.release_speculative_group_admitted_keys(&speculative_group_admitted);
         // After the receiver loop, as for unicast: an evicted receiver's
         // resync is a unit of the dirty ring, never part of this pass.
         self.cap_owed_vpn_rows();
-        #[cfg(feature = "bench-internals")]
-        let retirement = super::super::bench_support::retirement_begin(|| {
-            (
-                vpn_group_stage
-                    .values()
-                    .map(|stage| stage.deltas.len())
-                    .sum(),
-                vpn_group_stage.len(),
-            )
-        });
-        for (_, mut stage) in vpn_group_stage.drain() {
-            #[cfg(test)]
-            if let Some(observer) = &retirement_observer {
-                observer("vpn_group_stage_retirement_before");
-            }
-            stage.retire_with(&mut |force| {
-                self.replacement_checkpoint_at("vpn_group_stage_retirement", force);
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "grouped VPN member emission keeps dirty-skip, shared payload, RT filter, and deferral fallback together"
+    )]
+    fn emit_vpn_group_member(
+        &mut self,
+        peer: PeerId,
+        gid: usize,
+        stage: &crate::manager::update_groups::VpnGroupStageOutput,
+        readiness_checkpoint: &impl Fn(),
+    ) {
+        // Per-member export-policy counters from the group
+        // verdict — integer adds, `totals − own-sourced`. RTC
+        // note: the per-peer path's RT gate precedes its policy
+        // eval, but group staging defers the gate to emit, so
+        // the accumulator holds one eval per key regardless of
+        // Φ — the per-key deviation for Φ-failing keys is the
+        // documented ADR carve-out (counters are aggregates,
+        // never compared by the oracle).
+        self.apply_group_policy_counters(peer, &stage.evals);
+        let member_filter = self.member_rt_filter(peer);
+        // A dirty member with a full channel or a pending release
+        // resync skips this delta. Keep its recovery bookkeeping
+        // without building a send: no emission, count delta or
+        // prior-key set, and no drop counted.
+        // Staging already recorded this pass's withdrawals as VPN
+        // tombstones (`dirty_members` was non-empty), so only the
+        // member-scoped withdraws, which keep the key IN the
+        // table, need a record. Outside release, a dirty member
+        // with room takes the incremental send below, widening its
+        // admitted-key proof with what it actually received.
+        if (self.outbound_channel_full(peer) || self.selection_release_resync_pending(peer))
+            && self
+                .group_ribs
+                .get(&gid)
+                .is_some_and(|group| group.dirty_members.contains(&peer))
+        {
+            let member_emits = stage.deltas.iter().any(|delta| {
+                self.replacement_checkpoint_at("selection_vpn", false);
+                let had = delta.old.as_ref().is_some_and(|old| {
+                    old.peer != peer
+                        && crate::manager::update_groups::rt_passes(
+                            member_filter.as_ref(),
+                            delta.old_rt_ecs(),
+                        )
+                });
+                let gets = delta.new.as_ref().is_some_and(|new| {
+                    new.peer != peer
+                        && crate::manager::update_groups::rt_passes(
+                            member_filter.as_ref(),
+                            delta.new_rt_ecs(),
+                        )
+                });
+                if delta.post_policy_unchanged {
+                    had != gets
+                } else {
+                    had || gets
+                }
             });
-            #[cfg(test)]
-            if let Some(observer) = &retirement_observer {
-                observer("vpn_group_stage_retirement_after");
+            if !member_emits {
+                return;
             }
+            if !self.pending_group_admitted.contains_key(&peer) {
+                self.set_group_recovery_fallback(
+                    peer,
+                    super::super::update_groups::RecoveryFallbackCause::MissingProof,
+                );
+            }
+            self.mark_outbound_dirty_inner(peer, false);
+            let lost: Vec<VpnRouteKey> = stage
+                .member_scoped_withdraws(peer, member_filter.as_ref(), || {
+                    self.replacement_checkpoint(false);
+                })
+                .collect();
+            if !lost.is_empty() {
+                self.pending_extra_withdraws
+                    .entry(peer)
+                    .or_default()
+                    .vpn
+                    .extend(lost);
+                self.refresh_group_residue_gauge();
+            }
+            return;
         }
-        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut || {
-            self.replacement_checkpoint_at("selection_vpn", false);
+        #[cfg(test)]
+        {
+            self.vpn_group_member_emits += 1;
+        }
+        // Share only the complete announce view. Source exclusions,
+        // RTC filtering and recovery keep their per-member payloads.
+        let shared_announce = (!self.dirty_peers.contains(&peer)
+            && !self.outbound_channel_full(peer)
+            && stage.deltas.iter().all(|delta| {
+                self.replacement_checkpoint_at("selection_vpn", false);
+                !delta.post_policy_unchanged
+                    && delta.new.as_ref().is_none_or(|route| {
+                        route.peer != peer
+                            && crate::manager::update_groups::rt_passes(
+                                member_filter.as_ref(),
+                                delta.new_rt_ecs(),
+                            )
+                    })
+            }))
+        .then(|| {
+            std::sync::Arc::clone(stage.shared_announce.get_or_init(|| {
+                stage
+                    .deltas
+                    .iter()
+                    .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
+                    .filter_map(|delta| delta.new.clone())
+                    .collect::<Vec<_>>()
+                    .into()
+            }))
         });
-        #[cfg(feature = "bench-internals")]
-        super::super::bench_support::retirement_end(0, retirement);
+        let shared_group_encode = shared_announce
+            .as_ref()
+            .filter(|announce| !announce.is_empty())
+            .map(|_| std::sync::Arc::clone(&stage.shared_encode));
+        let mut vpn_announce = Vec::new();
+        let mut vpn_withdraw = Vec::new();
+        let count_delta =
+            crate::manager::update_groups::emit_vpn_group_deltas_for_member_with_checkpoint(
+                &stage.deltas,
+                peer,
+                member_filter.as_ref(),
+                &mut |route| {
+                    if shared_announce.is_none() {
+                        vpn_announce.push(route.clone());
+                    }
+                },
+                &mut vpn_withdraw,
+                &mut || self.replacement_checkpoint(false),
+            );
+        let vpn_announce = shared_announce.unwrap_or_else(|| vpn_announce.into());
+        if vpn_announce.is_empty() && vpn_withdraw.is_empty() {
+            return;
+        }
+        // Optimistic per-member count maintenance (RTC groups
+        // only): a failed send below marks the member dirty and
+        // the resync recompute restores exactness.
+        if let Some(group) = self.group_ribs.get_mut(&gid) {
+            group.apply_vpn_member_count_delta(peer, count_delta);
+        }
+        let rejected = self.peer_unexportable.get(&peer);
+        let group_prior = stage
+            .deltas
+            .iter()
+            .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
+            .filter_map(|delta| {
+                let key = crate::route::VpnRibRouteKey {
+                    nlri_key: delta.key,
+                    path_id: 0,
+                };
+                (delta.old.as_ref().is_some_and(|old| {
+                    old.peer != peer
+                        && crate::manager::update_groups::rt_passes(
+                            member_filter.as_ref(),
+                            delta.old_rt_ecs(),
+                        )
+                }) && !rejected.is_some_and(|keys| {
+                    keys.contains(&crate::update::ExactExportKey::Vpn(key.clone()))
+                }))
+                .then_some(crate::update::ExactExportKey::Vpn(key))
+            })
+            .collect();
+        if self
+            .try_send_and_commit_outbound_update_with_group_prior(
+                peer,
+                OutboundCommitBatch {
+                    shared_group_encode,
+                    vpn_announce,
+                    vpn_withdraw,
+                    clean_sibling_delta: !self.resync_pending(peer),
+                    ..OutboundCommitBatch::default()
+                },
+                group_prior,
+                None,
+            )
+            .is_err()
+        {
+            if !self.pending_group_admitted.contains_key(&peer) {
+                self.set_group_recovery_fallback(
+                    peer,
+                    super::super::update_groups::RecoveryFallbackCause::MissingProof,
+                );
+            }
+            // Warn on the clean→dirty transition only: a member
+            // that stays blocked would otherwise warn every pass.
+            let newly_dirty = !self.dirty_peers.contains(&peer);
+            if self.mark_outbound_dirty_inner(peer, false) && newly_dirty {
+                #[cfg(test)]
+                {
+                    self.vpn_member_deferral_warnings += 1;
+                }
+                warn!(%peer, "outbound VPN update deferred without admission");
+            }
+            // The member missed this pass's withdrawals: record
+            // them as VPN tombstones so its resync can
+            // heal only actually admitted identities.
+            if let Some(group) = self.group_ribs.get_mut(&gid) {
+                group.vpn_tombstones.extend(
+                    stage
+                        .deltas
+                        .iter()
+                        .inspect(|_| readiness_checkpoint())
+                        .filter(|d| d.new.is_none())
+                        .map(|d| d.key),
+                );
+            }
+            // Member-scoped withdraws (source flip onto this
+            // member / RT mutation out of its Φ) keep the key
+            // IN the table — invisible to tombstones. Ride the
+            // member's extra-withdraw residue instead.
+            let lost: Vec<VpnRouteKey> = stage
+                .member_scoped_withdraws(peer, member_filter.as_ref(), || {
+                    self.replacement_checkpoint(false);
+                })
+                .collect();
+            if !lost.is_empty() {
+                self.pending_extra_withdraws
+                    .entry(peer)
+                    .or_default()
+                    .vpn
+                    .extend(lost);
+            }
+            self.refresh_group_residue_gauge();
+        }
     }
 }
