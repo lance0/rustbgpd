@@ -72,13 +72,28 @@ pub struct AdoptedL3VxlanFdb {
     pub target: AdoptedL3VxlanFdbTarget,
 }
 
+/// Tunnel destination of a scalar L3VXLAN FDB row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct L3FdbDst {
+    /// Remote VTEP (`NDA_DST`).
+    pub vtep: IpAddr,
+    /// VNI of the frame (`NDA_VNI`) if it is not the VNI of the device.
+    pub vni: Option<u32>,
+}
+
+impl From<IpAddr> for L3FdbDst {
+    fn from(vtep: IpAddr) -> Self {
+        Self { vtep, vni: None }
+    }
+}
+
 /// Kernel target shape for an adopted L3VXLAN FDB row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdoptedL3VxlanFdbTarget {
     /// Legacy scalar row (`NDA_DST`) pointing at one remote VTEP.
     SingleDst {
-        /// Observed remote VTEP, or `None` for an absent or unreadable `NDA_DST`.
-        dst: Option<IpAddr>,
+        /// Observed destination, or `None` for an absent or unreadable `NDA_DST`.
+        dst: Option<L3FdbDst>,
     },
     /// All-active row (`NDA_NH_ID`) pointing at an L3 FDB nexthop
     /// group.

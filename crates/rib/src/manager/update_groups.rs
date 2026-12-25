@@ -1787,7 +1787,7 @@ impl GroupRibOut {
 
     /// Visit each possible control exception once. Checkpoint duplicates
     /// too: the same key can appear in all three posting lists.
-    fn visit_rs_member_keys(
+    pub(in crate::manager) fn visit_rs_member_keys(
         &self,
         (rs, member): (u32, u32),
         mut checkpoint: impl FnMut(),
@@ -1923,7 +1923,7 @@ impl GroupRibOut {
         });
     }
 
-    fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
+    pub(in crate::manager) fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
         let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
         self.rs_all.len() + named(member) + if rs == member { 0 } else { named(rs) }
     }
@@ -4529,6 +4529,15 @@ impl RibManager {
                 self.capture_group_admitted_keys(peer);
             }
             self.capture_frozen_group_locals(peer, &mut visits);
+            #[cfg(test)]
+            if self.grouped_member_of(peer).is_some()
+                && !self.dirty_peers.contains(&peer)
+                && !self.force_outbound_peers.contains(&peer)
+                && !self.pending_regroup_baseline.contains_key(&peer)
+                && self.held_policy_mask(peer) == 0
+            {
+                self.assert_local_sources_match_group(peer);
+            }
             self.retain_record_for_held_families(peer);
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);

@@ -36,7 +36,7 @@ use crate::dataplane::{
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute, own_route_metric,
+    L3FdbDst, L3RowKey, PriorTableRoute, own_route_metric,
 };
 use crate::nh_id_alloc::NhIdAllocator;
 use crate::snapshot::{
@@ -322,7 +322,7 @@ pub struct InMemoryL3VxlanFdb {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InMemoryL3VxlanFdbTarget {
     /// Scalar `dst` row.
-    SingleDst { next_hop: IpAddr },
+    SingleDst { dst: L3FdbDst },
     /// `nhid` row pointing at an FDB nexthop group.
     Nhg { nh_id: u32 },
 }
@@ -888,11 +888,9 @@ impl Dataplane for InMemoryDataplane {
                 None => Ok(crate::dataplane::L3VxlanFdbLookup::Absent),
                 Some(row) if !row.marked => Ok(crate::dataplane::L3VxlanFdbLookup::Foreign),
                 Some(row) => match row.target {
-                    InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
+                    InMemoryL3VxlanFdbTarget::SingleDst { dst } => {
                         Ok(crate::dataplane::L3VxlanFdbLookup::Owned(
-                            AdoptedL3VxlanFdbTarget::SingleDst {
-                                dst: Some(next_hop),
-                            },
+                            AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) },
                         ))
                     }
                     InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
@@ -1831,7 +1829,7 @@ impl InMemoryDataplane {
             DataplaneOp::AddL3VxlanFdb {
                 l3vxlan_ifindex,
                 router_mac,
-                next_hop,
+                dst,
                 ..
             } => {
                 // Mirror Linux vxlan_fdb_add: NLM_F_REPLACE with NDA_DST over
@@ -1847,9 +1845,7 @@ impl InMemoryDataplane {
                     state.l3_vxlan_fdb.insert(
                         (*l3vxlan_ifindex, *router_mac),
                         InMemoryL3VxlanFdb {
-                            target: InMemoryL3VxlanFdbTarget::SingleDst {
-                                next_hop: *next_hop,
-                            },
+                            target: InMemoryL3VxlanFdbTarget::SingleDst { dst: *dst },
                             marked: true,
                         },
                     );
@@ -2209,9 +2205,9 @@ fn collect_l3_vxlan_fdb(
     out: &mut L3AdoptionDump,
 ) {
     let target = match row.target {
-        InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => AdoptedL3VxlanFdbTarget::SingleDst {
-            dst: Some(next_hop),
-        },
+        InMemoryL3VxlanFdbTarget::SingleDst { dst } => {
+            AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) }
+        }
         InMemoryL3VxlanFdbTarget::Nhg { nh_id } => AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id },
     };
     let foreign_group = matches!(target, AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id }
@@ -2754,6 +2750,11 @@ impl InMemoryHandle {
             .expect("poisoned")
             .kernel
             .set_vxlans(vxlans);
+    }
+
+    /// Replace the fake VRF inventory wholesale.
+    pub fn set_vrfs(&self, vrfs: BTreeMap<String, KernelVrfLinkInfo>) {
+        self.state.lock().expect("poisoned").kernel.set_vrfs(vrfs);
     }
 
     /// Set the probe outcome for one instance.
@@ -3395,13 +3396,13 @@ impl InMemoryHandle {
         &self,
         l3vxlan_ifindex: u32,
         router_mac: MacAddress,
-        next_hop: IpAddr,
+        dst: impl Into<L3FdbDst>,
         marked: bool,
     ) {
         self.state.lock().expect("poisoned").l3_vxlan_fdb.insert(
             (l3vxlan_ifindex, router_mac),
             InMemoryL3VxlanFdb {
-                target: InMemoryL3VxlanFdbTarget::SingleDst { next_hop },
+                target: InMemoryL3VxlanFdbTarget::SingleDst { dst: dst.into() },
                 marked,
             },
         );

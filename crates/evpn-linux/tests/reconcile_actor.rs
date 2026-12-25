@@ -4343,8 +4343,8 @@ fn copy_l3_kernel_state(from: &InMemoryHandle, to: &InMemoryHandle) {
     }
     for ((ifindex, router_mac), row) in from.l3_vxlan_fdb() {
         match row.target {
-            rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst { next_hop } => {
-                to.pre_load_l3_vxlan_fdb(ifindex, router_mac, next_hop, row.marked)
+            rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst { dst } => {
+                to.pre_load_l3_vxlan_fdb(ifindex, router_mac, dst, row.marked)
             }
             rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::Nhg { nh_id } => {
                 to.pre_load_l3_vxlan_fdb_nhg(ifindex, router_mac, nh_id, row.marked);
@@ -11142,7 +11142,7 @@ async fn l3_fdb_drift_restores_deleted_and_mismatched_rows_without_extra_census(
     assert_eq!(
         h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, single_mac)].target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.0.0.4"),
+            dst: ipa("10.0.0.4").into(),
         }
     );
     assert_eq!(
@@ -11160,7 +11160,7 @@ async fn l3_fdb_drift_restores_deleted_and_mismatched_rows_without_extra_census(
     assert_eq!(
         h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, single_mac)].target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.0.0.4"),
+            dst: ipa("10.0.0.4").into(),
         }
     );
     assert_eq!(
@@ -11215,7 +11215,7 @@ async fn l3_fdb_drift_failed_group_and_single_dst_repairs_use_retry_backoff() {
         vrf_id: l3_vrf_id(),
         l3vxlan_ifindex: L3_IFINDEX,
         router_mac: single_mac,
-        next_hop: ipa("10.0.0.4"),
+        dst: ipa("10.0.0.4").into(),
     }));
     h.handle.inject_failure_io(None);
     let applies_before = h.handle.apply_count();
@@ -11274,7 +11274,7 @@ async fn l3_fdb_drift_keeps_retry_of_failed_vtep_change() {
         vrf_id: l3_vrf_id(),
         l3vxlan_ifindex: L3_IFINDEX,
         router_mac: mac,
-        next_hop: ipa("10.0.0.5"),
+        dst: ipa("10.0.0.5").into(),
     }));
     h.intent_tx
         .send(l3_intent(
@@ -11293,7 +11293,7 @@ async fn l3_fdb_drift_keeps_retry_of_failed_vtep_change() {
     assert_eq!(
         h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, mac)].target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.0.0.5"),
+            dst: ipa("10.0.0.5").into(),
         }
     );
     h.shutdown().await;
@@ -11440,7 +11440,7 @@ async fn l3_fdb_no_hot_loop_when_guard_blocks_due_retry() {
         vrf_id: l3_vrf_id(),
         l3vxlan_ifindex: L3_IFINDEX,
         router_mac: l3_router_mac(),
-        next_hop: ipa("10.0.0.4"),
+        dst: ipa("10.0.0.4").into(),
     }));
     let mut prefixes = RemoteIpPrefixTable::new();
     prefixes.insert_resolved(
@@ -11487,7 +11487,7 @@ async fn l3_fdb_drift_repairs_kind_mismatch_both_directions_and_retries_after_de
     assert_eq!(
         h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, single_mac)].target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.0.0.4"),
+            dst: ipa("10.0.0.4").into(),
         }
     );
     assert_eq!(
@@ -11502,7 +11502,7 @@ async fn l3_fdb_drift_repairs_kind_mismatch_both_directions_and_retries_after_de
         vrf_id: l3_vrf_id(),
         l3vxlan_ifindex: L3_IFINDEX,
         router_mac: single_mac,
-        next_hop: ipa("10.0.0.4"),
+        dst: ipa("10.0.0.4").into(),
     }));
     h.intent_tx
         .send(l3_intent(2, l3_ip_vrfs(), prefixes))
@@ -11519,7 +11519,7 @@ async fn l3_fdb_drift_repairs_kind_mismatch_both_directions_and_retries_after_de
     assert_eq!(
         h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, single_mac)].target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.0.0.4"),
+            dst: ipa("10.0.0.4").into(),
         }
     );
     h.shutdown().await;
@@ -11725,7 +11725,7 @@ async fn l3_lost_first_reply_adopts_only_the_attempted_values() {
             vrf_id,
             l3vxlan_ifindex,
             router_mac,
-            next_hop,
+            dst: next_hop.into(),
         },
     ];
     for (index, op) in ops.into_iter().enumerate() {
@@ -11983,8 +11983,8 @@ async fn l3_multi_prefix_failover_recovers_after_last_nhg_delete_fails_once() {
                 .get(&(L3_IFINDEX, l3_r2_mac(0)))
                 .map(|row| row.target.clone()),
             Some(rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-                next_hop: ip,
-            }) if ip == ipa("10.0.0.4")
+                dst,
+            }) if dst.vtep == ipa("10.0.0.4")
         );
         if r.intent_generation >= 2 && is_single && h.handle.l3_routes().len() == 2 {
             break;
@@ -12066,8 +12066,8 @@ async fn l3_install_preserves_crash_leftover_on_group_create_failure() {
                 .get(&(L3_IFINDEX, l3_r2_mac(0)))
                 .map(|r| r.target.clone()),
             Some(rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-                next_hop: ip,
-            }) if ip == ipa("10.0.0.9")
+                dst,
+            }) if dst.vtep == ipa("10.0.0.9")
         ),
         "crash-leftover scalar FDB row must NOT be deleted before the nexthop group exists"
     );
@@ -12101,7 +12101,7 @@ async fn l3_install_spares_late_foreign_row_absent_from_dump() {
     assert_eq!(
         row.target,
         rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget::SingleDst {
-            next_hop: ipa("10.9.9.9"),
+            dst: ipa("10.9.9.9").into(),
         }
     );
     assert!(h.handle.l3_routes().is_empty());
@@ -14285,7 +14285,7 @@ async fn refused_repairs_count_until_the_rows_are_back() {
             vrf_id,
             l3vxlan_ifindex: L3_IFINDEX,
             router_mac: single_mac,
-            next_hop: ipa("10.0.0.4"),
+            dst: ipa("10.0.0.4").into(),
         },
     ] {
         h.handle.inject_failure_permission_denied(Some(repair));
@@ -15138,3 +15138,9 @@ mod l3_write_recovery;
 
 #[path = "reconcile_actor/moved_instance.rs"]
 mod moved_instance;
+
+#[path = "reconcile_actor/gateway_rows.rs"]
+mod gateway_rows;
+
+#[path = "reconcile_actor/refused_prefix.rs"]
+mod refused_prefix;

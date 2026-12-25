@@ -136,7 +136,7 @@ pub use error::{DataplaneError, FailureClass, ProbeError};
 pub use in_memory::{InMemoryDataplane, InMemoryHandle};
 pub use l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute,
+    L3FdbDst, L3RowKey, PriorTableRoute,
 };
 pub use local_hosts::{
     LocalHostChanges, LocalHostIps, LocalHostQuery, LocalHostReader, LocalHosts,

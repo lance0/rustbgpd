@@ -989,11 +989,9 @@ async fn apply_l3_op(
         DataplaneOp::AddL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
-            next_hop,
+            dst,
             ..
-        } => {
-            Some(l3::apply_add_l3vxlan_fdb(handle, *l3vxlan_ifindex, *router_mac, *next_hop).await)
-        }
+        } => Some(l3::apply_add_l3vxlan_fdb(handle, *l3vxlan_ifindex, *router_mac, *dst).await),
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
