@@ -4143,6 +4143,69 @@ fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
 }
 
 mod carry_cap;
+/// A client that joins before the awaited neighbor is back has a full queue,
+/// so its End-of-RIB and a later route wait for a resync. Until the neighbor
+/// registers there is no hold and both go out. From then on both wait for the
+/// neighbor's own End-of-RIB.
+#[test]
+fn what_a_full_queue_kept_back_waits_only_once_the_awaited_neighbor_is_back() {
+    let (first, later) = (host(1, 1), host(1, 2));
+    for waiter_is_back in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        announce(&mut manager, [first]);
+
+        let peer = peer_v4(OBSERVER);
+        let session_id = u64::from(OBSERVER.octets()[3]);
+        let (tx, mut client) = mpsc::channel(1);
+        let mut up = super::lifecycle::test_peer_up(peer, session_id, tx);
+        if let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        {
+            *sendable_families = vec![FAMILY];
+        }
+        manager.handle_update(up);
+        announce(&mut manager, [later]);
+        let table = client.try_recv().expect("the first table");
+        assert!(table.end_of_rib.is_empty(), "no room for the marker");
+        drop(table);
+        assert!(manager.dirty_peers.contains(&peer));
+
+        let mut waiter = None;
+        if waiter_is_back {
+            waiter = Some(connect_waiter_for(&mut manager, WAITER, &[FAMILY]));
+        }
+        let mut read = |manager: &mut RibManager| {
+            let (mut rows, mut ends) = (Vec::new(), 0);
+            for _ in 0..8 {
+                manager.resync_dirty_peers(true);
+                while let Ok(update) = client.try_recv() {
+                    rows.extend(update.announce.iter().map(|row| row.prefix));
+                    ends += update.end_of_rib.len();
+                }
+            }
+            (rows.contains(&Prefix::V4(later)), ends)
+        };
+        let expected = if waiter_is_back {
+            (false, 0)
+        } else {
+            (true, 1)
+        };
+        assert_eq!(read(&mut manager), expected, "back: {waiter_is_back}");
+        if waiter_is_back {
+            manager.handle_update(RibUpdate::EndOfRib {
+                peer: peer_v4(WAITER),
+                session_id: u64::from(WAITER.octets()[3]),
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            });
+            assert_eq!(read(&mut manager), (true, 1), "after the release");
+        }
+        drop(waiter);
+    }
+}
+
 mod displaced_rtbh;
 mod flowspec;
 mod held_policy_move;
