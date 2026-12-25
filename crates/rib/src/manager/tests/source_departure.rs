@@ -3356,7 +3356,10 @@ fn gr_retention_page_bounds_candidates_without_losing_or_repeating_prefixes() {
     const ROWS: u32 = 1_536;
     const PATHS: u32 = 64;
     let (_tx, rx) = mpsc::channel(16);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    // Loc-RIB monitoring makes the mark re-select each prefix.
+    let (bmp, _monitor) = mpsc::channel(65_536);
+    let mut manager =
+        RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new()).with_bmp_tx(bmp);
     super::distribution_window::untimed_window(&mut manager);
     manager.outbound_row_credit_override = None;
 
@@ -3377,7 +3380,7 @@ fn gr_retention_page_bounds_candidates_without_losing_or_repeating_prefixes() {
     let backup = peer_v4(Ipv4Addr::new(198, 51, 100, 2));
     let _receiver = join(&mut manager, 1, Shape::Grouped);
 
-    // Enter GR (non-metadata-only default -> marks stale and re-selects).
+    // Enter GR: marks stale and re-selects.
     manager.handle_update(RibUpdate::PeerGracefulRestart {
         session_id: 1,
         peer: restarting,

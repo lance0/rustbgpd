@@ -56,8 +56,8 @@ pub(super) struct RetentionPages {
 
 /// The mark of a restart: what happens to a route that is GR-stale already.
 pub(super) struct RetentionMark {
-    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2). RFC 4724
-    /// §4.2 deletes it in the others.
+    /// The families that keep it (RFC 8538 N bit, RFC 9494 §4.2), or have
+    /// none. RFC 4724 §4.2 deletes it in the others.
     keep_gr_stale: Vec<(Afi, Safi)>,
     /// File it under this supplier generation.
     inherit: Option<u32>,
@@ -642,8 +642,16 @@ impl RibManager {
         self.restart_release_selection(peer);
         if paged {
             self.stamp_received_write(peer);
+            // The mark deletes nothing from a family without GR-stale routes.
+            // Its pages then only set flags, and count no selection work.
+            let mut keep_gr_stale = keep_gr_stale.to_vec();
+            if let Some(rib) = self.ribs.get(&peer) {
+                let unicast = [Afi::Ipv4, Afi::Ipv6].map(|afi| (afi, Safi::Unicast));
+                let clean = |family: &_| rib.gr_stale_family_len(*family) == 0;
+                keep_gr_stale.extend(unicast.into_iter().filter(clean));
+            }
             let mark = RetentionMark {
-                keep_gr_stale: keep_gr_stale.to_vec(),
+                keep_gr_stale,
                 inherit,
             };
             self.start_paged_retention(peer, Some(mark), llgr_only.to_vec());

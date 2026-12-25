@@ -317,6 +317,49 @@ async fn the_last_awaited_source_restarts_and_its_family_is_released() {
     assert!(paged >= 3, "{paged}");
 }
 
+/// A page that only sets stale flags selects nothing, so the limit of paths
+/// that a page may select doesn't shorten it. That holds in a release, which
+/// waits for the pages, and without one. A second restart deletes the stale
+/// routes and selects, so its pages stay below the limit.
+#[tokio::test]
+async fn pages_that_only_set_flags_hold_as_many_rows_as_fit() {
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+    fn pages(manager: &mut RibManager) -> usize {
+        let mut pages = 0;
+        while manager.source_departure.is_some() {
+            pages += usize::from(manager.departure_input_page_due());
+            manager.advance_source_departure();
+        }
+        pages
+    }
+    let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(PAGE / 8));
+    let count = 4 * PAGE;
+    for releasing in [true, false] {
+        let (mut manager, _out) = half_released(u32::try_from(count).unwrap(), 2);
+        if !releasing {
+            drain_unicast_release(&mut manager);
+        }
+        manager.handle_update(restart(SOURCE, 1, 120, 360));
+        let first = pages(&mut manager);
+        drain_unicast_release(&mut manager);
+        let stale = manager.ribs[&peer_v4(SOURCE)].gr_stale_family_len(FAMILY);
+        assert_eq!(stale, count);
+
+        manager.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+        manager.handle_update(restart(SOURCE, 2, 120, 360));
+        let second = pages(&mut manager);
+        assert!(
+            first <= 5 && second >= 32,
+            "releasing={releasing}: {first} pages, then {second}"
+        );
+    }
+}
+
 /// A source with routes of the family that waits, or whose hold has not
 /// started, takes one step, with its counted cause.
 #[tokio::test(start_paused = true)]
