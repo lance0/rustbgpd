@@ -1181,9 +1181,9 @@ resolved.
   route that only loses its `BLACKHOLE` community can keep that community
   there. If the policy changes before the first family is released, the client
   can miss most routes of that family, or keep their old attributes, until the
-  other family is released too. Clients that are up and have at most 1,024
-  routes when that release starts share one list of its routes, with room for
-  about 1.7 million. Other clients each note its routes themselves, with room
+  other family is released too. Clients without Add-Path that are up
+  and have at most 1,024 routes when that release starts share one list of its
+  routes, with room for about 1.7 million. Other clients each note its routes themselves, with room
   for about 1 million for one client and 16 million for all of them together.
   If the record names more than 1,024 routes to withdraw, a route refresh for a
   released family can get no answer, and new changes then also wait, until the

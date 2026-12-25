@@ -1703,13 +1703,15 @@ client can connect while the release is running. The RIB keeps a sorted
 record of the routes each of them was sent, and merges each page of new
 keys into it. The merge uses only the slots already reserved for those
 keys.
-Clients whose record is empty when a family's release starts share one list
-of its keys, and each client's record is one bit per key. The list has room
-for the prefixes known at that time. When the other unicast family is
+Clients whose record is empty or has at most 1,024 routes when a family's
+release starts share one list of its keys. Each client's record is one bit per
+key of the list, and the client notes the routes it had before itself. The list
+has room for the prefixes known at that time. When the other unicast family is
 released later, its keys get a second list, and each client's record grows by
-one bit per key of that list. A client that was sent routes before the first
-release records the keys itself. So do an Add-Path client, and any client for
-a key outside the lists, such as a route injected while its family was held.
+one bit per key of that list. A client that was sent more than 1,024 routes
+before the first release records the keys itself. So do an Add-Path client, and
+any client for a key outside the lists, such as a route injected while its
+family was held.
 A client that connects, or comes back, while a family is being released does
 not join that family's list. It records the keys that it is still sent.
 The limit for one client (64 MiB) counts the larger of its two lists, not

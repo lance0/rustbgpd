@@ -5368,6 +5368,77 @@ mod tests {
         }
     }
 
+    /// Pages of any size find every key of a record, once and in order: own keys
+    /// before, between and behind the listed ones, one list or two in either
+    /// order, and few or many bits.
+    #[test]
+    fn a_sweep_finds_every_key() {
+        use std::collections::BTreeSet;
+
+        let mut state = 7_u64;
+        let mut dice = |below: u32| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            u32::try_from((state >> 33) % u64::from(below)).unwrap()
+        };
+        let mut skipped = 0;
+        for case in 0..4_000 {
+            let mut ledger = AdmittedRecovery::new();
+            ledger.insert_empty(peer(1)).unwrap();
+            let mut mine = BTreeSet::new();
+            for (afi, most) in [(Afi::Ipv4, 9), (Afi::Ipv6, 5)] {
+                mine.extend((0..dice(most)).map(|_| family_key(afi, dice(2_900))));
+            }
+            ledger
+                .apply_admitted(peer(1), mine.iter().copied(), std::iter::empty())
+                .unwrap();
+            let step = 1 + dice(4);
+            let mut families = [Afi::Ipv4, Afi::Ipv6];
+            if dice(2) == 1 {
+                families.reverse();
+            }
+            let mut listed = 0;
+            for &afi in &families[..1 + dice(2) as usize] {
+                let room = 1 + dice(700);
+                listed += room as usize;
+                let list = ledger
+                    .join_key_list(peer(1), Some(afi), room as usize, None, &mut |_| {})
+                    .unwrap()
+                    .unwrap();
+                let key = |n| family_key(afi, n * step);
+                assert!(ledger.extend_initial_replay_universe(list, (0..room).map(key)));
+                let count = [0, 1, 4, 700][dice(4) as usize];
+                let got: BTreeSet<_> = (0..count).map(|_| dice(room)).collect();
+                let proof = ledger.get(&peer(1)).unwrap();
+                let new = got.into_iter().map(key);
+                let new: Vec<_> = new.filter(|&key| !proof.contains(&key.into())).collect();
+                ledger
+                    .apply_admitted(peer(1), new.into_iter(), std::iter::empty())
+                    .unwrap();
+            }
+            let proof = ledger.get(&peer(1)).unwrap();
+            let all: Vec<_> = proof.iter().collect();
+            for visits in [1, 2, 3, 7, 1_024] {
+                let (mut found, mut after, mut steps) = (vec![], None, 0);
+                loop {
+                    let (keys, next, visited) = proof.sweep_unicast(after, visits);
+                    assert!(visited <= visits, "case {case}");
+                    assert!(next.is_none() || next > after, "case {case}: goes back");
+                    found.extend(keys.into_iter().map(ExactExportKey::from));
+                    steps += visited;
+                    after = next;
+                    if next.is_none() {
+                        break;
+                    }
+                }
+                assert_eq!(found, all, "case {case}, {visits} steps");
+                skipped += usize::from(steps + 64 < listed);
+            }
+        }
+        assert!(skipped > 1_000, "{skipped}");
+    }
+
     #[test]
     fn only_the_last_live_reference_can_release_a_replay_universe() {
         let rows = 4096;
