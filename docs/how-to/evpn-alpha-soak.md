@@ -368,7 +368,7 @@ landing, tracked here for visibility)
     catches both refcount changes and value drift (next-hop or
     Router MAC changing under the same prefix triggers
     `.replace()` ops on the kernel-side rows). Four-phase apply
-    ordering — route removes → resolution adds (neighbor → FDB)
+    ordering — route removes → resolution adds (FDB → neighbor)
     → route adds → resolution removes — keeps the kernel in a
     forwarding-safe state across transitions. Router MAC
     conflicts (two prefixes mapping `(L3VXLAN idx, router_mac)`

@@ -917,7 +917,16 @@ or installs remote prefixes.
    that are still refused. It also counts refused repairs of rows that the
    kernel lost; their log lines start with `drift:`. While the IP-VRF is
    not `Ready`, nothing is tried and the count can drop to 0 (step 1).
-   Common causes are IPv6 turned off on the L3VXLAN
+   If the refused write belongs to a new Router MAC of a remote VTEP, the
+   routes stay installed and their packets still carry the old Router MAC.
+   `rbgp evpn vrfs` shows `router_mac_not_updated` with the number of routes,
+   `evpn_ip_vrf_remote_prefix_drops{vrf,reason="router_mac_not_updated"}`
+   counts them, and the log line `routes still use the old Router MAC` names
+   both MACs. The line is a warning once for each next hop and MAC; repeats are
+   logged at `debug`. The same goes for an FDB or neighbor row of another
+   program at the new MAC or next hop: remove it, and the next check writes
+   ours.
+   Common causes of a refused write are IPv6 turned off on the L3VXLAN
    device (or an MTU below 1280) and a remote VTEP address that is also a
    local address in the VRF. Correct the cause; the daemon tries each refused
    write again at the next periodic kernel check, within 60 seconds.
