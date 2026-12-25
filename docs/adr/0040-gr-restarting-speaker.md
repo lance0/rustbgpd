@@ -157,3 +157,39 @@ was withdrawn during the outage, or that export policy now denies, stays at
 the helpers for up to 30 seconds after the start instead of about one. Waiting
 in the selection gate instead was rejected, because one absent neighbor would
 again delay every route of the family.
+
+## Update (2026-12-24)
+
+The marker lifetime in Decision item 3, `now + max(gr_restart_time)`, did not
+count long-lived graceful restart (RFC 9494), which keeps our routes at the
+neighbors for `gr_restart_time + llgr_stale_time`. A longer stop started cold.
+In a lab with FRR 10.7.1, `gr_restart_time = 10`, `llgr_stale_time = 120` and
+a 15-second stop, End-of-RIB went out after 0.55 seconds and removed the
+routes of a source that returned 10 seconds after the start.
+
+The one value is now two, both over the same neighbors as before:
+
+- The marker expires after the largest `gr_restart_time + llgr_stale_time` of
+  one neighbor.
+- After the start, the restart window lasts for the rest of that lifetime, but
+  at most the largest `gr_restart_time`. A neighbor with `llgr_stale_time`
+  counts with at least 30 seconds, the fixed limit for a neighbor that has not
+  returned. The window bounds Restart State, selection deferral, the
+  End-of-RIB waits and the marker file, so a long `llgr_stale_time` never
+  lengthens any of them beyond those 30 seconds.
+
+A start does not use up the marker. It stays until the window ends, so a crash
+or a failed start before that is followed by another planned restart. This is
+the earlier behavior, and it fits RFC 9494 §4.2: across restarts in a row, a
+neighbor keeps the stale routes until its Long-Lived Stale Time ends, and an
+early End-of-RIB from a cold start would delete them. The cost is one bounded
+window per start.
+
+Restart State is set in the long-lived phase too. RFC 4724 §4.1 requires it of
+a speaker that has restarted, and RFC 9494 does not change that. It also tells
+the neighbor not to wait for our End-of-RIB, so the two cannot wait for each
+other.
+
+The marker format is unchanged. An older daemon caps the rest of a longer
+marker at its largest `gr_restart_time`, so a downgrade needs no step. Without
+`llgr_stale_time` both values equal the old one.

@@ -972,20 +972,28 @@ fn grpc_principal_roles(config: &Config) -> BTreeMap<String, rustbgpd_api::authz
         .collect()
 }
 
-fn raw_max_gr_restart_time_secs(config: &Config) -> Option<u64> {
-    config
-        .neighbors
-        .all()
-        .filter(|neighbor| neighbor.graceful_restart.unwrap_or(true))
-        .map(|neighbor| u64::from(neighbor.gr_restart_time.unwrap_or(120)))
-        .filter(|seconds| *seconds > 0)
-        .max()
+/// How long after our shutdown a neighbor keeps our routes, by our settings:
+/// the Restart Time plus the Long-Lived Stale Time (RFC 9494 §4.2).
+fn gr_retention_secs(restart_time: u16, llgr_stale_time: u32) -> u64 {
+    u64::from(restart_time) + u64::from(llgr_stale_time)
+}
+
+/// The longest restart window after a start: the Restart Time. A neighbor with
+/// LLGR keeps our routes past a short one, so for it the window lasts at least
+/// as long as End-of-RIB waits for a neighbor that has not returned.
+fn gr_restart_window_secs(restart_time: u16, llgr_stale_time: u32) -> u64 {
+    let restart_time = u64::from(restart_time);
+    if llgr_stale_time > 0 {
+        restart_time.max(rustbgpd_rib::EOR_SOURCE_RETURN_LIMIT.as_secs())
+    } else {
+        restart_time
+    }
 }
 
 /// The neighbors that take part in a planned restart: every Graceful Restart
 /// neighbor, addressed or interface-only. The selection-deferral roster, the
 /// End-of-RIB grace windows, the interface-only Restart State eligibility and
-/// the restart-marker window are all derived from this one filter.
+/// the restart window are all derived from this one filter.
 fn planned_restart_neighbors<'a>(
     neighbors: impl IntoIterator<Item = &'a config::ResolvedNeighbor>,
 ) -> impl Iterator<Item = &'a rustbgpd_transport::TransportConfig> {
@@ -1072,7 +1080,7 @@ fn planned_restart(
 /// Planned-restart End-of-RIB grace windows for the planned-restart
 /// neighbors that set `gr_eor_grace_time`. One absolute deadline per peer,
 /// counted from daemon start (so startup work cannot stretch it) and never
-/// past the restart-marker window.
+/// past the restart window.
 fn eor_grace_config<'a>(
     peer_configs: impl IntoIterator<Item = &'a config::ResolvedNeighbor>,
     start_time: tokio::time::Instant,
@@ -1094,7 +1102,9 @@ fn eor_grace_config<'a>(
     }
 }
 
-fn max_gr_restart_time_secs(config: &Config) -> Option<u64> {
+/// The largest `seconds(gr_restart_time, llgr_stale_time)` of the
+/// planned-restart neighbors.
+fn max_gr_seconds(config: &Config, seconds: fn(u16, u32) -> u64) -> Option<u64> {
     // The comparison resolution needs no live interface index, so a scoped
     // neighbor whose interface is gone keeps its peer-group GR settings.
     match config
@@ -1103,18 +1113,41 @@ fn max_gr_restart_time_secs(config: &Config) -> Option<u64> {
             neighbors.extend(config.interface_only_resolved_for_comparison()?);
             Ok(neighbors)
         }) {
-        Ok(neighbors) => planned_restart_neighbors(&neighbors)
-            .map(|transport| u64::from(transport.peer.gr_restart_time))
-            .filter(|seconds| *seconds > 0)
-            .max(),
+        Ok(neighbors) => max_resolved_gr_seconds(&neighbors, seconds),
         Err(error) => {
             warn!(
                 %error,
                 "failed to resolve effective neighbors while computing the planned-restart window; falling back to raw neighbor GR settings"
             );
-            raw_max_gr_restart_time_secs(config)
+            config
+                .neighbors
+                .all()
+                .filter(|neighbor| neighbor.graceful_restart.unwrap_or(true))
+                .map(|neighbor| {
+                    seconds(
+                        neighbor.gr_restart_time.unwrap_or(120),
+                        neighbor.llgr_stale_time.unwrap_or(0),
+                    )
+                })
+                .filter(|seconds| *seconds > 0)
+                .max()
         }
     }
+}
+
+fn max_resolved_gr_seconds(
+    neighbors: &[config::ResolvedNeighbor],
+    seconds: fn(u16, u32) -> u64,
+) -> Option<u64> {
+    planned_restart_neighbors(neighbors)
+        .map(|transport| {
+            seconds(
+                transport.peer.gr_restart_time,
+                transport.peer.llgr_stale_time,
+            )
+        })
+        .filter(|seconds| *seconds > 0)
+        .max()
 }
 
 fn gr_restart_marker_remaining_time(
@@ -4933,7 +4966,9 @@ async fn run<T>(
         .map_or(Ok(None), GrRestartMarkerStore::read)
     {
         Ok(Some(marker)) => {
-            let max_restart_time_secs = max_gr_restart_time_secs(&config);
+            // The marker may be valid for hours with LLGR; the window it
+            // opens here is as short as after a short restart.
+            let max_restart_time_secs = max_gr_seconds(&config, gr_restart_window_secs);
             if let Some(resolution) = resolve_gr_restart_marker(
                 &marker,
                 SystemTime::now(),
@@ -8053,8 +8088,8 @@ async fn run<T>(
     // transactions publish to the accepted authority, never to this boot
     // copy, which only SIGHUP reassigns.
     let mut restart_time_secs = accepted_rx.as_ref().map_or_else(
-        || max_gr_restart_time_secs(&config),
-        |accepted| max_gr_restart_time_secs(accepted.borrow().config_ref()),
+        || max_gr_seconds(&config, gr_retention_secs),
+        |accepted| max_gr_seconds(accepted.borrow().config_ref(), gr_retention_secs),
     );
     let mut checkpoint_generation = None;
     // The drained coordinator is the warm-checkpoint fence.
@@ -14773,17 +14808,144 @@ peer_group = "plain"
             inbound_admission: crate::config::InboundAdmissionConfig::default(),
         };
 
-        assert_eq!(max_gr_restart_time_secs(&config), Some(180));
+        assert_eq!(max_gr_seconds(&config, gr_retention_secs), Some(180));
 
         let mut unresolved = config.clone();
         unresolved.neighbors[0].address = "fe80::1".to_string();
         unresolved.neighbors[0].interface = Some("rbgp-definitely-missing0".to_string());
         assert!(unresolved.resolved_neighbors().is_err());
         assert_eq!(
-            max_gr_restart_time_secs(&unresolved),
+            max_gr_seconds(&unresolved, gr_retention_secs),
             Some(180),
             "resolution failure must retain the previous raw-config marker fallback"
         );
+    }
+
+    /// The marker lasts as long as a neighbor may keep our routes. The window
+    /// after the start stays short; both equal the restart time without LLGR.
+    #[test]
+    fn marker_lifetime_counts_llgr_and_the_restart_window_does_not() {
+        let config = |neighbors: &str| -> Config {
+            toml::from_str(&format!(
+                "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+                 [global.telemetry]\nlog_format = \"json\"\n\
+                 [peer_groups.long]\ngr_restart_time = 10\nllgr_stale_time = 3600\n{neighbors}"
+            ))
+            .unwrap()
+        };
+        let numbered = |address: u8, settings: &str| {
+            format!(
+                "[[neighbors]]\naddress = \"10.0.0.{address}\"\nremote_asn = 65002\n{settings}\n"
+            )
+        };
+        for (neighbors, lifetime, window) in [
+            (numbered(2, ""), Some(120), Some(120)),
+            (numbered(2, "gr_restart_time = 10"), Some(10), Some(10)),
+            (
+                numbered(2, "gr_restart_time = 10\nllgr_stale_time = 0"),
+                Some(10),
+                Some(10),
+            ),
+            (
+                numbered(2, "gr_restart_time = 10\nllgr_stale_time = 120"),
+                Some(130),
+                Some(30),
+            ),
+            (numbered(2, "llgr_stale_time = 7200"), Some(7320), Some(120)),
+            // The largest format values, 194 days.
+            (
+                numbered(2, "gr_restart_time = 4095\nllgr_stale_time = 16777215"),
+                Some(16_781_310),
+                Some(4095),
+            ),
+            // One neighbor's sum, not the two largest values of two neighbors.
+            (
+                numbered(2, "gr_restart_time = 300")
+                    + &numbered(3, "gr_restart_time = 10\nllgr_stale_time = 400"),
+                Some(410),
+                Some(300),
+            ),
+            (numbered(2, "peer_group = \"long\""), Some(3610), Some(30)),
+            (
+                numbered(2, "peer_group = \"long\"\nllgr_stale_time = 0"),
+                Some(10),
+                Some(10),
+            ),
+            (
+                "[[neighbors]]\ninterface = \"rbgp-absent0\"\nremote_asn = \"external\"\n\
+                 peer_group = \"long\"\n"
+                    .to_string(),
+                Some(3610),
+                Some(30),
+            ),
+            // LLGR is not advertised without Graceful Restart.
+            (
+                numbered(2, "graceful_restart = false\nllgr_stale_time = 3600"),
+                None,
+                None,
+            ),
+            // Unresolvable: the neighbor's own settings.
+            (
+                numbered(
+                    2,
+                    "peer_group = \"gone\"\ngr_restart_time = 10\nllgr_stale_time = 120",
+                ),
+                Some(130),
+                Some(30),
+            ),
+        ] {
+            let config = config(&neighbors);
+            assert_eq!(
+                (
+                    max_gr_seconds(&config, gr_retention_secs),
+                    max_gr_seconds(&config, gr_restart_window_secs),
+                ),
+                (lifetime, window),
+                "{neighbors}"
+            );
+        }
+    }
+
+    /// `gr_restart_time = 10`, `llgr_stale_time = 120`: any stop under 130 s
+    /// opens a window of at most 30 s, by either clock.
+    #[test]
+    fn a_long_lived_marker_opens_a_short_window_until_it_expires() {
+        let (_dir, store) = marker_store();
+        let written = UNIX_EPOCH + Duration::from_hours(10);
+        let lifetime = Duration::from_secs(gr_retention_secs(10, 120));
+        let window = Some(gr_restart_window_secs(10, 120));
+        write_test_marker(
+            &store,
+            lifetime,
+            None,
+            MarkerFaultPoint::None,
+            written,
+            Ok(test_clock_sample(100_000)),
+        )
+        .unwrap();
+        let marker = store.read().unwrap().unwrap();
+        for (stopped, remaining) in [
+            (0, Some(30)),
+            (15, Some(30)),
+            (100, Some(30)),
+            (125, Some(5)),
+            (130, None),
+            (3600, None),
+        ] {
+            let wall_now = written + Duration::from_secs(stopped);
+            let sample = test_clock_sample(100_000 + stopped * 1000);
+            let mut rebooted = sample.clone();
+            rebooted.boot_id = "87654321-4321-4abc-8def-ba0987654321".to_string();
+            for sample in [sample, rebooted] {
+                assert_eq!(
+                    resolve_gr_restart_marker(&marker, wall_now, Ok(sample), window)
+                        .map(|resolution| resolution.remaining),
+                    remaining.map(Duration::from_secs),
+                    "stopped for {stopped} s"
+                );
+            }
+        }
+        store.remove().unwrap();
     }
 
     /// A scoped neighbor whose interface is gone at shutdown keeps its
@@ -14810,7 +14972,7 @@ peer_group = "slow"
         )
         .unwrap();
         assert!(config.resolved_neighbors().is_err());
-        assert_eq!(max_gr_restart_time_secs(&config), Some(300));
+        assert_eq!(max_gr_seconds(&config, gr_retention_secs), Some(300));
     }
 
     /// Startup resolution defers a missing link-local interface (`peer_scope_id
@@ -14912,7 +15074,7 @@ tcp_mss = 1200
             1
         );
         assert_eq!(
-            max_gr_restart_time_secs(&config),
+            max_gr_seconds(&config, gr_retention_secs),
             Some(300),
             "the group's restart time, not the raw-config fallback"
         );

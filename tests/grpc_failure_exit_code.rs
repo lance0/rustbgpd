@@ -3516,3 +3516,204 @@ peer_group = "gr"
         Some(300)
     );
 }
+
+/// Raising `llgr_stale_time` at runtime widens the marker window to match.
+#[test]
+fn sigterm_marker_window_follows_an_llgr_stale_time_raised_at_runtime() {
+    let temp = private_tempdir();
+    let config_path = write_config(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES);
+    let mut config = std::fs::read_to_string(&config_path).expect("read test config");
+    config.push_str(
+        "\n[peer_groups.gr]\ngr_restart_time = 30\n\n\
+         [[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002\npeer_group = \"gr\"\n",
+    );
+    std::fs::write(&config_path, config).expect("write test config");
+    let group = temp.path().join("peer-group-gr.json");
+    std::fs::write(
+        &group,
+        r#"{"gr_restart_time": 30, "llgr_stale_time": 3600}"#,
+    )
+    .expect("write peer group");
+    let mut daemon = spawn_daemon(temp.path(), &config_path);
+    let grpc_addr = wait_for_owner_socket(&mut daemon, temp.path());
+    rbgp_ok(
+        &daemon,
+        &grpc_addr,
+        &[
+            "peer-group",
+            "set",
+            "gr",
+            "--from-file",
+            group.to_str().expect("utf-8 temp path"),
+        ],
+    );
+    assert_eq!(
+        sigterm_restart_marker_window(&mut daemon, temp.path()),
+        Some(3630)
+    );
+}
+
+/// A crash inside the restart window leaves the marker for the next start: the
+/// neighbors still keep our routes. The window ends it, although the marker is
+/// valid for years, and a later crash is followed by a cold start.
+#[test]
+fn a_crash_keeps_the_restart_marker_until_the_window_ends() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES);
+    add_loopback_neighbor(&path);
+    let config = std::fs::read_to_string(&path).unwrap();
+    let start = |window: &str| {
+        std::fs::write(
+            &path,
+            config.replace(
+                "graceful_restart = false",
+                &format!("gr_restart_time = {window}"),
+            ),
+        )
+        .unwrap();
+        spawn_daemon(temp.path(), &path)
+    };
+    let marker = temp.path().join("runtime/gr-restart.toml");
+    std::fs::write(&marker, "version = 1\nexpires_at_unix = 4102444800\n").unwrap();
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut daemon = start("120");
+    daemon.wait_for_log_line("detected GR restart marker");
+    drop(daemon); // SIGKILL
+    assert!(marker.exists(), "a start must not use up the marker");
+
+    let mut daemon = start("1");
+    daemon.wait_for_log_line("detected GR restart marker");
+    let until = Instant::now() + Duration::from_secs(10);
+    while marker.exists() {
+        assert!(Instant::now() < until, "{}", daemon.logs());
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(daemon);
+
+    let mut daemon = start("120");
+    daemon.wait_for_log_line("rustbgpd ready:");
+    assert!(
+        !daemon.logs().contains("detected GR restart marker"),
+        "{}",
+        daemon.logs()
+    );
+}
+
+/// The IPv4 unicast End-of-RIB, an UPDATE without routes.
+fn ipv4_end_of_rib() -> [u8; 23] {
+    let mut message = [0xff; 23];
+    message[16..].copy_from_slice(&[0, 23, 2, 0, 0, 0, 0]);
+    message
+}
+
+/// Establish IPv4 unicast with Graceful Restart from `source`, send End-of-RIB,
+/// and return the connection and whether the daemon's OPEN set Restart State.
+async fn establish_gr_bgp(port: u16, source: [u8; 4], asn: u16) -> (TcpStream, bool) {
+    use rustbgpd_wire::{Afi, Capability, GracefulRestartFamily, Safi};
+
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket
+        .bind(std::net::SocketAddr::from((source, 0)))
+        .unwrap();
+    let stream = socket
+        .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+        .await
+        .expect("connect BGP peer");
+    let mut stream = stream.into_std().unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    let (afi, safi) = (Afi::Ipv4, Safi::Unicast);
+    let open = Message::Open(OpenMessage {
+        version: 4,
+        my_as: asn,
+        hold_time: 90,
+        bgp_identifier: source.into(),
+        capabilities: vec![
+            Capability::MultiProtocol { afi, safi },
+            Capability::GracefulRestart {
+                restart_state: false,
+                notification: true,
+                restart_time: 120,
+                families: vec![GracefulRestartFamily {
+                    afi,
+                    safi,
+                    forwarding_preserved: true,
+                }],
+            },
+        ],
+    });
+    stream.write_all(&encode_message(&open).unwrap()).unwrap();
+    let Message::Open(open) = read_bgp_message(&mut stream) else {
+        panic!("expected OPEN")
+    };
+    let restart_state = open.capabilities.iter().any(|capability| {
+        matches!(
+            capability,
+            Capability::GracefulRestart {
+                restart_state: true,
+                ..
+            }
+        )
+    });
+    stream
+        .write_all(&encode_message(&Message::Keepalive).unwrap())
+        .unwrap();
+    assert!(matches!(read_bgp_message(&mut stream), Message::Keepalive));
+    stream.write_all(&ipv4_end_of_rib()).unwrap();
+    (stream, restart_state)
+}
+
+/// A stop longer than `gr_restart_time`, while long-lived graceful restart
+/// still keeps our routes at the neighbors, is a planned restart: Restart
+/// State is set and End-of-RIB waits for the neighbor that is still away.
+#[tokio::test]
+async fn a_stop_into_the_llgr_phase_still_waits_for_returning_neighbors() {
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), 0, 0);
+    add_loopback_neighbor(&path);
+    let config = std::fs::read_to_string(&path).unwrap().replace(
+        "graceful_restart = false\n",
+        "gr_restart_time = 10\nllgr_stale_time = 120\n\n\
+         [[neighbors]]\naddress = \"127.0.0.2\"\nremote_asn = 65002\n\
+         gr_restart_time = 10\nllgr_stale_time = 120\n",
+    );
+    std::fs::write(&path, config).unwrap();
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    assert_eq!(
+        sigterm_restart_marker_window(&mut daemon, temp.path()),
+        Some(130)
+    );
+    tokio::time::sleep(Duration::from_secs(11)).await;
+
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    assert!(
+        daemon.logs().contains(r#""restart_time_secs":30,"#),
+        "the window is 30 s, not the 119 s the marker is still valid for\n{}",
+        daemon.logs()
+    );
+    let (mut helper, restart_state) = establish_gr_bgp(port, [127, 0, 0, 1], 65020).await;
+    assert!(restart_state, "{}", daemon.logs());
+    helper
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let early = helper.peek(&mut [0]);
+    assert!(
+        early.is_err(),
+        "End-of-RIB must wait: {early:?}\n{}",
+        daemon.logs()
+    );
+
+    let (_source, _) = establish_gr_bgp(port, [127, 0, 0, 2], 65002).await;
+    helper
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut message = [0; 23];
+    helper.read_exact(&mut message).unwrap();
+    assert_eq!(message, ipv4_end_of_rib(), "{}", daemon.logs());
+}
