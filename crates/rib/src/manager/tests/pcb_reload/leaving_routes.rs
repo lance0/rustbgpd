@@ -88,7 +88,15 @@ fn each_client_loses_exactly_the_routes_it_had() {
     let mut withdrawn = [0; PROFILES.len()];
     for seed in 0..12 {
         for (profile, withdrawn) in PROFILES.into_iter().zip(&mut withdrawn) {
-            let old = community_chain(OLD);
+            // The route's own communities decide, also where the policy
+            // removes them.
+            let mut old = community_chain(OLD);
+            if seed % 3 == 1 {
+                let mut chain = old.policies;
+                chain[0].policy.entries[0].modifications.communities_remove =
+                    (64601..=64605).chain([RS]).collect();
+                old = PolicyChain::from_named(chain);
+            }
             let new = denying(OLD, |entry| match seed % 4 {
                 0 => {}
                 1 => entry.match_local_pref_le = Some(200),
