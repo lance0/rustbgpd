@@ -14322,6 +14322,8 @@ impl RibManager {
                     self.unicast_prefix_peers.prune_to_live(prefix, |peer| {
                         checkpoint();
                         let before = candidates.len();
+                        #[cfg(test)]
+                        super::slice_timing::record_work("unicast_candidate_peer_lookups", 1);
                         if let Some(rib) = ribs.get(&peer) {
                             candidates.extend(rib.iter_prefix(prefix).inspect(|_| checkpoint()));
                         }

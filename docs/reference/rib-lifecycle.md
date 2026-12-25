@@ -1825,7 +1825,9 @@ EVPN route events and the EVPN dataplane snapshot still follow the flag.
 For a source with at most 1,024 physical unicast slots, all of this happens
 in one turn. For a larger table, that turn only starts the departure job
 described below. The job goes through the source's table in prefix order, in
-pages of at most 1,024 paths. Each page marks its routes stale, deletes the
+pages of at most 1,024 paths and, for pages that re-select prefixes, at most
+16,384 surviving candidates (shared with per-client-best reload pages and
+detached source-departure input pages). Each page marks its routes stale, deletes the
 ones an earlier restart left, selects the prefixes whose result changes and
 is delivered before the next begins. A page takes whole prefixes, so one with
 more paths than that has a page of its own. No read sees a half-marked table,

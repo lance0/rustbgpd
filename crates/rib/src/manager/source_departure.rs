@@ -745,14 +745,24 @@ impl RibManager {
             self.select_departure_page(affected);
             return;
         }
+        let multi_path = self.has_unicast_multi_path();
+        let candidate_budget = crate::loc_rib::page_candidate_budget();
+        let ribs = &self.ribs;
+        let prefix_peers = &self.unicast_prefix_peers;
+        let work = self
+            .source_departure
+            .as_mut()
+            .expect("departure owns the actor");
         let rib = work.detached.as_mut().expect("detached source");
         let mut affected = HashSet::new();
         #[cfg(feature = "bench-internals")]
         let retirement = super::bench_support::retirement_begin(|| (rib.len(), 0));
         let done = rib.retire_unicast_departure_page(
             super::ROUTES_RECEIVED_CHUNK_SIZE,
+            candidate_budget,
             &mut affected,
             &mut work.retired_prefixes,
+            |prefix| Self::unicast_candidate_count_in(ribs, prefix_peers, prefix, multi_path),
             || {
                 work.progress += 1;
                 super::replacement_readiness_checkpoint_at(

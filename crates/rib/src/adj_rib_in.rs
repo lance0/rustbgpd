@@ -991,8 +991,10 @@ impl AdjRibIn {
     pub(crate) fn retire_unicast_departure_page(
         &mut self,
         budget: usize,
+        candidate_budget: usize,
         prefixes: &mut std::collections::HashSet<Prefix>,
         retired_prefixes: &mut Vec<Prefix>,
+        mut candidate_count: impl FnMut(&Prefix) -> usize,
         mut visit: impl FnMut(),
     ) -> bool {
         if self.routes.retirement_finished() {
@@ -1009,6 +1011,7 @@ impl AdjRibIn {
             }
             return retired_prefixes.len() - start < budget;
         }
+        let mut candidates = 0usize;
         for _ in 0..budget {
             if self.routes.retirement_finished() {
                 break;
@@ -1028,8 +1031,11 @@ impl AdjRibIn {
                     self.llgr_stale_local_tags
                         .remove(&(route.prefix, route.path_id));
                 }
-                if ids.is_empty() {
-                    prefixes.insert(route.prefix);
+                if ids.is_empty() && prefixes.insert(route.prefix) {
+                    candidates = candidates.saturating_add(candidate_count(&route.prefix));
+                    if candidates >= candidate_budget {
+                        break;
+                    }
                 }
             }
         }
@@ -4803,17 +4809,24 @@ mod tests {
         for page in 0..4 {
             let mut affected = std::collections::HashSet::new();
             let mut visits = 0;
-            assert!(
-                !rib.retire_unicast_departure_page(3, &mut affected, &mut retired, || visits += 1)
-            );
+            assert!(!rib.retire_unicast_departure_page(
+                3,
+                usize::MAX,
+                &mut affected,
+                &mut retired,
+                |_| 0,
+                || visits += 1,
+            ));
             assert_eq!(visits, if page == 3 { 1 } else { 3 });
             assert_eq!(affected.contains(&key), page == 3);
             assert!(rib.has_departing_prefix(&key));
         }
         assert!(rib.retire_unicast_departure_page(
             3,
+            usize::MAX,
             &mut std::collections::HashSet::new(),
             &mut retired,
+            |_| 0,
             || {}
         ));
         assert!(!rib.has_departing_prefix(&key));
@@ -4837,8 +4850,10 @@ mod tests {
         while !done {
             done = rib.retire_unicast_departure_page(
                 1,
+                usize::MAX,
                 &mut std::collections::HashSet::new(),
                 &mut retired,
+                |_| 0,
                 || {},
             );
             for key in keys {
@@ -4855,6 +4870,73 @@ mod tests {
             "sorted conflict inventory uses {} bytes per prefix",
             std::mem::size_of::<Prefix>()
         );
+    }
+
+    #[test]
+    fn source_departure_candidate_budget_stops_early_without_losing_or_repeating_slots() {
+        use rustbgpd_wire::Ipv4Prefix;
+        let peer = Ipv4Addr::new(10, 0, 0, 1);
+        let mut rib = AdjRibIn::new(PeerId::from_ipv4(peer));
+        let mut expected = std::collections::BTreeSet::new();
+        for idx in 0..10u32 {
+            let pfx = Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::from(0x0a00_0000 + (idx << 8)),
+                24,
+            ));
+            expected.insert(pfx);
+            for path_id in 0..=u32::from(idx % 3 == 0) {
+                let mut route = crowded_path_routes(path_id).0;
+                route.prefix = pfx;
+                rib.insert(route);
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut count_calls: std::collections::BTreeMap<Prefix, usize> =
+            std::collections::BTreeMap::new();
+        let mut retired = Vec::new();
+        let mut slot_pages = 0usize;
+        let mut done = false;
+        while !done {
+            let mut affected = std::collections::HashSet::new();
+            let before_slots_done = rib.routes.retirement_finished();
+            done = rib.retire_unicast_departure_page(
+                10,
+                64,
+                &mut affected,
+                &mut retired,
+                |pfx| {
+                    *count_calls.entry(*pfx).or_default() += 1;
+                    30
+                },
+                || {},
+            );
+            if !before_slots_done {
+                slot_pages += 1;
+                assert!(
+                    affected.len() <= 3,
+                    "candidate budget 64 with 30/prefix must stop at 3 prefixes, got {}",
+                    affected.len()
+                );
+            }
+            for pfx in affected {
+                assert!(seen.insert(pfx), "repeated prefix {pfx}");
+            }
+        }
+        assert!(
+            slot_pages >= 4,
+            "expected multiple slot pages, got {slot_pages}"
+        );
+        assert_eq!(seen, expected);
+        // Point 4: only the last retiring slot of each prefix prices it, once.
+        assert_eq!(count_calls.len(), expected.len());
+        assert!(
+            count_calls.values().all(|&n| n == 1),
+            "every prefix must be counted once on its last slot: {count_calls:?}"
+        );
+        assert_eq!(retired.len(), expected.len());
+        assert!(retired.iter().all(|pfx| !rib.has_departing_prefix(pfx)));
+        let retired_set: std::collections::BTreeSet<_> = retired.into_iter().collect();
+        assert_eq!(retired_set, expected);
     }
 
     #[test]
