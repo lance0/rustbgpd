@@ -157,6 +157,11 @@ so an event during a paged release, a full writer or a refresh request is
 not covered. The `refresh`, `mutual`, `host` and `rule` runs are not replayed,
 and IPv6 unicast stands for FlowSpec.
 
+Conditional advertisements are not modeled. Their wait uses the same hold,
+deadline and wakeups as FlowSpec validation, and has a test with random
+histories in the
+[RIB](../../crates/rib/src/manager/tests/eor_sources/conditions.rs).
+
 ## Where the rules come from
 
 | Rule | Source |

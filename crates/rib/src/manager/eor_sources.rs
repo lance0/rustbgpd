@@ -30,7 +30,7 @@ use crate::PeerId;
 
 /// How long after daemon start End-of-RIB waits for a configured neighbor
 /// that has no session.
-pub(super) const EOR_SOURCE_RETURN_LIMIT: Duration = Duration::from_secs(30);
+pub const EOR_SOURCE_RETURN_LIMIT: Duration = Duration::from_secs(30);
 
 /// Neighbors named in the log line at a limit.
 const NAMED_SOURCES: usize = 16;
@@ -142,18 +142,7 @@ impl RibManager {
             self.eor_sources = None;
         }
         if !released.is_empty() {
-            if self.flowspec_validation_enabled() {
-                let mut flowspec_released = Vec::new();
-                for &(afi, safi) in &released {
-                    if safi == Safi::Unicast && matches!(afi, Afi::Ipv4 | Afi::Ipv6) {
-                        let fs = (afi, Safi::FlowSpec);
-                        if !released.contains(&fs) && !flowspec_released.contains(&fs) {
-                            flowspec_released.push(fs);
-                        }
-                    }
-                }
-                released.extend(flowspec_released);
-            }
+            released.extend(self.eor_followers(&released));
             self.eor.queue_released_markers(&released);
             self.schedule_release_helper_retirement();
         }

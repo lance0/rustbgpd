@@ -224,9 +224,11 @@ Change(p, r) ==
 
 \* It starts when the first neighbor connects that we wait for. Until then the
 \* family is selected and sent as usual. Now the clients keep what they have, and
-\* the RIB records what each of them was sent.
+\* the RIB records what each of them was sent. A released family may be held again,
+\* when another of its neighbors reconnects.
 Hold(p) ==
-    /\ p \in s.may \ s.held /\ ~s.move.on
+    /\ p \in (IF "again" \in Events THEN Prefixes ELSE s.may) \ s.held /\ ~s.move.on
+    /\ "again" \in Events => \A c \in Clients : s.cl[c].replay = "off"
     /\ \E lose \in Losses :
         s' = [s EXCEPT !.held = @ \cup {p}, !.cl = [c \in Clients |->
                 IF @[c].on /\ ~@[c].dirty
@@ -379,7 +381,9 @@ Settle(k) == [k EXCEPT !.dirty = ~Rule("sent-is-settled"), !.proof = NoProof, !.
 
 \* Everything that the client may lack, in one message. During a hold only the
 \* other family goes out, and the record stays. Without a record, or without room
-\* in it, the resync waits for the release.
+\* in it, the resync waits for the release. A record that is given up may be all
+\* that names a route which has left the table. So its withdrawals go first, and
+\* those of the held family are noted.
 Resync(c) ==
     LET k == s.cl[c]
         n == s.net[c]
@@ -411,7 +415,11 @@ Resync(c) ==
              /\ Empty(part) \/ Room(n)
              /\ \E lose \in Losses :
                 IF Refused(k, part.ann, lose)
-                THEN ~k.old /\ s' = [s EXCEPT !.cl[c].proof = Lost]
+                THEN LET last == IF Rule("full-record-withdraws")
+                                 THEN [part EXCEPT !.ann = Blank, !.eor = {}] ELSE Diff(Blank, Blank)
+                         owes == IF Rule("full-record-withdraws") THEN m.wd \cap s.held ELSE {}
+                     IN ~k.old /\ s' = [s EXCEPT !.net[c] = Put(c, n, last, want, TRUE),
+                            !.cl[c].proof = Lost, !.cl[c].extras = @ \cup owes]
                 ELSE s' = Tidy([s EXCEPT !.net[c] = Put(c, n, part, want, TRUE),
                       !.cl[c] = [k EXCEPT !.dirty = FALSE, !.proof = Sent(k, part), !.base = NoBase,
                           !.extras = (@ \cup Keys(k.base.rows)) \cap s.held, !.eor = @ \ part.eor,
@@ -421,7 +429,7 @@ Resync(c) ==
 \* The same in pages, for a group member with a record of what it was sent.
 Repair(c) ==
     LET k == s.cl[c]
-    IN /\ "pages" \in Events /\ s.may \cup s.late = {}
+    IN /\ "pages" \in Events /\ s.may \cup s.late \cup s.held = {}
        /\ k.on /\ k.dirty /\ k.replay = "off" /\ ~s.move.on
        /\ k.home # "solo" /\ k.proof.k = "keys" /\ ~k.base.on
        /\ s' = [s EXCEPT !.cl[c].replay = "repair", !.cl[c].todo = Prefixes, !.cl[c].dirty = FALSE]
@@ -644,10 +652,12 @@ Steady(best, policy, may) == [best |-> best, move |-> NoMove,
     net |-> [c \in Clients |-> [q |-> <<>>, stale |-> {}, wrong |-> {},
         has |-> IF c \in Start THEN View(c, Rows("g", best)) ELSE Blank,
         eors |-> [p \in Prefixes |-> IF c \in Start THEN 1 ELSE 0]]]]
-\* With a hold, the clients that are down have either policy.
+\* With a hold, the clients that are down have either policy. With "again", both
+\* families have been released once.
 Init == left = Budget /\ \E best \in [Prefixes -> {No, "x1"}] :
     IF "hold" \in Events
-    THEN \E policy \in Groups, may \in SUBSET Prefixes \ {{}} : s = Steady(best, policy, may)
+    THEN \E policy \in Groups, may \in IF "again" \in Events THEN {{}} ELSE SUBSET Prefixes \ {{}} :
+            s = Steady(best, policy, may)
     ELSE s = Steady(best, "g", {})
 
 \* What always goes on until nothing is left to do.

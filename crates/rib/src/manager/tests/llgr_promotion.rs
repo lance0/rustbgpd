@@ -292,7 +292,7 @@ fn run_timer_case(family: (Afi, Safi), excluded: u8, promote: bool) -> usize {
         .try_send(crate::RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![peer],
             comparison: None,
-            include_retained: true,
+            include_retained: crate::RetainedRows::All,
             reply,
         })
         .unwrap();

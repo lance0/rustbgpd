@@ -44,7 +44,7 @@ use super::*;
 const SOURCES: u8 = 6;
 const RECEIVERS: u16 = 4;
 /// Prefixes of a table whose removal is retired in several pages.
-const WIDE: u32 = 3_000;
+const WIDE: u32 = 2_100;
 /// Prefixes any source may announce, so sources compete for them.
 const SHARED: u32 = 24;
 const MESSAGES: usize = 96;

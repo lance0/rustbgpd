@@ -74,7 +74,7 @@ async fn pressured_session(
     insert_test_managed_peer(mgr, ADDR, handle, false);
     let managed = mgr.peers.get_mut(&key(ADDR)).unwrap();
     managed.tcp_ao_protected = config.tcp_ao.is_some();
-    managed.transport_config = config;
+    mgr.peers.set_transport_config(&key(ADDR), config);
     establish_real_session(mgr, &mut remote).await;
     let mut snapshot = None;
     let out = loop {

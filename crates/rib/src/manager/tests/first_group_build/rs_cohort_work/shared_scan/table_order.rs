@@ -327,15 +327,16 @@ fn denials_that_change_before_any_turn_reach_a_client_that_starts_over() {
 /// routes behind the added ones keep the table's last prefix in place.
 /// Returns the round in which the client has its End-of-RIB. Three turns a
 /// round carry the withdrawn keys, the added keys and one page of the scan.
-fn moving_table(anchored: bool) -> u16 {
+fn moving_table(anchored: bool, budget: std::time::Duration) -> u16 {
     let page = u16::try_from(REGISTRATION_PAGE_SIZE).unwrap();
     let rows = 12 * page;
     let Published {
         mut manager,
         tx: _tx,
-        _founder: mut founder,
+        mut founder,
         ..
     } = published_with(rows.into());
+    manager.flush_poll_budget = budget;
     let anchor: Vec<_> = (0..page)
         .filter(|_| anchored)
         .map(|i| prefixes(u16::MAX - i)[0])
@@ -384,8 +385,11 @@ fn moving_table(anchored: bool) -> u16 {
 // or, if the Loc-RIB grew meanwhile, 32 pages.
 #[test]
 fn a_joiner_finishes_while_input_moves_the_end_of_the_table() {
-    let rounds = [false, true].map(moving_table);
-    eprintln!("End-of-RIB in rounds {rounds:?}");
+    // No time for a second page in a turn, and time for all of them.
+    for budget in [std::time::Duration::ZERO, std::time::Duration::MAX] {
+        let rounds = [false, true].map(|anchored| moving_table(anchored, budget));
+        eprintln!("End-of-RIB in rounds {rounds:?}");
+    }
 }
 
 // The group's first denial comes while the cohort still walks its table,
@@ -412,11 +416,12 @@ fn a_denial_during_the_walk_reaches_the_rider() {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
-// A member's denial history outlives its graceful restart. Meanwhile the
-// denied route is replaced by one that is not the policy's to deny, and the
-// group denies nothing. The new session clears the history it has.
+// A member's denials end with its session, also when it restarts gracefully.
+// Meanwhile the denied route is replaced by one that is not the policy's to
+// deny, and the group denies nothing. The new session starts without the old
+// denial and gets none from the shared scan.
 #[test]
-fn a_rejoin_clears_a_denial_the_group_no_longer_has() {
+fn a_rejoin_starts_without_a_denial_the_group_no_longer_has() {
     TEST_PAGE_ROWS.set(PAGE);
     let (handle, policy) = blocked_policy();
     let denied = prefixes(3)[0];
@@ -447,11 +452,7 @@ fn a_rejoin_clears_a_denial_the_group_no_longer_has() {
     );
     let gid = manager.grouped_member_of(receiver(200)).unwrap();
     assert!(!manager.group_ribs[&gid].has_policy_filtered_routes());
-    assert_eq!(
-        denials(&manager, 1),
-        sourced([denied]),
-        "the history is gone"
-    );
+    assert_eq!(denials(&manager, 1), BTreeSet::new());
     let mut riders = vec![Rider::new(1, policy_client(&mut manager, 1, None, &policy))];
     settle(&mut manager);
     assert!(manager.rides_cohort_scan(receiver(1)));

@@ -786,10 +786,6 @@ impl RibManager {
             pace_departure,
         );
         if pace_departure {
-            // Reselection may have evaluated this target again before deregistration.
-            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
-                private.add_denials(history);
-            }
             self.attach_private_departure(peer, private, had_input);
             if had_input
                 && self
@@ -2126,8 +2122,9 @@ impl RibManager {
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
     /// family: a selection gate is unreleased, a replay grace window covers
-    /// the peer, a route source is awaited, or `FlowSpec` validation can hold
-    /// it. None of them, and no carry or ledger is kept for it.
+    /// the peer, a route source is awaited, or `FlowSpec` validation or a
+    /// condition can hold it. None of them, and no carry or ledger is kept
+    /// for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2138,9 +2135,11 @@ impl RibManager {
             || self.eor_grace_covers(peer, None)
             || self.eor_sources_awaited(None)
             || self.flowspec_validation_window_open()
+            || self.conditions_may_hold(peer, super::eor_hold::UNICAST[0])
     }
 
-    /// [`Self::helper_stale_may_hold`] for any peer.
+    /// [`Self::helper_stale_may_hold`] for any peer of a shared group. Peers
+    /// with conditions are never in one.
     pub(super) fn helper_stale_may_hold_any(&self) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2159,6 +2158,7 @@ impl RibManager {
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
             || self.eor_sources_awaited(Some(family))
+            || self.conditions_may_hold(peer, family)
             || self
                 .flowspec_validation_unicast_family(family)
                 .is_some_and(|unicast| {
@@ -2451,16 +2451,6 @@ impl RibManager {
         {
             record.held_policy_page = [None; 2];
         }
-        // A retained record that lacks what the last reload changed would hide
-        // denials from the next session's events. That one starts a new record.
-        if self.denial_record_pending(peer) {
-            if let Some(tables) = private.as_deref_mut()
-                && let Some(record) = self.policy_filtered_routes.remove(&peer)
-            {
-                tables.add_denials(record);
-            }
-            self.clear_policy_filtered_routes_for_peer(peer);
-        }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
         // Ordinary and GR session ends can detach the registered receiver.
         // A replacement or failover installs another writer in this turn.
@@ -2602,6 +2592,17 @@ impl RibManager {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);
                 }
             });
+        }
+        // A route denied to the ended session can leave before the next one.
+        // Its denial would then stay for good, hide the next one, and refuse
+        // every clean policy move of the peer's group. The record can also still
+        // lack what the last reload changed.
+        if let Some(tables) = private.as_deref_mut() {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                tables.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
         }
         self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);

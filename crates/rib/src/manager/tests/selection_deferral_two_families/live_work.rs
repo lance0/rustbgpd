@@ -524,6 +524,106 @@ async fn an_exempt_route_keeps_policy_on_the_held_path() {
     panic!("no handback");
 }
 
+/// Move `clients` as the peer manager does: together where that is possible.
+async fn reload(tx: mpsc::Sender<RibUpdate>, clients: u8, tag: u32) {
+    let pending = match policy(&tx, clients, tag).await.unwrap().unwrap() {
+        ExportPolicyCohortOutcome::Committed => return,
+        ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => peers,
+        _ => (0..clients).map(|n| peer_v4(client(n))).collect(),
+    };
+    let left = |pending: Vec<PeerId>| {
+        let mut left = replacements(clients, tag);
+        left.retain(|replacement| pending.contains(&replacement.peer));
+        left
+    };
+    let (reply, response) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: left(pending),
+        reply,
+    })
+    .unwrap();
+    let (mut pending, mut cost) = (response.await.unwrap().unwrap(), None);
+    while !pending.is_empty() {
+        let (reply, response) = oneshot::channel();
+        tx.try_send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: left(pending),
+            cost,
+            reply,
+        })
+        .unwrap();
+        let outcome = response.await.unwrap().unwrap();
+        (pending, cost) = (outcome.pending, outcome.cost);
+    }
+}
+
+/// A client joins beside the hold while input never stops, and a reload moves
+/// everybody, either during its first table or after that. The catch-up turns
+/// end the table, with no End-of-RIB for the held family. The reload ends
+/// too, and the release completes every client.
+#[tokio::test(start_paused = true)]
+async fn a_joining_client_and_a_reload_end_beside_a_hold_under_steady_input() {
+    const HOT: u32 = 512;
+    const JOINER: usize = CLIENTS as usize;
+    let page = crate::loc_rib::TEST_PAGE_ROWS.replace(128);
+    let catch_ups = || {
+        let work = slice_timing::group_work();
+        work.get("initial_replay_catch_ups").copied().unwrap_or(0)
+    };
+    for during in [true, false] {
+        let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
+        let mut tables = initial(&mut outputs);
+        m.initial_member_replays.min_routes = Some(1);
+        m.flush_poll_budget = Duration::from_millis(25);
+        outputs.push(join(&mut m, client(CLIENTS), None));
+        tables.push(Table::default());
+        let before = catch_ups();
+        let mut actor = std::pin::pin!(m.run_actor());
+        let mut reload = std::pin::pin!(reload(tx.clone(), CLIENTS + 1, TAG));
+        let (mut sent, mut polls) = (0, 0);
+        let (mut asked, mut moved) = (false, false);
+        while !moved || tables[JOINER].markers.is_empty() {
+            polls += 1;
+            assert!(polls < 5_000, "during={during} moved={moved}");
+            while tx.capacity() > 32 {
+                let first = sent % 2 * (HOT / 2);
+                let mut rows = v4_rows(first + HOT / 2).split_off(first as usize);
+                for row in &mut rows {
+                    AttrSet::edit(&mut row.attributes, |attributes| {
+                        attributes.push(rustbgpd_wire::PathAttribute::Med(1 + sent / 2 % 2));
+                    });
+                }
+                tx.try_send(update(SOURCE, rows)).unwrap();
+                sent += 1;
+            }
+            step(actor.as_mut());
+            for (table, rx) in tables.iter_mut().zip(&mut outputs) {
+                table.read(rx, true);
+            }
+            asked |=
+                !tables[JOINER].markers.is_empty() || (during && !tables[JOINER].rows.is_empty());
+            if asked && !moved {
+                let mut cx = Context::from_waker(Waker::noop());
+                moved = reload.as_mut().poll(&mut cx).is_ready();
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(during || catch_ups() > before);
+        // The table as it was before.
+        tx.send(update(SOURCE, v4_rows(ROWS))).await.unwrap();
+        finish(
+            Event::End,
+            tx,
+            actor.as_mut(),
+            &mut outputs,
+            &mut tables,
+            ROWS,
+            Some(TAG),
+        )
+        .await;
+    }
+    crate::loc_rib::TEST_PAGE_ROWS.set(page);
+}
+
 /// Count both the clean walk and the authoritative walk used on refusal.
 #[tokio::test(start_paused = true)]
 async fn policy_inventory_is_paged_beside_an_empty_hold() {

@@ -333,7 +333,7 @@ impl RibManager {
     pub(super) fn send_initial_replay_change(
         &mut self,
         peer: PeerId,
-        mut operation: OutboundOperation,
+        operation: &mut OutboundOperation,
     ) {
         // A peer with an outbound prefix limit installed mid-replay drains one
         // entry per turn so withdrawals do not free quota ahead of earlier

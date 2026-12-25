@@ -780,6 +780,9 @@ carries `config.address`, `config.remote_asn` (the ASN the RIB last recorded,
 `gr_retention`; every other configuration and session field is its default.
 `ListNeighbors` merges these rows into address order; `GetNeighborState`
 returns one only for an address without an interface or comparison peer.
+Route reads for that address, such as `ListReceivedRoutes`, return the retained
+routes too, and `TestPolicy` on its input evaluates them. Once the neighbor has connected again it has an ordinary row, which
+shows the retention also while its OPEN is still to come.
 The row disappears when retention ends. The neighbor keeps its RIB identity
 and its `dynamic_neighbor_limit` slot until then (longer when it may still
 hold our routes as our helper), so a reconnect from the address returns as an
@@ -1318,7 +1321,7 @@ added at runtime.
 | RPC | Description |
 |-----|-------------|
 | `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update; a persistence refusal before the peer change leaves no runtime change, while a final publication failure after the peer change ends without a gRPC status (the daemon fences and exits 70; the runtime change remains until restart, and the config file may hold either the prior or new state depending on how far the write got). Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead). A neighbor's conditional advertisements are installed before its session starts; when the RIB is too busy to accept that request within 5 seconds the add returns `FAILED_PRECONDITION` with nothing changed, and can be retried |
-| `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update; a persistence refusal before teardown leaves the peer running, while a final publication failure after teardown ends without a gRPC status (the daemon fences and exits 70; the peer stays deleted at runtime, while the config file may hold either the prior entry or the deletion depending on how far the write got) |
+| `DeleteNeighbor` | Remove a peer with its settings, outbound maxima included, and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update; a persistence refusal before teardown leaves the peer running, while a final publication failure after teardown ends without a gRPC status (the daemon fences and exits 70; the peer stays deleted at runtime, while the config file may hold either the prior entry or the deletion depending on how far the write got) |
 | `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
@@ -3803,9 +3806,10 @@ category, type, peer, family, and prefix filters after compatibility validation.
 
 Route events are sourced from the structured RIB broadcast,
 including export-policy denial events (`route_policy_filtered`) for unicast
-routes present in Loc-RIB but filtered from an outbound peer (after a policy
-reload shared by a group these follow in pages, and a path that is withdrawn
-before its page gets none);
+routes present in Loc-RIB but filtered from an outbound peer (reported once
+per session with that peer while the route stays denied; after a policy reload
+shared by a group these follow in pages, and a path that is withdrawn before
+its page gets none);
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received
 events; policy events are sourced from the peer manager after a runtime policy

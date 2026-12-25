@@ -2166,7 +2166,7 @@ async fn ordinary_summary_and_general_drains_yield_to_the_due_service_opportunit
         .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
             peers: vec![],
             comparison: None,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
             reply,
         })
         .unwrap();

@@ -106,7 +106,10 @@ impl PeerManager {
                 .detach_peer_for_delete(addr.clone(), false, None, true, None, None)
                 .await
             {
-                Ok(peer) => detached.push(peer),
+                Ok(peer) => {
+                    detached.push(peer);
+                    self.take_dead_lettered_pending(addr.address);
+                }
                 Err(e) => {
                     warn!(peer = %addr, error = %e, "reconcile: failed to remove peer");
                     failures.push(ReconcileFailure {

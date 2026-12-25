@@ -2137,6 +2137,7 @@ fn a_denial_heavy_per_client_best_batch_is_staged_in_bounded_parts() {
 }
 
 mod per_client_best_release;
+mod retirement;
 
 #[tokio::test(start_paused = true)]
 async fn delivery_serves_independent_reads_but_not_a_partial_advertised_batch() {
@@ -3194,7 +3195,7 @@ async fn summary_reads_during_release(
             .try_send(crate::update::RibSummaryQuery::NeighborRibSnapshots {
                 peers: peers.clone(),
                 comparison: None,
-                include_retained: false,
+                include_retained: crate::RetainedRows::None,
                 reply,
             })
             .unwrap();
