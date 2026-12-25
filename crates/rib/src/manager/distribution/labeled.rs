@@ -105,6 +105,7 @@ impl RibManager {
         } = context;
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         let split_horizon_peer = target.split_horizon_peer();
+        let mut nonempty_labeled_ribs = None;
         for key in keys {
             checkpoint.borrow_mut()();
             let family = labeled_afi_safi(key);
@@ -168,8 +169,14 @@ impl RibManager {
                 // Adj-RIB-In entry for the identity, any received path ID,
                 // that survives split horizon and RFC 4456 reflection),
                 // rank it, and stage the top N with path IDs 1..=N.
-                let mut candidates: Vec<&LabeledRibRoute> = ribs
-                    .values()
+                let mut candidates: Vec<&LabeledRibRoute> = nonempty_labeled_ribs
+                    .get_or_insert_with(|| {
+                        ribs.values()
+                            .filter(|rib| rib.labeled_len() > 0)
+                            .collect::<Vec<_>>()
+                    })
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_labeled_for_prefix(key)
@@ -342,8 +349,14 @@ impl RibManager {
             // vantage's interior cost to each candidate's next-hop. A
             // plain peer keeps the Loc-RIB best, unchanged.
             let best = if let Some((orr_topology, orr_spf)) = orr_ctx {
-                let winner = ribs
-                    .values()
+                let winner = nonempty_labeled_ribs
+                    .get_or_insert_with(|| {
+                        ribs.values()
+                            .filter(|rib| rib.labeled_len() > 0)
+                            .collect::<Vec<_>>()
+                    })
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_labeled_for_prefix(key)
