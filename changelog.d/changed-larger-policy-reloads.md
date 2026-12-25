@@ -6,6 +6,6 @@
   policies with prefix, community, or AS sets, multi-policy chains, datasets,
   and attribute rewrites now build in 1,024-row pages instead of falling back
   to a single-turn rebuild (`reload_build/ineligible_shape`). If a dataset
-  referenced by either the old or the new policy changes during the build, the
-  build retires its partial table and falls back cleanly
+  that the new policy uses changes during the build, the build retires its
+  partial table and falls back to the single turn
   (`reload_build/policy_evaluation`).

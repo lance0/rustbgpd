@@ -1491,9 +1491,10 @@ changed sessions to the RIB, which moves them by one of three paths.
   one unicast family is already waiting with no selected routes and the
   other is live. Any groupable export policy chain qualifies regardless of
   its number of policies, terms, sets, datasets or attribute actions. If a
-  dataset referenced by either the old or the new policy changes during the
-  build, or evaluation hits more than one error, the build retires its
-  private table and falls back (`reload_build/policy_evaluation`).
+  dataset that the new policy uses changes during the build, or evaluation
+  hits more than one error, the build retires its private table and falls
+  back (`reload_build/policy_evaluation`). A change to a dataset that only
+  the old policy uses does not stop it.
   The RIB skips absent peers. Both the paged commit and its fallback hand
   members whose session closed or was replaced back to the remaining-members
   path below. The same applies to members with an outbound prefix limit or
