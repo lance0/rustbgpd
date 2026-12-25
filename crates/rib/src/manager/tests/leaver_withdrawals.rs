@@ -88,11 +88,14 @@ fn policy(own: bool) -> PolicyChain {
     let mut entries = vec![denied];
     if own {
         let mut other_neighbor = deny_statement(prefix(9));
-        other_neighbor.match_neighbor_set = Some(NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![64_999],
-            peer_groups: vec![],
-        });
+        other_neighbor.match_neighbor_set = Some(
+            NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![64_999],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         entries.push(other_neighbor);
     }
     PolicyChain::new(vec![Policy {

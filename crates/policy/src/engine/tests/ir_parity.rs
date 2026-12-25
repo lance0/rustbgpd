@@ -217,35 +217,47 @@ fn statement_variants() -> Vec<(&'static str, PolicyStatement)> {
     variants.push(("prefix_community_regex", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
-        remote_asns: vec![],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            remote_asns: vec![],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     variants.push(("neighbor_addr", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65001],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65001],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     variants.push(("neighbor_asn", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![],
-        peer_groups: vec!["leaf".to_string()],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![],
+            peer_groups: vec!["leaf".to_string()],
+        }
+        .into(),
+    );
     variants.push(("neighbor_group", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))],
-        remote_asns: vec![65001],
-        peer_groups: vec!["spine".to_string()],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))],
+            remote_asns: vec![65001],
+            peer_groups: vec!["spine".to_string()],
+        }
+        .into(),
+    );
     variants.push(("neighbor_mixed", s));
 
     let mut s = base(PolicyAction::Permit);
@@ -335,11 +347,14 @@ fn statement_variants() -> Vec<(&'static str, PolicyStatement)> {
         },
     ];
     s.match_as_path = Some(AsPathRegex::new("_65100_").unwrap());
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65001],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65001],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     s.match_route_type = Some(RouteType::External);
     s.match_rpki_validation = Some(RpkiValidation::NotFound);
     s.match_aspa_validation = Some(AspaValidation::Unknown);
