@@ -367,6 +367,19 @@ impl L3Drop {
         }
     }
 
+    /// The prefix, unless it only waits for its IP-VRF.
+    #[must_use]
+    pub(crate) fn refused_prefix(&self) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
+        match self {
+            Self::NotReady { .. } => None,
+            Self::FamilyMismatch { vrf_id, prefix, .. }
+            | Self::RouterMacConflict { vrf_id, prefix, .. }
+            | Self::UnsupportedAllActiveTargetSet { vrf_id, prefix, .. } => {
+                Some((*vrf_id, *prefix))
+            }
+        }
+    }
+
     #[must_use]
     fn vrf_id(&self) -> IpVrfId {
         match self {

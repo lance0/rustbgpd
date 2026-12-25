@@ -464,8 +464,8 @@ resolved.
   the kernel entries of all prefixes that it installs. Newer versions refuse a
   prefix with a Gateway Address or an ESI that needs an entry of an ordinary
   prefix with another value (`router_mac_conflict` in
-  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix can
-  stay after the upgrade until the prefix is withdrawn.
+  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix
+  is removed about 8 minutes after the start, with other unused kernel entries.
 
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
