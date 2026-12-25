@@ -651,6 +651,21 @@ impl LocRib {
         }
     }
 
+    /// A selection release opened these prefixes. The build staged them without
+    /// the rows that the hold kept back, and a winner from before the hold
+    /// changes nothing here, so the release has to name it.
+    pub(crate) fn record_released_registration(&mut self, prefixes: &HashSet<Prefix>) {
+        if let Some(build) = self
+            .registration_scans
+            .as_mut()
+            .and_then(|scans| scans.build.as_mut())
+        {
+            for prefix in prefixes {
+                build.record(*prefix, self.routes.get(prefix).map(|(route, _)| route));
+            }
+        }
+    }
+
     /// Bulk recompute can receive a sparse set reserved from the entire
     /// Adj-RIB-In. Record keys during its existing traversal, avoiding a
     /// second scan of all the empty buckets.
