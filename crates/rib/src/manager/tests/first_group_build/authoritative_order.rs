@@ -480,7 +480,7 @@ async fn rpki_refresh_behind_accepted_reload_revalidates_a_staged_prefix() {
 }
 
 #[tokio::test]
-async fn mutable_dataset_destination_uses_current_denials_on_the_synchronous_path() {
+async fn mutable_dataset_destination_uses_current_denials_on_the_paged_path() {
     use crate::manager::tests::cursor_presize::prefix_dataset;
     use crate::manager::tests::local_route_export::allowed_dataset_chain;
 
@@ -503,7 +503,8 @@ async fn mutable_dataset_destination_uses_current_denials_on_the_synchronous_pat
     );
     let request = reload.manager.try_recv_primary().unwrap();
     reload.manager.handle_update(request);
-    assert!(reload.manager.first_group_build.is_none());
+    assert!(reload.manager.first_group_build.is_some());
+    finish(&mut reload.manager);
     assert_eq!(response.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
     for (peer, mut rx) in [receiver(1), receiver(2)].into_iter().zip(reload.outputs) {
         let group = &reload.manager.group_ribs[&reload.manager.grouped_member_of(peer).unwrap()];

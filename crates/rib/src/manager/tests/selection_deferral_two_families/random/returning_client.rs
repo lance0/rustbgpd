@@ -38,6 +38,8 @@ impl Client {
             self.kept.injected.extend(keys);
             // The manager takes an End-of-RIB in the queue for delivered, and
             // forgets what the client had kept.
+            // Open: a blackhole that such a client did keep stays with it until
+            // the hold ends. About 2 of 10,000 histories have one.
             for (key, (_, exempt)) in &mut self.kept.stale {
                 *exempt &= !update.end_of_rib.contains(&BOTH[slot_of(&key.0)]);
             }

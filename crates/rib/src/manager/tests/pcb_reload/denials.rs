@@ -902,3 +902,125 @@ fn a_resync_beside_the_pages_counts_the_denials_of_the_group() {
         }
     }
 }
+
+/// One stream of updates that takes more than a turn reaches the Loc-RIB before
+/// the old table hears of its last routes. A page of the reload that runs in
+/// between compares such a prefix while the old policy has not denied it yet.
+/// The clients leave that policy, so their records must forget its denial.
+/// Otherwise a later policy that denies the path has nothing new to tell.
+fn denied_by_the_old_policy_between_pages(per_client_best: bool, between: bool) {
+    const FIRST: u16 = 8;
+    const LAST: u16 = 1200;
+    let profile = Profile {
+        per_client_best,
+        control: per_client_best,
+    };
+    let old = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let mut exchange = installed(profile, 3, FIRST, 1, |_, _| false, &old);
+    let members = exchange.members.clone();
+    let manager = &mut exchange.manager;
+    manager.first_group_build_min_routes = 1;
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&members, &community_chain(NEW)),
+        reply,
+    });
+    assert!(manager.first_group_build.is_some());
+    manager.handle_update(paths(FIRST..LAST, DENIED));
+    assert!(manager.process_next_route_chunk());
+    if between {
+        for _ in 0..8 {
+            manager.advance_first_group_build();
+        }
+    }
+    drain_route_chunks(manager);
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    assert_eq!(response.try_recv().unwrap().unwrap(), []);
+    assert_paced_fallbacks(&manager.metrics, &[]);
+    while manager.advance_denial_records() {}
+    for &member in &members {
+        assert_eq!(records(manager, member).len(), 0);
+    }
+    // Clients that did not read their updates would not move together.
+    exchange.read();
+    while exchange.manager.optional_destination_retirement_active() {
+        exchange.manager.advance_optional_destination_retirement();
+    }
+    let again = denying(OLD + 7, |entry| entry.match_local_pref_ge = Some(DENIED));
+    let start = exchange.manager.next_route_event_id;
+    move_in_pages(&mut exchange, &again);
+    let manager = &mut exchange.manager;
+    while manager.advance_denial_records() {}
+    let denied = usize::from(LAST - FIRST) * members.len();
+    let history = manager.route_event_history.iter();
+    let events = history.filter(|event| {
+        event.event_id >= start && event.event_type == RouteEventType::PolicyFiltered
+    });
+    assert_eq!(events.count(), denied);
+    for &member in &members {
+        assert_eq!(records(manager, member).len(), usize::from(LAST - FIRST));
+    }
+}
+
+fn log(
+    manager: &mut RibManager,
+    gid: usize,
+) -> &mut Option<crate::fast_hash::ShardedMap<(Prefix, u32), Option<u32>>> {
+    &mut manager.group_ribs.get_mut(&gid).unwrap().inventory_log
+}
+
+/// The log of an open comparison takes one entry for a path that is denied for
+/// the first time, and none for one that stays denied. Per-client best logs
+/// every prefix that input touches anyway. A log that another job opened on
+/// the same table gets nothing.
+#[test]
+fn a_comparison_logs_a_denied_path_once() {
+    const FIRST: u16 = 64;
+    const ROWS: u16 = 8192;
+    for per_client_best in [false, true] {
+        let old = denying(OLD, |entry| entry.match_local_pref_ge = Some(DENIED));
+        let profile = Profile {
+            per_client_best,
+            control: per_client_best,
+        };
+        let mut exchange = installed(profile, 3, 8, 1, |_, _| false, &old);
+        let members = exchange.members.clone();
+        let manager = &mut exchange.manager;
+        let gid = manager.grouped_member_of(members[0]).unwrap();
+        let logged = |manager: &mut RibManager, rows, pref| {
+            manager.handle_update(paths(rows, pref));
+            drain_route_chunks(manager);
+            log(manager, gid).as_ref().unwrap().len()
+        };
+        *log(manager, gid) = Some(crate::fast_hash::ShardedMap::default());
+        let other = logged(manager, 8..FIRST, DENIED);
+        *log(manager, gid) = None;
+        manager.first_group_build_min_routes = 1;
+        let (reply, _response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&members, &community_chain(NEW)),
+            reply,
+        });
+        let entries = [DENIED, DENIED + 1].map(|pref| {
+            *log(manager, gid) = Some(crate::fast_hash::ShardedMap::default());
+            logged(manager, FIRST..FIRST + ROWS, pref)
+        });
+        let all = usize::from(ROWS);
+        if per_client_best {
+            assert_eq!(entries, [all, all]);
+        } else {
+            assert_eq!((other, entries), (0, [all, 0]));
+        }
+    }
+}
+
+#[test]
+fn a_denial_between_pages_leaves_with_its_policy() {
+    for per_client_best in [false, true] {
+        for between in [false, true] {
+            denied_by_the_old_policy_between_pages(per_client_best, between);
+        }
+    }
+}
