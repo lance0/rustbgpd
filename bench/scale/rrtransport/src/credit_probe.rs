@@ -138,11 +138,14 @@ fn peer_context_export_chain() -> PolicyChain {
         match_next_hop: None,
         modifications: rustbgpd_policy::RouteModifications::default(),
     };
-    entry.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: Vec::new(),
-        remote_asns: vec![65_099],
-        peer_groups: Vec::new(),
-    });
+    entry.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: Vec::new(),
+            remote_asns: vec![65_099],
+            peer_groups: Vec::new(),
+        }
+        .into(),
+    );
     PolicyChain::new(vec![rustbgpd_policy::Policy {
         entries: vec![entry],
         default_action: rustbgpd_policy::PolicyAction::Permit,

@@ -8,13 +8,18 @@
 //! so a thousand-entry customer list costs one hash probe per route
 //! instead of a thousand-statement walk.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::sync::Arc;
+use std::fmt;
+use std::hash::{BuildHasher, Hash};
+use std::net::IpAddr;
+use std::ops::Deref;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use rustbgpd_wire::{ExtendedCommunity, Ipv4Prefix, Ipv6Prefix, LargeCommunity, Prefix};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
-use crate::engine::{AsPathRegex, CommunityMatch, RouteContext};
+use crate::engine::{AsPathRegex, CommunityMatch, NeighborSetMatch, RouteContext};
 
 /// Check a candidate prefix against an `(entry, ge, le)` triple using
 /// the exact `PolicyStatement` prefix semantics: the candidate address
@@ -1161,6 +1166,193 @@ impl PartialEq for AsnSet {
 }
 
 impl Eq for AsnSet {}
+
+/// Up to this many members of each kind, a neighbor set is searched as a list.
+/// That costs about as much as one hash probe.
+const NEIGHBOR_LIST_MAX: usize = 4;
+
+/// A neighbor set as compiled into a policy: the configured lists, plus an
+/// index when one of them is long, so that a route costs a few comparisons
+/// whatever the number of members.
+///
+/// The index is derived from the lists. Equality, rendering and `Debug` (which
+/// feeds update-group and warm-checkpoint identities) use the lists alone.
+#[derive(Clone, Default)]
+pub struct NeighborSet {
+    lists: NeighborSetMatch,
+    index: Option<Box<NeighborIndex>>,
+}
+
+#[derive(Clone)]
+struct NeighborIndex {
+    addresses: FxHashSet<IpAddr>,
+    remote_asns: FxHashSet<u32>,
+    peer_groups: FxHashSet<String>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Members of walked lists plus hash probes, on this thread.
+    pub(crate) static NEIGHBOR_LOOKUP_STEPS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[inline]
+fn count_lookup_steps(steps: usize) {
+    #[cfg(test)]
+    NEIGHBOR_LOOKUP_STEPS.set(NEIGHBOR_LOOKUP_STEPS.get() + steps);
+    #[cfg(not(test))]
+    let _ = steps;
+}
+
+/// Kept out of line: hashing inlined into the evaluator slowed down every
+/// neighbor guard, also those with a short list.
+#[inline(never)]
+fn probe<T, Q>(index: &FxHashSet<T>, value: &Q) -> bool
+where
+    T: Borrow<Q> + Eq + Hash,
+    Q: Eq + Hash + ?Sized,
+{
+    count_lookup_steps(1);
+    index.contains(value)
+}
+
+/// The compiled neighbor sets in use, by the hash of their lists.
+static SHARED_NEIGHBOR_SETS: LazyLock<Mutex<FxHashMap<u64, Weak<NeighborSet>>>> =
+    LazyLock::new(Mutex::default);
+
+impl NeighborSet {
+    fn new(lists: NeighborSetMatch) -> Self {
+        let longest = lists
+            .addresses
+            .len()
+            .max(lists.remote_asns.len())
+            .max(lists.peer_groups.len());
+        let index = (longest > NEIGHBOR_LIST_MAX).then(|| {
+            Box::new(NeighborIndex {
+                addresses: lists.addresses.iter().copied().collect(),
+                remote_asns: lists.remote_asns.iter().copied().collect(),
+                peer_groups: lists.peer_groups.iter().cloned().collect(),
+            })
+        });
+        Self { lists, index }
+    }
+
+    /// The compiled set for `lists`, one for all policies that use equal lists.
+    /// Each neighbor and direction resolves its own policy chain, so without
+    /// this every one of them would hold a copy. Sharing goes by content: a set
+    /// edited by a reload is a new one, and the old one ends with its last user.
+    #[must_use]
+    pub fn shared(lists: NeighborSetMatch) -> Arc<Self> {
+        let hash = FxBuildHasher.hash_one(&lists);
+        let mut sets = SHARED_NEIGHBOR_SETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(set) = sets.get(&hash).and_then(Weak::upgrade)
+            && set.lists == lists
+        {
+            return set;
+        }
+        sets.retain(|_, set| set.strong_count() > 0);
+        let set = Arc::new(Self::new(lists));
+        sets.insert(hash, Arc::downgrade(&set));
+        set
+    }
+
+    #[inline]
+    fn has_address(&self, address: IpAddr) -> bool {
+        if let Some(index) = &self.index {
+            return probe(&index.addresses, &address);
+        }
+        count_lookup_steps(self.lists.addresses.len());
+        self.lists.addresses.contains(&address)
+    }
+
+    #[inline]
+    fn has_asn(&self, asn: u32) -> bool {
+        if let Some(index) = &self.index {
+            return probe(&index.remote_asns, &asn);
+        }
+        count_lookup_steps(self.lists.remote_asns.len());
+        self.lists.remote_asns.contains(&asn)
+    }
+
+    #[inline]
+    fn has_group(&self, group: &str) -> bool {
+        if let Some(index) = &self.index {
+            return probe(&index.peer_groups, group);
+        }
+        count_lookup_steps(self.lists.peer_groups.len());
+        self.lists.peer_groups.iter().any(|name| name == group)
+    }
+
+    /// Returns `true` if the evaluation peer matches any set member.
+    #[must_use]
+    pub fn matches(
+        &self,
+        peer_address: Option<IpAddr>,
+        peer_asn: Option<u32>,
+        peer_group: Option<&str>,
+    ) -> bool {
+        peer_address.is_some_and(|address| self.has_address(address))
+            || peer_asn.is_some_and(|asn| self.has_asn(asn))
+            || peer_group.is_some_and(|group| self.has_group(group))
+    }
+
+    /// The `!=` mirror of [`matches`](Self::matches): every populated
+    /// dimension's peer field must be present and miss the set —
+    /// `!=` mirrors `==`, so an absent field satisfies neither. Like
+    /// `matches`, an empty set never matches.
+    #[must_use]
+    pub fn matches_ne(
+        &self,
+        peer_address: Option<IpAddr>,
+        peer_asn: Option<u32>,
+        peer_group: Option<&str>,
+    ) -> bool {
+        let NeighborSetMatch {
+            addresses,
+            remote_asns,
+            peer_groups,
+        } = &self.lists;
+        if addresses.is_empty() && remote_asns.is_empty() && peer_groups.is_empty() {
+            return false;
+        }
+        (addresses.is_empty() || peer_address.is_some_and(|address| !self.has_address(address)))
+            && (remote_asns.is_empty() || peer_asn.is_some_and(|asn| !self.has_asn(asn)))
+            && (peer_groups.is_empty() || peer_group.is_some_and(|group| !self.has_group(group)))
+    }
+}
+
+/// A set of its own, not shared; see [`NeighborSet::shared`].
+impl From<NeighborSetMatch> for Arc<NeighborSet> {
+    fn from(lists: NeighborSetMatch) -> Self {
+        Arc::new(NeighborSet::new(lists))
+    }
+}
+
+/// The configured lists, in configured order.
+impl Deref for NeighborSet {
+    type Target = NeighborSetMatch;
+
+    fn deref(&self) -> &NeighborSetMatch {
+        &self.lists
+    }
+}
+
+impl fmt::Debug for NeighborSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.lists.fmt(f)
+    }
+}
+
+impl PartialEq for NeighborSet {
+    fn eq(&self, other: &Self) -> bool {
+        self.lists == other.lists
+    }
+}
+
+impl Eq for NeighborSet {}
 
 /// Canonical ordering/interning key for a community criterion.
 fn community_key(cm: CommunityMatch) -> CommunityKey {

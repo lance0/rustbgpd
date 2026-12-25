@@ -476,11 +476,14 @@ fn policy(variant: u8) -> Option<PolicyChain> {
         // Depends on the client, so it cannot share a group.
         _ => {
             let mut statement = deny_statement(v4(0));
-            statement.match_neighbor_set = Some(NeighborSetMatch {
-                addresses: vec![],
-                remote_asns: vec![asn(0)],
-                peer_groups: vec![],
-            });
+            statement.match_neighbor_set = Some(
+                NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![asn(0)],
+                    peer_groups: vec![],
+                }
+                .into(),
+            );
             chain(vec![statement], PolicyAction::Permit)
         }
     }

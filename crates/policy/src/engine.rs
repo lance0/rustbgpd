@@ -12,7 +12,7 @@ use rustbgpd_wire::{
 
 use crate::eval::PolicyHitCounters;
 use crate::ir::{CompiledChain, TermAction};
-use crate::sets::SetStore;
+use crate::sets::{NeighborSet, SetStore};
 
 /// Implicit `LOCAL_PREF` used when a route arrives without the
 /// attribute (e.g. eBGP-received with no `LOCAL_PREF` on the wire).
@@ -255,8 +255,9 @@ pub enum RouteType {
     External,
 }
 
-/// Named neighbor-set match compiled from config.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The members of a named neighbor set, as configured. A policy statement holds
+/// them as a [`NeighborSet`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct NeighborSetMatch {
     /// Exact peer-address matches.
     pub addresses: Vec<IpAddr>,
@@ -264,45 +265,6 @@ pub struct NeighborSetMatch {
     pub remote_asns: Vec<u32>,
     /// Peer-group names that match.
     pub peer_groups: Vec<String>,
-}
-
-impl NeighborSetMatch {
-    /// Returns `true` if the evaluation peer matches any set member.
-    #[must_use]
-    pub fn matches(
-        &self,
-        peer_address: Option<IpAddr>,
-        peer_asn: Option<u32>,
-        peer_group: Option<&str>,
-    ) -> bool {
-        peer_address.is_some_and(|addr| self.addresses.contains(&addr))
-            || peer_asn.is_some_and(|asn| self.remote_asns.contains(&asn))
-            || peer_group.is_some_and(|group| self.peer_groups.iter().any(|name| name == group))
-    }
-
-    /// The `!=` mirror of [`matches`](Self::matches): every populated
-    /// dimension's peer field must be present and miss the set —
-    /// `!=` mirrors `==`, so an absent field satisfies neither
-    /// (LAN-209 class, LAN-895). Like `matches`, an empty set never
-    /// matches.
-    #[must_use]
-    pub fn matches_ne(
-        &self,
-        peer_address: Option<IpAddr>,
-        peer_asn: Option<u32>,
-        peer_group: Option<&str>,
-    ) -> bool {
-        if self.addresses.is_empty() && self.remote_asns.is_empty() && self.peer_groups.is_empty() {
-            return false;
-        }
-        (self.addresses.is_empty()
-            || peer_address.is_some_and(|addr| !self.addresses.contains(&addr)))
-            && (self.remote_asns.is_empty()
-                || peer_asn.is_some_and(|asn| !self.remote_asns.contains(&asn)))
-            && (self.peer_groups.is_empty()
-                || peer_group
-                    .is_some_and(|group| !self.peer_groups.iter().any(|name| name == group)))
-    }
 }
 
 /// What to do with the next-hop attribute.
@@ -1294,7 +1256,7 @@ pub struct PolicyStatement {
     /// `AS_PATH` regex match criterion.
     pub match_as_path: Option<AsPathRegex>,
     /// Evaluation peer neighbor-set match criterion.
-    pub match_neighbor_set: Option<NeighborSetMatch>,
+    pub match_neighbor_set: Option<Arc<NeighborSet>>,
     /// Route source type match criterion.
     pub match_route_type: Option<RouteType>,
     /// EVPN route type (RFC 7432 §7 / RFC 9136) match criterion. Only
