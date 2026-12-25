@@ -215,3 +215,68 @@ async fn one_step_retirements_in_a_hold_are_counted() {
         );
     }
 }
+
+/// A source that withdrew most of its paths keeps their slots, so its restart
+/// goes in pages although few routes are left. If it is the last neighbor that
+/// the family waits for, the release is small enough for the turn that starts
+/// it. It waits for the pages all the same, like a larger one.
+#[tokio::test]
+async fn a_small_release_waits_for_the_pages_of_a_shrunken_source() {
+    // Many paths of a few prefixes, and many prefixes.
+    for (prefixes, paths) in [(8, 140), (1120, 1)] {
+        let mut ends = Vec::new();
+        for full in [true, false] {
+            let mut manager = manager_with_dormant_waiter();
+            manager.full_restart_entry = full;
+            let source = peer_v4(WAITER);
+            for message in receive_only_waiter(source, 1, &[FAMILY]) {
+                manager.handle_update(message);
+            }
+            let mut out = join(&mut manager, 0, Receives::Winner);
+            let mut all = Vec::new();
+            for path in 0..paths {
+                for mut route in rows(WAITER, prefixes, 100) {
+                    route.path_id = path;
+                    all.push(route);
+                }
+            }
+            let gone = all[8..].iter();
+            let gone = gone.map(|route| (route.prefix, route.path_id)).collect();
+            manager.handle_update(received(WAITER, 1, all));
+            drain_route_chunks(&mut manager);
+            let mut update = received(WAITER, 1, vec![]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            *withdrawn = gone;
+            manager.handle_update(update);
+            drain_route_chunks(&mut manager);
+            assert_eq!(manager.ribs[&source].len(), 8);
+            assert_ne!(manager.needs_paged_retention(source), full);
+
+            manager.handle_update(restart(WAITER, 1, 120, 360));
+            assert_eq!(manager.paging_retention(), !full);
+            if !full {
+                assert!(
+                    manager.loc_rib.is_empty() && out.try_recv().is_err(),
+                    "{prefixes} prefixes: a release beside the pages"
+                );
+            }
+            drain_source_departure(&mut manager);
+            drain_unicast_release(&mut manager);
+            assert!(!manager.selection_deferral.as_ref().unwrap().may_hold());
+            let mut sent = Vec::new();
+            while let Ok(update) = out.try_recv().map(delivered) {
+                assert_ne!(sent.last(), Some(&"End-of-RIB".to_owned()));
+                sent.extend(update.announce.iter().map(|route| route.prefix.to_string()));
+                sent.extend(update.end_of_rib.iter().map(|_| "End-of-RIB".to_owned()));
+            }
+            assert_eq!(sent.len(), 9, "{sent:?}");
+            sent.sort();
+            let winners: Vec<_> = (0..8).map(|row| seen(best(&manager, row))).collect();
+            assert!((0..8).all(|row| best(&manager, row).is_stale));
+            ends.push((sent, winners));
+        }
+        assert_eq!(ends[0], ends[1]);
+    }
+}
