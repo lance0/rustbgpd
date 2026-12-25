@@ -673,11 +673,13 @@ impl LocRib {
 
     /// A selection release opened these prefixes. The build staged them without
     /// the rows that the hold kept back, and a winner from before the hold
-    /// changes nothing here, so the release has to name it.
+    /// changes nothing here, so the release has to name it. It changes a
+    /// published policy table itself.
     pub(crate) fn record_released_registration(&mut self, prefixes: &HashSet<Prefix>) {
         if let Some(build) = self
             .registration_scans
             .as_mut()
+            .filter(|scans| scans.published_destination.is_none())
             .and_then(|scans| scans.build.as_mut())
         {
             for prefix in prefixes {
@@ -731,6 +733,13 @@ impl LocRib {
             .and_then(|scans| scans.build.as_ref())
             .expect("registration owns a scan")
             .status()
+    }
+
+    pub(crate) fn registration_scan_overflowed(&self) -> bool {
+        self.registration_scans
+            .as_ref()
+            .and_then(|scans| scans.build.as_ref())
+            .is_some_and(RegistrationScan::overflowed)
     }
 
     pub(crate) fn registration_discovery_finished(&self) -> bool {
@@ -792,6 +801,12 @@ impl LocRib {
                 .is_none_or(|published| published == gid)
         );
         scans.build.as_mut().unwrap().rewinds = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_registration_scan(&mut self) {
+        let scans = self.registration_scans.as_mut().expect("active scan");
+        scans.build.as_mut().unwrap().overflow = true;
     }
 
     /// Repairs own every turn, and discovery waits for the changes to slow.

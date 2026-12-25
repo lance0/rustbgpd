@@ -1,4 +1,7 @@
+use super::super::super::outbound_prefix_limits::limit_config;
 use super::*;
+use crate::manager::source_departure::departure_page_in_progress;
+use std::cell::Cell;
 
 fn input_visits() -> usize {
     let counts = slice_timing::checkpoints();
@@ -140,4 +143,70 @@ async fn loss_finishes_before_the_waiting_familys_release() {
         )
         .await;
     }
+}
+
+thread_local! {
+    /// Turns that left messages in the queue for an open page.
+    static WAITED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// From its group's stage to its last client, a page of a lost source is the
+/// actor's only work: a policy move in between could take a client whose sent
+/// routes are as many as its group's, but not the same.
+#[tokio::test(start_paused = true)]
+async fn nothing_else_runs_in_an_open_page() {
+    let (mut m, tx, mut outputs) = setup(CLIENTS, ROWS);
+    let mut tables = initial(&mut outputs);
+    // A page can end, and a message rightly run, within one turn.
+    m.test_primary_update_hook = Some(Arc::new(|_| {
+        assert!(
+            !departure_page_in_progress(),
+            "a message ran in an open page"
+        );
+    }));
+    m.actor_turn_check = Some(|m| {
+        let waits = m.departure_page_open() && m.primary_backlog() > 0;
+        WAITED.set(WAITED.get() + usize::from(waits));
+    });
+    tx.try_send(down(SOURCE)).unwrap();
+    let mut actor = std::pin::pin!(m.run_actor());
+    for _ in 0..100 {
+        step(actor.as_mut());
+        if departure_page_in_progress() {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(departure_page_in_progress(), "no turn ended in a page");
+    let peer = peer_v4(client(0));
+    tx.try_send(RibUpdate::RefreshPeerOutbound {
+        peer,
+        reply: oneshot::channel().0,
+        done: None,
+    })
+    .unwrap();
+    tx.try_send(RibUpdate::PrepareOutboundPrefixLimits {
+        txn: 1,
+        config: limit_config(&[(peer, Some(4_000), None)], &[]),
+        reply: oneshot::channel().0,
+    })
+    .unwrap();
+    tx.try_send(RibUpdate::ApplyOutboundPrefixLimits {
+        txn: 1,
+        activate: true,
+        reply: oneshot::channel().0,
+    })
+    .unwrap();
+    // This sends the policy move and the release into the same page.
+    finish(
+        Event::ChangeAgain,
+        tx,
+        actor.as_mut(),
+        &mut outputs,
+        &mut tables,
+        0,
+        None,
+    )
+    .await;
+    assert!(WAITED.get() > 0, "no message waited for a page");
 }

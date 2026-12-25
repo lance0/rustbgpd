@@ -1216,6 +1216,19 @@ async fn register_split_inventory(
     mpsc::Sender<RibUpdate>,
     Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
 ) {
+    register_group_inventory(harness, |index| usize::from(dual_stack(index))).await
+}
+
+/// The same for up to eight update groups. Each bit of a peer's group number
+/// is one property that separates groups: IPv6, route-reflector client and
+/// no RFC 1997 handling.
+async fn register_group_inventory(
+    harness: &mut GenerationHarness,
+    group_of: impl Fn(usize) -> usize,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+) {
     harness.rib.abort();
     let (tx, rx) = mpsc::channel(64);
     harness.mgr.rib_tx = tx.clone();
@@ -1244,12 +1257,19 @@ async fn register_split_inventory(
         .unwrap();
         let (mut registration, receiver) =
             generation_peer_up(peer, session_id, managed.export_policy.clone());
-        if dual_stack(index)
-            && let RibUpdate::PeerUp {
-                sendable_families, ..
-            } = &mut registration
+        if let RibUpdate::PeerUp {
+            sendable_families,
+            route_reflector_client,
+            interpret_rfc1997,
+            ..
+        } = &mut registration
         {
-            sendable_families.push((rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast));
+            let group = group_of(index);
+            if group & 1 != 0 {
+                sendable_families.push((rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast));
+            }
+            *route_reflector_client = group & 2 != 0;
+            *interpret_rfc1997 = group & 4 == 0;
         }
         managed
             .handle()
@@ -1800,6 +1820,360 @@ async fn refused_second_group_restores_first_group_policy_and_routes_once() {
     }
     // Every client must have all its old policy's routes again.
     drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_03E8).await;
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
+}
+
+type RestoreSteps = Arc<std::sync::Mutex<Vec<(u8, Vec<IpAddr>)>>>;
+
+fn restore_groups(steps: &[(u8, Vec<IpAddr>)], peers: &[IpAddr], groups: usize) -> Vec<usize> {
+    let per_group = peers.len() / groups;
+    let members: Vec<Vec<IpAddr>> = (0..groups)
+        .map(|group| peers[group * per_group..(group + 1) * per_group].to_vec())
+        .collect();
+    let mut order = Vec::new();
+    for (_, batch) in steps {
+        let group = members
+            .iter()
+            .position(|group| batch.iter().all(|peer| group.contains(peer)))
+            .unwrap_or_else(|| panic!("restore batch spans old groups: {batch:?}"));
+        if order.last() != Some(&group) {
+            order.push(group);
+        }
+    }
+    order
+}
+
+fn relay_refuse_last_group(
+    harness: &mut GenerationHarness,
+    tx: &mpsc::Sender<RibUpdate>,
+    groups: usize,
+) -> (RestoreSteps, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+    let steps: RestoreSteps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pages_at_refusal = Arc::new(AtomicUsize::new(0));
+    let downstream = tx.clone();
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let seen = Arc::clone(&steps);
+    let refused_pages = Arc::clone(&pages_at_refusal);
+    let relay = tokio::spawn(async move {
+        let mut forward_batches = 0usize;
+        while let Some(update) = relay_rx.recv().await {
+            match &update {
+                RibUpdate::RestorePeerExportPolicies { replacements, .. } => {
+                    seen.lock()
+                        .unwrap()
+                        .push((0, replacements.iter().map(|row| row.peer.addr()).collect()));
+                }
+                RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                    seen.lock()
+                        .unwrap()
+                        .push((1, replacements.iter().map(|row| row.peer.addr()).collect()));
+                }
+                RibUpdate::RestorePacedExportPolicies { replacements, .. } => {
+                    seen.lock()
+                        .unwrap()
+                        .push((2, replacements.iter().map(|row| row.peer.addr()).collect()));
+                }
+                _ => {}
+            }
+            match update {
+                RibUpdate::RestorePeerExportPolicies { reply, .. } => {
+                    let _ = reply.send(Ok(
+                        rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
+                    ));
+                }
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    forward_batches += 1;
+                    if forward_batches == groups {
+                        refused_pages.store(
+                            rustbgpd_rib::authoritative_reload_build_pages(),
+                            Ordering::SeqCst,
+                        );
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                            "last group batch refused",
+                        )));
+                    } else {
+                        downstream
+                            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                                replacements,
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+                other => {
+                    if downstream.send(other).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    (steps, pages_at_refusal, relay)
+}
+
+#[tokio::test]
+async fn rollback_step_counts_follow_two_and_eight_old_groups() {
+    for groups in [2usize, 8] {
+        let size = (groups * 2).to_string();
+        let fixture = generated_scenario_fixture(&size, &size, &[]);
+        let mut harness = GenerationHarness::new(&fixture.load());
+        let (tx, mut receivers) = register_group_inventory(&mut harness, |index| index / 2).await;
+        let _source = seed_inventory(&tx, 12_000).await;
+        drain_initial_counts(&mut receivers, 12_000).await;
+        let mut peers: Vec<IpAddr> = harness.mgr.peers.keys().map(|key| key.address).collect();
+        peers.sort();
+        let (steps, pages_at_refusal, relay) = relay_refuse_last_group(&mut harness, &tx, groups);
+        std::fs::copy(
+            fixture.dir.path().join("gen-b.rpol"),
+            fixture.dir.path().join("member.rpol"),
+        )
+        .unwrap();
+        let outcome = harness.apply(&fixture.load()).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+            "groups={groups}: {outcome:?}"
+        );
+        let restore_pages = rustbgpd_rib::authoritative_reload_build_pages()
+            - pages_at_refusal.load(Ordering::SeqCst);
+        assert!(
+            restore_pages >= (groups - 1) * (12_000 / 1_024),
+            "groups={groups}: restore built only {restore_pages} pages"
+        );
+        let steps = std::mem::take(&mut *steps.lock().unwrap());
+        let order = restore_groups(&steps, &peers, groups);
+        assert_eq!(
+            order,
+            (0..groups).collect::<Vec<_>>(),
+            "groups={groups}: committed old groups restore first: {steps:?}"
+        );
+        relay.abort();
+        harness.rib.abort();
+        harness.shutdown().await;
+    }
+}
+
+/// One client's session refuses its old policy, so the RIB rollback has fewer
+/// clients than the forward walk labeled. The others still go back by group,
+/// in the forward order even if the first client of a group is the missing one.
+#[tokio::test]
+async fn rollback_without_one_client_still_restores_by_group() {
+    let fixture = generated_scenario_fixture("4", "4", &[]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index % 2 == 1).await;
+    let _source = seed_inventory(&tx, 16).await;
+    drain_initial_counts(&mut receivers, 16).await;
+    let mut peers: Vec<IpAddr> = harness.mgr.peers.keys().map(|key| key.address).collect();
+    peers.sort();
+    let steps: RestoreSteps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let queries = Arc::new(AtomicUsize::new(0));
+    let failing = Arc::clone(&harness.counters[&peers[0]]);
+    let downstream = tx.clone();
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let seen = Arc::clone(&steps);
+    let seen_queries = Arc::clone(&queries);
+    let relay = tokio::spawn(async move {
+        let mut forward_batches = 0usize;
+        while let Some(update) = relay_rx.recv().await {
+            match &update {
+                RibUpdate::QueryNeighborRibSnapshots { .. } => {
+                    seen_queries.fetch_add(1, Ordering::SeqCst);
+                    failing.reject_export_updates.store(1, Ordering::SeqCst);
+                }
+                RibUpdate::RestorePeerExportPolicies { replacements, .. }
+                | RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                    seen.lock()
+                        .unwrap()
+                        .push((0, replacements.iter().map(|row| row.peer.addr()).collect()));
+                }
+                _ => {}
+            }
+            match update {
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    forward_batches += 1;
+                    if forward_batches == 2 {
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                            "last group batch refused",
+                        )));
+                    } else {
+                        downstream
+                            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                                replacements,
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+                other => {
+                    if downstream.send(other).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(queries.load(Ordering::SeqCst), 1);
+    let steps = std::mem::take(&mut *steps.lock().unwrap());
+    let mut batches: Vec<_> = steps.into_iter().map(|(_, batch)| batch).collect();
+    batches.dedup();
+    assert_eq!(batches, [vec![peers[2]], vec![peers[1], peers[3]]]);
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the failed-second-restore test keeps both restore steps and retry state together"
+)]
+async fn failed_second_restore_reports_rejected_and_retry_restores_all() {
+    let fixture = generated_scenario_fixture("4", "4", &[]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
+    let _source = seed_inventory(&tx, 16).await;
+    let mut tables = drain_initial_inventory(&mut receivers, 16).await;
+    let mut peers: Vec<IpAddr> = harness.mgr.peers.keys().map(|key| key.address).collect();
+    peers.sort();
+    let group1 = peers[2..].to_vec();
+    let old_chains = installed_chains(&tx, &harness).await;
+    let old_targets: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy> = harness
+        .mgr
+        .peers
+        .iter()
+        .map(
+            |(key, managed)| rustbgpd_api::peer_types::ResolvedPeerPolicy {
+                address: key.address,
+                interface: key.interface.clone(),
+                import_policy: managed.import_policy.clone(),
+                export_policy: managed.export_policy.clone(),
+            },
+        )
+        .collect();
+    let steps: RestoreSteps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failed_second = Arc::new(AtomicBool::new(false));
+    let downstream = tx.clone();
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let seen = Arc::clone(&steps);
+    let failed = Arc::clone(&failed_second);
+    let relay = tokio::spawn(async move {
+        let mut forward_batches = 0usize;
+        while let Some(update) = relay_rx.recv().await {
+            let second_group_restore = match &update {
+                RibUpdate::RestorePeerExportPolicies { replacements, .. }
+                | RibUpdate::RestorePeerExportPoliciesAuthoritatively { replacements, .. } => {
+                    let batch: Vec<IpAddr> =
+                        replacements.iter().map(|row| row.peer.addr()).collect();
+                    seen.lock().unwrap().push((0, batch.clone()));
+                    !failed.load(Ordering::SeqCst) && batch.iter().all(|peer| group1.contains(peer))
+                }
+                _ => false,
+            };
+            if second_group_restore {
+                failed.store(true, Ordering::SeqCst);
+                match update {
+                    RibUpdate::RestorePeerExportPolicies { reply, .. } => {
+                        let _ = reply.send(Err("second group restore refused".to_string()));
+                    }
+                    RibUpdate::RestorePeerExportPoliciesAuthoritatively { reply, .. } => {
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                            "second group restore refused",
+                        )));
+                    }
+                    _ => unreachable!(),
+                }
+                continue;
+            }
+            match update {
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                } => {
+                    forward_batches += 1;
+                    if forward_batches == 2 {
+                        let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                            "last group batch refused",
+                        )));
+                    } else {
+                        downstream
+                            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                                replacements,
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                }
+                other => {
+                    if downstream.send(other).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    let ReloadGenerationOutcome::CompensationAmbiguous(error) = outcome else {
+        panic!("expected ambiguous second restore refusal, got {outcome:?}");
+    };
+    assert_eq!(
+        error.matches("policy_rollback_batch_rejected").count(),
+        1,
+        "{error}"
+    );
+    assert!(failed_second.load(Ordering::SeqCst));
+    assert!(
+        harness
+            .mgr
+            .peers
+            .values()
+            .all(|managed| managed.pending_export_apply),
+        "retry intent stays armed after the failed restore batch"
+    );
+    let first_order = restore_groups(&std::mem::take(&mut *steps.lock().unwrap()), &peers, 2);
+    assert_eq!(first_order, [0, 1]);
+    let retry = harness
+        .mgr
+        .apply_resolved_policy_snapshot_classified(old_targets, true)
+        .await;
+    assert!(retry.is_ok(), "retry failed: {retry:?}");
+    assert_eq!(installed_chains(&tx, &harness).await, old_chains);
+    drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_03E8).await;
+    assert!(
+        harness
+            .mgr
+            .peers
+            .values()
+            .all(|managed| !managed.pending_export_apply),
+        "retry clears every outstanding export apply"
+    );
     relay.abort();
     harness.rib.abort();
     harness.shutdown().await;
