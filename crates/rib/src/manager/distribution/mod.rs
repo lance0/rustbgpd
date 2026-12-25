@@ -17595,7 +17595,7 @@ impl RibManager {
 
                     let vpn_labeled_context = super::VpnLabeledStagingContext {
                         loc_rib,
-                        ribs: &self.ribs,
+                        ribs: super::StagingRibs::new(&self.ribs),
                         rib_out,
                         peer_is_rr_client: &self.peer_is_rr_client,
                         target_is_ebgp,

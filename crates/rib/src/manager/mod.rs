@@ -833,6 +833,45 @@ impl RtcMembership {
     }
 }
 
+/// The neighbors' tables, and those with VPN or labeled-unicast routes, each
+/// listed when a pass first needs them. A pass that stages one key at a time
+/// uses the same list for all of its keys.
+struct StagingRibs<'a> {
+    ribs: &'a HashMap<PeerId, AdjRibIn>,
+    vpn: std::cell::OnceCell<Vec<&'a AdjRibIn>>,
+    labeled: std::cell::OnceCell<Vec<&'a AdjRibIn>>,
+}
+
+#[cfg(test)]
+thread_local! {
+    static STAGING_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl<'a> StagingRibs<'a> {
+    fn new(ribs: &'a HashMap<PeerId, AdjRibIn>) -> Self {
+        Self {
+            ribs,
+            vpn: std::cell::OnceCell::new(),
+            labeled: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn with_vpn(&self) -> &[&'a AdjRibIn] {
+        self.vpn.get_or_init(|| self.list(|rib| rib.vpn_len() > 0))
+    }
+
+    fn with_labeled(&self) -> &[&'a AdjRibIn] {
+        self.labeled
+            .get_or_init(|| self.list(|rib| rib.labeled_len() > 0))
+    }
+
+    fn list(&self, has_routes: impl Fn(&AdjRibIn) -> bool) -> Vec<&'a AdjRibIn> {
+        #[cfg(test)]
+        STAGING_LISTS_BUILT.set(STAGING_LISTS_BUILT.get() + 1);
+        self.ribs.values().filter(|rib| has_routes(rib)).collect()
+    }
+}
+
 /// Shared immutable inputs for VPN and labeled-unicast export staging.
 #[expect(
     clippy::struct_excessive_bools,
@@ -840,7 +879,7 @@ impl RtcMembership {
 )]
 struct VpnLabeledStagingContext<'a> {
     loc_rib: &'a LocRib,
-    ribs: &'a HashMap<PeerId, AdjRibIn>,
+    ribs: StagingRibs<'a>,
     rib_out: &'a AdjRibOut,
     peer_is_rr_client: &'a HashMap<PeerId, bool>,
     target_is_ebgp: bool,
