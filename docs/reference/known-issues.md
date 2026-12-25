@@ -597,6 +597,15 @@ resolved.
   `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
   limit.
 
+- **With a primary and a backup static route, the EVPN Type 5 route carried the
+  backup's gateway (fixed after v0.90.0).** In v0.90.0, v0.89.1 and older
+  versions this affects an IP-VRF with `overlay_index_mode = "gateway_ip"` that
+  has two routes for one prefix with different metrics. The kernel uses the
+  lowest metric, but rustbgpd advertised the gateway of the highest one. Remote
+  VTEPs then sent the traffic to the backup, or could not resolve the prefix if
+  the backup host was not known. On these versions, keep only one route per
+  prefix in the VRF, or use `overlay_index_mode = "interface_less"`.
+
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
   device is taken off its bridge before the reload that deletes or moves the

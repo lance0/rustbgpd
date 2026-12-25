@@ -9872,6 +9872,7 @@ mod tests {
                         ),
                         source: rustbgpd_evpn::ip_vrf::RouteSource::Connected,
                         via: None,
+                        metric: 0,
                     })
                     .collect(),
             );

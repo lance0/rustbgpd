@@ -108,6 +108,10 @@ pub struct LocalIpRouteObservation {
     /// observation regardless of the IP-VRF's mode so a runtime mode
     /// flip needs no re-dump.
     pub via: Option<IpAddr>,
+    /// The route's metric (`RTA_PRIORITY`). The kernel forwards through the
+    /// lowest one when a prefix has several routes. `u32::MAX` for a route
+    /// that applies only to one TOS or IPv6 source prefix.
+    pub metric: u32,
 }
 
 /// Per-pass IP-VRF route-table dump produced by the dataplane crate.
