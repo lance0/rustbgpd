@@ -11,23 +11,25 @@ resolved.
 
 ## Open issues
 
-- **Taking back a policy reload that denied very many routes can take longer.**
-  This affects v0.90.1. After an export policy reload denies routes to clients
-  of an update group, the RIB writes a record for every denied route and client
-  in the background. The next reload that gives these clients another policy
-  starts only when the records are complete. Other neighbors' updates go on
-  meanwhile. In a test with 70 clients and 400,000 denied routes, writing the
-  records took 44 seconds. The test undid the deny 5 seconds after it was sent:
+- **A policy reload soon after one that changed very many routes can wait.**
+  This affects v0.90.1, and mostly an undo of a reload that denied most routes.
+  After an export policy reload denies routes to clients of an update group, or
+  allows them again, the RIB updates a record for every such route and client in
+  the background. The next reload that gives these clients another policy
+  starts only when the records are complete. Until then the clients keep the
+  routes they have, and other neighbors' updates go on. In tests with 70 clients
+  and 400,000 denied routes, the records took 44 to 54 seconds. The deny was
+  taken back 5 seconds after it was sent, three times with each version:
 
   | | v0.90.0 | v0.90.1 |
   |---|---|---|
-  | All clients have their routes again, counted from the deny | 37 s | 50 s |
-  | Longest wait of another neighbor's update | 28 s | 2.6 s |
+  | All clients have their routes again, counted from the deny | 36 to 40 s | 49 to 67 s |
+  | Longest wait of another neighbor's update | 28 to 30 s | 2.6 to 3.1 s |
 
-  In v0.90.1 the deny reaches all clients within seconds, so they are also
-  without the routes for longer than most were in v0.90.0. An undo sent 75
-  seconds after the deny had arrived took 4 seconds. The wait grows with the
-  number of denied routes times the number of clients, so ordinary policy
+  In v0.90.1 the deny reaches all clients within seconds, so most of them are
+  also without the routes for longer than in v0.90.0. An undo sent 75 seconds or
+  more after the deny had arrived took about 5 seconds. The wait grows with the
+  number of changed routes times the number of clients, so ordinary policy
   changes hardly notice it. A reload that waits for more than 2 minutes fails,
   and the clients keep the policy they have. **What to do:** before you reload a
   policy that could deny most routes, see what it would remove with
