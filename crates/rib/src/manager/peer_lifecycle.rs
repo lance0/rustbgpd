@@ -1467,21 +1467,29 @@ impl RibManager {
             super::replacement_readiness_checkpoint_at(&readiness, "helper_stale_carry", false);
         };
         let gid = self.grouped_member_of(peer);
-        if let Some(group) = gid.and_then(|gid| {
-            self.hold_exempt_withdrawn
-                .get(&super::HoldWithdrawOwner::Group(gid))
-        }) {
-            insert_bounded(&mut keys, group.iter().cloned(), &mut checkpoint);
+        let own_record = self.adj_ribs_out.get(&peer);
+        if own_record.is_none() {
+            // Without a per-client record, keep the group-wide fallback: a
+            // missed withdrawal is worse than an extra one, which heals at
+            // the release.
+            if let Some(group) = gid.and_then(|gid| {
+                self.hold_exempt_withdrawn
+                    .get(&super::HoldWithdrawOwner::Group(gid))
+            }) {
+                insert_bounded(&mut keys, group.iter().cloned(), &mut checkpoint);
+            }
         }
-        // A grouped member's wire also records its own admitted provenance:
-        // an rs-control member may hold a local exempt route below a winner
-        // suppressed toward it, which the shared table does not name.
-        let tables = [
-            gid.and_then(|gid| self.group_ribs.get(&gid))
-                .map(|group| &group.table),
-            self.adj_ribs_out.get(&peer),
-        ];
-        for table in tables.into_iter().flatten() {
+        // The client's own record names only the local exempt rows it was
+        // actually sent. The group's shared table and ledger also cover
+        // clients that joined after a withdrawal or had a control community
+        // hide the row.
+        let group_table = own_record
+            .is_none()
+            .then_some(gid)
+            .flatten()
+            .and_then(|gid| self.group_ribs.get(&gid))
+            .map(|group| &group.table);
+        for table in group_table.into_iter().chain(own_record) {
             // Every provenance entry is visited, ordinary ones included.
             let exempt = table
                 .local_export_sources()
