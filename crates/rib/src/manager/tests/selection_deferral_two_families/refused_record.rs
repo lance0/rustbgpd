@@ -160,6 +160,8 @@ enum Step {
     HostGone,
     /// One whose absence no count can prove. It may wait for the release.
     Wide,
+    /// It is isolated as slow and leaves its group, or it is not any more.
+    Slow(bool),
 }
 
 const STEPS: [Step; 16] = [
@@ -188,8 +190,17 @@ struct Receiver {
     limited: bool,
     /// Was connected when the hold began, so it has IPv6 routes.
     early: bool,
+    /// Its session if it is back in a group after it was slow.
+    rejoined: Option<u64>,
     rows: BTreeMap<Prefix, Vec<u32>>,
     received: usize,
+}
+
+impl Receiver {
+    fn v4(&self) -> usize {
+        let rows = self.rows.keys();
+        rows.filter(|key| matches!(key, Prefix::V4(_))).count()
+    }
 }
 
 struct Lab {
@@ -314,6 +325,7 @@ impl Lab {
             denied,
             limited,
             early,
+            rejoined: None,
             rows: BTreeMap::new(),
             received: 0,
         };
@@ -362,6 +374,8 @@ impl Lab {
 
     fn limit(&mut self, limit: Option<u32>) {
         use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
+        // It holds for what is sent from now on.
+        self.read();
         self.txn += 1;
         let rows: Vec<_> = (limit.iter())
             .map(|limit| (peer_v4(CLIENTS[0]), Some(*limit), None))
@@ -440,6 +454,18 @@ impl Lab {
                 self.m.resync_dirty_peers_bounded();
                 drop(full);
             }
+            Step::Slow(slow) => {
+                self.m.handle_update(RibUpdate::PeerSlowState {
+                    peer,
+                    session_id,
+                    slow,
+                });
+                while self.m.slow_handoff_runnable() {
+                    self.m.advance_slow_handoff();
+                }
+                assert_eq!(self.m.grouped_member_of(peer).is_none(), slow);
+                self.clients[0].rejoined = (!slow).then_some(session_id);
+            }
             Step::Host => self.inject(blackhole(false)),
             Step::Wide => self.inject(blackhole(true)),
             Step::HostGone => {
@@ -475,7 +501,10 @@ impl Lab {
     }
 
     fn read(&mut self) {
-        for client in &mut self.clients {
+        for (at, client) in self.clients.iter_mut().enumerate() {
+            let limits = self.m.outbound_prefix_limit_rows(peer_v4(CLIENTS[at]));
+            let most = limits.first().and_then(|row| row.limit);
+            let most = most.unwrap_or(u32::MAX) as usize;
             while let Ok(update) = client.rx.try_recv() {
                 for (prefix, _) in update.unicast_withdrawals() {
                     client.rows.remove(prefix);
@@ -484,6 +513,8 @@ impl Lab {
                     client.received += 1;
                     client.rows.insert(row.prefix, row.communities().to_vec());
                 }
+                let v4 = client.v4();
+                assert!(v4 <= most, "{}: {v4} of {most}", self.context);
             }
         }
     }
@@ -537,10 +568,17 @@ impl Lab {
                 assert_eq!(v6.contains_key(&row.prefix), client.early, "{context}");
             }
             assert_eq!(v6.contains_key(&host), injected, "{context}: blackhole");
+            let early = v6_rows(30).iter().any(|row| v6.contains_key(&row.prefix));
+            assert!(!early, "{context}: a route of the held family");
             // Without a record, nothing counts the changes of a client that
             // joined in the hold. Reads then show the table of its group, with
             // the held rows that the client has not got.
             if !client.early && self.m.initial_group_admitted_counts(peer).is_none() {
+                continue;
+            }
+            // A join of a group before the client's resync is done leaves the
+            // count unknown. Reads then show the table of the group.
+            if client.rejoined.is_some() {
                 continue;
             }
             let count = self.m.neighbor_rib_snapshot(peer).advertised_count;
@@ -1101,4 +1139,200 @@ fn a_pass_that_names_only_the_difference_is_not_counted() {
     assert_eq!(client.rows.len(), before - 1 + 10);
     assert_eq!(client.received, received + 10, "only the new routes");
     assert_eq!(lab.m.initial_group_admitted_counts(peer), None);
+}
+
+/// A client misses withdrawals behind a full writer, and then its IPv4 table
+/// is replayed. A replay names only the routes that it should have, so until
+/// the withdrawals are out too, the client can have more. Its maximum holds at
+/// every message, and a lower maximum than it has is refused. After each tick,
+/// no count says that it has fewer.
+#[test]
+fn a_replay_beside_a_hold_counts_the_withdrawals_that_the_client_missed() {
+    use super::super::outbound_prefix_limits::fill_writer;
+    const FULL: u32 = EARLY + LATE;
+    #[derive(Clone, Copy, Debug)]
+    enum Replay {
+        Raise,
+        Remove,
+        Refresh,
+    }
+    for room in [0, 8_000, usize::MAX] {
+        for replay in [Replay::Raise, Replay::Remove, Replay::Refresh] {
+            for limit_first in [None, Some(false), Some(true)] {
+                for new in [0, 10, 25, 60] {
+                    let context =
+                        format!("room {room}, {replay:?}, limit first {limit_first:?}, {new} new");
+                    let mut lab = Lab::new(room, context.clone());
+                    let peer = peer_v4(CLIENTS[0]);
+                    assert_eq!(lab.clients[0].v4(), FULL as usize, "{context}");
+                    if limit_first == Some(true) {
+                        lab.limit(Some(FULL));
+                        lab.step(Step::Add);
+                        lab.settle();
+                        assert!(lab.m.outbound_blocking(peer, Afi::Ipv4), "{context}");
+                    }
+                    let full = fill_writer(&lab.m, peer);
+                    lab.step(Step::Leave);
+                    if limit_first == Some(false) {
+                        lab.limit(Some(FULL));
+                    }
+                    lab.routes(SOURCE, 1_000..1_000 + new, 0..0, 1);
+                    drop(full);
+                    match replay {
+                        Replay::Raise => lab.limit(Some(FULL + 5)),
+                        Replay::Remove => lab.limit(None),
+                        Replay::Refresh => lab.step(Step::Refresh),
+                    }
+                    for _ in 0..TICKS {
+                        lab.read();
+                        let has = lab.clients[0].v4();
+                        if let Some(counts) = lab.m.initial_group_admitted_counts(peer) {
+                            assert!(counts[0] >= has, "{context}: {counts:?} of {has}");
+                        }
+                        lab.m.drain_outbound_limit_recovery();
+                        lab.read();
+                        let has = lab.clients[0].v4();
+                        let limit = lab.m.outbound_prefix_limit_rows(peer)[0].limit;
+                        lab.limit(Some(u32::try_from(has).unwrap() - 1));
+                        let after = lab.m.outbound_prefix_limit_rows(peer)[0].limit;
+                        assert_eq!(limit, after, "{context}: below {has} routes");
+                        lab.m.resync_dirty_peers_bounded();
+                    }
+                    lab.settle();
+                    lab.check(&[]);
+                    lab.finish(&[]);
+                }
+            }
+        }
+    }
+}
+
+/// The released family has no route for the client, and a blackhole route of
+/// the held one waits because nothing proves whether the client has it. No tick
+/// builds the table again.
+#[test]
+fn an_empty_released_family_costs_one_pass() {
+    use super::super::grouped_move_work::measured;
+    for room in [0, usize::MAX] {
+        for first in [false, true] {
+            let mut lab = Lab::new(room, format!("room {room}, blackhole first {first}"));
+            if first {
+                lab.step(Step::Wide);
+            }
+            lab.routes(SOURCE, 0..0, 0..LATE, 1);
+            lab.routes(OTHER, 0..0, 100_000..100_000 + EARLY, 1);
+            if !first {
+                lab.settle();
+                lab.step(Step::Wide);
+            }
+            lab.settle();
+            // The count that reads show has that route.
+            assert!(lab.clients.iter().all(|client| client.v4() == 0));
+            let refused = refusals(&lab.m.metrics);
+            let ((), later) = measured(|| lab.settle());
+            let context = &lab.context;
+            assert_eq!(later.total("resync table rows"), 0, "{context}: passes");
+            assert!(refusals(&lab.m.metrics) - refused < 0.5, "{context}");
+            lab.finish(&[]);
+        }
+    }
+}
+
+/// A maximum goes while the client owes a resync, which then sends the routes
+/// that it withheld. The released family goes out once.
+#[test]
+fn a_removed_maximum_beside_a_hold_costs_one_pass() {
+    use super::super::outbound_prefix_limits::fill_writer;
+    for room in [0, usize::MAX] {
+        let mut lab = Lab::new(room, format!("room {room}"));
+        lab.limit(Some(EARLY + LATE));
+        lab.step(Step::Add);
+        lab.settle();
+        lab.check(&[]);
+        let full = fill_writer(&lab.m, peer_v4(CLIENTS[0]));
+        lab.step(Step::Leave);
+        lab.limit(None);
+        drop(full);
+        let before = lab.clients[0].received;
+        lab.settle();
+        lab.check(&[]);
+        let received = lab.clients[0].received - before;
+        let most = lab.clients[0].v4();
+        assert!(received <= most, "{}: {received} of {most}", lab.context);
+        assert!(!lab.m.outbound_limit_recovery_pending(), "{}", lab.context);
+        lab.finish(&[]);
+    }
+}
+
+/// A raised maximum of the held family waits for its release. Changes of the
+/// released family still go out on their own.
+#[test]
+fn a_maximum_of_the_held_family_does_not_repeat_the_released_one() {
+    use super::super::grouped_move_work::measured;
+    use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
+    let peer = peer_v4(CLIENTS[0]);
+    for room in [0, usize::MAX] {
+        for removed in [false, true] {
+            let mut lab = Lab::new(room, format!("room {room}, removed {removed}"));
+            let limit = |lab: &mut Lab, most: Option<u32>| {
+                lab.txn += 1;
+                let rows: Vec<_> = most.iter().map(|most| (peer, None, Some(*most))).collect();
+                prepare(&mut lab.m, lab.txn, limit_config(&rows, &[])).unwrap();
+                apply(&mut lab.m, lab.txn, true).unwrap();
+            };
+            limit(&mut lab, Some(50));
+            limit(&mut lab, (!removed).then_some(60));
+            lab.settle();
+            let context = lab.context.clone();
+            assert_eq!(
+                lab.m.outbound_limit_recovery_for(peer),
+                [Afi::Ipv6],
+                "{context}"
+            );
+            let received = lab.clients[0].received;
+            let ((), later) = measured(|| {
+                for _ in 0..5 {
+                    lab.step(Step::Add);
+                    lab.step(Step::Leave);
+                    lab.settle();
+                }
+            });
+            assert_eq!(later.total("resync table rows"), 0, "{context}: passes");
+            assert_eq!(lab.clients[0].received - received, 50, "{context}");
+            lab.finish(&[]);
+        }
+    }
+}
+
+/// A client without a record is isolated as slow in the hold, before or after
+/// something else happens, and may be back in its group before the release. It
+/// follows the released family like the others.
+#[test]
+fn a_slow_client_without_a_record_follows_the_released_family() {
+    for event in STEPS {
+        for steps in [
+            vec![Step::Slow(true), event],
+            vec![event, Step::Slow(true)],
+            vec![Step::Slow(true), event, Step::Slow(false)],
+            vec![Step::Slow(true), Step::Slow(false), event],
+        ] {
+            for apart in [false, true] {
+                let mut lab = Lab::new(0, format!("slow, apart {apart}"));
+                for step in &steps {
+                    lab.step(*step);
+                    if apart {
+                        lab.settle();
+                    }
+                }
+                lab.settle();
+                lab.check(&steps);
+                let before = (refusals(&lab.m.metrics), lab.clients[0].received);
+                lab.settle();
+                let after = (refusals(&lab.m.metrics), lab.clients[0].received);
+                assert!(after.0 - before.0 < 0.5, "{steps:?}: refused again");
+                assert_eq!(after.1, before.1, "{steps:?}: sent again");
+                lab.finish(&steps);
+            }
+        }
+    }
 }

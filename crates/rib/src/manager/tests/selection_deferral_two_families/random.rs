@@ -409,6 +409,8 @@ struct World {
     sessions: u64,
     txn: u64,
     limits: BTreeMap<u8, [Option<u32>; 2]>,
+    /// Rows of group tables that resyncs read.
+    resync_rows: usize,
     started: tokio::time::Instant,
     expired: bool,
     /// Keys a neighbor's open refresh can still remove, by family.
@@ -734,6 +736,7 @@ impl World {
             sessions: 0,
             txn: 0,
             limits: BTreeMap::new(),
+            resync_rows: 0,
             started: tokio::time::Instant::now(),
             expired: false,
             refreshing: BTreeMap::new(),
@@ -785,12 +788,15 @@ impl World {
         let flag = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&flag));
         let actor = &mut self.actor;
-        let ended = poll_fn(|_| {
+        let (ended, work) = poll_fn(|_| {
             let mut context = Context::from_waker(&waker);
-            Poll::Ready(actor.as_mut().poll(&mut context).is_ready())
+            Poll::Ready(super::super::grouped_move_work::measured(|| {
+                actor.as_mut().poll(&mut context).is_ready()
+            }))
         })
         .await;
         assert!(!ended, "{}: the actor ended", self.context);
+        self.resync_rows += work.total("resync table rows");
         tokio::task::yield_now().await;
         for client in &mut self.clients {
             client.queued_at.resize(client.rx.len(), self.applied);

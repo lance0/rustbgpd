@@ -8273,15 +8273,18 @@ impl RibManager {
                 // No proof names this writer's keys, so the planner below
                 // cannot move the receipt. Move it from local provenance; a
                 // send that cannot be counted clears it at commit.
-                self.proofless_admitted_counts(
-                    peer,
-                    receipt,
-                    without_record.unwrap_or_default(),
-                    &announce,
-                    &withdraw,
-                    announce_source_exclusion,
-                )
-                .filter(|_| vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                (vpn_announce.is_empty() && vpn_withdraw.is_empty())
+                    .then(|| {
+                        self.proofless_admitted_counts(
+                            peer,
+                            receipt,
+                            without_record.unwrap_or_default(),
+                            &announce,
+                            &withdraw,
+                            announce_source_exclusion,
+                        )
+                    })
+                    .flatten()
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -8753,6 +8756,18 @@ impl RibManager {
             && let Some(rib) = self.adj_ribs_out.get(&peer)
         {
             initial_admitted_counts = Some(rib.admitted_counts());
+        } else if let Some(complete) = without_record
+            && self.grouped_member_of(peer).is_none()
+            && let Some(counts) = &mut initial_admitted_counts
+            && let Some(rib) = self.adj_ribs_out.get(&peer)
+        {
+            // Of a family sent whole, the private table is the wire.
+            let own = rib.admitted_counts();
+            for at in (0..2).filter(|&at| complete[at]) {
+                for at in [at, 4 + at, 6 + at] {
+                    counts[at] = own[at];
+                }
+            }
         }
 
         let update_baseline = |base: &mut super::update_groups::RegroupBaseline, live| {
@@ -13745,7 +13760,8 @@ impl RibManager {
     ///
     /// Of a `complete` family the send names every row that the peer should
     /// have, so its announcements are the count. A resync behind a regroup
-    /// baseline leaves out the rows that the peer already has.
+    /// baseline leaves out the rows that the peer already has. So does one
+    /// outside a group, where the caller reads the count from the peer's table.
     pub(in crate::manager) fn proofless_admitted_counts(
         &self,
         peer: PeerId,
@@ -13780,11 +13796,14 @@ impl RibManager {
             }
             final_keys.insert(key);
         }
-        let mut withdraw = withdraw.to_vec();
-        withdraw.retain(|(prefix, _)| {
-            self.replacement_checkpoint(false);
-            !complete[slot(prefix)]
-        });
+        let mut withdraw = Cow::Borrowed(withdraw);
+        if complete.contains(&true) {
+            let rows = withdraw.iter().filter(|(prefix, _)| {
+                self.replacement_checkpoint(false);
+                !complete[slot(prefix)]
+            });
+            withdraw = Cow::Owned(rows.copied().collect());
+        }
         let mut counts = receipt;
         if !final_keys.is_empty() || (!withdraw.is_empty() && receipt != [0; 8]) {
             let rib = self.adj_ribs_out.get(&peer);
@@ -13931,9 +13950,10 @@ impl RibManager {
     }
 
     /// The unicast families that a resync or a replay to a member without a
-    /// record settles, or `None` if it has nothing but held rows. Of those it
-    /// keeps the local RTBH rows that it can place on the wire or off it, and
-    /// that changed. The others wait for the release.
+    /// record settles, each of them even if it has no row for the member. A
+    /// slow member that left its group without a record is one too. Of
+    /// the held ones it keeps the local RTBH rows that it can place on the
+    /// wire or off it, and that changed. The others wait for the release.
     /// [`Self::filter_deferred_unicast_recovery`] has dropped the frozen rows.
     fn released_without_record(
         &self,
@@ -13942,25 +13962,19 @@ impl RibManager {
         staged: bool,
     ) -> Option<[bool; 2]> {
         let complete = batch.complete?;
-        if self.grouped_member_of(peer).is_none()
+        if (self.grouped_member_of(peer).is_none()
+            && !self.private_common_admission_incomplete(peer))
             || !self.selection_resync_held(peer)
             || self.pending_group_admitted.contains_key(&peer)
         {
             return None;
         }
-        let held = |prefix: &Prefix| {
-            super::gate_row_checkpoint(self);
-            self.selection_deferred(prefix_family(prefix))
-        };
-        let mut released = !batch.vpn_announce.is_empty()
-            || !batch.vpn_withdraw.is_empty()
-            || (batch.unicast_withdrawals().iter()).any(|(prefix, _)| !held(prefix));
         let rows = batch.unicast.announce.iter();
         let rows = rows.zip(batch.unicast.next_hop_override.iter()).enumerate();
         let keep: Vec<_> = rows
             .map(|(at, (route, action))| {
-                if !held(&route.prefix) {
-                    released = true;
+                super::gate_row_checkpoint(self);
+                if !self.selection_deferred(prefix_family(&route.prefix)) {
                     return true;
                 }
                 let action = action.as_ref();
@@ -13970,11 +13984,11 @@ impl RibManager {
                     .is_some_and(|sent| !sent || changed())
             })
             .collect();
-        if released && keep.contains(&false) {
+        if keep.contains(&false) {
             (batch.unicast).retain_keep(&keep, &mut || self.replacement_checkpoint(false));
         }
         let held = [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)));
-        released.then(|| [0, 1].map(|at| complete[at] && !held[at]))
+        Some([0, 1].map(|at| complete[at] && !held[at]))
     }
 
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
@@ -17653,7 +17667,7 @@ impl RibManager {
                             && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
                             && self.admission_proof_refused(peer)
                             && self.has_live_unicast_sibling(peer)
-                            && !self.peer_has_outbound_limit_recovery(peer)
+                            && !self.owes_live_limit_recovery(peer)
                             && self.selection_resync_held(peer)
                             && !self.pending_regroup_baseline.contains_key(&peer);
                         let lazy_group_prior_eligible = !resync
