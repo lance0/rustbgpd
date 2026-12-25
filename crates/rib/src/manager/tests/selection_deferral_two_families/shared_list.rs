@@ -1106,6 +1106,48 @@ fn a_client_that_joins_between_two_releases_shares_the_second_list() {
     assert_eq!(rig.repeats(), [0; 5]);
 }
 
+/// A client connects beside the IPv6 hold. The list of its first table has the
+/// IPv6 keys from before the hold too, and a route injected for one of them
+/// goes out at once. The client gets no second list when IPv6 is released, or
+/// it would miss that the route it was sent leaves.
+#[test]
+fn a_list_with_both_families_gets_no_second_one() {
+    let mut rows = v6_rows(4_000);
+    let early = rows.split_off(3_960);
+    let known = early[20].prefix;
+    let mut rig = Rig::held_after(early, ROWS, &[&[V4, V6]]);
+    rig.m.initial_member_replays.min_routes = Some(1);
+    rig.m.handle_update(update(V6_WAITER, rows));
+    drain_route_chunks(&mut rig.m);
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    drain_unicast_release(&mut rig.m);
+    let client = Client::up(&mut rig.m, 1, 1, &[V4, V6]);
+    rig.clients.push(client);
+    while rig.m.is_initial_member_replay(rig.clients[1].id()) {
+        assert!(rig.m.service_initial_member_replay());
+        rig.read();
+    }
+    let mut injected = v6_blackhole();
+    injected.prefix = known;
+    rig.inject(injected);
+    // Every key is on the list, the injected one too.
+    assert_eq!(rig.noted(1), Some([ROWS as usize + 1, 0]));
+    let words = rig.list_words(1);
+    rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+    rig.advance_past(rig.clients[0].table.len());
+    let after = rig.list_words(1);
+    rig.delete(known);
+    let mut gone = update(FEED, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.push((known, 0));
+    rig.m.handle_update(gone);
+    drain_route_chunks(&mut rig.m);
+    rig.check("both families", &[V4, V6]);
+    assert_eq!(after, words, "the client got a second list");
+}
+
 /// The IPv4 release stops and starts over while the IPv6 list is in use too.
 /// Clients go on with both lists.
 #[test]

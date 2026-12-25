@@ -5068,6 +5068,28 @@ mod tests {
         }
     }
 
+    /// The first list takes no key of the family whose list is linked to it:
+    /// nobody would look it up there, and later keys of its own family sort
+    /// before it.
+    #[test]
+    fn a_first_list_takes_no_key_of_the_linked_family() {
+        let mut ledger = linked_ledger([Afi::Ipv4, Afi::Ipv6], [64, 64], [10, 10]);
+        let who = peer(1);
+        let (first, _) = ledger.record_pool(who).unwrap();
+        let [ipv4, ipv6, next] = [(Afi::Ipv4, 100), (Afi::Ipv6, 100), (Afi::Ipv4, 101)]
+            .map(|(afi, n)| family_key(afi, n));
+        for page in [vec![ipv4, ipv6], vec![next]] {
+            assert!(ledger.extend_initial_replay_universe(first, page.iter().copied()));
+            ledger
+                .apply_admitted(who, page.into_iter(), std::iter::empty())
+                .unwrap();
+            ledger.check_accounting();
+        }
+        let view = ledger.get(&who).unwrap();
+        assert_eq!(view.shape(), [2, 1], "keys on the lists, and its own");
+        assert!(view.iter().eq([ipv4, next, ipv6].map(Into::into)));
+    }
+
     /// A client is charged for the larger of its two lists. The daemon's
     /// bytes have both, once, and one can go before the other.
     #[test]
