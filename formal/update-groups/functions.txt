@@ -1,4 +1,4 @@
-reviewed: 8306f406bcdc4630
+reviewed: 7be5b86a26c47323
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -13,7 +13,7 @@ crates/rib/src/manager/update_groups/policy_transition.rs RibManager::commit_cle
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::batched_transition_keys_qualify 01cd2f442e06afae
 crates/rib/src/manager/update_groups/policy_transition.rs BatchedRowRule::row 05476d9d69017e84
 crates/rib/src/manager/initial_member_replay.rs RibManager::complete_initial_member_replay 30ec40aa004092db
-crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay d88a0cbd3c763445
+crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay eae09726022727eb
 crates/rib/src/manager/initial_member_replay.rs RibManager::note_replay_release 286ba8ce35f54fcb
 crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind 1d2642cb9ac05a26
 crates/rib/src/manager/initial_member_replay.rs Replay::note_changed_rows c8c8e9a5d7f1e932

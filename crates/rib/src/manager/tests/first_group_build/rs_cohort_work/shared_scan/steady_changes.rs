@@ -367,10 +367,8 @@ fn catch_up_turns_after_a_release_keep_no_slot() {
             // This one goes out beside the pages.
             manager.handle_update(Feed::new(ROWS, 1).message());
             drain_route_chunks(manager);
-            for client in clients.iter_mut() {
-                assert_eq!(client.rx.len(), 1);
-                client.read();
-            }
+            assert!(clients.iter().all(|client| client.rx.len() == 1));
+            clients.iter_mut().for_each(Joiner::read);
             for _ in 0..turns {
                 turn(manager);
                 clients.iter_mut().for_each(Joiner::read);

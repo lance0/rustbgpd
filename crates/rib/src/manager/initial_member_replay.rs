@@ -1212,8 +1212,7 @@ impl RibManager {
             } else {
                 replay.mode = Mode::Reconcile;
                 replay.rewind = true;
-                replay.repair_pages = 0;
-                replay.unfinished = 0;
+                (replay.repair_pages, replay.unfinished) = (0, 0);
                 let changes = std::mem::replace(&mut replay.changes, ReplayChanges::coalescing());
                 let admitted = self.pending_group_admitted.get(&peer);
                 replay.note_changed_rows(admitted, changes.into_unsent());
