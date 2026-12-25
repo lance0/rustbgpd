@@ -735,6 +735,13 @@ impl LocRib {
             .status()
     }
 
+    pub(crate) fn registration_scan_overflowed(&self) -> bool {
+        self.registration_scans
+            .as_ref()
+            .and_then(|scans| scans.build.as_ref())
+            .is_some_and(RegistrationScan::overflowed)
+    }
+
     pub(crate) fn registration_discovery_finished(&self) -> bool {
         self.registration_scans
             .as_ref()
@@ -794,6 +801,12 @@ impl LocRib {
                 .is_none_or(|published| published == gid)
         );
         scans.build.as_mut().unwrap().rewinds = count;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_registration_scan(&mut self) {
+        let scans = self.registration_scans.as_mut().expect("active scan");
+        scans.build.as_mut().unwrap().overflow = true;
     }
 
     /// Repairs own every turn, and discovery waits for the changes to slow.

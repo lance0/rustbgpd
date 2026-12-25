@@ -991,8 +991,7 @@ fn cancelled_or_superseded_discovery_releases_only_its_destination() {
     }
 }
 
-#[test]
-fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() {
+fn assert_failed_discovery_hands_off(overflow: bool, cause: &str) {
     use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
 
     let old = one_prefix_chain(0xFDE8_2101);
@@ -1015,9 +1014,13 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
         manager.advance_destination_prestage();
         assert!(manager.pending_destination_prestage.is_some());
     }
-    manager
-        .loc_rib
-        .set_policy_discovery_rewinds(gid, BEHIND_TURNS_BEFORE_SEAL);
+    if overflow {
+        manager.loc_rib.overflow_registration_scan();
+    } else {
+        manager
+            .loc_rib
+            .set_policy_discovery_rewinds(gid, BEHIND_TURNS_BEFORE_SEAL);
+    }
     manager.advance_destination_prestage();
     assert!(
         response
@@ -1028,7 +1031,7 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
     );
     crate::manager::tests::assert_paced_fallbacks(
         &manager.metrics,
-        &[("destination_prestage", "lag", 1.0)],
+        &[("destination_prestage", cause, 1.0)],
     );
     assert!(manager.pending_destination_prestage.is_none());
     assert!(!manager.group_ribs.contains_key(&gid));
@@ -1040,6 +1043,16 @@ fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() 
     drain_retirement(&mut manager);
     commit_fenced(&mut manager, &peers, &next);
     expect_marker(&mut feeds, 0xFDE8_2102);
+}
+
+#[test]
+fn exhausted_rewind_budget_hands_off_to_paged_retirement_and_fenced_discovery() {
+    assert_failed_discovery_hands_off(false, "lag");
+}
+
+#[test]
+fn an_overflowed_discovery_hands_off_at_once() {
+    assert_failed_discovery_hands_off(true, "scan_repair_limit");
 }
 
 // Keep the stopped-walk fixture ineligible: the source has a control
