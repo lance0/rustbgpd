@@ -309,7 +309,12 @@ impl World {
             if v4 == v6 {
                 return 0;
             }
-            if quiet > 200 {
+            // First tables can take longer to build, and nothing goes out then.
+            let family = BOTH[usize::from(v4)];
+            let ended = |client: &Client| {
+                !client.families.contains(&family) || client.ends.contains(&family)
+            };
+            if quiet > 1_000 || (quiet > 200 && self.clients.iter().all(ended)) {
                 break;
             }
             let before = messages(self);
@@ -360,13 +365,14 @@ impl World {
 
 /// A client whose record of sent routes has no room follows a released family
 /// while the other one is held, whatever came before: joins, policy moves,
-/// full writers, refreshes, and a release that is taken back. In the named
-/// histories the RIB once held back the whole resync of such a client.
+/// full writers, refreshes, and a release that is taken back. In the first four
+/// named histories the RIB once held back the whole resync of such a client. In
+/// the last one, a first table takes long to build.
 #[tokio::test(start_paused = true)]
 async fn random_released_families_follow_beside_a_hold_without_record_room() {
     let first = setting("HOLD_FIRST", 0);
     let (mut compared, mut restarted) = (0, 0);
-    let named = [44, 164, 192, 242];
+    let named = [44, 164, 192, 242, 675];
     for seed in named
         .into_iter()
         .chain(first..first + setting("HOLD_SEEDS", 30))
