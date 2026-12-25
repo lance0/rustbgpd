@@ -442,13 +442,14 @@ enum Event {
     ClientLeaves,
     NewClient,
     FullWriter,
+    Slow,
     Resend,
     Refresh,
     SourceFlaps,
     SecondFamily,
 }
 
-const EVENTS: [Event; 12] = [
+const EVENTS: [Event; 13] = [
     Event::Nothing,
     Event::Withdraw,
     Event::Replace,
@@ -457,6 +458,7 @@ const EVENTS: [Event; 12] = [
     Event::ClientLeaves,
     Event::NewClient,
     Event::FullWriter,
+    Event::Slow,
     Event::Resend,
     Event::Refresh,
     Event::SourceFlaps,
@@ -506,6 +508,7 @@ fn apply(rig: &mut Rig, event: Event, families: &[(Afi, Safi)]) {
             assert!(rig.m.dirty_peers.contains(&rig.clients[1].id()));
             drop(blocked);
         }
+        Event::Slow => rig.slow(1),
         Event::Resend => rig.resend(1),
         Event::Refresh => rig.refresh(1),
         Event::SourceFlaps => {
