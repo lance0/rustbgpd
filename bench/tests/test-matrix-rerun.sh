@@ -1,0 +1,213 @@
+#!/usr/bin/env bash
+# rerun.sh must refuse an undersized host before it starts anything, and must
+# report a leg that did not finish together with the limit it reached. A run
+# must keep to its own containers, build under the host lock, and refuse to
+# resume another campaign's results.
+set -euo pipefail
+
+root=$(git rev-parse --show-toplevel)
+kit=$root/bench/scale/matrix/rerun.sh
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+outcome() { # EXPECTED STATUS LOG
+    local got
+    rm -rf "$tmp/cell"
+    mkdir "$tmp/cell"
+    [ -z "$2" ] || printf '%s\n' "$2" >"$tmp/cell/status"
+    printf '%s\n' "$3" >"$tmp/cell/reloadstall.log"
+    echo '{"workload":{"inputs":{"HARNESS_TIMEOUT_SECS":"600","RSS_LIMIT_GIB":"9"}}}' >"$tmp/cell/provenance.json"
+    got=$("$kit" --self-test-outcome "$tmp/cell")
+    [ "$got" = "$1" ] || { printf 'want: %s\n got: %s\n' "$1" "$got" >&2; exit 1; }
+}
+when=2026-01-01T00:00:00Z
+up='established 50/50 in 1.0s'
+outcome $'finished\treload 2 completion_s: p50=1' pass "$up"$'\nreload 2 completion_s: p50=1'
+outcome $'DID NOT FINISH: time limit of 600 s for the leg\t'"$up" "fail rc=124 $when" "$up"
+outcome $'DID NOT FINISH: time limit of 600 s for the leg\t'"$up" "fail rc=137 $when" "$up"
+outcome $'DID NOT FINISH: daemon memory limit of 9 GiB RSS\tno session milestone' "fail rc=99 $when" ''
+outcome $'DID NOT FINISH: STALLED a/b\t'"$up" "fail rc=1 $when" "$up"$'\nSTALLED a|b'
+outcome $'DID NOT FINISH: runner error rc=1; see the leg log\t'"$up" "fail rc=1 $when" "$up"
+outcome $'INVALID: writes left a gap\t'"$up" "fail rc=3 $when" "$up"$'\nINVALID: writes left a gap'
+outcome $'DID NOT FINISH: the leg was interrupted\tno session milestone' '' ''
+
+# One CPU is too few for either mode; the refusal says what is needed.
+mkdir "$tmp/bin"
+printf '#!/bin/sh\necho 1\n' >"$tmp/bin/nproc"
+chmod +x "$tmp/bin/nproc"
+for mode in '' --smoke; do
+    need=32
+    [ -z "$mode" ] || need=4
+    if PATH="$tmp/bin:$PATH" "$kit" ${mode:+"$mode"} "$tmp/out" >"$tmp/log" 2>&1; then exit 1; fi
+    grep -Fq "REFUSED  1 usable CPUs, need $need" "$tmp/log"
+    grep -Fq 'nothing was started' "$tmp/log"
+    [ ! -e "$tmp/out" ]
+done
+
+# The kit builds the images the runner and the verifier expect.
+python3 - "$root" <<'PY'
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+root = Path(sys.argv[1])
+kit = (root / "bench/scale/matrix/rerun.sh").read_text()
+runner = (root / "bench/scale/matrix/run-matrix.sh").read_text()
+pins = dict(re.findall(r"^(BIRD_VERSION|GOBGP_VERSION|OPENBGPD_IMAGE)=(\S+)", kit, re.M))
+built = {
+    "bird": f"localhost/rustbgpd-rerun/bird:{pins['BIRD_VERSION']}",
+    "gobgp": f"localhost/rustbgpd-rerun/gobgp:{pins['GOBGP_VERSION']}",
+    "openbgpd": pins["OPENBGPD_IMAGE"],
+}
+verifier = runpy.run_path(str(root / "bench/scale/matrix/verify-provenance.py"), run_name="verifier")
+assert verifier["COMPETITOR_GENERATIONS"]["rerun"] == built
+resolve = "competitor_image_ref() {" + runner.split("competitor_image_ref() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+for cell, image in built.items():
+    out = subprocess.run(
+        ["bash", "-c", f"{resolve}COMPETITOR_GENERATION=rerun competitor_image_ref {cell}"],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    assert out == image, (cell, out, image)
+PY
+
+# GoBGP generations are complete files that differ only in policy, and the BIRD
+# tuning hooks reach the config.
+gen=$root/bench/scale/reloadstall
+python3 "$gen/gen-gobgp-scenario.py" 201 "$tmp/gobgp" >/dev/null
+cmp "$tmp/gobgp/gobgpd.conf" "$tmp/gobgp/gen-a.conf"
+sh -n "$tmp/gobgp/reload.sh"
+grep -Fxq 'cli neighbor all softresetout' "$tmp/gobgp/reload.sh"
+[ "$(sed -n 's/.*communities-list = \["\(.*\)"\].*/\1/p' "$tmp/gobgp/gen-b.conf")" = 65400:2000 ]
+python3 - "$tmp/gobgp" <<'PY'
+from pathlib import Path
+import sys
+import tomllib
+
+a, b = (tomllib.loads((Path(sys.argv[1]) / f"gen-{g}.conf").read_text()) for g in "ab")
+assert len(a["neighbors"]) == 201
+assert a["neighbors"][200]["config"] == {"neighbor-address": "127.1.1.1", "peer-as": 64712}
+assert a["neighbors"] == b["neighbors"] and a["global"] == b["global"]
+assert a["policy-definitions"] != b["policy-definitions"]
+assert a["defined-sets"] != b["defined-sets"]
+PY
+GEN_BIRD_TABLE_OPTIONS='export settle time 1 ms 2 ms;' GEN_BIRD_CHANNEL_OPTIONS='import table on;' \
+    python3 "$gen/gen-bird-scenario.py" 1 "$tmp/bird" 1790 8 /etc/bird rerun >/dev/null
+grep -Fxq 'ipv4 table master4 { export settle time 1 ms 2 ms; };' "$tmp/bird/bird.conf"
+grep -Fxq '        import table on;' "$tmp/bird/bird.conf"
+
+# Drive the kit's own control flow in a stub checkout: only the host checks, the
+# compilers, Docker and the runner are replaced.
+fake=$tmp/fake
+mkdir -p "$fake/bench/scale/matrix" "$fake/bench/scale/headline" "$fake/tests/soak" \
+    "$fake/.github/scripts" "$tmp/stubs"
+sed 's/^preflight || exit 1$/:/' "$kit" >"$fake/bench/scale/matrix/rerun.sh"
+if cmp -s "$kit" "$fake/bench/scale/matrix/rerun.sh"; then exit 1; fi
+cp "$root/tests/soak/host-lock.sh" "$fake/tests/soak/"
+printf '#!/bin/sh\necho sum\n' >"$fake/.github/scripts/archive-pin.sh"
+printf 'raise SystemExit("no table in the stub")\n' >"$fake/bench/scale/headline/summarize.py"
+printf 'target/\n' >"$fake/.gitignore"
+# Each stub logs whether the host lock is free at that moment.
+cat >"$tmp/stubs/log-lock" <<'EOF'
+#!/bin/sh
+state=held
+flock -n "$RUSTBGPD_HOST_LOCK" true && state=free
+echo "$1 $state $2" >>"$STUB_LOG"
+EOF
+cat >"$tmp/stubs/cargo" <<'EOF'
+#!/bin/sh
+log-lock build
+mkdir -p target/release target/scale
+echo "${STUB_BUILD:-one}" | tee target/release/rustbgpd target/release/rbgp >target/scale/reloadstall
+EOF
+cat >"$tmp/stubs/docker" <<'EOF'
+#!/bin/sh
+case $1 in
+    build | pull) log-lock build ;;
+    image) echo "${STUB_IMAGE:-sha256:one}" ;;
+    rm) shift 2; for name; do echo "rm $name" >>"$STUB_LOG"; done ;;
+esac
+EOF
+printf '#!/bin/sh\necho rustc 1.100.0\n' >"$tmp/stubs/rustc"
+cat >"$fake/bench/scale/matrix/run-matrix.sh" <<'EOF'
+log-lock leg "$MATRIX_NAME_PREFIX"
+mkdir -p "$ARTIFACTS_DIR/$1"
+[ -z "${STUB_EDIT:-}" ] || echo edited >>bench/scale/headline/summarize.py
+echo "${STUB_STATUS:-pass}" >"$ARTIFACTS_DIR/$1/status"
+EOF
+chmod +x "$tmp/stubs"/* "$fake/.github/scripts/archive-pin.sh" "$fake/bench/scale/matrix/rerun.sh"
+git -C "$fake" init -q
+git -C "$fake" add .
+git -C "$fake" -c user.name=t -c user.email=t@example.invalid -c commit.gpgsign=false \
+    commit -q --no-verify -m stub
+export RUSTBGPD_HOST_LOCK=$tmp/host.lock STUB_LOG=$tmp/stub.log
+stub_kit() { # OUT [VAR=VALUE...]
+    local out=$1
+    shift
+    : >"$STUB_LOG"
+    env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird gobgp' "$@" \
+        "$fake/bench/scale/matrix/rerun.sh" --smoke "$out" >"$tmp/log" 2>&1
+}
+refused() { # REASON OUT [VAR=VALUE...]
+    local reason=$1 rc=0
+    shift
+    stub_kit "$@" || rc=$?
+    if [ "$rc" != 2 ] || ! grep -Fq "$reason" "$tmp/log"; then
+        echo "not refused ($reason, rc=$rc): $*" >&2
+        cat "$tmp/log" >&2
+        exit 1
+    fi
+    if grep -q '^leg ' "$STUB_LOG"; then exit 1; fi
+}
+stub_kit "$tmp/run" || { cat "$tmp/log" >&2; exit 1; }
+# The builds hold the host lock, and the runner can take it.
+[ "$(grep -c '^build held' "$STUB_LOG")" = 4 ]
+[ "$(grep -c '^leg free' "$STUB_LOG")" = 8 ]
+if grep -Eq '^(build free|leg held)' "$STUB_LOG"; then exit 1; fi
+# The cleanup removes this run's names only, and no two runs share a name.
+first=$(sed -n 's/^leg free //p' "$STUB_LOG" | sort -u)
+[ "$(wc -l <<<"$first")" = 1 ]
+[ "$(grep -c "^rm $first-" "$STUB_LOG")" = 3 ]
+[ "$(grep -c '^rm ' "$STUB_LOG")" = 3 ]
+stub_kit "$tmp/other"
+[ "$(sed -n 's/^leg free //p' "$STUB_LOG" | sort -u)" != "$first" ]
+# A busy host is refused before anything is built or written.
+rc=0
+flock "$RUSTBGPD_HOST_LOCK" env PATH="$tmp/stubs:$PATH" \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/busy" >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 75 ]
+[ ! -e "$tmp/busy" ]
+# So is a results directory that another run is using.
+rc=0
+flock "$tmp/run/.lock" env PATH="$tmp/stubs:$PATH" RUNS=2 DAEMONS='bird gobgp' \
+    "$fake/bench/scale/matrix/rerun.sh" --smoke "$tmp/run" >"$tmp/log" 2>&1 || rc=$?
+[ "$rc" = 75 ]
+grep -Fq 'another run is using' "$tmp/log"
+
+# The same campaign resumes without building or repeating a leg.
+stub_kit "$tmp/run"
+if grep -Eq '^(build|leg) ' "$STUB_LOG"; then exit 1; fi
+[ "$(grep -c 'already has a result, kept' "$tmp/log")" = 8 ]
+# Another set of legs, input, limit, build or source is another campaign.
+refused manifest.txt "$tmp/run" RUNS=1
+refused manifest.txt "$tmp/run" DAEMONS=bird
+refused manifest.txt "$tmp/run" GEN_MRT=1
+refused manifest.txt "$tmp/run" RELOADSTALL_GTSM=1
+refused manifest.txt "$tmp/run" RSS_LIMIT_GIB=1000
+refused builds.txt "$tmp/run" STUB_IMAGE=sha256:two
+echo two >"$fake/target/scale/reloadstall"
+refused builds.txt "$tmp/run"
+echo one >"$fake/target/scale/reloadstall"
+echo '# edit' >>"$fake/bench/scale/headline/summarize.py"
+refused manifest.txt "$tmp/run"
+git -C "$fake" checkout -q .
+touch "$fake/untracked"
+refused manifest.txt "$tmp/run"
+rm "$fake/untracked"
+# An edit during a run stops it before the next leg.
+rc=0
+stub_kit "$tmp/edited" STUB_EDIT=1 || rc=$?
+[ "$rc" = 2 ]
+[ "$(grep -c '^leg ' "$STUB_LOG")" = 1 ]
+echo 'matrix rerun kit: ok'

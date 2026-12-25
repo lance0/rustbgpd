@@ -766,6 +766,9 @@ BIRD's previous matrix rows are BIRD 3.3.2 in the
 BIRD 3.4.0 is not yet measured in the matrix. The matrix's earlier rows are dated, last measured 2026-08-30,
 and their receiver-bound completion rows used the glibc-malloc harness, so
 they are not directly comparable ([why](../perf/headline-refresh-jemalloc-2026-10.md#why-earlier-receiver-bound-rows-are-not-comparable)).
+These numbers come from this project's own host. To check them on yours, or to correct how another
+daemon is configured, see
+[How to rerun the matrix, and how to report a different result](../how-to/rerun-ixp-matrix.md).
 
 At IRR scale, the [same-night v0.80.0 receipt](../perf/cross-daemon-v0800-2026-10.md),
 measured 2026-10-25, runs three cross-daemon roots at each of 0%, 10%, and

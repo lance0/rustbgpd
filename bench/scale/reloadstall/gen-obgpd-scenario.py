@@ -30,8 +30,8 @@ Usage:
 
 conf_dir: directory where the RUNNING bgpd sees these files (include paths
 are absolute; default /etc/bgpd — i.e. `docker run -v <out_dir>:/etc/bgpd`).
-competitor_generation: historical (OpenBGPD 9.1, default) or current
-(OpenBGPD 9.3). It changes only version-bearing generated comments.
+competitor_generation: historical (OpenBGPD 9.1, default), or current or
+rerun (OpenBGPD 9.3). It changes only version-bearing generated comments.
 
 Emits into <out_dir>: bgpd.conf, gen.conf (live, starts as gen-a),
 gen-a.conf, gen-b.conf.
@@ -57,8 +57,9 @@ COMPETITOR_GENERATIONS = {
         "openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412",
     ),
 }
+COMPETITOR_GENERATIONS["rerun"] = COMPETITOR_GENERATIONS["current"]
 if competitor_generation not in COMPETITOR_GENERATIONS:
-    sys.exit("competitor_generation must be historical or current")
+    sys.exit("competitor_generation must be historical, current or rerun")
 competitor_name, competitor_image = COMPETITOR_GENERATIONS[competitor_generation]
 
 # RFC 6996 private four-octet ASN, disjoint from every generated stub ASN

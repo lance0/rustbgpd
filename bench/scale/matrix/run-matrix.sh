@@ -5,10 +5,13 @@
 #   rustbgpd  bare release binary, SIGHUP reloads (the frozen receipt recipe)
 #   bird      BIRD in docker --network=host, `birdc configure` reloads
 #   openbgpd  OpenBGPD in docker --network=host, `bgpctl reload` reloads
+#   gobgp     GoBGP in docker --network=host, SIGHUP plus `softresetout`
+#             reloads (generation `rerun` only)
 #
-# COMPETITOR_GENERATION selects one fail-closed pair of image references:
+# COMPETITOR_GENERATION selects one fail-closed set of image references:
 #   historical (default): BIRD 3.3.1 / OpenBGPD 9.1, the frozen receipt recipe
 #   current: BIRD 3.3.3 / OpenBGPD 9.3, the explicit refresh generation
+#   rerun: BIRD 3.4.1 / OpenBGPD 9.3 / GoBGP 4.11.0, the images rerun.sh builds
 #
 # The native rustbgpd daemon runs in its own systemd user scope with
 # MemorySwapMax=0: cgroup-memory records the scope's memory.peak (cg_peak) and
@@ -22,7 +25,8 @@
 # cool-down after. Per-cell status files under the artifacts dir make the
 # campaign resumable — a rerun skips cells whose status is `pass` (delete the
 # status file to redo one). A cell aborts (campaign continues) on harness
-# acceptance failure or daemon-tree RSS > 100 GiB.
+# acceptance failure, daemon-tree RSS > RSS_LIMIT_GIB, or a harness run longer
+# than HARNESS_TIMEOUT_SECS.
 #
 # Usage: run-matrix.sh [cell ...]         (default: rustbgpd bird openbgpd)
 # Knobs (env): N_PEERS=700 TOTAL_PREFIXES=400400 PORT=1790 RELOADS=4
@@ -30,8 +34,15 @@
 #              FLAP_ROUNDS= (with FLAPSTORM: the harness's --flap-rounds;
 #                empty keeps its default of 3). rustbgpd flapstorm cells
 #                also log jemalloc gauges per round (`flap N heap ...`).
-#              COMPETITOR_GENERATION=historical|current
+#              COMPETITOR_GENERATION=historical|current|rerun
 #              ARTIFACTS_DIR=bench/scale/matrix/artifacts
+#              RSS_LIMIT_GIB= (default 100; 16 for the membership cell)
+#              HARNESS_TIMEOUT_SECS= (default: no limit; the cell then fails
+#                with rc=124, or rc=137 if the harness ignored SIGTERM)
+#              MATRIX_SMOKE=1 (skip the quiet-host gate and the cool-down; the
+#                cell is a pipeline check, not a measurement, and its
+#                provenance records the setting)
+#              MATRIX_NAME_PREFIX=ixp (container names and /tmp run directories)
 #              CHANGED_PEERS= (rustbgpd cell only: the mixed export-only
 #                shape; passed to gen-scenario.py and as the harness's
 #                10th positional arg)
@@ -84,14 +95,29 @@ CHANGED_PEERS="${CHANGED_PEERS:-}"
 PROBE_PREFIXES="${PROBE_PREFIXES:-}"
 ART="${ARTIFACTS_DIR:-$REPO/bench/scale/matrix/artifacts}"
 COMPETITOR_GENERATION="${COMPETITOR_GENERATION:-historical}"
-RSS_LIMIT_KIB=$((100 * 1024 * 1024)) # abort a cell past 100 GiB
+RSS_LIMIT_GIB="${RSS_LIMIT_GIB:-}"
+HARNESS_TIMEOUT_SECS="${HARNESS_TIMEOUT_SECS:-}"
+MATRIX_SMOKE="${MATRIX_SMOKE:-}"
+NAME_PREFIX="${MATRIX_NAME_PREFIX:-ixp}"
+for limit in "$RSS_LIMIT_GIB" "$HARNESS_TIMEOUT_SECS"; do
+    [[ $limit =~ ^([1-9][0-9]*)?$ ]] || {
+        echo 'RSS_LIMIT_GIB and HARNESS_TIMEOUT_SECS must be positive integers' >&2
+        exit 2
+    }
+done
+[[ $MATRIX_SMOKE =~ ^1?$ ]] || { echo 'MATRIX_SMOKE must be 1 or unset' >&2; exit 2; }
+[[ $NAME_PREFIX =~ ^[a-z][a-z0-9-]{0,31}$ ]] || {
+    echo 'MATRIX_NAME_PREFIX must be a short lowercase name' >&2
+    exit 2
+}
+RSS_LIMIT_KIB=$((${RSS_LIMIT_GIB:-100} * 1024 * 1024)) # abort a cell past this
 MEMBERSHIP_CHURN="${RELOADSTALL_MEMBERSHIP_CHURN:-0}"
 case "$MEMBERSHIP_CHURN" in
     0 | 1) ;;
     *) echo 'RELOADSTALL_MEMBERSHIP_CHURN must be 0 or 1' >&2; exit 2 ;;
 esac
 if [ "$MEMBERSHIP_CHURN" = 1 ]; then
-    RSS_LIMIT_KIB=$((16 * 1024 * 1024))
+    RSS_LIMIT_KIB=$((${RSS_LIMIT_GIB:-16} * 1024 * 1024))
     # Bound the harness, not the individual waits for its stage/ready files.
     # Allow 15 min for startup and 10 min per reload on top of requested sleeps.
     quiesce=${RELOADSTALL_CYCLE_QUIESCE_SECS:-20}
@@ -118,15 +144,20 @@ competitor_image_ref() {
         current:openbgpd)
             printf '%s\n' 'openbgpd/openbgpd@sha256:8f4b44f25796beaecb72ab7f099a3914961ac444a9de094ffca6a4614e741412'
             ;;
-        historical:rustbgpd | current:rustbgpd) ;;
+        # The localhost/ registry keeps a missing local build from being pulled
+        # from a public registry under the same name.
+        rerun:bird) printf '%s\n' localhost/rustbgpd-rerun/bird:3.4.1 ;;
+        rerun:openbgpd) COMPETITOR_GENERATION=current competitor_image_ref openbgpd ;;
+        rerun:gobgp) printf '%s\n' localhost/rustbgpd-rerun/gobgp:4.11.0 ;;
+        historical:rustbgpd | current:rustbgpd | rerun:rustbgpd) ;;
         *) return 1 ;;
     esac
 }
 
 case "$COMPETITOR_GENERATION" in
-    historical | current) ;;
+    historical | current | rerun) ;;
     *)
-        echo "unknown COMPETITOR_GENERATION: $COMPETITOR_GENERATION (want historical|current)" >&2
+        echo "unknown COMPETITOR_GENERATION: $COMPETITOR_GENERATION (want historical|current|rerun)" >&2
         exit 2
         ;;
 esac
@@ -148,11 +179,14 @@ matrix_workload_inputs() {
         --arg reloads "$RELOADS" --arg control "$CONTROL_SECS" \
         --arg changed "$CHANGED_PEERS" --arg flapstorm "$FLAPSTORM" \
         --arg threads "$BIRD_THREADS" --arg probes "$PROBE_PREFIXES" \
-        --arg flaprounds "$FLAP_ROUNDS" \
+        --arg flaprounds "$FLAP_ROUNDS" --arg rsslimit "$RSS_LIMIT_GIB" \
+        --arg timelimit "$HARNESS_TIMEOUT_SECS" --arg smoke "$MATRIX_SMOKE" \
         '{N_PEERS:$peers,TOTAL_PREFIXES:$total,PORT:$port,RELOADS:$reloads,
           CONTROL_SECS:$control,CHANGED_PEERS:$changed,FLAPSTORM:$flapstorm,
           BIRD_THREADS:$threads,PROBE_PREFIXES:$probes}
-         + (if $flaprounds == "" then {} else {FLAP_ROUNDS:$flaprounds} end)
+         + ({FLAP_ROUNDS:$flaprounds,RSS_LIMIT_GIB:$rsslimit,
+             HARNESS_TIMEOUT_SECS:$timelimit,MATRIX_SMOKE:$smoke}
+            | with_entries(select(.value != "")))
          + (env | with_entries(select(.key | test("^(GEN_|RELOADSTALL_)"))))'
 }
 
@@ -207,6 +241,11 @@ prepare_selected_cell() {
         PREPARED_IMAGE_ID=$(resolve_competitor_image "$PREPARED_IMAGE_REF") || return 1
     fi
     matrix_prepare_event "$cell:quiet"
+    if [ -n "$MATRIX_SMOKE" ]; then
+        mkdir -p "$(dirname "$quiet_file")" || return 1
+        echo 'MATRIX_SMOKE=1: quiet-host gate skipped; not a measurement' >"$quiet_file"
+        return 0
+    fi
     wait_for_rustbgpd_quiet_host "$quiet_file"
 }
 
@@ -324,9 +363,13 @@ if [ "$MEMBERSHIP_CHURN" = 1 ] && { [ ${#CELLS[@]} -ne 1 ] || [ "${CELLS[0]}" !=
     exit 2
 fi
 for cell in "${CELLS[@]}"; do
-    case $cell in rustbgpd | bird | openbgpd) ;; *)
-        echo "unknown cell: $cell (want rustbgpd|bird|openbgpd)" >&2; exit 2 ;;
+    case $cell in rustbgpd | bird | openbgpd | gobgp) ;; *)
+        echo "unknown cell: $cell (want rustbgpd|bird|openbgpd|gobgp)" >&2; exit 2 ;;
     esac
+    competitor_image_ref "$cell" >/dev/null || {
+        echo "cell $cell has no image in COMPETITOR_GENERATION=$COMPETITOR_GENERATION" >&2
+        exit 2
+    }
 done
 if [ -n "${RELOADSTALL_CONTAINER_IMAGE_ID:-}" ]; then
     if [ "${CELLS[*]}" != rustbgpd ] || [ "$MEMBERSHIP_CHURN" != 0 ] ||
@@ -715,7 +758,7 @@ run_cell() {
         return $?
     fi
     # Short run dir: gen-scenario.py's gRPC UDS path must fit SUN_LEN.
-    local run="/tmp/ixp-$cell"
+    local run="/tmp/$NAME_PREFIX-$cell"
     rm -rf "$run"
     mkdir -p "$cdir" "$run"
     # Native runtime markers and the gRPC UDS require a private parent,
@@ -767,7 +810,7 @@ run_cell() {
         python3 "$RSTALL/gen-bird-scenario.py" "$N_PEERS" "$run" "$PORT" \
             "$BIRD_THREADS" /etc/bird "$COMPETITOR_GENERATION" || return 1
         recheck_cell_provenance "$cell" || return 1
-        container="ixp-bird"
+        container="$NAME_PREFIX-bird"
         docker rm -f "$container" >/dev/null 2>&1
         docker run -d --name "$container" --network=host \
             --ulimit nofile=65536:65536 -v "$run":/etc/bird \
@@ -785,7 +828,7 @@ run_cell() {
         python3 "$RSTALL/gen-obgpd-scenario.py" "$N_PEERS" "$run" "$PORT" \
             /etc/bgpd "$COMPETITOR_GENERATION" || return 1
         recheck_cell_provenance "$cell" || return 1
-        container="ixp-obgpd"
+        container="$NAME_PREFIX-obgpd"
         docker rm -f "$container" >/dev/null 2>&1
         docker run -d --name "$container" --network=host \
             --ulimit nofile=65536:65536 -v "$run":/etc/bgpd \
@@ -794,8 +837,28 @@ run_cell() {
         live="$run/gen.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
         pid_arg=0
         ;;
+    gobgp)
+        generator=bench/scale/reloadstall/gen-gobgp-scenario.py
+        image_ref=$prepared_image_ref image_id=$prepared_image_id
+        [ "$image_ref" = "$(competitor_image_ref gobgp)" ] && [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+        write_cell_provenance "$cell" "$generator" image "$image_ref" "$image_id" || return 1
+        recheck_cell_provenance "$cell" || return 1
+        python3 "$RSTALL/gen-gobgp-scenario.py" "$N_PEERS" "$run" "$PORT" || return 1
+        recheck_cell_provenance "$cell" || return 1
+        container="$NAME_PREFIX-gobgp"
+        docker rm -f "$container" >/dev/null 2>&1
+        # Host networking: keep the gRPC API on a container-private socket and
+        # the pprof/metrics listener off, so nothing but BGP listens.
+        docker run -d --name "$container" --network=host \
+            --ulimit nofile=65536:65536 -v "$run":/etc/gobgp \
+            "$image_id" gobgpd -f /etc/gobgp/gobgpd.conf \
+            --api-hosts unix:///run/gobgpd.sock --pprof-disable --metrics-path= >/dev/null || return 1
+        reload_cmd="docker exec $container sh /etc/gobgp/reload.sh"
+        live="$run/gobgpd.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
+        pid_arg=0
+        ;;
     *)
-        echo "unknown cell: $cell (want rustbgpd|bird|openbgpd)" >&2
+        echo "unknown cell: $cell (want rustbgpd|bird|openbgpd|gobgp)" >&2
         return 1
         ;;
     esac
@@ -822,7 +885,9 @@ run_cell() {
             return 1
         }
     fi
-    "$SAMPLER" "$daemon_pid" "$cdir/rss.csv" 5 "$cgroup" &
+    # The sampler's `sleep` outlives a kill by up to one interval. Without the
+    # lock descriptor it cannot block a runner started right after this one.
+    "$SAMPLER" "$daemon_pid" "$cdir/rss.csv" 5 "$cgroup" {RUSTBGPD_HOST_LOCK_FD}>&- &
     local sampler_pid=$!
     local probe_pids=()
     if [ "$cell" = rustbgpd ] && [ -n "$PROBE_PREFIXES" ]; then
@@ -838,12 +903,13 @@ run_cell() {
     [ -n "$reload_cmd" ] && hargs+=("$N_PEERS" "$reload_cmd")
     [ -z "$reload_cmd" ] && [ -n "$CHANGED_PEERS" ] && hargs+=("$CHANGED_PEERS")
     [ -n "$FLAPSTORM" ] && hargs+=(--flapstorm "$FLAPSTORM")
-    # OpenBGPD sends no EoR to the non-GR stubs; exact coverage still gates completion.
-    [ -n "$FLAPSTORM" ] && [ "$cell" = openbgpd ] && hargs+=(--rejoin-coverage-only)
+    # OpenBGPD and GoBGP send no EoR to the non-GR stubs; exact coverage still gates completion.
+    [ -n "$FLAPSTORM" ] && [[ $cell == openbgpd || $cell == gobgp ]] && hargs+=(--rejoin-coverage-only)
     [ -n "$FLAPSTORM" ] && [ -n "$FLAP_ROUNDS" ] && hargs+=(--flap-rounds "$FLAP_ROUNDS")
 
     # Harness in the background so the RSS guard can abort the cell.
     local settlement_env=() harness_guard=()
+    [ -z "$HARNESS_TIMEOUT_SECS" ] || harness_guard=(timeout -k 10 "${HARNESS_TIMEOUT_SECS}s")
     if [[ -v RELOADSTALL_IXP_WITNESS && $cell == openbgpd ]]; then
         settlement_env+=(RELOADSTALL_PROBE_COVERAGE_ONLY=1)
     fi
@@ -965,6 +1031,7 @@ for cell in "${CELLS[@]}"; do
         echo "fail rc=$? $(date -Is)" >"$status_file"
         echo "=== cell $cell FAIL (campaign continues) ==="
     fi
+    [ -z "$MATRIX_SMOKE" ] || continue
     echo "cool-down 300s"
     sleep 300
 done

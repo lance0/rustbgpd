@@ -664,6 +664,7 @@ jobs:
           bench/scale/rrtransport/run-receipt.sh --real-smoke "$rrtransport_receipt"
           bash bench/tests/test-rrtransport-receipt.sh
           bash bench/tests/test-scale-provenance.sh
+          bash bench/tests/test-matrix-rerun.sh
           cargo clippy --locked -p enhanced-route-refresh-receipt --all-targets -- -D warnings
           # The IRR manifest contract exercises the production rustbgpd
           # renderer, so make that prerequisite explicit on a clean runner.
@@ -689,6 +690,7 @@ jobs:
           bash -n bench/scale/provenance.sh
           bash -n bench/scale/cgroup-memory.sh
           bash -n bench/scale/matrix/run-matrix.sh
+          bash -n bench/scale/matrix/rerun.sh
           bash -n bench/scale/reloadstall/run-unsent-leg.sh
           bash -n bench/scale/irrreload/run-irr-reload.sh
           bash -n bench/scale/enhanced-route-refresh/run-receipt.sh
@@ -707,6 +709,8 @@ jobs:
             bench/scale/provenance.sh \
             bench/scale/cgroup-memory.sh \
             bench/scale/matrix/run-matrix.sh \
+            bench/scale/matrix/rerun.sh \
+            bench/tests/test-matrix-rerun.sh \
             bench/scale/reloadstall/run-unsent-leg.sh \
             bench/scale/irrreload/run-irr-reload.sh \
             bench/scale/route-server-1000/run-receipt.sh \
