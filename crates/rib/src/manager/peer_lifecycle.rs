@@ -1463,43 +1463,22 @@ impl RibManager {
         mut keys: std::collections::BTreeSet<ExemptKey>,
     ) {
         let readiness = self.replacement_readiness.clone();
-        let mut checkpoint = || {
+        let checkpoint = || {
             super::replacement_readiness_checkpoint_at(&readiness, "helper_stale_carry", false);
         };
-        let gid = self.grouped_member_of(peer);
+        // Every client with a session has its own record, a grouped one too. It
+        // names the exempt rows that this client was sent. The group's table
+        // also names those that a control community hides from it.
         let own_record = self.adj_ribs_out.get(&peer);
-        if own_record.is_none() {
-            // Without a per-client record, keep the group-wide fallback: a
-            // missed withdrawal is worse than an extra one, which heals at
-            // the release.
-            if let Some(group) = gid.and_then(|gid| {
-                self.hold_exempt_withdrawn
-                    .get(&super::HoldWithdrawOwner::Group(gid))
-            }) {
-                insert_bounded(&mut keys, group.iter().cloned(), &mut checkpoint);
-            }
-        }
-        // The client's own record names only the local exempt rows it was
-        // actually sent. The group's shared table and ledger also cover
-        // clients that joined after a withdrawal or had a control community
-        // hide the row.
-        let group_table = own_record
-            .is_none()
-            .then_some(gid)
-            .flatten()
-            .and_then(|gid| self.group_ribs.get(&gid))
-            .map(|group| &group.table);
-        for table in group_table.into_iter().chain(own_record) {
-            // Every provenance entry is visited, ordinary ones included.
-            let exempt = table
-                .local_export_sources()
-                .inspect(|_| checkpoint())
-                .filter(|(_, source)| source.deferral_exempt)
-                .map(|(key, _)| *key);
-            insert_bounded(&mut keys, exempt, &mut || {});
-        }
-        let rules = self.adj_ribs_out.get(&peer);
-        for route in rules
+        // Every provenance entry is visited, ordinary ones included.
+        let exempt = own_record
+            .into_iter()
+            .flat_map(crate::adj_rib_out::AdjRibOut::local_export_sources)
+            .inspect(|_| checkpoint())
+            .filter(|(_, source)| source.deferral_exempt)
+            .map(|(key, _)| *key);
+        insert_bounded(&mut keys, exempt, &mut || {});
+        for route in own_record
             .into_iter()
             .flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec)
         {
@@ -2718,8 +2697,6 @@ impl RibManager {
         if keeps_label {
             self.metrics.remove_peer_update_group(&peer_label);
         }
-        // After leaving the group, which hands the group's hold ledger to
-        // the peer's.
         self.retire_peer_hold_ledger(peer);
         // The extra-withdraw drop above mutates residue even for a peer
         // whose membership removal doesn't touch a group.

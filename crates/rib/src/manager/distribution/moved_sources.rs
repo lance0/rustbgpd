@@ -100,13 +100,6 @@ impl RibManager {
         }
     }
 
-    /// The most ledger rows that a move reads for one client.
-    pub(super) fn moved_ledger_rows(&self, source: usize, moved: &MovedSources) -> usize {
-        let ledger = HoldWithdrawOwner::Group(source);
-        let ledger = self.hold_exempt_withdrawn.get(&ledger);
-        moved.withdrawn.len() + ledger.map_or(0, std::collections::BTreeSet::len)
-    }
-
     /// The control communities that can have given `peer` an injected route
     /// instead of its group's. A client without injected routes has none.
     pub(super) fn displacing_controls(&self, peer: PeerId) -> Option<(u32, u32)> {
