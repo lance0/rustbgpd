@@ -493,6 +493,8 @@ struct World {
     clock: u64,
     sessions: u64,
     txn: u64,
+    /// Whether each change of `limits` was accepted.
+    limits_accepted: Vec<bool>,
     limits: BTreeMap<u8, [Option<u32>; 2]>,
     /// Rows of group tables that resyncs read.
     resync_rows: usize,
@@ -825,6 +827,7 @@ impl World {
             sessions: 0,
             txn: 0,
             limits: BTreeMap::new(),
+            limits_accepted: Vec::new(),
             resync_rows: 0,
             started: tokio::time::Instant::now(),
             expired: false,
@@ -1643,7 +1646,9 @@ impl World {
             reply,
         })
         .await;
-        let activate = self.answer(response).await.is_ok();
+        let prepared = self.answer(response).await;
+        self.log(|| format!("   refused: {:?}", prepared.as_ref().err()));
+        let activate = prepared.is_ok();
         for client in &mut self.clients {
             client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
         }
@@ -1654,7 +1659,9 @@ impl World {
             reply,
         })
         .await;
-        if self.answer(response).await.is_ok() && activate {
+        let accepted = self.answer(response).await.is_ok() && activate;
+        self.limits_accepted.push(accepted);
+        if accepted {
             self.seen.limits += 1;
             self.limits = limits;
         }

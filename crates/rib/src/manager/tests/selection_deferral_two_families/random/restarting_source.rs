@@ -3,7 +3,8 @@
 //!
 //! Each runs twice, with restarts taken in small pages and by a manager that
 //! never pages one and selects every kept route again. Both end like a new
-//! manager that is given only the final routes, and like each other.
+//! manager that is given only the final routes, and like each other if they
+//! accepted the same limits.
 
 use super::*;
 use std::cell::Cell;
@@ -181,6 +182,7 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
     let count = setting("HOLD_SEEDS", 60);
     FLAGS.set(true);
     let mut causes = BTreeMap::new();
+    let mut other_limits = 0;
     for seed in first..first + count {
         let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
         let mut ends = Vec::new();
@@ -203,14 +205,20 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
             }
             let clients = world.clients.iter();
             let tables: Vec<_> = clients.map(|client| (client.n, client.table())).collect();
-            ends.push((tables, world.stale.clone()));
+            ends.push((world.limits_accepted.clone(), tables, world.stale.clone()));
         }
-        assert!(ends[0] == ends[1], "seed {seed}: the two managers differ");
+        // A limit is refused while its client holds more routes, which depends
+        // on how far the release is. The random steps after it then differ.
+        if ends[0].0 == ends[1].0 {
+            assert!(ends[0] == ends[1], "seed {seed}: the two managers differ");
+        } else {
+            other_limits += 1;
+        }
     }
     let [held, released] = PAGES.get();
     eprintln!(
         "{count} seeds; turns with pages left [in a hold, in a release] {:?}; stale best routes \
-         compared {}; fallbacks {causes:?}",
+         compared {}; histories with other limits {other_limits}; fallbacks {causes:?}",
         [held, released],
         COMPARED.get()
     );
@@ -219,4 +227,5 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
         "{released}"
     );
     assert!(held > 0 && COMPARED.get() > 0);
+    assert!(other_limits <= 2 + count / 20, "{other_limits}");
 }
