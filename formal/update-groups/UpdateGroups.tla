@@ -108,6 +108,7 @@ Fresh(policy) == [
     replay |-> "off",       \* "first" table, or "repair" of a dirty client, in pages
     todo |-> {},            \* prefixes that the pages still have to visit
     first |-> {},           \* of these, not visited before
+    last |-> {},            \* of these, changes that End-of-RIB still waits for
     fresh |-> {},           \* of these, sent by a release and unchanged since
     waits |-> {},           \* held families that a move or a resync passed over
     old |-> FALSE,          \* a shared move did, so the record must stay
@@ -289,7 +290,7 @@ Freed(c, p, t0, t1, lose) ==
         m == [ann |-> IF has /\ (pages \/ old[p] = new[p]) THEN Blank ELSE Only(new, {p}),
               wd |-> IF has /\ ~pages /\ new[p] = No THEN {p} ELSE {}, eor |-> {}]
         on == IF pages THEN [k EXCEPT !.todo = @ \cup {p}, !.first = @ \cup {p}] ELSE k
-        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.first = {}, !.fresh = {}, !.waits = {}]
+        behind == [k EXCEPT !.dirty = TRUE, !.replay = "off", !.todo = {}, !.first = {}, !.last = {}, !.fresh = {}, !.waits = {}]
     IN IF k.dirty \/ p \in k.waits THEN [cl |-> k, net |-> n]
        ELSE IF k.proof.k = "lost" THEN [cl |-> behind, net |-> n]
        ELSE IF Empty(m) \/ (pages /\ ~Room(n)) THEN [cl |-> on, net |-> n]
@@ -319,10 +320,13 @@ Release(p) ==
                 !.cl = [c \in Clients |-> to[c].cl], !.net = [c \in Clients |-> to[c].net]])
     /\ Seen("Release")
 
-\* End-of-RIB of the family may go out now.
+\* End-of-RIB of the family may go out now. For a client whose pages have visited
+\* everything, it follows the change of the family that is queued now.
 MayEnd(p) ==
     /\ p \in s.late
-    /\ s' = IF s.move.on THEN [s EXCEPT !.late = @ \ {p}] ELSE Tidy([s EXCEPT !.late = @ \ {p}])
+    /\ LET S == [s EXCEPT !.late = @ \ {p}, !.cl = [c \in Clients |->
+                    IF @[c].first = {} THEN [@[c] EXCEPT !.last = @ \cup ({p} \cap s.cl[c].todo)] ELSE @[c]]]
+       IN s' = IF s.move.on THEN S ELSE Tidy(S)
     /\ Seen("MayEnd")
 
 \* After the release: what a move or a resync passed over. The record says what
@@ -400,7 +404,7 @@ Drain(c) ==
 
 \* Nothing is missing any more.
 Settle(k) == [k EXCEPT !.dirty = ~Rule("sent-is-settled"), !.proof = NoProof, !.base = NoBase, !.extras = {},
-                 !.eor = {}, !.replay = "off", !.todo = {}, !.first = {}, !.waits = {}, !.old = FALSE, !.ahead = {}]
+                 !.eor = {}, !.replay = "off", !.todo = {}, !.first = {}, !.last = {}, !.waits = {}, !.old = FALSE, !.ahead = {}]
 
 \* Everything that the client may lack, in one message. During a hold only the
 \* other family goes out, and the record stays. Without a record, or without room
@@ -475,10 +479,13 @@ Page(c, p) ==
         pass == row # No /\ p \notin Open(s) /\ Rule("pages-skip-held-rows")
         m == [ann |-> IF pass THEN Blank ELSE Only(Want(s, c), {p} \ k.fresh), eor |-> {},
               wd |-> IF row = No /\ p \in k.proof.keys THEN {p} ELSE {}]
+        \* The last first visit: End-of-RIB waits for the changes queued now.
+        ends == p \in k.first /\ k.first = {p}
     IN /\ k.on /\ k.replay # "off" /\ p \in k.todo /\ ~s.move.on
        /\ Empty(m) \/ Room(s.net[c])
        /\ s' = [s EXCEPT !.net[c] = Put(c, @, m, Blank, TRUE),
                     !.cl[c].todo = @ \ {p}, !.cl[c].first = @ \ {p}, !.cl[c].fresh = @ \ {p},
+                    !.cl[c].last = (IF ends THEN k.todo ELSE @) \ {p},
                     !.cl[c].proof = Sent(k, m)]
        /\ Seen(IF p \in k.fresh THEN "PageAfterRelease" ELSE "Page")
 
@@ -498,12 +505,15 @@ Finish(c) ==
        /\ Seen("Finish")
 
 \* End-of-RIB does not wait for changes that come after the first visit: the
-\* client may still have the older row of a prefix that is to be visited again.
+\* client may still have the older row of a prefix that changed again since. It
+\* waits for a change that was queued by then. The RIB waits for all of those;
+\* here each family waits for its own only, so End-of-RIB can come sooner.
 Complete(c) ==
     LET k == s.cl[c]
-        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup s.late)]
+        waits == IF Rule("marker-after-changes") THEN k.last ELSE {}
+        m == [ann |-> Blank, wd |-> {}, eor |-> k.eor \ (s.held \cup s.late \cup waits)]
         has == Held(s.net[c]).has
-        want == [p \in Prefixes |-> IF p \in k.todo \ k.first THEN has[p] ELSE Want(s, c)[p]]
+        want == [p \in Prefixes |-> IF p \in k.todo \ (k.first \cup k.last) THEN has[p] ELSE Want(s, c)[p]]
     IN /\ k.on /\ k.replay # "off" /\ ~s.move.on /\ k.todo # {} /\ m.eor # {}
        /\ k.first = {} \/ (~Rule("marker-after-pages") /\ k.first # Prefixes)
        /\ Room(s.net[c])
@@ -540,7 +550,7 @@ Move(c, policy, home, lose) ==
                     \cup (IF ~solo /\ behind /\ Rule("carry-withdrawals") THEN s.tomb[k.home] ELSE {})
                     \cup (IF actual THEN {} ELSE Keys(base))
         next == [k EXCEPT
-            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.first = {}, !.fresh = {},
+            !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.first = {}, !.last = {}, !.fresh = {},
             !.waits = {}, !.ahead = {}, !.extras = extras,
             !.proof = IF home = "solo" /\ ~late THEN NoProof ELSE proof,
             !.base = IF actual /\ home # "solo" THEN [on |-> TRUE, rows |-> base] ELSE NoBase,
@@ -566,7 +576,7 @@ Redirect(c, to) ==
        /\ k.dirty \/ k.replay # "off"
        /\ k.proof.k = "keys" /\ ~k.base.on
        /\ s' = Tidy([s EXCEPT !.cl[c] = [k EXCEPT !.policy = to, !.home = to, !.dirty = FALSE,
-                                        !.replay = "repair", !.todo = Prefixes, !.first = Prefixes, !.fresh = {}]])
+                                        !.replay = "repair", !.todo = Prefixes, !.first = Prefixes, !.last = {}, !.fresh = {}]])
        /\ Seen("Redirect")
 
 \* ---- Members of one group move together ----
@@ -759,7 +769,8 @@ NoOwnRoute == \A c \in Clients : "own" \notin s.net[c].wrong /\ \A p \in Prefixe
 \* The RIB withdraws only what the client was sent, if it has a record of that.
 WithdrawsWhatWasSent == \A c \in Clients : "unknown" \notin s.net[c].wrong
 \* One End-of-RIB for each session and family, and only after its whole table.
-\* Only a prefix that waits for another visit may be out of date then.
+\* Only a prefix that changed after its client's pages had visited all of them
+\* may be out of date then.
 OneEndOfRib == \A c \in Clients :
     /\ "early" \notin s.net[c].wrong
     /\ \A p \in Prefixes : LET sent == s.net[c].eors[p] IN

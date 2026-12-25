@@ -1863,7 +1863,7 @@ fn withdrawals_a_full_writer_missed_after_the_close_are_sent_when_it_reads() {
 }
 
 /// A page fills the last slot of a one-slot writer, so a route that changes
-/// every turn holds its End-of-RIB back while the change goes on. The
+/// every turn keeps its replay open while the change goes on. The
 /// session's writer of 4,096 slots cannot stay that full: each page waits
 /// until the previous one, and so all that was queued ahead of it, is taken.
 /// Here it has one free slot until the first page takes it, and its reader

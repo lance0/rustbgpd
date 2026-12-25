@@ -1142,7 +1142,7 @@ impl RibManager {
     }
 
     /// Send `peer` page after page, so that no input can add to its repairs
-    /// before End-of-RIB, or before the scan moves on. A turn is unfinished if
+    /// before its replay ends, or before the scan moves on. A turn is unfinished if
     /// it began with only repairs left, or if it left the scan where it was.
     /// The member then keeps its place and the next intake slot, and the
     /// number of its pages in these turns is limited. A full writer ends the
@@ -1561,9 +1561,10 @@ impl RibManager {
     /// in this turn: R1 rescans the Loc-RIB against the member's captured
     /// proof, which is what it was sent, and R2 sweeps that proof for keys
     /// that are gone. The reconcile owes no End-of-RIB of its own; a marker
-    /// the member already owes stays held until it completes. `Err` leaves
-    /// the one-turn resync to run, with the cause
-    /// [`Self::grouped_resync_ran`] counts once it is built.
+    /// the member already owes follows R1, R2 and the changes queued by then
+    /// ([`Self::settle_first_table`]). `Err` leaves the one-turn resync to
+    /// run, with the cause [`Self::grouped_resync_ran`] counts once it is
+    /// built.
     ///
     /// A member whose replay is already live (parked on a full writer, or
     /// its rewind held behind a source departure) keeps it: the replay takes
@@ -1592,7 +1593,7 @@ impl RibManager {
     }
 
     /// Take over a dirty writer or redirect a resync or partial join. The
-    /// join's End-of-RIB stays held until the new reconcile finishes.
+    /// join's End-of-RIB follows the table that the new reconcile sends.
     pub(super) fn move_blocked_policy_member(&mut self, peer: PeerId, destination: usize) -> bool {
         let replay = self.initial_member_replays.members.get(&peer);
         let live = replay.is_some();
@@ -1919,10 +1920,11 @@ impl RibManager {
     }
 
     /// Complete once nothing is left to send. A page that drains the last
-    /// repair completes in its own turn when the writer has room for the
+    /// repair completes in its own turn when the writer has room for a
     /// marker behind it: input that lands before the next turn would
     /// otherwise queue a repair again, so steady churn slower than the
-    /// drain could hold back End-of-RIB indefinitely.
+    /// drain could keep the replay open indefinitely. End-of-RIB can go out
+    /// earlier ([`Self::settle_first_table`]).
     fn complete_initial_member_replay(&mut self, peer: PeerId) -> bool {
         let job = &self.initial_member_replays.members[&peer];
         if job.changes.has_pending()
@@ -2720,6 +2722,12 @@ impl RibManager {
                 0,
             )
         }
+    }
+
+    /// Whether the scan that `peer` reads has offered it every key.
+    #[cfg(test)]
+    pub(super) fn replay_table_read(&self, peer: PeerId) -> bool {
+        self.is_initial_member_replay(peer) && self.replay_scan_view(peer).0
     }
 
     /// Queue a repair at `prefix` on the scan `peer` reads. `false` once

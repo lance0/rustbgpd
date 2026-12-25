@@ -1,10 +1,13 @@
 //! Clients that join while route changes never stop. Each gets its End-of-RIB
 //! after a limited number of turns, and holds the table of that moment.
+use std::rc::Rc;
+
 use super::*;
-use crate::loc_rib::TEST_PAGE_ROWS;
+use crate::loc_rib::{REGISTRATION_REPAIR_LIMIT, TEST_PAGE_ROWS};
 
 /// Input that is always there: messages of `per` routes that walk over the
-/// first `hot` prefixes of the table and change every route they meet.
+/// first `hot` prefixes of the table and change every route they meet. Each lap
+/// has a higher local preference than the one before.
 #[derive(Clone, Copy, Debug)]
 struct Feed {
     hot: usize,
@@ -31,7 +34,7 @@ impl Feed {
         let first = self.sent * self.per;
         self.sent += 1;
         let rows = (first..first + self.per).map(|i| {
-            let lap = u32::try_from(i / self.hot % 2).unwrap();
+            let lap = u32::try_from(i / self.hot).unwrap();
             let key = prefixes(u16::try_from(i % self.hot).unwrap())[0];
             route(key, OTHER, self.pref + lap)
         });
@@ -43,7 +46,7 @@ impl Feed {
         let sent = self.sent * self.per;
         (sent.saturating_sub(self.hot)..sent)
             .map(|i| {
-                let lap = u32::try_from(i / self.hot % 2).unwrap();
+                let lap = u32::try_from(i / self.hot).unwrap();
                 (
                     prefixes(u16::try_from(i % self.hot).unwrap())[0],
                     self.pref + lap,
@@ -73,6 +76,9 @@ struct Joiner {
     n: u8,
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     table: HashMap<Prefix, (PeerId, u32)>,
+    /// The routes, by local preference, that had gone out to the clients or
+    /// were queued for them when the RIB had read the table once for this one.
+    queued: Option<Rc<[(Prefix, u32)]>>,
     ended: bool,
     envelopes: usize,
 }
@@ -83,6 +89,7 @@ impl Joiner {
             n,
             rx,
             table: HashMap::new(),
+            queued: None,
             ended: false,
             envelopes: 0,
         }
@@ -110,19 +117,37 @@ impl Joiner {
         }
     }
 
-    /// The table is the one that all the input so far gives this client.
-    fn check(&self, manager: &RibManager) {
+    /// The table that all the input so far gives this client.
+    fn rows<'a>(&self, manager: &'a RibManager) -> Box<dyn Iterator<Item = &'a Route> + 'a> {
         let group = manager.grouped_member_of(receiver(self.n)).unwrap();
-        let rows: Vec<&Route> = if manager.group_ribs[&group].per_client_best {
+        if manager.group_ribs[&group].per_client_best {
             // The best path is kept from every client of these tests.
-            manager.ribs[&peer_v4(OTHER)].iter().collect()
+            Box::new(manager.ribs[&peer_v4(OTHER)].iter())
         } else {
-            manager.loc_rib.iter().collect()
-        };
-        let live = rows
-            .into_iter()
+            Box::new(manager.loc_rib.iter())
+        }
+    }
+
+    /// The client has exactly that table.
+    fn check(&self, manager: &RibManager) {
+        let live = self
+            .rows(manager)
             .map(|row| (row.prefix, (row.peer, row.local_pref())));
         assert!(self.table == live.collect(), "client {}", self.n);
+    }
+
+    /// At End-of-RIB the client has each of the `queued` routes, or a later one.
+    fn check_queued(&self) {
+        let queued = self.queued.as_ref().expect("the RIB read the table");
+        let old = queued
+            .iter()
+            .filter(|(prefix, pref)| self.table[prefix].1 < *pref)
+            .count();
+        assert_eq!(
+            old, 0,
+            "client {}: End-of-RIB before queued changes",
+            self.n
+        );
     }
 }
 
@@ -151,9 +176,26 @@ impl Joined {
     /// eight pages, and none sends more than eight envelopes and the marker.
     fn passes(&mut self, limit: usize, mut pass: impl FnMut(&mut RibManager)) -> usize {
         let manager = &mut self.published.manager;
+        let mut queued: Rc<[_]> = Rc::default();
         for passes in 0..limit {
             if self.clients.iter().all(|client| client.ended) {
                 return passes;
+            }
+            // An open batch is not queued for the clients yet. The scan can end
+            // now only if its first reader lacks no more than a turn sends and
+            // the repair log holds.
+            let missing = 8 * (TEST_PAGE_ROWS.get() + 32) + REGISTRATION_REPAIR_LIMIT;
+            let near = manager.loc_rib.len().saturating_sub(missing);
+            if manager.pending_route_batches.is_empty()
+                && self.clients.iter().any(|client| client.queued.is_none())
+                && let Some(client) = self
+                    .clients
+                    .iter()
+                    .filter(|client| manager.grouped_member_of(receiver(client.n)).is_some())
+                    .find(|client| client.table.len() >= near)
+            {
+                let rows = client.rows(manager);
+                queued = rows.map(|row| (row.prefix, row.local_pref())).collect();
             }
             let units = work("initial_member_replay_units");
             pass(manager);
@@ -165,11 +207,18 @@ impl Joined {
             for client in &mut self.clients {
                 let (before, ended) = (client.envelopes, client.ended);
                 client.read();
+                if !manager.replay_table_read(receiver(client.n)) {
+                    // Not yet, or the client starts over.
+                    client.queued = None;
+                } else if client.queued.is_none() {
+                    client.queued = Some(Rc::clone(&queued));
+                }
                 if client.ended != ended {
                     if manager.is_initial_member_replay(receiver(client.n)) {
                         // Later changes are still on their way.
                         let rows = manager.loc_rib.len();
                         assert_eq!(client.table.len(), rows, "client {}", client.n);
+                        client.check_queued();
                     } else {
                         client.check(manager);
                     }

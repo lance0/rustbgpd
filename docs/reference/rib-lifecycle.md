@@ -1184,11 +1184,12 @@ against what it holds.
   retained advertised table has at least 10,000 routes. The tick enrolls the
   member. The reconcile rescans the table in pages against the keys the member
   was sent, then sweeps those keys in pages to withdraw what the table no
-  longer holds. A resync owes no End-of-RIB of its own; a marker
-  the member already owed is held until the reconcile completes. The
-  member's Adj-RIB-Out listing is refused, and it counts in
-  `bgp_rib_outbound_dirty_peers`, until then. A full writer parks the
-  reconcile at its cursor without a new dirty mark, and another dirty mark
+  longer holds. A resync owes no End-of-RIB of its own. If the member
+  already owed one, it follows the rescan, the sweep and the changes that
+  were queued by then, as for an initial table. The reconcile itself ends
+  when no change is left. Until then the member's Adj-RIB-Out listing is
+  refused, and it counts in `bgp_rib_outbound_dirty_peers`. A full writer
+  parks the reconcile at its cursor without a new dirty mark, and another dirty mark
   restarts the rescan, as a dirty mark the tick finds on it does; more than
   8 rewinds take one resync counted `lag`. Tests:
   [`grouped_resync.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync.rs).

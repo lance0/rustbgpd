@@ -109,6 +109,7 @@ start reject moving-tables HoldsItsView '"freeze-pair"' "$together"
 start reject comparison-of-another HoldsItsView '"own-comparison"' "$together"
 start reject own-route-back NoOwnRoute '"skip-source"' "$together"
 start reject early-marker OneEndOfRib '"marker-after-pages"' "$sessions"
+start reject marker-before-changes OneEndOfRib '"marker-after-changes"' "$sessions"
 start reject no-record-no-resync NothingStuck '"resync-without-record"' "$sessions"
 start reject resync-forever WorkEnds '"sent-is-settled"' "$sessions"
 
