@@ -2456,7 +2456,7 @@ async fn l3_row_lookup_agrees_with_the_read() {
             vrf_id,
             l3vxlan_ifindex: ifindex,
             router_mac: mac,
-            next_hop: hop,
+            dst: hop.into(),
         };
         let add_route = DataplaneOp::AddRemoteIpRoute {
             vrf_id,

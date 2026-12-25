@@ -60,7 +60,8 @@ Reconcile(s,why) ==
     ELSE [Retry(s,why) EXCEPT !.phase = "rewind"]
 Overflow(j,s) ==
     CASE j = "replay" -> Reconcile(s,"scan_repair_limit")
-      [] j \in Founders /\ s.tries < (IF j = "first" THEN 3 ELSE 1) -> Retry(s,"scan_repair_limit")
+      [] j \in Founders \cup {"reload"} /\ s.tries < (IF j = "pcb" THEN 1 ELSE 3) ->
+            Retry(s,"scan_repair_limit")
       [] OTHER -> Whole(s,"scan_repair_limit")
 
 \* take_scan_page alternates discovery and repairs until strictly past half.

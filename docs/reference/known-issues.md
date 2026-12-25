@@ -11,6 +11,20 @@ resolved.
 
 ## Open issues
 
+- **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
+  This affects a rustbgpd VTEP that receives such prefixes, for example from a
+  sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
+  shown as installed and no drop counter rises. Its packets go out with the
+  L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
+  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
+  route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
+  that A-D route, so receivers refuse their prefixes and count them as
+  `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
+  `overlay_index_mode = "interface_less"` on the sender. `"gateway_ip"` works
+  too if the receiver is newer than v0.90.0. Such a receiver refuses an ESI
+  prefix (`router_mac_conflict`) when its VTEP also has ordinary prefixes with
+  another Router MAC.
+
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -458,6 +472,24 @@ resolved.
   `{cause="peer_limit"}` rose during the restart, compare a client's table with
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
+
+- **An EVPN Type 5 route with a Gateway Address could break ordinary Type 5
+  routes from the same VTEP (fixed after v0.90.0).** In v0.90.0, v0.89.1 and
+  older versions this affects a VTEP that receives both kinds for one IP-VRF
+  from one VTEP. A sender with `overlay_index_mode = "gateway_ip"` sends both:
+  the Gateway Address for routes with a next hop, and ordinary routes for its
+  connected subnets. The MAC of the gateway host could replace the Router MAC
+  of that VTEP, and the ordinary prefixes then lost their traffic. The prefix
+  with the Gateway Address lost its traffic too, because it went out with the
+  L3VNI and not with the VNI of the gateway's Type 2 route. On these versions,
+  advertise all prefixes without a Gateway Address
+  (`overlay_index_mode = "interface_less"`, the default). An upgrade replaces
+  the kernel entries of all prefixes that it installs. Newer versions refuse a
+  prefix with a Gateway Address or an ESI that needs an entry of an ordinary
+  prefix with another value (`router_mac_conflict` in
+  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix
+  is removed about 8 minutes after the start, with other unused kernel entries,
+  or later if other IP-VRF kernel writes keep failing.
 
 - **A stop could withdraw routes from neighbors that keep them through a
   restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects

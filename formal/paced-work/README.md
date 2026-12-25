@@ -91,7 +91,8 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that many normal turns before borrowing again after exhaustion.
 * **Reload:** the same four-page suffix with one input page per poll at most.
   Closing discovery seals intake (empty residual frontier here); 64 behind
-  turns cause counted retirement and fallback. Both paths finish. The build
+  turns cause counted retirement and fallback. An overflow starts the scan
+  over with no behind turns, at most three times. All paths finish. The build
   pages also compare the new table with the old one, which the model leaves
   out: the old table is read once, and behind the sealed intake nothing adds
   to its change log.
@@ -169,7 +170,7 @@ and bounds when the corresponding owner changes.
 | `limit`, `unblock` | `outbound_prefix_limits.rs`: `install_outbound_limit` |
 | `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `repair_turn`, `take_scan_page`; `take_ordered_replay_page` for a shared first table or a private reconcile, which reads the group's table in prefix order before any required buckets |
 | `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `coalesce_rewind`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
-| `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
+| `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `restart_reload_overflow`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
 | `Owed`, `CatchUpTurn`, `Borrows`, `Clients` | `initial_member_replay.rs`: `catch_up_owed`, `catch_up_initial_member`, `catch_up_unfinished`, `service_initial_member_replay` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
 | `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
