@@ -294,6 +294,11 @@ fn a_client_behind_asks(
     if limited {
         lab.limit(Some(LIMIT));
     }
+    if spare != usize::MAX {
+        // On the shared list, the client would need no more room. This leaves
+        // it with keys of its own.
+        lab.m.pending_group_admitted.fail_next_allocation_for_test();
+    }
     lab.m.handle_update(end_of_rib(WAITERS[0], released));
     lab.settle();
     if moves != Moves::BeforeRelease {

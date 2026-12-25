@@ -645,10 +645,10 @@ impl<'a> AdmittedKeyView<'a> {
         }
     }
 
-    /// Up to `visits` positions of an initial replay's proof after `after`,
+    /// Up to `visits` steps through an initial replay's proof after `after`,
     /// in key order: the admitted keys among them, the last key
-    /// visited (`None` once the sweep reached the end) and the positions
-    /// visited. Its universe and sparse overlay are sorted and disjoint.
+    /// visited (`None` once the sweep reached the end) and the steps
+    /// taken. Its universe and sparse overlay are sorted and disjoint.
     pub(in crate::manager) fn sweep_unicast(
         self,
         after: Option<Key>,
@@ -661,6 +661,18 @@ impl<'a> AdmittedKeyView<'a> {
         let mut admitted = Vec::new();
         let mut last = None;
         for visited in 0..visits {
+            // 64 keys that the peer lacks are one visit.
+            if let Some((position, _)) = self.universe.nth(base)
+                && position % 64 == 0
+                && self.words.get(position / 64).is_none_or(|word| *word == 0)
+                && let Some((end, key)) = self.universe.nth(base + 63)
+                && end == position + 63
+                && self.sparse.get(sparse).is_none_or(|next| key < *next)
+            {
+                base += 64;
+                last = Some(key);
+                continue;
+            }
             let (key, admit) = match (self.universe.nth(base), self.sparse.get(sparse)) {
                 (None, None) => return (admitted, None, visited),
                 (Some((position, key)), next) if next.is_none_or(|next| key < *next) => {
@@ -2710,7 +2722,8 @@ impl AdmittedRecovery {
     /// a new list with room for `table_rows` keys if that one is gone. The
     /// list is charged once and goes with the last record that uses it.
     /// For a release, which names its `family`, a record can also take the
-    /// list beside the one of the other family. `None` when it takes none.
+    /// list beside the one of the other family, or beside up to a page of
+    /// keys that it notes itself. `None` when it takes none.
     pub(in crate::manager) fn join_key_list(
         &mut self,
         peer: PeerId,
@@ -2726,12 +2739,22 @@ impl AdmittedRecovery {
         if record.state != State::Complete(None) {
             return Ok(None);
         }
-        if record.snapshot.is_some() {
+        let own = record
+            .snapshot
+            .and_then(|handle| self.snapshot_index(handle));
+        if own.is_some_and(|own| self.snapshots[own].keyed) {
             return family.map_or(Ok(None), |family| {
                 self.link_key_list(index, family, table_rows, shared, checkpoint)
             });
         }
-        if record.entries() != 0 {
+        // A list takes no key that a record on it noted itself, but one that
+        // comes later can have such a key already.
+        let filled = shared
+            .and_then(|handle| self.snapshot_index(handle))
+            .is_some_and(|list| !self.snapshots[list].keys.is_empty());
+        if (record.entries() != 0 || own.is_some())
+            && (family.is_none() || filled || !self.note_own_keys(index, checkpoint)?)
+        {
             return Ok(None);
         }
         let rows = shared
@@ -2747,6 +2770,45 @@ impl AdmittedRecovery {
             true,
             checkpoint,
         )
+    }
+
+    /// Let a record of at most a page of keys note them itself, not as bits of
+    /// a pool. False if it has more. A refusal leaves the record as it was.
+    fn note_own_keys(
+        &mut self,
+        index: usize,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<bool, Failure> {
+        let record = &self.records[index];
+        let entries = record.entries();
+        if entries > crate::loc_rib::REGISTRATION_PAGE_SIZE {
+            return Ok(false);
+        }
+        let Some(handle) = record.snapshot else {
+            return Ok(true);
+        };
+        self.grow_keys(index, entries, checkpoint)?;
+        let record = &mut self.records[index];
+        let universe = Self::universe(&self.snapshots, Some(handle), record.words.len());
+        for (at, word) in record.words.iter().enumerate() {
+            checkpoint(false);
+            let mut left = *word;
+            while left != 0 {
+                let position = at * 64 + left.trailing_zeros() as usize;
+                let key = universe.at(position).expect("a set bit has a key");
+                record.keys.0.push(key);
+                left &= left - 1;
+            }
+        }
+        record.keys.0.sort_unstable();
+        debug_assert_eq!(record.keys.0.len(), entries);
+        record.masked = 0;
+        record.snapshot = None;
+        self.release_mask(index, checkpoint);
+        let pool = self.snapshot_index(handle).expect("referenced snapshot");
+        self.snapshots[pool].references -= 1;
+        self.release_snapshot(handle, checkpoint);
+        Ok(true)
     }
 
     /// Link the `shared` list of `family`, or a new one with room for `rows`
@@ -5199,6 +5261,111 @@ mod tests {
             }
         }
         assert!(failed >= 3, "{failed}");
+    }
+
+    /// A record of up to a page of keys, in a pool of its group and beside it,
+    /// takes a new list and notes these keys itself. An allocation that fails
+    /// loses no key. One key more, or a list that has keys already: no list.
+    #[test]
+    fn a_record_of_a_page_of_keys_takes_a_new_list() {
+        let page_keys = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        let most = u32::try_from(page_keys).unwrap() - 600;
+        let key = |n| family_key(Afi::Ipv4, n);
+        let join = |ledger: &mut AdmittedRecovery, afi, list| {
+            ledger.join_key_list(peer(1), afi, 3_000, list, &mut |_| {})
+        };
+        // The pool has twice the keys that the record has of it.
+        let recorded = |own: u32| {
+            let mut ledger = AdmittedRecovery::new();
+            ledger.insert_empty(peer(1)).unwrap();
+            let index = ledger.index(peer(1)).unwrap();
+            let pool = (0..1_200).map(|n| (EMPTY_SLOT, key(2 * n)));
+            ledger
+                .attach_snapshot_with_checkpoint(
+                    index,
+                    None,
+                    1_200,
+                    pool,
+                    (1_200, 0),
+                    None,
+                    false,
+                    &mut |_| {},
+                )
+                .unwrap()
+                .unwrap();
+            let keys = (0..600)
+                .map(|n| key(4 * n))
+                .chain((0..own).map(|n| key(2 * n + 1)));
+            ledger
+                .apply_admitted(peer(1), keys.clone(), std::iter::empty())
+                .unwrap();
+            assert_eq!(ledger.get(&peer(1)).unwrap().shape(), [600, own as usize]);
+            (ledger, keys.collect::<Vec<_>>())
+        };
+        let check = |ledger: &AdmittedRecovery, keys: &[Key]| {
+            ledger.check_accounting();
+            let proof = ledger.get(&peer(1)).unwrap();
+            assert_eq!(proof.len(), keys.len());
+            assert!(keys.iter().all(|&key| proof.contains(&key.into())));
+        };
+        let mut failed = 0;
+        for countdown in 0..8 {
+            let (mut ledger, keys) = recorded(most);
+            ledger.allocation_countdown = Some(countdown);
+            let joined = join(&mut ledger, Some(Afi::Ipv4), None);
+            ledger.allocation_countdown = None;
+            check(&ledger, &keys);
+            let Ok(list) = joined else {
+                failed += 1;
+                assert_eq!(ledger.replay_universes(), 0);
+                continue;
+            };
+            // The list takes no key that the record notes itself.
+            let page = (0..3_000).map(key);
+            assert!(ledger.extend_initial_replay_universe(list.unwrap(), page.clone()));
+            ledger
+                .apply_admitted(peer(1), page.clone(), std::iter::empty())
+                .unwrap();
+            check(&ledger, &page.collect::<Vec<_>>());
+            let shape = ledger.get(&peer(1)).unwrap().shape();
+            assert_eq!(shape, [3_000 - page_keys, page_keys]);
+            assert_eq!(ledger.keys_noted_twice(), 0);
+            // Another record of a few keys comes too late for this list.
+            ledger.insert_empty(peer(2)).unwrap();
+            ledger
+                .apply_admitted(peer(2), [key(9)].into_iter(), std::iter::empty())
+                .unwrap();
+            let late = ledger.join_key_list(peer(2), Some(Afi::Ipv4), 3_000, list, &mut |_| {});
+            assert_eq!(late, Ok(None));
+        }
+        assert!((3..8).contains(&failed), "{failed}");
+        // Once all its keys are withdrawn, it leaves the pool as well.
+        let (mut ledger, mut keys) = recorded(1);
+        keys.sort_unstable();
+        ledger
+            .apply_admitted(peer(1), std::iter::empty(), keys.into_iter())
+            .unwrap();
+        let list = join(&mut ledger, Some(Afi::Ipv4), None).unwrap();
+        assert_eq!((ledger.replay_universes(), ledger.snapshots.len()), (1, 1));
+        // A sweep takes one step for 64 keys of the list that it lacks.
+        assert!(ledger.extend_initial_replay_universe(list.unwrap(), (0..3_000).map(key)));
+        ledger
+            .apply_admitted(peer(1), [key(2_500)].into_iter(), std::iter::empty())
+            .unwrap();
+        let sweep = |after| {
+            let proof = ledger.get(&peer(1)).unwrap();
+            proof.sweep_unicast(after, 3_000 / 64 + 128)
+        };
+        let (keys, next, _) = sweep(None);
+        assert_eq!((keys, next), (vec![key(2_500)], None));
+        assert_eq!(sweep(Some(key(2_500))).0, []);
+        ledger.check_accounting();
+        for (own, family) in [(most + 1, Some(Afi::Ipv4)), (1, None)] {
+            let (mut ledger, keys) = recorded(own);
+            assert_eq!(join(&mut ledger, family, None), Ok(None));
+            check(&ledger, &keys);
+            assert_eq!(ledger.get(&peer(1)).unwrap().shape(), [600, own as usize]);
+        }
     }
 
     #[test]
