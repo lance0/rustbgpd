@@ -120,63 +120,63 @@ fn every_node_type_renders_its_golden_form() {
             "route.next-hop == 10.0.0.1",
         ),
         (
-            MatchExpr::NeighborIn(Box::new(
+            MatchExpr::NeighborIn(
                 NeighborSetMatch {
                     addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.address == 10.0.0.2",
         ),
         (
-            MatchExpr::NeighborIn(Box::new(
+            MatchExpr::NeighborIn(
                 NeighborSetMatch {
                     remote_asns: vec![65001],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.asn == 65001",
         ),
         (
-            MatchExpr::NeighborIn(Box::new(
+            MatchExpr::NeighborIn(
                 NeighborSetMatch {
                     peer_groups: vec!["edge".to_string()],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.group == \"edge\"",
         ),
         (
-            MatchExpr::NeighborNe(Box::new(
+            MatchExpr::NeighborNe(
                 NeighborSetMatch {
                     addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.address != 10.0.0.2",
         ),
         (
-            MatchExpr::NeighborNe(Box::new(
+            MatchExpr::NeighborNe(
                 NeighborSetMatch {
                     remote_asns: vec![65001],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.asn != 65001",
         ),
         (
-            MatchExpr::NeighborNe(Box::new(
+            MatchExpr::NeighborNe(
                 NeighborSetMatch {
                     peer_groups: vec!["edge".to_string()],
                     ..NeighborSetMatch::default()
                 }
                 .into(),
-            )),
+            ),
             "peer.group != \"edge\"",
         ),
         (
@@ -205,8 +205,8 @@ fn every_node_type_renders_its_golden_form() {
         (MatchExpr::And(vec![]), "true"),
         (MatchExpr::Or(vec![]), "false"),
         // An empty neighbor set never matches.
-        (MatchExpr::NeighborIn(Box::default()), "false"),
-        (MatchExpr::NeighborNe(Box::default()), "false"),
+        (MatchExpr::NeighborIn(Arc::default()), "false"),
+        (MatchExpr::NeighborNe(Arc::default()), "false"),
     ];
     for (expr, expected) in cases {
         assert_eq!(render_expr(&expr, &tables), expected, "node {expr:?}");
@@ -318,14 +318,14 @@ fn compound_precedence_parenthesizes_or_under_and_and_multi_member_sets() {
     );
     // A multi-member neighbor set is an internal `||`: parenthesized
     // when embedded in an And.
-    let multi = MatchExpr::NeighborIn(Box::new(
+    let multi = MatchExpr::NeighborIn(
         NeighborSetMatch {
             addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
             remote_asns: vec![65001],
             ..NeighborSetMatch::default()
         }
         .into(),
-    ));
+    );
     assert_eq!(
         render_expr(&multi, &tables),
         "peer.address == 10.0.0.2 || peer.asn == 65001"

@@ -11,13 +11,13 @@
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt;
-use std::hash::Hash;
+use std::hash::{BuildHasher, Hash};
 use std::net::IpAddr;
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 
 use rustbgpd_wire::{ExtendedCommunity, Ipv4Prefix, Ipv6Prefix, LargeCommunity, Prefix};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 
 use crate::engine::{AsPathRegex, CommunityMatch, NeighborSetMatch, RouteContext};
 
@@ -1217,7 +1217,48 @@ where
     index.contains(value)
 }
 
+/// The compiled neighbor sets in use, by the hash of their lists.
+static SHARED_NEIGHBOR_SETS: LazyLock<Mutex<FxHashMap<u64, Weak<NeighborSet>>>> =
+    LazyLock::new(Mutex::default);
+
 impl NeighborSet {
+    fn new(lists: NeighborSetMatch) -> Self {
+        let longest = lists
+            .addresses
+            .len()
+            .max(lists.remote_asns.len())
+            .max(lists.peer_groups.len());
+        let index = (longest > NEIGHBOR_LIST_MAX).then(|| {
+            Box::new(NeighborIndex {
+                addresses: lists.addresses.iter().copied().collect(),
+                remote_asns: lists.remote_asns.iter().copied().collect(),
+                peer_groups: lists.peer_groups.iter().cloned().collect(),
+            })
+        });
+        Self { lists, index }
+    }
+
+    /// The compiled set for `lists`, one for all policies that use equal lists.
+    /// Each neighbor and direction resolves its own policy chain, so without
+    /// this every one of them would hold a copy. Sharing goes by content: a set
+    /// edited by a reload is a new one, and the old one ends with its last user.
+    #[must_use]
+    pub fn shared(lists: NeighborSetMatch) -> Arc<Self> {
+        let hash = FxBuildHasher.hash_one(&lists);
+        let mut sets = SHARED_NEIGHBOR_SETS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(set) = sets.get(&hash).and_then(Weak::upgrade)
+            && set.lists == lists
+        {
+            return set;
+        }
+        sets.retain(|_, set| set.strong_count() > 0);
+        let set = Arc::new(Self::new(lists));
+        sets.insert(hash, Arc::downgrade(&set));
+        set
+    }
+
     #[inline]
     fn has_address(&self, address: IpAddr) -> bool {
         if let Some(index) = &self.index {
@@ -1283,21 +1324,10 @@ impl NeighborSet {
     }
 }
 
-impl From<NeighborSetMatch> for NeighborSet {
+/// A set of its own, not shared; see [`NeighborSet::shared`].
+impl From<NeighborSetMatch> for Arc<NeighborSet> {
     fn from(lists: NeighborSetMatch) -> Self {
-        let longest = lists
-            .addresses
-            .len()
-            .max(lists.remote_asns.len())
-            .max(lists.peer_groups.len());
-        let index = (longest > NEIGHBOR_LIST_MAX).then(|| {
-            Box::new(NeighborIndex {
-                addresses: lists.addresses.iter().copied().collect(),
-                remote_asns: lists.remote_asns.iter().copied().collect(),
-                peer_groups: lists.peer_groups.iter().cloned().collect(),
-            })
-        });
-        Self { lists, index }
+        Arc::new(NeighborSet::new(lists))
     }
 }
 

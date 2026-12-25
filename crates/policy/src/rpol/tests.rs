@@ -3213,13 +3213,13 @@ fn peer_address_ne_absent_does_not_match() {
     let chain = reject_if("peer.address != 192.0.2.1");
     assert_eq!(
         chain.policies[0].terms[0].guard,
-        MatchExpr::NeighborNe(Box::new(
+        MatchExpr::NeighborNe(
             crate::engine::NeighborSetMatch {
                 addresses: vec!["192.0.2.1".parse().unwrap()],
                 ..Default::default()
             }
             .into()
-        ))
+        )
     );
     let base = absent_ctx();
     // Present and differing → matches → reject.
@@ -3249,13 +3249,13 @@ fn peer_asn_ne_absent_does_not_match() {
     let chain = reject_if("peer.asn != 65010");
     assert_eq!(
         chain.policies[0].terms[0].guard,
-        MatchExpr::NeighborNe(Box::new(
+        MatchExpr::NeighborNe(
             crate::engine::NeighborSetMatch {
                 remote_asns: vec![65010],
                 ..Default::default()
             }
             .into()
-        ))
+        )
     );
     let base = absent_ctx();
     // Present and differing → matches → reject.
@@ -3286,13 +3286,13 @@ fn peer_group_ne_absent_does_not_match() {
     let chain = reject_if(r#"peer.group != "leaf""#);
     assert_eq!(
         chain.policies[0].terms[0].guard,
-        MatchExpr::NeighborNe(Box::new(
+        MatchExpr::NeighborNe(
             crate::engine::NeighborSetMatch {
                 peer_groups: vec!["leaf".to_string()],
                 ..Default::default()
             }
             .into()
-        ))
+        )
     );
     let base = absent_ctx();
     // Present and differing → matches → reject.

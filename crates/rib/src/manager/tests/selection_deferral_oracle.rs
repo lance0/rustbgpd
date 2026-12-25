@@ -1659,11 +1659,14 @@ impl Harness {
         let template = chain.policies[0].policy.entries[0].clone();
         let mut private = template.clone();
         private.prefix = None;
-        private.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![u32::MAX],
-            peer_groups: vec![],
-        });
+        private.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![u32::MAX],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         let mut entries = vec![private];
         for &(index, local_pref) in &self.tags {
             let mut tag = template.clone();

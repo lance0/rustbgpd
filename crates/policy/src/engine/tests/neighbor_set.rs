@@ -63,7 +63,7 @@ fn peer(
 
 fn guarded(set: NeighborSetMatch) -> PolicyChain {
     let mut statement = stmt(None, PolicyAction::Deny, vec![]);
-    statement.match_neighbor_set = Some(set);
+    statement.match_neighbor_set = Some(set.into());
     PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -92,8 +92,8 @@ fn answers_equal_a_walk_over_the_lists() {
             remote_asns: members(60),
             peer_groups: members(60).iter().map(|n| format!("g{n}")).collect(),
         };
-        let compiled = NeighborSet::from(set.clone());
-        assert_eq!(*compiled, set);
+        let compiled = Arc::<NeighborSet>::from(set.clone());
+        assert_eq!(**compiled, set);
         assert_eq!(format!("{compiled:?}"), format!("{set:?}"));
         let chain = guarded(set.clone());
         for _ in 0..20 {
@@ -154,8 +154,8 @@ fn work_for_a_route_does_not_grow_with_the_set() {
     assert_eq!(steps(1_000), 10 * 3, "one probe for each kind");
 }
 
-/// The bytes that a warm checkpoint stores, and the text that explain shows,
-/// keep the configured order and duplicates and know nothing of the index.
+/// The bytes that a warm checkpoint stores, the text of a statement and the text
+/// that explain shows keep the configured order and duplicates and know nothing of the index.
 #[test]
 fn a_long_set_keeps_its_identity_and_rendering() {
     let asns = vec![65_009, 65_001, 65_005, 65_001, 1, 2, 3, 4, 5, 6];
@@ -166,11 +166,20 @@ fn a_long_set_keeps_its_identity_and_rendering() {
     };
     let chain = guarded(set.clone());
     let identity = String::from_utf8(chain.warm_checkpoint_identity_v1().unwrap()).unwrap();
-    let stored = "NeighborIn(NeighborSetMatch { \
+    let stored = "NeighborSetMatch { \
                   addresses: [10.0.0.0, ::ffff:10.0.0.0], \
                   remote_asns: [65009, 65001, 65005, 65001, 1, 2, 3, 4, 5, 6], \
-                  peer_groups: [\"edge\"] })";
-    assert!(identity.contains(stored), "{identity}");
+                  peer_groups: [\"edge\"] }";
+    assert!(
+        identity.contains(&format!("NeighborIn({stored})")),
+        "{identity}"
+    );
+    // The text of the statement is part of the update-group fingerprint.
+    let statement = format!("{:?}", chain.policies[0].entries[0]);
+    assert!(
+        statement.contains(&format!("match_neighbor_set: Some({stored})")),
+        "{statement}"
+    );
 
     let mut reordered = set.clone();
     reordered.remote_asns.swap(0, 1);

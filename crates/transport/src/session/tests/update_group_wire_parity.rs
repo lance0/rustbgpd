@@ -54,7 +54,7 @@ fn statement(
         action,
         match_community: vec![],
         match_as_path: None,
-        match_neighbor_set,
+        match_neighbor_set: match_neighbor_set.map(Into::into),
         match_route_type: None,
         match_evpn_route_type: None,
         match_rpki_validation: None,

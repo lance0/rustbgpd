@@ -356,6 +356,60 @@ import_policy_chain = ["member{}-import"]"#,
     (Fixture { _dir: dir, config }, fixture_bytes)
 }
 
+const NEIGHBOR_SET_ENTRIES: usize = 1_000;
+
+/// `peers` neighbors whose import and export policy both name one large set.
+fn neighbor_set_fixture(peers: usize) -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let members: Vec<_> = (0..NEIGHBOR_SET_ENTRIES)
+        .map(|index| format!("\"10.0.{}.{}\"", index / 250, index % 250 + 1))
+        .collect();
+    let mut config = format!(
+        r#"
+[global]
+asn = 65000
+router_id = "192.0.2.254"
+listen_port = 1179
+
+[global.telemetry]
+log_format = "json"
+
+{}
+
+[policy.neighbor_sets.clients]
+addresses = [{}]
+
+[policy.definitions.clients-only]
+default_action = "deny"
+[[policy.definitions.clients-only.statements]]
+action = "permit"
+match_neighbor_set = "clients"
+"#,
+        tier_security(),
+        members.join(", ")
+    );
+    for peer in 0..peers {
+        writeln!(
+            config,
+            r#"
+[[neighbors]]
+address = "10.0.{}.{}"
+remote_asn = {}
+import_policy_chain = ["clients-only"]
+export_policy_chain = ["clients-only"]"#,
+            peer / 250,
+            peer % 250 + 1,
+            64_512 + peer
+        )
+        .unwrap();
+    }
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, config).expect("config");
+    let config =
+        Config::load_with_diagnostics(path.to_str().unwrap()).expect("neighbor set fixture loads");
+    Fixture { _dir: dir, config }
+}
+
 fn named_prefix_set<'a>(neighbor: &'a ResolvedNeighbor, name: &str) -> &'a Arc<PrefixSet> {
     let chain = neighbor.import_policy.as_ref().expect("import chain");
     let compiled = chain.policies[0].rpol.as_ref().expect("rpol member");
@@ -383,6 +437,29 @@ fn measure_resolution(fixture: &Fixture) -> (AllocationReceipt, Vec<ResolvedNeig
         .expect("real neighbor batch resolves");
     let receipt = TRACKING_ALLOCATOR.end(baseline);
     (receipt, resolved)
+}
+
+/// A neighbor adds only its own small chains, not another copy of a neighbor
+/// set that all of them name. One copy of the addresses alone is 17,000 bytes.
+#[test]
+fn neighbor_set_bytes_do_not_scale_per_peer() {
+    let live = |peers: usize| {
+        let fixture = neighbor_set_fixture(peers);
+        let baseline = TRACKING_ALLOCATOR.begin();
+        let resolved = fixture.config.resolved_neighbors().expect("resolves");
+        for neighbor in &resolved {
+            for chain in [&neighbor.import_policy, &neighbor.export_policy] {
+                let _ = chain.as_ref().expect("both chains").compiled();
+            }
+        }
+        let bytes = TRACKING_ALLOCATOR.end(baseline).live_delta_bytes;
+        println!("neighbor_set peers={peers} live_bytes={bytes}");
+        bytes
+    };
+    let (one, many) = (live(1), live(32));
+    assert!(one > NEIGHBOR_SET_ENTRIES * size_of::<std::net::IpAddr>());
+    let per_peer = (many - one) / 31;
+    assert!(per_peer < 8_000, "each neighbor adds {per_peer} bytes");
 }
 
 /// Fixed-operation gate for the retained resolved-neighbor batch. With one

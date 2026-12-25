@@ -481,11 +481,14 @@ pub(super) fn community_chain(community: u32) -> PolicyChain {
 /// A chain with a peer-set criterion (matches on peer ASN).
 pub(super) fn peer_context_chain() -> PolicyChain {
     let mut statement = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65099],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65099],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -20599,11 +20602,13 @@ fn retire_watch(
 /// [`peer_context_chain`] matching `asn`: peer-dependent, so never grouped.
 fn peer_context_chain_for(asn: u32) -> PolicyChain {
     let mut chain = peer_context_chain();
-    chain.policies[0].policy.entries[0]
-        .match_neighbor_set
-        .as_mut()
-        .unwrap()
-        .remote_asns = vec![asn];
+    chain.policies[0].policy.entries[0].match_neighbor_set = Some(
+        NeighborSetMatch {
+            remote_asns: vec![asn],
+            ..NeighborSetMatch::default()
+        }
+        .into(),
+    );
     chain
 }
 

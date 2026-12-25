@@ -1020,7 +1020,7 @@ fn bench_neighbor_set(c: &mut Criterion) {
         for (kind, set) in [("address", addresses), ("asn", asns), ("group", groups)] {
             let mut statement = blank_permit();
             statement.action = PolicyAction::Deny;
-            statement.match_neighbor_set = Some(set);
+            statement.match_neighbor_set = Some(set.into());
             let chain = single(statement);
             let mut ctx = predicate_ctx(
                 matching_prefix(),
