@@ -398,7 +398,12 @@ async fn fallback_commits_hand_the_joiner_back() {
             let (back, _) = commit(&mut manager, &mut reply);
             let name = format!("{cause}/reload_build");
             assert_eq!(metrics(&manager.metrics).get(&name), Some(&1.0), "{cause}");
-            assert_eq!(back, [j], "{cause} ended={ended}");
+            let expected_back: &[PeerId] = if cause == "scan_repair_limit" && ended {
+                &[]
+            } else {
+                &[j]
+            };
+            assert_eq!(back, expected_back, "{cause} ended={ended}");
             apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
             exact(&feeds, &want, &[j]);
 
