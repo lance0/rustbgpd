@@ -5866,12 +5866,6 @@ impl RibManager {
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {
-        if let Some(ledger) = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid))
-        {
-            self.retire_helper_set(ledger);
-        }
         if let Some(mut group) = self.group_ribs.remove(&gid) {
             group.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
             self.replacement_checkpoint_at("retirement", true);
@@ -5906,10 +5900,7 @@ impl RibManager {
                     && !self.group_ribs[&gid].owns_evpn_routes()
                 {
                     let group = self.group_ribs.remove(&gid).expect("memberless group");
-                    let ledger = self
-                        .hold_exempt_withdrawn
-                        .remove(&super::HoldWithdrawOwner::Group(gid));
-                    tables.add_group(group, ledger.unwrap_or_default());
+                    tables.add_group(group);
                 } else {
                     if last {
                         self.note_paced_fallback(
