@@ -1,6 +1,6 @@
 #!/bin/sh
 # M72 VTEP (rustbgpd) kernel topology setup — L3 receive datapath for
-# all-active ESI overlay-index Type 5.
+# Type 5 routes.
 #
 # Args:
 #   $1 = VTEP local IP used by the VXLAN devices (10.0.1.1)

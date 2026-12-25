@@ -1,4 +1,4 @@
-reviewed: 41d1e418a9201b48
+reviewed: 6d6bc31f89423409
 crates/rib/src/manager/outbound_prefix_limits.rs admit_batch_into e774d755a5ae9827
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::enforce_outbound_prefix_limits 92ddb5486f13ca21
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_family_usage 0c88554fd4b51ae3
@@ -17,6 +17,6 @@ crates/rib/src/manager/outbound_prefix_limits.rs RibManager::grouped_admitted_fr
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_limit_install_usage 867747ef74a7997f
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_limit_recovery_unneeded 8de24758e2ae513a
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::install_outbound_limit edf89fce8869a2c7
-crates/rib/src/manager/update_groups.rs RibManager::record_group_recovery_refusal bbaabb39ea782770
+crates/rib/src/manager/update_groups.rs RibManager::record_group_recovery_refusal 1834d5e20836d2b8
 crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
 crates/rib/src/manager/initial_member_replay.rs RibManager::resync_reconcile_refusal 350af661871be208

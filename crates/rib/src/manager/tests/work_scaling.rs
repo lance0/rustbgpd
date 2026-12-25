@@ -2497,7 +2497,7 @@ fn flowspec_single_rule_churn(
         assert_eq!(
             manager
                 .flowspec_validation
-                .selection_candidates(&key, &manager.ribs, &manager.loc_rib, &|| {})
+                .selection_candidates(&key, &manager.ribs, &mut None, &manager.loc_rib, &|| {})
                 .len(),
             2,
             "size {size}"

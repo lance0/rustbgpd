@@ -165,7 +165,8 @@ Known EVPN gaps:
   [M120 local receipt](../artifacts/interop/m120-evpn-bundle-irb-20261011T045852Z/README.md)
   qualifies this shape against SR Linux 25.10.1. Tag-scoped
   multi-homing, locally assigned VNIs, non-zero Ethernet Tag Type 5, and
-  GW-IP/ESI overlay-index recursion through bundle members remain unsupported.
+  GW-IP overlay-index recursion through bundle members remain unsupported.
+  A Type 5 route with an ESI overlay index is reflected but never installed.
   The binding does not provision Linux SVI/VRF attachments or add Type 2
   symmetric host routing. EVPN VTEP and IRB behavior remains alpha.
 - VXLAN local-bias split-horizon for all-active shared segments remains an

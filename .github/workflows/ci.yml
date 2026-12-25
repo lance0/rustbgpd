@@ -495,7 +495,7 @@ jobs:
   core_tests:
     name: core tests / rustdoc (shard ${{ matrix.shard }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:

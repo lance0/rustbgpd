@@ -577,7 +577,7 @@ struct ChainSets {
 
 impl ChainSets {
     fn into_chain(self, policies: Vec<CompiledPolicy>, local_asn: Option<u32>) -> CompiledChain {
-        CompiledChain {
+        let mut chain = CompiledChain {
             policies,
             prefix_sets: self.prefix_sets,
             community_sets: self.community_sets,
@@ -590,7 +590,10 @@ impl ChainSets {
             asn_set_names: self.asn_set_names,
             datasets: self.datasets,
             local_asn,
-        }
+            reads: None,
+        };
+        chain.reads = Some(chain.walk_reads());
+        chain
     }
 
     fn prefix_set_id(&mut self, set: Arc<PrefixSet>, name: Option<String>) -> SetId {
@@ -866,6 +869,23 @@ policy bogon-filter {
         )]);
         assert!(chain.requires_as_path_string());
         assert!(!chain.requires_rpki_validation());
+
+        let file = RpolFile::parse(
+            "asn-set one { 1 }
+             policy p { term t {
+                 for a in one { if a == 1 && route.rpki == invalid { reject } }
+                 accept
+             } }",
+        )
+        .expect("clean rpol");
+        let in_loop = file
+            .compile_policy("p", &[], &mut store)
+            .expect("policy exists");
+        let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "p".to_string(),
+            Arc::new(in_loop),
+        )]);
+        assert!(chain.requires_rpki_validation());
     }
 
     #[test]

@@ -819,3 +819,376 @@ fn randomized_held_policy_writer_schedules() {
         case.finish(permit);
     }
 }
+
+/// A client that owes the routes of its old policy and was sent a blackhole.
+fn with_blackhole(families: &[Family]) -> (Case, (Prefix, u32)) {
+    let mut case = Case::with_holds(FAMILY, 0, families);
+    let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 7), 32);
+    let key = (Prefix::V4(rtbh), 0);
+    super::super::super::super::gr_helper_stale_exempt::inject_rtbh(&mut case.fleet.manager, rtbh);
+    case.read();
+    assert!(case.wire[0].contains_key(&key));
+    (case, key)
+}
+
+/// Inject a blackhole that wins over the learned route.
+fn inject_over(case: &mut Case, mut route: Route) {
+    set_peer(&mut route, PeerId::LOCAL);
+    route.origin_type = crate::route::RouteOrigin::Local;
+    route.attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(900),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_BLACKHOLE]),
+    ]);
+    let (reply, mut result) = oneshot::channel();
+    case.fleet
+        .manager
+        .handle_update(RibUpdate::InjectRoute { route, reply });
+    result.try_recv().unwrap().unwrap();
+    case.read();
+}
+
+/// Delete the blackhole while the client's writer is full.
+fn delete_behind_a_full_writer(case: &mut Case, key: (Prefix, u32)) {
+    let writer = case.fleet.manager.outbound_peers[&case.fleet.members[0]].clone();
+    while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    delete_blackhole(case, key);
+}
+
+fn delete_blackhole(case: &mut Case, key: (Prefix, u32)) {
+    let (reply, mut result) = oneshot::channel();
+    case.fleet
+        .manager
+        .handle_update(RibUpdate::WithdrawInjected {
+            prefix: key.0,
+            path_id: key.1,
+            allow_missing: false,
+            owner: String::new(),
+            override_owner: false,
+            reply,
+        });
+    assert!(result.try_recv().unwrap().unwrap().removed);
+}
+
+fn fill_records(case: &mut Case) {
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+}
+
+/// The client gets the withdrawal inside the hold. After that, its resync
+/// waits for the old policy's routes again.
+fn check_blackhole_leaves(mut case: Case, key: (Prefix, u32)) {
+    case.read();
+    assert!(case.wire[0].contains_key(&key), "the writer was full");
+    for _ in 0..4 {
+        case.retry();
+    }
+    assert!(case.fleet.manager.selection_deferred(FAMILY));
+    assert!(!case.wire[0].contains_key(&key));
+    case.check_no_dirty_attempts();
+    case.finish(false);
+}
+
+#[test]
+fn a_deleted_blackhole_leaves_a_client_whose_resync_is_refused() {
+    let (mut case, key) = with_blackhole(&[FAMILY]);
+    delete_behind_a_full_writer(&mut case, key);
+    // The resync that names the deletion also has a route to announce.
+    let added = extra(FAMILY, 0);
+    case.expected.insert((added.prefix, 0));
+    case.fleet.manager.handle_update(input(vec![added], &[]));
+    drain_route_chunks(&mut case.fleet.manager);
+    fill_records(&mut case);
+    check_blackhole_leaves(case, key);
+}
+
+#[test]
+fn a_deleted_blackhole_that_a_parked_client_missed_is_sent_again() {
+    for slow in [false, true] {
+        let (mut case, key) = with_blackhole(&[FAMILY]);
+        case.miss();
+        fill_records(&mut case);
+        case.retry();
+        let m = &mut case.fleet.manager;
+        let peer = case.fleet.members[0];
+        if slow {
+            // A slow client leaves its group and keeps its record.
+            let session_id = m.outbound_session_ids[&peer];
+            m.handle_update(RibUpdate::PeerSlowState {
+                peer,
+                session_id,
+                slow,
+            });
+        }
+        assert_eq!(m.grouped_member_of(peer).is_none(), slow);
+        assert!(m.held_policy_retry_parked(peer));
+        delete_behind_a_full_writer(&mut case, key);
+        check_blackhole_leaves(case, key);
+    }
+}
+
+#[test]
+fn a_refused_release_page_does_not_park_the_resync_of_a_deleted_blackhole() {
+    let (mut case, key) = with_blackhole(&[FAMILY, V6]);
+    // More routes than the slot that the withdrawal frees.
+    case.change((6..10).map(|n| extra(FAMILY, n)).collect(), &[]);
+    delete_behind_a_full_writer(&mut case, key);
+    case.read();
+    fill_records(&mut case);
+    let peer = case.fleet.members[0];
+    case.fleet.manager.handle_update(eor(FIRST, 11, V6));
+    for _ in 0..POLLS {
+        let m = &mut case.fleet.manager;
+        if m.group_recovery_fallback(peer).is_some() || !m.unicast_release_runnable() {
+            break;
+        }
+        m.advance_unicast_release();
+    }
+    assert!(case.fleet.manager.group_recovery_fallback(peer).is_some());
+    // The next resync names the deletion. The page and the resync are both
+    // refused then, and must not keep each other going.
+    let mut resyncs = 0;
+    for _ in 0..8 {
+        let m = &mut case.fleet.manager;
+        m.dirty_resync_cursor = None;
+        m.resync_dirty_peers(true);
+        resyncs += usize::from(m.dirty_resync_cursor == Some(peer));
+        case.read();
+        let m = &mut case.fleet.manager;
+        m.recover_late_release_join();
+        m.advance_unicast_release();
+        case.read();
+    }
+    assert!(resyncs < 8, "the page and the resync take turns");
+    assert!(case.fleet.manager.selection_deferred(FAMILY));
+    assert!(!case.wire[0].contains_key(&key));
+    case.finish(false);
+}
+
+/// The family is released, but the client's old routes are not withdrawn yet.
+/// Its writer has room, and a learned route takes the blackhole's place.
+#[test]
+fn a_blackhole_that_a_learned_route_replaces_leaves_before_the_sweep() {
+    let (mut case, key) = with_blackhole(&[FAMILY]);
+    let mut learned = make_indexed_route(9, SOURCE);
+    learned.prefix = key.0;
+    case.change(vec![learned], &[]);
+    case.fleet.manager.expire_selection_deferral();
+    let peer = case.fleet.members[0];
+    assert!(case.fleet.manager.held_policy_page(peer, 0).is_some());
+    delete_blackhole(&mut case, key);
+    case.read();
+    assert!(!case.wire[0].contains_key(&key));
+    case.finish(false);
+}
+
+/// A client owes rows of its old policy in IPv4 and its record is full. In
+/// IPv6, which no hold covers, a learned route takes the place of a deleted
+/// blackhole while the writer is full.
+#[test]
+fn a_blackhole_that_a_learned_route_replaces_leaves_a_client_whose_resync_is_refused() {
+    for parked_first in [false, true] {
+        let mut case = Case::new(FAMILY, 0);
+        let peer = case.fleet.members[0];
+        let learned = extra(FAMILY, 5);
+        let key = (learned.prefix, 0);
+        case.change(vec![learned.clone()], &[]);
+        inject_over(&mut case, learned);
+        if parked_first {
+            case.miss();
+            fill_records(&mut case);
+            case.retry();
+            assert!(case.fleet.manager.held_policy_retry_parked(peer));
+        }
+        // The next route finds no room in the record.
+        delete_behind_a_full_writer(&mut case, key);
+        case.fleet
+            .manager
+            .handle_update(input(vec![extra(FAMILY, 6)], &[]));
+        drain_route_chunks(&mut case.fleet.manager);
+        fill_records(&mut case);
+        for _ in 0..6 {
+            case.retry();
+        }
+        assert!(case.fleet.manager.selection_deferred(FAMILY));
+        let row = case.wire[0].get(&key);
+        assert!(
+            row.is_none_or(|tags| !tags.contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE)),
+            "the client keeps the deleted blackhole, parked first {parked_first}"
+        );
+        case.expected.insert((extra(FAMILY, 6).prefix, 0));
+        case.finish(false);
+    }
+}
+
+/// One missed deletion gives a parked client one resync. The routes that found
+/// no room do not repeat it.
+#[test]
+fn the_resync_of_a_missed_blackhole_runs_once() {
+    let (mut case, key) = with_blackhole(&[FAMILY]);
+    let peer = case.fleet.members[0];
+    let tx = case.fleet.manager.outbound_peers[&peer].clone();
+    let slots: Vec<_> = (0..tx.capacity())
+        .map(|_| tx.clone().try_reserve_owned().unwrap())
+        .collect();
+    case.change((0..4).map(|n| extra(FAMILY, n)).collect(), &[]);
+    drop(slots);
+    fill_records(&mut case);
+    case.retry();
+    assert!(case.fleet.manager.held_policy_retry_parked(peer));
+    delete_behind_a_full_writer(&mut case, key);
+    case.read();
+    case.retry();
+    assert!(!case.wire[0].contains_key(&key));
+    case.check_no_dirty_attempts();
+    case.finish(false);
+}
+
+/// The deletion arrives while the other family is being released.
+#[test]
+fn a_blackhole_deleted_during_the_release_of_the_other_family_leaves_a_parked_client() {
+    let (mut case, key) = with_blackhole(&[FAMILY, V6]);
+    let peer = case.fleet.members[0];
+    // Enough routes for a release of several turns.
+    case.change((2..4_002).map(|n| extra(FAMILY, n)).collect(), &[]);
+    // No room for another blackhole: its refusal parks the client.
+    fill_records(&mut case);
+    let second = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 8), 32);
+    super::super::super::super::gr_helper_stale_exempt::inject_rtbh(
+        &mut case.fleet.manager,
+        second,
+    );
+    case.read();
+    assert!(case.fleet.manager.held_policy_retry_parked(peer));
+    case.fleet.manager.handle_update(eor(FIRST, 11, V6));
+    for _ in 0..POLLS {
+        if case.fleet.manager.unicast_release_partial() {
+            break;
+        }
+        case.fleet.manager.advance_unicast_release();
+        case.read();
+    }
+    let m = &case.fleet.manager;
+    assert!(m.unicast_release_partial() && m.held_policy_retry_parked(peer));
+    delete_blackhole(&mut case, key);
+    case.read();
+    for _ in 0..POLLS {
+        let m = &mut case.fleet.manager;
+        m.recover_late_release_join();
+        if m.unicast_release_runnable() {
+            m.advance_unicast_release();
+        }
+        m.resync_dirty_peers(true);
+        case.read();
+    }
+    let m = &case.fleet.manager;
+    assert!(!m.unicast_release_partial() && m.selection_deferred(FAMILY));
+    assert!(
+        !case.wire[0].contains_key(&key),
+        "the client keeps the deleted blackhole"
+    );
+    delete_blackhole(&mut case, (Prefix::V4(second), 0));
+    case.finish(false);
+}
+
+/// Other changes give a parked client no resync.
+/// A slow client left its group. The other one is still in it.
+#[test]
+fn other_changes_do_not_resync_a_parked_client_that_was_sent_a_blackhole() {
+    for slow in [false, true] {
+        let (mut case, key) = with_blackhole(&[FAMILY]);
+        case.miss();
+        fill_records(&mut case);
+        case.retry();
+        let peer = case.fleet.members[0];
+        let m = &mut case.fleet.manager;
+        if slow {
+            let session_id = m.outbound_session_ids[&peer];
+            m.handle_update(RibUpdate::PeerSlowState {
+                peer,
+                session_id,
+                slow: true,
+            });
+        }
+        assert_eq!(m.grouped_member_of(peer).is_none(), slow);
+        assert!(m.held_policy_retry_parked(peer));
+        let writer = m.outbound_peers[&peer].clone();
+        while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        case.change(vec![extra(FAMILY, 7)], &[]);
+        let mut resyncs = 0;
+        for _ in 0..8 {
+            let m = &mut case.fleet.manager;
+            m.dirty_resync_cursor = None;
+            m.resync_dirty_peers(true);
+            resyncs += usize::from(m.dirty_resync_cursor == Some(peer));
+            case.read();
+        }
+        assert_eq!(resyncs, 0, "slow {slow}");
+        assert!(case.wire[0].contains_key(&key));
+        delete_blackhole(&mut case, key);
+        case.finish(false);
+    }
+}
+
+/// The client itself announces the route that takes the blackhole's place, so
+/// it gets the withdrawal and nothing in return.
+#[test]
+fn a_blackhole_that_the_clients_own_route_replaces_leaves_once() {
+    for own_first in [false, true] {
+        for parked_first in [false, true] {
+            let mut case = Case::new(FAMILY, 0);
+            let peer = case.fleet.members[0];
+            let mut own = extra(FAMILY, 5);
+            set_peer(&mut own, peer);
+            let key = (own.prefix, 0);
+            let session_id = case.fleet.manager.outbound_session_ids[&peer];
+            let announce = |case: &mut Case| {
+                let mut update = input(vec![own.clone()], &[]);
+                if let RibUpdate::RoutesReceived {
+                    peer: from,
+                    session_id: id,
+                    ..
+                } = &mut update
+                {
+                    (*from, *id) = (peer, session_id);
+                }
+                case.fleet.manager.handle_update(update);
+                drain_route_chunks(&mut case.fleet.manager);
+                case.read();
+            };
+            if own_first {
+                announce(&mut case);
+                assert!(!case.wire[0].contains_key(&key) && case.wire[1].contains_key(&key));
+            }
+            inject_over(&mut case, own.clone());
+            assert!(case.wire[0].contains_key(&key));
+            if parked_first {
+                case.miss();
+                fill_records(&mut case);
+                case.retry();
+                assert!(case.fleet.manager.held_policy_retry_parked(peer));
+            }
+            delete_behind_a_full_writer(&mut case, key);
+            case.read();
+            assert!(case.wire[0].contains_key(&key), "the writer was full");
+            case.change(vec![extra(FAMILY, 6)], &[]);
+            if !own_first {
+                announce(&mut case);
+            }
+            fill_records(&mut case);
+            for _ in 0..6 {
+                case.retry();
+            }
+            let context = format!("own route first {own_first}, parked first {parked_first}");
+            assert!(case.fleet.manager.selection_deferred(FAMILY));
+            assert!(!case.wire[0].contains_key(&key), "{context}");
+            case.expected.insert(key);
+            let events = case.finish_except(None, Some(key.0));
+            let withdrawn = events.iter().filter(|&&e| e == (false, key.0)).count();
+            assert_eq!(withdrawn, 1, "{context}");
+        }
+    }
+}
