@@ -653,16 +653,110 @@ use helpers::{LOCAL_PEER, validate_route_rpki};
 /// declared interest in via SAFI-132 NLRI. Rebuilt whole from the peer's OWN
 /// Adj-RIB-In (all paths — never the Loc-RIB best, whose tiebreak winner may
 /// belong to a different peer) whenever that Adj-RIB-In mutates.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct RtcMembership {
+///
+/// The immutable lookup tables are built once, at membership publication,
+/// from one list of NLRIs: 96-bit exact Route Targets in one sorted list, and
+/// the remaining short prefixes/default NLRI in a small list.
+/// Cloning the handle is an `Arc` clone; lookups never copy the membership.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RtcMembership(std::sync::Arc<RtcMembershipInner>);
+
+#[cfg(test)]
+thread_local! {
+    static RTC_MEMBERSHIP_ENTRIES_INSPECTED: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::manager) fn reset_rtc_membership_entries_inspected() {
+    RTC_MEMBERSHIP_ENTRIES_INSPECTED.with(|entries| entries.set(0));
+}
+
+#[cfg(test)]
+pub(in crate::manager) fn rtc_membership_entries_inspected() -> usize {
+    RTC_MEMBERSHIP_ENTRIES_INSPECTED.with(std::cell::Cell::get)
+}
+
+#[cfg(test)]
+fn record_rtc_membership_entry_inspected() {
+    RTC_MEMBERSHIP_ENTRIES_INSPECTED.with(|entries| entries.set(entries.get() + 1));
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RtcMembershipInner {
     /// Peer advertised the zero-length default NLRI: interest in every RT.
     has_default: bool,
-    /// Non-default membership NLRI, sorted + deduped so rebuilds of the
-    /// same set compare equal regardless of `HashMap` iteration order.
-    entries: Vec<rustbgpd_wire::RtcNlri>,
+    /// Non-default `prefix_len` == 96 entries, sorted by Route Target bits
+    /// and deduped; exact lookup is a binary search. Built once below.
+    exact: Vec<u64>,
+    /// Non-default `prefix_len` != 96 entries (short prefixes, and the
+    /// invalid over-96 entries tests construct), in sorted NLRI order.
+    short: Vec<rustbgpd_wire::RtcNlri>,
+}
+
+impl Default for RtcMembership {
+    fn default() -> Self {
+        Self::empty().clone()
+    }
 }
 
 impl RtcMembership {
+    fn empty() -> &'static Self {
+        static EMPTY: std::sync::LazyLock<RtcMembership> = std::sync::LazyLock::new(|| {
+            RtcMembership(std::sync::Arc::new(RtcMembershipInner::default()))
+        });
+        &EMPTY
+    }
+
+    /// Build from unsorted NLRI entries, sorting and deduping them before
+    /// partitioning into the exact list and short list.
+    #[cfg(test)]
+    fn from_entries(has_default: bool, mut entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
+        entries.sort_unstable();
+        entries.dedup();
+        Self::from_sorted_entries(has_default, entries)
+    }
+
+    /// Build from entries that were already sorted and deduped under the
+    /// caller's readiness checkpoints. The single ownership boundary: every
+    /// lookup value is derived here and never mutated afterwards.
+    fn from_sorted_entries(
+        has_default: bool,
+        entries: impl IntoIterator<Item = rustbgpd_wire::RtcNlri>,
+    ) -> Self {
+        let mut exact = Vec::new();
+        let mut short = Vec::new();
+        for entry in entries {
+            if entry.prefix_len == 96 {
+                exact.push(entry.route_target_bits);
+            } else {
+                short.push(entry);
+            }
+        }
+        exact.sort_unstable();
+        exact.dedup();
+        Self(std::sync::Arc::new(RtcMembershipInner {
+            has_default,
+            exact,
+            short,
+        }))
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
+    }
+
+    #[cfg(test)]
+    fn entry_count(&self) -> usize {
+        self.0.exact.len() + self.0.short.len()
+    }
+
+    #[cfg(test)]
+    fn shares_storage(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Whether any of `rts` falls inside this membership. An empty
     /// membership (SAFI 132 negotiated, no interest received yet) matches
     /// nothing — the strict RFC 4684 rule, so a route with no Route Target
@@ -676,28 +770,60 @@ impl RtcMembership {
         self.matches_any_with_checkpoint(rts, &mut || {})
     }
 
-    /// [`Self::matches_any`] with a checkpoint per membership entry compared,
-    /// for restages that walk a large membership under a readiness owner.
+    /// [`Self::matches_any`] with one checkpoint per lookup plus one for any
+    /// short-prefix entry visited, for operations that answer a readiness
+    /// probe. Exact entries are a binary search and never scale the checkpoint
+    /// count with membership size.
     fn matches_any_with_checkpoint(
         &self,
         rts: &[rustbgpd_wire::ExtendedCommunity],
         checkpoint: &mut impl FnMut(),
     ) -> bool {
-        if self.has_default {
+        let inner = &*self.0;
+        if inner.has_default {
             return true;
         }
-        rts.iter().any(|&rt| {
-            self.entries.iter().any(|nlri| {
+        if rts.is_empty() {
+            return false;
+        }
+        checkpoint();
+        for &rt in rts {
+            let bits = rt.as_u64();
+            let is_rt = rt.route_target().is_some();
+            let is_es_import = rt.as_es_import_rt().is_some();
+            if !is_rt && !is_es_import {
+                continue;
+            }
+            let found = inner.exact.binary_search_by(|entry| {
+                #[cfg(test)]
+                record_rtc_membership_entry_inspected();
+                entry.cmp(&bits)
+            });
+            if found.is_ok() {
+                return true;
+            }
+            for nlri in &inner.short {
                 checkpoint();
-                nlri.matches(rt)
-                    || (rt.as_es_import_rt().is_some()
-                        && nlri.prefix_len <= 96
-                        && (rt.as_u64() ^ nlri.route_target_bits)
-                            .checked_shr(96 - u32::from(nlri.prefix_len))
-                            .unwrap_or(0)
-                            == 0)
-            })
-        })
+                #[cfg(test)]
+                record_rtc_membership_entry_inspected();
+                let prefix_len = u32::from(nlri.prefix_len);
+                if nlri.prefix_len > 96 {
+                    continue;
+                }
+                // A /32 membership has no RT bits and covers every Route
+                // Target; the `checked_shr(64)` path yields 0 for it. The ES
+                // Import RT is compared on its bits under the prefix, without
+                // the origin AS.
+                if (bits ^ nlri.route_target_bits)
+                    .checked_shr(96 - prefix_len)
+                    .unwrap_or(0)
+                    == 0
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -9120,9 +9246,8 @@ impl RibManager {
         // Capture BEFORE the write (design §2.3): under the invariant
         // adv(m) = Φ-filtered group table, `old` is the true prior
         // advertised state.
-        // Compare and publish with checkpoints: a large membership is
-        // compared, cloned once and swapped, never cloned whole for the
-        // prior state.
+        // Compare with checkpoints; publication only shares the membership
+        // handle, so the prior value is never deep-copied.
         if self.same_rtc_membership(self.peer_rt_membership.get(&peer), membership.as_ref()) {
             return;
         }
@@ -9139,7 +9264,7 @@ impl RibManager {
         }
         let captured_prior =
             self.vpn_grouped_member_of(peer).is_some() && self.capture_group_admitted_keys(peer);
-        let published = self.clone_rtc_membership(&new);
+        let published = new.clone();
         let old = self.peer_rt_membership.insert(peer, published);
         if !self.outbound_peers.contains_key(&peer) {
             return;
@@ -9234,24 +9359,7 @@ impl RibManager {
             self.replacement_checkpoint_at("rtc_membership_sort", false);
             left == right
         });
-        RtcMembership {
-            has_default,
-            entries,
-        }
-    }
-
-    /// Clone a membership with a publication checkpoint per entry.
-    fn clone_rtc_membership(&self, membership: &RtcMembership) -> RtcMembership {
-        let mut entries = Vec::with_capacity(membership.entries.len());
-        self.replacement_checkpoint_at("rtc_membership_publish", false);
-        for &entry in &membership.entries {
-            self.replacement_checkpoint_at("rtc_membership_publish", false);
-            entries.push(entry);
-        }
-        RtcMembership {
-            has_default: membership.has_default,
-            entries,
-        }
+        RtcMembership::from_sorted_entries(has_default, entries)
     }
 
     /// Membership equality with a publication checkpoint per compared entry.
@@ -9265,10 +9373,15 @@ impl RibManager {
             (Some(left), Some(right)) => {
                 let mut checkpoint =
                     || self.replacement_checkpoint_at("rtc_membership_publish", false);
-                left.has_default == right.has_default
+                left.0.has_default == right.0.has_default
                     && crate::orr::eq_with_checkpoint(
-                        &left.entries,
-                        &right.entries,
+                        &left.0.exact,
+                        &right.0.exact,
+                        &mut checkpoint,
+                    )
+                    && crate::orr::eq_with_checkpoint(
+                        &left.0.short,
+                        &right.0.short,
                         &mut checkpoint,
                     )
             }

@@ -1882,11 +1882,14 @@ fn deferred_unicast_policy(private: bool, deny_local: bool) -> Option<PolicyChai
     if private {
         // A real peer-context criterion disqualifies grouping without changing
         // this fixture's export decisions.
-        statement.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![u32::MAX],
-            peer_groups: vec![],
-        });
+        statement.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![u32::MAX],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         entries.push(statement);
     }
     chain.policies[0].policy.entries = entries;

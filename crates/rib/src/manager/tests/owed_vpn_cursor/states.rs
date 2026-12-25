@@ -57,11 +57,14 @@ fn peer_context_permit() -> PolicyChain {
         Ipv4Addr::new(192, 168, 255, 0),
         24,
     ));
-    never.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65099],
-        peer_groups: vec![],
-    });
+    never.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65099],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     PolicyChain::new(vec![Policy {
         entries: vec![never],
         default_action: PolicyAction::Permit,

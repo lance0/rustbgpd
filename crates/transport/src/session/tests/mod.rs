@@ -1143,11 +1143,14 @@ fn deny_export_to_peer_group(group: &str) -> PolicyChain {
             action: PolicyAction::Deny,
             match_community: vec![],
             match_as_path: None,
-            match_neighbor_set: Some(NeighborSetMatch {
-                addresses: vec![],
-                remote_asns: vec![],
-                peer_groups: vec![group.to_string()],
-            }),
+            match_neighbor_set: Some(
+                NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![],
+                    peer_groups: vec![group.to_string()],
+                }
+                .into(),
+            ),
             match_route_type: None,
             match_evpn_route_type: None,
             match_rpki_validation: None,

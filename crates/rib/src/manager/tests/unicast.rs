@@ -14,11 +14,13 @@ fn no_advertise_chain(peer_context: bool, add: bool) -> PolicyChain {
         action: PolicyAction::Permit,
         match_community: vec![],
         match_as_path: None,
-        match_neighbor_set: peer_context.then_some(NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![65100],
-            peer_groups: vec![],
-        }),
+        match_neighbor_set: peer_context
+            .then_some(NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![65100],
+                peer_groups: vec![],
+            })
+            .map(Into::into),
         match_route_type: None,
         match_evpn_route_type: None,
         match_rpki_validation: None,

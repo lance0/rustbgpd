@@ -5,6 +5,7 @@
 //! connects again, and the lost source itself.
 
 use super::*;
+use crate::manager::update_groups::admitted_recovery::AdmittedRecovery;
 
 /// More rows than one page of a lost source's table holds.
 const BULK: usize = crate::manager::ROUTES_RECEIVED_CHUNK_SIZE + 60;
@@ -29,6 +30,22 @@ fn bulk_prefix(family: Family, at: usize) -> Prefix {
 thread_local! {
     /// Clients with a record of sent routes that a move could take.
     static RECORDED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Turns with linked key lists, the links after the last turn, and how
+    /// often a list went with its last client and left the other one.
+    pub(super) static LINKS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+fn lists_are_accounted(records: &AdmittedRecovery) {
+    records.check_accounting();
+    assert_eq!(records.keys_noted_twice(), 0);
+    let [turns, had, left] = LINKS.get();
+    let links = records.linked_lists();
+    let alone = links < had && records.replay_universes() > links;
+    LINKS.set([
+        turns + usize::from(links > 0),
+        links,
+        left + usize::from(alone),
+    ]);
 }
 
 /// A client that a shared move may take beside the hold lacks no live route
@@ -39,6 +56,7 @@ thread_local! {
 /// the client yet. No move runs before the page ends
 /// (`loss::nothing_else_runs_in_an_open_page`), so the check waits as well.
 pub(super) fn records_are_complete(manager: &RibManager) {
+    lists_are_accounted(&manager.pending_group_admitted);
     if !manager.selection_deferred_any() {
         return;
     }

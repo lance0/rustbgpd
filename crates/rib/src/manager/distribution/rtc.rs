@@ -11,24 +11,32 @@ impl RibManager {
     /// EVPN (RFC 7432 §7.10) export: `Some` iff the
     /// peer negotiated `(IPv4, RtConstrain)`; a somehow-absent membership
     /// entry resolves to the strict empty filter (advertise nothing) rather
-    /// than fail-open. Returns an owned clone because every caller holds a
-    /// `&mut` Adj-RIB-Out borrow through `self` while staging (the ORF
-    /// precedent) — memberships are small, present only for RTC peers.
+    /// than fail-open. Borrows the stored membership so read-only paths can
+    /// filter without copying its lookup tables.
+    pub(in crate::manager) fn rtc_export_filter_ref(
+        &self,
+        peer: PeerId,
+        sendable: Option<&Vec<(Afi, Safi)>>,
+    ) -> Option<&crate::manager::RtcMembership> {
+        if sendable.is_some_and(|f| f.contains(&crate::route::RtcRibRouteKey::afi_safi())) {
+            Some(
+                self.peer_rt_membership
+                    .get(&peer)
+                    .unwrap_or_else(|| crate::manager::RtcMembership::empty()),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Owned handle form for callers that hold a `&mut` borrow through
+    /// staging; cloning shares the immutable lookup tables.
     pub(in crate::manager) fn rtc_export_filter(
         &self,
         peer: PeerId,
         sendable: Option<&Vec<(Afi, Safi)>>,
     ) -> Option<crate::manager::RtcMembership> {
-        if sendable.is_some_and(|f| f.contains(&crate::route::RtcRibRouteKey::afi_safi())) {
-            Some(
-                self.peer_rt_membership
-                    .get(&peer)
-                    .cloned()
-                    .unwrap_or_default(),
-            )
-        } else {
-            None
-        }
+        self.rtc_export_filter_ref(peer, sendable).cloned()
     }
 
     /// Stage RT-Constrain announces and withdrawals for a set of affected

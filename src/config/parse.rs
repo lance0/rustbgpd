@@ -1,10 +1,12 @@
+use std::sync::Arc;
+
 use super::{
     Afi, CommunityMatch, ConfigError, ExtendedCommunity, HashMap, IpAddr, Ipv4Addr, Ipv4Prefix,
     Ipv6Addr, Ipv6Prefix, LargeCommunity, NamedPolicyConfig, Neighbor, NeighborSetConfig,
     NextHopAction, PeerGroupConfig, Policy, PolicyAction, PolicyChain, PolicyStatement,
     PolicyStatementConfig, Prefix, RouteModifications, Safi, parse_community_match,
 };
-use rustbgpd_policy::sets::{check_length_bounds, check_neighbor_address};
+use rustbgpd_policy::sets::{NeighborSet, check_length_bounds, check_neighbor_address};
 use rustbgpd_policy::{
     NeighborSetMatch, RouteExtendedCommunityAdmin, RouteExtendedCommunityKind, RouteType,
     encode_route_extended_community,
@@ -510,13 +512,13 @@ fn resolve_neighbor_set(
     name: &str,
     neighbor_sets: &HashMap<String, NeighborSetConfig>,
     peer_groups: &HashMap<String, PeerGroupConfig>,
-) -> Result<NeighborSetMatch, ConfigError> {
+) -> Result<Arc<NeighborSet>, ConfigError> {
     let set = neighbor_sets
         .get(name)
         .ok_or_else(|| ConfigError::InvalidNeighborSet {
             reason: format!("undefined neighbor set {name:?}"),
         })?;
-    parse_neighbor_set(name, set, peer_groups)
+    parse_neighbor_set(name, set, peer_groups).map(NeighborSet::shared)
 }
 
 pub(super) fn parse_neighbor_set(
