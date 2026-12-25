@@ -158,8 +158,9 @@ fn fallback_counts(metrics: &rustbgpd_telemetry::BgpMetrics) -> Vec<(String, Str
     out
 }
 
+/// `deny_extra` also denies route 8, which `deny-slice` does not cover.
 fn five_term_policy(tag: u32, deny_extra: bool) -> PolicyChain {
-    let extra = if deny_extra { ", 10.0.1.0/24" } else { "" };
+    let extra = if deny_extra { ", 10.0.8.0/24" } else { "" };
     let src = format!(
         r"
 prefix-set bogons {{ 192.0.2.0/24, 198.51.100.0/24{extra} }}
@@ -178,8 +179,9 @@ policy rs-out {{
     compile_rpol_bound(&src, &["rs-out"], &DatasetBindings::new())
 }
 
+/// `deny_extra` also denies route 9, which `deny-slice` does not cover.
 fn twenty_term_policy(tag: u32, deny_extra: bool) -> PolicyChain {
-    let extra = if deny_extra { ", 10.0.2.0/24" } else { "" };
+    let extra = if deny_extra { ", 10.0.9.0/24" } else { "" };
     let src = format!(
         r"
 prefix-set bogons {{ 192.0.2.0/24, 198.51.100.0/24{extra} }}
@@ -952,23 +954,26 @@ struct CounterSnapshot {
     reason = "compares hit counters, policy stats, denials, and filtered events across 5-term and 20-term policies"
 )]
 fn check7_policy_counters_and_filtered_events_match_one_step() {
-    for (label, old_pol, new_pol, mid_update) in [
+    for (label, old_pol, new_pol, newly_denied, mid_update) in [
         (
             "5t_quiet",
             five_term_policy(1, false),
             five_term_policy(2, true),
+            8,
             false,
         ),
         (
             "5t_mid_update",
             five_term_policy(1, false),
             five_term_policy(2, true),
+            8,
             true,
         ),
         (
             "20t_quiet",
             twenty_term_policy(1, false),
             twenty_term_policy(2, true),
+            9,
             false,
         ),
     ] {
@@ -998,6 +1003,7 @@ fn check7_policy_counters_and_filtered_events_match_one_step() {
             finish(&mut manager);
             let mut wire = FullWire::new();
             fold_full(&mut rx, &mut wire);
+            let sent = wire.contains_key(&prefix_v4(newly_denied));
 
             let (reply, mut ack) = oneshot::channel();
             manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -1045,6 +1051,10 @@ fn check7_policy_counters_and_filtered_events_match_one_step() {
             }
             assert_eq!(ack.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
             fold_full(&mut rx, &mut wire);
+            assert!(
+                sent && !wire.contains_key(&prefix_v4(newly_denied)),
+                "{label} paced={paced}: the reload must withdraw a sent route"
+            );
 
             let hits = manager.export_policy_for(peer).unwrap().hit_counters();
             let evals = hits.evals();
@@ -2074,4 +2084,284 @@ fn check8_paged_dataset_rebind_and_rollback_continue_hit_counters() {
         before.1 + 1_500,
         "aborted paged build must not leak page-1 evals into continued counters"
     );
+}
+
+/// Why a reload batch cannot move all of its two clients.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    /// The writers of the first clients are full. This many are returned.
+    Writers(usize),
+    /// A route changes only its next hop, so the two cannot share a move.
+    /// Both are returned.
+    NextHop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    /// Other contents of the policy's dataset.
+    Contents,
+    /// Other rules.
+    Rules,
+    /// Other rules, and a clean transition prepared their table.
+    PreparedRules,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RefusedReload {
+    refusal: Refusal,
+    change: Change,
+    per_client_best: bool,
+    /// Another client joins with the new policy during the paged build.
+    founder: bool,
+}
+
+/// Evaluations, term hits, and whether they are in the counter instance from
+/// before the reload.
+type Counted = Option<(u64, Vec<Vec<u64>>, bool)>;
+
+#[derive(Debug, PartialEq)]
+struct RefusedCounts {
+    returned: usize,
+    /// What both clients' installed policies counted, after the batch and
+    /// after each returned client's own command.
+    steps: Vec<[Counted; 2]>,
+    /// The table counts in the instance that its clients read.
+    table_shares: bool,
+    /// `PolicyFiltered` events for each client.
+    denied: Vec<usize>,
+}
+
+/// Reload two clients in a batch that cannot move all of them, then move the
+/// returned ones on their own. The table has 1,500 routes.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one batch, its refusal and the returned clients' own commands"
+)]
+fn refused_reload(case: RefusedReload, paced: bool) -> RefusedCounts {
+    let label = format!("{case:?} paced={paced}");
+    let live = Arc::new(DatasetHandle::new(
+        "allowed",
+        DatasetKind::Prefix,
+        ds_prefixes((1..1_500).map(|i| prefixes(i)[0])),
+    ));
+    let policy = |handle: &Arc<DatasetHandle>, hop: &str| {
+        let mut bindings = DatasetBindings::new();
+        bindings.insert(Arc::clone(handle));
+        let src = match (case.refusal, case.change) {
+            (Refusal::NextHop, Change::Contents) => "dataset prefix-set allowed
+                 policy p {
+                     term via { if route.prefix in allowed { set next-hop self; accept } }
+                     term rest { accept }
+                 }"
+            .to_string(),
+            (Refusal::NextHop, _) => {
+                format!("policy p {{ term all {{ {hop} accept }} }}")
+            }
+            (Refusal::Writers(_), _) => "dataset prefix-set allowed
+                 policy p { term pass { if route.prefix in allowed { accept } reject } }"
+                .to_string(),
+        };
+        compile_rpol_bound(&src, &["p"], &bindings)
+    };
+    let old = policy(&live, "");
+    let next = if case.change == Change::Contents {
+        // Route 1 leaves the dataset.
+        let next = ds_prefixes((2..1_500).map(|i| prefixes(i)[0]));
+        policy(&Arc::new(live.successor(next)), "")
+    } else {
+        policy(&live, "set next-hop self;")
+    };
+    let (mut m, _tx, _) = fixture(1_500);
+    m.first_group_build_min_routes = usize::MAX;
+    let up = |peer, chain: &PolicyChain, out| {
+        let mut up = test_peer_up(peer, 1, out);
+        let RibUpdate::PeerUp {
+            export_policy,
+            per_client_best,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *export_policy = Some(chain.share());
+        *per_client_best = case.per_client_best;
+        up
+    };
+    let peers = [receiver(1), receiver(2)];
+    let mut feeds = Vec::new();
+    let mut writers = Vec::new();
+    for peer in peers {
+        let (out, rx) = mpsc::channel(512);
+        m.handle_update(up(peer, &old, out.clone()));
+        finish(&mut m);
+        feeds.push(rx);
+        writers.push(out);
+    }
+    let settle = |m: &mut RibManager| {
+        let mut pages = 0;
+        for _ in 0..512 {
+            if m.first_group_build.is_some() {
+                pages += 1;
+                m.advance_first_group_build();
+            } else if m.optional_destination_retirement_active() {
+                m.advance_optional_destination_retirement();
+            } else if !m.pending_initial_registrations.is_empty() {
+                m.advance_pending_initial_registration();
+            } else {
+                break;
+            }
+        }
+        while m.advance_denial_records() {}
+        pages
+    };
+    let past = m.route_event_history.len();
+    let installed = m.export_policy_for(peers[0]).unwrap().hit_counters().id();
+    let counted = |m: &RibManager| {
+        peers.map(|peer| {
+            let hits = m.export_policy_for(peer)?.installed_hit_counters()?;
+            Some((hits.evals(), hits.snapshot(), hits.id() == installed))
+        })
+    };
+    // At this size a client that cannot take the batch is handed back.
+    m.initial_member_replays.min_routes = Some(1);
+    m.first_group_build_min_routes = if paced { 1 } else { usize::MAX };
+    let prepared = case.change == Change::PreparedRules;
+    if prepared {
+        let batch = std::num::NonZeroU64::new(7);
+        let (reply, mut ack) = oneshot::channel();
+        m.prepare_export_policy_destination(batch, peers[0], Some(&next), reply);
+        while m.pending_destination_prestage.is_some() {
+            m.advance_destination_prestage();
+        }
+        ack.try_recv().unwrap().unwrap();
+        assert!(m.prepared_destination.is_some(), "{label}");
+    }
+    let replacement = |peer| PeerExportPolicyReplacement {
+        original_registration: None,
+        peer,
+        export_policy: Some(next.share()),
+    };
+    let full = match case.refusal {
+        Refusal::Writers(full) => full,
+        Refusal::NextHop => 0,
+    };
+    let held: Vec<_> = writers[..full]
+        .iter()
+        .flat_map(|writer| std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()))
+        .collect();
+    let replacements = peers.map(replacement).to_vec();
+    let (reply, mut ack) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements,
+        reply,
+    });
+    if case.founder {
+        assert_eq!(m.first_group_build.is_some(), paced, "{label}");
+        let (out, rx) = mpsc::channel(512);
+        m.handle_update(up(receiver(3), &next, out));
+        feeds.push(rx);
+    }
+    assert_eq!(settle(&mut m) >= 2, paced && !prepared, "{label}");
+    let returned = ack.try_recv().unwrap().unwrap();
+    drop(held);
+    let mut steps = vec![counted(&m)];
+    for &peer in &returned {
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::ApplyPacedExportPolicies {
+            replacements: vec![replacement(peer)],
+            cost: None,
+            reply,
+        });
+        settle(&mut m);
+        drain_resync_ticks(&mut m);
+        let _ = ack.try_recv().unwrap().unwrap();
+        steps.push(counted(&m));
+    }
+    let group = &m.group_ribs[&m.grouped_member_of(peers[0]).unwrap()];
+    assert_eq!(
+        group.members.len(),
+        2 + usize::from(case.founder),
+        "{label}"
+    );
+    let id = |chain: &PolicyChain| chain.installed_hit_counters().map(|hits| hits.id());
+    let table = group.export_chain.as_ref().and_then(id);
+    let table_shares = peers
+        .iter()
+        .all(|&peer| m.export_policy_for(peer).and_then(id) == table);
+    let denied = |peer: &PeerId| {
+        let events = m.route_event_history.iter().skip(past);
+        events
+            .filter(|e| {
+                e.event_type == RouteEventType::PolicyFiltered && e.target_peer == Some(peer.addr())
+            })
+            .count()
+    };
+    RefusedCounts {
+        returned: returned.len(),
+        steps,
+        table_shares,
+        denied: peers.iter().map(denied).collect(),
+    }
+}
+
+/// A finished build counts its table once, before the batch compares the
+/// tables and checks the writers. If the table is then thrown away, the next
+/// one counts again, in pages as in one turn.
+#[test]
+fn check9_refused_batches_count_like_the_one_turn_build() {
+    use Refusal::{NextHop, Writers};
+    for per_client_best in [false, true] {
+        let case = |refusal| RefusedReload {
+            refusal,
+            change: Change::Contents,
+            per_client_best,
+            founder: false,
+        };
+        // Evaluations of 1,500 routes: the old table's, then the reload's.
+        for (refusal, evals, denied) in [
+            (Writers(0), vec![3_000], [1, 1]),
+            (Writers(1), vec![3_000, 3_000], [0, 1]),
+            (Writers(2), vec![3_000, 4_500, 4_500], [0, 0]),
+            (NextHop, vec![3_000, 4_500, 4_500], [0, 0]),
+        ] {
+            let case = case(refusal);
+            let one_turn = refused_reload(case, false);
+            assert_eq!(refused_reload(case, true), one_turn, "{case:?}");
+            for (step, evals) in one_turn.steps.iter().zip(&evals) {
+                for (counted, _, same_instance) in step.iter().flatten() {
+                    assert_eq!((counted, same_instance), (evals, &true), "{case:?}");
+                }
+            }
+            assert_eq!(one_turn.steps.len(), evals.len(), "{case:?}");
+            assert!(one_turn.table_shares, "{case:?}");
+            assert_eq!(one_turn.denied, denied, "{case:?}");
+        }
+        // A waiting founder keeps the table that no client could take. The
+        // returned clients join it, and nothing counts it again.
+        let kept = RefusedReload {
+            founder: true,
+            ..case(Writers(2))
+        };
+        let got = refused_reload(kept, true);
+        assert!(got.table_shares, "{kept:?}");
+        for (evals, _, same_instance) in got.steps.iter().flatten().flatten() {
+            assert_eq!((evals, same_instance), (&3_000, &true), "{kept:?}");
+        }
+        // Other rules start new counters, and may find a prepared table.
+        for change in [Change::Rules, Change::PreparedRules] {
+            // A clean transition prepares no per-client-best table.
+            if change == Change::PreparedRules && per_client_best {
+                continue;
+            }
+            let case = RefusedReload {
+                change,
+                ..case(NextHop)
+            };
+            let one_turn = refused_reload(case, false);
+            assert_eq!(refused_reload(case, true), one_turn, "{case:?}");
+            for (evals, _, _) in one_turn.steps.iter().flatten().flatten() {
+                assert_eq!(evals, &1_500, "{case:?}");
+            }
+        }
+    }
 }

@@ -69,7 +69,7 @@ pub(super) struct FirstGroupBuild {
     // An accepted reload retains ownership even if its acknowledgement closes.
     reload: Option<Box<ReloadSource>>,
     /// The shared move from the reload's old table to this one.
-    comparison: Option<Box<ReloadComparison>>,
+    pub(super) comparison: Option<Box<ReloadComparison>>,
     // The FIFO head needs a different cold table. The founder retains this
     // one until publication or the last physical retirement page.
     other_destination_waits: bool,

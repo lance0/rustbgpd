@@ -6,6 +6,11 @@ model=formal/outbound-limits/OutboundLimits
 if [[ -z ${TMPDIR:-} && -d /dev/shm && -w /dev/shm ]]; then export TMPDIR=/dev/shm; fi
 # shellcheck source=formal/tlc.sh
 source formal/tlc.sh
+cases=crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.txt
+formal/outbound-limits/cases.sh | cmp - "$cases" || {
+    echo "$cases is not current: write it with formal/outbound-limits/cases.sh" >&2
+    exit 1
+}
 
 for paged in FALSE TRUE; do
     echo "Outbound limits: resync in pages $paged"
@@ -23,6 +28,10 @@ control drop-count Checked
 control early-resend Exact
 control early-raise NoGrowth
 control early-end Settled TRUE
+control keep-mark Marked
+control no-count Marked TRUE
+control blind Honest
+control blind Honest TRUE
 control seed Exact
 control seed Checked
 control group-count Checked

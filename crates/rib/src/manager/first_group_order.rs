@@ -167,6 +167,7 @@ fn applies_before_writer(next: &RibUpdate) -> bool {
         | RibUpdate::QueryPeerOutboundState { .. }
         | RibUpdate::QueryNeighborRibSnapshots { .. }
         | RibUpdate::QueryOutboundConvergence { .. }
+        | RibUpdate::QueryRestartRecovery { .. }
         | RibUpdate::QueryUpdateGroupSnapshot { .. }
         | RibUpdate::PrepareOutboundPrefixLimits { .. }
         | RibUpdate::StageOutboundPrefixLimits { .. }

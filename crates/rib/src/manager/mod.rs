@@ -7346,6 +7346,9 @@ impl RibManager {
             RibUpdate::QueryOutboundConvergence { reply } => {
                 let _ = reply.send(self.outbound_convergence());
             }
+            RibUpdate::QueryRestartRecovery { reply } => {
+                let _ = reply.send(self.restart_recovery());
+            }
             RibUpdate::QueryUpdateGroupSnapshot { reply } => {
                 self.handle_query_update_group_snapshot(reply);
             }

@@ -67,7 +67,7 @@ Eligible reads may run between outbound slices and inside owned work, once they 
 | Eligible, may send a frame | `refresh` | `SendRouteRefresh` |
 | Barrier, cancelable | `snapshot` | `ConfirmDownImport`, `QueryWarmCheckpointState` |
 | Barrier with its own wait | `replay` | `ReplayOutbound` |
-| Barrier, close | `stop` | `Stop`, `StopForReconnect`, `BfdDown`, `Shutdown`, `ShutdownForReplacement`, `PurgeReset`, `AdministrativeReset`, `CollisionDump`, `ResetTcpAoAfterFailedMutation`, `ResetEvpnRecoverySession` |
+| Barrier, close | `stop` | `Stop`, `StopForReconnect`, `BfdDown`, `Shutdown`, `ShutdownForRestart`, `ShutdownForReplacement`, `PurgeReset`, `AdministrativeReset`, `CollisionDump`, `ResetTcpAoAfterFailedMutation`, `ResetEvpnRecoverySession` |
 | Barrier, close when its check holds | `stop` or `change` | `CheckLinks` (this connection's link is down) |
 | Barrier, close its caller can withdraw | `restart`, or `change` when its check fails | `CloseForGracefulRestart` (Established with ordinary or long-lived graceful restart) |
 | Barrier, keeps an Established session | `change` | `BfdWithhold`, `ShutdownUnlessEstablished`, `ShutdownUnlessConnected`, `CollisionDumpUnlessEstablished` |

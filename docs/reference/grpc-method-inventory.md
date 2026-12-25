@@ -248,11 +248,12 @@ shape itself does not raise the tier.
 | `AddEvpnRoute` | `operator_only` | Originates EVPN Type 2/3/5; can blackhole an L2 segment by hijacking a MAC, or steer Type 5 traffic. |
 | `DeleteEvpnRoute` | `operator_only` | Same risk class. |
 
-### ControlService (5 RPCs)
+### ControlService (6 RPCs)
 
 | RPC | Tier | Notes |
 |-----|------|-------|
 | `Shutdown` | `operator_only` | Process termination. Worst-case outage primitive on the daemon. |
+| `PrepareRestart` | `operator_only` | For 5 minutes, changes the next SIGTERM or SIGINT: neighbors with plain Graceful Restart are closed without a NOTIFICATION and keep forwarding on routes nobody updates. Also discloses the neighbor list. Outside the narrow v1 contract. |
 | `CheckLiveness` | `read` | Authenticated response carrying only the process `incarnation`: the gRPC handler answered, and a changed value means the daemon restarted. No actor readiness or topology; outside the narrow v1 contract. |
 | `GetHealth` | `sensitive_read` | Core-actor readiness plus `active_peers` and `total_routes`; the counts reveal operational state and route volume. |
 | `GetMetrics` | `sensitive_read` | Returns Prometheus-shaped counters; volumetric metadata leaks RIB size, peer count, churn rate. |
@@ -287,11 +288,11 @@ shape itself does not raise the tier.
 
 | Tier | Count | % |
 |------|------:|--:|
-| `read` | 1 | 0.8% |
-| `sensitive_read` | 75 | 56.4% |
-| `mutating` | 22 | 16.5% |
-| `operator_only` | 35 | 26.3% |
-| **Total** | **133** | **100%** |
+| `read` | 1 | 0.7% |
+| `sensitive_read` | 75 | 56.0% |
+| `mutating` | 22 | 16.4% |
+| `operator_only` | 36 | 26.9% |
+| **Total** | **134** | **100%** |
 
 (Counts include `SetGracefulShutdown` as one `NeighborService` RPC. The total
 includes the four `gnmi.gNMI` RPCs; the remainder are native `rustbgpd.v1`

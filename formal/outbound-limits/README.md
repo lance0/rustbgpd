@@ -27,6 +27,10 @@ withdrawals. That record can be refused for lack of room.
   without a record, and then a resync is pending that corrects it.
 - `NoGrowth`: a message that adds a prefix never leaves the client above its
   limit.
+- `Marked`: a resync that leaves the client with the whole table and no resend
+  also ends the blocking episode, even if the table exactly fits the limit.
+- `Honest`: with nothing pending, a client that lacks a prefix of the table is
+  marked as blocking.
 - `Exact`: usage and the advertised list show what the client was sent. Two
   exceptions: during a rebuild usage is reported as unknown, and a client that
   fell behind without a limit shows its group's table.
@@ -58,13 +62,49 @@ other rules hold in these states: the next resync brings the client down to the
 limit. [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md) documents the
 gap.
 
+## Replay in the RIB
+
+The [replay test](../../crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.rs)
+puts random histories of this model through the RIB, once with resyncs in one
+turn and once in pages. After each event it compares how many current and how
+many withdrawn prefixes the client holds, the usage that the RIB shows, and
+whether it accepted the limit. No message may add a prefix and leave the client
+above its limit. It is an ordinary `cargo test` and needs no TLC.
+
+[cases.sh](cases.sh) writes the
+[histories](../../crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.txt):
+375 of 12 events, each of which begins with a client that stops reading. After a
+change to the model, write that file again:
+
+```sh
+formal/outbound-limits/cases.sh >crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.txt
+```
+
+`just check-outbound-limits` fails while the file is not current. To replay
+others, such as 5000 of 24 events with seed 7, set `OUTBOUND_LIMIT_CASES` to the
+absolute path of a file from `formal/outbound-limits/cases.sh 5000 24 7`.
+
+A difference means that the model or the RIB is wrong; the replay can't tell
+which. It can't see a rule that is wrong in both. A history can't express:
+
+- An event in the middle of the RIB's work: between two pages, or between a
+  resync and the resend that follows it. [LimitCases](LimitCases.tla) lets the
+  RIB finish after each event.
+- Several prefixes in one event, or a client that reads only some messages.
+- Which prefixes the client holds. The test compares numbers, because the model
+  leaves open which ones a limit admits.
+- A resend that repeats what the client has, or the work it takes.
+- The `blocking` mark, gauges, BMP statistics and the advertised list.
+- A second limited client, whose resend waits for a later turn.
+- What the model leaves out, see [Limits](#limits).
+
 ## Where the rules come from
 
 No RFC defines this limit.
 
 | Rule | Source |
 |---|---|
-| `Settled`, `Within`, `NoGrowth`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
+| `Settled`, `Within`, `NoGrowth`, `Marked`, `Honest`, `Exact`, `Checked` | Our own documentation only: `max_prefixes_out_ipv4_unicast` and `max_prefixes_out_ipv6_unicast` in the [configuration reference](../../docs/reference/configuration.md#neighbors), and [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md#reload-and-transaction-semantics) |
 | `NothingLost` | RFC 4271 §9.1.3: a route that is no longer advertised is withdrawn |
 | `Served` | Internal consistency; no outside source |
 
@@ -78,6 +118,9 @@ Each breaks one rule. TLC must exit with 12 and name the invariant.
 | `early-resend`: the resend after a removal does not wait for a resync that is due | `Exact` |
 | `early-raise`: the resend after a raise does not wait for withdrawals that the client's own set does not count, as shipped before the fix | `NoGrowth` |
 | `early-end`: a paged resync ends the resend after a raise although the limit still withholds a prefix and has room | `Settled` |
+| `keep-mark`: a resync in one turn does not clear the blocking mark before it decides again | `Marked` |
+| `no-count`: the last page does not compare the client's own set with its group's table | `Marked` |
+| `blind`: every resync ends the blocking episode, although the limit withholds a prefix | `Honest` |
 | `seed`: a first limit starts from the group's table although a record exists | `Exact`, `Checked` |
 | `group-count`: a check during a rebuild ignores the group's count | `Checked` |
 | `no-check`: every limit is accepted | `Within` |
@@ -97,7 +140,7 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 | `Commits` | `outbound_prefix_limits.rs` `enforce_outbound_prefix_limits`, `admit_batch_into`; called from `distribution/mod.rs` `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `Shown`, `Usage` | `outbound_prefix_limits.rs` `outbound_prefix_limit_rows`, `outbound_family_usage`, `outbound_limit_install_usage` |
 | `Change` | `distribution/mod.rs` `distribute_changes`; `update_groups.rs` `defer_unsent_outbound_pass`, `capture_group_admitted_keys`, `record_group_recovery_refusal` |
-| `Resync`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory`, `settle_limit_recovery` |
+| `Resync`, `Recheck`, `Synced`, `Settle` | `mod.rs` `resync_dirty_peers_with_readiness`; `update_groups/views.rs` `assemble_group_resync`; `update_groups.rs` `clear_grouped_member_synced`; `outbound_prefix_limits.rs` `settle_limit_inventory`, `begin_limit_recheck`, `settle_limit_recovery` |
 | `Headroom` | `outbound_prefix_limits.rs` `recover_outbound_limit_headroom` |
 | `Eligible`, `StartPages` | `initial_member_replay.rs` `resync_reconcile_refusal`, `enroll_grouped_reconcile` |
 | `Page`, `EndPages` | `initial_member_replay.rs` `send_initial_member_page`, `sweep_initial_member_page`, `commit_initial_member_batch`, `complete_initial_member_replay`; `initial_member_replay/changes.rs` `record_initial_replay_changes` |
@@ -109,15 +152,19 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 ## Limits
 
 A row is a prefix: the model has no attributes, paths or second family. The
-client reads an admitted message at once. A page holds one prefix. A client that
-left its group and caught up stays readable and stays out; the
-[owed withdrawal model](../owed-withdrawals/README.md) covers private tables and
-moves between groups. The paged first table of a client that never joins a
-group is left out: `rewind_blocked_table` starts it over when a limit that
-withheld a prefix is raised or removed. Also left out are selection deferral, a
-pending ORF, sessions that come up between the check and the commit of an edit,
-and the undo of an edit, which is an edit in the other direction. The model
-checks the client's prefixes, not duplicate messages.
+table is what the client can be sent: a route that the export check refuses for
+it is not in it. The client reads an admitted message at once. A page holds one
+prefix. A client that left its group and caught up stays readable and stays
+out; the [owed withdrawal model](../owed-withdrawals/README.md) covers private
+tables and moves between groups. The paged first table of a client that never
+joins a group is left out: `rewind_blocked_table` starts it over when a limit
+that withheld a prefix is raised or removed. `Marked` speaks about the end of a
+resync: if the withheld prefix goes away while the client is at its limit and
+nothing is pending, the mark stays until the next resync or until the client
+has room. Also left out are selection deferral, a pending ORF, sessions that
+come up between the check and the commit of an edit, and the undo of an edit,
+which is an edit in the other direction. The model checks the client's
+prefixes, not duplicate messages.
 
 ## What this model assumes about others
 

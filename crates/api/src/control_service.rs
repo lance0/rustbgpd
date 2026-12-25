@@ -3,11 +3,13 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot, watch};
 use tonic::{Request, Response, Status};
-use tracing::info;
+use tracing::{info, warn};
 
+use crate::actor_read::{peer_manager_read, rib_manager_read};
 use crate::authz::AuthTier;
 use crate::health_probe::{CoreReadinessError, CoreReadinessProbe, DaemonGate};
-use crate::peer_types::{PeerManagerCommand, PeerManagerReadinessQuery};
+use crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT;
+use crate::peer_types::{PeerInfo, PeerManagerCommand, PeerManagerReadinessQuery};
 use crate::proto;
 use crate::server::read_only_rejection;
 use rustbgpd_rib::{RibReadinessQuery, RibUpdate};
@@ -22,11 +24,15 @@ pub type MrtTriggerTx = mpsc::Sender<oneshot::Sender<Result<PathBuf, String>>>;
 /// queued or in-flight dump (an already-published file stays committed).
 pub const MRT_DUMP_TIMEOUT: Duration = Duration::from_mins(30);
 
+/// How long a prepared restart waits for its SIGTERM or SIGINT.
+const PREPARED_RESTART_WINDOW: Duration = Duration::from_mins(5);
+
 /// Daemon lifecycle and observability service.
 ///
 /// `GetHealth` returns uptime, peer count, and route count.
 /// `GetMetrics` returns Prometheus text exposition.
 /// `Shutdown` triggers coordinated daemon shutdown via a watch channel.
+/// `PrepareRestart` prepares the next signal stop as a planned restart.
 pub struct ControlService {
     max_tier: AuthTier,
     start_time: tokio::time::Instant,
@@ -137,6 +143,53 @@ fn health_probe_status(error: CoreReadinessError) -> Status {
     }
 }
 
+fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor {
+    let close = peer.negotiated_session.as_ref().map_or(
+        rustbgpd_transport::PreparedRestartClose {
+            reason: if peer.stale {
+                "the session did not answer"
+            } else {
+                "not established"
+            },
+            ..Default::default()
+        },
+        |session| session.prepared_restart,
+    );
+    proto::PreparedRestartNeighbor {
+        address: peer.address.to_string(),
+        interface: peer.interface.clone().unwrap_or_default(),
+        without_notification: close.without_notification,
+        keeps_routes_seconds: close.keeps_routes_for.as_secs(),
+        reason: close.reason.to_owned(),
+    }
+}
+
+impl ControlService {
+    /// The checks of `PrepareRestart`: what a prepared stop does with each
+    /// neighbor, or why no restart can be prepared now.
+    async fn check_prepare_restart(&self) -> Result<Vec<proto::PreparedRestartNeighbor>, Status> {
+        let recovery = tokio::time::timeout(
+            RIB_SNAPSHOT_TIMEOUT,
+            rib_manager_read(&self.rib_query_tx, |reply| {
+                RibUpdate::QueryRestartRecovery { reply }
+            }),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("RIB read timed out; no restart is prepared"))??;
+        if let Some(waiting) = recovery {
+            return Err(Status::failed_precondition(format!(
+                "the last start is not finished: {waiting}; a restart now would lose routes, so no restart is prepared"
+            )));
+        }
+        let mut peers = peer_manager_read(&self.peer_mgr_tx, |reply| {
+            PeerManagerCommand::ListPeers { reply }
+        })
+        .await?;
+        peers.sort_by(|a, b| (a.address, &a.interface).cmp(&(b.address, &b.interface)));
+        Ok(peers.iter().map(prepared_restart_neighbor).collect())
+    }
+}
+
 #[tonic::async_trait]
 impl proto::control_service_server::ControlService for ControlService {
     async fn check_liveness(
@@ -189,6 +242,50 @@ impl proto::control_service_server::ControlService for ControlService {
 
         Ok(Response::new(proto::MetricsResponse {
             prometheus_text: text,
+        }))
+    }
+
+    async fn prepare_restart(
+        &self,
+        request: Request<proto::PrepareRestartRequest>,
+    ) -> Result<Response<proto::PrepareRestartResponse>, Status> {
+        if let Some(status) = read_only_rejection(self.max_tier) {
+            return Err(status);
+        }
+        let gate = self
+            .gate
+            .as_ref()
+            .ok_or_else(|| Status::unavailable("this server cannot prepare a restart"))?;
+        if request.into_inner().cancel {
+            if gate.take_prepared_restart() {
+                info!("prepared restart canceled; the next stop sends every neighbor a Cease");
+            }
+            return Ok(Response::new(proto::PrepareRestartResponse::default()));
+        }
+        let request = gate.begin_prepare_restart();
+        let neighbors = self.check_prepare_restart().await;
+        // A request that failed its checks must not speak for a later one.
+        let current = if neighbors.is_ok() {
+            gate.prepare_restart(request, PREPARED_RESTART_WINDOW)
+        } else {
+            gate.is_latest_prepare_request(request)
+        };
+        if !current {
+            return Err(if gate.is_shutting_down() {
+                Status::failed_precondition("the daemon is shutting down")
+            } else {
+                Status::aborted("a later prepare-restart or cancel replaced this request")
+            });
+        }
+        let neighbors = neighbors?;
+        warn!(
+            valid_seconds = PREPARED_RESTART_WINDOW.as_secs(),
+            without_notification = neighbors.iter().filter(|n| n.without_notification).count(),
+            "restart prepared: the next SIGTERM or SIGINT closes these neighbors without a NOTIFICATION"
+        );
+        Ok(Response::new(proto::PrepareRestartResponse {
+            valid_seconds: u32::try_from(PREPARED_RESTART_WINDOW.as_secs()).unwrap_or(u32::MAX),
+            neighbors,
         }))
     }
 
@@ -366,6 +463,212 @@ mod tests {
         assert!(signal < response);
         assert!(!body.contains("tokio::spawn"));
         assert!(!body.contains("PeerManagerCommand::Shutdown"));
+    }
+
+    /// Call `PrepareRestart` with actors that answer `recovery` and `peers`.
+    async fn prepare_restart(
+        gate: &DaemonGate,
+        max_tier: AuthTier,
+        cancel: bool,
+        recovery: Option<&str>,
+        peers: Vec<PeerInfo>,
+    ) -> Result<proto::PrepareRestartResponse, Status> {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let svc = ControlService::new(
+            max_tier,
+            tokio::time::Instant::now(),
+            BgpMetrics::new(),
+            peer_tx,
+            rib_tx,
+            shutdown_tx,
+            None,
+        )
+        .with_gate(gate.clone());
+        let recovery = recovery.map(str::to_owned);
+        let actors = async move {
+            if let Some(RibUpdate::QueryRestartRecovery { reply }) = rib_rx.recv().await {
+                reply.send(recovery).unwrap();
+            }
+            if let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await {
+                assert!(reply.send(peers).is_ok());
+            }
+            std::future::pending::<()>().await;
+        };
+        let request = Request::new(proto::PrepareRestartRequest { cancel });
+        tokio::select! {
+            response = svc.prepare_restart(request) => response.map(Response::into_inner),
+            () = actors => unreachable!(),
+        }
+    }
+
+    #[tokio::test]
+    async fn prepare_restart_reports_each_neighbor_and_prepares_one_stop() {
+        let mut keeps = crate::test_support::peer_info("192.0.2.1".parse().unwrap());
+        let mut session = crate::test_support::negotiated_session("192.0.2.254", None);
+        session.prepared_restart = rustbgpd_transport::PreparedRestartClose {
+            without_notification: true,
+            keeps_routes_for: Duration::from_mins(2),
+            reason: "graceful restart",
+        };
+        keeps.negotiated_session = Some(session);
+        let mut down = crate::test_support::peer_info("fe80::2".parse().unwrap());
+        down.interface = Some("eth1".to_owned());
+        down.negotiated_session = None;
+        let mut stale = crate::test_support::peer_info("192.0.2.3".parse().unwrap());
+        stale.negotiated_session = None;
+        stale.stale = true;
+
+        let gate = DaemonGate::new();
+        let peers = vec![keeps, down, stale];
+        let response = prepare_restart(&gate, AuthTier::OperatorOnly, false, None, peers)
+            .await
+            .unwrap();
+        assert_eq!(response.valid_seconds, 300);
+        let rows: Vec<_> = response
+            .neighbors
+            .iter()
+            .map(|n| {
+                (
+                    n.address.as_str(),
+                    n.interface.as_str(),
+                    n.without_notification,
+                    n.keeps_routes_seconds,
+                    n.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("192.0.2.1", "", true, 120, "graceful restart"),
+                ("192.0.2.3", "", false, 0, "the session did not answer"),
+                ("fe80::2", "eth1", false, 0, "not established"),
+            ]
+        );
+        assert!(gate.take_prepared_restart());
+        assert!(!gate.take_prepared_restart(), "one stop only");
+    }
+
+    #[tokio::test]
+    async fn prepare_restart_that_is_refused_or_canceled_prepares_nothing() {
+        let operator = AuthTier::OperatorOnly;
+        let gate = DaemonGate::new();
+        let waiting = Some("still waiting");
+        // A refused request ends the earlier preparation too.
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), PREPARED_RESTART_WINDOW));
+        let status = prepare_restart(&gate, operator, false, waiting, Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(status.message().contains("still waiting"), "{status}");
+        assert!(
+            status.message().contains("no restart is prepared"),
+            "{status}"
+        );
+        assert!(!gate.take_prepared_restart());
+
+        // A caller without the right to prepare can't end one either.
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), PREPARED_RESTART_WINDOW));
+        let status = prepare_restart(&gate, AuthTier::SensitiveRead, false, None, Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        assert!(gate.take_prepared_restart());
+
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), PREPARED_RESTART_WINDOW));
+        let response = prepare_restart(&gate, operator, true, waiting, Vec::new())
+            .await
+            .unwrap();
+        assert_eq!(response, proto::PrepareRestartResponse::default());
+        assert!(!gate.take_prepared_restart());
+
+        gate.begin_shutdown();
+        let status = prepare_restart(&gate, operator, false, None, Vec::new())
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert!(!gate.take_prepared_restart());
+    }
+
+    /// A request still waiting for the RIB must not undo a later cancel or a
+    /// later request, and must not say that no restart is prepared when a
+    /// later one prepared it.
+    #[tokio::test]
+    async fn a_slow_prepare_restart_does_not_undo_a_later_request() {
+        let waiting = Some("still waiting");
+        // The later request (cancel, RIB answer, whether it prepares), and the
+        // RIB answer to the slow one.
+        for (cancel, later_answer, prepares, slow_answer) in [
+            (true, None, false, None),
+            (false, waiting, false, None),
+            (false, None, true, None),
+            (false, None, true, waiting),
+        ] {
+            let case = format!("{cancel} {later_answer:?} {slow_answer:?}");
+            let gate = DaemonGate::new();
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            let (rib_tx, mut rib_rx) = mpsc::channel(1);
+            let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+            let svc = ControlService::new(
+                AuthTier::OperatorOnly,
+                tokio::time::Instant::now(),
+                BgpMetrics::new(),
+                peer_tx,
+                rib_tx,
+                shutdown_tx,
+                None,
+            )
+            .with_gate(gate.clone());
+            let slow =
+                svc.prepare_restart(Request::new(proto::PrepareRestartRequest { cancel: false }));
+            let later = async {
+                let Some(RibUpdate::QueryRestartRecovery { reply }) = rib_rx.recv().await else {
+                    panic!("the slow request asks the RIB");
+                };
+                let operator = AuthTier::OperatorOnly;
+                let later = prepare_restart(&gate, operator, cancel, later_answer, Vec::new());
+                assert_eq!(later.await.is_ok(), cancel || prepares, "{case}");
+                reply.send(slow_answer.map(str::to_owned)).unwrap();
+                if slow_answer.is_some() {
+                    return;
+                }
+                let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await else {
+                    panic!("the slow request asks for the neighbors");
+                };
+                assert!(reply.send(Vec::new()).is_ok());
+            };
+            let (slow, ()) = tokio::join!(slow, later);
+            assert_eq!(slow.unwrap_err().code(), tonic::Code::Aborted, "{case}");
+            assert_eq!(gate.take_prepared_restart(), prepares, "{case}");
+        }
+    }
+
+    /// The RIB takes the question and never answers.
+    #[tokio::test(start_paused = true)]
+    async fn prepare_restart_that_times_out_ends_the_earlier_preparation() {
+        let gate = DaemonGate::new();
+        assert!(gate.prepare_restart(gate.begin_prepare_restart(), PREPARED_RESTART_WINDOW));
+        let (peer_tx, _peer_rx) = mpsc::channel(1);
+        let (rib_tx, _rib_rx) = mpsc::channel(1);
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let svc = ControlService::new(
+            AuthTier::OperatorOnly,
+            tokio::time::Instant::now(),
+            BgpMetrics::new(),
+            peer_tx,
+            rib_tx,
+            shutdown_tx,
+            None,
+        )
+        .with_gate(gate.clone());
+        let status = svc
+            .prepare_restart(Request::new(proto::PrepareRestartRequest { cancel: false }))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert!(!gate.take_prepared_restart());
     }
 
     #[tokio::test]

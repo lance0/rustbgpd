@@ -1498,7 +1498,7 @@ impl PeerManager {
         Self::peer_shutdown_outcome(address, context, handle.shutdown_until(deadline_at).await)
     }
 
-    fn peer_shutdown_outcome(
+    pub(super) fn peer_shutdown_outcome(
         address: std::net::IpAddr,
         context: &'static str,
         outcome: Result<

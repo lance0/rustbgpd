@@ -1535,9 +1535,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Each page also compares the rows it built with the old
-  table, and one page of rows that input changed in the old table since. The
-  commit starts only once both are used up, and takes the finished comparison
-  without reading the tables
+  table, and one page of rows that input changed in the old table since, or
+  routes that the old policy denied since. The commit starts only once both
+  are used up, and takes the finished comparison without reading the tables
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
   and counts the cause under `reload_build`. Membership changes and outbound
@@ -1582,9 +1582,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   finishes its initial replay while the batch waits for a joining peer's
   table, the batch reuses that table and builds only the missing destinations.
   Below 10,000 winners, and
-  for larger or more complex policies or batches spanning multiple groups,
-  one turn builds any missing destination table, compares the tables and
-  commits the members (`apply_batched_group_transition` in
+  for batches spanning multiple groups, one turn builds any missing
+  destination table, compares the tables and commits the members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
   A cohort that cannot move together, such as one that also sends another
   family, joins the remaining members below.

@@ -676,6 +676,21 @@ enum Command {
         yes: bool,
     },
 
+    /// Prepare the daemon for a planned restart
+    ///
+    /// For 5 minutes, the next SIGTERM or SIGINT is a planned restart: static
+    /// neighbors with plain graceful restart (RFC 4724) are closed without a
+    /// NOTIFICATION, so they keep the routes. Prints which neighbors keep the
+    /// routes and for how long. Refused while the last start is not finished.
+    /// `rbgp shutdown` does not use it.
+    ///
+    /// Example: rbgp prepare-restart && systemctl restart rustbgpd
+    PrepareRestart {
+        /// End the preparation; the next stop is an ordinary one
+        #[arg(long)]
+        cancel: bool,
+    },
+
     /// Trigger an on-demand MRT dump
     MrtDump,
 
@@ -3448,6 +3463,7 @@ const SCOPED_GLOBALS: &[(&str, ScopedGlobal)] = &[
             "mrt-dump",
             "policy check",
             "policy fmt",
+            "prepare-restart",
             "top",
             "watch",
         ]),
@@ -3576,6 +3592,7 @@ const ROOT_HELP_GROUPS: &[(&str, &[&str])] = &[
             "dynamic-neighbor",
             "fib-table",
             "gshut",
+            "prepare-restart",
             "shutdown",
         ],
     ),
@@ -4617,6 +4634,7 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::Watch { .. }
         | Command::Events { .. }
         | Command::Doctor { .. }
+        | Command::PrepareRestart { .. }
         | Command::MrtDump
         | Command::Metrics
         | Command::Top { .. }
@@ -4681,6 +4699,26 @@ fn json_no_effect(command: &Command) -> Option<&'static str> {
                 },
         } => Some("`diff snapshot from-bmp`; output is always an NDJSON snapshot"),
         _ => None,
+    }
+}
+
+/// The commands that act on the daemon process. They are out of `run` because
+/// each arm there adds to its frame, which nearly fills the stack of a test
+/// thread in a debug build.
+async fn run_control(
+    command: Command,
+    connection: connection::Connection,
+    json: bool,
+) -> Result<(), CliError> {
+    match command {
+        Command::Shutdown { reason, .. } => {
+            commands::control::shutdown(connection, reason, json).await
+        }
+        Command::PrepareRestart { cancel } => {
+            commands::control::prepare_restart(connection, cancel, json).await
+        }
+        Command::MrtDump => commands::control::mrt_dump(connection, json).await,
+        _ => unreachable!("run sends only the three commands above"),
     }
 }
 
@@ -6218,10 +6256,10 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         Command::Health { liveness } => commands::control::health(connection, json, liveness).await,
         Command::Doctor { .. } => unreachable!("handled before connect"),
         Command::Metrics => commands::control::metrics(connection).await,
-        Command::Shutdown { reason, .. } => {
-            commands::control::shutdown(connection, reason, json).await
+        command
+        @ (Command::Shutdown { .. } | Command::PrepareRestart { .. } | Command::MrtDump) => {
+            run_control(command, connection, json).await
         }
-        Command::MrtDump => commands::control::mrt_dump(connection, json).await,
         Command::Reload { .. } => {
             let (deadline, timeout) = reload_deadline.expect("set for reload above");
             let result = commands::config::reload(connection, deadline, timeout, json).await;

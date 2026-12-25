@@ -695,6 +695,25 @@ where
     }
 }
 
+/// Write a marker that is already in place again, so that its time starts now.
+/// `Err` says why no new marker is visible; the old one is then still there.
+async fn renew_gr_restart_marker(
+    store: GrRestartMarkerStore,
+    restart_duration: Duration,
+    checkpoint_generation: Option<String>,
+) -> Result<(), String> {
+    match bounded_gr_marker_io(GR_MARKER_IO_DEADLINE, move || {
+        store.write_selected(restart_duration, checkpoint_generation.as_deref())
+    })
+    .await
+    {
+        Some(Ok(_)) => Ok(()),
+        Some(Err(error)) if error.visible_outcome.is_some() => Ok(()),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("the write took too long".to_owned()),
+    }
+}
+
 struct BmpRuntime {
     control_tx: mpsc::Sender<rustbgpd_bmp::BmpControlEvent>,
     reconnect_shutdown_tx: watch::Sender<bool>,
@@ -1805,6 +1824,27 @@ async fn query_warm_checkpoint_capture(
         .map_err(|_| "peer manager exited before warm checkpoint query".to_string())?;
     rx.await
         .map_err(|_| "peer manager dropped warm checkpoint query".to_string())?
+}
+
+/// The shortest time an established neighbor keeps our routes after the stop,
+/// by our settings. `None` when no neighbor keeps them, or when one session
+/// did not answer: a longer time than the real one would mislead.
+async fn shortest_kept_routes(peer_mgr_tx: &mpsc::Sender<PeerManagerCommand>) -> Option<Duration> {
+    let (reply, rx) = oneshot::channel();
+    peer_mgr_tx
+        .send(PeerManagerCommand::ListPeers { reply })
+        .await
+        .ok()?;
+    let peers = rx.await.ok()?;
+    if peers.iter().any(|peer| peer.stale) {
+        return None;
+    }
+    peers
+        .iter()
+        .filter_map(|peer| peer.negotiated_session.as_ref())
+        .map(|session| session.prepared_restart.keeps_routes_for)
+        .filter(|keeps| !keeps.is_zero())
+        .min()
 }
 
 /// Whether an interface-only neighbor runs GTSM (ADR-0142): the IPv6
@@ -7566,6 +7606,7 @@ async fn run<T>(
     let mut grpc_exited = false;
     let mut dampening_control_exited = false;
     let mut rpc_shutdown_closed = false;
+    let mut stopped_by_signal = false;
     loop {
         if initial_peer_boot_failed {
             break;
@@ -7582,10 +7623,12 @@ async fn run<T>(
             biased;
             _ = sigint.recv() => {
                 info!("received SIGINT");
+                stopped_by_signal = true;
                 break;
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM");
+                stopped_by_signal = true;
                 break;
             }
             changed = rpc_shutdown_rx.changed(), if !rpc_shutdown_closed => {
@@ -8013,6 +8056,9 @@ async fn run<T>(
     // watchdog registrations and the acquire-to-registration physical gap.
     daemon_gate.begin_shutdown();
     sd_notify.stopping();
+    // Read once, now. The Shutdown RPC stops the daemon for good and a failed
+    // component stops it without a plan, so neither uses a preparation.
+    let mut restart_prepared = daemon_gate.take_prepared_restart() && stopped_by_signal;
     runtime_config_lock.close();
     let _ = dampening_control_stop.send(true);
     info!("initiating coordinated shutdown");
@@ -8171,6 +8217,7 @@ async fn run<T>(
         );
     }
 
+    let mut written_marker = None;
     if !initial_peer_boot_failed && let Some(restart_time_secs) = restart_time_secs {
         let restart_duration = Duration::from_secs(restart_time_secs);
         let store = gr_restart_marker_store.clone();
@@ -8208,6 +8255,7 @@ async fn run<T>(
             }
             if let Some(visible) = publication.visible {
                 let outcome = visible.outcome;
+                written_marker = Some((restart_duration, outcome.checkpoint_generation.clone()));
                 if visible.durability == GrRestartMarkerDurability::VisibleDirectorySyncUncertain {
                     warn!(
                         marker = %gr_restart_marker_path.display(),
@@ -8397,6 +8445,16 @@ async fn run<T>(
         warn!(reason, "stopped waiting for EVPN Type 3 IMET withdrawal");
     }
 
+    let kept_routes = if restart_prepared {
+        let wait = Some(Duration::from_secs(1));
+        match shutdown_wait(wait, &stop_waiting, shortest_kept_routes(&peer_mgr_tx)).await {
+            ShutdownWait::Completed(kept) => kept,
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // The sessions close in batches. From here the RIB sends nothing more, so
     // that the routes of a session closed early are not withdrawn from a
     // neighbor that is still up and keeps them through the restart. The end
@@ -8413,11 +8471,51 @@ async fn run<T>(
         );
     }
 
+    // The marker above is there in case the daemon is killed while it stops.
+    // The steps since then can take longer than a short restart time, and the
+    // neighbors count from the close of their session: start its time again.
+    let mut marker_renewed = false;
+    if let (Some(store), Some((duration, generation))) =
+        (gr_restart_marker_store.clone(), written_marker)
+    {
+        match renew_gr_restart_marker(store, duration, generation).await {
+            Ok(()) => marker_renewed = true,
+            Err(error) => warn!(
+                marker = %gr_restart_marker_path.display(),
+                %error,
+                "the GR restart marker could not be written again before the sessions close; it runs out earlier"
+            ),
+        }
+    }
+    // Without the marker the next start is not a restart to the neighbors, so
+    // they must not keep routes for it.
+    if restart_prepared && !marker_renewed {
+        warn!(
+            "prepared restart: the restart marker was not written, so every neighbor is sent a Cease"
+        );
+        restart_prepared = false;
+    }
+    if restart_prepared {
+        info!(
+            "prepared restart: neighbors with plain graceful restart are closed without a NOTIFICATION and keep the routes"
+        );
+        bfd_runtime_handle.repeat_final_admin_down();
+    }
+
+    // The neighbors count the restart time from the close of their session,
+    // and the first batch closes right after this.
+    let sessions_close_from = std::time::Instant::now();
+
     // 2. Tell PeerManager to shut down and wait for it to finish draining all
     // peers (unless the supervision arm already observed its exit and consumed
     // the handle).
     let peer_manager_drain = shutdown_wait(None, &stop_waiting, async {
-        let _ = peer_mgr_tx.send(PeerManagerCommand::Shutdown).await;
+        let stop = if restart_prepared {
+            PeerManagerCommand::ShutdownForRestart
+        } else {
+            PeerManagerCommand::Shutdown
+        };
+        let _ = peer_mgr_tx.send(stop).await;
         if !peer_mgr_exited && let Err(e) = peer_mgr_handle.await {
             error!(error = %e, "peer manager task panicked");
         }
@@ -8530,6 +8628,20 @@ async fn run<T>(
     drop(metrics_stop);
     if !metrics_supervisor_exited && let Err(error) = metrics_handle.await {
         error!(%error, "metrics/readiness supervisor panicked");
+    }
+    if restart_prepared {
+        if let Some(kept_routes) = kept_routes {
+            info!(
+                seconds = kept_routes
+                    .saturating_sub(sessions_close_from.elapsed())
+                    .as_secs(),
+                "prepared restart: start the daemon again now; by our settings the first neighbor removes the kept routes in this many seconds"
+            );
+        } else {
+            info!(
+                "prepared restart: start the daemon again now; the time that neighbors keep the routes is not known"
+            );
+        }
     }
     info!("rustbgpd exiting");
     component_failed
@@ -11026,7 +11138,11 @@ mod tests {
             ),
             find("imet_controller.withdraw_all(&rib_tx).await"),
             find("rib_tx.send(RibUpdate::CloseOutbound)"),
-            find("peer_mgr_tx.send(PeerManagerCommand::Shutdown).await"),
+            // The restart marker's time starts again right before the close.
+            find("renew_gr_restart_marker(store, duration, generation).await"),
+            find("restart_prepared && !marker_renewed"),
+            find("let sessions_close_from = std::time::Instant::now();"),
+            find("peer_mgr_tx.send(stop).await"),
             find("if let Some(handle) = blackhole_handle"),
             find("if let Some(handle) = fib_runtime_handle"),
             find("bfd_runtime_handle.shutdown().await"),
@@ -11039,9 +11155,7 @@ mod tests {
             "coordinated shutdown must attempt peer-visible withdrawals before Cease"
         );
         assert_eq!(
-            production
-                .matches("send(PeerManagerCommand::Shutdown)")
-                .count(),
+            production.matches("peer_mgr_tx.send(stop)").count(),
             1,
             "coordinated shutdown must retain one PeerManager shutdown command"
         );
@@ -14066,6 +14180,31 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         assert!(retention >= Duration::from_secs(16));
         assert!(retention <= Duration::from_secs(17));
         store.remove().unwrap();
+    }
+
+    /// The first marker of a slow stop can run out before the sessions close.
+    #[tokio::test]
+    async fn renewed_restart_marker_counts_from_the_second_write() {
+        let restart = Duration::from_mins(2);
+        let generation = Some("captured-generation".to_owned());
+        let (dir, store) = marker_store();
+        let now = SystemTime::now();
+        write_test_legacy(&store, restart, generation.as_deref(), now - restart).unwrap();
+        assert!(store.read().unwrap().unwrap().expires_at <= now);
+
+        renew_gr_restart_marker(store.clone(), restart, generation.clone())
+            .await
+            .unwrap();
+        let renewed = store.read().unwrap().unwrap();
+        assert!(renewed.expires_at > now + restart - Duration::from_secs(2));
+        assert_eq!(renewed.checkpoint_generation, generation);
+
+        // A directory in its place makes the write fail.
+        store.remove().unwrap();
+        std::fs::create_dir(dir.path().join(GR_RESTART_MARKER_FILE)).unwrap();
+        renew_gr_restart_marker(store, restart, None)
+            .await
+            .unwrap_err();
     }
 
     #[test]
