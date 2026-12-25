@@ -130,6 +130,7 @@ impl<'a> TypedExport<'a> {
         &mut self,
         attrs: &Arc<AttrSet>,
         as_path: Option<&rustbgpd_wire::AsPath>,
+        checkpoint: &mut impl FnMut(),
     ) -> Arc<str> {
         if self.remaining == 0 || self.partition.is_none() {
             return Arc::from(
@@ -137,7 +138,7 @@ impl<'a> TypedExport<'a> {
             );
         }
         if self.memo.entries.len() >= crate::loc_rib::REGISTRATION_PAGE_SIZE {
-            self.memo.retire_with(&mut || {});
+            self.memo.retire_with(checkpoint);
         }
         let entry = ExportMemo::entry(&mut self.memo.entries, attrs);
         if entry.aspath.is_none() {
@@ -849,6 +850,7 @@ mod tests {
 
     #[test]
     fn typed_export_bounds_paths_of_rows_it_does_not_modify() {
+        let mut checkpoints = 0;
         let page = crate::loc_rib::REGISTRATION_PAGE_SIZE;
         let mut index = ExportIntern::default();
         let mut export = TypedExport::new(Some(&mut index), 2);
@@ -857,9 +859,12 @@ mod tests {
             let path = AsPath {
                 segments: vec![AsPathSegment::AsSequence(vec![n])],
             };
-            assert_eq!(&*export.aspath_str(&source, Some(&path)), n.to_string());
+            let rendered = export.aspath_str(&source, Some(&path), &mut || checkpoints += 1);
+            assert_eq!(&*rendered, n.to_string());
             assert!(export.memo.entries.len() <= page);
         }
+        // The two full pages before the last one left entry by entry.
+        assert!(checkpoints >= 2 * page, "{checkpoints}");
         export.retire(&mut || {});
     }
 
