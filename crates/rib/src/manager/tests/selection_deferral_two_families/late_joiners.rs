@@ -389,7 +389,6 @@ async fn waiting_clients_are_complete_after_an_event_in_between() {
     }
 }
 
-#[expect(clippy::too_many_lines, reason = "one timeline, with one event in it")]
 async fn event_in_between(event: Event, paged: bool) {
     let context = format!("{event:?}, paged {paged}");
     let (m, tx, early) = mid_release(matches!(event, Event::Hold), paged);
@@ -470,7 +469,7 @@ async fn event_in_between(event: Event, paged: bool) {
         read_until(&mut clients, since, end + Duration::from_secs(5)).await;
         let spent = ticks() - before;
         assert!(spent <= 6.0, "{spent} ticks beside a full writer");
-        assert!(blocked.markers.is_empty());
+        assert_eq!(blocked.markers, [] as [Duration; 0]);
         let end = since.elapsed() + Duration::from_secs(5);
         read_until(std::slice::from_mut(&mut blocked), since, end).await;
         clients.push(blocked);

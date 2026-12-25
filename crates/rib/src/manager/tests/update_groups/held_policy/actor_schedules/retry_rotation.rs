@@ -13,6 +13,10 @@ fn permit(prefix: Ipv4Prefix, length: Option<u8>, tag: u32) -> PolicyChain {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one schedule, checked from the hold to the last writer"
+)]
 async fn fast_pages_do_not_restart_the_parked_writer_rotation() {
     let page = u32::try_from(crate::loc_rib::REGISTRATION_PAGE_SIZE).unwrap();
     let rows = 6 * page + 1;
