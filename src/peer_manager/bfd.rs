@@ -796,6 +796,17 @@ impl PeerManager {
         }
     }
 
+    /// Tell the session that replaced `peer`'s crashed one that BFD failed,
+    /// if nothing has ended that failure since.
+    pub(super) fn repeat_bfd_down(&mut self, peer: IpAddr) {
+        if self.bfd_hold(peer) == Some(BfdHold::Failure)
+            && self.bfd_event_peer(peer).is_some()
+            && let Err(error) = self.enqueue_bfd_command(peer, BfdIntent::Down)
+        {
+            warn!(%peer, %error, "BFD down: failed to stop the replaced BGP session");
+        }
+    }
+
     // Existing transport clones can redial without asking the manager. Publish
     // the same restriction before issuing Start or queuing a stop.
     fn publish_bfd_scope(&self, peer: IpAddr, permit: Option<BfdPermit>) {

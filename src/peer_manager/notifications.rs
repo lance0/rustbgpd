@@ -276,6 +276,7 @@ impl PeerManager {
         let (aborted, _) = self
             .peers
             .replace_handle(peer_key, replacement, new_session_id)?;
+        let retained_connection = aborted.retained_connection_state();
         let registration = aborted.rib_registration_state();
         self.transfer_restored_primary(peer_key, old_session_id, new_session_id);
         // Join cancellation before publishing PeerDown, so the old actor
@@ -284,7 +285,13 @@ impl PeerManager {
         // Established; the RIB drops route messages from a session it no
         // longer registers.
         let panic = aborted.join_exited().await;
+        // The dead session can still name routes an earlier connection left
+        // retained. Every session clears that when it is Established, so a
+        // purge by the replacement never reaches routes received since.
         if let Some(managed) = self.peers.get(peer_key) {
+            managed
+                .handle()
+                .inherit_retained_connection(&retained_connection);
             managed
                 .handle()
                 .inherit_rib_registration(&registration, old_session_id);
@@ -593,6 +600,21 @@ impl PeerManager {
         let cause = panic.map_or(cause, |message| scrub(&format!("panicked: {message}")));
         let (count, latch, error) = self.record_session_crash(&peer_key, &cause);
 
+        // The dead session may have lost the command that ends the retained
+        // routes its replacement inherits, so repeat what still holds. The
+        // replacement is Idle: a stop sends the neighbor nothing.
+        if !latch && enabled {
+            self.repeat_bfd_down(peer_addr);
+        } else if let Some(managed) = self.peers.get(&peer_key) {
+            let _ = managed
+                .handle()
+                .commands_sender()
+                .try_send(rustbgpd_transport::PeerCommand::Stop { reason: None });
+        }
+        self.owe_link_check(&peer_key);
+        // At once: an owed check holds back the next link change.
+        self.retry_link_checks();
+
         if latch {
             self.latch_crashed_peer(&peer_key, error, false, retirements);
             warn!(peer = %peer_addr, session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
@@ -612,7 +634,8 @@ impl PeerManager {
             // desired state asks the BFD actor for the acknowledgement that
             // releases the hold, as enable does.
             self.set_bfd_peer_disabled(peer_addr, false);
-            self.mark_bfd_withheld(peer_addr);
+            // Not an initial hold: the next BFD Down still ends retained routes.
+            self.recheck_bfd_permission(peer_addr);
             warn!(peer = %peer_addr, session_id, %cause, "session task crashed; replaced, strict BFD withholds the restart until BFD Up");
             return;
         }

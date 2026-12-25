@@ -74,6 +74,33 @@ pub(super) async fn crash_primary(mgr: &mut PeerManager, crash: oneshot::Sender<
     mgr.handle_session_notification(notification).await;
 }
 
+/// Report a crash of `peer`'s primary while the RIB has yet to take earlier
+/// cleanup, so the dead session's `PeerDown` follows it as a late end.
+pub(super) async fn crash_behind_deferred_cleanup(mgr: &mut PeerManager, peer: IpAddr) {
+    let crashed = mgr.peers[&key(peer)].session_id();
+    let (reply, _) = oneshot::channel();
+    mgr.deferred_rib.sender = Some(tokio_util::sync::PollSender::new(mgr.rib_tx.clone()));
+    mgr.deferred_rib
+        .queue
+        .push_back((None, RibUpdate::QueryLocRibCount { reply }));
+    mgr.handle_session_notification(SessionNotification::TaskExited {
+        session_id: crashed,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: peer,
+        cause: "test crash".into(),
+    })
+    .await;
+    assert_ne!(mgr.peers[&key(peer)].session_id(), crashed);
+    assert!(matches!(
+        mgr.deferred_rib.queue.back(),
+        Some((_, RibUpdate::LateSessionEnd(end)))
+            if matches!(end.as_ref(), RibUpdate::PeerDown { session_id, .. } if *session_id == crashed)
+    ));
+    mgr.flush_deferred_rib_updates(OperatorReadAdmission::Served)
+        .await
+        .unwrap();
+}
+
 fn crash_count(mgr: &PeerManager) -> Option<f64> {
     crash_count_for(mgr, "127.0.0.1", "")
 }
@@ -700,6 +727,33 @@ async fn a_crashed_disabled_dynamic_peer_keeps_a_live_session() {
     assert_ne!(managed.session_id(), crashed_id);
     assert!(!managed.enabled);
     assert!(!managed.handle().commands_sender().is_closed());
+}
+
+/// The replacement of a disabled peer's crashed session gets a stop, for the
+/// retained routes it can inherit. It does not dial, counts no flap, reports
+/// nothing to the manager and leaves the crash as the last error.
+#[tokio::test]
+async fn a_crashed_disabled_peer_stays_silent() {
+    let mut mgr = manager_with_peer();
+    let trigger = install_crashing_primary(&mut mgr, &key(PEER));
+    let notification = next_task_exit(&mut mgr, trigger).await;
+    assert!(mgr.disable_peer(key(PEER), None).await.is_err());
+    mgr.handle_session_notification(notification).await;
+
+    let managed = &mgr.peers[&key(PEER)];
+    assert!(!managed.enabled);
+    let commands = managed.handle().commands_sender();
+    assert_eq!(commands.capacity(), commands.max_capacity() - 1, "the stop");
+    let state = managed.handle().query_state().await.unwrap();
+    assert_eq!(state.fsm_state, SessionState::Idle);
+    assert_eq!((state.reconnect_in_secs, state.flap_count), (0, 0));
+    assert!(mgr.session_notify_rx.try_recv().is_err());
+    let info = mgr.get_peer_info(&key(PEER)).await.unwrap();
+    assert!(
+        info.last_error.contains("injected session panic"),
+        "{}",
+        info.last_error
+    );
 }
 
 /// A max-prefix hold-down armed after the crash latch, for example by the
