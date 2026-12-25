@@ -34,6 +34,10 @@ thread_local! {
 /// A client that a shared move may take beside the hold lacks no live route
 /// of its group and has none of the waiting family, by its record of sent
 /// routes. The counts kept for that record are right too.
+///
+/// An open page of a lost source may have changed the group but not reached
+/// the client yet. No move runs before the page ends
+/// (`loss::nothing_else_runs_in_an_open_page`), so the check waits as well.
 pub(super) fn records_are_complete(manager: &RibManager) {
     if !manager.selection_deferred_any() {
         return;
@@ -51,7 +55,7 @@ pub(super) fn records_are_complete(manager: &RibManager) {
             }
             assert_eq!(counts[..2], sent, "{peer} counts");
         }
-        if manager.clean_policy_transition_peer_ready(peer) {
+        if !manager.departure_page_open() && manager.clean_policy_transition_peer_ready(peer) {
             RECORDED.set(RECORDED.get() + 1);
             let group = &manager.group_ribs[&manager.grouped_member_of(peer).unwrap()];
             let rows = group.table.iter().filter(|row| row.peer != peer);

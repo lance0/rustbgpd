@@ -4180,7 +4180,10 @@ impl RibManager {
     // A retained writer may have received only part of the group's live
     // table. The advertised gauge would just read the same receipt. Use
     // the group's projection, excluding the writer's own routes. Neither
-    // RS control nor per-client best is eligible for this move.
+    // RS control nor per-client best is eligible for this move. Equal counts
+    // are enough only because no move runs while a page of a lost source is
+    // open: between the group's stage and a client's delivery, the client can
+    // hold as many routes as its group, but not the same ones.
     fn complete_held_admission(&self, peer: PeerId, held: Afi) -> bool {
         if !self.retain_initial_group_admitted(peer) {
             return true;
