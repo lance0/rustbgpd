@@ -51,13 +51,14 @@ async fn resume_without_a_batch_id_hands_the_suffix_back_before_prepare() {
 #[tokio::test]
 async fn restore_sends_every_client_once_whatever_its_label() {
     let peer = |index: u8| PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, index));
-    let labels: Vec<String> = (0..204_u8)
+    let labels: Vec<(usize, String)> = (0..204_u8)
         .map(|index| match index {
             0 => String::new(),
             1 => "slow_peer".to_string(),
             _ if index % 2 == 1 => "group:9".to_string(),
             _ => "group:4".to_string(),
         })
+        .map(|label| (0, label))
         .collect();
     let replacements = (0..204)
         .map(|index| PeerExportPolicyReplacement {

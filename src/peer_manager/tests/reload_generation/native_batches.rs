@@ -1960,19 +1960,20 @@ async fn rollback_step_counts_follow_two_and_eight_old_groups() {
 }
 
 /// One client's session refuses its old policy, so the RIB rollback has fewer
-/// clients than the forward walk labeled. The others still go back by group.
+/// clients than the forward walk labeled. The others still go back by group,
+/// in the forward order even if the first client of a group is the missing one.
 #[tokio::test]
 async fn rollback_without_one_client_still_restores_by_group() {
     let fixture = generated_scenario_fixture("4", "4", &[]);
     let mut harness = GenerationHarness::new(&fixture.load());
-    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
+    let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index % 2 == 1).await;
     let _source = seed_inventory(&tx, 16).await;
     drain_initial_counts(&mut receivers, 16).await;
     let mut peers: Vec<IpAddr> = harness.mgr.peers.keys().map(|key| key.address).collect();
     peers.sort();
     let steps: RestoreSteps = Arc::new(std::sync::Mutex::new(Vec::new()));
     let queries = Arc::new(AtomicUsize::new(0));
-    let failing = Arc::clone(&harness.counters[&peers[2]]);
+    let failing = Arc::clone(&harness.counters[&peers[0]]);
     let downstream = tx.clone();
     let (relay_tx, mut relay_rx) = mpsc::channel(64);
     harness.mgr.rib_tx = relay_tx;
@@ -2034,8 +2035,9 @@ async fn rollback_without_one_client_still_restores_by_group() {
     );
     assert_eq!(queries.load(Ordering::SeqCst), 1);
     let steps = std::mem::take(&mut *steps.lock().unwrap());
-    assert_eq!(restore_groups(&steps, &peers, 2), [0, 1], "{steps:?}");
-    assert!(steps.iter().all(|(_, batch)| !batch.contains(&peers[2])));
+    let mut batches: Vec<_> = steps.into_iter().map(|(_, batch)| batch).collect();
+    batches.dedup();
+    assert_eq!(batches, [vec![peers[2]], vec![peers[1], peers[3]]]);
     relay.abort();
     harness.rib.abort();
     harness.shutdown().await;
