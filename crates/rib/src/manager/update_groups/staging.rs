@@ -1037,12 +1037,8 @@ impl RibManager {
         out
     }
 
-    /// Run the shared VPN staging pass for every VPN-staging group over
-    /// the pass's changed RD+prefix identities. Deltas are committed to
-    /// the group tables here; `recompute_and_distribute_vpn` emits them
-    /// per member via the RT-pass source-flip matrix (Φ applied at emit
-    /// for RTC-negotiated groups).
-    /// Group IDs whose table stages VPN routes for this pass.
+    /// The groups that this VPN pass stages, one at a time
+    /// ([`Self::stage_group_vpn_keys`]). None if no key changed.
     ///
     /// With `targets`, groups with no member in it are skipped.
     pub(in crate::manager) fn vpn_staging_group_ids(
