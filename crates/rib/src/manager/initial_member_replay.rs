@@ -1998,13 +1998,23 @@ impl RibManager {
             if rs_control.is_some() {
                 units += group.rs_fallback_searched(&prefix, slot.as_ref());
             }
+            // The release has sent the current row.
+            let current = sent && replay.released == Some(super::helpers::prefix_family(&prefix).0);
             if slot.as_ref().is_some_and(|entry| entry.held_back(held)) {
+                if sent && !current {
+                    // The family waits again, and this row may have changed
+                    // since it was sent. The record names keys only, so the
+                    // release would take the old row for the current one. A
+                    // resync sends the row then.
+                    self.recover_initial_member_replay(peer, PacedFallbackCause::CommitRefused);
+                    return;
+                }
                 replay.held_back = true;
                 continue;
             }
             if let Some(entry) = slot {
                 // Still visit gaps and withdraw rows that lost their slot.
-                if sent && replay.released == Some(super::helpers::prefix_family(&prefix).0) {
+                if current {
                     continue;
                 }
                 routes.push(group.rewritten_entry_route(entry, rs_control));

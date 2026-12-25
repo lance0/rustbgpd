@@ -1,7 +1,7 @@
 //! First tables in pages beside a held family that has routes already: injected
 //! ones, which the hold lets pass, and ones from before the hold, which wait.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::task::Poll;
 
@@ -76,6 +76,8 @@ fn withdraw(route: &Route) -> RibUpdate {
 #[derive(Default)]
 struct Seen {
     rows: BTreeMap<Prefix, crate::PeerId>,
+    /// The rows whose last copy had a MED.
+    with_med: BTreeSet<Prefix>,
     sent: BTreeMap<Prefix, usize>,
     markers: Vec<(Afi, Safi)>,
     largest: usize,
@@ -90,6 +92,11 @@ impl Seen {
             }
             for route in update.announce.iter() {
                 self.rows.insert(route.prefix, route.peer);
+                if route.med_attr().is_some() {
+                    self.with_med.insert(route.prefix);
+                } else {
+                    self.with_med.remove(&route.prefix);
+                }
                 *self.sent.entry(route.prefix).or_default() += 1;
             }
             self.markers.extend(&update.end_of_rib);
@@ -1174,6 +1181,76 @@ async fn a_hold_that_begins_again_refuses_no_page() {
     }
 }
 
+/// Routes that a client already has change while its pages run, and their family
+/// waits again before a page has sent the change. The pages pass over them, and
+/// the next release still sends the client each new route.
+#[tokio::test(start_paused = true)]
+async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
+    for changed in [1, 2_499] {
+        for (turns, after) in [0, 2, 8]
+            .into_iter()
+            .flat_map(|turns| [0, 2].map(|after| (turns, after)))
+        {
+            let context = format!("{changed} change, {turns} turns, then {after}");
+            let (tx, rx) = mpsc::channel(64);
+            let mut before = neighbor_first(2_500);
+            let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+            before.push(up);
+            let mut manager = live_beside_injected(rx, before, 2_500);
+            let (up, mut rx) = client_up(CLIENT, &[V4, V6]);
+            manager.handle_update(up);
+            for update in v6_collision() {
+                manager.handle_update(update);
+            }
+            let turn = |manager: &mut RibManager| {
+                manager.wake_initial_member_replay();
+                manager.service_initial_member_replay();
+            };
+            for _ in 0..turns {
+                manager.advance_unicast_release();
+                turn(&mut manager);
+            }
+            drain_unicast_release(&mut manager);
+            let mut rows = neighbor_rows(2_500).split_off(1);
+            rows.truncate(changed);
+            for row in &mut rows {
+                let med = PathAttribute::Med(7);
+                row.attributes = AttrSet::new([row.attributes.to_vec(), vec![med]].concat());
+            }
+            let changed: BTreeSet<_> = rows.iter().map(|row| row.prefix).collect();
+            manager.handle_update(update(NEIGHBOR, rows));
+            drain_route_chunks(&mut manager);
+            for _ in 0..after {
+                turn(&mut manager);
+            }
+            for update in receive_only_waiter(peer_v4(V6_WAITER), 3, &[V6]) {
+                manager.handle_update(update);
+            }
+            assert!(manager.selection_deferred(V6), "{context}");
+            let actor = tokio::spawn(manager.run_actor());
+            let mut seen = Seen::default();
+            for released in [false, true] {
+                if released {
+                    let mut marker = end_of_rib(V6_WAITER, V6);
+                    if let RibUpdate::EndOfRib { session_id, .. } = &mut marker {
+                        *session_id = 3;
+                    }
+                    tx.send(marker).await.unwrap();
+                }
+                for _ in 0..200 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    seen.read(&mut rx);
+                }
+            }
+            assert_eq!(seen.markers, [V4, V6], "{context}");
+            let missed = changed.difference(&seen.with_med).count();
+            assert_eq!(missed, 0, "{context}: {} rows", seen.rows.len());
+            drop(tx);
+            actor.await.unwrap();
+        }
+    }
+}
+
 /// The record of what a client was sent runs out of room while its pages skip
 /// the held family's early routes. Sent routes and an early one then go. The
 /// client still loses the routes that went, and the release sends it the rest.
@@ -1226,6 +1303,200 @@ async fn a_full_record_beside_early_routes_loses_nothing() {
                 assert_eq!(seen.ipv6(), held, "{context}");
                 let v4 = seen.rows.len() - held.len();
                 assert_eq!(v4, usize::try_from(ROWS).unwrap() - 100, "{context}");
+                let markers: &[_] = if released { &[V4, V6] } else { &[V4] };
+                assert_eq!(seen.markers, markers, "{context}");
+            }
+            drop(tx);
+            actor.await.unwrap();
+        }
+    }
+}
+
+/// How the pages of a client end while IPv4 changes without a pause.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum End {
+    /// Extra turns send the last changes and the marker.
+    CatchUp,
+    /// Too many of them pass, and a resync takes over.
+    Lag,
+}
+
+/// IPv4 routes and an injected route change without a pause while clients join
+/// beside early IPv6 routes. Extra turns bring each client its IPv4
+/// End-of-RIB, and its record still names the routes that wait: the release
+/// sends each one once.
+#[tokio::test(start_paused = true)]
+async fn constant_changes_end_a_first_table_beside_early_routes() {
+    const HOT: u32 = 4_096;
+    for (clients, end) in [
+        (1, End::CatchUp),
+        (4, End::CatchUp),
+        (1, End::Lag),
+        (4, End::Lag),
+    ] {
+        let context = format!("{clients} clients, {end:?}");
+        let (tx, rx) = mpsc::channel(64);
+        let mut before = neighbor_first(2_500);
+        let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+        before.push(up);
+        let mut manager = live_beside_injected(rx, before, 2_500);
+        manager.flush_poll_budget = Duration::MAX;
+        let mut readers: Vec<_> = (0..clients)
+            .map(|n| {
+                let address = Ipv4Addr::new(192, 0, 2, 10 + n);
+                let (up, rx) = client_up(address, &[V4, V6]);
+                manager.handle_update(up);
+                (peer_v4(address), rx, Seen::default())
+            })
+            .collect();
+        let catch_ups = || {
+            let work = crate::manager::slice_timing::group_work();
+            work.get("initial_replay_catch_ups").copied().unwrap_or(0)
+        };
+        let before = catch_ups();
+        let mut sent = 0;
+        while readers.iter().any(|(.., seen)| seen.markers.is_empty()) {
+            assert!(sent < 400, "{context}: {sent} messages");
+            if !manager.catch_up_unfinished() && !manager.process_next_route_chunk() {
+                let mut rows = v4_rows(HOT);
+                for row in &mut rows {
+                    let med = PathAttribute::Med(sent);
+                    row.attributes = AttrSet::new([row.attributes.to_vec(), vec![med]].concat());
+                }
+                manager.handle_update(update(SOURCE, rows.split_off(HOT as usize / 2)));
+                manager.handle_update(if sent % 2 == 0 {
+                    inject(blackhole(1))
+                } else {
+                    withdraw(&blackhole(1))
+                });
+                sent += 1;
+            }
+            manager.wake_initial_member_replay();
+            manager.service_initial_member_replay();
+            for (peer, rx, seen) in &mut readers {
+                seen.read(rx);
+                if end == End::Lag && seen.rows.len() > 3_000 {
+                    let cause = crate::manager::initial_member_replay::PacedFallbackCause::Lag;
+                    manager.recover_initial_member_replay(*peer, cause);
+                }
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        assert!(catch_ups() != before || end == End::Lag, "{context}");
+        manager.handle_update(withdraw(&blackhole(1)));
+        for (peer, ..) in &readers {
+            assert!(manager.retain_initial_group_admitted(*peer), "{context}");
+        }
+        let actor = tokio::spawn(manager.run_actor());
+        let mut held = BTreeMap::from([(blackhole(0).prefix, crate::PeerId::LOCAL)]);
+        for released in [false, true] {
+            if released {
+                tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap();
+                let rest = neighbor_rows(2_500);
+                held.extend(rest.iter().map(|row| (row.prefix, row.peer)));
+            }
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                for (_, rx, seen) in &mut readers {
+                    seen.read(rx);
+                }
+            }
+            for (_, _, seen) in &readers {
+                let context = format!("{context}, released {released}");
+                assert!(seen.ipv6() == held, "{context}: {}", seen.ipv6().len());
+                let v4 = seen.rows.len() - held.len();
+                assert_eq!(v4, usize::try_from(ROWS).unwrap(), "{context}");
+                let markers: &[_] = if released { &[V4, V6] } else { &[V4] };
+                assert_eq!(seen.markers, markers, "{context}");
+                // The injected route took the place of the first of them.
+                let waited = neighbor_rows(2_500).split_off(1);
+                let once = waited.iter().all(|row| {
+                    seen.sent.get(&row.prefix).copied().unwrap_or_default() == usize::from(released)
+                });
+                assert!(once, "{context}");
+            }
+        }
+        drop(tx);
+        actor.await.unwrap();
+    }
+}
+
+/// A client whose pages passed over early IPv6 routes gets limits. While its
+/// writer is full, IPv4 routes go and others come, and both limits are raised.
+/// The client is never above a limit, and the release fills the IPv6 one.
+#[tokio::test(start_paused = true)]
+async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
+    const NEW: u32 = 50;
+    for pages in [0, 3, 40] {
+        for raise in [10, NEW - 20] {
+            let context = format!("{pages} pages, raised by {raise}");
+            let (tx, rx) = mpsc::channel(64);
+            let mut before = neighbor_first(2_500);
+            let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+            before.push(up);
+            let mut manager = live_beside_injected(rx, before, 2_500);
+            let (mut up, _) = client_up(CLIENT, &[V4, V6]);
+            let RibUpdate::PeerUp { outbound_tx, .. } = &mut up else {
+                unreachable!()
+            };
+            let (sender, mut rx) = mpsc::channel(8);
+            *outbound_tx = sender.clone();
+            manager.handle_update(up);
+            let mut seen = Seen::default();
+            for _ in 0..pages {
+                manager.wake_initial_member_replay();
+                manager.service_initial_member_replay();
+                seen.read(&mut rx);
+            }
+            let mut limits = [ROWS, 1];
+            let client = peer_v4(CLIENT);
+            let mut set = |manager: &mut RibManager, txn, [v4, v6]: [u32; 2]| {
+                let config = limit_config(&[(client, Some(v4), Some(v6))], &[]);
+                prepare(manager, txn, config).unwrap();
+                apply(manager, txn, true).unwrap();
+            };
+            set(&mut manager, 1, limits);
+            // The writer has no room for the withdrawals.
+            let mut full = Vec::new();
+            while let Ok(permit) = sender.clone().try_reserve_owned() {
+                full.push(permit);
+            }
+            let mut left = update(SOURCE, vec![]);
+            let mut rows = v4_rows(ROWS + NEW);
+            if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut left {
+                withdrawn.extend(rows[..20].iter().map(|row| (row.prefix, 0)));
+            }
+            manager.handle_update(left);
+            manager.handle_update(update(SOURCE, rows.split_off(ROWS as usize)));
+            drain_route_chunks(&mut manager);
+            limits = [ROWS + raise, 1_000];
+            set(&mut manager, 2, limits);
+            drop(full);
+            drop(sender);
+            let actor = tokio::spawn(manager.run_actor());
+            for released in [false, true] {
+                if released {
+                    tx.send(end_of_rib(V6_WAITER, V6)).await.unwrap();
+                }
+                for _ in 0..300 {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    while let Ok(update) = rx.try_recv() {
+                        let (one, mut only) = mpsc::channel(1);
+                        one.try_send(update).unwrap();
+                        seen.read(&mut only);
+                        let v6 = seen.ipv6().len();
+                        let v4 = seen.rows.len() - v6;
+                        let above = v4 > limits[0] as usize || v6 > limits[1] as usize;
+                        assert!(!above, "{context}: {v4} and {v6}");
+                    }
+                }
+                let v6 = seen.ipv6().len();
+                let v4 = seen.rows.len() - v6;
+                let context = format!("{context}, released {released}");
+                let all = limits[0] as usize;
+                assert_eq!(v4, all, "{context}");
+                assert_eq!(v6, if released { 1_000 } else { 1 }, "{context}");
+                assert!(seen.rows.contains_key(&blackhole(0).prefix), "{context}");
                 let markers: &[_] = if released { &[V4, V6] } else { &[V4] };
                 assert_eq!(seen.markers, markers, "{context}");
             }
