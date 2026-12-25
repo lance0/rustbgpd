@@ -519,7 +519,7 @@ fn compile_statement(
         });
     }
     if let Some(set) = statement.match_neighbor_set.as_ref() {
-        children.push(MatchExpr::NeighborIn(Box::new(set.clone())));
+        children.push(MatchExpr::NeighborIn(Arc::clone(set)));
     }
     match statement.match_community.as_slice() {
         [] => {}

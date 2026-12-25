@@ -26,11 +26,14 @@ fn private_policy() -> rustbgpd_policy::PolicyChain {
     let mut chain = deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
     let entry = &mut chain.policies[0].policy.entries[0];
     entry.prefix = None;
-    entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![u32::MAX],
-        peer_groups: vec![],
-    });
+    entry.match_neighbor_set = Some(
+        rustbgpd_policy::NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![u32::MAX],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     rustbgpd_policy::PolicyChain::from_named(chain.policies)
 }
 

@@ -481,11 +481,14 @@ pub(super) fn community_chain(community: u32) -> PolicyChain {
 /// A chain with a peer-set criterion (matches on peer ASN).
 pub(super) fn peer_context_chain() -> PolicyChain {
     let mut statement = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65099],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65099],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -20657,11 +20660,13 @@ fn retire_watch(
 /// [`peer_context_chain`] matching `asn`: peer-dependent, so never grouped.
 fn peer_context_chain_for(asn: u32) -> PolicyChain {
     let mut chain = peer_context_chain();
-    chain.policies[0].policy.entries[0]
-        .match_neighbor_set
-        .as_mut()
-        .unwrap()
-        .remote_asns = vec![asn];
+    chain.policies[0].policy.entries[0].match_neighbor_set = Some(
+        NeighborSetMatch {
+            remote_asns: vec![asn],
+            ..NeighborSetMatch::default()
+        }
+        .into(),
+    );
     chain
 }
 
@@ -22996,65 +23001,6 @@ async fn canceled_optional_preparation_returns_the_healthy_scan_to_the_founder()
         }
     }
     assert_eq!(ends, 1);
-}
-
-#[tokio::test(start_paused = true)]
-async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
-    let (manager, members, _receivers) = direct_clean_transition_manager(1, 0, None);
-    let mut manager = manager.with_eor_grace(super::eor_grace::grace(&members));
-    manager.outbound_row_credit_override = None;
-    distribute_direct_routes(&mut manager, OVERLAP_SOURCE, (0..2050).map(overlap_prefix));
-    manager.first_group_build_min_routes = 1;
-    let _founder = join_overlap_founder(&mut manager, 1);
-    let (reply, mut prepared) = oneshot::channel();
-    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
-        preparation: None,
-        peer: members[0],
-        export_policy: None,
-        reply,
-    });
-    competing_policy_destination::compare_handed_off_destination(&mut manager);
-    prepared.try_recv().unwrap().unwrap();
-    let gid = manager.paced_policy_destination.unwrap();
-    assert_eq!(manager.prepared_destination, Some(gid));
-
-    let route = super::eor_grace::local_route(88);
-    let prefix = route.prefix;
-    let (reply, mut injected) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute { route, reply });
-    drain_route_chunks(&mut manager);
-    injected.try_recv().unwrap().unwrap();
-    assert!(manager.group_ribs[&gid].table.get(&prefix, 0).is_some());
-    let (reply, mut removed) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawInjected {
-        prefix,
-        path_id: 0,
-        allow_missing: false,
-        owner: String::new(),
-        override_owner: false,
-        reply,
-    });
-    drain_route_chunks(&mut manager);
-    assert!(removed.try_recv().unwrap().unwrap().removed);
-    let owner = super::super::HoldWithdrawOwner::Group(gid);
-    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0).into()));
-
-    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
-        prepared_batch: None,
-        peer: members[0],
-        export_policy: None,
-    });
-    assert!(!manager.hold_exempt_withdrawn.contains_key(&owner));
-    assert!(!manager.group_ribs.contains_key(&gid));
-    assert_eq!(
-        manager.advance_optional_destination_retirement(),
-        crate::loc_rib::REGISTRATION_PAGE_SIZE
-    );
-    assert!(!manager.first_group_slot_available());
-    while manager.optional_destination_retirement_active() {
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(manager.first_group_slot_available());
 }
 
 mod action_repair;

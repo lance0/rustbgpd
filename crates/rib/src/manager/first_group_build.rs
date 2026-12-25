@@ -5,7 +5,7 @@ mod pcb;
 pub(super) use pcb::RANK_DISCARDS_BEFORE_FORCED;
 
 use super::intake::operation;
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 
 use rustbgpd_policy::{PolicyChain, PolicyHitCounters};
 use smallvec::{SmallVec, smallvec};
@@ -291,7 +291,6 @@ pub(super) struct DetachedDestination {
     pub(super) gid: usize,
     group: OptionalGroupRetirement,
     pub(super) interned_policy: Option<rustbgpd_policy::PolicyChain>,
-    withdrawn: BTreeSet<super::ExemptKey>,
     /// The old source of a committed policy transition. A later policy
     /// command waits until its remaining pages release the slot.
     transition_source: bool,
@@ -899,10 +898,7 @@ impl RibManager {
             budget -= 1;
         }
         while let Some(table) = retirement.detached.last_mut() {
-            while budget > 0 && table.withdrawn.pop_last().is_some() {
-                budget -= 1;
-            }
-            if !table.withdrawn.is_empty() || !table.group.retire_page(&mut budget) {
+            if !table.group.retire_page(&mut budget) {
                 return registration_page_rows() - budget;
             }
             if table.interned_policy.is_some() {
@@ -1188,10 +1184,6 @@ impl RibManager {
             .group_ribs
             .remove(&gid)
             .expect("checked memberless destination");
-        let withdrawn = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid))
-            .unwrap_or_default();
         self.prepared_destination
             .take_if(|prepared| *prepared == gid);
         self.paced_policy_destination.take_if(|paced| *paced == gid);
@@ -1205,7 +1197,6 @@ impl RibManager {
             } else {
                 self.take_optional_registry_chain(gid)
             },
-            withdrawn,
             transition_source: false,
             source_batch: None,
         }
@@ -1213,7 +1204,7 @@ impl RibManager {
 
     /// Hand the source group a policy transition just emptied to the slot's
     /// paged retirement, after its logical removal: the table leaves
-    /// `group_ribs` and its hold ledger here, so no reader can reach it.
+    /// `group_ribs` here, so no reader can reach it.
     /// The commit installs the adopted destination's inventory in the same
     /// owner, which retires that first. Refuses, leaving the group in place
     /// for synchronous retirement, when the owner cannot take it.
@@ -1236,16 +1227,11 @@ impl RibManager {
             return Err(PacedFallbackCause::SlotBusy);
         }
         let table = self.group_ribs.remove(&gid).expect("checked above");
-        let withdrawn = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid))
-            .unwrap_or_default();
         let detached = DetachedDestination {
             gid,
             group: OptionalGroupRetirement::with_refusal(table, None),
             // Registry reclamation moves the chain payload here once unused.
             interned_policy: None,
-            withdrawn,
             transition_source: true,
             source_batch,
         };
@@ -1795,7 +1781,6 @@ impl RibManager {
                         unused.comparison.map(ReloadComparison::into_rejected),
                     ),
                     interned_policy: None,
-                    withdrawn: BTreeSet::new(),
                     transition_source: false,
                     source_batch: None,
                 }],

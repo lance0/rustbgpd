@@ -1574,16 +1574,16 @@ fn recovery_ticks_slice_peers_in_order_and_keep_each_slice_truthful() {
     assert!(!manager.resync_dirty_peers_bounded());
 }
 
-/// A permanently full lowest-address peer spends one turn but cannot retain
-/// the queue head forever. Each healthy successor commits on one of the next
-/// turns, while the failed intent survives the rotation and retries afterward.
+/// A full lowest-address peer keeps its recovery entry and place without
+/// spending a turn, so each healthy successor commits on the next turn. Once
+/// its channel has room the retained intent retries and commits.
 ///
-/// Load-bearing breaks: always selecting the first runnable `BTreeMap` entry
-/// or advancing only after commit starves every healthy peer; skipping the
-/// first entry makes the initial failed turn succeed; dropping failed intent
-/// loses both durability checks; draining more than one slice touches a later
-/// receiver early; failing to wrap loses the retry; bypassing transactional
-/// replay or completion breaks its wire truth or leaves pending intent.
+/// Load-bearing breaks: selecting a full peer consumes turns and returns
+/// false; dropping the retained entry loses durability; selecting a healthy
+/// peer ahead of the queue head breaks order; draining more than one slice
+/// touches a later receiver early; failing to wrap loses the retry; bypassing
+/// transactional replay or completion breaks its wire truth or leaves pending
+/// intent.
 #[test]
 fn backpressured_recovery_rotates_past_healthy_peers_and_retries() {
     let (_tx, rx) = mpsc::channel(1);
@@ -1615,19 +1615,19 @@ fn backpressured_recovery_rotates_past_healthy_peers_and_retries() {
     while blocked_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
 
     assert!(
-        !manager.drain_outbound_limit_recovery(),
-        "the full peer's one attempted slice must fail"
+        manager.outbound_limit_recovery_pending(),
+        "the full peer must retain its durable recovery intent"
     );
     assert_eq!(
         manager.outbound_limit_recovery_for(peers[0]),
         vec![Afi::Ipv4],
-        "failure must retain its durable recovery intent"
+        "the full peer keeps its place in the queue"
     );
 
     for healthy_index in 1..peers.len() {
         assert!(
             manager.drain_outbound_limit_recovery(),
-            "healthy peer {healthy_index} must commit within N+1 turns"
+            "healthy peer {healthy_index} must commit on the next turn"
         );
         for (receiver_index, receiver) in outbound.iter_mut().enumerate().skip(1) {
             assert_eq!(
@@ -1644,7 +1644,7 @@ fn backpressured_recovery_rotates_past_healthy_peers_and_retries() {
     assert_eq!(
         manager.outbound_limit_recovery_for(peers[0]),
         vec![Afi::Ipv4],
-        "the failed intent must survive a complete rotation"
+        "the full peer's intent must survive while healthy peers commit"
     );
 
     drop(wire_prefixes(&mut outbound[0]));
