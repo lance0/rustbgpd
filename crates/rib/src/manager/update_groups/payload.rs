@@ -341,6 +341,17 @@ pub(in crate::manager) struct AdvEntry<'a> {
     pub(in crate::manager) policy_label: Option<&'a PolicyLabel>,
 }
 
+impl AdvEntry<'_> {
+    /// Whether a selection hold on the unicast families `held` keeps this row
+    /// back. Injected routes that a hold lets pass are never held back.
+    pub(in crate::manager) fn held_back(&self, held: [bool; 2]) -> bool {
+        held[usize::from(matches!(self.route.prefix, Prefix::V6(_)))]
+            && !self
+                .local_source
+                .is_some_and(|source| source.deferral_exempt)
+    }
+}
+
 /// One exception-lane transition of a per-client-best staging pass
 /// (ADR-0126 Decision 5): the newly staged runner-up (`None` when the
 /// lane empties) plus the source of the lane entry it replaced — the

@@ -412,17 +412,13 @@ resolved.
   deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
   because FRR drops them when the session goes down.
 
-- **Clients that join during a planned restart can hold the RIB for a long
-  time.** In v0.90.0 this affects clients with both IPv4 and IPv6 from 10,000
-  routes, while one family still waits but already has a route, for example an
-  injected blackhole or host route. Each first table then goes out in one step.
-  With Add-Path send, and in v0.89.1, it also happens without such a route. With
-  400,000 IPv4 routes, 20 clients held up other work for about 10 s and 100
-  clients for about 31 s; `rbgp health` fails after 30 s.
+- **Clients with Add-Path that join during a planned restart can hold the RIB
+  for a long time.** This affects clients that are sent several paths per prefix
+  and use both IPv4 and IPv6, from 10,000 routes, while one family still waits.
+  Each first table then goes out in one step, and other work waits for it;
+  `rbgp health` fails after 30 s.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
-  rises. It ends by itself, so do not restart the daemon. After a planned
-  restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
-  their family.
+  rises. It ends by itself, so do not restart the daemon.
 
 - **A joining client can wait long for End-of-RIB while many routes keep
   changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
@@ -434,6 +430,19 @@ resolved.
   End-of-RIB, for example after its own restart, waits for its timer instead.
 
 ## Resolved
+
+- **Clients that joined during a planned restart could hold the RIB for a long
+  time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
+  both IPv4 and IPv6 from 10,000 routes, while one family still waits but
+  already has a route: an injected blackhole or host route, or one from a
+  neighbor that nobody waits for. In v0.89.1 it also happens without such a
+  route. Each first table then goes out in one step. With 400,000 IPv4 routes,
+  20 clients held up other work for about 10 s and 100 clients for about 31 s;
+  `rbgp health` fails after 30 s. It ends by itself, so do not restart a daemon
+  that runs one of these versions. After a planned restart on v0.90.0, inject
+  such routes only when `bgp_selection_deferral_active` is 0 for their family.
+  Newer versions send these tables in pages. Clients with Add-Path are still
+  affected (above).
 
 - **A client could keep a withdrawn route when its first table stopped early
   (affected: v0.90.0).** After a planned restart, this can happen to a client
@@ -473,6 +482,24 @@ resolved.
   `rbgp health` stays fast, so do not restart a daemon that runs one of these
   versions. Newer versions no longer sort all previously sent routes again for
   each batch; 400,000 routes took about 18 s in the same test.
+
+- **One dynamic neighbor in our own AS could make every reload fail (affected:
+  v0.90.0 and older).** This needs `honor_graceful_shutdown` or
+  `honor_blackhole` in `[global]`, and a connected client in our own AS that
+  came in through a `[[dynamic_neighbors]]` range with `remote_asn = 0`, the
+  default. If the client does not support Route Refresh, any reload that changes
+  a neighbor, group or policy is refused as a whole with
+  `policy_preflight_rejected` and the client's address, even when the change has
+  nothing to do with it. If it does support Route Refresh, the reload works but
+  removes the honor rule from this client. A route it tagged
+  `GRACEFUL_SHUTDOWN` then gets its normal preference back, and one tagged
+  `BLACKHOLE` can be sent on to other neighbors. The rule returns when the
+  client connects again.
+  On these versions, give such clients a range with `remote_asn` set to the local
+  AS. They then never get the rules, as any iBGP neighbor. A reload that adds
+  the range is refused too while the client is connected, so run
+  `rbgp neighbor ADDRESS disable` first, reload, and then
+  `rbgp neighbor ADDRESS enable`.
 
 - **After a policy reload, a route-server client's advertised count
   (`prefixes_sent`) could be too high (affected: v0.90.0).** This concerns
@@ -1024,7 +1051,8 @@ resolved.
 - **RFC 8326 receiver gating is scoped to non-confederation topologies.**
   When `[global] honor_graceful_shutdown = true`, the implicit chain-
   tail demotion rule fires only on EBGP peers. The current EBGP gate
-  is a simple `neighbor.remote_asn != self.global.asn` comparison.
+  compares the configured `remote_asn` with the local ASN; clients of an
+  accept-any dynamic range always count as EBGP.
   This is correct for traditional EBGP/iBGP topologies (which is all
   rustbgpd supports today). RFC 5065 support is rejected under the
   current roadmap. If a future recorded decision revives confederations,
