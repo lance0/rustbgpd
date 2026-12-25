@@ -78,7 +78,7 @@ mod unicast;
 mod vpn;
 
 pub(in crate::manager) use export_memo::{
-    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers,
+    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers, TypedExport,
 };
 pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,

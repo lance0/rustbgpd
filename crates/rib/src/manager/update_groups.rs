@@ -85,6 +85,8 @@ mod views;
 
 #[cfg(test)]
 pub(in crate::manager) use payload::emit_evpn_group_deltas_for_member;
+#[cfg(test)]
+pub(in crate::manager) use payload::vpn_stage_peak;
 pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
