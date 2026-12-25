@@ -14154,10 +14154,19 @@ impl RibManager {
                 .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
             batch.shared_group_encode = None;
         }
+        // The group notes withdrawals only while a member is behind. This member
+        // was not, and without a record nothing else names what it still has.
+        let unrecorded = self.grouped_member_of(peer).filter(|_| {
+            !self.dirty_peers.contains(&peer) && !self.pending_group_admitted.contains_key(&peer)
+        });
+        let mut owed = Vec::new();
         let mut retain_withdrawal = |(prefix, path_id): &(Prefix, u32)| {
             super::gate_row_checkpoint(self);
             let frozen = self.frozen_unicast_withdraw(peer, prefix, *path_id);
             partial |= frozen;
+            if frozen && unrecorded.is_some() {
+                owed.push((*prefix, *path_id));
+            }
             !frozen
         };
         if let Some(shared) = &batch.shared_withdraw {
@@ -14175,6 +14184,12 @@ impl RibManager {
             }
         } else {
             batch.withdraw.retain(retain_withdrawal);
+        }
+        if !owed.is_empty()
+            && let Some(group) = unrecorded.and_then(|gid| self.group_ribs.get_mut(&gid))
+        {
+            group.tombstones.extend(owed);
+            self.refresh_group_residue_gauge();
         }
         if batch.vpn_announce.iter().any(|route| {
             super::gate_row_checkpoint(self);
