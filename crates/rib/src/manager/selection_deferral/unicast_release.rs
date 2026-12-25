@@ -696,18 +696,37 @@ impl RibManager {
         peers.len() < PEERS_PER_STEP
     }
 
+    /// Prefixes of `afi` that a neighbor sent. One that all its neighbors
+    /// withdrew, or that left with them, counts until its page: a release
+    /// selects for it too.
+    fn indexed_prefixes(&self, afi: Afi) -> usize {
+        self.unicast_prefix_peers.family_lens[usize::from(afi == Afi::Ipv6)]
+    }
+
+    /// No more prefixes of `afi` than this have a route. It is too high only
+    /// if some left in the hold and others came from several neighbors.
+    pub(in crate::manager) fn most_held_prefixes(&self, afi: Afi) -> usize {
+        let index = usize::from(afi == Afi::Ipv6);
+        let ribs = self.ribs.values();
+        let held = ribs.map(|rib| rib.unicast_prefix_counts()[index]).sum();
+        self.indexed_prefixes(afi).min(held)
+    }
+
+    /// Room for the best paths of `afi`, before the first of them.
+    fn make_room_for_release(&mut self, afi: Afi) {
+        let prefixes = self.most_held_prefixes(afi);
+        let readiness = &self.replacement_readiness;
+        self.loc_rib.reserve_prefixes(prefixes, &mut || {
+            super::super::replacement_readiness_checkpoint(readiness, false);
+        });
+    }
+
     /// Clients with an empty record note what the release sends them as one
     /// bit each in a common key list. Any other record, and one there is no
     /// room for, lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
-        // No more prefixes than this can have a route to send.
-        let rows = self
-            .ribs
-            .values()
-            .map(|rib| rib.unicast_lens()[index])
-            .sum::<usize>()
-            .min(self.unicast_prefix_peers.prefixes.len());
+        let rows = self.indexed_prefixes(afi);
         if rows == 0 {
             return;
         }
@@ -804,6 +823,7 @@ impl RibManager {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }
+            self.make_room_for_release(job.afi);
             job.phase = Phase::Walk(Box::new(Walk {
                 inventory: self.unicast_release_inventory(job.afi),
                 exhausted: false,
