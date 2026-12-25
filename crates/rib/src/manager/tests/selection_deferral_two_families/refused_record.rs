@@ -198,6 +198,8 @@ struct Lab {
     /// IPv4 routes with their communities, by the address of their source.
     input: BTreeMap<(Ipv4Addr, u32), Vec<u32>>,
     next: u32,
+    /// The IPv6 routes from before the hold.
+    early_v6: Vec<Route>,
     txn: u64,
     context: String,
 }
@@ -244,6 +246,10 @@ impl Lab {
     /// Clients with both families get IPv4 and IPv6 routes. Then both families
     /// are held, IPv4 routes come, and only IPv4 is released.
     fn new(room: usize, context: String) -> Self {
+        Self::with_early_v6(room, early_v6(), context)
+    }
+
+    fn with_early_v6(room: usize, early_v6: Vec<Route>, context: String) -> Self {
         let (_tx, rx) = mpsc::channel(64);
         let waiter = |address, family| SelectionDeferralWaiterConfig {
             peer: peer_v4(address).into(),
@@ -259,6 +265,7 @@ impl Lab {
             clients: vec![],
             input: BTreeMap::new(),
             next: LATE,
+            early_v6,
             txn: 0,
             context,
         };
@@ -267,7 +274,7 @@ impl Lab {
             lab.connect(at, true);
         }
         lab.routes(OTHER, 100_000..100_000 + EARLY, 0..0, 1);
-        lab.m.handle_update(update(OTHER, early_v6()));
+        lab.m.handle_update(update(OTHER, lab.early_v6.clone()));
         drain_route_chunks(&mut lab.m);
         lab.m.pending_group_admitted.set_test_daemon_limit(room);
         for (source, family) in [(SOURCE, V4), (V6_WAITER, V6)] {
@@ -376,7 +383,10 @@ impl Lab {
             export_policy: deny.then(deny_some),
             reply,
         });
-        answer.try_recv().unwrap().unwrap();
+        // A client that waits for its group's table gets the policy when it
+        // registers, and the command says that it has not yet.
+        let registered = self.m.outbound_peers.contains_key(&peer_v4(CLIENTS[0]));
+        assert_eq!(answer.try_recv().unwrap().is_ok(), registered);
     }
 
     fn step(&mut self, step: Step) {
@@ -418,7 +428,11 @@ impl Lab {
                 self.connect(0, false);
             }
             Step::Full(room) => {
-                let mut full = super::super::outbound_prefix_limits::fill_writer(&self.m, peer);
+                let mut full = vec![];
+                // A client that waits for its group's table has no writer yet.
+                if self.m.outbound_peers.contains_key(&peer) {
+                    full = super::super::outbound_prefix_limits::fill_writer(&self.m, peer);
+                }
                 full.truncate(full.len().saturating_sub(room));
                 self.step(Step::Leave);
                 self.step(Step::Add);
@@ -442,21 +456,42 @@ impl Lab {
         }
     }
 
+    /// From now on, tables are built and go out in pages of 32 routes.
+    fn page_tables(&mut self) {
+        crate::loc_rib::TEST_PAGE_ROWS.set(32);
+        self.m.initial_member_replays.min_routes = Some(1);
+        self.m.first_group_build_min_routes = 1;
+    }
+
+    /// The next page, and the clients read.
+    fn page(&mut self) {
+        self.m.wake_initial_member_replay();
+        self.m.advance_pending_initial_registration();
+        // What the client left, and what waited for that or for a new table.
+        drain_source_departure(&mut self.m);
+        drain_route_chunks(&mut self.m);
+        drain_unicast_release(&mut self.m);
+        self.read();
+    }
+
+    fn read(&mut self) {
+        for client in &mut self.clients {
+            while let Ok(update) = client.rx.try_recv() {
+                for (prefix, _) in update.unicast_withdrawals() {
+                    client.rows.remove(prefix);
+                }
+                for row in update.announce.iter() {
+                    client.received += 1;
+                    client.rows.insert(row.prefix, row.communities().to_vec());
+                }
+            }
+        }
+    }
+
     fn settle(&mut self) {
         for _ in 0..TICKS {
             self.m.resync_dirty_peers_bounded();
-            self.m.service_initial_member_replay();
-            for client in &mut self.clients {
-                while let Ok(update) = client.rx.try_recv() {
-                    for (prefix, _) in update.unicast_withdrawals() {
-                        client.rows.remove(prefix);
-                    }
-                    for row in update.announce.iter() {
-                        client.received += 1;
-                        client.rows.insert(row.prefix, row.communities().to_vec());
-                    }
-                }
-            }
+            self.page();
         }
     }
 
@@ -498,7 +533,7 @@ impl Lab {
                 assert_eq!((missing, stale), (0, 0), "{context}: missing and stale");
                 assert_eq!(v4, want, "{context}: old attributes");
             }
-            for row in early_v6() {
+            for row in &self.early_v6 {
                 assert_eq!(v6.contains_key(&row.prefix), client.early, "{context}");
             }
             assert_eq!(v6.contains_key(&host), injected, "{context}: blackhole");
@@ -534,7 +569,8 @@ impl Lab {
             let injected = injected
                 .into_iter()
                 .filter(|row| local.is_some_and(|rib| rib.get(&row.prefix, 0).is_some()));
-            for row in early_v6().into_iter().chain(v6_rows(30)).chain(injected) {
+            let early = self.early_v6.iter().cloned();
+            for row in early.chain(v6_rows(30)).chain(injected) {
                 let mut tags = row.communities().to_vec();
                 tags.extend(client.denied.then_some(7));
                 want.insert(row.prefix, tags);
@@ -587,6 +623,183 @@ fn events_beside_a_hold_reach_clients_without_records() {
 fn events_beside_a_hold_reach_clients_whose_records_are_cut() {
     for room in [2_000, 8_000, 20_000] {
         pairs(room);
+    }
+}
+
+/// The same while tables go out in pages. A page skips the routes of the held
+/// family, and a new policy builds the table of its group in pages too.
+#[test]
+fn events_beside_a_hold_reach_clients_in_pages() {
+    for (room, turns) in [(0, 0), (0, 2), (8_000, 2)] {
+        for first in STEPS {
+            for second in STEPS {
+                let steps = [first, second];
+                let mut lab = Lab::new(room, format!("room {room}, {turns} turns"));
+                lab.page_tables();
+                lab.step(first);
+                for _ in 0..turns {
+                    lab.page();
+                }
+                lab.step(second);
+                lab.settle();
+                lab.settle();
+                assert!(lab.m.first_group_build.is_none(), "{steps:?}");
+                lab.check(&steps);
+                lab.finish(&steps);
+            }
+        }
+    }
+}
+
+/// A client joins in the hold, and its record of sent routes runs out of room
+/// while its pages go out or while the table of its group is still built. It
+/// then gets the released family whole, in one pass, and after that its changes.
+#[test]
+fn a_record_refused_during_the_pages_costs_one_whole_pass() {
+    use super::super::grouped_move_work::measured;
+    let mut reached = [0; 2];
+    for (denied, pages, room) in [false, true].into_iter().flat_map(|denied| {
+        [0, 3, 10, 15, 20, 25]
+            .into_iter()
+            .flat_map(move |pages| [0, 6_000].map(|room| (denied, pages, room)))
+    }) {
+        for event in STEPS {
+            let context = format!("denied {denied}, {pages} pages, room {room}");
+            let mut lab = Lab::new(usize::MAX, context);
+            lab.page_tables();
+            if denied {
+                // Its group has no other client, so its table is built first.
+                lab.step(Step::Deny);
+                lab.settle();
+            }
+            lab.step(Step::Reconnect);
+            for _ in 0..pages {
+                lab.page();
+            }
+            let peer = peer_v4(CLIENTS[0]);
+            let building = lab.m.first_group_build.is_some();
+            let in_pages = lab.m.is_initial_member_replay(peer);
+            lab.m.pending_group_admitted.set_test_daemon_limit(room);
+            lab.step(Step::Add);
+            lab.step(event);
+            lab.settle();
+            lab.settle();
+            // The pages sent a part of the table, and the pass sends it whole.
+            let sends_again = matches!(
+                event,
+                Step::Refresh | Step::Resend | Step::Limit(_) | Step::Full(_) | Step::Wide
+            );
+            let most = lab.clients[0].rows.len() + (EARLY + LATE + 20) as usize;
+            let received = lab.clients[0].received;
+            assert!(
+                sends_again || received <= most,
+                "{} {event:?}: {received} rows, {most} at most",
+                lab.context
+            );
+            let steps = [Step::Add, event];
+            lab.check(&steps);
+            let refused = !lab.m.pending_group_admitted.contains_key(&peer)
+                && lab.m.dirty_peers.contains(&peer);
+            reached[0] += usize::from(building);
+            reached[1] += usize::from(in_pages && refused);
+            let refusals_before = refusals(&lab.m.metrics);
+            let received = lab.clients[0].received;
+            let ((), later) = measured(|| lab.settle());
+            let context = &lab.context;
+            assert_eq!(later.total("resync table rows"), 0, "{context} {event:?}");
+            assert_eq!(lab.clients[0].received, received, "{context} {event:?}");
+            assert!(
+                refusals(&lab.m.metrics) - refusals_before < 0.5,
+                "{context}"
+            );
+            lab.finish(&steps);
+        }
+    }
+    assert!(reached.iter().all(|count| *count > 0), "{reached:?}");
+}
+
+/// A policy reload builds the new table of the clients' group in pages. Meanwhile
+/// a client without a record is still owed its whole pass, or has had it. It
+/// gets that pass from the old table, and then the new policy.
+#[test]
+fn a_whole_pass_beside_a_table_that_is_being_built() {
+    use super::super::grouped_move_work::measured;
+    use super::super::outbound_prefix_limits::fill_writer;
+    use super::super::update_groups::{
+        batch_replacements, community_chain, finish_paced_replacements,
+    };
+    for (full, turns) in [0, 1, 4, 8]
+        .into_iter()
+        .flat_map(|turns| [None, Some(0), Some(2), Some(100)].map(|full| (full, turns)))
+    {
+        for event in [
+            Step::Leave,
+            Step::Add,
+            Step::Refresh,
+            Step::Resend,
+            Step::Host,
+        ] {
+            let context = format!("writer full for {full:?} turns, event after {turns}");
+            let mut lab = Lab::with_early_v6(0, vec![], context);
+            // The second client joins in the hold and is owed nothing.
+            let client = peer_v4(CLIENTS[1]);
+            let session_id = lab.clients[1].session;
+            let down = RibUpdate::PeerDown {
+                peer: client,
+                session_id,
+            };
+            lab.m.handle_update(down);
+            lab.connect(1, false);
+            // The new policy only adds a community. It denies nothing here.
+            lab.routes(SOURCE, 0..0, 0..128, 1);
+            lab.routes(OTHER, 0..0, 100_000..100_001, 1);
+            lab.settle();
+            lab.check(&[]);
+            lab.page_tables();
+
+            let (mut slots, mut passes) = (vec![], 0);
+            if full.is_some() {
+                slots = fill_writer(&lab.m, peer_v4(CLIENTS[0]));
+                lab.step(Step::Leave);
+            }
+            let policy = community_chain(7);
+            let (reply, mut response) = oneshot::channel();
+            let command = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(&CLIENTS.map(peer_v4), &policy),
+                reply,
+            };
+            lab.m.accept_authoritative_replacement(command);
+            let context = lab.context.clone();
+            assert!(lab.m.first_group_build.is_some(), "{context}: no build");
+            for turn in 0..200 {
+                if turn == turns {
+                    lab.step(event);
+                }
+                if full == Some(turn) {
+                    slots.clear();
+                }
+                let building = lab.m.first_group_build.is_some();
+                let ((), work) = measured(|| {
+                    lab.m.resync_dirty_peers_bounded();
+                });
+                passes += usize::from(building && work.total("resync table rows") > 0);
+                lab.page();
+                while lab.m.optional_destination_retirement_active() {
+                    lab.m.advance_optional_destination_retirement();
+                }
+            }
+            assert!(lab.m.first_group_build.is_none(), "{context}");
+            let owed = usize::from(full.is_some_and(|turns| turns < 100));
+            assert_eq!(passes, owed, "{context} {event:?}: passes beside the build");
+            let pending = response.try_recv().unwrap().unwrap();
+            finish_paced_replacements(&mut lab.m, pending, &policy);
+            for client in &mut lab.clients {
+                client.denied = true;
+            }
+            lab.settle();
+            lab.check(&[event]);
+            lab.finish(&[event]);
+        }
     }
 }
 
