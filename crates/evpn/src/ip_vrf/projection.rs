@@ -798,15 +798,13 @@ fn insert_project_entry(
         *kept = entry;
         return;
     }
-    let best_is_gateway = matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. });
-    if entry.is_installable()
-        && best_is_gateway
-        && !table
-            .fallbacks
-            .get(&key)
-            .and_then(|fallbacks| fallbacks.last())
-            .is_some_and(|route| matches!(route.kind, RemoteIpPrefixKind::InterfaceLess))
-    {
+    let best = matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. });
+    let closed = table
+        .fallbacks
+        .get(&key)
+        .and_then(|fallbacks| fallbacks.last())
+        .is_some_and(|route| matches!(route.kind, RemoteIpPrefixKind::InterfaceLess));
+    if best && !closed {
         table.fallbacks.entry(key).or_default().push(entry);
     }
 }
