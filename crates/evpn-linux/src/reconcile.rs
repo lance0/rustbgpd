@@ -56,6 +56,7 @@ use l3_census::{
     withdrawn_l3_rows,
 };
 
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Bound;
 
@@ -3833,6 +3834,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut held_fdb = Vec::new();
             // Neighbors that the kernel failed to remove in this pass.
             let mut standing_neighbors = BTreeSet::new();
+            let planned = LazyCell::new(|| PlannedL3Rows::of(l3_ops_to_apply));
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -3855,7 +3857,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 if l3_mac_change_held(
                     op,
-                    l3_ops_to_apply,
+                    &planned,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -4593,7 +4595,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for (op, key) in held_fdb {
                 if !l3_mac_change_held(
                     op,
-                    l3_ops_to_apply,
+                    &planned,
                     &self.state,
                     l3_live.as_ref(),
                     &failed_neighbor_keys,
@@ -14924,17 +14926,33 @@ fn foreign_neighbors_naming(
         .map(|(row, _)| row)
 }
 
+/// The rows that the ops of a pass write and remove. A row can be in both.
+struct PlannedL3Rows {
+    written: BTreeSet<L3RowKey>,
+    removed: BTreeSet<L3RowKey>,
+}
+
+impl PlannedL3Rows {
+    fn of(ops: &[DataplaneOp]) -> Self {
+        let writes = ops.iter().filter(|op| !is_l3_withdrawal(op));
+        Self {
+            written: writes.filter_map(l3_op_key).map(L3RowKey::of_op).collect(),
+            removed: withdrawn_l3_rows(ops).into_iter().collect(),
+        }
+    }
+}
+
 /// Routes stay while the Router MAC of their next hop changes, so the old
 /// neighbor and FDB rows must work until the new ones do. True for a neighbor
 /// that would name a MAC whose FDB row this pass could not write, and for the
 /// removal of the FDB row that such a neighbor, or one that this pass could
 /// not write, still uses, also if that is now the row of another program. True
 /// too if `op` sends an FDB row to another single destination while a route uses
-/// it like this, but not if `ops` want its next hop: that has this MAC and
+/// it like this, but not if its next hop is `planned`: that has this MAC and
 /// follows it, or has another one, and then the route is broken anyway.
 fn l3_mac_change_held(
     op: &DataplaneOp,
-    ops: &[DataplaneOp],
+    planned: &LazyCell<PlannedL3Rows, impl FnOnce() -> PlannedL3Rows>,
     state: &ActorState,
     live: Option<&crate::l3_adoption::L3AdoptionDump>,
     failed_neighbor_keys: &std::collections::HashSet<(u32, IpAddr)>,
@@ -14982,27 +15000,19 @@ fn l3_mac_change_held(
             let same = AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(*dst) };
             let adopted = state.adopted_l3_fdb.get(&fdb);
             let moves = written.or_else(|| adopted.map(|row| row.value != same));
-            let removed = std::cell::LazyCell::new(|| {
-                withdrawn_l3_rows(ops).into_iter().collect::<BTreeSet<_>>()
-            });
-            let wanted = std::cell::LazyCell::new(|| {
-                let writes = ops.iter().filter(|op| !is_l3_withdrawal(op));
-                let keys = writes.filter_map(l3_op_key).map(L3RowKey::of_op);
-                keys.collect::<BTreeSet<_>>()
-            });
             // The cleanup keeps a wanted route, and its replacement can wait for
             // this row. So the takeover time ends the wait.
             let open = state.l3_adoption_open();
-            // A route that `ops` remove and write again is still the old one if
+            // A route that is removed and written again is still the old one if
             // it is on record here.
             let left_over = |route| {
                 let route = L3RowKey::Route(route);
-                open || !wanted.contains(&route) || removed.contains(&route)
+                open || !planned.written.contains(&route) || planned.removed.contains(&route)
             };
             named_by_failed(fdb.0, fdb.1).any(has_route)
                 || moves == Some(true)
                     && foreign_neighbors_naming(live, fdb.0, fdb.1)
-                        .filter(|row| !wanted.contains(&L3RowKey::Neighbor(**row)))
+                        .filter(|row| !planned.written.contains(&L3RowKey::Neighbor(**row)))
                         .any(|row| route_over(row, &left_over))
         }
         DataplaneOp::RemoveL3VxlanFdb {
