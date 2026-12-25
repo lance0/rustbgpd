@@ -412,17 +412,13 @@ resolved.
   deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
   because FRR drops them when the session goes down.
 
-- **Clients that join during a planned restart can hold the RIB for a long
-  time.** In v0.90.0 this affects clients with both IPv4 and IPv6 from 10,000
-  routes, while one family still waits but already has a route, for example an
-  injected blackhole or host route. Each first table then goes out in one step.
-  With Add-Path send, and in v0.89.1, it also happens without such a route. With
-  400,000 IPv4 routes, 20 clients held up other work for about 10 s and 100
-  clients for about 31 s; `rbgp health` fails after 30 s.
+- **Clients with Add-Path that join during a planned restart can hold the RIB
+  for a long time.** This affects clients that are sent several paths per prefix
+  and use both IPv4 and IPv6, from 10,000 routes, while one family still waits.
+  Each first table then goes out in one step, and other work waits for it;
+  `rbgp health` fails after 30 s.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
-  rises. It ends by itself, so do not restart the daemon. After a planned
-  restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
-  their family.
+  rises. It ends by itself, so do not restart the daemon.
 
 - **A joining client can wait long for End-of-RIB while many routes keep
   changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
@@ -434,6 +430,19 @@ resolved.
   End-of-RIB, for example after its own restart, waits for its timer instead.
 
 ## Resolved
+
+- **Clients that joined during a planned restart could hold the RIB for a long
+  time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
+  both IPv4 and IPv6 from 10,000 routes, while one family still waits but
+  already has a route: an injected blackhole or host route, or one from a
+  neighbor that nobody waits for. In v0.89.1 it also happens without such a
+  route. Each first table then goes out in one step. With 400,000 IPv4 routes,
+  20 clients held up other work for about 10 s and 100 clients for about 31 s;
+  `rbgp health` fails after 30 s. It ends by itself, so do not restart a daemon
+  that runs one of these versions. After a planned restart on v0.90.0, inject
+  such routes only when `bgp_selection_deferral_active` is 0 for their family.
+  Newer versions send these tables in pages. Clients with Add-Path are still
+  affected (above).
 
 - **A client could keep a withdrawn route when its first table stopped early
   (affected: v0.90.0).** After a planned restart, this can happen to a client

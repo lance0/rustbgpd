@@ -143,7 +143,7 @@ A reload that builds its table in pages also compares the two tables in pages. I
 - More than one prefix per family, so a release is one step and a later batch cannot meet an earlier one. A withdrawal of a held route before the release is not checked either.
 - A resync in pages during a hold. The code allows it to a client that joined during the hold; the model sends that resync in one message. In the model, a client whose record is full waits for the release. The code sends to one that joined during the hold right away, and still uses the old record for the withdrawals.
 - More noted withdrawals of a held family than fit in a page. The code then keeps the record, and the client's other updates wait for the release.
-- A second hold that starts while a client's first table still goes out in pages. In the model the pages stop first.
+- A second hold that starts while a client's first table still goes out in pages. In the model the pages stop first. If a route that the client has changes before that hold, the code stops the pages too, and the RIB test `a_change_before_a_second_hold_reaches_the_client_at_the_release` covers it.
 - How a hold starts and ends: which peers it waits for, and the timer. The [End-of-RIB wait model](../eor-wait/README.md) covers that.
 - The first table of a client with Add-Path send, which never joins a group. `start_first_table` in [outbound_owing.rs](../../crates/rib/src/manager/outbound_owing.rs) sends it in pages by a cursor.
 - VPN, EVPN, FlowSpec and other families besides IPv4 and IPv6 unicast, which keep records of their own.
