@@ -90,8 +90,8 @@ pub(in crate::manager) use payload::{
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
     EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
     PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots, RsTagTransition,
-    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, capture_source_attrs,
-    emit_evpn_group_deltas_for_member_with_checkpoint,
+    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, WithdrawnSlot,
+    capture_source_attrs, emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
     emit_vpn_group_deltas_for_member_with_checkpoint, may_suppress, rt_passes,
@@ -2266,6 +2266,66 @@ impl GroupRibOut {
         }
         self.adv_entry_for(member, prefix, path_id, rs_control)
             .is_some()
+    }
+
+    /// What decides [`Self::member_retains`] for every member at a key that
+    /// leaves the table, from one search per key instead of one per member.
+    /// `None` where the table has no row. `rs_control` says whether a member
+    /// uses RFC 7947 control communities.
+    pub(in crate::manager) fn withdrawn_slot(
+        &self,
+        prefix: &Prefix,
+        path_id: u32,
+        rs_control: bool,
+    ) -> Option<WithdrawnSlot> {
+        let staged = self.table.get(prefix, path_id)?;
+        let lane = self
+            .per_client_best
+            .then(|| self.runner_up.get(prefix))
+            .flatten();
+        let controlled = |route: &Route, source_attrs: Option<&Arc<AttrSet>>| {
+            let (standard, large) = self.source_control_for_route(route, source_attrs);
+            may_suppress(standard, large)
+        };
+        let rs_search = rs_control
+            && ((self.per_client_best && self.rs_fallback.contains_key(prefix))
+                || controlled(staged, self.source_attrs.get(&(*prefix, path_id)))
+                || lane.is_some_and(|lane| {
+                    let entry = lane.adv_entry();
+                    controlled(entry.route, entry.source_attrs)
+                }));
+        Some(WithdrawnSlot {
+            without: lane.is_none().then_some(staged.peer),
+            rs_search,
+        })
+    }
+
+    /// [`Self::member_retains`] from the key's [`WithdrawnSlot`]. It searches
+    /// again only for a control member at a key where a control community can
+    /// suppress a path.
+    pub(in crate::manager) fn member_retained(
+        &self,
+        slot: Option<WithdrawnSlot>,
+        member: PeerId,
+        (prefix, path_id): &(Prefix, u32),
+        rs_control: Option<(u32, u32)>,
+    ) -> bool {
+        let retained = slot.is_some_and(|slot| {
+            if slot.rs_search && rs_control.is_some() {
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("withdrawn_row_search", 1);
+                self.member_retains(member, prefix, *path_id, rs_control)
+            } else {
+                slot.without != Some(member)
+            }
+        });
+        #[cfg(test)]
+        assert_eq!(
+            retained,
+            self.member_retains(member, prefix, *path_id, rs_control),
+            "{prefix} of {member}"
+        );
+        retained
     }
 
     /// At most the fallback rows an RS-control member's resolved `slot` at

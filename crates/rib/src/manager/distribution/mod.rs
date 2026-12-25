@@ -38,7 +38,7 @@ use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::admitted_recovery::{
     AdmittedKeyView, AdmittedRecovery, OnReservationRefusal, SnapshotHandle,
 };
-use super::update_groups::{GroupMembership, GroupRibOut};
+use super::update_groups::{GroupMembership, GroupRibOut, WithdrawnSlot};
 use super::{
     AuthoritativeTransitionReceipt, PendingRouteChunk, PendingRoutesReceived,
     PolicyFilteredRouteKey, RibManager, UnicastPrefixPeers,
@@ -11259,6 +11259,8 @@ impl RibManager {
         // a small table does not limit.
         let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
         let moved = self.moved_sources(source, destination);
+        // Who held each withdrawn route, once for all members without a hold.
+        let mut withdrawn_slots = None;
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11348,13 +11350,17 @@ impl RibManager {
                     "rs-control member needs individual delivery for fallback, hold or refusal",
                 ))
             } else {
+                let slots = (!held).then(|| {
+                    &**withdrawn_slots
+                        .get_or_insert_with(|| self.withdrawn_slots(source, &inventory.withdraw))
+                });
                 self.prepare_batched_member_envelopes(
                     peer,
                     source,
                     destination,
                     view,
                     &inventory.withdraw,
-                    held,
+                    slots,
                     encode,
                     &mut probe_cache,
                 )
@@ -11684,6 +11690,25 @@ impl RibManager {
         true
     }
 
+    /// The [`WithdrawnSlot`] of each withdrawn key, in the same order. All of
+    /// them come from the group table that the moving members still use.
+    fn withdrawn_slots(
+        &self,
+        source: usize,
+        withdraw: &[(Prefix, u32)],
+    ) -> Vec<Option<WithdrawnSlot>> {
+        let group = &self.group_ribs[&source];
+        let rs_control = !self.peer_rs_control.is_empty();
+        self.replacement_checkpoint(true);
+        let slots = withdraw.iter().map(|(prefix, path_id)| {
+            self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::slice_timing::record_work("withdrawn_row_search", 1);
+            group.withdrawn_slot(prefix, *path_id, rs_control)
+        });
+        slots.collect()
+    }
+
     /// Prepare one clean cohort member's reserved wire delta: the
     /// shared announce payload (split horizon via
     /// `announce_source_exclusion`, encode-once via the shared cell)
@@ -11692,6 +11717,8 @@ impl RibManager {
     /// everything against the member's exact-export snapshot before
     /// reserving anything; the caller admits envelopes after committing
     /// memberships. A preparation failure leaves the wire untouched.
+    /// `withdrawn_slots` is `None` for a member with a selection hold: its
+    /// own record names the keys it holds.
     #[expect(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -11704,7 +11731,7 @@ impl RibManager {
         destination: usize,
         inventory: &super::update_groups::BatchedTransitionInventory,
         shared_withdraw: &[(Prefix, u32)],
-        held: bool,
+        withdrawn_slots: Option<&[Option<WithdrawnSlot>]>,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
         probe_cache: &mut SharedUnicastProbeCache,
     ) -> Result<Vec<ReservedEnvelope>, (PacedFallbackCause, &'static str)> {
@@ -11731,7 +11758,7 @@ impl RibManager {
         // from its own source (split horizon) or from an rs-control member
         // it was suppressed toward.
         let rs_control = self.rs_control_context(peer);
-        let source_group = self.group_ribs.get(&source);
+        let source_group = &self.group_ribs[&source];
         let refused = self.peer_unexportable.get(&peer);
         // A key the member's encoder refused was never sent, so withdrawing
         // it would retract a route the wire never carried (ADR-0099 §F).
@@ -11744,20 +11771,20 @@ impl RibManager {
         };
         let mut supplement_withdraw: Vec<(Prefix, u32)> = shared_withdraw
             .iter()
+            .enumerate()
             .inspect(|_| self.replacement_checkpoint(false))
-            .filter(|(prefix, path_id)| {
-                if held {
+            .filter(|&(at, key)| {
+                let (prefix, path_id) = key;
+                if let Some(slots) = withdrawn_slots {
+                    source_group.member_retained(slots[at], peer, key, rs_control)
+                        && !refused_by_encoder(prefix, *path_id)
+                } else {
                     self.initial_group_admitted(peer).is_some_and(|proof| {
                         proof.contains(&ExactExportKey::Unicast(*prefix, *path_id))
                     }) && !self.frozen_unicast_withdraw(peer, prefix, *path_id)
-                } else {
-                    let retains = source_group.is_none_or(|group| {
-                        group.member_retains(peer, prefix, *path_id, rs_control)
-                    });
-                    retains && !refused_by_encoder(prefix, *path_id)
                 }
             })
-            .copied()
+            .map(|(_, key)| *key)
             .chain(
                 supplement
                     .into_iter()
@@ -11772,7 +11799,7 @@ impl RibManager {
                     }),
             )
             .collect();
-        if held {
+        if withdrawn_slots.is_none() {
             supplement_withdraw.sort_unstable();
             supplement_withdraw.dedup();
         }
