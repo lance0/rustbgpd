@@ -1255,28 +1255,24 @@ fn llgr_expiry_flowspec_preserves_fresh_family_counts() {
 }
 
 /// Expiring RT-Constrain routes beside fresh ones: rebuilding the surviving
-/// membership answers readiness per collected entry, per sort/dedup
-/// comparison and per published entry, each counted separately.
+/// membership answers readiness per collected entry and per sort/dedup
+/// comparison, each counted separately.
 #[test]
 fn llgr_expiry_rtc_membership_rebuild_services_readiness_per_unit() {
     let rtc = (Afi::Ipv4, Safi::RtConstrain);
     let small = run_llgr_expiry_case_with_fresh(rtc, 8, 0, 8);
     let large = run_llgr_expiry_case_with_fresh(rtc, 8, 0, 136);
-    let failures: Vec<_> = [
-        "selection_rtc_membership",
-        "rtc_membership_sort",
-        "rtc_membership_publish",
-    ]
-    .into_iter()
-    .map(|stage| {
-        (
-            stage,
-            small.get(stage).copied().unwrap_or(0),
-            large.get(stage).copied().unwrap_or(0),
-        )
-    })
-    .filter(|&(_, small, large)| large < small + 128)
-    .collect();
+    let failures: Vec<_> = ["selection_rtc_membership", "rtc_membership_sort"]
+        .into_iter()
+        .map(|stage| {
+            (
+                stage,
+                small.get(stage).copied().unwrap_or(0),
+                large.get(stage).copied().unwrap_or(0),
+            )
+        })
+        .filter(|&(_, small, large)| large < small + 128)
+        .collect();
     assert!(
         failures.is_empty(),
         "(unit, answered with 8 fresh, with 136 fresh) must grow per fresh route: {failures:?}"

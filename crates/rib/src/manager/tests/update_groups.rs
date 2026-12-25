@@ -23084,3 +23084,34 @@ fn rtc_membership_changes_keep_refused_vpn_counts_exact_after_resync() {
         drain(&mut receiver);
     }
 }
+
+/// Two RTC NLRIs with the same Route Target and different origin AS dedup to
+/// one interest entry; withdrawing either one keeps the interest alive, and
+/// withdrawing both removes it.
+#[test]
+fn duplicate_rtc_target_different_origin_keeps_interest_until_both_withdrawn() {
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let ip = Ipv4Addr::new(10, 252, 2, 3);
+    let peer = peer_v4(ip);
+    let mut families = vpn_sendable();
+    families.push((Afi::Ipv4, Safi::RtConstrain));
+    let _receiver = register_direct_peer_with_families(&mut manager, peer, families);
+    let bits = 0x0002_FDE9_0000_0000 | 0x0064;
+    let mut first = make_rtc_rib_route(ip, 100, 100);
+    first.nlri = rustbgpd_wire::RtcNlri::new(65001, bits, 96).unwrap();
+    let mut second = make_rtc_rib_route(ip, 100, 100);
+    second.nlri = rustbgpd_wire::RtcNlri::new(65002, bits, 96).unwrap();
+    let interest = [rustbgpd_wire::ExtendedCommunity::new(bits)];
+    manager.handle_rtc_routes_received(peer, vec![first.clone(), second.clone()], vec![]);
+    assert!(manager.peer_rt_membership[&peer].matches_any(&interest));
+    assert_eq!(manager.peer_rt_membership[&peer].entry_count(), 1);
+
+    manager.handle_rtc_routes_received(peer, vec![], vec![first.key()]);
+    assert!(manager.peer_rt_membership[&peer].matches_any(&interest));
+    assert_eq!(manager.peer_rt_membership[&peer].entry_count(), 1);
+
+    manager.handle_rtc_routes_received(peer, vec![], vec![second.key()]);
+    assert!(!manager.peer_rt_membership[&peer].matches_any(&interest));
+    assert_eq!(manager.peer_rt_membership[&peer].entry_count(), 0);
+}

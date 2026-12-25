@@ -51,7 +51,7 @@ mod pending_session;
 mod queries;
 mod replacement_summaries;
 use crate::PeerId;
-use crate::fast_hash::{FastSet, ShardedMap};
+use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
 mod private_departure;
@@ -655,8 +655,8 @@ use helpers::{LOCAL_PEER, validate_route_rpki};
 /// belong to a different peer) whenever that Adj-RIB-In mutates.
 ///
 /// The immutable lookup tables are built once, at membership publication,
-/// from one list of NLRIs: 96-bit exact Route Targets in a sorted small list
-/// or hash set, and the remaining short prefixes/default NLRI in a small list.
+/// from one list of NLRIs: 96-bit exact Route Targets in one sorted list, and
+/// the remaining short prefixes/default NLRI in a small list.
 /// Cloning the handle is an `Arc` clone; lookups never copy the membership.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RtcMembership(std::sync::Arc<RtcMembershipInner>);
@@ -682,19 +682,13 @@ fn record_rtc_membership_entry_inspected() {
     RTC_MEMBERSHIP_ENTRIES_INSPECTED.with(|entries| entries.set(entries.get() + 1));
 }
 
-const RTC_SMALL_EXACT_LIMIT: usize = 32;
-
 #[derive(Debug, Default, PartialEq, Eq)]
 struct RtcMembershipInner {
     /// Peer advertised the zero-length default NLRI: interest in every RT.
     has_default: bool,
-    /// Small exact sets (up to `RTC_SMALL_EXACT_LIMIT`) stay a sorted Vec so
-    /// the common one-to-ten entry list avoids hash overhead; larger exact
-    /// sets use the hash set. Built together below; never mutated.
-    exact_small: Vec<u64>,
-    /// Non-default `prefix_len` == 96 entries above `RTC_SMALL_EXACT_LIMIT`,
-    /// keyed by their Route Target bits.
-    exact_large: FastSet<u64>,
+    /// Non-default `prefix_len` == 96 entries, sorted by Route Target bits
+    /// and deduped; exact lookup is a binary search. Built once below.
+    exact: Vec<u64>,
     /// Non-default `prefix_len` != 96 entries (short prefixes, and the
     /// invalid over-96 entries tests construct), in sorted NLRI order.
     short: Vec<rustbgpd_wire::RtcNlri>,
@@ -715,7 +709,7 @@ impl RtcMembership {
     }
 
     /// Build from unsorted NLRI entries, sorting and deduping them before
-    /// partitioning into the exact set and short list.
+    /// partitioning into the exact list and short list.
     #[cfg(test)]
     fn from_entries(has_default: bool, mut entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
         entries.sort_unstable();
@@ -741,30 +735,21 @@ impl RtcMembership {
         }
         exact.sort_unstable();
         exact.dedup();
-        let (exact_small, exact_large) = if exact.len() <= RTC_SMALL_EXACT_LIMIT {
-            (exact, FastSet::default())
-        } else {
-            (Vec::new(), exact.into_iter().collect())
-        };
         Self(std::sync::Arc::new(RtcMembershipInner {
             has_default,
-            exact_small,
-            exact_large,
+            exact,
             short,
         }))
     }
 
     #[cfg(test)]
     fn is_empty(&self) -> bool {
-        !self.0.has_default
-            && self.0.exact_small.is_empty()
-            && self.0.exact_large.is_empty()
-            && self.0.short.is_empty()
+        !self.0.has_default && self.0.exact.is_empty() && self.0.short.is_empty()
     }
 
     #[cfg(test)]
     fn entry_count(&self) -> usize {
-        self.0.exact_small.len() + self.0.exact_large.len() + self.0.short.len()
+        self.0.exact.len() + self.0.short.len()
     }
 
     #[cfg(test)]
@@ -787,7 +772,7 @@ impl RtcMembership {
 
     /// [`Self::matches_any`] with one checkpoint per lookup plus one for any
     /// short-prefix entry visited, for operations that answer a readiness
-    /// probe. Exact entries are a hash lookup and never scale the checkpoint
+    /// probe. Exact entries are a binary search and never scale the checkpoint
     /// count with membership size.
     fn matches_any_with_checkpoint(
         &self,
@@ -809,12 +794,10 @@ impl RtcMembership {
             if !is_rt && !is_es_import {
                 continue;
             }
-            if !inner.exact_small.is_empty() || !inner.exact_large.is_empty() {
+            if !inner.exact.is_empty() {
                 #[cfg(test)]
                 record_rtc_membership_entry_inspected();
-                if (!inner.exact_small.is_empty() && inner.exact_small.binary_search(&bits).is_ok())
-                    || (!inner.exact_large.is_empty() && inner.exact_large.contains(&bits))
-                {
+                if inner.exact.binary_search(&bits).is_ok() {
                     return true;
                 }
             }
@@ -9265,9 +9248,8 @@ impl RibManager {
         // Capture BEFORE the write (design §2.3): under the invariant
         // adv(m) = Φ-filtered group table, `old` is the true prior
         // advertised state.
-        // Compare and publish with checkpoints: a large membership is
-        // compared, cloned once and swapped, never cloned whole for the
-        // prior state.
+        // Compare with checkpoints; publication only shares the membership
+        // handle, so the prior value is never deep-copied.
         if self.same_rtc_membership(self.peer_rt_membership.get(&peer), membership.as_ref()) {
             return;
         }
@@ -9284,7 +9266,7 @@ impl RibManager {
         }
         let captured_prior =
             self.vpn_grouped_member_of(peer).is_some() && self.capture_group_admitted_keys(peer);
-        let published = self.clone_rtc_membership(&new);
+        let published = new.clone();
         let old = self.peer_rt_membership.insert(peer, published);
         if !self.outbound_peers.contains_key(&peer) {
             return;
@@ -9382,23 +9364,6 @@ impl RibManager {
         RtcMembership::from_sorted_entries(has_default, entries)
     }
 
-    /// Publish a membership with a readiness checkpoint per entry. The
-    /// published value shares its immutable lookup tables; no NLRI vector or
-    /// set is copied on publication.
-    fn clone_rtc_membership(&self, membership: &RtcMembership) -> RtcMembership {
-        self.replacement_checkpoint_at("rtc_membership_publish", false);
-        for _ in &membership.0.exact_small {
-            self.replacement_checkpoint_at("rtc_membership_publish", false);
-        }
-        for _ in &membership.0.exact_large {
-            self.replacement_checkpoint_at("rtc_membership_publish", false);
-        }
-        for _ in &membership.0.short {
-            self.replacement_checkpoint_at("rtc_membership_publish", false);
-        }
-        membership.clone()
-    }
-
     /// Membership equality with a publication checkpoint per compared entry.
     fn same_rtc_membership(
         &self,
@@ -9410,26 +9375,17 @@ impl RibManager {
             (Some(left), Some(right)) => {
                 let mut checkpoint =
                     || self.replacement_checkpoint_at("rtc_membership_publish", false);
-                if left.0.has_default != right.0.has_default
-                    || left.0.exact_small.len() != right.0.exact_small.len()
-                    || left.0.exact_large.len() != right.0.exact_large.len()
-                {
-                    return false;
-                }
-                if !crate::orr::eq_with_checkpoint(
-                    &left.0.exact_small,
-                    &right.0.exact_small,
-                    &mut checkpoint,
-                ) {
-                    return false;
-                }
-                for value in &left.0.exact_large {
-                    checkpoint();
-                    if !right.0.exact_large.contains(value) {
-                        return false;
-                    }
-                }
-                crate::orr::eq_with_checkpoint(&left.0.short, &right.0.short, &mut checkpoint)
+                left.0.has_default == right.0.has_default
+                    && crate::orr::eq_with_checkpoint(
+                        &left.0.exact,
+                        &right.0.exact,
+                        &mut checkpoint,
+                    )
+                    && crate::orr::eq_with_checkpoint(
+                        &left.0.short,
+                        &right.0.short,
+                        &mut checkpoint,
+                    )
             }
             _ => false,
         }
