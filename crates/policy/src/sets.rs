@@ -1192,7 +1192,8 @@ struct NeighborIndex {
 
 #[cfg(test)]
 thread_local! {
-    /// Members of walked lists plus hash probes, on this thread.
+    /// Members of walked lists, hash probes and swept entries of the table of
+    /// shared sets, on this thread.
     pub(crate) static NEIGHBOR_LOOKUP_STEPS: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
 }
@@ -1218,8 +1219,9 @@ where
 }
 
 /// The compiled neighbor sets in use, by the hash of their lists.
-static SHARED_NEIGHBOR_SETS: LazyLock<Mutex<FxHashMap<u64, Weak<NeighborSet>>>> =
-    LazyLock::new(Mutex::default);
+static SHARED_NEIGHBOR_SETS: LazyLock<Mutex<SharedNeighborSets>> = LazyLock::new(Mutex::default);
+
+pub(crate) type SharedNeighborSets = FxHashMap<u64, Weak<NeighborSet>>;
 
 impl NeighborSet {
     fn new(lists: NeighborSetMatch) -> Self {
@@ -1244,16 +1246,26 @@ impl NeighborSet {
     /// edited by a reload is a new one, and the old one ends with its last user.
     #[must_use]
     pub fn shared(lists: NeighborSetMatch) -> Arc<Self> {
-        let hash = FxBuildHasher.hash_one(&lists);
         let mut sets = SHARED_NEIGHBOR_SETS
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        Self::shared_in(&mut sets, lists)
+    }
+
+    pub(crate) fn shared_in(sets: &mut SharedNeighborSets, lists: NeighborSetMatch) -> Arc<Self> {
+        let hash = FxBuildHasher.hash_one(&lists);
         if let Some(set) = sets.get(&hash).and_then(Weak::upgrade)
             && set.lists == lists
         {
             return set;
         }
-        sets.retain(|_, set| set.strong_count() > 0);
+        if sets.len() == sets.capacity() {
+            count_lookup_steps(sets.len());
+            sets.retain(|_, set| set.strong_count() > 0);
+            // Room for as many new sets as are in use. Without it, a sweep that
+            // frees one entry would be due again at the next new set.
+            sets.reserve(sets.len());
+        }
         let set = Arc::new(Self::new(lists));
         sets.insert(hash, Arc::downgrade(&set));
         set

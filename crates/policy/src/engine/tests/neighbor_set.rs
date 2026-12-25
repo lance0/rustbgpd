@@ -6,7 +6,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::*;
 use crate::engine::explain::render_expr;
 use crate::ir::MatchExpr;
-use crate::sets::{NEIGHBOR_LOOKUP_STEPS, NeighborSet};
+use crate::sets::{NEIGHBOR_LOOKUP_STEPS, NeighborSet, SharedNeighborSets};
 
 /// The member-by-member rule that the index stands for.
 fn walk(set: &NeighborSetMatch, ctx: &RouteContext<'_>) -> (bool, bool) {
@@ -199,4 +199,53 @@ fn a_long_set_keeps_its_identity_and_rendering() {
             asns.join(" || ")
         )
     );
+}
+
+/// Looking for unused sets costs a constant number of checks for each new set,
+/// and the entries of unused sets stay bounded over many reloads.
+#[test]
+fn sweeps_of_the_shared_sets_stay_linear() {
+    let mut sets = SharedNeighborSets::default();
+    let mut next = 0;
+    let mut add = |sets: &mut SharedNeighborSets| {
+        next += 1;
+        let lists = NeighborSetMatch {
+            remote_asns: vec![next],
+            ..NeighborSetMatch::default()
+        };
+        NeighborSet::shared_in(sets, lists)
+    };
+    NEIGHBOR_LOOKUP_STEPS.set(0);
+    let mut live: Vec<_> = (0..4_096).map(|_| add(&mut sets)).collect();
+    let steps = NEIGHBOR_LOOKUP_STEPS.replace(0);
+    assert!(steps <= 2 * live.len(), "{steps} checks");
+
+    // Leave one free place, so that a sweep during the reloads below can free
+    // no more than the one set that the reload before it replaced.
+    while sets.len() + 1 < sets.capacity() {
+        live.push(add(&mut sets));
+    }
+    NEIGHBOR_LOOKUP_STEPS.set(0);
+    let reloads = 10 * live.len();
+    let mut most = 0;
+    for _ in 0..reloads {
+        drop(add(&mut sets));
+        most = most.max(sets.len());
+    }
+    let steps = NEIGHBOR_LOOKUP_STEPS.get();
+    assert!(steps <= 3 * reloads, "{steps} checks, {reloads} reloads");
+    // The table doubles only while it has room for fewer than four times the
+    // sets in use. Without sweeps it would hold eleven times as many.
+    assert!(most <= 8 * live.len(), "{most} entries");
+    println!(
+        "{} in use, {steps} checks, {reloads} reloads, {most} entries",
+        live.len()
+    );
+    for (asn, set) in (1..).zip(&live) {
+        let lists = NeighborSetMatch {
+            remote_asns: vec![asn],
+            ..NeighborSetMatch::default()
+        };
+        assert!(Arc::ptr_eq(set, &NeighborSet::shared_in(&mut sets, lists)));
+    }
 }
