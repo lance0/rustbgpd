@@ -1418,8 +1418,9 @@ fn project_intent_tables(
     let remote_ip_prefixes = if ip_vrfs.is_empty() {
         rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable::new()
     } else {
-        let projected_t5: Vec<rustbgpd_evpn::ip_vrf::ProjectedIpPrefixRoute> =
-            routes.iter().filter_map(project_type5).collect();
+        let projected_t5 = ranked_type5_routes(routes)
+            .into_iter()
+            .filter_map(project_type5);
         let overlay_index_t2: Vec<rustbgpd_evpn::ip_vrf::ProjectedOverlayIndexRoute> = projected
             .iter()
             .filter_map(|route| project_overlay_index(route, instances))
@@ -1657,6 +1658,26 @@ fn project_overlay_index(
         mobility_sequence: route.mobility_sequence,
         sticky: route.sticky,
     })
+}
+
+/// Type 5 routes by prefix, the preferred one first. PEs use different RDs,
+/// so the Loc-RIB can hold several routes for one prefix, but an IP-VRF
+/// installs one. The key settles a tie, or hash order would pick.
+fn ranked_type5_routes(routes: &[EvpnRibRoute]) -> Vec<&EvpnRibRoute> {
+    let mut ranked: Vec<_> = routes
+        .iter()
+        .filter_map(|route| match &route.route {
+            EvpnRoute::IpPrefix(prefix_route) => Some((prefix_route.prefix, route)),
+            _ => None,
+        })
+        .collect();
+    ranked.sort_unstable_by(|(prefix_a, a), (prefix_b, b)| {
+        prefix_a
+            .cmp(prefix_b)
+            .then_with(|| rustbgpd_rib::evpn_tiebreak_simple(a, b))
+            .then_with(|| a.key().cmp(&b.key()))
+    });
+    ranked.into_iter().map(|(_, route)| route).collect()
 }
 
 /// Translate an `EvpnRibRoute` carrying a Type 5 NLRI into the
@@ -6847,5 +6868,217 @@ mod tests {
             received_llgr_community,
             false,
         );
+    }
+
+    /// A Type 5 route for 10.58.0.0/24 with its own RD, next hop and Router MAC.
+    fn type5_from_pe(pe: u8, extra: Vec<PathAttribute>) -> EvpnRibRoute {
+        let mut route = type5_with_esi_and_router_mac(
+            "10.58.0.0/24",
+            &format!("10.0.0.{pe}"),
+            5000,
+            EthernetSegmentIdentifier::ZERO,
+            0,
+            [2, 0, 0, 0, 0, pe],
+        );
+        let EvpnRoute::IpPrefix(prefix) = &mut route.route else {
+            unreachable!()
+        };
+        prefix.rd = rd(u16::from(pe), 5000);
+        let mut attrs = route.attributes.to_vec();
+        attrs.extend(extra);
+        route.attributes = AttrSet::new(attrs);
+        route
+    }
+
+    /// Project both orders and require one table; return the next hop per L3VNI.
+    fn type5_next_hops(
+        name: &str,
+        (a, b): (&EvpnRibRoute, &EvpnRibRoute),
+        others: &[EvpnRibRoute],
+        ip_vrfs: &IpVrfTable,
+    ) -> BTreeMap<u32, std::net::IpAddr> {
+        let instances = local_instance_table_many(&[(100, None), (200, None)]);
+        let project = |pair: [&EvpnRibRoute; 2]| {
+            let routes: Vec<_> = pair.into_iter().chain(others).cloned().collect();
+            project_intent_tables(&routes, &instances, ip_vrfs, &BTreeSet::new(), &no_bias())
+                .remote_ip_prefixes
+        };
+        let forward = project([a, b]);
+        assert_eq!(forward, project([b, a]), "{name}: the input order decided");
+        forward
+            .iter()
+            .map(|((vrf, _), entry)| (vrf.as_u32(), entry.next_hop))
+            .collect()
+    }
+
+    #[test]
+    fn fresh_type5_beats_llgr_stale_in_both_orders() {
+        let vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        // Every later step prefers the stale route of 10.0.0.2.
+        let mut flagged = type5_from_pe(2, vec![PathAttribute::LocalPref(200)]);
+        flagged.is_llgr_stale = true;
+        let tagged = type5_from_pe(
+            2,
+            vec![
+                PathAttribute::LocalPref(200),
+                PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_LLGR_STALE]),
+            ],
+        );
+        let fresh = type5_from_pe(3, vec![PathAttribute::LocalPref(100)]);
+        for (name, stale) in [("long-lived stale", flagged), ("LLGR_STALE", tagged)] {
+            assert_eq!(
+                type5_next_hops(name, (&stale, &fresh), &[], &vrfs),
+                BTreeMap::from([(5000, ipa("10.0.0.3"))]),
+                "{name}"
+            );
+        }
+    }
+
+    /// The best-path order picks between two installable routes, and the RD
+    /// settles a full tie. Ordinary graceful restart does not lower a route.
+    #[test]
+    fn type5_routes_for_one_prefix_follow_the_best_path_order() {
+        let vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        let as_path = |len: u32| {
+            PathAttribute::AsPath(rustbgpd_wire::AsPath {
+                segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(
+                    (0..len).map(|n| 65100 + n).collect(),
+                )],
+            })
+        };
+        let mut gr_stale = type5_from_pe(3, vec![PathAttribute::LocalPref(200)]);
+        gr_stale.is_stale = true;
+        for (name, better, worse) in [
+            (
+                "local preference",
+                type5_from_pe(3, vec![PathAttribute::LocalPref(200)]),
+                type5_from_pe(2, vec![PathAttribute::LocalPref(100)]),
+            ),
+            (
+                "AS path length",
+                type5_from_pe(3, vec![as_path(1)]),
+                type5_from_pe(2, vec![as_path(2)]),
+            ),
+            (
+                "ordinary graceful restart",
+                gr_stale,
+                type5_from_pe(2, vec![PathAttribute::LocalPref(100)]),
+            ),
+            (
+                "lower RD",
+                type5_from_pe(2, vec![]),
+                type5_from_pe(3, vec![]),
+            ),
+        ] {
+            assert_eq!(
+                type5_next_hops(name, (&better, &worse), &[], &vrfs),
+                BTreeMap::from([(5000, better.next_hop)]),
+                "{name}"
+            );
+        }
+    }
+
+    /// A preferred route that cannot be installed leaves the prefix to the other.
+    #[test]
+    fn type5_that_cannot_be_installed_does_not_displace_another() {
+        let mut vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
+        let esi = EthernetSegmentIdentifier::new([7; 10]);
+        let usable = type5_from_pe(3, vec![PathAttribute::LocalPref(100)]);
+        let preferred = |edit: &dyn Fn(&mut EvpnIpPrefixRoute)| {
+            let mut route = type5_from_pe(2, vec![PathAttribute::LocalPref(200)]);
+            let EvpnRoute::IpPrefix(prefix) = &mut route.route else {
+                unreachable!()
+            };
+            edit(prefix);
+            route
+        };
+        let mut own = preferred(&|_| {});
+        own.next_hop = ipa("10.0.0.1");
+        let mut other_family = preferred(&|_| {});
+        other_family.next_hop = ipa("2001:db8::2");
+        // One surviving all-active PE: projected, but the kernel writer refuses it.
+        let lone_pe = [
+            evpn_ead_per_evi_route(esi, 0, "10.0.0.2"),
+            evpn_ead_per_es_route(esi, "10.0.0.2", false),
+        ];
+        for (name, route, others) in [
+            (
+                "other L3VNI",
+                preferred(&|p| p.label = MplsLabel::new(5001)),
+                &[][..],
+            ),
+            (
+                "unresolved gateway",
+                preferred(&|p| p.gateway = ipa("192.0.2.10")),
+                &[],
+            ),
+            ("unresolved segment", preferred(&|p| p.esi = esi), &[]),
+            ("own next hop", own, &[]),
+            ("other address family", other_family, &[]),
+            (
+                "one all-active PE",
+                preferred(&|p| p.esi = esi),
+                &lone_pe[..],
+            ),
+        ] {
+            assert_eq!(
+                type5_next_hops(name, (&route, &usable), others, &vrfs),
+                BTreeMap::from([(5000, ipa("10.0.0.3"))]),
+                "{name}"
+            );
+        }
+    }
+
+    /// Each VRF ranks only what it can install. A gateway route without a
+    /// label resolves in one VRF and is preferred there.
+    #[test]
+    fn type5_routes_are_ranked_in_each_importing_vrf() {
+        let shared = RouteTarget::TwoOctetAs {
+            asn: 65001,
+            value: 5000,
+        };
+        let mut vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        let mut red = local_ip_vrf("red", 5001, 5001);
+        red.route_targets = vec![shared];
+        vrfs.insert(red).unwrap();
+        vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
+        vrfs.mark_referenced_by_l2vni("red".to_string(), vni(200));
+
+        let relabel = |pe, local_pref, label, gateway| {
+            let mut route = type5_from_pe(pe, vec![PathAttribute::LocalPref(local_pref)]);
+            let EvpnRoute::IpPrefix(prefix) = &mut route.route else {
+                unreachable!()
+            };
+            prefix.label = MplsLabel::new(label);
+            prefix.gateway = ipa(gateway);
+            route
+        };
+        let overlay = relabel(2, 200, 0, "192.0.2.10");
+        let blue = relabel(3, 100, 5000, "0.0.0.0");
+        let red = relabel(4, 100, 5001, "0.0.0.0");
+        let host = |v, dst| evpn_macip_route_with_host_ip(v, 0xaa, Some("192.0.2.10"), dst, None);
+
+        for (name, others, blue_hop, red_hop) in [
+            ("no gateway", vec![red.clone()], "10.0.0.3", "10.0.0.4"),
+            (
+                "gateway in blue",
+                vec![red.clone(), host(100, "10.0.0.5")],
+                "10.0.0.5",
+                "10.0.0.4",
+            ),
+            (
+                "gateway in both",
+                vec![red, host(100, "10.0.0.5"), host(200, "10.0.0.6")],
+                "10.0.0.5",
+                "10.0.0.6",
+            ),
+        ] {
+            assert_eq!(
+                type5_next_hops(name, (&overlay, &blue), &others, &vrfs),
+                BTreeMap::from([(5000, ipa(blue_hop)), (5001, ipa(red_hop))]),
+                "{name}"
+            );
+        }
     }
 }

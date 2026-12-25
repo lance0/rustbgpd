@@ -276,6 +276,170 @@ fn a_small_writer_ends_while_changes_go_on() {
     }
 }
 
+// A release starts the clients over while they have a part of the table. Until
+// the scan reaches a row, changes of it go out beside the scan's pages when the
+// writer has two free slots. The page that then finds only current rows must
+// not keep the last slot from the marker.
+#[test]
+fn a_release_beside_a_small_writer_ends_while_changes_go_on() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+    const ROWS: usize = 8 * REGISTRATION_PAGE_SIZE;
+    for (room, per, every) in [
+        (2, 100, 1),
+        (2, 1_024, 3),
+        (3, 1_024, 1),
+        (3, 100, 3),
+        (4, 1_024, 2),
+        (64, 1_024, 3),
+    ] {
+        let mut feed = Feed::new(4_096, per);
+        let mut joined = joined(ROWS, 3, room);
+        let Joined { published, clients } = &mut joined;
+        while clients.iter().any(|client| client.table.len() < ROWS / 2) {
+            turn(&mut published.manager);
+            clients.iter_mut().for_each(Joiner::read);
+        }
+        for n in 1..=3 {
+            let manager = &mut published.manager;
+            assert!(manager.recover_initial_member_replay(receiver(n), ReleaseFanout));
+        }
+        let mut passes = 0;
+        while clients.iter().any(|client| !client.ended) {
+            feed.pass(&mut published.manager);
+            passes += 1;
+            assert!(passes < 400, "room {room}, read every {every}");
+            if passes % every == 0 {
+                while published.founder.try_recv().is_ok() {}
+                clients.iter_mut().for_each(Joiner::read);
+            }
+        }
+        // A client that fell behind after its marker catches up as it reads.
+        let manager = &mut published.manager;
+        drain_route_chunks(manager);
+        for _ in 0..100 {
+            manager.wake_initial_member_replay();
+            manager.service_initial_member_replay();
+            manager.resync_dirty_peers_bounded();
+            clients.iter_mut().for_each(Joiner::read);
+        }
+        for client in clients {
+            client.check(manager);
+        }
+        assert_eq!(joined.fallbacks("lag"), 0.0, "room {room}: {passes}");
+    }
+}
+
+// Clients that start over for a release take changes directly. Then their
+// writers have few free slots or none, and changes fill more than half of the
+// repair log or all of it, or start the scan over first. The catch-up turns begin at any place of
+// the scan and the sweep. No turn may keep a slot that it did not use, or park
+// a client whose writer has room. In every third run one client leaves among
+// these turns and comes back.
+#[test]
+fn catch_up_turns_after_a_release_keep_no_slot() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+    const ROWS: usize = 6 * REGISTRATION_PAGE_SIZE;
+    const ROOM: usize = 32;
+    for (free, bursts) in [
+        (0, &[3][..]),
+        (1, &[3]),
+        (2, &[3]),
+        (3, &[3]),
+        (1, &[4]),
+        (9, &[4]),
+        (1, &[6, 4]),
+        (2, &[6, 4]),
+        (ROOM, &[3]),
+    ] {
+        let (mut catch_ups, mut overflows, mut left) = (0, 0.0, 0);
+        for turns in 1..24 {
+            let mut joined = joined(ROWS, 2, ROOM);
+            let Joined { published, clients } = &mut joined;
+            let manager = &mut published.manager;
+            while clients.iter().any(|client| client.table.len() < ROWS / 2) {
+                turn(manager);
+                clients.iter_mut().for_each(Joiner::read);
+            }
+            for peer in [1, 2].map(receiver) {
+                assert!(manager.recover_initial_member_replay(peer, ReleaseFanout));
+                assert!(manager.replay_takes_change(peer));
+            }
+            // This one goes out beside the pages.
+            manager.handle_update(Feed::new(ROWS, 1).message());
+            drain_route_chunks(manager);
+            assert!(clients.iter().all(|client| client.rx.len() == 1));
+            clients.iter_mut().for_each(Joiner::read);
+            for _ in 0..turns {
+                turn(manager);
+                clients.iter_mut().for_each(Joiner::read);
+            }
+            let writers = [1, 2].map(|n| manager.outbound_peers[&receiver(n)].clone());
+            let mut taken = writers.each_ref().map(|writer| {
+                let permits = writer.try_reserve_many(ROOM - free).unwrap();
+                (ROOM - free, Some(permits))
+            });
+            let mut feed = Feed::new(ROWS, REGISTRATION_PAGE_SIZE);
+            for pages in bursts {
+                for _ in 0..*pages {
+                    manager.handle_update(feed.message());
+                    drain_route_chunks(manager);
+                }
+                if *pages > 4 {
+                    turn(manager);
+                    turn(manager);
+                    clients.iter_mut().for_each(Joiner::read);
+                }
+            }
+            let before = work("initial_replay_catch_ups");
+            let mut leaves = turns % 3 == 0;
+            for pass in 0.. {
+                let run = format!("{free} free, {bursts:?} pages, {turns} turns, pass {pass}");
+                assert!(pass < 200, "{run}");
+                manager.wake_initial_member_replay();
+                manager.advance_pending_initial_registration();
+                for (client, (held, _)) in clients.iter().zip(&taken) {
+                    let writer = &manager.outbound_peers[&receiver(client.n)];
+                    let used = client.rx.len() + held;
+                    assert_eq!(writer.capacity() + used, ROOM, "{run}");
+                }
+                assert!(!manager.wake_initial_member_replay(), "{run}");
+                clients.iter_mut().for_each(Joiner::read);
+                if clients.iter().all(|client| client.ended) {
+                    break;
+                }
+                if leaves && work("initial_replay_catch_ups") != before {
+                    leaves = false;
+                    left += 1;
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer: receiver(1),
+                        session_id: 1,
+                    });
+                    taken[0] = (0, None);
+                    clients[0] = Joiner::new(1, client(manager, 1, ROOM, None, &V4));
+                }
+                if pass == 40 {
+                    taken = [(0, None), (0, None)];
+                }
+            }
+            catch_ups += work("initial_replay_catch_ups") - before;
+            drop(taken);
+            drain_resync_ticks(manager);
+            for client in clients {
+                client.read();
+                client.check(manager);
+            }
+            overflows += joined.fallbacks("scan_repair_limit");
+            assert_eq!(joined.fallbacks("lag"), 0.0, "{free}, {bursts:?}, {turns}");
+        }
+        assert!(catch_ups != 0 && left != 0, "{free} free, {bursts:?} pages");
+        assert_eq!(
+            overflows != 0.0,
+            bursts[0] > 4,
+            "{free} free, {bursts:?} pages"
+        );
+    }
+}
+
 // A per-client-best group whose best paths are all kept from the client, so
 // each changed key also reads its other paths. With two of them, one turn has
 // room for all the repairs. With more, turns end unfinished: they borrow input

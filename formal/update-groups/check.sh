@@ -63,7 +63,7 @@ late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
 prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
-    PageAfterRelease MoveTogetherInHold MoveAlone GiveUp
+    PageAfterRelease ChangeBesidePages MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
 start accept hold-again "$again" JoinInPages GiveUp Hold ResyncInHold Release
 heap=2g start accept hold-prepared "$prepared" PrepareInHold Commit Refuse ResyncInHold Release Marker

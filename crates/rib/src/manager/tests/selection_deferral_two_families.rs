@@ -479,6 +479,17 @@ enum Stop {
     Lag,
 }
 
+/// Why the rows that leave stay with the clients until the pages stop. Else a
+/// client whose pages go over the table again gets a change beside them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kept {
+    /// The clients' writers are full whenever routes change.
+    FullWriter,
+    /// The pages have lost track of a change, so they send every row again,
+    /// and changes wait for them.
+    Rescan,
+}
+
 /// What else happens to the clients while IPv6 is held again.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Then {
@@ -545,10 +556,11 @@ fn reload_and_lose_ipv4(manager: &mut RibManager, clients: &[PeerId]) {
     clippy::too_many_lines,
     reason = "one restart in order: two holds, two releases and what each client was sent"
 )]
-fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: Then) {
+fn stopped_tables_held_again(stop: Stop, kept: Kept, leaving_v6: usize, clients: u8, then: Then) {
     const ROWS: u32 = 5_000;
     const RECONNECTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
-    let context = format!("{stop:?}, {leaving_v6} IPv6 rows leave, {clients} clients, {then:?}");
+    let context =
+        format!("{stop:?}, {kept:?}, {leaving_v6} IPv6 rows leave, {clients} clients, {then:?}");
     let (_tx, rx) = mpsc::channel(64);
     let mut manager = manager_waiting_for(rx, &[(SOURCE, V4), (V6_WAITER, V6), (RECONNECTS, V6)]);
     manager.initial_member_replays.min_routes = Some(1);
@@ -621,6 +633,13 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: T
         read(&mut clients);
     }
     assert!(!manager.selection_deferred(V6));
+    if kept == Kept::Rescan {
+        for (peer, ..) in &clients {
+            let cause =
+                crate::manager::initial_member_replay::PacedFallbackCause::ChangeOutsideScan;
+            assert!(manager.recover_initial_member_replay(*peer, cause));
+        }
+    }
 
     let sent_v4 = |rows: &BTreeSet<Prefix>| -> BTreeSet<Prefix> {
         let v4 = |row: &&Prefix| matches!(row, Prefix::V4(_));
@@ -631,15 +650,27 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: T
         .map(|(.., rows)| sent_v4(rows))
         .reduce(|left, right| &left & &right);
     let v4_left = *common.unwrap().first().unwrap();
+    let peers: Vec<_> = clients.iter().map(|(peer, ..)| *peer).collect();
     let v6_left = v6[..leaving_v6].iter().map(|route| (route.prefix, 0));
+    let change = |manager: &mut RibManager, message| {
+        let mut full = Vec::new();
+        if kept == Kept::FullWriter {
+            for sender in peers.iter().map(|peer| &manager.outbound_peers[peer]) {
+                full.extend(std::iter::from_fn(|| {
+                    sender.clone().try_reserve_owned().ok()
+                }));
+            }
+        }
+        manager.handle_update(message);
+        drain_route_chunks(manager);
+    };
     for (source, left) in [(SOURCE, vec![(v4_left, 0)]), (V6_WAITER, v6_left.collect())] {
         let mut withdrawal = update(source, vec![]);
         let RibUpdate::RoutesReceived { withdrawn, .. } = &mut withdrawal else {
             unreachable!()
         };
         *withdrawn = left;
-        manager.handle_update(withdrawal);
-        drain_route_chunks(&mut manager);
+        change(&mut manager, withdrawal);
     }
     match stop {
         Stop::PeerLimit | Stop::Lag => manager.pending_group_admitted.set_test_peer_limit(1),
@@ -653,10 +684,9 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: T
     {
         assert!(last < 40_000, "{context}: the pages did not stop");
         let more = (last..last + 500).map(|n| make_indexed_route(n, SOURCE));
-        manager.handle_update(update(SOURCE, more.collect()));
+        change(&mut manager, update(SOURCE, more.collect()));
         last += 500;
-        drain_route_chunks(&mut manager);
-        for (peer, ..) in &clients {
+        for peer in &peers {
             if matches!(stop, Stop::Lag) {
                 let lag = crate::manager::initial_member_replay::PacedFallbackCause::Lag;
                 manager.recover_initial_member_replay(*peer, lag);
@@ -683,7 +713,6 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: T
     }
     assert!(manager.selection_deferred(V6));
     if beside {
-        let peers: Vec<_> = clients.iter().map(|(peer, ..)| *peer).collect();
         reload_and_lose_ipv4(&mut manager, &peers);
     } else {
         manager.handle_update(update(V6_WAITER, vec![changed.clone()]));
@@ -788,11 +817,25 @@ fn a_stopped_table_held_again_still_withdraws_its_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 1, 1, Then::Resync);
+        stopped_tables_held_again(stop, Kept::FullWriter, 1, 1, Then::Resync);
     }
     // More than a page of owed withdrawals keeps the record instead.
-    stopped_tables_held_again(Stop::Lag, 1_024, 1, Then::Resync);
-    stopped_tables_held_again(Stop::Lag, 1_025, 1, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1_024, 1, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1_025, 1, Then::Resync);
+}
+
+#[test]
+fn rows_that_leave_during_a_rescan_are_still_withdrawn() {
+    for stop in [
+        Stop::PeerLimit,
+        Stop::DaemonLimit,
+        Stop::Allocation,
+        Stop::Lag,
+    ] {
+        for then in [Then::Resync, Then::Slow(0)] {
+            stopped_tables_held_again(stop, Kept::Rescan, 1, 1, then);
+        }
+    }
 }
 
 #[test]
@@ -803,18 +846,18 @@ fn a_client_that_turns_slow_still_withdraws_its_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 1, 1, Then::Slow(0));
+        stopped_tables_held_again(stop, Kept::FullWriter, 1, 1, Then::Slow(0));
     }
     // Before the first resync, and after one that kept the record.
     for slow_at in [0, 2] {
-        stopped_tables_held_again(Stop::Lag, 1_100, 1, Then::Slow(slow_at));
+        stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1_100, 1, Then::Slow(slow_at));
     }
 }
 
 #[test]
 fn a_full_record_is_read_once_per_client() {
-    stopped_tables_held_again(Stop::Lag, 1, 8, Then::Resync);
-    stopped_tables_held_again(Stop::Lag, 1, 32, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1, 8, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1, 32, Then::Resync);
 }
 
 #[test]
@@ -825,10 +868,16 @@ fn a_reload_and_a_loss_beside_an_empty_hold_still_withdraw_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 5, 2, Then::ReloadAndLoss);
+        stopped_tables_held_again(stop, Kept::FullWriter, 5, 2, Then::ReloadAndLoss);
     }
     for leaving_v6 in [1_024, 1_025] {
-        stopped_tables_held_again(Stop::Lag, leaving_v6, 1, Then::ReloadAndLoss);
+        stopped_tables_held_again(
+            Stop::Lag,
+            Kept::FullWriter,
+            leaving_v6,
+            1,
+            Then::ReloadAndLoss,
+        );
     }
 }
 
