@@ -7820,6 +7820,7 @@ impl RibManager {
                 self.begin_outbound_close();
                 let _ = reply.send(());
             }
+            RibUpdate::CloseOutbound => self.close_outbound(),
             RibUpdate::InjectEvpn {
                 route,
                 origin,

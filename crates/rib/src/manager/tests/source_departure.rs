@@ -2595,6 +2595,40 @@ async fn shutdown_during_source_departure() {
     }
 }
 
+/// A session that ends after `CloseOutbound`, paced or not: its routes leave
+/// the RIB, nothing is sent to the sessions that are still up, and an update
+/// queued before it stays queued.
+#[tokio::test(start_paused = true)]
+async fn a_departure_after_the_outbound_close_is_not_sent() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for rows in [16, 128] {
+        for closed in [false, true] {
+            let (_tx, mut manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 2, rows);
+            manager.handle_update(test_routes_received(
+                peer_v4(OTHER),
+                vec![make_route(prefix(900), OTHER)],
+            ));
+            let mut prelude = vec![down(SOURCE)];
+            if closed {
+                prelude.insert(0, RibUpdate::CloseOutbound);
+            }
+            let end = run_shutdown(manager, ShutdownSignal::ChannelClose, prelude);
+            assert!(end.manager.source_departure.is_none());
+            assert_eq!(end.manager.loc_rib.len(), 1, "every source row is gone");
+            let expected = if closed { 0 } else { rows as usize };
+            for rx in &mut receivers {
+                let (mut announced, mut withdrawn) = (0, 0);
+                while let Ok(page) = rx.try_recv() {
+                    announced += page.announce.len();
+                    withdrawn += page.unicast_withdrawals().count();
+                }
+                assert_eq!(announced, 1, "queued before the close");
+                assert_eq!(withdrawn, expected, "closed={closed}, rows={rows}");
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DepartureInputExpected {
     Held,

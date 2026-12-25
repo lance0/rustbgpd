@@ -255,6 +255,21 @@ impl RibManager {
         self.initial_member_replays.stop_resyncs();
     }
 
+    /// The daemon is closing its sessions ([`crate::RibUpdate::CloseOutbound`]):
+    /// give every session a closed channel, as if it had already ended. The
+    /// routes of a session that ends now leave the RIB as always, and every
+    /// lane that would tell the others finds their channel gone. Updates
+    /// already queued stay with their session.
+    pub(super) fn close_outbound(&mut self) {
+        let closed = tokio::sync::mpsc::channel(1).0;
+        for sender in self.outbound_peers.values_mut() {
+            *sender = closed.clone();
+        }
+        for record in self.live_sessions.values_mut().flatten() {
+            record.outbound_tx = closed.clone();
+        }
+    }
+
     /// Forget idle credit of peers no longer registered (a deleted
     /// neighbor). A peer whose envelopes are still live keeps its entry, so
     /// a re-added neighbor counts them; a later deletion sweeps it.

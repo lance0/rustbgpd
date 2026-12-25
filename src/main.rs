@@ -8397,6 +8397,22 @@ async fn run<T>(
         warn!(reason, "stopped waiting for EVPN Type 3 IMET withdrawal");
     }
 
+    // The sessions close in batches. From here the RIB sends nothing more, so
+    // that the routes of a session closed early are not withdrawn from a
+    // neighbor that is still up and keeps them through the restart. The end
+    // of each session follows on the same FIFO lane.
+    let outbound_closed = shutdown_wait(
+        Some(RIB_BEGIN_CLOSE_DEADLINE),
+        &stop_waiting,
+        rib_tx.send(RibUpdate::CloseOutbound),
+    )
+    .await;
+    if !matches!(outbound_closed, ShutdownWait::Completed(Ok(()))) {
+        warn!(
+            "the RIB did not take the outbound close; neighbors may be sent withdrawals for sessions closed before theirs"
+        );
+    }
+
     // 2. Tell PeerManager to shut down and wait for it to finish draining all
     // peers (unless the supervision arm already observed its exit and consumed
     // the handle).
@@ -11008,6 +11024,7 @@ mod tests {
                 "if let Some(handle) = evpn_segment_handle {\n        info!(\"draining EVPN segment orchestrator\");\n        handle.shutdown().await;",
             ),
             find("imet_controller.withdraw_all(&rib_tx).await"),
+            find("rib_tx.send(RibUpdate::CloseOutbound)"),
             find("peer_mgr_tx.send(PeerManagerCommand::Shutdown).await"),
             find("if let Some(handle) = blackhole_handle"),
             find("if let Some(handle) = fib_runtime_handle"),

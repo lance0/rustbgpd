@@ -3717,3 +3717,83 @@ async fn a_stop_into_the_llgr_phase_still_waits_for_returning_neighbors() {
     helper.read_exact(&mut message).unwrap();
     assert_eq!(message, ipv4_end_of_rib(), "{}", daemon.logs());
 }
+
+/// Sessions close in batches, so most neighbors are still up while the first
+/// ones end. Neighbors with RFC 8538 graceful restart keep our routes through
+/// a stop, and must not be told to withdraw the routes of neighbors that the
+/// same stop just closed.
+#[tokio::test]
+async fn a_stop_does_not_withdraw_the_routes_of_neighbors_it_closes() {
+    const SOURCES: u8 = 100;
+    const KEEPERS: u8 = 20;
+    let temp = private_tempdir();
+    let path = write_config(temp.path(), 0, 0);
+    let mut config = std::fs::read_to_string(&path).unwrap().replace(
+        "listen_port = 0",
+        "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]",
+    );
+    for host in 1..=SOURCES {
+        config += &format!(
+            "\n[[neighbors]]\naddress = \"127.0.1.{host}\"\nremote_asn = 65002\n\
+             graceful_restart = false\n"
+        );
+    }
+    for host in 1..=KEEPERS {
+        config += &format!("\n[[neighbors]]\naddress = \"127.0.2.{host}\"\nremote_asn = 65003\n");
+    }
+    std::fs::write(&path, config).unwrap();
+    let mut daemon = spawn_daemon(temp.path(), &path);
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    daemon.wait_for_log_line("rustbgpd ready:");
+
+    let mut sources = Vec::new();
+    for host in 1..=SOURCES {
+        let (mut stream, _) = establish_gr_bgp(port, [127, 0, 1, host], 65002).await;
+        // ORIGIN IGP, AS_PATH 65002, NEXT_HOP, then 198.18.<host>.0/24.
+        let mut update = vec![0xff; 16];
+        update.extend([0, 45, 2, 0, 0, 0, 18, 0x40, 1, 1, 0]);
+        update.extend([0x40, 2, 4, 2, 1, 0xfd, 0xea]);
+        update.extend([0x40, 3, 4, 192, 0, 2, host, 24, 198, 18, host]);
+        stream.write_all(&update).unwrap();
+        sources.push(stream);
+    }
+    let mut keepers = Vec::new();
+    for host in 1..=KEEPERS {
+        let (mut stream, _) = establish_gr_bgp(port, [127, 0, 2, host], 65003).await;
+        let mut routes = 0;
+        while routes < usize::from(SOURCES) {
+            if let Message::Update(update) = read_bgp_message(&mut stream) {
+                routes += update.parse(false, false, &[]).unwrap().announced.len();
+            }
+        }
+        keepers.push(stream);
+    }
+
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let mut withdrawn = Vec::new();
+    for stream in &mut keepers {
+        loop {
+            match read_bgp_message(stream) {
+                Message::Update(update) => {
+                    withdrawn.push(update.parse(false, false, &[]).unwrap().withdrawn.len());
+                }
+                Message::Notification(notification) => {
+                    assert_eq!(notification.code, NotificationCode::Cease);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let status = daemon.wait_within(Duration::from_secs(30));
+    assert_eq!(status.code(), Some(0), "{}", daemon.logs());
+    assert_eq!(
+        withdrawn.iter().sum::<usize>(),
+        0,
+        "withdrawals before the Cease: {withdrawn:?}"
+    );
+}
