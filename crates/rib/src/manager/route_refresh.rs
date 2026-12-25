@@ -137,6 +137,10 @@ impl RibManager {
         if peers.is_empty() {
             self.selection_deferred_refresh.remove(&family);
         }
+        if taken {
+            // The resync tick answers it. Do not wait a whole interval for it.
+            self.outbound_latch_released.notify_one();
+        }
         taken
     }
 

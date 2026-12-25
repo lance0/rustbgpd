@@ -13,6 +13,10 @@ fn permit(prefix: Ipv4Prefix, length: Option<u8>, tag: u32) -> PolicyChain {
 }
 
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one schedule, checked from the hold to the last writer"
+)]
 async fn fast_pages_do_not_restart_the_parked_writer_rotation() {
     let page = u32::try_from(crate::loc_rib::REGISTRATION_PAGE_SIZE).unwrap();
     let rows = 6 * page + 1;
@@ -66,6 +70,7 @@ async fn fast_pages_do_not_restart_the_parked_writer_rotation() {
     fill(&fleet.manager, a);
     fill(&fleet.manager, b);
     let tx = mailbox(&mut fleet.manager);
+    let metrics = fleet.manager.metrics.clone();
     let mut actor = std::pin::pin!(fleet.manager.run_actor());
     tx.try_send(eor(FIRST, 83, FAMILY)).unwrap();
     let [healthy, _, drained] = &mut clients;
@@ -108,5 +113,32 @@ async fn fast_pages_do_not_restart_the_parked_writer_rotation() {
         "after three ordinary retries: H has {}/{rows} rows, B saw {:?}",
         healthy.routes.len(),
         drained.order
+    );
+
+    // H ends with its last page. A's page still waits for its full writer, and
+    // must not hold the resync timer at the short interval of a backlog.
+    let ticks = || {
+        counter_metric_value(
+            &metrics,
+            "bgp_rib_dirty_resync_total",
+            &[("outcome", "still_dirty")],
+        )
+    };
+    for _ in 0..POLLS {
+        turn(actor.as_mut()).await;
+        healthy.read(&mut fleet.receivers[0]);
+    }
+    assert_eq!((healthy.routes.len(), healthy.markers), (rows as usize, 1));
+    let before = ticks();
+    for _ in 0..500 {
+        tokio::time::advance(Duration::from_millis(10)).await;
+        for _ in 0..4 {
+            turn(actor.as_mut()).await;
+        }
+    }
+    let spent = ticks() - before;
+    assert!(
+        (1.0..=6.0).contains(&spent),
+        "{spent} ticks in five seconds"
     );
 }

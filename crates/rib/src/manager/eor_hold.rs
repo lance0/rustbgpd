@@ -1543,6 +1543,10 @@ impl RibManager {
                 self.eor.store(peer, family, EorHold::Writer);
             }
         }
+        if sent && self.pending_refresh.contains_key(&peer) {
+            // A refresh answer waited for its marker. The resync tick sends it.
+            self.outbound_latch_released.notify_one();
+        }
         sent
     }
 
