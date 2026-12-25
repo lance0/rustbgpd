@@ -38,6 +38,7 @@ tracing.workspace = true
 bench-internals = []
 
 [dev-dependencies]
+rustbgpd-policy = { workspace = true, features = ["test-support"] }
 rustbgpd-wire = { workspace = true, features = ["strict-encode-invariants"] }
 proptest.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
