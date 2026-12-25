@@ -1030,8 +1030,9 @@ pub struct WarmCheckpointCapture {
     /// default-empty policy lists omitted, and secrets redacted, captured from
     /// the live peer-manager config actor.
     pub effective_config_toml: String,
-    /// Largest positive local GR restart retention among current resolved,
-    /// enabled static neighbors. `None` means no marker/cache is useful.
+    /// Longest time a current configured GR neighbor may keep our routes
+    /// after shutdown: `gr_restart_time` plus `llgr_stale_time`. `None` means
+    /// no marker/cache is useful.
     pub restart_time_secs: Option<u64>,
     /// Current session generations plus their exact resolved import policies.
     pub sessions: Vec<WarmCheckpointSession>,

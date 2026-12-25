@@ -30,6 +30,12 @@ pub(super) async fn register_peer(
     outbound_rx
 }
 
+/// For a scope that needs no RIB: without a roster every neighbor resolves by
+/// its address.
+fn no_rib() -> mpsc::Sender<RibUpdate> {
+    mpsc::channel(1).0
+}
+
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -170,8 +176,8 @@ async fn family_and_evpn_page_sizes_default_and_clamp_before_actor_dispatch() {
     actor.await.unwrap();
 }
 
-#[test]
-fn family_page_tokens_bind_family_scope_filters_and_version() {
+#[tokio::test]
+async fn family_page_tokens_bind_family_scope_filters_and_version() {
     let peer = PeerId::from_addr("192.0.2.1".parse().unwrap());
     let scope = RouteQueryScope::Received { peer: Some(peer) };
     let version = RoutePageVersion {
@@ -220,9 +226,17 @@ fn family_page_tokens_bind_family_scope_filters_and_version() {
         .is_err()
     );
     assert!(parse_labeled_page_key(&format!("2001:db8::1/64~{}~7", PageSource::of(peer))).is_err());
-    assert!(family_page_scope(0, "192.0.2.1", "", None).is_err());
-    assert!(family_page_scope(2, "", "", None).is_err());
-    assert!(family_page_scope(3, "invalid", "", None).is_err());
+    assert!(
+        family_page_scope(&no_rib(), 0, "192.0.2.1", "", None)
+            .await
+            .is_err()
+    );
+    assert!(family_page_scope(&no_rib(), 2, "", "", None).await.is_err());
+    assert!(
+        family_page_scope(&no_rib(), 3, "invalid", "", None)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -948,15 +962,17 @@ async fn raw_page_filters_preserve_rd_and_rt_encoding_and_reject_malformed_hex()
         rd_filter: raw.into(),
         ..Default::default()
     };
-    let (filter, raw_identity) = evpn_loc_filter(&request, None).unwrap();
+    let (filter, raw_identity) = evpn_loc_filter(&no_rib(), &request, None).await.unwrap();
     assert!(filter.unwrap()(&route));
     let (_, text_identity) = evpn_loc_filter(
+        &no_rib(),
         &proto::ListBestEvpnRoutesRequest {
             rd_filter: "65000:100".into(),
             ..Default::default()
         },
         None,
     )
+    .await
     .unwrap();
     assert_ne!(
         raw_identity, text_identity,
@@ -1100,7 +1116,7 @@ async fn evpn_loc_filters_and_page_scope_are_applied_before_materialization() {
         page_size: 1,
         ..Default::default()
     };
-    let (filter, identity) = evpn_loc_filter(&req, None).unwrap();
+    let (filter, identity) = evpn_loc_filter(&no_rib(), &req, None).await.unwrap();
     assert!(filter.as_ref().unwrap()(&route));
     let mut wrong = route.clone();
     wrong.attributes = AttrSet::new(Vec::new());
@@ -1129,36 +1145,46 @@ async fn evpn_loc_filters_and_page_scope_are_applied_before_materialization() {
             ..req.clone()
         },
     ] {
-        assert!(!evpn_loc_filter(&changed, None).unwrap().0.unwrap()(&route));
+        assert!(!evpn_loc_filter(&no_rib(), &changed, None)
+            .await
+            .unwrap()
+            .0
+            .unwrap()(&route));
     }
     assert!(
         evpn_loc_filter(
+            &no_rib(),
             &proto::ListBestEvpnRoutesRequest {
                 mac_filter: "bad".into(),
                 ..Default::default()
             },
             None
         )
+        .await
         .is_err()
     );
     assert!(
         evpn_loc_filter(
+            &no_rib(),
             &proto::ListBestEvpnRoutesRequest {
                 esi_filter: "bad".into(),
                 ..Default::default()
             },
             None
         )
+        .await
         .is_err()
     );
     assert!(
         evpn_loc_filter(
+            &no_rib(),
             &proto::ListBestEvpnRoutesRequest {
                 vni_filter: Some(1 << 24),
                 ..Default::default()
             },
             None
         )
+        .await
         .is_err()
     );
     let (tx, mut rx) = mpsc::channel(1);
@@ -2076,6 +2102,20 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
     let actor = tokio::spawn(async move {
         let mut queries = 0;
         while let Some(update) = rx.recv().await {
+            let update = match update {
+                // The RIB keeps nothing for the removed neighbor.
+                RibUpdate::QueryNeighborRibSnapshots { reply, .. } => {
+                    reply
+                        .send(rustbgpd_rib::NeighborRibSnapshotResponse {
+                            snapshots: Vec::new(),
+                            retained: Vec::new(),
+                            comparison: None,
+                        })
+                        .unwrap();
+                    continue;
+                }
+                update => update,
+            };
             queries += 1;
             match update {
                 RibUpdate::QueryRoutesPage { reply, .. } => reply
@@ -2220,6 +2260,6 @@ async fn peer_scoped_continuation_for_removed_neighbor_is_invalid_argument() {
     assert_eq!(
         actor.await.unwrap(),
         5,
-        "refused continuations never reach the RIB"
+        "refused continuations never read routes"
     );
 }

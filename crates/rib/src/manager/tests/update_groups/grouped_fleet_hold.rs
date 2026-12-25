@@ -147,7 +147,7 @@ async fn forward_restore_match_material_summary_rows_and_waiters() {
                     peers: fleet.members.clone(),
                     comparison: None,
                     reply,
-                    include_retained: false,
+                    include_retained: crate::RetainedRows::None,
                 });
                 let replacements =
                     batch_replacements(&fleet.members[..k], if restore { &old } else { &next });

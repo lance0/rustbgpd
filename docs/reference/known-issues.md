@@ -424,15 +424,6 @@ resolved.
   restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
   their family.
 
-- **Clients that connect early after a planned restart can wait minutes for a
-  full table.** In v0.90.0 and v0.89.1, this affects clients that connect
-  before the first neighbor that rustbgpd waits for is back. They get their
-  routes when the wait ends, and the time grows faster than the table: with 70
-  clients on one shared policy it took about 30 s at 100,000 routes and 6 to 8
-  minutes at 400,000. Clients that connect after that neighbor got 400,000
-  routes in about 24 s. The tables are right in the end and `rbgp health` stays
-  fast, so do not restart the daemon.
-
 - **A joining client can wait long for End-of-RIB while many routes keep
   changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
   until the changes slowed down: with 100 clients that joined together, none
@@ -442,21 +433,23 @@ resolved.
   sent it to only 66 and 45 clients after 110 s. A client that waits for
   End-of-RIB, for example after its own restart, waits for its timer instead.
 
-- **After a planned restart, a neighbor can drop received FlowSpec rules for a
-  short time with `[flowspec] validation = "rfc9117"`.** In v0.90.0 and
-  v0.89.1, FlowSpec End-of-RIB does not wait for the unicast routes that make a
-  received rule valid. A Graceful Restart helper then removes the rules it had
-  kept, and filters nothing for them until the unicast routes are back and
-  rustbgpd announces the rules again. Rules added through the API and
-  `validation = "off"` are not affected. Have a controller add the rules you
-  cannot do without through the API right after the start.
-
 ## Resolved
 
-- **After a policy reload, a route-server client's advertised count could be
-  too high (affected: v0.90.0).** This concerns clients with
-  `per_client_best` that use control communities. A reload can move some
-  clients of a group first and the others a moment later. If another client
+- **Clients that connected early after a planned restart could wait minutes for
+  a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  clients that connect before the first neighbor that rustbgpd waits for is
+  back. They get their routes when the wait ends, and the time grows faster
+  than the table: with 70 clients on one shared policy it took about 30 s at
+  100,000 routes and 6 to 8 minutes at 400,000. Clients that connect after that
+  neighbor got 400,000 routes in about 24 s. The tables are right in the end and
+  `rbgp health` stays fast, so do not restart a daemon that runs one of these
+  versions. Newer versions no longer sort all previously sent routes again for
+  each batch; 400,000 routes took about 18 s in the same test.
+
+- **After a policy reload, a route-server client's advertised count
+  (`prefixes_sent`) could be too high (affected: v0.90.0).** This concerns
+  clients with `per_client_best` that use control communities. A reload can
+  move some clients of a group first and the others a moment later. If another client
   tagged a route to withhold it between the two moves, a client that moved
   later could be counted as having that route. For this, its own route had to
   be the best one for the prefix. The count was one too high for each such
@@ -471,7 +464,9 @@ resolved.
   rustbgpd sent them again. FlowSpec End-of-RIB now waits for the unicast
   routes and the check, at most until the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
-  ends.
+  ends. Rules added through the API were not affected: on these versions, have a
+  controller add the rules you cannot do without through the API right after the
+  start.
 
 - **After a planned restart, a helper that uses Outbound Route Filtering could
   lose its routes for a moment (affected: v0.90.0 and older).** With Outbound
@@ -493,6 +488,19 @@ resolved.
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends. In older versions, `settle_time = 0` helps if the condition is in the
   same family as the routes.
+- **A stop longer than `gr_restart_time` counted as a cold start although
+  neighbors with long-lived graceful restart still kept the routes (affected:
+  v0.90.0 and older).** End-of-RIB then went out within a second of the start.
+  The neighbor deleted every route whose source had not returned yet, and got
+  it again later. Routes at neighbors without LLGR were gone by then in any
+  case. A stop now counts as a planned restart for `gr_restart_time` plus
+  `llgr_stale_time`, and End-of-RIB waits within the
+  [restart window](configuration.md#planned-restart-window). During an upgrade
+  from v0.90.0 or older, a stop that lasts longer than `gr_restart_time` still
+  starts cold, because the older version does not record the longer time. In
+  older versions, set `gr_restart_time` above the longest
+  expected stop, up to 4095 seconds. The neighbor then prefers the stale
+  routes for longer too.
 
 - **A restarting neighbor's routes lost to every other route (fixed after
   v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
@@ -551,6 +559,15 @@ resolved.
   active, and `rbgp config status` shows `abort_failed` or `auto_revert_failed`.
   Bring the interface back and run `rbgp config abort ID` again, or restart the
   daemon, which starts with the earlier config.
+
+- **Raising an outbound prefix limit could leave a client above it for a moment
+  (fixed after v0.90.0).** In v0.88.0 to v0.90.0, this needs a slow client
+  whose sent routes rustbgpd could not record (`peer_limit`, `daemon_limit` or
+  `allocation_failure` in `bgp_update_group_recovery_fallback_total`), a first
+  `max_prefixes_out_*` for it, and a raise before the client caught up. The next
+  update to the client corrects it. On these versions, wait until
+  `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
+  limit.
 
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
@@ -1172,8 +1189,8 @@ resolved.
   active, the gate holds it but releases without the added peer's
   End-of-RIB. The peer did
   not have that family before the restart, so nothing stale is lost; the cost
-  is transient churn. Make family edits after the window (the largest
-  `gr_restart_time`) if that matters. See
+  is transient churn. Make family edits after the
+  [restart window](configuration.md#planned-restart-window) if that matters. See
   [operations](operations.md#graceful-restart) and the
   [ADR-0040 update](../adr/0040-gr-restarting-speaker.md#update-2026-12-07).
 - **Route Refresh cannot be disabled.** rustbgpd always advertises

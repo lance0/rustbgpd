@@ -2813,7 +2813,7 @@ impl RibManager {
             if self.peer_has_outbound_limit_recovery(peer) {
                 for (family, covered) in OwedFamily::UNICAST.into_iter().zip(whole) {
                     if covered {
-                        self.settle_first_table_limit(peer, family.afi_safis()[0].0);
+                        self.settle_limit_recovery(peer, family.afi_safis()[0].0);
                     }
                 }
             }

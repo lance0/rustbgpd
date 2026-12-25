@@ -1567,14 +1567,19 @@ impl PeerManager {
     ) -> Option<(PeerHandle, u64, u64)> {
         let pending = self.peers.get_mut(peer_key)?.pending_inbound.take()?;
         let new_session_id = pending.session_id;
-        let (old_handle, old_session_id) =
-            self.peers
-                .replace_handle(peer_key, pending.handle, new_session_id)?;
+        // One publication: the roster names the candidate's session together
+        // with its RIB identity.
+        let batch = self.peers.begin_batch();
+        self.promote_retained_dynamic_candidate(peer_key, new_session_id);
+        let replaced = self
+            .peers
+            .replace_handle(peer_key, pending.handle, new_session_id);
+        self.peers.end_batch(batch);
+        let (old_handle, old_session_id) = replaced?;
         if let Some((_, slot)) = self.peers.recovery_session_mut(peer_key, new_session_id) {
             *slot = pending.recovery_reset;
         }
         self.register_session(new_session_id, peer_key);
-        self.promote_retained_dynamic_candidate(peer_key, new_session_id);
         Some((old_handle, old_session_id, new_session_id))
     }
 

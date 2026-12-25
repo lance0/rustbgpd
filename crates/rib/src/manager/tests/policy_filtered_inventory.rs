@@ -287,7 +287,7 @@ fn observe_inventory(
             peers: vec![target(0)],
             comparison: None,
             reply,
-            include_retained: false,
+            include_retained: crate::RetainedRows::None,
         })
         .unwrap();
     let visits = Arc::new(Mutex::new(BTreeMap::new()));

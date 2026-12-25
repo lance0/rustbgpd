@@ -311,8 +311,8 @@ device/inode, readable valid `/proc/self/timens_offsets`, and a sampleable and
 representable `CLOCK_BOOTTIME` deadline. When the complete live domain matches
 exactly at startup, that deadline is insulated from discontinuous
 `CLOCK_REALTIME` steps between shutdown and startup. Otherwise startup uses the
-marker's generation-bound wall deadline, capped by the current configured
-restart maximum; a forward wall-clock step can shorten or expire that fallback.
+marker's generation-bound wall deadline, capped by the
+[restart window](#planned-restart-window); a forward wall-clock step can shorten or expire that fallback.
 If publication cannot form a complete v3 marker, it emits generation-bound v2.
 Checkpoint failure similarly selects a generationless v3 when available or
 wall-only v1 marker. The current boot path still rebuilds all routing state from
@@ -1178,7 +1178,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `families`             | [string] | no       | (auto)  | Address families to negotiate (see below)        |
 | `required_families`    | [string] | no       | `[]`    | Families that must appear in the final negotiated intersection; must be a subset of effective `families` |
 | `graceful_restart`     | bool     | no       | true    | Enable Graceful Restart receiving speaker (RFC 4724) |
-| `gr_restart_time`      | u16      | no       | 120     | Restart time advertised in GR capability (seconds, 1--4095) |
+| `gr_restart_time`      | u16      | no       | 120     | Restart time advertised in GR capability (seconds, 1--4095); also bounds the [restart window](#planned-restart-window) after a planned restart |
 | `gr_peer_restart_time_max` | u16  | no       | 4095    | Local upper bound on the peer-advertised Restart Time used for initial disconnected stale-route retention (seconds, 1--4095); ignored when `graceful_restart` is off; does not change this daemon's OPEN |
 | `gr_stale_routes_time` | u64      | no       | 360     | Time to retain stale routes after peer reconnects (seconds, 1--3600); ignored when `graceful_restart` is off |
 | `gr_eor_grace_time`    | u16      | no       | 0 (off) | Planned-restart End-of-RIB grace window toward this static neighbor (seconds, at most the effective `gr_restart_time`); see [End-of-RIB grace window](#planned-restart-end-of-rib-grace-window) |
@@ -1205,7 +1205,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `import_policy`        | [table]  | no       | --      | Inline import policy statements (`[[neighbors.import_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `import_policy_chain` |
 | `export_policy`        | [table]  | no       | --      | Inline export policy statements (`[[neighbors.export_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `export_policy_chain` |
 | `conditional_advertisements` | [string] | no | `[]` | Names of [conditional advertisement](#conditional-advertisements) definitions attached to this static neighbor. A non-empty list replaces the peer group's list; an empty one inherits it |
-| `llgr_stale_time`      | u32      | no       | 0       | LLGR stale time in seconds (0 = disabled, max 16777215; RFC 9494); ignored when `graceful_restart` is off |
+| `llgr_stale_time`      | u32      | no       | 0       | LLGR stale time in seconds (0 = disabled, max 16777215; RFC 9494); ignored when `graceful_restart` is off. Also extends how long a stop still counts as a [planned restart](#planned-restart-window) |
 | `add_path`             | table    | no       | --      | Add-Path (RFC 7911) config table (see below)                         |
 | `log_level`            | string   | no       | --      | Override log level for this peer: `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"` |
 
@@ -2931,13 +2931,10 @@ not hold selection. New current sessions can join an active family wait;
 once all current waiters are satisfied, excluded or down, that family
 releases permanently and a later peer does not re-arm it. An eligible
 re-established session missing EoR still holds selection until completion or
-the remaining marker window expires. See the
+the restart window expires. See the
 [startup selection amendment](../adr/0141-injection-owner-lease.md#amendment-wait-for-re-established-gr-peers-2026-10-27).
-`gr_restart_time` therefore bounds both the advertised restart window and,
-via the maximum effective value
-across configured GR neighbors, the process-start selection deferral. The
-shutdown marker takes that maximum from the committed runtime configuration,
-so neighbors added and `gr_restart_time` changes made at runtime count. API-injected
+The [restart window](#planned-restart-window) also bounds the process-start
+selection deferral. API-injected
 RTBH unicast routes (`/32`, `/128` or standard BLACKHOLE `65535:666`) and
 FlowSpec rules are exceptions: only those local candidates compete while
 selection is deferred, subject to the existing export policy and admission
@@ -2997,6 +2994,41 @@ so an already-withdrawn identity cannot remain stale. All labels are bounded by
 configured family and release reason.
 See [ADR-0024](../adr/0024-graceful-restart.md).
 
+#### Planned-restart window
+
+A clean stop writes the restart marker, `gr-restart.toml`. A start that finds
+it still valid is a planned restart: rustbgpd sets Restart State (`R=1`) in
+its OPEN and waits as described here and in the next two sections. Without a
+valid marker the start is cold: nothing waits.
+
+- **How long the marker is valid.** For `gr_restart_time` plus
+  `llgr_stale_time` after the stop, the longest such sum of one configured
+  Graceful Restart neighbor. That is as long as a neighbor may keep
+  rustbgpd's routes (RFC 9494 §4.2). Peer-group values count, and so do
+  changes made at runtime. With `llgr_stale_time = 0`, the default, it is the
+  largest `gr_restart_time`.
+- **How long the restart window lasts.** Until the marker expires, but at most
+  the largest `gr_restart_time` after the start, however large
+  `llgr_stale_time` is. A neighbor with `llgr_stale_time` counts with at least
+  30 seconds: `gr_restart_time` is often short there, because it only sets
+  when the routes lose preference. Without `llgr_stale_time` the window ends
+  `gr_restart_time` after the stop.
+- **What keeps the routes at the neighbor.** The marker cannot make a neighbor
+  keep routes. A stop sends a NOTIFICATION, after which only neighbors that
+  negotiated RFC 8538 keep them, and long-lived retention also needs the
+  neighbor's LLGR capability. If no neighbor kept any, the only effect is one
+  restart window on the next start.
+- **A crash after the start.** The marker file stays until the restart window
+  ends. If rustbgpd crashes or fails to start before that, the next start is a
+  planned restart again with a new window, as long as the marker is valid:
+  neighbors with LLGR must keep the routes across restarts in a row
+  (RFC 9494 §4.2). After the window the file is gone, and a crash is followed
+  by a cold start. To force a cold start, delete the file while rustbgpd is
+  stopped.
+- **Clocks.** After a host reboot only the wall clock can tell how long the
+  stop took. If it is wrong at the start, the marker can expire early or late.
+  The window keeps its limit in either case.
+
 #### Planned-restart wait for returning neighbors
 
 A Graceful Restart helper keeps rustbgpd's routes from before a planned
@@ -3009,8 +3041,8 @@ family has returned and sent its own End-of-RIB. This needs no setting.
 
 - **Limits.** A neighbor that has not returned is waited for until 30 seconds
   after daemon start. One that is back is waited for until its End-of-RIB, at
-  the latest until the restart-marker window ends (the largest
-  `gr_restart_time`, counted from shutdown), so a large table is not cut off.
+  the latest until the [restart window](#planned-restart-window) ends, so a
+  large table is not cut off.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
@@ -3018,14 +3050,14 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
   checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
   also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
-  the IPv6 ones, at the latest until the restart-marker window ends. The
+  the IPv6 ones, at the latest until the restart window ends. The
   second exception is
   [conditional advertisements](#conditional-advertisements).
 - **Conditional advertisements.** Toward a helper with
   `conditional_advertisements`, IPv4 and IPv6 unicast End-of-RIB also waits
   for the neighbors of each condition's family and until the condition has
   applied, normally `settle_time` later. The helper therefore gets the routes
-  that the condition allows before End-of-RIB. The restart-marker window
+  that the condition allows before End-of-RIB. The restart window
   bounds this wait too: with a `settle_time` that runs past its end, the
   helper still deletes the routes and gets them again later.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
@@ -3034,7 +3066,7 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   up to 30 seconds after daemon start, where it used to be about one second,
   and it happens at every planned restart while that neighbor is down.**
   Traffic for such a route can be lost for that time. A neighbor that returns
-  but never sends End-of-RIB extends it to the end of the restart-marker
+  but never sends End-of-RIB extends it to the end of the restart
   window. **Slow or staggered reconnects can also hold back a family's route
   selection and End-of-RIB until the end of that window:** while selection
   waits for one returned neighbor's End-of-RIB, another can return and be
@@ -3127,7 +3159,7 @@ gr_eor_grace_time = 25   # off by default
   outbound replay (refused while held), resyncs and families that become
   sendable mid-session all respect the hold.
 - **Deadline.** One absolute deadline per neighbor, counted from daemon start
-  and never later than the restart-marker window. A reconnect inside the window
+  and never later than the [restart window](#planned-restart-window). A reconnect inside the window
   does not restart it. At the deadline End-of-RIB is released, the log records
   `End-of-RIB grace window ended at its deadline`, and
   `bgp_gr_eor_grace_released_total{peer,reason="deadline"}` increments. The
@@ -3299,6 +3331,9 @@ llgr_stale_time = 3600    # seconds (0 = disabled, max 16777215)
 ```
 
 To disable LLGR for a specific peer, set `llgr_stale_time = 0` (the default).
+
+`llgr_stale_time` also decides how long rustbgpd's own stop may last and still
+be a planned restart; see [Planned-restart window](#planned-restart-window).
 
 Best-path selection leaves ordinary GR-stale routes at normal rank. A route
 this speaker holds LLGR-stale, or any route that carries `LLGR_STALE`, is

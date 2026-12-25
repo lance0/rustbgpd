@@ -4379,8 +4379,8 @@ active for the family, the gate still holds it, but releases without waiting
 for that peer's End-of-RIB. The peer
 never negotiated the family before the restart, so no stale routes are lost;
 expect only the churn of a new family coming up. To avoid it, make family
-edits after the window closes (the largest `gr_restart_time` among
-planned-restart neighbors, counted from shutdown).
+edits after the [restart window](configuration.md#planned-restart-window)
+closes.
 
 For active gates, `rbgp neighbor <address>` and
 `NeighborService.GetNeighborState` also show the peer's waiter state, stamped
@@ -4684,7 +4684,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `metrics/readiness thread panicked` | WARN | The metrics/readiness thread panicked outside its serving task; logged when the thread is joined before its restart, after the panic report |
 | `End-of-RIB left to the resync tick: the release of its last hold did not send it` | WARN | The resync tick found an End-of-RIB toward `peer` for `families` that nothing held and that no refused send explains, and sent it. The hold that ended last should have sent the marker itself, so it was delayed by at most one tick. Logged once per marker, whether or not the peer's writer had room; a refused send is retried without another log line |
 | `planned restart: End-of-RIB toward Graceful Restart helpers waits for the configured Graceful Restart neighbors to return` | INFO | Logged once at the start after a planned restart. A neighbor without a session is waited for until `return_limit_secs` after daemon start; see [Planned-restart wait for returning neighbors](configuration.md#planned-restart-wait-for-returning-neighbors) |
-| `planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart` | WARN | A limit of that wait passed: `neighbors` (up to 16 of `count`) did not return within 30 seconds of the start, lost their session after that before sending End-of-RIB, or had not sent it when the restart-marker window ended. A helper keeps the routes learned only from them until End-of-RIB reaches it, which another neighbor or another hold can still delay; they return when the neighbor sends them |
+| `planned restart: End-of-RIB no longer waits for these Graceful Restart neighbors; when End-of-RIB reaches a helper, it removes the routes it still holds stale from before the restart` | WARN | A limit of that wait passed: `neighbors` (up to 16 of `count`) did not return within 30 seconds of the start, lost their session after that before sending End-of-RIB, or had not sent it when the [restart window](configuration.md#planned-restart-window) ended. A helper keeps the routes learned only from them until End-of-RIB reaches it, which another neighbor or another hold can still delay; they return when the neighbor sends them |
 | `injection lease expiry task exited unexpectedly` | ERROR | Fatal — coordinated shutdown follows |
 | `listener accept failing; backing off` | ERROR | A gRPC TCP, gRPC UDS or metrics listener hit resource exhaustion (EMFILE, ENFILE, ENOMEM or ENOBUFS). Accepts back off from 100 ms, doubling to a 1 s cap; the line is logged once per episode and then every 60th failure, with `listener`, `failures` and `backoff_ms` |
 | `listener accept recovered` | INFO | The next connection was accepted after a backoff episode; `failures` counts the episode |
@@ -6311,7 +6311,8 @@ first; `-y`/`--yes` skips the prompt. Non-interactive runs never prompt.
 What a neighbor does with rustbgpd's routes during the restart depends on what
 it negotiated. With RFC 8538 notification graceful restart, it keeps them as
 stale. They go away if the session is not back within the advertised restart
-time. Once it is back, the neighbor replaces them as rustbgpd sends its routes
+time, plus the `llgr_stale_time` if both sides negotiated long-lived graceful
+restart. Once it is back, the neighbor replaces them as rustbgpd sends its routes
 again and removes the rest at End-of-RIB, or when its own stale-route timer
 ends. Every other neighbor removes them at once, even if it supports plain
 graceful restart (RFC 4724), and `R=1` on the next start can't bring them
@@ -6372,10 +6373,11 @@ all-peers toggle:
 - a dynamic neighbor whose last session went down with an operator intent
   still pending (graceful shutdown, an unfired route refresh or export
   change), through its dead-letter entry. That table holds at most
-  `dynamic_neighbor_limit` entries and evicts the oldest when full. A
-  dynamic neighbor without an entry, including an evicted one, is accepted
-  as a new peer with no graceful-shutdown intent; re-run `rbgp gshut --all`
-  after it reconnects.
+  `dynamic_neighbor_limit` entries and evicts the oldest when full. Deleting
+  a static neighbor configured at the same address since then drops the entry
+  too. A dynamic neighbor without an entry, including an evicted one, is
+  accepted as a new peer with no graceful-shutdown intent; re-run
+  `rbgp gshut --all` after it reconnects.
 
 The command returns once every live session has accepted the toggle. A session
 that times out keeps its setting and is reported as a failure; run the command
