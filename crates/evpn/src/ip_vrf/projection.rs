@@ -804,7 +804,7 @@ fn insert_project_entry(
         .get(&key)
         .and_then(|fallbacks| fallbacks.last())
         .is_some_and(|route| matches!(route.kind, RemoteIpPrefixKind::InterfaceLess));
-    if best && !closed {
+    if best && !closed && entry.is_installable() {
         table.fallbacks.entry(key).or_default().push(entry);
     }
 }
