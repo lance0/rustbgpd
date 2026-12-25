@@ -12388,27 +12388,39 @@ impl RibManager {
             })
     }
 
+    /// Why the scan that fills a published table cannot finish. A full repair
+    /// log leaves it only empty pages. Nothing records repairs for such a scan,
+    /// so that takes a defect.
+    fn failed_policy_discovery(&self) -> Option<PacedFallbackCause> {
+        if self.loc_rib.registration_scan_overflowed() {
+            return Some(PacedFallbackCause::ScanRepairLimit);
+        }
+        (self.loc_rib.registration_scan_rewinds()
+            >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL)
+            .then_some(PacedFallbackCause::Lag)
+    }
+
     /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
         use crate::update::DestinationPreparation;
         if self.retire_abandoned_destination_prestage() {
             return;
         }
+        let failure = self.failed_policy_discovery();
         if let Some(prestage) = &mut self.pending_destination_prestage
             && prestage.table == PrestageTable::Building
-            && self.loc_rib.registration_scan_rewinds()
-                >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL
+            && let Some(cause) = failure
         {
             debug!(peer = %prestage.peer, destination = prestage.destination,
-                rewinds = self.loc_rib.registration_scan_rewinds(), cause = "lag",
+                rewinds = self.loc_rib.registration_scan_rewinds(), cause = cause.as_str(),
                 "retiring displaced clean-policy discovery before the fenced retry");
             let peer = prestage.peer;
             let reply = prestage.reply.take();
-            self.note_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::Lag, peer);
+            self.note_paced_fallback(PacedJob::DestinationPrestage, cause, peer);
             self.discard_prepared_export_destination();
             if let Some(reply) = reply {
                 let _ = reply.send(Err(
-                    "destination discovery repeatedly displaced by Loc-RIB growth".into(),
+                    "destination discovery displaced by Loc-RIB changes".into()
                 ));
             }
             return;
