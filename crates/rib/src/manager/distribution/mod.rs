@@ -6275,6 +6275,7 @@ impl RibManager {
         let mut held_admission_covered = false;
         let mut held_admission_new_keys: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
         let mut held_admission_expected: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
+        let mut withdrawals_only = false;
         let mut live_families = [false; 2];
         // Also cover ordinary sends after selection opens, and a CURRENT
         // page while the other family is still sweeping OLD. A withdrawal
@@ -6285,6 +6286,12 @@ impl RibManager {
         let protect_old = self.held_policy_needs_old(peer)
             || (batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
                 && self.is_initial_member_replay(peer));
+        // A paged table that stopped leaves a resync behind, and so does a
+        // missed send. The rows the record names and the table no longer has
+        // may be named nowhere else.
+        let resync_owes = !protect_old
+            && batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
+            && (self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer));
         if (protect_old
             || (self.selection_resync_held(peer)
                 && !batch.held_policy_release_page
@@ -6298,7 +6305,7 @@ impl RibManager {
             use super::update_groups::admitted_recovery::Key;
             if let Some(proof) = self.pending_group_admitted.get(&peer) {
                 let empty = proof.is_empty();
-                let on_refusal = if protect_old {
+                let on_refusal = if protect_old || resync_owes {
                     OnReservationRefusal::StopBeforeSend
                 } else {
                     batch.on_proof_refusal
@@ -6364,7 +6371,30 @@ impl RibManager {
                     Ok(false) => {}
                     Err(error) => {
                         self.record_group_recovery_refusal(peer, error, false);
-                        if protect_old {
+                        let mut stop = protect_old;
+                        if resync_owes {
+                            let withdraw = self.recorded_withdrawals(peer, &batch);
+                            withdrawals_only = !withdraw.is_empty();
+                            if withdrawals_only {
+                                // Withdrawing needs no room, and makes some. The
+                                // rest of the envelope stays owed.
+                                let only = OutboundCommitBatch {
+                                    withdraw,
+                                    ..OutboundCommitBatch::default()
+                                };
+                                std::mem::replace(&mut batch, only).retire_with(
+                                    &mut || self.replacement_checkpoint(false),
+                                    #[cfg(test)]
+                                    retirement_observer.as_deref(),
+                                );
+                                shared_unicast_precommit = None;
+                                fresh_unicast = None;
+                                held_proof_reserved = true;
+                            } else {
+                                stop = !self.owe_recorded_withdrawals(peer, error);
+                            }
+                        }
+                        if stop {
                             batch.retire_with(
                                 &mut || self.replacement_checkpoint(false),
                                 #[cfg(test)]
@@ -9058,7 +9088,7 @@ impl RibManager {
         if let Some(observer) = &retirement_observer {
             observer("group_prior_retirement_after");
         }
-        if held_admission_partial && !held_admission_covered {
+        if withdrawals_only || (held_admission_partial && !held_admission_covered) {
             return self.outbound_commit_failed(
                 peer,
                 OutboundCommitFailure::Refused(OutboundCommitRefusal::SelectionGate),
