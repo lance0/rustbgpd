@@ -930,7 +930,8 @@ or installs remote prefixes.
    their packets would go to that VTEP. They drop packets until their new
    rows are written, or until the kernel removes them. The same warning and
    count show them (`dropping` in the log line). After a daemon restart this
-   also covers routes that were not announced again yet.
+   also covers routes that were not announced again yet. It does not cover
+   routes whose rows the kernel lost: see the `drift:` lines.
    Common causes of a refused write are IPv6 turned off on the L3VXLAN
    device (or an MTU below 1280) and a remote VTEP address that is also a
    local address in the VRF. Correct the cause; the daemon tries each refused

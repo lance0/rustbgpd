@@ -820,10 +820,10 @@ fn ingest_neighbor(
     } else if let Some((key, row)) = classify_adoption_neighbor(msg, managed_l3vxlan) {
         out.neighbors.insert(key, row);
     } else if let Some(key) = classify_foreign_neighbor(msg, managed_l3vxlan) {
-        out.foreign_neighbors.insert(key);
+        let mac = super::notify::extract_mac(msg);
+        out.foreign_neighbors.insert(key, mac);
         if extract_protocol(msg).is_none() && state_has_permanent(msg.header.state) {
-            out.unstamped_neighbors
-                .insert(key, super::notify::extract_mac(msg));
+            out.unstamped_neighbors.insert(key, mac);
         }
     }
 }
@@ -1540,11 +1540,9 @@ mod tests {
         let mut live = L3AdoptionDump::default();
         ingest_neighbor(&msg, AddressFamily::Inet, &managed(&[(42, 101)]), &mut live);
         let key = (42, Ipv4Addr::new(10, 0, 0, 2).into());
-        assert!(live.foreign_neighbors.contains(&key));
-        assert_eq!(
-            live.unstamped_neighbors[&key],
-            Some(MacAddress::new([2; 6]))
-        );
+        let mac = Some(MacAddress::new([2; 6]));
+        assert_eq!(live.foreign_neighbors[&key], mac);
+        assert_eq!(live.unstamped_neighbors[&key], mac);
     }
 
     // ── L3VXLAN FDB classifier ──
