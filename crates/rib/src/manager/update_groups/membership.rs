@@ -974,6 +974,20 @@ impl RibManager {
         })
     }
 
+    /// Whether `peer` owes an End-of-RIB for any reason other than a unicast
+    /// family held by selection deferral beside a live sibling unicast family
+    /// that `peer` also sends.
+    pub(in crate::manager) fn owes_non_held_eor(&self, peer: PeerId) -> bool {
+        self.eor.families(peer).any(|family| {
+            self.eor.behind_orf_table(peer, family)
+                || !self.live_family_beside_hold(family).is_some_and(|other| {
+                    self.peer_sendable_families
+                        .get(&peer)
+                        .is_some_and(|families| families.contains(&other))
+                })
+        })
+    }
+
     /// The Loc-RIB size from which an initial table is paced.
     #[cfg_attr(
         not(test),

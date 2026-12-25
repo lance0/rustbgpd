@@ -150,7 +150,7 @@ fn helper_ledger_survives_until_its_release_marker_visit() {
         .find(|&peer| manager.release_marker_pending(peer, FAMILY))
         .expect("a later marker page");
     assert!(manager.helper_stale_may_hold(peer));
-    let owner = super::super::HoldWithdrawOwner::Peer(peer);
+    let owner = peer;
     let bound = crate::outbound_credit::CHUNK_ROWS;
     let rows = 3 * bound;
     let keys = (0..u32::try_from(rows).unwrap())
