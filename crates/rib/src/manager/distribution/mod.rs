@@ -540,7 +540,8 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     /// Explicit family replay re-emits even a wire-equivalent action change.
     pub(in crate::manager) force_unicast_replay: bool,
     /// This live grouped delta has exact pre-stage admission for unheld
-    /// families. Initial dumps, resyncs and release pages never set it.
+    /// families, and its member owes no resync of them. Initial dumps,
+    /// resyncs and release pages never set it.
     pub(in crate::manager) clean_sibling_delta: bool,
     /// A resync, or the replay of one family. For which unicast families, if
     /// they are not held, it names every row that the peer should have. Every
@@ -6685,7 +6686,10 @@ impl RibManager {
                                 }
                             }
                             None => {
-                                candidate_refused = true;
+                                // The release sends all of a held family, so
+                                // a change in it costs no pass now.
+                                candidate_refused |=
+                                    !(batch.clean_sibling_delta && held_families[slot]);
                                 continue;
                             }
                         }
@@ -14089,9 +14093,10 @@ impl RibManager {
 
     /// The unicast families that a resync or a replay to a member without a
     /// record settles, each of them even if it has no row for the member. A
-    /// slow member that left its group without a record is one too. Of
-    /// the held ones it keeps the local RTBH rows that it can place on the
-    /// wire or off it, and that changed. The others wait for the release.
+    /// slow member that left its group without a record is one too. A change
+    /// of VPN routes settles none, but needs no record either. Of the held
+    /// families it keeps the local RTBH rows that it can place on the wire or
+    /// off it, and that changed. The others wait for the release.
     /// [`Self::filter_deferred_unicast_recovery`] has dropped the frozen rows.
     fn released_without_record(
         &self,
@@ -14099,7 +14104,11 @@ impl RibManager {
         batch: &mut OutboundCommitBatch<'_>,
         staged: bool,
     ) -> Option<[bool; 2]> {
-        let complete = batch.complete?;
+        // A member that is up to date gets a change of its VPN routes as it is.
+        // Those of a held family are gone from the batch.
+        let vpn_change = batch.clean_sibling_delta
+            && !(batch.vpn_announce.is_empty() && batch.vpn_withdraw.is_empty());
+        let complete = batch.complete.or(vpn_change.then_some([false; 2]))?;
         if (self.grouped_member_of(peer).is_none()
             && !self.private_common_admission_incomplete(peer))
             || !self.selection_resync_held(peer)
@@ -17844,7 +17853,6 @@ impl RibManager {
                             && self.selection_deferred_any()
                             && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
                             && self.admission_proof_refused(peer)
-                            && self.has_live_unicast_sibling(peer)
                             && !self.owes_live_limit_recovery(peer)
                             && self.selection_resync_held(peer)
                             && !self.pending_regroup_baseline.contains_key(&peer);

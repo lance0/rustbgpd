@@ -493,6 +493,15 @@ resolved.
 
 ## Resolved
 
+- **A client without a sent-route record could get the same routes many times
+  while an address family waited after a restart (affected: v0.90.1).** The
+  daemon had no space left to record what it sent to the client, and one family
+  was already released. The client then got all routes of its released families
+  again after each change of a VPN route while IPv4 or IPv6 unicast waited, of
+  an IPv4 or IPv6 route while a VPN family waited, or of a local blackhole
+  route of the waiting family that is not a host route. The routes were right,
+  but this cost CPU time and bandwidth until the last family was released.
+
 - **Clients that joined during a planned restart could hold the RIB for a long
   time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
   both IPv4 and IPv6 from 10,000 routes, while one family still waits but
@@ -1142,23 +1151,16 @@ resolved.
   to withdraw routes the new policy denies. A new RTBH host route or a
   withdrawal batched with an announcement that needs more space can wait
   through the remaining selection window and the sweep of old routes.
-  A standalone withdrawal needs no extra space. See
+  A standalone withdrawal needs no extra space. If the policy changes before
+  the first family is released, the client can miss most routes of that family,
+  or keep their old attributes, until the other family is released too. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
-- **A client without a sent-route record can get the same routes many times
-  while an address family waits after a restart.** The daemon had no space left
-  for the record, as above, and one family is already released. Then the client
-  gets all routes of its released families again after each change of a VPN
-  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
-  family waits, or of a local blackhole route of the waiting family that is not
-  a host route. Changes that come together cost one such pass. The routes are
-  right, but this costs CPU time and bandwidth until the last family is
-  released.
-
-  The advertised route count of such a client can be wrong during the wait. The
-  routes that it gets do not depend on this count, but a new or lower
-  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
-  against it.
+- **The advertised route count of a client without a sent-route record can be
+  wrong while an address family waits after a restart.** The daemon had no
+  space left for the record, as above. The routes that the client gets do not
+  depend on this count, but a new or lower `max_prefixes_out_ipv4_unicast` or
+  `max_prefixes_out_ipv6_unicast` is checked against it.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

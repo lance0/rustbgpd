@@ -1267,6 +1267,7 @@ impl RibManager {
                             shared_group_encode,
                             vpn_announce,
                             vpn_withdraw,
+                            clean_sibling_delta: !self.resync_pending(peer),
                             ..OutboundCommitBatch::default()
                         },
                         group_prior,
