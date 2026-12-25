@@ -1980,6 +1980,7 @@ fn flowspec_selection_reads_the_full_scan_candidates(
                 let read = manager.flowspec_validation.selection_candidates(
                     key,
                     &manager.ribs,
+                    &mut None,
                     &manager.loc_rib,
                     &|| {},
                 );

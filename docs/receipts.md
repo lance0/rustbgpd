@@ -170,7 +170,7 @@ each scenario still deploys, tests and proves teardown in turn.
 | M66 / M67 | ADR-0084/0085 Ethernet Segment drain: operator handover and link-driven failover | rustbgpd ×3 |
 | M68 | ADR-0087 native GW-IP overlay-index Type 5, FRR consume-side recursion | FRR 10.7.1 |
 | M70 | ADR-0089 VLAN-aware bridge FDB attribution | FRR 10.7.1 |
-| M71 / M72 | RFC 9136 §4.3 ESI overlay-index Type 5 receive: single-active and all-active recursion | GoBGP 3.x |
+| M71 / M72 | RFC 9136 §4.3 ESI overlay-index Type 5 receive: kept in the BGP table, not installed, counted | GoBGP 3.x |
 | netns selectors | Docker-harness privileged selectors (`fdb_nhg`, `fib_runtime`, `bfd_runtime`, `svd_fdb_vni`, managed-netdev lifecycle, L3 multipath/writer, …) | Linux kernel |
 
 ## Interop labs — manual / local gates
