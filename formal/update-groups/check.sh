@@ -58,12 +58,14 @@ three+=";s/Lossy = .*/Lossy = FALSE/;$(events '"together", "clean"')"
 
 hold='s/Start = .*/Start = {"a"}/;s/Sources = .*/Sources = {}/;s/Plain = .*/Plain = {}/;s/Budget = .*/Budget = 4/'
 hold+=";s/Tagged = .*/Tagged = {\"p\", \"q\"}/;$(events '"hold", "sessions", "pages", "alone", "together"')"
+again="$hold;$(events '"hold", "again", "sessions", "pages"')"
 late="$hold;$(events '"hold", "late", "sessions", "together", "clean"')"
 prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
     PageAfterRelease ChangeBesidePages MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
+start accept hold-again "$again" JoinInPages GiveUp Hold ResyncInHold Release
 heap=2g start accept hold-prepared "$prepared" PrepareInHold Commit Refuse ResyncInHold Release Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
     Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
@@ -84,6 +86,7 @@ start reject no-marker OneEndOfRib '"empty-resync-marker"' "$sessions"
 start reject release-forgets-record HoldsItsView '"release-keeps-record"' "$hold"
 start reject held-to-unrecorded NothingBeforeRelease '"unrecorded-moves-alone"' "$hold"
 start reject held-to-full-record NothingBeforeRelease '"full-record-holds"' "$hold"
+start reject resync-forgets-record HoldsItsView '"full-record-withdraws"' "$again"
 start reject shared-move-forgets-record HoldsItsView '"record-in-use-moves-alone"' "$late;s/, \"clean\"//"
 start reject prepared-move-forgets-record HoldsItsView '"record-in-use-moves-alone"' "$late;s/, \"together\"//"
 

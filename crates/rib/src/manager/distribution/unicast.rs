@@ -2423,9 +2423,9 @@ impl RibManager {
     /// will block is not sent, so it never counts as blackholing.
     ///
     /// `wire` is the peer's own Adj-RIB-Out, which Add-Path keys come from.
-    /// It is `rib_out` itself except when an initial dump or ROUTE-REFRESH
-    /// re-emits against an empty view: the re-sent rows must keep the keys
-    /// the peer already holds.
+    /// It is `rib_out` itself except when an initial dump stages against an
+    /// empty view: the re-sent rows must keep the keys the peer already
+    /// holds.
     ///
     /// `stage_path_id_zero` is the RFC 7947 §2.3.2 per-client best-path
     /// mode (`send_max = 1`): the first permitted candidate passing OTC is staged at

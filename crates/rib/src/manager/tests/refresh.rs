@@ -2024,3 +2024,466 @@ fn registration_refresh_behind_group_withdrawal_is_answered_once_in_order() {
         "answered twice"
     );
 }
+
+/// One kind of client whose routes come from one dataset-reading policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientShape {
+    Plain,
+    AddPath,
+    PerClientBest,
+    ReflectedByVantage,
+    OutboundFilter,
+    Grouped,
+    GroupedPerClientBest,
+}
+
+/// The keys a client holds, from the envelopes it was sent alone.
+struct ClientKeys {
+    held: BTreeSet<String>,
+    /// RFC 7313: the client drops at `EoRR` what the answer left out.
+    enhanced: bool,
+    view: fn(&OutboundRouteUpdate) -> (Vec<String>, Vec<String>),
+}
+
+impl ClientKeys {
+    fn read(&mut self, rx: &mut mpsc::Receiver<OutboundRouteUpdate>) {
+        use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
+        while let Ok(update) = rx.try_recv() {
+            let has = |kind| update.refresh_markers.iter().any(|marker| marker.2 == kind);
+            assert_eq!(has(BoRR), has(EoRR), "these tables fit one envelope");
+            let (announced, withdrawn) = (self.view)(&update);
+            for key in &withdrawn {
+                assert!(self.held.remove(key), "withdrew {key}, which was not held");
+            }
+            if self.enhanced && has(EoRR) {
+                self.held.clear();
+            }
+            self.held.extend(announced);
+        }
+    }
+}
+
+fn unicast_view(update: &OutboundRouteUpdate) -> (Vec<String>, Vec<String>) {
+    (
+        debug_keys(update.announce.iter().map(|route| route.prefix)),
+        debug_keys(update.unicast_withdrawals().map(|(prefix, _)| *prefix)),
+    )
+}
+
+/// Give the routes of `update` that a group can share an AS path.
+fn add_origin(update: &mut RibUpdate, origin: u32) {
+    let add = |attributes: &mut Arc<AttrSet>| {
+        AttrSet::edit(attributes, |attrs| {
+            attrs.push(PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![origin])],
+            }));
+        });
+    };
+    match update {
+        RibUpdate::RoutesReceived { announced, .. } => {
+            for route in announced {
+                add(&mut route.attributes);
+            }
+        }
+        RibUpdate::VpnRoutesReceived { announced, .. } => {
+            for route in announced {
+                add(&mut route.attributes);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every family, with the client shapes that stage its refresh answer
+/// differently.
+fn refreshed_families(source: Ipv4Addr) -> Vec<(OwedFamily, Vec<ClientShape>)> {
+    use super::lifecycle::test_routes_received;
+    use ClientShape::{
+        AddPath, Grouped, GroupedPerClientBest, OutboundFilter, PerClientBest, Plain,
+        ReflectedByVantage,
+    };
+
+    let peer = peer_v4(source);
+    let mut unicast = make_route(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24), source);
+    unicast.origin_type = crate::route::RouteOrigin::Ibgp;
+    let evpn = make_evpn_imet(source, 100);
+    let mut cases = vec![
+        (
+            OwedFamily {
+                sendable: ipv4_sendable(),
+                family: (Afi::Ipv4, Safi::Unicast),
+                sibling: None,
+                key: format!("{:?}", unicast.prefix),
+                update: Box::new(move |_| test_routes_received(peer, vec![unicast.clone()])),
+                view: unicast_view,
+            },
+            vec![
+                Plain,
+                AddPath,
+                PerClientBest,
+                ReflectedByVantage,
+                OutboundFilter,
+                Grouped,
+                GroupedPerClientBest,
+            ],
+        ),
+        (
+            OwedFamily {
+                sendable: vec![(Afi::L2Vpn, Safi::Evpn)],
+                family: (Afi::L2Vpn, Safi::Evpn),
+                sibling: None,
+                key: format!("{:?}", evpn.key()),
+                update: Box::new(move |_| RibUpdate::RoutesReceived {
+                    peer,
+                    session_id: 0,
+                    announced: vec![],
+                    withdrawn: vec![],
+                    flowspec_announced: vec![],
+                    flowspec_withdrawn: vec![],
+                    evpn_announced: vec![evpn.clone()],
+                    evpn_withdrawn: vec![],
+                    validated_with: None,
+                }),
+                view: |update| {
+                    (
+                        debug_keys(update.evpn_announce.iter().map(EvpnRibRoute::key)),
+                        debug_keys(update.evpn_withdraw.iter()),
+                    )
+                },
+            },
+            vec![Plain],
+        ),
+    ];
+    cases.extend(owed_families(source).into_iter().map(|case| {
+        let shapes = match case.family.1 {
+            Safi::MplsVpn => vec![Plain, AddPath, Grouped],
+            Safi::LabeledUnicast => vec![Plain, AddPath],
+            _ => vec![Plain],
+        };
+        (case, shapes)
+    }));
+    cases
+}
+
+/// The AS of a [`DatasetClient`], and the origin of its grouped routes.
+const CLIENT_AS: u32 = 65_000;
+const ORIGIN_AS: u32 = 65_010;
+
+fn only(asn: u32) -> rustbgpd_policy::datasets::DatasetData {
+    rustbgpd_policy::datasets::DatasetData::Asn(rustbgpd_policy::sets::AsnSet::new([asn]))
+}
+
+/// A dataset, the AS that permits the client's routes while it is a member,
+/// and the policy that reads it. A policy that reads the client's own AS
+/// keeps the client out of an update group.
+fn dataset_policy(
+    grouped: bool,
+) -> (
+    Arc<rustbgpd_policy::datasets::DatasetHandle>,
+    u32,
+    rustbgpd_policy::PolicyChain,
+) {
+    use rustbgpd_policy::datasets::{DatasetBindings, DatasetHandle, DatasetKind};
+
+    let (tested, permitted) = if grouped {
+        ("route.origin-as", ORIGIN_AS)
+    } else {
+        ("peer.asn", CLIENT_AS)
+    };
+    let dataset = Arc::new(DatasetHandle::new(
+        "allowed",
+        DatasetKind::Asn,
+        only(permitted),
+    ));
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(&dataset));
+    let policy = super::cursor_presize::rpol_chain(
+        &format!(
+            "dataset asn-set allowed\n\
+             policy p {{ term pass {{ if {tested} in allowed {{ accept }} reject }} }}"
+        ),
+        &bindings,
+    );
+    (dataset, permitted, policy)
+}
+
+/// Lift the gate of a client that negotiated an outbound route filter, with
+/// a filter that permits every IPv4 prefix.
+fn request_every_prefix(manager: &mut RibManager, client: PeerId, family: (Afi, Safi)) {
+    let (reply, mut done) = oneshot::channel();
+    manager.handle_update(RibUpdate::PeerOrfUpdate {
+        session_id: 0,
+        peer: client,
+        afi: family.0,
+        safi: family.1,
+        when: WhenToRefresh::Immediate,
+        groups: vec![vec![AddressPrefixOrf {
+            action: OrfAction::Add,
+            match_: OrfMatch::Permit,
+            sequence: 1,
+            min_len: 0,
+            max_len: 32,
+            prefix: Some(Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))),
+        }]],
+        reply,
+    });
+    done.try_recv().unwrap().unwrap();
+}
+
+/// A client whose export policy reads a dataset, holding its routes.
+struct DatasetClient {
+    manager: RibManager,
+    client: PeerId,
+    dataset: Arc<rustbgpd_policy::datasets::DatasetHandle>,
+    /// The AS whose membership permits the client's routes.
+    permitted: u32,
+    family: (Afi, Safi),
+    keys: ClientKeys,
+    output: mpsc::Receiver<OutboundRouteUpdate>,
+}
+
+impl DatasetClient {
+    fn with_routes(case: &OwedFamily, shape: ClientShape, capacity: usize) -> Self {
+        let source = Ipv4Addr::new(192, 0, 2, 70);
+        let client = peer_v4(Ipv4Addr::new(192, 0, 2, 71));
+        let grouped = matches!(
+            shape,
+            ClientShape::Grouped | ClientShape::GroupedPerClientBest
+        );
+        let (dataset, permitted, policy) = dataset_policy(grouped);
+        let (_tx, rx) = mpsc::channel(4);
+        let mut manager = RibManager::new(
+            rx,
+            dummy_query_rx(),
+            None,
+            Some(Ipv4Addr::new(192, 0, 2, 254)),
+            BgpMetrics::new(),
+        );
+        register_test_peer(&mut manager, peer_v4(source), 0);
+        let mut orr_vantage = None;
+        if shape == ClientShape::ReflectedByVantage {
+            let feed = Ipv4Addr::new(192, 0, 2, 60);
+            register_test_peer(&mut manager, peer_v4(feed), 0);
+            manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+                peer: peer_v4(feed),
+                session_id: 0,
+                announced: crate::orr::fixtures::square_topology(feed),
+                withdrawn: vec![],
+            });
+            orr_vantage = Some(vantage_at_node_a());
+        }
+        let (outbound_tx, output) = mpsc::channel(capacity);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best: matches!(
+                shape,
+                ClientShape::PerClientBest | ClientShape::GroupedPerClientBest
+            ),
+            interpret_rfc1997: true,
+            session_id: 0,
+            peer: client,
+            peer_asn: CLIENT_AS,
+            peer_router_id: Ipv4Addr::new(192, 0, 2, 71),
+            outbound_tx,
+            export_policy: Some(policy),
+            sendable_families: case.sendable.clone(),
+            is_ebgp: false,
+            route_reflector_client: true,
+            orr_vantage,
+            add_path_send_families: (shape == ClientShape::AddPath)
+                .then_some((case.family, 4))
+                .into_iter()
+                .collect(),
+            negotiated_orf_recv: if shape == ClientShape::OutboundFilter {
+                vec![case.family]
+            } else {
+                vec![]
+            },
+            negotiated_llgr_families: vec![],
+        });
+        if shape == ClientShape::OutboundFilter {
+            request_every_prefix(&mut manager, client, case.family);
+            assert!(manager.peer_orf_filters.contains_key(&client));
+        }
+        if let Some(vantage) = orr_vantage {
+            assert!(manager.orr.spf.contains_key(&vantage));
+        }
+        let member = if case.family.1 == Safi::MplsVpn {
+            manager.vpn_grouped_member_of(client)
+        } else {
+            manager.grouped_member_of(client)
+        };
+        assert_eq!(member.is_some(), grouped, "{:?} {shape:?}", case.family);
+        let keys = ClientKeys {
+            held: BTreeSet::new(),
+            enhanced: true,
+            view: case.view,
+        };
+        let mut this = Self {
+            manager,
+            client,
+            dataset,
+            permitted,
+            family: case.family,
+            keys,
+            output,
+        };
+        this.read();
+        let mut update = (case.update)(true);
+        add_origin(&mut update, ORIGIN_AS);
+        this.manager.handle_update(update);
+        drain_route_chunks(&mut this.manager);
+        this.read();
+        assert!(!this.keys.held.is_empty(), "{:?} {shape:?}", case.family);
+        this
+    }
+
+    /// Change the dataset alone. The RIB has not heard of it yet.
+    fn publish(&self, permit: bool) {
+        let asn = if permit { self.permitted } else { 1 };
+        self.dataset.refresh(only(asn)).unwrap();
+    }
+
+    fn evaluate(&mut self) {
+        let (reply, mut done) = oneshot::channel();
+        self.manager
+            .handle_reevaluate_peer_export_policies(&[self.client], None, reply);
+        done.try_recv().unwrap().unwrap();
+    }
+
+    fn refresh(&mut self) {
+        self.manager.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer: self.client,
+            session_id: 0,
+            afi: self.family.0,
+            safi: self.family.1,
+        });
+    }
+
+    fn read(&mut self) {
+        self.keys.read(&mut self.output);
+    }
+
+    /// Rows of the client's own Adj-RIB-Out.
+    fn recorded(&self) -> u64 {
+        let counts = self.manager.adj_ribs_out[&self.client].maintained_family_counts();
+        counts.iter().map(|(_, count)| *count).sum()
+    }
+}
+
+/// A dataset denies the client's routes and the client's refresh is answered
+/// before the RIB evaluates its exports again. Then the dataset permits the
+/// routes again, as when a reload is undone. The answer must leave the RIB's
+/// record of what it sent equal to what the client holds, so that the last
+/// evaluation sends the routes. Red proof: an answer staged against an empty
+/// record leaves the denied routes out without withdrawing them. The record
+/// then keeps routes the client dropped at `EoRR` and nothing sends them.
+#[test]
+fn refresh_before_a_dataset_evaluation_leaves_every_record_true() {
+    let mut wrong = Vec::new();
+    for (case, shapes) in refreshed_families(Ipv4Addr::new(192, 0, 2, 70)) {
+        for (shape, enhanced) in shapes
+            .into_iter()
+            .flat_map(|shape| [(shape, true), (shape, false)])
+        {
+            let mut client = DatasetClient::with_routes(&case, shape, 64);
+            client.keys.enhanced = enhanced;
+            let sent = client.keys.held.clone();
+            let mut fault = |text: String| {
+                wrong.push(format!(
+                    "{:?} {shape:?} enhanced={enhanced}: {text}",
+                    case.family
+                ));
+            };
+
+            client.publish(false);
+            client.refresh();
+            client.read();
+            if matches!(
+                shape,
+                ClientShape::Grouped | ClientShape::GroupedPerClientBest
+            ) {
+                // A member's answer repeats its group's table, which the
+                // dataset has not changed yet.
+                if client.keys.held != sent {
+                    fault("the answer differs from the group's table".to_string());
+                }
+            } else if client.recorded() != client.keys.held.len() as u64 {
+                fault(format!(
+                    "{} recorded, {} held after the answer",
+                    client.recorded(),
+                    client.keys.held.len()
+                ));
+            }
+
+            client.publish(true);
+            client.evaluate();
+            drain_resync_ticks(&mut client.manager);
+            client.read();
+            if client.keys.held != sent {
+                fault("the client lost its routes".to_string());
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The same loss without an undone reload. The answer fills the client's
+/// channel, so the evaluation the first reload asks for cannot send its
+/// withdrawal, and the next reload permits the route before the resync.
+#[test]
+fn refresh_between_two_dataset_reloads_keeps_the_route() {
+    let (case, _) = refreshed_families(Ipv4Addr::new(192, 0, 2, 70)).remove(0);
+    let mut client = DatasetClient::with_routes(&case, ClientShape::Plain, 1);
+    let sent = client.keys.held.clone();
+    client.publish(false);
+    client.refresh();
+    assert!(client.manager.outbound_channel_full(client.client));
+    client.evaluate();
+    client.publish(true);
+    client.evaluate();
+    client.read();
+    drain_resync_ticks(&mut client.manager);
+    client.read();
+    assert_eq!(client.keys.held, sent);
+}
+
+/// The answer of a client that owes nothing reads each best route once. It
+/// must not walk the client's Adj-RIB-Out as well.
+#[test]
+fn refresh_of_a_current_client_reads_the_table_once() {
+    use super::lifecycle::test_routes_received;
+    use super::work_scaling::checkpoints_in;
+
+    let source = Ipv4Addr::new(192, 0, 2, 70);
+    let (mut case, _) = refreshed_families(source).remove(0);
+    for routes in [1_024_usize, 4_096] {
+        case.update = Box::new(move |_| {
+            let announced = (0x0a00_0000..)
+                .take(routes)
+                .map(|address: u32| {
+                    let prefix = Ipv4Prefix::new(Ipv4Addr::from(address), 32);
+                    let mut route = make_route(prefix, source);
+                    route.origin_type = crate::route::RouteOrigin::Ibgp;
+                    route
+                })
+                .collect();
+            test_routes_received(peer_v4(source), announced)
+        });
+        let mut client = DatasetClient::with_routes(&case, ClientShape::Plain, 64);
+        assert_eq!(client.recorded(), routes as u64);
+        let request = RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer: client.client,
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        };
+        let work = checkpoints_in(|| client.manager.handle_update(request));
+        client.read();
+        assert_eq!(client.keys.held.len(), routes);
+        assert_eq!(work.get("refresh"), Some(&routes));
+        assert_eq!(work.get("refresh_owed_sweep"), None);
+    }
+}

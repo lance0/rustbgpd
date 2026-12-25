@@ -1669,10 +1669,13 @@ impl RibManager {
         let mut export_tally = crate::update::NeighborPolicyStats::default();
         let policy_stats = &mut export_tally;
 
-        // Stage against an empty outbound view so ROUTE-REFRESH
-        // re-advertises the current export set for this family rather than
-        // diffing against what was already sent.
-        let refresh_view = AdjRibOut::new(peer);
+        // Stage by force against what the peer was sent. ROUTE-REFRESH then
+        // re-advertises the whole export set of this family, and withdraws
+        // each row the export gates no longer pass: a dataset may have
+        // changed before the RIB evaluated this peer again, and the peer
+        // drops at EoRR what the answer leaves out (RFC 7313 §4).
+        let unsent = AdjRibOut::new(peer);
+        let rib_out = self.adj_ribs_out.get(&peer).unwrap_or(&unsent);
         let mut current_policy_filtered_routes: HashSet<PolicyFilteredRouteKey> = HashSet::new();
         let mut grouped_otc_blocked = Vec::new();
 
@@ -1690,7 +1693,7 @@ impl RibManager {
             if !flow_rules.is_empty() {
                 Self::stage_flowspec_rules_with_checkpoint(
                     loc_rib,
-                    &refresh_view,
+                    rib_out,
                     &self.peer_is_rr_client,
                     &flow_rules,
                     peer,
@@ -1756,7 +1759,7 @@ impl RibManager {
             } else if !evpn_keys.is_empty() {
                 Self::stage_evpn_routes_with_checkpoint(
                     loc_rib,
-                    &refresh_view,
+                    rib_out,
                     &self.peer_is_rr_client,
                     &evpn_keys,
                     &mut crate::manager::distribution::ExportTarget::Peer {
@@ -1777,7 +1780,7 @@ impl RibManager {
                     rtc_filter.as_ref(),
                     &mut evpn_announce,
                     &mut evpn_withdraw,
-                    false, // route refresh re-emits via empty refresh_view
+                    true, // a refresh re-emits unchanged rows
                     Some((&mut self.attr_intern, &mut self.export_admission)),
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
@@ -1788,7 +1791,7 @@ impl RibManager {
                 {
                     Self::append_private_evpn_proof_withdrawals(
                         proof,
-                        &refresh_view,
+                        rib_out,
                         &mut evpn_announce,
                         &mut evpn_withdraw,
                         &mut |force| {
@@ -1821,7 +1824,7 @@ impl RibManager {
             if !bgpls_keys.is_empty() {
                 Self::stage_bgpls_routes_with_checkpoint(
                     loc_rib,
-                    &refresh_view,
+                    rib_out,
                     &self.peer_is_rr_client,
                     &bgpls_keys,
                     peer,
@@ -1839,7 +1842,7 @@ impl RibManager {
                     &target_peer_label,
                     &mut bgpls_announce,
                     &mut bgpls_withdraw,
-                    false, // route refresh re-emits via empty refresh_view
+                    true, // a refresh re-emits unchanged rows
                     &mut self.export_intern,
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
@@ -1913,7 +1916,7 @@ impl RibManager {
                     let context = super::VpnLabeledStagingContext {
                         loc_rib,
                         ribs: &self.ribs,
-                        rib_out: &refresh_view,
+                        rib_out,
                         peer_is_rr_client: &self.peer_is_rr_client,
                         target_is_ebgp,
                         interpret_rfc1997,
@@ -1925,7 +1928,7 @@ impl RibManager {
                         add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
-                        force: false, // route refresh re-emits via empty refresh_view
+                        force: true, // a refresh re-emits unchanged rows
                     };
                     let mut target = super::distribution::ExportTarget::Peer {
                         peer,
@@ -1990,7 +1993,7 @@ impl RibManager {
                 let context = super::VpnLabeledStagingContext {
                     loc_rib,
                     ribs: &self.ribs,
-                    rib_out: &refresh_view,
+                    rib_out,
                     peer_is_rr_client: &self.peer_is_rr_client,
                     target_is_ebgp,
                     interpret_rfc1997,
@@ -2002,7 +2005,7 @@ impl RibManager {
                     add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                     add_path_send_families: &peer_add_path_send_families,
                     export_pol: export_pol.as_ref(),
-                    force: false, // route refresh re-emits via empty refresh_view
+                    force: true, // a refresh re-emits unchanged rows
                 };
                 let mut target = super::distribution::ExportTarget::Peer {
                     peer,
@@ -2041,7 +2044,7 @@ impl RibManager {
             if !rtc_keys.is_empty() {
                 Self::stage_rtc_routes_with_checkpoint(
                     loc_rib,
-                    &refresh_view,
+                    rib_out,
                     &self.peer_is_rr_client,
                     &rtc_keys,
                     peer,
@@ -2059,7 +2062,7 @@ impl RibManager {
                     &target_peer_label,
                     &mut rtc_announce,
                     &mut rtc_withdraw,
-                    false, // route refresh re-emits via empty refresh_view
+                    true, // a refresh re-emits unchanged rows
                     &mut self.export_intern,
                     &mut || {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
@@ -2177,17 +2180,11 @@ impl RibManager {
             // Capacity recovery after the first scan is not a request to
             // resend. Diff Add-Path against the same sent slots as a page.
             // A dirty writer needs a full answer set for the withdrawal
-            // sweep below; that sweep also owns deferred ORF withdrawals.
-            let wire = self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view);
-            let add_path_view = if replay_kind == FamilyReplayKind::PrefixLimitRecovery
-                && !self.dirty_peers.contains(&peer)
-                && !self.force_outbound_peers.contains(&peer)
-                && orf_filter.is_none()
-            {
-                wire
-            } else {
-                &refresh_view
-            };
+            // sweep below.
+            let resend_add_path = replay_kind != FamilyReplayKind::PrefixLimitRecovery
+                || self.dirty_peers.contains(&peer)
+                || self.force_outbound_peers.contains(&peer)
+                || orf_filter.is_some();
             // Pass-scoped export memo: one refresh is a single peer, but
             // routes sharing an inbound attribute set still share the
             // post-modification attributes and AS_PATH match string.
@@ -2207,8 +2204,8 @@ impl RibManager {
                     Self::distribute_multipath_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        add_path_view,
-                        wire,
+                        rib_out,
+                        rib_out,
                         self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
                         self.peer_local_roles.get(&peer).copied().flatten(),
                         &self.peer_is_rr_client,
@@ -2238,7 +2235,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false,
+                        resend_add_path,
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,
@@ -2256,8 +2253,8 @@ impl RibManager {
                     Self::distribute_multipath_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        &refresh_view,
-                        self.adj_ribs_out.get(&peer).unwrap_or(&refresh_view),
+                        rib_out,
+                        rib_out,
                         self.peer_export_encoders.get(&peer).map(AsRef::as_ref),
                         self.peer_local_roles.get(&peer).copied().flatten(),
                         &self.peer_is_rr_client,
@@ -2287,7 +2284,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false, // route refresh re-emits all anyway via empty refresh_view
+                        true, // a refresh re-emits unchanged rows
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,
@@ -2300,7 +2297,7 @@ impl RibManager {
                     Self::distribute_orr_best_prefix_with_checkpoint(
                         &self.ribs,
                         &self.unicast_prefix_peers,
-                        &refresh_view,
+                        rib_out,
                         &self.peer_is_rr_client,
                         orr_topology,
                         orr_spf,
@@ -2327,7 +2324,7 @@ impl RibManager {
                         policy_stats,
                         &target_peer_label,
                         &mut unicast,
-                        false,
+                        true, // a refresh re-emits unchanged rows
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,
@@ -2346,7 +2343,7 @@ impl RibManager {
                     };
                     Self::distribute_single_best_prefix_with_checkpoint(
                         loc_rib,
-                        &refresh_view,
+                        rib_out,
                         &self.peer_is_rr_client,
                         prefix,
                         self.selection_deferral.as_ref().is_some_and(|deferral| {
@@ -2366,7 +2363,7 @@ impl RibManager {
                         conditional.as_ref(),
                         &mut export_memo,
                         &mut unicast,
-                        false,
+                        true, // a refresh re-emits unchanged rows
                         &mut || {
                             super::replacement_readiness_checkpoint(
                                 &self.replacement_readiness,
@@ -2381,67 +2378,52 @@ impl RibManager {
                     &self.replacement_readiness,
                 );
             }
-            // The refresh view is intentionally empty so permitted routes are
-            // re-advertised for ROUTE-REFRESH. That empty view cannot discover
-            // routes that were advertised before a deferred ORF update and are
-            // now denied by the installed filter, so withdraw those explicitly
-            // from the real Adj-RIB-Out. Nor can it discover a withdrawal a
-            // dirty peer still owes: send that inside this answer too, since
-            // its EoRR purges the route and a later resync would withdraw a
-            // route the peer no longer holds (RFC 7313 §4). The owed keys are
-            // its Adj-RIB-Out rows and, for a dirty member that left its group,
-            // the admitted proof it kept (its Adj-RIB-Out was never seeded).
-            // As in the grouped arm, every replay kind sharing this body
-            // settles them.
-            let owes = self.dirty_peers.contains(&peer);
-            let rib_out = self.adj_ribs_out.get(&peer);
-            if orf_filter.is_some() || owes {
-                let mut answered: HashSet<(Prefix, u32)> = HashSet::new();
-                if owes {
-                    answered.extend(
-                        unicast
-                            .announce
-                            .iter()
-                            .map(|route| (route.prefix, route.path_id))
-                            .chain(unicast.withdraw.iter().copied())
-                            .inspect(|_| {
-                                super::replacement_readiness_checkpoint(
-                                    &self.replacement_readiness,
-                                    false,
-                                );
-                            }),
-                    );
-                }
-                for route in rib_out
-                    .into_iter()
-                    .flat_map(AdjRibOut::iter)
-                    .inspect(|_| {
-                        super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                    })
-                    .filter(|r| prefix_family(&r.prefix) == family)
-                {
-                    let denied = orf_filter
-                        .as_ref()
-                        .is_some_and(|filter| !filter.permits(&route.prefix));
-                    if denied || (owes && answered.insert((route.prefix, route.path_id))) {
-                        unicast.withdraw.push((route.prefix, route.path_id));
-                    }
-                }
-                if owes && let Some(admitted) = self.pending_group_admitted.get(&peer) {
-                    for key in admitted.iter_with_checkpoint(|force| {
+            // Staging visits the prefixes the RIB still has. A dirty peer can
+            // owe the withdrawal of any other, and its EoRR purges the route:
+            // a later resync would withdraw a route the peer no longer holds
+            // (RFC 7313 §4). Send it inside this answer too. The owed keys are
+            // the peer's Adj-RIB-Out rows and, for a dirty member that left
+            // its group, the admitted proof it kept (its Adj-RIB-Out was
+            // never seeded). As in the grouped arm, every replay kind sharing
+            // this body settles them.
+            if self.dirty_peers.contains(&peer) {
+                let proof = self.pending_group_admitted.get(&peer);
+                sweep_owed_withdrawals(
+                    unicast
+                        .announce
+                        .iter()
+                        .map(|route| (route.prefix, route.path_id)),
+                    &mut unicast.withdraw,
+                    rib_out
+                        .iter()
+                        .map(|route| (route.prefix, route.path_id))
+                        .chain(proof.into_iter().flat_map(|proof| {
+                            proof
+                                .iter_with_checkpoint(|force| {
+                                    super::replacement_readiness_checkpoint(
+                                        &self.replacement_readiness,
+                                        force,
+                                    );
+                                })
+                                .filter_map(|key| match key {
+                                    crate::update::ExactExportKey::Unicast(prefix, path_id) => {
+                                        Some((prefix, path_id))
+                                    }
+                                    _ => None,
+                                })
+                        }))
+                        .inspect(|_| {
+                            super::replacement_readiness_checkpoint_at(
+                                &self.replacement_readiness,
+                                "refresh_owed_sweep",
+                                false,
+                            );
+                        })
+                        .filter(|(prefix, _)| prefix_family(prefix) == family),
+                    &mut |force| {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, force);
-                    }) {
-                        if let crate::update::ExactExportKey::Unicast(prefix, path_id) = key
-                            && prefix_family(&prefix) == family
-                            && answered.insert((prefix, path_id))
-                        {
-                            unicast.withdraw.push((prefix, path_id));
-                        }
-                    }
-                }
-                super::retire_hash_set(&mut answered, &mut || {
-                    super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                });
+                    },
+                );
             }
             super::replacement_readiness_checkpoint(&self.replacement_readiness, true);
             #[cfg(feature = "bench-internals")]
@@ -2451,13 +2433,13 @@ impl RibManager {
             });
             super::replacement_readiness_checkpoint(&self.replacement_readiness, true);
         }
-        // The other families are staged against the same empty view, so the
-        // same owed withdrawals of a dirty peer go inside this answer: its
-        // Adj-RIB-Out rows of the family that the answer does not cover, and
-        // a grouped VPN member's proof keys (RFC 7313 §4). An owned EVPN
-        // member's complete feed carries its own withdrawals.
+        // The same owed withdrawals of the other families go inside this
+        // answer: the peer's Adj-RIB-Out rows of the family that the answer
+        // does not cover, and a grouped VPN member's proof keys (RFC 7313
+        // §4). An owned EVPN member's complete feed carries its own
+        // withdrawals.
         if self.dirty_peers.contains(&peer) {
-            let rib_out = self.adj_ribs_out.get(&peer);
+            let rib_out = self.adj_ribs_out.get(&peer).unwrap_or(&unsent);
             let checkpoint = &mut |force| {
                 super::replacement_readiness_checkpoint(&self.replacement_readiness, force);
             };
@@ -2466,8 +2448,7 @@ impl RibManager {
                     fs_announce.iter().map(FlowSpecRoute::selection_key),
                     &mut fs_withdraw,
                     rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_flowspec)
+                        .iter_flowspec()
                         .inspect(|_| {
                             super::replacement_readiness_checkpoint_at(
                                 &self.replacement_readiness,
@@ -2483,10 +2464,7 @@ impl RibManager {
                 sweep_owed_withdrawals(
                     evpn_announce.iter().map(crate::route::EvpnRibRoute::key),
                     &mut evpn_withdraw,
-                    rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_evpn)
-                        .map(crate::route::EvpnRibRoute::key),
+                    rib_out.iter_evpn().map(crate::route::EvpnRibRoute::key),
                     checkpoint,
                 );
             } else if let Some(bgpls_family) = BgpLsFamily::from_afi_safi(afi, safi) {
@@ -2494,8 +2472,7 @@ impl RibManager {
                     bgpls_announce.iter().map(crate::route::BgpLsRibRoute::key),
                     &mut bgpls_withdraw,
                     rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_bgpls)
+                        .iter_bgpls()
                         .inspect(|_| {
                             super::replacement_readiness_checkpoint_at(
                                 &self.replacement_readiness,
@@ -2513,8 +2490,7 @@ impl RibManager {
                     vpn_announce.iter().map(crate::route::VpnRibRoute::key),
                     &mut vpn_withdraw,
                     rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_vpn)
+                        .iter_vpn()
                         .map(crate::route::VpnRibRoute::key)
                         .chain(proof.into_iter().flat_map(|proof| {
                             proof
@@ -2546,8 +2522,7 @@ impl RibManager {
                         .map(crate::route::LabeledRibRoute::key),
                     &mut labeled_withdraw,
                     rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_labeled)
+                        .iter_labeled()
                         .inspect(|_| {
                             super::replacement_readiness_checkpoint_at(
                                 &self.replacement_readiness,
@@ -2563,10 +2538,7 @@ impl RibManager {
                 sweep_owed_withdrawals(
                     rtc_announce.iter().map(crate::route::RtcRibRoute::key),
                     &mut rtc_withdraw,
-                    rib_out
-                        .into_iter()
-                        .flat_map(AdjRibOut::iter_rtc)
-                        .map(crate::route::RtcRibRoute::key),
+                    rib_out.iter_rtc().map(crate::route::RtcRibRoute::key),
                     checkpoint,
                 );
             }

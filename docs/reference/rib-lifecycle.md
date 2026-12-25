@@ -1296,7 +1296,13 @@ the deferrals below applies (`handle_route_refresh_request` in
   checks do not split the answer into pages or let another UPDATE run.
   The catch-up and the answer share one operation, not charged against
   the credit. With enhanced refresh, the replay sits between BoRR and
-  EoRR. At EoRR the receiver purges what the answer did not repeat.
+  EoRR. At EoRR the receiver purges what the answer did not repeat. A
+  private receiver's answer evaluates the current export policy, so it
+  can find a route that the policy no longer permits, for example after a
+  dataset change the RIB has not yet applied. The answer withdraws that
+  route, so the receiver's Adj-RIB-Out stays what the receiver holds
+  (`refresh_before_a_dataset_evaluation_leaves_every_record_true` in
+  [`tests/refresh.rs`](../../crates/rib/src/manager/tests/refresh.rs)).
 - Queued IPv4 or IPv6 unicast requests from members of one plain group,
   next to each other in the primary queue, share one replay: up to 64
   answers from one payload (`take_refresh_cohort`). A per-client-best
