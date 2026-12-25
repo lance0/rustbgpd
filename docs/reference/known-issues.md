@@ -465,9 +465,10 @@ resolved.
 
   - the source has routes of a unicast family that still waits for a neighbor.
     While a family waits, no paths are selected and nothing is sent for it, so
-    the step doesn't depend on the policy or on the groups. A source with IPv4
-    and IPv6 routes on one session also has the changes of the released family
-    in this step, and those do;
+    the step doesn't depend on the policy or on the groups. In a test with
+    400,000 routes it took 0.3 to 0.6 s with 1 group and with 10. A source
+    with IPv4 and IPv6 routes on one session also has the changes of the
+    released family in this step, and those do;
   - no neighbor that a family waits for has connected yet;
   - two sessions of a neighbor that the family waits for collided, and the
     family now waits for that neighbor's route refresh;
