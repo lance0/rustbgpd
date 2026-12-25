@@ -434,6 +434,18 @@ resolved.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
   rises. It ends by itself, so do not restart the daemon.
 
+- **A route source that drops while route selection resumes after a planned
+  restart can hold the RIB for a long time.** For a source that keeps its
+  routes through Graceful Restart, from more than 1,024 routes, all of its
+  prefixes are then checked against export policy again in one step. The step
+  grows with the source's routes, the policy statements and the number of
+  update groups: about 7 s for 100,000 routes, 10,500 statements and one group
+  on a busy machine. Sessions stay up and `/readyz` stays 200, but updates from
+  other neighbors wait for the step and for part of the remaining release. Look
+  for `slow RIB actor turn` with `kind` `peer_lifecycle` in the log and
+  `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
+  It ends by itself, so do not restart the daemon.
+
 - **Many clients that join together can wait long for their first table while
   many routes keep changing.** The RIB then sends the changes and the tables in
   turns, and clients that fall too far behind the others no longer share the
