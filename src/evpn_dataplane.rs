@@ -1346,11 +1346,6 @@ fn project_intent_tables(
     // `.collect()` would make this nondeterministic across duplicate or
     // transient (e.g. RD-changing) EAD-per-ES rows for the same key.
     let ead_per_es_modes = fold_ead_per_es_modes(routes);
-    // Strict unanimous fold for the RFC 9136 §4.3 Type 5 overlay-index
-    // import decision only — fail-closed on conflicting redundancy signals.
-    // The OR-folded `ead_per_es_modes` above stays the L2 aliasing contract
-    // and feeds every L2 consumer below unchanged.
-    let ead_per_es_modes_esi_type5 = fold_ead_per_es_modes_for_esi_type5_import(routes);
     let active_ead_per_es: BTreeSet<_> = ead_per_es_modes.keys().copied().collect();
 
     // ADR-0083: derive the single-active eligible-set index from the
@@ -1425,22 +1420,12 @@ fn project_intent_tables(
             .iter()
             .filter_map(|route| project_overlay_index(route, instances))
             .collect();
-        let esi_overlay_ead: Vec<rustbgpd_evpn::ip_vrf::ProjectedEsiOverlayEadPerEvi> = routes
-            .iter()
-            .filter_map(|route| {
-                project_esi_overlay_ead_per_evi(
-                    route,
-                    &local_vtep_ips,
-                    instances,
-                    &ead_per_es_modes_esi_type5,
-                )
-            })
-            .collect();
-        rustbgpd_evpn::ip_vrf::project_ip_prefix_routes_with_overlay_and_esi_index(
+        // A route with an ESI overlay index is refused here and counted as
+        // `unsupported_esi_overlay_index`.
+        rustbgpd_evpn::ip_vrf::project_ip_prefix_routes_with_overlay_index(
             ip_vrfs,
             projected_t5,
             overlay_index_t2,
-            esi_overlay_ead,
         )
     };
     let peer_sync = project_peer_sync_fdb(
@@ -1731,52 +1716,6 @@ fn fold_ead_per_es_modes(
     modes
 }
 
-/// Strict (unanimous) `(next-hop, ESI)` mode fold for the RFC 9136 §4.3
-/// ESI overlay-index Type 5 **import** decision. A pair is single-active
-/// only if EVERY EAD-per-ES signal for it says single-active; any
-/// all-active or conflicting (mixed) signal folds to non-single-active,
-/// which the Type 5 receive path then drops fail-closed.
-///
-/// This deliberately differs from [`fold_ead_per_es_modes`]: the OR-fold
-/// there is the L2 aliasing-suppression contract ("if anything says
-/// single-active, suppress all-active aliasing"), which is the safer L2
-/// behavior. An *import* decision must instead bias toward NOT importing
-/// on ambiguity, so it must not collapse a conflicting pair to
-/// single-active and admit the route (which OR-folding would, e.g. under
-/// future Add-Path duplicates).
-fn fold_ead_per_es_modes_for_esi_type5_import(
-    routes: &[EvpnRibRoute],
-) -> std::collections::BTreeMap<
-    (std::net::IpAddr, rustbgpd_wire::EthernetSegmentIdentifier),
-    rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode,
-> {
-    let mut modes = std::collections::BTreeMap::new();
-    for (key, single_active) in routes.iter().filter_map(project_ead_per_es_reachability) {
-        let mode = if single_active {
-            rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::SingleActive
-        } else {
-            rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::AllActive
-        };
-        modes
-            .entry(key)
-            .and_modify(|existing| {
-                use rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::{
-                    AllActive, Conflicting, SingleActive,
-                };
-                *existing = match (*existing, mode) {
-                    (Conflicting, _)
-                    | (_, Conflicting)
-                    | (SingleActive, AllActive)
-                    | (AllActive, SingleActive) => Conflicting,
-                    (SingleActive, SingleActive) => SingleActive,
-                    (AllActive, AllActive) => AllActive,
-                };
-            })
-            .or_insert(mode);
-    }
-    modes
-}
-
 fn project_ead_per_es_reachability(
     route: &EvpnRibRoute,
 ) -> Option<(
@@ -1829,33 +1768,6 @@ fn project_ead_per_evi(
         esi: ead.esi,
         ethernet_tag: ead.ethernet_tag,
         next_hop: route.next_hop,
-    })
-}
-
-/// Translate a Type 1 EAD-per-EVI [`EvpnRibRoute`] into the scoped
-/// resolver input used by ESI overlay-index Type 5 receive. The row is
-/// usable only when it is remote, its label names a configured local
-/// L2VNI with a matching Route Target and zero Ethernet Tag, and a matching
-/// EAD-per-ES row supplied the ES redundancy mode. Both single-active and
-/// all-active rows retain their mode for the Type 5 resolver.
-fn project_esi_overlay_ead_per_evi(
-    route: &EvpnRibRoute,
-    local_vtep_ips: &std::collections::BTreeSet<std::net::IpAddr>,
-    instances: &EvpnInstanceTable,
-    ead_per_es_modes: &std::collections::BTreeMap<
-        (std::net::IpAddr, rustbgpd_wire::EthernetSegmentIdentifier),
-        rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode,
-    >,
-) -> Option<rustbgpd_evpn::ip_vrf::ProjectedEsiOverlayEadPerEvi> {
-    let ead = project_ead_per_evi_unfiltered(route, local_vtep_ips, instances)?;
-    let l2vni = ead.vni;
-    let mode = ead_per_es_modes.get(&(route.next_hop, ead.esi)).copied()?;
-    Some(rustbgpd_evpn::ip_vrf::ProjectedEsiOverlayEadPerEvi {
-        l2vni,
-        esi: ead.esi,
-        ethernet_tag: ead.ethernet_tag,
-        next_hop: route.next_hop,
-        mode,
     })
 }
 
@@ -3850,48 +3762,6 @@ mod tests {
     }
 
     #[test]
-    fn project_esi_overlay_ead_per_evi_carries_l2vni_tag_and_mode() {
-        use rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::{AllActive, SingleActive};
-
-        let esi = EthernetSegmentIdentifier::new([8; 10]);
-        let local_vteps = BTreeSet::new();
-        let instances = local_instance_table(100, Some("br100"));
-        let ead = evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.2");
-        let all_active = BTreeMap::from([((ipa("10.0.0.2"), esi), AllActive)]);
-        let single_active = BTreeMap::from([((ipa("10.0.0.2"), esi), SingleActive)]);
-
-        let all_active_projected =
-            project_esi_overlay_ead_per_evi(&ead, &local_vteps, &instances, &all_active)
-                .expect("all-active still feeds the fail-closed Type 5 resolver");
-        assert_eq!(all_active_projected.l2vni, vni(100));
-        assert_eq!(all_active_projected.ethernet_tag, EthernetTagId(0));
-        assert_eq!(all_active_projected.next_hop, ipa("10.0.0.2"));
-        assert_eq!(all_active_projected.mode, AllActive);
-
-        let single_active_projected =
-            project_esi_overlay_ead_per_evi(&ead, &local_vteps, &instances, &single_active)
-                .expect("single-active feeds the import-capable Type 5 resolver");
-        assert_eq!(single_active_projected.mode, SingleActive);
-
-        let self_originated = BTreeSet::from([ipa("10.0.0.2")]);
-        assert!(
-            project_esi_overlay_ead_per_evi(&ead, &self_originated, &instances, &single_active)
-                .is_none(),
-            "self-originated EAD rows must not become resolver candidates"
-        );
-        assert!(
-            project_esi_overlay_ead_per_evi(
-                &ead,
-                &local_vteps,
-                &EvpnInstanceTable::new(),
-                &single_active,
-            )
-            .is_none(),
-            "EAD label must name a configured local L2VNI"
-        );
-    }
-
-    #[test]
     fn project_ead_per_es_reachability_decodes_single_active_flag() {
         let esi = EthernetSegmentIdentifier::new([9; 10]);
         let all_active = evpn_ead_per_es_route(esi, "10.0.0.2", false);
@@ -3945,9 +3815,7 @@ mod tests {
         // SAME (next-hop, ESI): one all-active, one single-active (e.g. a
         // transient RD-changing duplicate). The OR-fold must yield
         // single-active regardless of arrival order, so the receiver
-        // deterministically suppresses all-active aliasing ECMP. The RFC 9136
-        // §4.3 Type 5 *import* path does NOT use this fold — it uses the strict
-        // unanimous fold (see the test below), which fails closed on conflict.
+        // deterministically suppresses all-active aliasing ECMP.
         let esi = EthernetSegmentIdentifier::new([9; 10]);
         let nh = ipa("10.0.0.2");
         let all_active = evpn_ead_per_es_route(esi, "10.0.0.2", false);
@@ -3964,39 +3832,6 @@ mod tests {
                 "single-active must win the (next-hop, ESI) fold"
             );
         }
-    }
-
-    #[test]
-    fn fold_ead_per_es_modes_for_esi_type5_import_fails_closed_on_conflict() {
-        // The Type 5 import fold is the STRICT mirror of the L2 OR-fold above.
-        // For the SAME (next-hop, ESI) with conflicting duplicate signals (one
-        // all-active, one single-active), it must yield NON-single-active
-        // regardless of arrival order, so the Type 5 receive path drops the
-        // route fail-closed instead of admitting it (which OR-folding would).
-        let esi = EthernetSegmentIdentifier::new([9; 10]);
-        let nh = ipa("10.0.0.2");
-        let all_active = evpn_ead_per_es_route(esi, "10.0.0.2", false);
-        let single_active = evpn_ead_per_es_route(esi, "10.0.0.2", true);
-
-        for routes in [
-            vec![all_active.clone(), single_active.clone()],
-            vec![single_active.clone(), all_active.clone()],
-        ] {
-            let modes = fold_ead_per_es_modes_for_esi_type5_import(&routes);
-            assert_eq!(
-                modes.get(&(nh, esi)),
-                Some(&rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::Conflicting),
-                "conflicting signal must stay explicit for Type 5 import"
-            );
-        }
-
-        // Unanimous single-active still resolves to single-active.
-        let unanimous = vec![single_active.clone(), single_active];
-        assert_eq!(
-            fold_ead_per_es_modes_for_esi_type5_import(&unanimous).get(&(nh, esi)),
-            Some(&rustbgpd_evpn::ip_vrf::EsiOverlayRedundancyMode::SingleActive),
-            "unanimous single-active must remain single-active"
-        );
     }
 
     #[tokio::test]
@@ -4156,85 +3991,6 @@ mod tests {
             let entry = tables.remote_macs.get(vni(id), mac(1)).unwrap();
             assert_eq!(entry.remote_vtep_ip, ipa(peer));
             assert_eq!(entry.single_active_backup_vtep_ip, None);
-        }
-    }
-
-    #[test]
-    fn ead_evi_scope_gates_esi_overlay_type5_resolution() {
-        let instances = local_instance_table_many(&[(100, None), (200, None)]);
-        let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
-        ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
-        let esi = EthernetSegmentIdentifier::new([7; 10]);
-        let valid = evpn_ead_per_evi_route(esi, 0, "10.0.0.3");
-        let foreign = evpn_ead_per_evi_route_with_label(esi, 0, 200, "10.0.0.3");
-        let mut wrong_rt = valid.clone();
-        wrong_rt.attributes = foreign.attributes.clone();
-        let mut missing_rt = valid.clone();
-        missing_rt.attributes = AttrSet::new(vec![]);
-        for (name, ead, tag, accepted) in [
-            (
-                "NVGRE only",
-                with_encapsulations(valid.clone(), &[9], false),
-                0,
-                false,
-            ),
-            (
-                "MPLS only",
-                with_encapsulations(valid.clone(), &[10], true),
-                0,
-                false,
-            ),
-            (
-                "VXLAN shared",
-                with_encapsulations(valid.clone(), &[9, 8], true),
-                0,
-                true,
-            ),
-            ("same EVI", valid, 0, true),
-            ("other configured EVI", foreign, 0, false),
-            ("wrong RT", wrong_rt, 0, false),
-            ("missing RT", missing_rt, 0, false),
-            (
-                "unsupported tag",
-                evpn_ead_per_evi_route(esi, 42, "10.0.0.3"),
-                42,
-                false,
-            ),
-        ] {
-            for single_active in [false, true] {
-                let routes = vec![
-                    ead.clone(),
-                    evpn_ead_per_es_route(esi, "10.0.0.3", single_active),
-                    type5_with_esi_and_router_mac(
-                        "10.58.0.0/24",
-                        "10.0.0.9",
-                        5000,
-                        esi,
-                        tag,
-                        [2; 6],
-                    ),
-                ];
-                let tables = project_intent_tables(
-                    &routes,
-                    &instances,
-                    &ip_vrfs,
-                    &BTreeSet::new(),
-                    &no_bias(),
-                );
-                assert_eq!(
-                    tables
-                        .remote_ip_prefixes
-                        .for_vrf(IpVrfId::new(5000).unwrap())
-                        .count(),
-                    usize::from(accepted),
-                    "{name}"
-                );
-                assert_eq!(
-                    tables.remote_ip_prefixes.drops().is_empty(),
-                    accepted,
-                    "{name}"
-                );
-            }
         }
     }
 
@@ -4881,14 +4637,13 @@ mod tests {
     }
 
     // RFC 9136 §3.1: a sender SHOULD zero the label of an overlay-index
-    // Type 5, and the receiver MUST resolve it recursively. Both overlay
-    // shapes arrive with label 0 here and resolve under the IP-VRF's L3VNI.
+    // Type 5, and the receiver MUST resolve it recursively. The IP-VRF then
+    // supplies the L3VNI.
     #[tokio::test]
     async fn build_intent_tables_resolves_label_zero_overlay_index_type5() {
         let instances = local_instance_table(100, Some("br100"));
         let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
         ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
-        let esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 60]);
         let zero_label = |mut route: EvpnRibRoute| {
             let EvpnRoute::IpPrefix(ip_prefix) = &mut route.route else {
                 panic!("helper must build Type 5");
@@ -4913,16 +4668,6 @@ mod tests {
                         "10.0.0.9",
                         5000,
                     )),
-                    evpn_ead_per_es_route(esi, "10.0.0.3", true),
-                    evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.3"),
-                    zero_label(type5_with_esi_and_router_mac(
-                        "10.60.0.0/24",
-                        "10.0.0.9",
-                        5000,
-                        esi,
-                        0,
-                        [0x02, 0x60, 0, 0, 0, 1],
-                    )),
                 ];
                 let _ = reply.send(routes);
             }
@@ -4945,149 +4690,65 @@ mod tests {
             .collect();
         assert_eq!(
             entries,
-            vec![
-                ("10.1.0.0/24".to_string(), ipa("10.0.0.2"), 5000),
-                ("10.60.0.0/24".to_string(), ipa("10.0.0.3"), 5000),
-            ]
+            vec![("10.1.0.0/24".to_string(), ipa("10.0.0.2"), 5000)]
         );
     }
 
-    #[tokio::test]
-    async fn build_intent_tables_resolves_single_active_esi_overlay_type5_through_ead() {
+    /// The EAD routes of the segment make no difference: a Type 5 route with
+    /// an ESI overlay index is never installed. Another route for the prefix
+    /// is, whether it ranks before or after.
+    #[test]
+    fn esi_overlay_index_type5_is_refused_and_does_not_hold_the_prefix() {
+        const PREFIX: &str = "10.58.0.0/24";
         let instances = local_instance_table(100, Some("br100"));
         let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
         ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
         let esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 58]);
-        let overlay_mac = [0x02, 0x58, 0, 0, 0, 1];
-        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
-        let _responder = tokio::spawn(async move {
-            if let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await {
-                let routes = vec![
-                    evpn_ead_per_es_route(esi, "10.0.0.2", true),
-                    evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.2"),
-                    type5_with_esi_and_router_mac(
-                        "10.58.0.0/24",
-                        "10.0.0.9",
-                        5000,
-                        esi,
-                        0,
-                        overlay_mac,
-                    ),
+        let ordinary = |vtep| {
+            type5_with_esi_and_router_mac(
+                PREFIX,
+                vtep,
+                5000,
+                EthernetSegmentIdentifier::ZERO,
+                0,
+                [2; 6],
+            )
+        };
+        let gateway = |vtep| evpn_ip_prefix_route(PREFIX, "192.0.2.10", vtep, 5000);
+        for (other, next_hop) in [
+            (None, None),
+            (Some(ordinary("10.0.0.3")), Some(ipa("10.0.0.3"))),
+            (Some(ordinary("10.0.0.9")), Some(ipa("10.0.0.9"))),
+            (Some(gateway("10.0.0.3")), Some(ipa("10.0.0.4"))),
+            (Some(gateway("10.0.0.9")), Some(ipa("10.0.0.4"))),
+        ] {
+            for single_active in [true, false] {
+                let mut routes = vec![
+                    evpn_macip_route_with_host_ip(100, 0xaa, Some("192.0.2.10"), "10.0.0.4", None),
+                    evpn_ead_per_es_route(esi, "10.0.0.5", single_active),
+                    evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.5"),
+                    type5_with_esi_and_router_mac(PREFIX, "10.0.0.5", 5000, esi, 0, [2; 6]),
                 ];
-                let _ = reply.send(routes);
+                routes.extend(other.clone());
+                let tables = project_intent_tables(
+                    &routes,
+                    &instances,
+                    &ip_vrfs,
+                    &BTreeSet::new(),
+                    &no_bias(),
+                );
+                let installed: Vec<_> = tables
+                    .remote_ip_prefixes
+                    .iter()
+                    .map(|(_, entry)| entry.next_hop)
+                    .collect();
+                assert_eq!(installed, Vec::from_iter(next_hop));
+                assert_eq!(
+                    tables.remote_ip_prefixes.drop_counts_by_vrf_reason(),
+                    BTreeMap::from([(("blue".to_string(), "unsupported_esi_overlay_index"), 1)])
+                );
             }
-        });
-
-        let tables =
-            build_intent_tables(&rib_tx, &instances, &ip_vrfs, &BTreeSet::new(), &no_bias())
-                .await
-                .unwrap();
-        assert_eq!(tables.remote_ip_prefixes.drops().len(), 0);
-        let entries: Vec<_> = tables
-            .remote_ip_prefixes
-            .for_vrf(IpVrfId::new(5000).unwrap())
-            .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.next_hop, ipa("10.0.0.2"));
-        assert_eq!(entries[0].1.router_mac, MacAddress::new(overlay_mac));
-    }
-
-    #[tokio::test]
-    async fn build_intent_tables_imports_all_active_esi_overlay_type5_target_set() {
-        let instances = local_instance_table(100, Some("br100"));
-        let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
-        ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
-        let esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 59]);
-        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
-        let _responder = tokio::spawn(async move {
-            if let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await {
-                let routes = vec![
-                    evpn_ead_per_es_route(esi, "10.0.0.2", false),
-                    evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.2"),
-                    type5_with_esi_and_router_mac(
-                        "10.59.0.0/24",
-                        "10.0.0.9",
-                        5000,
-                        esi,
-                        0,
-                        [0x02, 0x59, 0, 0, 0, 1],
-                    ),
-                ];
-                let _ = reply.send(routes);
-            }
-        });
-
-        let tables =
-            build_intent_tables(&rib_tx, &instances, &ip_vrfs, &BTreeSet::new(), &no_bias())
-                .await
-                .unwrap();
-        assert_eq!(tables.remote_ip_prefixes.drops().len(), 0);
-        let entries: Vec<_> = tables
-            .remote_ip_prefixes
-            .for_vrf(IpVrfId::new(5000).unwrap())
-            .collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.next_hop, ipa("10.0.0.2"));
-        assert_eq!(
-            entries[0].1.router_mac,
-            MacAddress::new([0x02, 0x59, 0, 0, 0, 1])
-        );
-        let expected_next_hops = [ipa("10.0.0.2")];
-        assert!(matches!(
-            &entries[0].1.targets,
-            rustbgpd_evpn::ip_vrf::RemoteIpPrefixTargets::AllActive(targets)
-                if targets.next_hops() == expected_next_hops
-        ));
-    }
-
-    #[tokio::test]
-    async fn build_intent_tables_drops_conflicting_esi_overlay_type5_fail_closed() {
-        // Conflicting duplicate EAD-per-ES signals for the SAME (next-hop, ESI):
-        // one single-active, one all-active. The strict Type 5 import fold must
-        // collapse this to non-single-active and drop the Type 5 fail-closed.
-        // (The L2 OR-fold would instead treat the pair as single-active — this
-        // test guards that the import path does NOT inherit that, e.g. under
-        // future Add-Path duplicates.)
-        let instances = local_instance_table(100, Some("br100"));
-        let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
-        ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
-        let esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 59]);
-        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
-        let _responder = tokio::spawn(async move {
-            if let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await {
-                let routes = vec![
-                    evpn_ead_per_es_route(esi, "10.0.0.2", true),
-                    evpn_ead_per_es_route(esi, "10.0.0.2", false),
-                    evpn_ead_per_evi_route_with_label(esi, 0, 100, "10.0.0.2"),
-                    type5_with_esi_and_router_mac(
-                        "10.59.0.0/24",
-                        "10.0.0.9",
-                        5000,
-                        esi,
-                        0,
-                        [0x02, 0x59, 0, 0, 0, 1],
-                    ),
-                ];
-                let _ = reply.send(routes);
-            }
-        });
-
-        let tables =
-            build_intent_tables(&rib_tx, &instances, &ip_vrfs, &BTreeSet::new(), &no_bias())
-                .await
-                .unwrap();
-        assert!(
-            tables.remote_ip_prefixes.is_empty(),
-            "conflicting redundancy signals must not import a Type 5 overlay route"
-        );
-        assert!(matches!(
-            tables.remote_ip_prefixes.drops()[0],
-            rustbgpd_evpn::ip_vrf::projection::DropReason::UnsupportedAllActiveEsiOverlayIndex {
-                ref vrf,
-                candidates: 1,
-                ..
-            } if vrf == "blue"
-        ));
+        }
     }
 
     #[test]
@@ -6581,7 +6242,7 @@ mod tests {
             BTreeMap::from([
                 (("blue".to_string(), "non_zero_ethernet_tag"), 1),
                 (("blue".to_string(), "unresolved_overlay_index_gateway"), 1),
-                (("blue".to_string(), "unresolved_esi_overlay_index"), 1),
+                (("blue".to_string(), "unsupported_esi_overlay_index"), 1),
             ])
         );
         assert_eq!(

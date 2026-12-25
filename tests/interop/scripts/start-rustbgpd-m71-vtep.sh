@@ -1,17 +1,15 @@
 #!/bin/sh
 # M71 VTEP (rustbgpd) kernel topology setup — the L3 receive datapath
-# for an imported ESI overlay-index Type 5.
+# for Type 5 routes.
 #
-# Mirrors the M39 / M68 receive-side L3 shape so an imported Type 5
+# Mirrors the M39 / M68 receive-side L3 shape, so an ordinary Type 5
 # installs a kernel route in the IP-VRF's table:
 #   1. IP-VRF master with table_id == L3VNI.
 #   2. L3VXLAN device (vni == L3VNI) carrying the operator-configured
 #      Router MAC, enslaved directly to the VRF (interface-less
 #      symmetric IRB, ADR-0058 §3).
-#   3. Linked L2VNI bridge + VXLAN (vni == L2VNI), enslaved to the VRF,
-#      so the EAD-per-EVI rows that scope by this L2VNI resolve the
-#      overlay-index recursion. nolearning on both VXLANs (EVPN owns
-#      the FDB).
+#   3. Linked L2VNI bridge + VXLAN (vni == L2VNI), enslaved to the VRF.
+#      nolearning on both VXLANs (EVPN owns the FDB).
 #
 # No tenant address / dummy is needed: this is the RECEIVE side. The
 # imported prefix comes off the wire from the GoBGP PE, not from a
@@ -58,9 +56,7 @@ ip link set dev "${L3VXLAN}" address "${ROUTER_MAC}"
 ip link set dev "${L3VXLAN}" master "${VRF}"
 ip link set dev "${L3VXLAN}" up
 
-# 3. Linked L2VNI bridge + VXLAN, enslaved to the VRF. Its presence
-#    lets the receive path scope EAD-per-EVI rows (label == vni 10) and
-#    tie the matched IP-VRF to this L2VNI for protected recursion.
+# 3. Linked L2VNI bridge + VXLAN, enslaved to the VRF.
 ip link add name "${BRIDGE}" type bridge 2>/dev/null || true
 ip link set dev "${BRIDGE}" master "${VRF}"
 ip link set dev "${BRIDGE}" addrgenmode none

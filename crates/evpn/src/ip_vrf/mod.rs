@@ -21,12 +21,9 @@ pub use origination::{
     select_overlay_gateway,
 };
 pub use projection::{
-    EsiOverlayAllActiveTargetSet, EsiOverlayEadCandidate, EsiOverlayEadIndex,
-    EsiOverlayRedundancyMode, EsiOverlayResolvedTargets, ProjectedEsiOverlayEadPerEvi,
-    ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute, RemoteIpPrefixEntry, RemoteIpPrefixKind,
-    RemoteIpPrefixTable, RemoteIpPrefixTargets, project_ip_prefix_routes,
-    project_ip_prefix_routes_with_overlay_and_esi_index,
-    project_ip_prefix_routes_with_overlay_index,
+    EsiOverlayAllActiveTargetSet, ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute,
+    RemoteIpPrefixEntry, RemoteIpPrefixKind, RemoteIpPrefixTable, RemoteIpPrefixTargets,
+    project_ip_prefix_routes, project_ip_prefix_routes_with_overlay_index,
 };
 pub use readiness::{
     IpVrfKernelSnapshot, IpVrfNotReady, IpVrfStatus, L3VxlanObservation, VrfObservation, probe,

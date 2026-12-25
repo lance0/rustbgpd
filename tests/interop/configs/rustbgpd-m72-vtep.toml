@@ -1,10 +1,9 @@
-# M72 VTEP (rustbgpd) — receive-side RFC 9136 §4.3 ESI overlay-index
-# Type 5 all-active recursion.
+# M72 VTEP (rustbgpd) — receive side for an RFC 9136 §4.3 ESI
+# overlay-index Type 5 route of an all-active segment.
 #
 # rustbgpd is the device under test. pe1 injects the Type 5, and pe1 +
 # pe2 inject all-active EAD-per-ES / EAD-per-EVI rows for the same ESI.
-# The valid all-active target set imports into vrf1 as route-level ECMP
-# over l3vxlan100 and uses an L3VXLAN Router-MAC FDB-NHG row.
+# rustbgpd keeps the Type 5 in the BGP table and does not install it.
 
 [global]
 asn = 65000
@@ -34,8 +33,7 @@ description = "gobgp-m72-pe2"
 hold_time = 180
 families = ["l2vpn_evpn"]
 
-# Linked L2VNI. EAD-per-EVI rows use label 10, so this instance scopes
-# ESI overlay-index protected recursion into vrf1.
+# Linked L2VNI of the Ethernet Segment.
 [[evpn_instances]]
 vni = 10
 rd = "65000:10"

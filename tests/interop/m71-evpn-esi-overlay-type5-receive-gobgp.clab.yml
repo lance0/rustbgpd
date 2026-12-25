@@ -1,33 +1,21 @@
-# Containerlab topology: rustbgpd VTEP ← GoBGP PE, receive-side
-# RFC 9136 §4.3 ESI overlay-index Type 5 SINGLE-ACTIVE recursion
-# proof (M71 — PR #541).
+# Containerlab topology: rustbgpd VTEP ← GoBGP PE (M71). rustbgpd does
+# not install RFC 9136 §4.3 ESI overlay-index Type 5 routes.
 #
 # rustbgpd is the device under test (receive side / VTEP) with a full
 # L3 VRF datapath (vrf1 + L3VNI 100 + linked L2VNI 10). GoBGP is the
 # route source: it injects an ESI overlay-index Type 5 (non-zero ESI,
-# Router-MAC extcomm, Gateway Address 0.0.0.0) plus the Type 1
-# EAD-per-ES / EAD-per-EVI rows that resolve it.
+# Router-MAC extcomm, Gateway Address 0.0.0.0), the Type 1 EAD-per-ES /
+# EAD-per-EVI rows of the segment, and ordinary Type 5 routes.
 #
-# GoBGP — not FRR — because the proof needs byte-exact control over the
-# Type 1 EAD route shape (the EAD-per-ES Single-Active vs All-Active
-# ESI Label flag) injected and withdrawn independently of the Type 5,
-# and FRR's EVPN multi-homing is all-active only (it cannot originate a
-# single-active EAD-per-ES). GoBGP's `global rib add/del -a evpn a-d`
-# emits exactly the RFC 7432 §7.5 / RFC 9136 §4.3 wire shape this
-# receive path resolves.
+# GoBGP — not FRR — because the ESI in the Type 5 and the EAD-per-ES
+# Single-Active flag need exact control: FRR's EVPN multi-homing is
+# all-active only, and FRR does not originate a Type 5 with an ESI.
 #
-# Phased control-plane + RIB/kernel proof (no CE/HR/ping):
-#   1. Fail-closed before any EAD: the ESI overlay Type 5 is held
-#      unresolved (`evpn_ip_vrf_remote_prefix_drops{reason=
-#      "unresolved_esi_overlay_index"}` >= 1, no kernel route).
-#   2. Single-active resolves: EAD-per-ES (single-active) + EAD-per-EVI
-#      let rustbgpd import the prefix into vrf1 (kernel route via the PE
-#      VTEP, drop gauge back to 0).
-#   3. Single-PE all-active fail-closed: advertising the same EAD-per-ES
-#      without the Single-Active flag withdraws the import; the L3 writer
-#      refuses the one-candidate target set
-#      (`...{reason="unsupported_all_active_target_set"}` >= 1).
-#   4. Withdraw: deleting the Type 5 leaves the VRF clean.
+# Without EAD routes, with a single-active and with an all-active
+# segment, the route stays in the BGP table, has no kernel rows, and
+# counts in `evpn_ip_vrf_remote_prefix_drops{reason=
+# "unsupported_esi_overlay_index"}`. An ordinary Type 5 for the same
+# prefix is installed.
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
