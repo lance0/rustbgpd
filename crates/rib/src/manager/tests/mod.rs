@@ -2061,6 +2061,7 @@ mod bestpath_model;
 mod bgpls;
 mod bmp;
 mod bounded_selection;
+mod client_row_work;
 mod conditional_advertisement;
 mod conditional_advertisement_export;
 mod cursor_presize;

@@ -69,11 +69,14 @@ fn connect_session_mode(
             deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
         let entry = &mut chain.policies[0].policy.entries[0];
         entry.prefix = None;
-        entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![u32::MAX],
-            peer_groups: vec![],
-        });
+        entry.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![u32::MAX],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         rustbgpd_policy::PolicyChain::from_named(chain.policies)
     });
     manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
@@ -586,11 +589,14 @@ fn dirty_recovery_preserves_target_ordinary_choice_when_global_rtbh_is_denied() 
             if mode == 1 {
                 let mut private = entry.clone();
                 private.match_community.clear();
-                private.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-                    addresses: vec![],
-                    remote_asns: vec![u32::MAX],
-                    peer_groups: vec![],
-                });
+                private.match_neighbor_set = Some(
+                    rustbgpd_policy::NeighborSetMatch {
+                        addresses: vec![],
+                        remote_asns: vec![u32::MAX],
+                        peer_groups: vec![],
+                    }
+                    .into(),
+                );
                 policy.policies[0].policy.entries.push(private);
             }
             let mut rx = target_with_policy(
@@ -781,11 +787,14 @@ fn final_encoder_refusal_keeps_frozen_ordinary_capacity_and_recovery_owned() {
     let mut policy = deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
     let entry = &mut policy.policies[0].policy.entries[0];
     entry.prefix = None;
-    entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![u32::MAX],
-        peer_groups: vec![],
-    });
+    entry.match_neighbor_set = Some(
+        rustbgpd_policy::NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![u32::MAX],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     let mut rx = target_with_policy(
         &mut manager,
         rustbgpd_policy::PolicyChain::from_named(policy.policies),
@@ -887,11 +896,14 @@ pub(super) fn private_policy(strip_blackhole: Option<u32>) -> rustbgpd_policy::P
     let mut policy = deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0))]);
     let mut private = policy.policies[0].policy.entries[0].clone();
     private.prefix = None;
-    private.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![u32::MAX],
-        peer_groups: vec![],
-    });
+    private.match_neighbor_set = Some(
+        rustbgpd_policy::NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![u32::MAX],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     policy.policies[0].policy.entries = vec![private];
     if let Some(blackhole) = strip_blackhole {
         let mut permit = policy.policies[0].policy.entries[0].clone();

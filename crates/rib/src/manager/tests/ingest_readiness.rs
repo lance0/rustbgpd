@@ -168,27 +168,23 @@ fn run_rtc_update(routes: u16, entries: u16, evpn: u8, evpn_sendable: bool) -> R
 }
 
 /// One RT-Constrain UPDATE from a VPN group member walks the group's staged
-/// VPN routes and compares each against the whole new membership. The turn
-/// answers a probe queued before it and one at every staged route and every
-/// membership entry compared, so the work between two answers is one
-/// comparison whatever the table and membership sizes; the announcement it
-/// produces is unchanged.
+/// VPN routes and looks each up in the new membership. The turn answers a
+/// probe queued before it, one at every staged route, and one at every
+/// membership lookup, so a lookup no longer depends on membership size; the
+/// announcement it produces is unchanged.
 #[test]
-fn rtc_update_answers_readiness_at_every_route_and_membership_entry() {
+fn rtc_update_answers_readiness_at_every_route_and_lookup() {
     let small = run_rtc_update(64, 8, 0, false);
     let large = run_rtc_update(4096, 100, 0, false);
-    for (case, routes, entries) in [(&small, 64, 8), (&large, 4096, 100)] {
+    for (case, routes, _entries) in [(&small, 64, 8), (&large, 4096, 100)] {
         assert_eq!(case.vpn_announced, routes, "every matching route is sent");
         let (walked, compared) = (
             answered(&case.answered, "rtc_membership_delta"),
             answered(&case.answered, "rtc_membership_match"),
         );
         assert!(
-            answered(&case.answered, PRE_QUEUED) == 1
-                && walked >= routes
-                && compared >= routes * (entries + 1),
-            "{routes} routes x {entries} entries answered {walked} route and {compared} \
-             comparison checkpoints: {:?}",
+            answered(&case.answered, PRE_QUEUED) == 1 && walked >= routes && compared >= 2 * routes,
+            "{routes} routes answered {walked} route and {compared} lookup checkpoints: {:?}",
             case.answered
         );
     }

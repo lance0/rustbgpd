@@ -1593,3 +1593,71 @@ fn a_blackhole_from_a_policy_change_before_the_hold_leaves_without_a_record() {
         }
     }
 }
+
+mod repeated_pass;
+
+/// A client that connects while one family waits is not sent the routes of
+/// that family that its group already has. If the daemon then loses count of
+/// the client's routes, the start of the other family's wait must not count
+/// the group's routes instead.
+#[test]
+fn a_client_without_the_waiting_familys_routes_is_not_counted_as_its_group() {
+    let (_tx, rx) = mpsc::channel(64);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+        .with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_mins(2),
+            waiters: [(SOURCE, V4), (V6_WAITER, V6)]
+                .map(|(peer, family)| SelectionDeferralWaiterConfig {
+                    peer: peer_v4(peer).into(),
+                    families: vec![family],
+                })
+                .into(),
+        });
+    m.handle_update(registering_peer_up(peer_v4(OTHER), 1));
+    let (up, _first) = client_up(CLIENTS[1], &[V4, V6]);
+    m.handle_update(up);
+    let mut v4 = v4_rows(20);
+    for row in &mut v4 {
+        set_peer(row, peer_v4(OTHER));
+    }
+    m.handle_update(update(OTHER, v4.clone()));
+    m.handle_update(update(OTHER, early_v6()));
+    drain_route_chunks(&mut m);
+    m.pending_group_admitted.set_test_daemon_limit(0);
+
+    let hold = |m: &mut RibManager, waiter, family| {
+        for update in receive_only_waiter(peer_v4(waiter), 1, &[family]) {
+            m.handle_update(update);
+        }
+        assert!(m.selection_deferred(family));
+    };
+    hold(&mut m, V6_WAITER, V6);
+    let (up, mut client) = client_up(CLIENTS[0], &[V4, V6]);
+    m.handle_update(up);
+    let peer = peer_v4(CLIENTS[0]);
+    let counts = |m: &RibManager| {
+        let record = m.live_sessions[&peer].last().unwrap();
+        record
+            .selection_initial_admitted_valid
+            .then_some(record.selection_initial_admitted)
+    };
+    assert_eq!(counts(&m), Some([20, 0, 0, 0, 20, 0, 20, 0]));
+    // Without a record the RIB cannot count a changed route.
+    let mut changed = v4[0].clone();
+    changed.attributes = AttrSet::new(
+        (changed.attributes.iter().cloned())
+            .chain([PathAttribute::Communities(vec![7])])
+            .collect(),
+    );
+    m.handle_update(update(OTHER, vec![changed]));
+    drain_route_chunks(&mut m);
+    assert_eq!(counts(&m), None);
+
+    hold(&mut m, SOURCE, V4);
+    let mut rows = BTreeSet::new();
+    while let Ok(update) = client.try_recv() {
+        rows.extend(update.announce.iter().map(|route| route.prefix));
+    }
+    assert_eq!(rows.len(), 20, "only IPv4 routes were sent");
+    assert_eq!(counts(&m), None, "the group's routes were counted");
+}

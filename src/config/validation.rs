@@ -4,6 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use rustbgpd_api::authz::{LOCAL_OPERATOR_PRINCIPAL, uds_mode_is_owner_only};
+use rustbgpd_policy::sets::NeighborSet;
 use rustbgpd_rpki::RTR_EXPIRE_MAX_SECS;
 use rustbgpd_transport::TCP_AO_MAX_INSPECT_KEYS;
 
@@ -1037,8 +1038,11 @@ impl Config {
         // Eagerly validate all policies at load time. HashMap order is
         // randomized per process; sort namespace keys so the first reported
         // diagnostic is deterministic.
+        // Held so that the passes below share them instead of building them again.
+        let mut neighbor_sets = Vec::new();
         for (name, set) in sorted_by_name(&self.policy.neighbor_sets) {
-            parse_neighbor_set(name, set, &self.peer_groups)?;
+            let set = parse_neighbor_set(name, set, &self.peer_groups)?;
+            neighbor_sets.push(NeighborSet::shared(set));
         }
 
         // Chain validation shares chunked stores so each AS-path regex

@@ -9,6 +9,7 @@ use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
 use std::task::{Context, Waker};
 
 mod conditions;
+mod forced_resend;
 mod loss;
 mod prepared_reload;
 mod reload_release;

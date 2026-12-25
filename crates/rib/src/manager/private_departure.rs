@@ -5,9 +5,7 @@ mod readiness;
 mod tests;
 
 use readiness::PageReadiness;
-use std::collections::{
-    BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, btree_map, hash_map, hash_set,
-};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, btree_map, hash_map, hash_set};
 
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::{Prefix, VpnRouteKey};
@@ -38,18 +36,12 @@ enum Table {
 
 struct DepartingGroup {
     blocked: Option<hash_map::IntoIter<Prefix, Route>>,
-    withdrawn: BTreeSet<super::ExemptKey>,
     table: OptionalGroupRetirement,
 }
 
 impl DepartingGroup {
     fn retire(&mut self, budget: &mut usize, checkpoint: &mut impl RetirementCheckpoint) -> bool {
-        while *budget > 0 && self.withdrawn.pop_last().is_some() {
-            *budget -= 1;
-            checkpoint.checkpoint(RetirementProgress::Progress);
-        }
-        self.withdrawn.is_empty()
-            && retire_owned_iter(&mut self.blocked, budget, checkpoint)
+        retire_owned_iter(&mut self.blocked, budget, checkpoint)
             && self.table.retire_page_with(budget, &mut || {
                 checkpoint.checkpoint(RetirementProgress::Progress);
             })
@@ -94,14 +86,9 @@ impl PrivateTables {
         self.0.push_back(Table::Rejections(peer, keys.into_iter()));
     }
 
-    pub(super) fn add_group(
-        &mut self,
-        mut group: GroupRibOut,
-        withdrawn: BTreeSet<super::ExemptKey>,
-    ) {
+    pub(super) fn add_group(&mut self, mut group: GroupRibOut) {
         self.0.push_back(Table::Group(Box::new(DepartingGroup {
             blocked: group.take_ordinary_otc(),
-            withdrawn,
             table: OptionalGroupRetirement::with_refusal(group, None),
         })));
     }
@@ -256,8 +243,7 @@ impl Table {
             Self::Pending(rows) => rows.as_ref().map_or(0, ExactSizeIterator::len),
             Self::Rejections(_, rows) => rows.len(),
             Self::Group(group) => {
-                group.withdrawn.len()
-                    + group.blocked.as_ref().map_or(0, ExactSizeIterator::len)
+                group.blocked.as_ref().map_or(0, ExactSizeIterator::len)
                     + group.table.visible_entries()
             }
             Self::Regroup(maps) => {

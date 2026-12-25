@@ -204,6 +204,16 @@ pub(in crate::manager) fn may_suppress(communities: &[u32], large: &[LargeCommun
     communities.iter().any(|&c| c >> 16 == 0) || large.iter().any(|lc| lc.local_data1 == 0)
 }
 
+/// Which members held a key that leaves their group's table.
+#[derive(Clone, Copy)]
+pub(in crate::manager) struct WithdrawnSlot {
+    /// The one member without it, the source of the route. `None` if that
+    /// member had another path instead.
+    pub(super) without: Option<PeerId>,
+    /// A member with control communities must search for its own answer.
+    pub(super) rs_search: bool,
+}
+
 /// Content equality of two exception-lane payloads, including the SOURCE
 /// control communities that drive rs-control verdicts.
 pub(in crate::manager) fn runner_up_equal(old: &RunnerUp, new: &RunnerUp) -> bool {
@@ -234,30 +244,6 @@ pub(in crate::manager) fn rs_fallback_equal(
                     .all(|(a, b)| runner_up_equal(a, b))
         }
         _ => false,
-    }
-}
-
-impl GroupDelta {
-    /// Whether the row a withdrawal delta removes was exempt from the
-    /// selection hold: a local host route or a local BLACKHOLE route.
-    pub(in crate::manager) fn withdrawn_exempt(&self) -> bool {
-        if let Some(prior) = &self.prior {
-            return prior
-                .local_source
-                .is_some_and(|source| source.deferral_exempt);
-        }
-        self.old_source == Some(PeerId::LOCAL)
-            && (match self.prefix {
-                Prefix::V4(prefix) => prefix.len == 32,
-                Prefix::V6(prefix) => prefix.len == 128,
-            } || self.prior_source_attrs.as_ref().is_some_and(|attrs| {
-                attrs
-                    .iter()
-                    .find_map(PathAttribute::communities)
-                    .is_some_and(|communities| {
-                        communities.contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE)
-                    })
-            }))
     }
 }
 
@@ -2124,6 +2110,8 @@ impl VpnGroupDelta {
     }
 }
 
+type ProbedSession = Arc<dyn crate::update::ExactExportSnapshot>;
+
 /// Result of one shared VPN staging pass over a group: deltas (already
 /// committed to the group table) plus the accumulated export-policy
 /// verdicts for per-member counter replay. Clean members with the complete
@@ -2134,6 +2122,9 @@ pub(in crate::manager) struct VpnGroupStageOutput {
     pub(in crate::manager) evals: GroupEvalAccumulator,
     pub(in crate::manager) shared_announce: std::sync::OnceLock<std::sync::Arc<Vec<VpnRibRoute>>>,
     pub(in crate::manager) shared_encode: std::sync::Arc<crate::update::SharedGroupEncode>,
+    /// The sessions whose exact probes accepted all of `shared_announce`,
+    /// one per wire encoding, each with the longest message among them.
+    pub(in crate::manager) shared_probes: std::cell::RefCell<Vec<(ProbedSession, usize)>>,
     #[cfg(test)]
     pub(in crate::manager) tracked: bool,
 }
@@ -2147,6 +2138,79 @@ impl Drop for VpnGroupStageOutput {
     }
 }
 
+/// The stage a group member's VPN batch was emitted from, for a commit that
+/// has to know what the member held before it.
+#[derive(Clone, Copy)]
+pub(in crate::manager) struct VpnMemberStage<'a> {
+    pub(in crate::manager) stage: &'a VpnGroupStageOutput,
+    pub(in crate::manager) filter: Option<&'a RtcMembership>,
+}
+
+impl VpnMemberStage<'_> {
+    /// Whether `announce` is the pass's complete shared payload.
+    pub(in crate::manager) fn announces_all(self, announce: &Arc<Vec<VpnRibRoute>>) -> bool {
+        self.stage
+            .shared_announce
+            .get()
+            .is_some_and(|shared| Arc::ptr_eq(shared, announce))
+    }
+
+    /// The result for the shared payload's longest message under `target`,
+    /// if a session that encodes as it does accepted the whole payload and
+    /// `target` accepts that length. It then accepts every other route too.
+    pub(in crate::manager) fn reuse_probe(
+        self,
+        target: &dyn crate::update::ExactExportSnapshot,
+    ) -> Option<crate::update::ExactExportResult> {
+        self.stage
+            .shared_probes
+            .borrow()
+            .iter()
+            .find_map(|(source, longest)| {
+                target.reuse_successful_probes(source.as_ref(), &[*longest])
+            })
+            .and_then(|results| match results.as_slice() {
+                [Ok(result)] => Some(*result),
+                _ => None,
+            })
+    }
+
+    /// Keep the probes of `session`, which accepted the whole payload. A
+    /// session past `limit` encodings is not kept; its equals probe alone.
+    pub(in crate::manager) fn keep_probe(
+        self,
+        session: &ProbedSession,
+        longest: usize,
+        limit: usize,
+    ) {
+        let mut probes = self.stage.shared_probes.borrow_mut();
+        if probes.len() < limit {
+            probes.push((Arc::clone(session), longest));
+        }
+    }
+
+    /// The keys of this pass whose previous route `member` was eligible for.
+    pub(in crate::manager) fn prior_keys(
+        self,
+        member: PeerId,
+        mut checkpoint: impl FnMut(),
+    ) -> impl Iterator<Item = VpnRibRouteKey> {
+        self.stage.deltas.iter().filter_map(move |delta| {
+            checkpoint();
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("vpn_group_prior_keys", 1);
+            delta
+                .old
+                .as_ref()
+                .is_some_and(|old| old.peer != member && rt_passes(self.filter, delta.old_rt_ecs()))
+                .then_some(VpnRibRouteKey {
+                    nlri_key: delta.key,
+                    path_id: 0,
+                })
+        })
+    }
+}
+
 impl VpnGroupStageOutput {
     pub(in crate::manager) fn with_capacity(capacity: usize) -> Self {
         #[cfg(test)]
@@ -2156,6 +2220,7 @@ impl VpnGroupStageOutput {
             evals: GroupEvalAccumulator::default(),
             shared_announce: std::sync::OnceLock::new(),
             shared_encode: std::sync::Arc::default(),
+            shared_probes: std::cell::RefCell::default(),
             #[cfg(test)]
             tracked: true,
         }

@@ -792,7 +792,7 @@ pub(super) fn statement(
         action: PolicyAction::Deny,
         match_community: Vec::new(),
         match_as_path: None,
-        match_neighbor_set: neighbor,
+        match_neighbor_set: neighbor.map(Into::into),
         match_route_type: None,
         match_evpn_route_type: None,
         match_rpki_validation: None,

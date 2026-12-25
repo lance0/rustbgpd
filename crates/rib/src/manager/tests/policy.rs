@@ -1596,11 +1596,14 @@ fn export_memo_test_chain() -> (
     let chain = PolicyChain::new(vec![Policy {
         entries: vec![
             PolicyStatement {
-                match_neighbor_set: Some(NeighborSetMatch {
-                    addresses: vec![],
-                    remote_asns: vec![65001],
-                    peer_groups: vec![],
-                }),
+                match_neighbor_set: Some(
+                    NeighborSetMatch {
+                        addresses: vec![],
+                        remote_asns: vec![65001],
+                        peer_groups: vec![],
+                    }
+                    .into(),
+                ),
                 modifications: mods_asn65001.clone(),
                 ..statement(PolicyAction::Permit)
             },

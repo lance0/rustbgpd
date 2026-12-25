@@ -937,8 +937,8 @@ fn assert_helper_keeps_its_stale_ordinary_row_under_a_dropped_rtbh(grouped: bool
 
 /// The transport closes the channel before the RIB learns the session
 /// ended. A grouped receiver's withdrawal then fails on the closed writer,
-/// and the group table no longer names the RTBH. Red proof: without the
-/// group's hold ledger the RTBH stays until release.
+/// and the group table no longer names the RTBH. The receiver's own record
+/// does, since a refused send does not change it.
 #[test]
 fn grouped_rtbh_withdrawn_in_the_closed_channel_window_is_resent() {
     let mut manager = manager_with_dormant_waiter();
@@ -1612,13 +1612,12 @@ fn orf_opened_behind_a_full_writer_keeps_the_timer_armed() {
 
 /// The transport closes a grouped receiver's channel before the RIB learns
 /// its session ended, so the group's RTBH withdrawal fails on the closed
-/// writer and only the group's hold ledger names it. A new export policy
-/// then moves the receiver to another group before the session end
-/// arrives, and the new group's table never held the row. Red proof:
-/// without handing the departing group's ledger to the peer, the deleted
-/// RTBH stays until release.
+/// writer and only the receiver's own record still names the RTBH. A new
+/// export policy then moves the receiver to another group before the session
+/// end arrives, and the new group's table never held the row. The record
+/// goes with the receiver, and the RTBH leaves inside the hold.
 #[test]
-fn group_ledger_follows_a_receiver_into_another_group() {
+fn a_refused_withdrawal_follows_a_receiver_into_another_group() {
     let mut manager = manager_with_dormant_waiter();
     let _source = connect(&mut manager, SOURCE, 64, false, false);
     let observer = peer_v4(OBSERVER);
@@ -2120,7 +2119,7 @@ fn pre_hold_flap_into_deferred_registration(grouped: bool, deleted: PreHoldDelet
             assert!(
                 manager
                     .hold_exempt_withdrawn
-                    .get(&super::super::HoldWithdrawOwner::Peer(observer))
+                    .get(&observer)
                     .is_some_and(|ledger| ledger.contains(&(Prefix::V4(rtbh), 0).into())),
                 "the queued withdrawal is in the ledger"
             );
@@ -2888,11 +2887,7 @@ fn grace_ledgers(
 }
 
 fn peer_ledgers(manager: &RibManager) -> usize {
-    manager
-        .hold_exempt_withdrawn
-        .keys()
-        .filter(|owner| matches!(owner, super::super::HoldWithdrawOwner::Peer(_)))
-        .count()
+    manager.hold_exempt_withdrawn.len()
 }
 
 /// Releasing many grace windows at one deadline retires carries and
