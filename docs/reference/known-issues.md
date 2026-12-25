@@ -450,6 +450,19 @@ resolved.
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
 
+- **A stop could withdraw routes from neighbors that keep them through a
+  restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  neighbors with notification graceful restart (RFC 8538), shown as
+  `Notification GR: true` in `rbgp neighbor <addr>`, on a daemon with more than
+  64 neighbors. A stop closes 64 sessions at a time. A neighbor that was still
+  up could be sent withdrawals for the routes of neighbors that had just been
+  closed. It then had no such route during the restart, unless it had another
+  path. The routes came back once rustbgpd was up again and had them from their
+  neighbors, so there is nothing to clean up. In our test, 100 neighbors
+  announced one route each, and in each run 8 to 13 of the 20 other neighbors
+  lost one route. Before a planned restart on these versions, move traffic that
+  must not be interrupted to another router.
+
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is
