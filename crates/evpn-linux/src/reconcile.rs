@@ -4081,7 +4081,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         vrf_id,
                         l3vxlan_ifindex,
                         router_mac,
-                        next_hop,
+                        dst,
                     } => match prepare_l3_fdb_write(
                         &mut self.dataplane,
                         &mut l3_fdb_lookup_cache,
@@ -4096,9 +4096,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             l3_fdb_lookup_cache.record_written(
                                 *l3vxlan_ifindex,
                                 *router_mac,
-                                AdoptedL3VxlanFdbTarget::SingleDst {
-                                    dst: Some(*next_hop),
-                                },
+                                AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(*dst) },
                             );
                             L3NhgApplyOutcome::Applied
                         }),
@@ -6191,14 +6189,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     kind_mismatch,
                 } => {
                     let res = match candidate.expected {
-                        AdoptedL3VxlanFdbTarget::SingleDst {
-                            dst: Some(next_hop),
-                        } => {
+                        AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) } => {
                             let repair_op = DataplaneOp::AddL3VxlanFdb {
                                 vrf_id: candidate.vrf_id,
                                 l3vxlan_ifindex: candidate.ifindex,
                                 router_mac: candidate.router_mac,
-                                next_hop,
+                                dst,
                             };
                             self.dataplane.apply(&repair_op).await
                         }
@@ -7938,7 +7934,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // apply succeeds. Resolution keys are derived exactly as
         // `compute_l3_diff` derives `desired_neighbors` /
         // `desired_fdb`: per desired prefix with a Ready VRF,
-        // `(l3vxlan_ifindex, next_hop)` and `(l3vxlan_ifindex,
+        // `(l3vxlan_ifindex, route next hop)` and `(l3vxlan_ifindex,
         // router_mac)`.
         let mut desired_route_keys: BTreeSet<(u32, EvpnIpPrefixValue)> = BTreeSet::new();
         let mut desired_neighbor_keys: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
@@ -7948,7 +7944,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 desired_route_keys.insert((vrf.table_id, *prefix));
             }
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
-                for next_hop in entry.targets.next_hops() {
+                for next_hop in entry.route_next_hops() {
                     desired_neighbor_keys.insert((*ifindex, *next_hop));
                 }
                 desired_fdb_keys.insert((*ifindex, entry.router_mac));
@@ -8856,7 +8852,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             desired_vrfs.insert(*vrf_id);
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
-                for next_hop in entry.targets.next_hops() {
+                for next_hop in entry.route_next_hops() {
                     wanted.insert(ReceiptKey::Neighbor((*ifindex, *next_hop)));
                 }
                 wanted.insert(ReceiptKey::Fdb((*ifindex, entry.router_mac)));
@@ -17879,7 +17875,7 @@ mod l3_identity_guard_tests {
             (IFINDEX, router_mac()),
             L3ResolutionReceipt {
                 vrf_id: vrf(101),
-                value: hop(),
+                value: hop().into(),
             },
         );
         let neighbor = DataplaneOp::RemoveL3Neighbor {
@@ -18042,7 +18038,9 @@ mod l3_identity_guard_tests {
             (IFINDEX, router_mac()),
             AdoptedL3VxlanFdb {
                 vrf_id: vrf(202),
-                target: AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(hop()) },
+                target: AdoptedL3VxlanFdbTarget::SingleDst {
+                    dst: Some(hop().into()),
+                },
             },
         );
 
@@ -18281,7 +18279,9 @@ mod l3_identity_guard_tests {
             (IFINDEX, router_mac()),
             AdoptedL3VxlanFdb {
                 vrf_id: vrf(202),
-                target: AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(hop()) },
+                target: AdoptedL3VxlanFdbTarget::SingleDst {
+                    dst: Some(hop().into()),
+                },
             },
         );
         check(&live, L3Withdrawal::Exact);
@@ -18317,7 +18317,7 @@ mod l3_identity_guard_tests {
             .get_mut(&(IFINDEX, router_mac()))
             .unwrap()
             .target = AdoptedL3VxlanFdbTarget::SingleDst {
-            dst: Some("10.0.0.9".parse().unwrap()),
+            dst: Some("10.0.0.9".parse::<IpAddr>().unwrap().into()),
         };
         check(&live, L3Withdrawal::Foreign);
 
@@ -18548,7 +18548,9 @@ mod l3_identity_guard_tests {
         for (name, live, expected) in cases {
             assert_eq!(fdb(&receipt, &live), expected, "{name}");
         }
-        let scalar = receipt.map(|_| AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(hop()) });
+        let scalar = receipt.map(|_| AdoptedL3VxlanFdbTarget::SingleDst {
+            dst: Some(hop().into()),
+        });
         let unreadable = dump(AdoptedL3VxlanFdbTarget::SingleDst { dst: None });
         assert_eq!(
             fdb(&scalar, &unreadable),
@@ -18730,7 +18732,10 @@ mod accepted_probe_tests {
         for mac in macs {
             actor.state.l3_owned.kernel_fdb.insert(
                 (ifindex, mac),
-                crate::l3_diff::L3ResolutionReceipt { vrf_id, value: dst },
+                crate::l3_diff::L3ResolutionReceipt {
+                    vrf_id,
+                    value: dst.into(),
+                },
             );
         }
 
@@ -18785,7 +18790,9 @@ mod accepted_probe_tests {
                 (ifindex, mac),
                 crate::l3_adoption::AdoptedL3VxlanFdb {
                     vrf_id,
-                    target: AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) },
+                    target: AdoptedL3VxlanFdbTarget::SingleDst {
+                        dst: Some(dst.into()),
+                    },
                 },
             );
         }
@@ -19016,7 +19023,10 @@ mod accepted_probe_tests {
         );
         actor.state.l3_owned.kernel_fdb.insert(
             (ifindex, mac),
-            crate::l3_diff::L3ResolutionReceipt { vrf_id, value: dst },
+            crate::l3_diff::L3ResolutionReceipt {
+                vrf_id,
+                value: dst.into(),
+            },
         );
 
         let mut blocked = BTreeSet::new();
@@ -23365,7 +23375,7 @@ mod accepted_probe_tests {
         tx.send_replace(Arc::new(intent));
         let window = actor.config.l3_adoption_reap_deferral;
         let scalar = MacAddress::new([2, 0, 0, 0, 0, 10]);
-        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.4".parse().unwrap(), true);
+        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.4".parse::<IpAddr>().unwrap(), true);
         for first in [true, false] {
             actor.dataplane.reject_l3_inventory = true;
             actor.reconcile_once_for_test().await;
@@ -23378,7 +23388,7 @@ mod accepted_probe_tests {
             tokio::time::advance(window + std::time::Duration::from_secs(1)).await;
         }
         // A late scalar marker must not get a new window with the group.
-        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.5".parse().unwrap(), true);
+        h.pre_load_l3_vxlan_fdb(42, scalar, "10.0.0.5".parse::<IpAddr>().unwrap(), true);
         actor.reconcile_once_for_test().await;
         let recovered = reports.try_recv().unwrap().l3_adoption_counters;
         assert_eq!(recovered.l3vxlan_fdb_adopted, 1);

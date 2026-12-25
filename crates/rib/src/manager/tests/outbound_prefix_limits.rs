@@ -6,6 +6,7 @@
 
 mod clean_release;
 mod client_view;
+mod model_cases;
 mod recovery;
 
 use crate::PeerId;
