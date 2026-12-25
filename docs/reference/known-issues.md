@@ -412,17 +412,13 @@ resolved.
   deleted unicast route until End-of-RIB. FlowSpec rules are not affected,
   because FRR drops them when the session goes down.
 
-- **Clients that join during a planned restart can hold the RIB for a long
-  time.** In v0.90.0 this affects clients with both IPv4 and IPv6 from 10,000
-  routes, while one family still waits but already has a route, for example an
-  injected blackhole or host route. Each first table then goes out in one step.
-  With Add-Path send, and in v0.89.1, it also happens without such a route. With
-  400,000 IPv4 routes, 20 clients held up other work for about 10 s and 100
-  clients for about 31 s; `rbgp health` fails after 30 s.
+- **Clients with Add-Path that join during a planned restart can hold the RIB
+  for a long time.** This affects clients that are sent several paths per prefix
+  and use both IPv4 and IPv6, from 10,000 routes, while one family still waits.
+  Each first table then goes out in one step, and other work waits for it;
+  `rbgp health` fails after 30 s.
   `bgp_rib_paced_fallback_total{job="initial_replay",cause="ineligible_shape"}`
-  rises. It ends by itself, so do not restart the daemon. After a planned
-  restart, inject such routes only when `bgp_selection_deferral_active` is 0 for
-  their family.
+  rises. It ends by itself, so do not restart the daemon.
 
 - **A joining client can wait long for End-of-RIB while many routes keep
   changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
@@ -434,6 +430,19 @@ resolved.
   End-of-RIB, for example after its own restart, waits for its timer instead.
 
 ## Resolved
+
+- **Clients that joined during a planned restart could hold the RIB for a long
+  time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
+  both IPv4 and IPv6 from 10,000 routes, while one family still waits but
+  already has a route: an injected blackhole or host route, or one from a
+  neighbor that nobody waits for. In v0.89.1 it also happens without such a
+  route. Each first table then goes out in one step. With 400,000 IPv4 routes,
+  20 clients held up other work for about 10 s and 100 clients for about 31 s;
+  `rbgp health` fails after 30 s. It ends by itself, so do not restart a daemon
+  that runs one of these versions. After a planned restart on v0.90.0, inject
+  such routes only when `bgp_selection_deferral_active` is 0 for their family.
+  Newer versions send these tables in pages. Clients with Add-Path are still
+  affected (above).
 
 - **A client could keep a withdrawn route when its first table stopped early
   (affected: v0.90.0).** After a planned restart, this can happen to a client
@@ -449,6 +458,19 @@ resolved.
   `{cause="peer_limit"}` rose during the restart, compare a client's table with
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
+
+- **A stop could withdraw routes from neighbors that keep them through a
+  restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  neighbors with notification graceful restart (RFC 8538), shown as
+  `Notification GR: true` in `rbgp neighbor <addr>`, on a daemon with more than
+  64 neighbors. A stop closes 64 sessions at a time. A neighbor that was still
+  up could be sent withdrawals for the routes of neighbors that had just been
+  closed. It then had no such route during the restart, unless it had another
+  path. The routes came back once rustbgpd was up again and had them from their
+  neighbors, so there is nothing to clean up. In our test, 100 neighbors
+  announced one route each, and in each run 8 to 13 of the 20 other neighbors
+  lost one route. Before a planned restart on these versions, move traffic that
+  must not be interrupted to another router.
 
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
@@ -621,6 +643,15 @@ resolved.
   versions, let only one PE advertise the prefix, or accept only one of the
   routes in the import policy. Newer versions use the
   [best-path order](../how-to/evpn-vtep-setup.md#several-type-5-routes-for-one-prefix).
+
+- **With a primary and a backup static route, the EVPN Type 5 route carried the
+  backup's gateway (fixed after v0.90.0).** In v0.90.0, v0.89.1 and older
+  versions this affects an IP-VRF with `overlay_index_mode = "gateway_ip"` that
+  has two routes for one prefix with different metrics. The kernel uses the
+  lowest metric, but rustbgpd advertised the gateway of the highest one. Remote
+  VTEPs then sent the traffic to the backup, or could not resolve the prefix if
+  the backup host was not known. On these versions, keep only one route per
+  prefix in the VRF, or use `overlay_index_mode = "interface_less"`.
 
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the

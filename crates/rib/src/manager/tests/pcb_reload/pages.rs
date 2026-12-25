@@ -808,10 +808,10 @@ async fn sustained_input_cannot_starve_the_reload() {
     }
 }
 
-/// More changes in one turn than the repair log holds abort the build. Its
-/// partial table retires in pages before the one-turn commit.
+/// More changes in one turn than the repair log holds start the scan over. The
+/// partial table retires in pages first.
 #[test]
-fn an_overflowing_turn_aborts_to_the_one_turn_commit() {
+fn an_overflowing_turn_starts_the_scan_over() {
     const TABLE: u16 = 8192;
     let (mut manager, _primary, mut model) = installed(1, TABLE);
     model.policy = community_chain(NEW);
@@ -829,7 +829,6 @@ fn an_overflowing_turn_aborts_to_the_one_turn_commit() {
         turns += 1;
         assert!(turns < 64);
     }
-    // The last of them also commits.
     assert!(turns > 2, "{turns}");
     assert_paced_fallbacks_where(
         &manager.metrics,
@@ -839,6 +838,108 @@ fn an_overflowing_turn_aborts_to_the_one_turn_commit() {
     let pending = response.try_recv().unwrap().unwrap();
     walk_pending(&mut manager, &mut model, pending);
     model.check(&manager, "overflow");
+}
+
+/// Every overflow up to the restart limit frees the partial table in pages and
+/// scans again, and the next one ends in the one-turn commit. Paths that change
+/// between the pages of the last scan, winners or not, reach their clients.
+#[test]
+fn a_restarted_build_frees_its_pages_and_repairs_losing_paths() {
+    const PAGE: usize = 256;
+    for (per_client_best, overflows) in [true, false]
+        .into_iter()
+        .flat_map(|best| [1, 4].map(|n| (best, n)))
+    {
+        let context = format!("per_client_best={per_client_best} overflows={overflows}");
+        let profile = Profile {
+            per_client_best,
+            control: true,
+        };
+        let (mut manager, _primary, mut model) =
+            full_pages(|| installed_with(1, 8192, profile, community_chain(OLD)));
+        TEST_PAGE_ROWS.set(PAGE);
+        model.policy = community_chain(NEW);
+        let (command, mut response) = reload_command(&model.peers(), &model.policy);
+        manager.accept_authoritative_replacement(command);
+        for med in 1..=overflows {
+            for _ in 0..12 {
+                manager.advance_first_group_build();
+            }
+            for source in 1..=5 {
+                manager.handle_update(model.touch(source, med));
+                drain_route_chunks(&mut manager);
+            }
+            manager.advance_first_group_build();
+            assert!(manager.first_group_retiring_rows().is_some(), "{context}");
+            while let Some(before) = manager.first_group_retiring_rows() {
+                assert!(response.try_recv().is_err(), "{context}");
+                manager.advance_first_group_build();
+                let left = manager.first_group_retiring_rows().unwrap_or(0);
+                assert!(before - left <= PAGE, "{context}: {before} to {left} rows");
+            }
+        }
+        assert_eq!(
+            manager.first_group_build.is_some(),
+            overflows <= 3,
+            "{context}"
+        );
+        // The last scan compares its pages with the old table again.
+        let old = manager.grouped_member_of(client(3)).unwrap();
+        let logs = manager.group_ribs[&old].inventory_log.is_some();
+        assert_eq!(logs, overflows <= 3, "{context}");
+        for salt in 0..40 {
+            if manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+                for message in model.send(INPUT[salt as usize % 3], salt * 31) {
+                    manager.handle_update(message);
+                    drain_route_chunks(&mut manager);
+                }
+            }
+        }
+        build(&mut manager);
+        assert_paced_fallbacks_where(
+            &manager.metrics,
+            |job| job == "reload_build",
+            &[("reload_build", "scan_repair_limit", f64::from(overflows))],
+        );
+        let pending = response.try_recv().unwrap().unwrap();
+        full_pages(|| {
+            walk_pending(&mut manager, &mut model, pending);
+            model.check(&manager, &context);
+        });
+    }
+}
+
+/// Input that never stops can overflow the log on every attempt. A refresh
+/// request that waits for the reload waits for one restart, not for them all.
+#[tokio::test]
+async fn a_waiting_refresh_is_answered_after_one_restart() {
+    let installed = full_pages(|| installed(1, 8192));
+    TEST_PAGE_ROWS.set(256);
+    let mut med = 0;
+    let (mut manager, mut model, pending, _) =
+        reload_with(installed, &community_chain(NEW), |model, _, replied| {
+            if replied {
+                return None;
+            }
+            let mut messages = Vec::new();
+            if med == 0 {
+                messages.extend(model.send(Event::Refresh, 0));
+            }
+            med += 1;
+            messages.extend([3, 4].map(|source| model.touch(source, med)));
+            Some(messages)
+        })
+        .await;
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "reload_build",
+        &[("reload_build", "scan_repair_limit", 1.0)],
+    );
+    full_pages(|| {
+        walk_pending(&mut manager, &mut model, pending);
+        model.check(&manager, "waiting refresh");
+    });
 }
 
 /// A path sent again behind the cursor can leave the wire unchanged and still

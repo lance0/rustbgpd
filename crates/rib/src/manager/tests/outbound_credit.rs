@@ -1431,6 +1431,40 @@ fn shutdown_withdrawals_bypass_spent_credit_after_begin_close() {
     assert!(dirty);
 }
 
+/// The shutdown drains withdraw our own EVPN routes just ahead of the
+/// outbound close on the same queue: each withdrawal is with the session
+/// before its channel closes, even when nobody waited for the reply.
+#[tokio::test(start_paused = true)]
+async fn local_evpn_withdrawals_go_out_before_the_outbound_close() {
+    use super::{ShutdownSignal, run_shutdown};
+    use crate::update::LocalEvpnOrigin;
+    let mut manager = manager();
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 10, 1));
+    let mut rx = up(&mut manager, peer, evpn_sendable(), 64, 0);
+    let routes: Vec<_> = (0..20).map(|tag| evpn_route(tag, 0)).collect();
+    for route in &routes {
+        manager.handle_update(RibUpdate::InjectEvpn {
+            route: route.clone(),
+            origin: LocalEvpnOrigin::Native,
+            reply: oneshot::channel().0,
+        });
+    }
+    let announced: usize = send_all(&mut rx)
+        .iter()
+        .map(|update| update.evpn_announce.len())
+        .sum();
+    assert_eq!(announced, routes.len());
+    let mut prelude = vec![RibUpdate::test_begin_close()];
+    prelude.extend(routes.iter().map(|route| RibUpdate::WithdrawEvpn {
+        key: route.key(),
+        origin: LocalEvpnOrigin::Native,
+        reply: oneshot::channel().0,
+    }));
+    prelude.push(RibUpdate::CloseOutbound);
+    let _end = run_shutdown(manager, ShutdownSignal::ChannelClose, prelude);
+    assert_eq!(evpn_withdrawals(&held(&mut rx)), routes.len());
+}
+
 /// T7, Add-Path move. While closing, an envelope whose private rows only
 /// withdraw, or announce keys they also withdraw (an RTBH Add-Path move),
 /// is admitted against capacity alone; one announcing a key it does not

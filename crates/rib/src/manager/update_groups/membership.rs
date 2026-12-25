@@ -935,7 +935,7 @@ impl RibManager {
                     || (empty_flowspec
                         && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec | Safi::FlowSpecVpn))))
                     || (self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
-                        && !self.live_family_beside_empty_hold(family)
+                        && !self.live_family_beside_hold(family)
                             .is_some_and(|other| record.sendable_families.contains(&other)))
             })
             // With a local RR, export to a non-client depends on each source's
@@ -943,24 +943,35 @@ impl RibManager {
             || (self.cluster_id.is_some() && !record.is_ebgp && !record.route_reflector_client))
     }
 
-    /// A table walk can serve the other unicast family if it cannot find
-    /// any selected route for the held one. The release fills the held table
-    /// before a replay resumes and still owns its marker.
-    pub(in crate::manager) fn live_family_beside_empty_hold(
+    /// The other unicast family, if a selection hold on `family` leaves it
+    /// live. A first table's pages carry the injected routes that the hold
+    /// lets pass and skip the held family's other rows. The release then
+    /// fills that table before the replay resumes, and End-of-RIB follows it.
+    fn live_family_beside_hold(
         &self,
         family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
     ) -> Option<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)> {
         use rustbgpd_wire::{Afi, Safi};
-        let [v4, v6] = self.loc_rib.family_lens().unicast;
-        let (other, rows) = match family {
-            (Afi::Ipv4, Safi::Unicast) => (Afi::Ipv6, v4),
-            (Afi::Ipv6, Safi::Unicast) => (Afi::Ipv4, v6),
+        let other = match family {
+            (Afi::Ipv4, Safi::Unicast) => Afi::Ipv6,
+            (Afi::Ipv6, Safi::Unicast) => Afi::Ipv4,
             _ => return None,
         };
         let state = self.selection_deferral.as_ref()?;
         let live = (other, Safi::Unicast);
-        (rows == 0 && state.selection_deferred(family) && !state.may_hold_family(live))
-            .then_some(live)
+        (state.selection_deferred(family) && !state.may_hold_family(live)).then_some(live)
+    }
+
+    /// The same if the held family has no selected route either. Other work on
+    /// the live family's table would touch the held rows.
+    pub(in crate::manager) fn live_family_beside_empty_hold(
+        &self,
+        family: (rustbgpd_wire::Afi, rustbgpd_wire::Safi),
+    ) -> Option<(rustbgpd_wire::Afi, rustbgpd_wire::Safi)> {
+        self.live_family_beside_hold(family).filter(|_| {
+            let index = usize::from(family.0 == rustbgpd_wire::Afi::Ipv6);
+            self.loc_rib.family_lens().unicast[index] == 0
+        })
     }
 
     /// The Loc-RIB size from which an initial table is paced.

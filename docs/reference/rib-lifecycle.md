@@ -429,7 +429,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   Replay pages do not keep the record of withheld routes, so those sessions
   are refused.
   It also refuses an iBGP non-client on a route reflector and any family
-  still inside a restart selection hold.
+  still inside a restart selection hold, except one unicast family beside the
+  other. The pages then carry the live family and skip the routes of the
+  waiting one, apart from injected routes that the hold lets pass.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
   then builds the table privately. Each turn visits at most 1,024 Loc-RIB
   hash buckets or repairs at most 1,024 keys that changed behind the walk,
@@ -1516,10 +1518,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   each prefix it visits, which the page does not limit; a changed losing
   path is repaired like a changed winner. A per-client-best page can take
   longer than 25 ms when most prefixes have 32 paths or more and the policy
-  denies most of them (measured on a shared busy host under `--profile ci`,
-  1,024 prefixes × 64 paths took 28.6–42.3 ms median for a 2-term policy
-  and 34.9–50.1 ms for a 20-term set policy across half-deny and deny-all
-  workloads). Other peers' UPDATEs can install
+  denies most of them. If more than 4,096 changed rows
+  wait for repair, the build frees its table in pages and starts over, at
+  most three times; the next overflow commits in one turn. The queue waits
+  while the table is freed. It then also waits for the new scan if a session
+  end or refresh request is waiting. Other peers' UPDATEs can install
   under the old policy between pages, also while a refresh request or another
   peer's session end waits. A retained session end still precedes later
   UPDATEs from that peer. Retained policy and family changes also keep their

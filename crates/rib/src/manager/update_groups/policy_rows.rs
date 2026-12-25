@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::hash::Hash;
 
+use rustbgpd_wire::Prefix;
+
 use crate::fast_hash::{AddrMap, ShardedMap};
 
 use super::{PeerId, PolicyLabel};
@@ -123,16 +125,23 @@ impl ExactSizeIterator for RetiringDenials {}
 /// a live change can replace a denial whose prefix has not been replayed.
 #[derive(Default)]
 pub(super) struct DenialCounts {
-    pub(super) labels: BTreeMap<Option<PolicyLabel>, (u64, BTreeMap<PeerId, u64>)>,
+    // By family (whether IPv6) and label.
+    pub(super) labels: BTreeMap<(bool, Label), (u64, BTreeMap<PeerId, u64>)>,
 }
 
 impl DenialCounts {
+    /// The denials that `peer` counts, without the families that a selection
+    /// hold keeps back: the release evaluates and counts those.
     pub(super) fn extend_counter_rows(
         &self,
         peer: PeerId,
+        held: [bool; 2],
         rows: &mut Vec<(Option<String>, rustbgpd_policy::PolicyAction, u64)>,
     ) {
-        for (label, (total, by_source)) in &self.labels {
+        for ((v6, label), (total, by_source)) in &self.labels {
+            if held[usize::from(*v6)] {
+                continue;
+            }
             let count = total - by_source.get(&peer).copied().unwrap_or_default();
             if count != 0 {
                 rows.push((
@@ -144,15 +153,16 @@ impl DenialCounts {
         }
     }
 
-    pub(super) fn add(&mut self, source: PeerId, label: Option<PolicyLabel>) {
-        let (total, sources) = self.labels.entry(label).or_default();
+    pub(super) fn add(&mut self, prefix: &Prefix, source: PeerId, label: Label) {
+        let v6 = matches!(prefix, Prefix::V6(_));
+        let (total, sources) = self.labels.entry((v6, label)).or_default();
         *total += 1;
         *sources.entry(source).or_default() += 1;
     }
 
-    pub(super) fn remove(&mut self, source: PeerId, label: Option<PolicyLabel>) {
-        let std::collections::btree_map::Entry::Occupied(mut entry) = self.labels.entry(label)
-        else {
+    pub(super) fn remove(&mut self, prefix: &Prefix, source: PeerId, label: Label) {
+        let key = (matches!(prefix, Prefix::V6(_)), label);
+        let std::collections::btree_map::Entry::Occupied(mut entry) = self.labels.entry(key) else {
             unreachable!("counted denial label");
         };
         let (total, sources) = entry.get_mut();
@@ -167,10 +177,15 @@ impl DenialCounts {
         }
     }
 
-    pub(super) fn retire_prefix(&mut self, denials: GroupDenials, checkpoint: &mut impl FnMut()) {
+    pub(super) fn retire_prefix(
+        &mut self,
+        prefix: &Prefix,
+        denials: GroupDenials,
+        checkpoint: &mut impl FnMut(),
+    ) {
         for ((source, _), label) in denials {
             checkpoint();
-            self.remove(source, label);
+            self.remove(prefix, source, label);
         }
     }
 }

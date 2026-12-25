@@ -3421,6 +3421,7 @@ fn runtime_local_ip_observation(
         )),
         source: rustbgpd_evpn::RouteSource::Static,
         via: None,
+        metric: 0,
     }
 }
 

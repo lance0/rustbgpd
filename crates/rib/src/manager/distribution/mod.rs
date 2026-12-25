@@ -5987,6 +5987,12 @@ impl RibManager {
                     .inspect(|_| super::gate_row_checkpoint(self))
                     .any(|route| {
                         self.selection_deferred(prefix_family(&route.prefix))
+                            // The queued change of a page can outlive its
+                            // injected route. The withdrawal is queued behind it.
+                            && !batch
+                                .local_sources
+                                .get(&(route.prefix, route.path_id))
+                                .is_some_and(|source| source.deferral_exempt)
                             && !self.unicast_export_deferral_exempt(route, &mut unicast_deferral_exemptions)
                     })
                 // Injected FlowSpec rules pass, and so do withdrawals. Staging
@@ -13384,6 +13390,11 @@ impl RibManager {
                     })
                     .and_then(|entry| entry.local_source)
             })
+    }
+
+    /// Whether a selection hold keeps back IPv4 and IPv6 unicast routes.
+    pub(in crate::manager) fn held_unicast(&self) -> [bool; 2] {
+        [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)))
     }
 
     /// `(rs_asn, peer_asn)` for a session that enforces RFC 7947 control

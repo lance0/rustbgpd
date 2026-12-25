@@ -114,6 +114,9 @@ struct ReloadSource {
     gid: usize,
     vrp: Option<std::sync::Weak<rustbgpd_rpki::VrpTable>>,
     aspa: Option<std::sync::Weak<rustbgpd_rpki::AspaTable>>,
+    /// Overflow restarts spent and whether this retirement restarts the scan.
+    restarts: u8,
+    restarting: bool,
 }
 
 pub(super) fn page_memo(memo: &mut ExportMemo) -> &mut ExportMemo {
@@ -418,6 +421,8 @@ impl RibManager {
                 gid: source,
                 vrp: self.vrp_table.as_ref().map(std::sync::Arc::downgrade),
                 aspa: self.aspa_table.as_ref().map(std::sync::Arc::downgrade),
+                restarts: 0,
+                restarting: false,
             });
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
@@ -1453,6 +1458,10 @@ impl RibManager {
                 PacedFallbackCause::Lag
             };
             if job.reload.is_some() {
+                if self.restart_reload_overflow(&mut job, cause) {
+                    self.first_group_build = Some(job);
+                    return;
+                }
                 self.retire_reload_build(job, cause);
                 return;
             }
@@ -1901,7 +1910,7 @@ impl RibManager {
         self.retire_first_group_page(job);
     }
 
-    /// One attempt per accepted command. Finish previously admitted route
+    /// The accepted command's last attempt. Finish previously admitted route
     /// chunks, then dispose the uninstalled table before the exact fallback.
     fn retire_reload_build(&mut self, mut job: Box<FirstGroupBuild>, cause: PacedFallbackCause) {
         self.note_paced_fallback(PacedJob::ReloadBuild, cause, job.peer);
@@ -1912,6 +1921,64 @@ impl RibManager {
         }
         job.phase = FirstGroupPhase::Retiring;
         self.first_group_build = Some(job);
+    }
+
+    fn restart_reload_overflow(
+        &mut self,
+        job: &mut Box<FirstGroupBuild>,
+        cause: PacedFallbackCause,
+    ) -> bool {
+        let Some(reload) = job.reload.as_mut() else {
+            return false;
+        };
+        if cause != PacedFallbackCause::ScanRepairLimit
+            || reload.restarts >= SINGLE_BEST_OVERFLOW_RESTARTS
+        {
+            return false;
+        }
+        reload.restarts = reload.restarts.saturating_add(1);
+        reload.restarting = true;
+        self.note_paced_fallback(PacedJob::ReloadBuild, cause, job.peer);
+        self.seal_first_group_commit_frontier();
+        job.stop_scan(&mut self.loc_rib);
+        if let Some(comparison) = &mut job.comparison {
+            self.stop_reload_comparison(comparison);
+        }
+        job.phase = FirstGroupPhase::Retiring;
+        true
+    }
+
+    fn restart_reload_scan(&mut self, mut job: Box<FirstGroupBuild>) {
+        let Some(reload) = job.reload.as_mut() else {
+            unreachable!("reload restart without a reload");
+        };
+        reload.restarting = false;
+        let source = reload.gid;
+        let peers: Vec<_> =
+            authoritative_replacements(job.writer.as_deref().expect("accepted reload"))
+                .iter()
+                .map(|replacement| replacement.peer)
+                .collect();
+        job.comparison = self.begin_reload_comparison(source, peers.into_iter());
+        let table = self.reload_group_table(source, job.table.export_chain.as_ref());
+        job.table = table;
+        // The next overflow retires another table, so it needs a new owner.
+        job.retiring = None;
+        job.behind_turns = 0;
+        self.loc_rib.start_registration_scan();
+        if job.table.per_client_best {
+            self.loc_rib.track_registration_candidates();
+        }
+        job.policy = job
+            .table
+            .export_chain
+            .as_ref()
+            .map(|chain| FirstGroupPolicy::start(chain, &mut self.loc_rib));
+        job.phase = FirstGroupPhase::Scanning(None);
+        self.first_group_build = Some(job);
+        // Input that overflowed the log once can do so on every attempt. Do
+        // not make a retained session end or resend request wait for them all.
+        self.seal_behind_waiting_input();
     }
 
     fn retire_first_group_page(&mut self, mut job: Box<FirstGroupBuild>) {
@@ -1972,6 +2039,10 @@ impl RibManager {
                 return;
             }
             self.clear_first_group_commit_frontier();
+            if job.reload.as_ref().is_some_and(|reload| reload.restarting) {
+                self.restart_reload_scan(job);
+                return;
+            }
             let writer = job.writer.take().expect("accepted reload");
             drop(job);
             self.commit_authoritative_reload(*writer, None);
@@ -2025,6 +2096,14 @@ impl RibManager {
     pub(super) fn first_group_retiring_slots(&self) -> Option<usize> {
         let job = self.first_group_build.as_ref()?;
         matches!(job.phase, FirstGroupPhase::Retiring).then(|| job.table.table.unicast_slot_count())
+    }
+
+    /// Rows that a retiring build still owns.
+    #[cfg(test)]
+    pub(super) fn first_group_retiring_rows(&self) -> Option<usize> {
+        let job = self.first_group_build.as_ref()?;
+        let owned = job.retiring.as_ref().map_or(0, |o| o.visible_entries());
+        matches!(job.phase, FirstGroupPhase::Retiring).then(|| job.table.table.len() + owned)
     }
 
     #[cfg(test)]

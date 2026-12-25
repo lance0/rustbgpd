@@ -389,8 +389,8 @@ fn setup_as(rx: mpsc::Receiver<RibUpdate>, held: Family, frozen: bool, shape: Sh
         m.handle_update(registering_peer_up(peer_v4(peer), 1));
     }
     m.handle_update(update(live_source, rows.clone()));
-    // A frozen winner makes the join synchronous. With no group delta
-    // for that prefix, only the release's missing-row fill can send it.
+    // The pages skip a frozen winner. With no group delta for that prefix,
+    // only the release's missing-row fill can send it.
     if frozen {
         m.handle_update(update(source, vec![released[0].clone()]));
     }
@@ -417,11 +417,7 @@ async fn release_at(held: Family, when: Release) {
     let (mut m, mut rows, released, live_source, _observer) =
         setup(rx, held, when == Release::Frozen);
     let mut client = Client::join(&mut m, 0, 1, if when == Release::Full { 1 } else { 256 });
-    assert_eq!(
-        m.is_initial_member_replay(client.peer),
-        when != Release::Frozen,
-        "{held:?} {when:?}"
-    );
+    assert!(m.is_initial_member_replay(client.peer), "{held:?} {when:?}");
     client.read(held);
     while match when {
         Release::Before | Release::Frozen => false,
@@ -545,8 +541,23 @@ fn serve(m: &mut RibManager, client: &mut Client, turns: usize) {
 
 /// `before` can change the held routes while the client's replay waits.
 fn filled(turns: usize, shape: Shape, before: impl FnOnce(&mut RibManager, &mut Client)) -> Filled {
+    filled_beside(None, turns, shape, before)
+}
+
+/// The same with an injected route, and one from before the hold, that are
+/// there when the client joins.
+fn filled_beside(
+    injected: Option<Route>,
+    turns: usize,
+    shape: Shape,
+    before: impl FnOnce(&mut RibManager, &mut Client),
+) -> Filled {
     let (tx, rx) = mpsc::channel(8);
-    let (mut m, rows, released, _, observer) = setup_as(rx, V4, false, shape);
+    let (mut m, rows, released, _, observer) = setup_as(rx, V4, injected.is_some(), shape);
+    if let Some(route) = injected {
+        let reply = oneshot::channel().0;
+        m.handle_update(RibUpdate::InjectRoute { route, reply });
+    }
     let mut client = Client::join_as(&mut m, 0, 1, 256, shape);
     while client.rows.is_empty() {
         assert!(m.service_initial_member_replay());
@@ -1036,6 +1047,7 @@ async fn a_second_release_sends_what_changed_since_the_first() {
 
 /// A blackhole passes the hold, so the client has a row of the held family
 /// before the release. Its replacement waits behind the pages at the release.
+/// The blackhole comes while the pages run, or it is there at the join.
 #[tokio::test(start_paused = true)]
 async fn a_row_from_before_the_release_is_not_taken_for_a_fresh_one() {
     let page = TEST_PAGE_ROWS.replace(16);
@@ -1053,32 +1065,37 @@ async fn a_row_from_before_the_release_is_not_taken_for_a_fresh_one() {
         let reply = oneshot::channel().0;
         m.handle_update(RibUpdate::InjectRoute { route, reply });
     };
-    let mut t = filled(
-        0,
-        |up, control| {
-            per_client_best(up, control);
-            let RibUpdate::PeerUp {
-                per_client_best, ..
-            } = up
-            else {
-                unreachable!()
-            };
-            *per_client_best = false;
-        },
-        |m, client| {
-            inject(m, blackhole(Origin::Igp));
-            while client.released == 0 {
-                assert!(m.service_initial_member_replay());
-                client.read(V4);
-            }
-            assert!(client.rows.len() < LIVE);
-            inject(m, blackhole(Origin::Incomplete));
-        },
-    );
-    t.client.tag = 0;
-    t.rows.extend(t.released);
-    t.rows.push(blackhole(Origin::Incomplete));
-    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    for joined in [true, false] {
+        let mut t = filled_beside(
+            joined.then(|| blackhole(Origin::Igp)),
+            0,
+            |up, control| {
+                per_client_best(up, control);
+                let RibUpdate::PeerUp {
+                    per_client_best, ..
+                } = up
+                else {
+                    unreachable!()
+                };
+                *per_client_best = false;
+            },
+            |m, client| {
+                if !joined {
+                    inject(m, blackhole(Origin::Igp));
+                }
+                while client.released == 0 {
+                    assert!(m.service_initial_member_replay());
+                    client.read(V4);
+                }
+                assert!(client.rows.len() < LIVE);
+                inject(m, blackhole(Origin::Incomplete));
+            },
+        );
+        t.client.tag = 0;
+        t.rows.extend(t.released);
+        t.rows.push(blackhole(Origin::Incomplete));
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    }
     TEST_PAGE_ROWS.set(page);
 }
 

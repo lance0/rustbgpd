@@ -16,7 +16,7 @@ use std::future::{Future, poll_fn};
 use rustbgpd_wire::{FlowSpecComponent, FlowSpecPrefix};
 
 use super::exportability::ReusableExactExportEncoder;
-use super::lifecycle::{test_peer_up, test_routes_received};
+use super::lifecycle::{test_peer_up, test_routes_received, test_session_routes_received};
 use super::*;
 use crate::manager::source_departure::{
     DEPARTURE_MEMBERS_PER_POLL, KEYS_PER_PAGE, MEMBERS_PER_PAGE, QUIET_PAGE_RECEIVER_KEYS,
@@ -2593,6 +2593,86 @@ async fn shutdown_during_source_departure() {
             }
         }
     }
+}
+
+/// A session that ends after `CloseOutbound`, paced or not: its routes leave
+/// the RIB, nothing is sent to the sessions that are still up, and an update
+/// queued before it stays queued.
+#[tokio::test(start_paused = true)]
+async fn a_departure_after_the_outbound_close_is_not_sent() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for rows in [16, 128] {
+        for closed in [false, true] {
+            let (_tx, mut manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 2, rows);
+            manager.handle_update(test_routes_received(
+                peer_v4(OTHER),
+                vec![make_route(prefix(900), OTHER)],
+            ));
+            let mut prelude = vec![down(SOURCE)];
+            if closed {
+                prelude.insert(0, RibUpdate::CloseOutbound);
+            }
+            let end = run_shutdown(manager, ShutdownSignal::ChannelClose, prelude);
+            assert!(end.manager.source_departure.is_none());
+            assert_eq!(end.manager.loc_rib.len(), 1, "every source row is gone");
+            let expected = if closed { 0 } else { rows as usize };
+            for rx in &mut receivers {
+                let (mut announced, mut withdrawn) = (0, 0);
+                while let Ok(page) = rx.try_recv() {
+                    announced += page.announce.len();
+                    withdrawn += page.unicast_withdrawals().count();
+                }
+                assert_eq!(announced, 1, "queued before the close");
+                assert_eq!(withdrawn, expected, "closed={closed}, rows={rows}");
+            }
+        }
+    }
+}
+
+/// A session that comes up after `CloseOutbound`, of a new neighbor or in place
+/// of an earlier session, is closed for sends as well: the next departure,
+/// paced or not, withdraws nothing from it. Its own routes still leave with it.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_comes_up_after_the_outbound_close_is_sent_nothing() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    let mut sent = Vec::new();
+    for rows in [16, 128] {
+        for replaces in [None, std::num::NonZeroU64::new(1)] {
+            let (_tx, manager, _receivers, _no_exports) = fixture(Shape::Grouped, 2, rows);
+            // 192.0.2.1 is the first member of the fixture, with session 1.
+            let host = if replaces.is_some() { 1 } else { 200 };
+            let address = Ipv4Addr::new(192, 0, 2, host);
+            let peer = peer_v4(address);
+            let (outbound_tx, mut receiver) = mpsc::channel(256);
+            let mut up = test_peer_up(peer, 2, outbound_tx);
+            let RibUpdate::PeerUp { supersedes, .. } = &mut up else {
+                unreachable!()
+            };
+            *supersedes = replaces;
+            let route = make_route(prefix(900), address);
+            let prelude = vec![
+                RibUpdate::CloseOutbound,
+                up,
+                test_session_routes_received(peer, 2, vec![route]),
+                down(SOURCE),
+                RibUpdate::PeerDown {
+                    peer,
+                    session_id: 2,
+                },
+            ];
+            let end = run_shutdown(manager, ShutdownSignal::ChannelClose, prelude);
+            let (mut announced, mut withdrawn) = (0, 0);
+            while let Ok(page) = receiver.try_recv() {
+                announced += page.announce.len();
+                withdrawn += page.unicast_withdrawals().count();
+            }
+            sent.push((announced, withdrawn));
+            assert!(end.manager.source_departure.is_none());
+            assert_eq!(end.manager.loc_rib.len(), 0, "every row is gone");
+            assert!(!end.manager.outbound_peers.contains_key(&peer));
+        }
+    }
+    assert_eq!(sent, [(0, 0); 4], "(announced, withdrawn)");
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
