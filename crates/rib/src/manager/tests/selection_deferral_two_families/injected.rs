@@ -1183,15 +1183,20 @@ async fn a_hold_that_begins_again_refuses_no_page() {
 
 /// Routes that a client already has change while its pages run, and their family
 /// waits again before a page has sent the change. The pages pass over them, and
-/// the next release still sends the client each new route.
+/// the next release still sends the client each new route. The client has the
+/// change already if its writer had room for it beside the pages.
 #[tokio::test(start_paused = true)]
 async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
-    for changed in [1, 2_499] {
+    for (changed, full) in [1, 2_499]
+        .into_iter()
+        .flat_map(|changed| [false, true].map(|full| (changed, full)))
+    {
         for (turns, after) in [0, 2, 8]
             .into_iter()
             .flat_map(|turns| [0, 2].map(|after| (turns, after)))
         {
-            let context = format!("{changed} change, {turns} turns, then {after}");
+            let context =
+                format!("{changed} change, writer full {full}, {turns} turns, then {after}");
             let (tx, rx) = mpsc::channel(64);
             let mut before = neighbor_first(2_500);
             let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
@@ -1218,8 +1223,15 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
                 row.attributes = AttrSet::new([row.attributes.to_vec(), vec![med]].concat());
             }
             let changed: BTreeSet<_> = rows.iter().map(|row| row.prefix).collect();
+            let writer = manager.outbound_peers[&peer_v4(CLIENT)].clone();
+            let mut slots = Vec::new();
+            while full && let Ok(slot) = writer.clone().try_reserve_owned() {
+                slots.push(slot);
+            }
+            drop(writer);
             manager.handle_update(update(NEIGHBOR, rows));
             drain_route_chunks(&mut manager);
+            drop(slots);
             for _ in 0..after {
                 turn(&mut manager);
             }
@@ -1421,15 +1433,16 @@ async fn constant_changes_end_a_first_table_beside_early_routes() {
     }
 }
 
-/// A client whose pages passed over early IPv6 routes gets limits. While its
+/// A client whose pages passed over early IPv6 routes gets limits, also when the
+/// pages stopped because its record had no room for what it was sent. While its
 /// writer is full, IPv4 routes go and others come, and both limits are raised.
 /// The client is never above a limit, and the release fills the IPv6 one.
 #[tokio::test(start_paused = true)]
 async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
     const NEW: u32 = 50;
-    for pages in [0, 3, 40] {
+    for (pages, record) in [(0, true), (3, true), (40, true), (1, false), (3, false)] {
         for raise in [10, NEW - 20] {
-            let context = format!("{pages} pages, raised by {raise}");
+            let context = format!("{pages} pages, record {record}, raised by {raise}");
             let (tx, rx) = mpsc::channel(64);
             let mut before = neighbor_first(2_500);
             let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
@@ -1450,6 +1463,14 @@ async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
             }
             let mut limits = [ROWS, 1];
             let client = peer_v4(CLIENT);
+            if !record {
+                manager.pending_group_admitted.set_test_peer_limit(1);
+                while manager.is_initial_member_replay(client) {
+                    assert!(manager.service_initial_member_replay(), "{context}");
+                    seen.read(&mut rx);
+                }
+                assert!(manager.dirty_peers.contains(&client), "{context}");
+            }
             let mut set = |manager: &mut RibManager, txn, [v4, v6]: [u32; 2]| {
                 let config = limit_config(&[(client, Some(v4), Some(v6))], &[]);
                 prepare(manager, txn, config).unwrap();
