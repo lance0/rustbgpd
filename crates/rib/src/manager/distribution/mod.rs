@@ -15198,6 +15198,22 @@ impl RibManager {
                         && self.selection_local_source_changed(peer, all_affected)
                     {
                         self.set_selection_partial_caught_up(peer, false);
+                        if member_of.is_some()
+                            && self.force_outbound_peers.contains(&peer)
+                            && !self.dirty_peers.contains(&peer)
+                            && !self.pending_group_admitted.contains_key(&peer)
+                        {
+                            // Its record was refused, so a force-only resync
+                            // cannot name what this pass withdraws. The dirty
+                            // resync reads the tombstones.
+                            self.defer_unsent_outbound_pass(
+                                peer,
+                                member_of,
+                                group_stage,
+                                &mut deferred_groups,
+                            );
+                            break 'member;
+                        }
                     }
                     // A drain never runs a peer's resync, even when the
                     // close flush checks a dirty receiver's sent rows.

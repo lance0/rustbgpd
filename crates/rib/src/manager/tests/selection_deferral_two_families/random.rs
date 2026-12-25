@@ -240,23 +240,25 @@ impl Client {
                     continue;
                 }
                 assert_ne!(row.peer, id(self.n), "{context}: own route came back");
+                let key = (row.prefix, row.path_id);
+                let body = format!(
+                    "{} {} {:?}",
+                    row.peer,
+                    row.next_hop,
+                    row.attributes.to_vec()
+                );
+                // A hold that had begun to release can wait again. A client
+                // may then get a route again that it already has.
                 assert!(
                     !self.quiet_rows[slot_of(&row.prefix)]
-                        || crate::manager::helpers::unicast_deferral_exempt(row),
+                        || crate::manager::helpers::unicast_deferral_exempt(row)
+                        || self.rows.get(&key) == Some(&body),
                     "{context}: client {} got {:?} while its family is held",
                     self.n,
                     row.prefix
                 );
                 self.received += 1;
-                self.rows.insert(
-                    (row.prefix, row.path_id),
-                    format!(
-                        "{} {} {:?}",
-                        row.peer,
-                        row.next_hop,
-                        row.attributes.to_vec()
-                    ),
-                );
+                self.rows.insert(key, body);
             }
             for end in &update.end_of_rib {
                 assert!(

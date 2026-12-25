@@ -7,4 +7,6 @@
   during the wait did not reach the client. If the reload took the blackhole
   away and a later one sent a learned route for the same prefix, that route's
   withdrawal was not held back. A reload now brings each client's record of
-  injected routes up to date.
+  injected routes up to date. A deleted blackhole also reaches a client that
+  asked for its routes again during the wait and whose record of sent routes
+  then ran out of room.

@@ -398,6 +398,77 @@ fn a_release_without_record_room_still_withdraws_a_paged_route() {
     assert!(!manager.dirty_peers.contains(&peer_v4(CLIENT)));
 }
 
+/// A client asks for its table again in a hold, and its record of sent routes
+/// then runs out of room on an injected route. The next deleted blackhole
+/// still reaches it before the release.
+#[tokio::test(start_paused = true)]
+async fn a_resent_client_without_record_room_still_loses_a_deleted_blackhole() {
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = manager(rx);
+    let inject = |route: Route| RibUpdate::InjectRoute {
+        route,
+        reply: oneshot::channel().0,
+    };
+    let client = peer_v4(CLIENT);
+    let (first, mut second) = (v6_blackhole(), v6_blackhole());
+    second.prefix = Prefix::V6(Ipv6Prefix::new(
+        Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 2),
+        128,
+    ));
+    manager.handle_update(update(SOURCE, v4_rows(10)));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end_of_rib(SOURCE, V4));
+    drain_unicast_release(&mut manager);
+    manager.handle_update(inject(first.clone()));
+    let (up, mut outbound) = client_up(CLIENT, &[V4, V6]);
+    manager.handle_update(up);
+    for update in receive_only_waiter(peer_v4(V6_WAITER), 1, &[V6]) {
+        manager.handle_update(update);
+    }
+    assert!(manager.selection_deferred(V6));
+    let mut rows = BTreeSet::new();
+    let mut read = || {
+        while let Ok(update) = outbound.try_recv() {
+            for (prefix, _) in update.unicast_withdrawals() {
+                rows.remove(prefix);
+            }
+            rows.extend(update.announce.iter().map(|route| route.prefix));
+        }
+        rows.clone()
+    };
+    assert_eq!(read().len(), 11);
+
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer: client,
+        reply: oneshot::channel().0,
+        done: None,
+    });
+    manager.service_initial_member_replay();
+    manager.resync_dirty_peers_bounded();
+    read();
+    assert!(manager.selection_partial_caught_up(client));
+    manager.pending_group_admitted.set_test_peer_limit(1);
+    manager.handle_update(inject(second));
+    assert!(manager.force_outbound_peers.contains(&client));
+    assert!(!manager.dirty_peers.contains(&client));
+    assert!(!manager.pending_group_admitted.contains_key(&client));
+    assert_eq!(read().len(), 12);
+
+    manager.handle_update(RibUpdate::WithdrawInjected {
+        prefix: first.prefix,
+        path_id: first.path_id,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply: oneshot::channel().0,
+    });
+    manager.resync_dirty_peers_bounded();
+    assert!(manager.selection_deferred(V6));
+    let rows = read();
+    assert_eq!(rows.len(), 11);
+    assert!(!rows.contains(&first.prefix));
+}
+
 /// What ends the pages of a client's table.
 #[derive(Clone, Copy, Debug)]
 enum Stop {
