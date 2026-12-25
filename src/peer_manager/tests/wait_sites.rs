@@ -304,6 +304,10 @@ fn is_cohort_replace(update: &RibUpdate) -> bool {
     matches!(update, RibUpdate::ReplacePeerExportPolicies { .. })
 }
 
+fn is_neighbor_snapshot(update: &RibUpdate) -> bool {
+    matches!(update, RibUpdate::QueryNeighborRibSnapshots { .. })
+}
+
 fn is_authoritative_replace(update: &RibUpdate) -> bool {
     matches!(
         update,
@@ -553,6 +557,20 @@ const WAIT_SITES: &[WaitSite] = &[
         window: HELD_FOREVER,
         contract: Contract::Served,
         completion: Completion::ExportRestored,
+    },
+    WaitSite {
+        site: "policy.rs::peer_policy_update_groups",
+        awaits: "RibUpdate::QueryNeighborRibSnapshots send and reply (shared forward budget)",
+        drive: Drive::ForwardCohort {
+            import_delta: false,
+            cohort_reply: CohortReply::Authoritative,
+        },
+        rib: RibHold::Reply(is_neighbor_snapshot),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::ExportApplied,
     },
     WaitSite {
         site: "policy.rs::apply_export_policy_replacements_authoritatively",
@@ -1250,6 +1268,9 @@ fn answer_rib(
         RibUpdate::QueryPeerRetainedStale { reply, .. } | RibUpdate::QueryLocRibCount { reply } => {
             let _ = reply.send(0);
         }
+        RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. } => {
+            let _ = reply.send(super::ungrouped_snapshot_response(peers));
+        }
         RibUpdate::PublishDampeningOwners { reply, .. } => {
             let _ = reply.send(Ok(()));
         }
@@ -1311,7 +1332,7 @@ fn spawn_rib(
             RibHold::LaterReply(_, skip) => skip,
             _ => 0,
         };
-        while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
+        while let Some(update) = recv_after_clean_restore_raw(&mut rib_rx).await {
             let matcher = match hold {
                 RibHold::None | RibHold::Capacity => None,
                 RibHold::Reply(matcher)
