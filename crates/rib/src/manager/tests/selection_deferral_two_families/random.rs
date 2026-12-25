@@ -439,6 +439,9 @@ enum Extra {
     Denials,
 }
 
+/// A policy, and the injected routes that its group has had.
+type PolicyGroup = (Option<PolicyChain>, BTreeSet<(Prefix, u32)>);
+
 struct World {
     actor: Pin<Box<dyn Future<Output = RibManager>>>,
     tx: mpsc::Sender<RibUpdate>,
@@ -449,7 +452,7 @@ struct World {
     away: BTreeMap<u8, returning_client::Kept>,
     /// Each policy that clients have, and the injected routes that their
     /// group has had.
-    groups: Vec<(Option<PolicyChain>, BTreeSet<(Prefix, u32)>)>,
+    groups: Vec<PolicyGroup>,
     /// How many of the keys are in use.
     keys: usize,
     /// The sessions of the neighbors that only send.

@@ -5279,7 +5279,8 @@ impl RibManager {
                 let moved =
                     moved.unwrap_or_else(|| manager.moved_sources(source, destination));
                 let ledger_rows = manager.moved_ledger_rows(source, &moved);
-                let mut spent = first && manager.poll_budget_spent(poll_start);
+                let mut spent =
+                    first && !moved.is_empty() && manager.poll_budget_spent(poll_start);
                 while !spent && !prepared.as_slice().is_empty() {
                     checkpoint();
                     // Whole members, charged for changed denials, withdrawn
@@ -5297,7 +5298,9 @@ impl RibManager {
                         charged += ledger_rows;
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
-                                + manager.group_ribs[&source].rs_posting_count(rs_control)
+                        });
+                        charged += manager.displacing_controls(member.peer).map_or(0, |controls| {
+                            manager.group_ribs[&source].rs_posting_count(controls)
                         });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;

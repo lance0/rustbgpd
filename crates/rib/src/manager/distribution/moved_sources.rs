@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use super::{ExactExportKey, LOCAL_PEER, PeerId, Prefix, RibManager};
-use crate::adj_rib_in::AdjRibIn;
 use crate::adj_rib_out::{AdjRibOut, SharedLocalSources};
 use crate::fast_hash::FastMap;
 use crate::manager::update_groups::GroupRibOut;
@@ -23,6 +22,12 @@ pub(super) struct MovedSources {
     /// keeps them itself: others in the new group, now or later, never had
     /// them.
     withdrawn: Vec<ExemptKey>,
+}
+
+impl MovedSources {
+    pub(super) fn is_empty(&self) -> bool {
+        self.shared.is_none() && self.withdrawn.is_empty()
+    }
 }
 
 impl RibManager {
@@ -87,6 +92,14 @@ impl RibManager {
         moved.withdrawn.len() + ledger.map_or(0, std::collections::BTreeSet::len)
     }
 
+    /// The control communities that can have given `peer` an injected route
+    /// instead of its group's. A client without injected routes has none.
+    pub(super) fn displacing_controls(&self, peer: PeerId) -> Option<(u32, u32)> {
+        let rib = self.adj_ribs_out.get(&peer)?;
+        self.rs_control_context(peer)
+            .filter(|_| rib.has_local_export_sources())
+    }
+
     /// Move `peer` between the two groups. With `sent`, it was sent every
     /// row of the new one; otherwise a resync brings its record up to date.
     pub(super) fn commit_moved_member(
@@ -110,7 +123,7 @@ impl RibManager {
         // which then has an injected one. The new group may have neither.
         let mut displaced = Vec::new();
         if sent
-            && let Some(rs) = self.rs_control_context(peer)
+            && let Some(rs) = self.displacing_controls(peer)
             && let Some(rib) = self.adj_ribs_out.get(&peer)
         {
             let checkpoint = || self.replacement_checkpoint(false);
@@ -229,7 +242,9 @@ impl RibManager {
         let rib = self.adj_ribs_out.get(&peer);
         let recorded = rib.into_iter().flat_map(AdjRibOut::local_export_sources);
         let injected = self.ribs.get(&LOCAL_PEER);
-        let injected = injected.into_iter().flat_map(AdjRibIn::iter);
+        let injected = injected
+            .into_iter()
+            .flat_map(crate::adj_rib_in::AdjRibIn::iter);
         let keys: std::collections::BTreeSet<_> = recorded
             .chain(group.table.local_export_sources())
             .map(|(&key, _)| key)
