@@ -1822,7 +1822,9 @@ impl World {
                 0
             };
             let ended = |client: &Client| client.ends.len() == client.families.len();
-            if quiet > self.quiet && self.clients.iter().all(ended) {
+            // A release that sends nothing, as its only client is owed its
+            // whole table, takes several quiet polls for each small page.
+            if quiet > self.quiet.max(4_000 / self.shape.page) && self.clients.iter().all(ended) {
                 return;
             }
             let state = self.clients.iter();
@@ -2081,7 +2083,7 @@ async fn run(
     all
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Move {
     Clean,
     Batch,
@@ -2674,6 +2676,221 @@ async fn random_resends_beside_churn_match_a_new_manager() {
         world.compare();
         world.compare_denials().await;
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Beside {
+    Move(Move),
+    Limit,
+    Resend,
+    Refresh,
+    SecondHold,
+    /// A client connects while the other family is out: its first table
+    /// starts, and the rest of the release sends that table back.
+    FirstTable,
+    SecondFamily,
+    TimerExpires,
+}
+
+impl World {
+    /// Clients connect, then both senders bring rows into the hold. Clients
+    /// from before the hold have an empty record and share the release's
+    /// list. Neighbors 1 to 4 are awaited, so the first of them starts it.
+    async fn waiting_clients(&mut self, clients: &[(u8, &[Family])], batches: usize) {
+        for &(n, families) in clients {
+            let policy = (self.next(3) == 0).then(|| community_chain(0x0002_0000));
+            let policy = policy.filter(|_| self.shape.kind(n) == Kind::Plain);
+            self.connect(n, families, policy).await;
+        }
+        self.join(7).await;
+        self.join(8).await;
+        for &(n, _) in clients {
+            for family in BOTH {
+                self.end_of_rib(n, family).await;
+            }
+        }
+        for _ in 0..batches {
+            for n in [7, 8] {
+                self.announce(n, 60).await;
+            }
+        }
+        for _ in 0..50 {
+            self.poll().await;
+        }
+        assert!(self.holds.iter().all(Hold::holds_rows));
+        assert!(self.clients.iter().all(|client| client.rows.is_empty()));
+    }
+
+    /// End the hold of `family` and stop once a client has its first rows.
+    async fn halfway(&mut self, family: Family) {
+        for n in [7, 8] {
+            self.end_of_rib(n, family).await;
+        }
+        let before = self.clients[0].received;
+        while self.clients[0].received == before {
+            self.poll().await;
+        }
+        let sent = self.clients[0].received - before;
+        assert!(sent < KEYS / 4, "{}: {sent} rows at once", self.context);
+    }
+
+    async fn beside(&mut self, event: Beside) {
+        match event {
+            Beside::Move(how) => {
+                if matches!(how, Move::Clean) {
+                    self.reload(None).await;
+                } else {
+                    self.drop_policy(6, how).await;
+                }
+            }
+            Beside::Limit => {
+                self.limit(BTreeMap::from([(6, [Some(9), Some(9)])])).await;
+            }
+            Beside::Resend => {
+                let (reply, _) = oneshot::channel();
+                self.send(RibUpdate::RefreshPeerOutbound {
+                    peer: id(6),
+                    reply,
+                    done: None,
+                })
+                .await;
+            }
+            Beside::Refresh => {
+                let client = self.clients.iter_mut().find(|client| client.n == 6);
+                let client = client.unwrap();
+                client.asked[0] += 1;
+                let session_id = client.session;
+                self.send(RibUpdate::RouteRefreshRequest {
+                    queued: Arc::default(),
+                    peer: id(6),
+                    session_id,
+                    afi: V4.0,
+                    safi: V4.1,
+                })
+                .await;
+            }
+            Beside::SecondHold => self.failback(8).await,
+            Beside::FirstTable => self.start_first_table(1).await,
+            Beside::SecondFamily => {
+                for n in [7, 8] {
+                    self.end_of_rib(n, V6).await;
+                }
+            }
+            Beside::TimerExpires => self.advance(Duration::from_mins(2)).await,
+        }
+    }
+}
+
+/// Each event in the middle of a release that shares its list, alone and
+/// beside changes of listed and unlisted keys.
+#[tokio::test(start_paused = true)]
+async fn events_beside_a_shared_list_match_a_new_manager() {
+    for event in [
+        Beside::Move(Move::Clean),
+        Beside::Move(Move::Batch),
+        Beside::Move(Move::Paced),
+        Beside::Move(Move::Single),
+        Beside::Limit,
+        Beside::Resend,
+        Beside::Refresh,
+        Beside::SecondHold,
+        Beside::FirstTable,
+        Beside::SecondFamily,
+        Beside::TimerExpires,
+    ] {
+        for (seed, families) in [(1, &BOTH[..1]), (2, &BOTH[..1]), (3, &BOTH), (4, &BOTH)] {
+            for other_first in [false, true] {
+                let mut world = World::shaped(seed, None, |shape, _| {
+                    shape.kinds = [Kind::Plain; 3];
+                    shape.reflector = false;
+                    shape.threshold = 1;
+                    shape.build = 1;
+                    shape.page = 2;
+                });
+                world.context = format!("{event:?} {families:?} {other_first} {}", world.context);
+                world
+                    .waiting_clients(&[(5, families), (6, families), (2, families)], 6)
+                    .await;
+                if other_first {
+                    for n in [7, 8] {
+                        world.end_of_rib(n, V6).await;
+                    }
+                    for _ in 0..400 {
+                        world.poll().await;
+                    }
+                }
+                let staged = event == Beside::SecondHold;
+                if staged {
+                    // The rows go out while one sender still owes a refresh.
+                    world.failback(7).await;
+                    world.announce(8, 60).await;
+                }
+                let before = list_keys();
+                world.halfway(V4).await;
+                assert!(other_first && families.len() == 2 || list_keys() > before);
+                world.beside(event).await;
+                for count in [0, 3, 12] {
+                    world.announce(7, count).await;
+                    world.withdraw(8, count).await;
+                    world.poll().await;
+                }
+                world.finish().await;
+                world.compare();
+            }
+        }
+    }
+}
+
+fn list_keys() -> usize {
+    let work = crate::manager::slice_timing::group_work();
+    work.get("release_list_keys").copied().unwrap_or(0)
+}
+
+/// Clients of all kinds wait in the hold of one or both families. While the
+/// release goes to them in small pages, anything can happen.
+#[tokio::test(start_paused = true)]
+async fn random_shared_releases_match_a_new_manager() {
+    let first = setting("HOLD_FIRST", 0);
+    let (mut shared, mut count) = (0, 0);
+    let mut causes = BTreeMap::new();
+    for seed in first..first + setting("HOLD_SEEDS", 60) {
+        let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, limit, |shape, pick| {
+            shape.page = 2 + pick(12);
+            shape.failback = true;
+            shape.control = pick(4) == 0;
+            shape.blackholes = pick(3) == 0;
+            shape.local |= shape.blackholes;
+            shape.deny = pick(3) == 0;
+        });
+        let families = [&BOTH[..1], &BOTH[1..], &BOTH[..]];
+        // An awaited neighbor without a family would end that hold early.
+        let clients = [5, 6, 1, 2, 3, 4].map(|n| {
+            let family = if n > 4 { world.next(3) } else { 2 };
+            (n, families[family])
+        });
+        let clients = &clients[..2 + world.next(5)];
+        let batches = 1 + world.next(5);
+        let before = list_keys();
+        world.waiting_clients(clients, batches).await;
+        let family = BOTH[world.next(2)];
+        for n in [7, 8] {
+            world.end_of_rib(n, family).await;
+        }
+        for _ in 0..setting("HOLD_STEPS", 50) {
+            for _ in 0..world.next(3) {
+                world.poll().await;
+            }
+            world.step().await;
+        }
+        world.finish().await;
+        world.compare();
+        world.fallbacks(&mut causes);
+        shared += usize::from(list_keys() > before);
+        count += 1;
+    }
+    eprintln!("{shared} of {count} histories shared a list; fallbacks {causes:?}");
+    assert!(shared * 4 > count * 3, "{shared} of {count}");
 }
 
 /// Loc-RIB rows a policy move of client 6 reads to learn whether its new table

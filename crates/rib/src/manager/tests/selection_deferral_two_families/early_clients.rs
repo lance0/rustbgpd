@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn early_client(n: u8) -> Ipv4Addr {
+pub(super) fn early_client(n: u8) -> Ipv4Addr {
     Ipv4Addr::new(192, 0, 2, 10 + n)
 }
 
@@ -78,7 +78,7 @@ fn early_client_proof_work_is_bounded_by_the_release_page() {
 }
 
 // The sources differ in peer and next hop; the replacement changes only its next hop.
-type Table = BTreeMap<(Prefix, u32), (PeerId, IpAddr)>;
+pub(super) type Table = BTreeMap<(Prefix, u32), (PeerId, IpAddr)>;
 
 fn receive(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, table: &mut Table) -> usize {
     let mut markers = 0;

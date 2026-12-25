@@ -204,6 +204,8 @@ async fn change_before_the_marker(
 async fn change_between_the_markers(how: How, count: u8, known: bool, turns: usize) -> bool {
     let mut world = World::new(4, None, false);
     world.shape.kinds = [Kind::Plain; 3];
+    // One release page, so that `turns` counts the End-of-RIB turns.
+    TEST_PAGE_ROWS.set(crate::loc_rib::REGISTRATION_PAGE_SIZE);
     world.context = format!("{how:?}, {count} clients, known {known}, {turns} turns");
     let families = &BOTH[..1];
     let old = chain(0x0002_0002, true);
