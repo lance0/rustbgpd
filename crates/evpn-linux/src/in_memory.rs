@@ -2752,6 +2752,11 @@ impl InMemoryHandle {
             .set_vxlans(vxlans);
     }
 
+    /// Replace the fake VRF inventory wholesale.
+    pub fn set_vrfs(&self, vrfs: BTreeMap<String, KernelVrfLinkInfo>) {
+        self.state.lock().expect("poisoned").kernel.set_vrfs(vrfs);
+    }
+
     /// Set the probe outcome for one instance.
     pub fn set_probe(&self, vni: EvpnInstanceId, probe: InstanceProbe) {
         self.state
