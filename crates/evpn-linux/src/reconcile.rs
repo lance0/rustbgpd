@@ -3962,6 +3962,22 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     self.state.l3_neighbors_tried.insert(row, l3_now_ms);
                 }
+                if l3_mac_change_held(
+                    op,
+                    &self.state.l3_owned,
+                    &failed_neighbor_keys,
+                    &failed_fdb_keys,
+                ) {
+                    tracing::debug!(?op, "L3 op waits for the other row of a Router MAC change");
+                    record_l3_prerequisite_failure(
+                        op,
+                        &mut failed_neighbor_keys,
+                        &mut failed_fdb_keys,
+                        &mut failed_l3_group_keys,
+                    );
+                    l3_pass_had_failures = true;
+                    continue;
+                }
                 if let crate::dataplane::DataplaneOp::AddRemoteIpRoute {
                     prefix,
                     l3vxlan_ifindex,
@@ -14622,6 +14638,45 @@ fn managed_op_key(op: &DataplaneOp) -> Option<ManagedNetdevOpKey> {
         DataplaneOp::CreateManagedVlanUpper { name, .. } => Some(ManagedNetdevOpKey::new(11, name)),
         DataplaneOp::RemoveManagedVlanUpper { name, .. } => Some(ManagedNetdevOpKey::new(12, name)),
         _ => None,
+    }
+}
+
+/// Routes stay while the Router MAC of their next hop changes, so the old
+/// neighbor and FDB rows must work until the new ones do. True for a neighbor
+/// that would name a MAC whose FDB row this pass could not write, and for the
+/// removal of the FDB row that such a neighbor, or one that this pass could
+/// not write, still uses.
+fn l3_mac_change_held(
+    op: &DataplaneOp,
+    owned: &crate::l3_diff::L3OwnedState,
+    failed_neighbor_keys: &std::collections::HashSet<(u32, IpAddr)>,
+    failed_fdb_keys: &std::collections::HashSet<(u32, MacAddress)>,
+) -> bool {
+    match op {
+        DataplaneOp::AddL3Neighbor {
+            l3vxlan_ifindex,
+            next_hop,
+            router_mac,
+            ..
+        } => {
+            failed_fdb_keys.contains(&(*l3vxlan_ifindex, *router_mac))
+                && owned
+                    .kernel_neighbors
+                    .get(&(*l3vxlan_ifindex, *next_hop))
+                    .is_some_and(|row| row.value != *router_mac)
+        }
+        DataplaneOp::RemoveL3VxlanFdb {
+            l3vxlan_ifindex,
+            router_mac,
+            ..
+        } => failed_neighbor_keys.iter().any(|key| {
+            key.0 == *l3vxlan_ifindex
+                && owned
+                    .kernel_neighbors
+                    .get(key)
+                    .is_some_and(|row| row.value == *router_mac)
+        }),
+        _ => false,
     }
 }
 

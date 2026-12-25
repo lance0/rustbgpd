@@ -1,0 +1,160 @@
+//! The Router MAC of a remote VTEP changes while its next hop stays. The
+//! kernel routes stay in place, whatever happens to the writes of the FDB
+//! and neighbor rows.
+
+use super::*;
+use rustbgpd_evpn_linux::in_memory::InMemoryL3VxlanFdbTarget;
+
+fn hop() -> IpAddr {
+    ipa("10.0.0.2")
+}
+
+fn other_prefix() -> EvpnIpPrefixValue {
+    EvpnIpPrefixValue::V4(Ipv4Prefix::new([203, 0, 113, 0].into(), 24))
+}
+
+fn prefixes(router_mac: MacAddress) -> RemoteIpPrefixTable {
+    let mut table = RemoteIpPrefixTable::new();
+    for prefix in [l3_prefix(), other_prefix()] {
+        let vni = l3_vrf_id().as_u32();
+        table.insert_resolved(
+            l3_vrf_id(),
+            RemoteIpPrefixEntry::single(prefix, hop(), vni, router_mac),
+        );
+    }
+    table
+}
+
+fn write_fdb() -> DataplaneOp {
+    DataplaneOp::AddL3VxlanFdb {
+        vrf_id: l3_vrf_id(),
+        l3vxlan_ifindex: L3_IFINDEX,
+        router_mac: mac(8),
+        dst: hop().into(),
+    }
+}
+
+fn write_neighbor() -> DataplaneOp {
+    DataplaneOp::AddL3Neighbor {
+        vrf_id: l3_vrf_id(),
+        l3vxlan_ifindex: L3_IFINDEX,
+        next_hop: hop(),
+        router_mac: mac(8),
+    }
+}
+
+/// No route was removed, and the MAC in the neighbor row has an FDB row to
+/// the VTEP. Returns that MAC.
+fn sent_with(h: &InMemoryHandle) -> MacAddress {
+    let removed = |op: &DataplaneOp| matches!(op, DataplaneOp::RemoveRemoteIpRoute { .. });
+    assert!(!h.l3_op_log().iter().any(removed), "{:?}", h.l3_op_log());
+    for prefix in [l3_prefix(), other_prefix()] {
+        assert_eq!(h.l3_routes()[&(L3_TABLE_ID, prefix)].next_hop, hop());
+    }
+    let router_mac = h.l3_neighbors()[&(L3_IFINDEX, hop())].router_mac;
+    assert_eq!(
+        h.l3_vxlan_fdb()[&(L3_IFINDEX, router_mac)].target,
+        InMemoryL3VxlanFdbTarget::SingleDst { dst: hop().into() }
+    );
+    router_mac
+}
+
+/// The new MAC is in use, the old FDB row is gone, and a withdrawal still
+/// removes every row.
+async fn finish(mut h: Harness, generation: u64) {
+    assert_eq!(sent_with(&h.handle), mac(8));
+    assert_eq!(h.handle.l3_vxlan_fdb().len(), 1);
+    let vrfs = l3_ip_vrfs();
+    publish_l3(&mut h, generation, &vrfs, RemoteIpPrefixTable::new()).await;
+    assert!(h.handle.l3_routes().is_empty());
+    assert!(h.handle.l3_neighbors().is_empty());
+    assert!(h.handle.l3_vxlan_fdb().is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn routes_stay_and_the_fdb_row_comes_first() {
+    let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+    let before = h.handle.l3_op_log().len();
+    publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+    assert_eq!(
+        h.handle.l3_op_log()[before..],
+        [
+            write_fdb(),
+            write_neighbor(),
+            DataplaneOp::RemoveL3VxlanFdb {
+                vrf_id: l3_vrf_id(),
+                l3vxlan_ifindex: L3_IFINDEX,
+                router_mac: l3_router_mac(),
+            },
+        ]
+    );
+    finish(h, 3).await;
+}
+
+/// The old rows stay in use until both new ones are written.
+#[tokio::test(start_paused = true)]
+async fn a_failed_row_keeps_the_old_rows_until_a_later_pass() {
+    type Fail = fn(&InMemoryHandle, DataplaneOp);
+    let failures: [(&str, Fail); 4] = [
+        ("transient", |h, op| h.inject_failure_io(Some(op))),
+        ("refused", |h, op| {
+            h.inject_failure_permission_denied(Some(op));
+        }),
+        ("no reply, written", |h, op| h.inject_lost_reply(op, true)),
+        ("no reply, not written", |h, op| {
+            h.inject_lost_reply(op, false);
+        }),
+    ];
+    for op in [write_fdb(), write_neighbor()] {
+        for (name, fail) in failures {
+            let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+            fail(&h.handle, op.clone());
+            publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+            let new = name == "no reply, written" && op == write_neighbor();
+            let expected = if new { mac(8) } else { l3_router_mac() };
+            assert_eq!(sent_with(&h.handle), expected, "{name}: {op:?}");
+            next_periodic_report(&mut h).await;
+            finish(h, 3).await;
+        }
+    }
+}
+
+/// Another program holds the FDB key of the new MAC. Its row stays, and the
+/// old rows stay in use until it is gone.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_fdb_row_keeps_the_old_rows() {
+    let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, mac(8), ipa("10.9.9.9"), false);
+    publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+    for _ in 0..2 {
+        assert_eq!(sent_with(&h.handle), l3_router_mac());
+        assert!(!h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, mac(8))].marked);
+        next_periodic_report(&mut h).await;
+    }
+    let removed = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, mac(8));
+    assert!(removed.is_some());
+    next_periodic_report(&mut h).await;
+    finish(h, 3).await;
+}
+
+/// Another program took over the key of one route. Its route stays, and the
+/// other prefix changes its MAC.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_route_is_not_replaced() {
+    let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+    let foreign = ipa("10.9.9.9");
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, l3_prefix(), L3_IFINDEX, foreign, false);
+    for generation in 2..4 {
+        publish_l3(&mut h, generation, &l3_ip_vrfs(), prefixes(mac(8))).await;
+        let routes = h.handle.l3_routes();
+        assert_eq!(routes[&(L3_TABLE_ID, l3_prefix())].next_hop, foreign);
+        assert!(!routes[&(L3_TABLE_ID, l3_prefix())].marked);
+        assert_eq!(routes[&(L3_TABLE_ID, other_prefix())].next_hop, hop());
+        let neighbor = h.handle.l3_neighbors()[&(L3_IFINDEX, hop())];
+        assert_eq!(neighbor.router_mac, mac(8));
+    }
+    h.shutdown().await;
+}
