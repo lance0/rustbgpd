@@ -325,7 +325,10 @@ fn vpn_clients_with_one_wire_encoding_probe_a_shared_payload_once() {
     assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
     assert_eq!(longer.probe_count(), routes);
     assert!(!manager.peer_unexportable.contains_key(&client(5)));
+    // Now it shares again. Members are visited in no fixed order, so it may
+    // be the one that probes for the others.
+    let before = probes(&same) + longer.probe_count();
     receive_vpn_with(&mut manager, 140);
     assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
-    assert_eq!(longer.probe_count(), routes);
+    assert_eq!(probes(&same) + longer.probe_count(), before + routes);
 }
