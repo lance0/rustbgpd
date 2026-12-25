@@ -58,6 +58,42 @@ other rules hold in these states: the next resync brings the client down to the
 limit. [ADR-0113](../../docs/adr/0113-outbound-prefix-limits.md) documents the
 gap.
 
+## Replay in the RIB
+
+The [replay test](../../crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.rs)
+puts random histories of this model through the RIB, once with resyncs in one
+turn and once in pages. After each event it compares how many current and how
+many withdrawn prefixes the client holds, the usage that the RIB shows, and
+whether it accepted the limit. No message may add a prefix and leave the client
+above its limit. It is an ordinary `cargo test` and needs no TLC.
+
+[cases.sh](cases.sh) writes the
+[histories](../../crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.txt):
+375 of 12 events, each of which begins with a client that stops reading. After a
+change to the model, write that file again:
+
+```sh
+formal/outbound-limits/cases.sh >crates/rib/src/manager/tests/outbound_prefix_limits/model_cases.txt
+```
+
+`just check-outbound-limits` fails while the file is not current. To replay
+others, such as 5000 of 24 events with seed 7, set `OUTBOUND_LIMIT_CASES` to the
+absolute path of a file from `formal/outbound-limits/cases.sh 5000 24 7`.
+
+A difference means that the model or the RIB is wrong; the replay can't tell
+which. It can't see a rule that is wrong in both. A history can't express:
+
+- An event in the middle of the RIB's work: between two pages, or between a
+  resync and the resend that follows it. [LimitCases](LimitCases.tla) lets the
+  RIB finish after each event.
+- Several prefixes in one event, or a client that reads only some messages.
+- Which prefixes the client holds. The test compares numbers, because the model
+  leaves open which ones a limit admits.
+- A resend that repeats what the client has, or the work it takes.
+- The `blocking` mark, gauges, BMP statistics and the advertised list.
+- A second limited client, whose resend waits for a later turn.
+- What the model leaves out, see [Limits](#limits).
+
 ## Where the rules come from
 
 No RFC defines this limit.
