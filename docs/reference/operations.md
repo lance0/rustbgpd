@@ -4711,6 +4711,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `GR restart marker` | INFO | Restart marker written or read |
 | `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
 | `the GR restart marker could not be written again before the sessions close` | WARN | The marker from the start of the stop is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
+| `the prepared restart had run out, so every neighbor is sent the ordinary Cease` | WARN | `rbgp prepare-restart` was run more than 5 minutes before this SIGTERM or SIGINT, and was neither repeated nor canceled. Neighbors with plain graceful restart remove the routes. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
 | `max prefix exceeded` | WARN | Peer exceeded its aggregate max-prefix bound and the session closes with Cease. Per-family variants: `per-family max prefix exceeded`, `pre-policy received max prefix exceeded` and `per-prefix Add-Path receive limit exceeded`, each with `afi`/`safi` |
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down; the `error` field carries `max-prefix limit exceeded: …`. The `explicit enable required` variant means no automatic restart is configured |
@@ -6365,9 +6366,16 @@ keeps the routes, and why:
 
 The time shown is rustbgpd's own `gr_restart_time`, plus `llgr_stale_time` when
 both sides negotiated long-lived graceful restart. It starts when the sessions
-close. If the daemon isn't back by then, the neighbors remove the routes. Until
-then they forward on routes that nobody updates, so don't prepare a stop that
-isn't a restart: `systemctl stop` is a SIGTERM too. One of the daemon's last log
+close. If the daemon isn't back by then, the neighbors remove the routes. The
+last line of the output gives the shortest time in the list:
+
+```text
+After the stop, the daemon must be back within 00:00:40, or the first neighbor removes its routes.
+```
+
+With `--json`, it is the smallest `keeps_routes_seconds` above 0. While the
+daemon is stopped, the neighbors forward on routes that nobody updates, so don't
+prepare a stop that isn't a restart: `systemctl stop` is a SIGTERM too. One of the daemon's last log
 lines gives the time left for the neighbor with the shortest time in the list.
 The neighbor's own limits can be shorter.
 
@@ -6380,7 +6388,9 @@ The neighbor's own limits can be shorter.
   [`gr_eor_grace_time` and `gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window).
 - Run it again to start a new 5 minutes. If that is refused or fails, the
   earlier preparation has ended too. `rbgp prepare-restart --cancel` ends it.
-  It is kept in memory only, so the next start doesn't know it.
+  It is kept in memory only, so the next start doesn't know it. If a
+  preparation has run out, a stop by SIGTERM or SIGINT logs a WARN and sends
+  every neighbor the Cease.
 - It is refused (`FAILED_PRECONDITION`) while the last start isn't finished:
   neighbors would remove the routes that aren't back yet.
 - `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after

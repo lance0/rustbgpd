@@ -8058,6 +8058,9 @@ async fn run<T>(
     sd_notify.stopping();
     // Read once, now. The Shutdown RPC stops the daemon for good and a failed
     // component stops it without a plan, so neither uses a preparation.
+    if stopped_by_signal && daemon_gate.prepared_restart_expired() {
+        warn!("the prepared restart had run out, so every neighbor is sent the ordinary Cease");
+    }
     let mut restart_prepared = daemon_gate.take_prepared_restart() && stopped_by_signal;
     runtime_config_lock.close();
     let _ = dampening_control_stop.send(true);
