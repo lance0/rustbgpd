@@ -573,6 +573,7 @@ impl<'a> Lowerer<'a> {
             asn_set_names: self.asn_set_names.clone(),
             datasets: std::mem::take(&mut self.datasets),
             local_asn: None,
+            reads: None,
         })
     }
 
@@ -599,6 +600,7 @@ impl<'a> Lowerer<'a> {
             asn_set_names: self.asn_set_names.clone(),
             datasets: std::mem::take(&mut self.datasets),
             local_asn: None,
+            reads: None,
         }
     }
 
@@ -648,6 +650,7 @@ impl<'a> Lowerer<'a> {
             asn_set_names: std::mem::take(&mut self.asn_set_names),
             datasets: std::mem::take(&mut self.datasets),
             local_asn: None,
+            reads: None,
         };
         let member =
             crate::compile::splice_compiled(&[(donor.policies[0].name.clone(), &donor, 0)]);
