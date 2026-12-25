@@ -7566,6 +7566,7 @@ async fn run<T>(
     let mut grpc_exited = false;
     let mut dampening_control_exited = false;
     let mut rpc_shutdown_closed = false;
+    let mut stopped_by_signal = false;
     loop {
         if initial_peer_boot_failed {
             break;
@@ -7582,10 +7583,12 @@ async fn run<T>(
             biased;
             _ = sigint.recv() => {
                 info!("received SIGINT");
+                stopped_by_signal = true;
                 break;
             }
             _ = sigterm.recv() => {
                 info!("received SIGTERM");
+                stopped_by_signal = true;
                 break;
             }
             changed = rpc_shutdown_rx.changed(), if !rpc_shutdown_closed => {
@@ -8013,6 +8016,9 @@ async fn run<T>(
     // watchdog registrations and the acquire-to-registration physical gap.
     daemon_gate.begin_shutdown();
     sd_notify.stopping();
+    // Read once, now. The Shutdown RPC stops the daemon for good and a failed
+    // component stops it without a plan, so neither uses a preparation.
+    let mut restart_prepared = daemon_gate.take_prepared_restart() && stopped_by_signal;
     runtime_config_lock.close();
     let _ = dampening_control_stop.send(true);
     info!("initiating coordinated shutdown");
@@ -8171,6 +8177,7 @@ async fn run<T>(
         );
     }
 
+    let mut marker_visible = false;
     if !initial_peer_boot_failed && let Some(restart_time_secs) = restart_time_secs {
         let restart_duration = Duration::from_secs(restart_time_secs);
         let store = gr_restart_marker_store.clone();
@@ -8207,6 +8214,7 @@ async fn run<T>(
                 );
             }
             if let Some(visible) = publication.visible {
+                marker_visible = true;
                 let outcome = visible.outcome;
                 if visible.durability == GrRestartMarkerDurability::VisibleDirectorySyncUncertain {
                     warn!(
@@ -8397,6 +8405,20 @@ async fn run<T>(
         warn!(reason, "stopped waiting for EVPN Type 3 IMET withdrawal");
     }
 
+    // Without the marker the next start is not a restart to the neighbors, so
+    // they must not keep routes for it.
+    if restart_prepared && !marker_visible {
+        warn!(
+            "prepared restart: the restart marker was not written, so every neighbor is sent a Cease"
+        );
+        restart_prepared = false;
+    }
+    if restart_prepared {
+        info!(
+            "prepared restart: neighbors with plain graceful restart are closed without a NOTIFICATION and keep the routes"
+        );
+    }
+
     // The sessions close in batches. From here the RIB sends nothing more, so
     // that the routes of a session closed early are not withdrawn from a
     // neighbor that is still up and keeps them through the restart. The end
@@ -8417,7 +8439,12 @@ async fn run<T>(
     // peers (unless the supervision arm already observed its exit and consumed
     // the handle).
     let peer_manager_drain = shutdown_wait(None, &stop_waiting, async {
-        let _ = peer_mgr_tx.send(PeerManagerCommand::Shutdown).await;
+        let stop = if restart_prepared {
+            PeerManagerCommand::ShutdownForRestart
+        } else {
+            PeerManagerCommand::Shutdown
+        };
+        let _ = peer_mgr_tx.send(stop).await;
         if !peer_mgr_exited && let Err(e) = peer_mgr_handle.await {
             error!(error = %e, "peer manager task panicked");
         }
@@ -8429,6 +8456,7 @@ async fn run<T>(
             "stopped waiting for the peer manager; peers may not receive a Cease"
         );
     }
+    let sessions_closed = std::time::Instant::now();
 
     // 2.3 ADR-0140 clean-shutdown release: with the EVPN sessions closed,
     // raise every link the core-isolation hold took down, through the
@@ -8530,6 +8558,12 @@ async fn run<T>(
     drop(metrics_stop);
     if !metrics_supervisor_exited && let Err(error) = metrics_handle.await {
         error!(%error, "metrics/readiness supervisor panicked");
+    }
+    if restart_prepared && let Some(restart_time_secs) = restart_time_secs {
+        info!(
+            seconds = restart_time_secs.saturating_sub(sessions_closed.elapsed().as_secs()),
+            "prepared restart: start the daemon again now; the neighbors with the longest restart time remove the kept routes in this many seconds"
+        );
     }
     info!("rustbgpd exiting");
     component_failed
@@ -11026,7 +11060,7 @@ mod tests {
             ),
             find("imet_controller.withdraw_all(&rib_tx).await"),
             find("rib_tx.send(RibUpdate::CloseOutbound)"),
-            find("peer_mgr_tx.send(PeerManagerCommand::Shutdown).await"),
+            find("peer_mgr_tx.send(stop).await"),
             find("if let Some(handle) = blackhole_handle"),
             find("if let Some(handle) = fib_runtime_handle"),
             find("bfd_runtime_handle.shutdown().await"),
@@ -11039,9 +11073,7 @@ mod tests {
             "coordinated shutdown must attempt peer-visible withdrawals before Cease"
         );
         assert_eq!(
-            production
-                .matches("send(PeerManagerCommand::Shutdown)")
-                .count(),
+            production.matches("peer_mgr_tx.send(stop)").count(),
             1,
             "coordinated shutdown must retain one PeerManager shutdown command"
         );

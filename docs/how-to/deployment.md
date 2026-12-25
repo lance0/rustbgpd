@@ -879,8 +879,12 @@ systemctl reload rustbgpd            # SIGHUP → config reload
 sudo rbgp reload                     # SIGHUP, wait, print the outcome receipt
 rbgp config last-reload              # outcome of the latest settled reload
 rbgp config diff /etc/rustbgpd/config.toml  # installed file vs running config
+rbgp prepare-restart && systemctl restart rustbgpd  # restart; neighbors with graceful restart keep the routes
 systemctl restart rustbgpd           # full restart (state drained)
 ```
+
+[Planned restart](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
+explains which neighbors keep the routes and for how long.
 
 ## Docker / Docker Compose
 
@@ -1283,7 +1287,11 @@ file inside the read-only config mount. Put any overrides beside
 `RUSTBGPD_IMAGE` in the environment file. `/etc/default/rustbgpd-container`
 stays root-owned and outside the uid-999 config directory because it chooses
 the image and host bind mounts for the unit that starts as root. An upgrade is
-one image-tag edit followed by `systemctl restart rustbgpd-container`; version
+one image-tag edit followed by `systemctl restart rustbgpd-container`. Run
+`docker exec rustbgpd rbgp prepare-restart` just before it to let neighbors with
+plain graceful restart
+[keep the routes](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors);
+this needs the state directory to survive the restart, as it does here. Version
 tags still omit the leading `v`. `RUSTBGPD_IMAGE` must be non-empty and is
 required; the unit checks it before its best-effort pull.
 
@@ -1691,7 +1699,8 @@ scaling out.
    ```sh
    sudo systemctl restart rustbgpd
    # FRR should retain the routes during the restart window; rustbgpd
-   # advertises R=1 in the GR capability on the next OPEN.
+   # advertises R=1 in the GR capability on the next OPEN. A neighbor without
+   # Notification GR needs `rbgp prepare-restart` first.
    ```
 
 7. **Observability sanity-check.** Read at least one Prometheus counter

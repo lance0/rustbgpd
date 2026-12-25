@@ -1,3 +1,8 @@
+use std::time::Duration;
+
+use rustbgpd_wire::Capability;
+use tokio::io::AsyncReadExt;
+
 use super::{
     Afi, ControlFlow, Event, MaxPrefixScope, Message, NotificationCode, PeerCommand, PeerSession,
     PeerSessionState, RibUpdate, RouteRefreshMessage, Safi, SessionNotificationDirection,
@@ -364,6 +369,118 @@ impl PeerSession {
         self.hard_reset_teardown = false;
         self.close_tcp();
         self.timers.stop_all();
+    }
+
+    /// How a prepared restart closes this session: the one decision behind
+    /// the stop itself and the report before it. Without a NOTIFICATION only
+    /// where that keeps our routes at the peer (a Graceful Restart helper
+    /// that did not negotiate RFC 8538) and we do not forward for it: kernel
+    /// and EVPN state goes away with the daemon, so kept routes would lead
+    /// traffic here to be dropped.
+    pub(super) fn prepared_restart_close(
+        &self,
+        negotiated: &rustbgpd_fsm::NegotiatedSession,
+    ) -> crate::PreparedRestartClose {
+        let close = |without_notification, keeps_routes_for, reason| crate::PreparedRestartClose {
+            without_notification,
+            keeps_routes_for,
+            reason,
+        };
+        let Some(keeps) = self
+            .helper_keeps_ours_for(negotiated)
+            .filter(|keeps| !keeps.is_zero())
+        else {
+            return close(false, Duration::ZERO, "no graceful restart");
+        };
+        if negotiated.peer_notification_gr {
+            return close(false, keeps, "notification graceful restart");
+        }
+        let families = &negotiated.negotiated_families;
+        let kernel = self
+            .config
+            .local_forwarding_state
+            .as_ref()
+            .map(crate::config::ForwardingStateSource::kernel_families)
+            .unwrap_or_default();
+        let refused = if families.contains(&(Afi::L2Vpn, Safi::Evpn)) {
+            "EVPN neighbor"
+        } else if families.iter().any(|family| kernel.contains(family)) {
+            "routes installed in the kernel"
+        } else if self.config.interface_only {
+            "interface-only neighbor"
+        } else if self.config.accepted_dynamic_range.is_some() {
+            "dynamic neighbor"
+        } else {
+            return close(true, keeps, "graceful restart");
+        };
+        close(false, Duration::ZERO, refused)
+    }
+
+    /// Stop for a prepared restart; see [`Self::prepared_restart_close`].
+    async fn shutdown_for_restart(&mut self) {
+        let without_notification = self.fsm.state() == SessionState::Established
+            && self
+                .negotiated
+                .as_ref()
+                .is_some_and(|neg| self.prepared_restart_close(neg).without_notification);
+        if !without_notification {
+            return self.shutdown_actor(false, None, false, None).await;
+        }
+        self.stop_requested = true;
+        self.reconnect_timer = None;
+        let started = tokio::time::Instant::now();
+        if self.drain_outbound_before_close().await {
+            // The drain raised a Cease/8, so this close already has one.
+            self.finish_drain_teardown().await;
+        } else {
+            self.close_without_notification(started).await;
+        }
+        self.close_tcp();
+        self.timers.stop_all();
+    }
+
+    /// Send what is queued, end our side with a FIN, and read until the peer
+    /// ends its side: unread input would turn the close into a reset, and a
+    /// reset can discard our last updates at the peer. All of it stays inside
+    /// the limit of an ordinary close.
+    async fn close_without_notification(&mut self, started: tokio::time::Instant) {
+        let drained = self.pending_outbound.is_none()
+            && self.pending_replay.is_none()
+            && self.outbound_rx.is_empty();
+        let read_half = self.read_half.take();
+        let writer = self.writer_join.take();
+        // With its senders gone and no NOTIFICATION queued, the writer sends
+        // its whole queue and then the FIN.
+        self.close_tcp();
+        let flush = async {
+            match writer {
+                Some(writer) => matches!(writer.await, Ok(Ok(()))),
+                None => false,
+            }
+        };
+        let discard_input = async {
+            let Some(mut read_half) = read_half else {
+                return;
+            };
+            let mut input = vec![0_u8; 16 * 1024];
+            let until_peer_closes =
+                async { while matches!(read_half.read(&mut input).await, Ok(read) if read > 0) {} };
+            let _ = tokio::time::timeout_at(
+                started + super::writer::CLOSE_WRITE_LIMIT,
+                until_peer_closes,
+            )
+            .await;
+        };
+        // Both at once: a peer blocked on its own writes may not read ours.
+        let (flushed, ()) = tokio::join!(flush, discard_input);
+        if drained && flushed {
+            info!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart");
+        } else {
+            warn!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart, before every queued update was sent; the neighbor may keep changed routes until it has this daemon's routes again");
+        }
+        self.latch_local_no_notification();
+        self.record_transport_cause("closed for a prepared restart".to_owned());
+        self.drive_fsm(Event::TcpConnectionFails).await;
     }
 
     /// `ManualStop`. A final stop (`hard_reset`: a disable or a deletion)
@@ -1560,6 +1677,7 @@ impl PeerSession {
                 });
                 Some(crate::NegotiatedSessionState {
                     restart_negotiated: self.restart_negotiated(negotiated),
+                    prepared_restart: self.prepared_restart_close(negotiated),
                     bmp_peer_up_pending: self.bmp_peer_up_pending(),
                     local_address: self.export_encoder.snapshot().local_addr(),
                     import_next_hop_self: self.pre_policy_next_hop_self(),
@@ -2057,6 +2175,10 @@ impl PeerSession {
             }
             PeerCommand::Shutdown => {
                 self.shutdown_actor(false, None, false, None).await;
+                ControlFlow::Break(())
+            }
+            PeerCommand::ShutdownForRestart => {
+                self.shutdown_for_restart().await;
                 ControlFlow::Break(())
             }
             PeerCommand::ShutdownForReplacement {
@@ -2684,6 +2806,26 @@ impl PeerSession {
                 )
                 .1
                 .is_empty())
+    }
+
+    /// How long the peer, as our helper, holds our routes after a close that
+    /// lets it: the restart time we advertised, then the Long-Lived Stale Time
+    /// we advertised when the LLGR capability was exchanged (RFC 4724 §4.2,
+    /// RFC 9494 §4.2). Its own stale times bound its retention of nothing of
+    /// ours. Any GR capability makes it a helper, listed families or not
+    /// (RFC 4724 §3).
+    pub(super) fn helper_keeps_ours_for(
+        &self,
+        negotiated: &rustbgpd_fsm::NegotiatedSession,
+    ) -> Option<Duration> {
+        let has = |wanted: fn(&Capability) -> bool| negotiated.peer_capabilities.iter().any(wanted);
+        (self.config.peer.graceful_restart
+            && has(|capability| matches!(capability, Capability::GracefulRestart { .. })))
+        .then(|| {
+            let llgr = has(|c| matches!(c, Capability::LongLivedGracefulRestart(_)));
+            let stale = if llgr { self.config.llgr_stale_time } else { 0 };
+            Duration::from_secs(u64::from(self.config.peer.gr_restart_time) + u64::from(stale))
+        })
     }
 
     /// The session is Established and its [`Self::restart_negotiated`] holds,

@@ -143,6 +143,7 @@ service PeerGroupService { /* List/Get/Set/Delete groups, Set/Clear neighbor mem
 // Daemon control and health
 service ControlService {
   rpc Shutdown(ShutdownRequest)     returns (ShutdownResponse);
+  rpc PrepareRestart(PrepareRestartRequest) returns (PrepareRestartResponse);
   rpc CheckLiveness(CheckLivenessRequest) returns (CheckLivenessResponse);
   rpc GetHealth(HealthRequest)      returns (HealthResponse);
   rpc GetMetrics(MetricsRequest)    returns (MetricsResponse);
@@ -332,7 +333,9 @@ is never dropped. The common path follows
    independently of a session task blocked on RIB delivery
    ([ADR-0078](../adr/0078-inbound-rib-backpressure.md)).
 5. Send the sole PeerManager shutdown command, which initiates
-   Cease/Administrative Shutdown (subcode 2), and await peer teardown.
+   Cease/Administrative Shutdown (subcode 2), and await peer teardown. After
+   [`rbgp prepare-restart`](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
+   neighbors with plain Graceful Restart are closed without the Cease.
 6. Drain local-only BLACKHOLE and general-FIB state, BFD sessions, and EVPN
    Linux dataplane state, followed by the remaining daemon services.
 

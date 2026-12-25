@@ -1440,6 +1440,19 @@ generationless marker. This does not extend RFC 4724 semantics: startup never
 restores or advertises cached routes. Configured kernel installers still
 advertise forwarding-state bits clear.
 
+RFC 4724 §4.2 has a helper keep the routes when the TCP connection ends, and §4
+leaves a session ended by a NOTIFICATION to the ordinary RFC 4271 procedures,
+which remove them. An ordinary stop sends a Cease, so only RFC 8538 neighbors
+keep the routes. After
+[`rbgp prepare-restart`](operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
+the next SIGTERM or SIGINT sends static neighbors with plain Graceful Restart
+the queued updates and then a FIN, with no NOTIFICATION. RFC 4271 §8.2.2 has a
+ManualStop send a Cease; this deliberately doesn't, for the one stop the
+operator prepared. The daemon keeps reading until the neighbor closes its side
+or 450 ms have passed, because unread input would turn the FIN into a reset.
+Neighbors whose routes the daemon installs in the kernel, and EVPN neighbors,
+still get the Cease: their forwarding state ends with the daemon.
+
 ### §4.2 — Procedures for the Receiving Speaker
 
 **GR trigger:** On `SessionDown`, GR is entered when the peer previously

@@ -1296,7 +1296,7 @@ fn rib_supervision_is_fail_stop_and_uses_common_peer_teardown() {
         !exact_arm.contains("Ok(") && !exact_arm.contains("is_ok") && !exact_arm.contains("is_err")
     );
     let teardown = source
-        .find("send(PeerManagerCommand::Shutdown)")
+        .find("peer_mgr_tx.send(stop)")
         .expect("component failure must retain coordinated peer shutdown");
     assert!(retained < arm && arm < teardown);
 }
@@ -2854,7 +2854,7 @@ fn peer_manager_supervision_is_fail_stop_and_joins_once() {
         "{body}"
     );
     let teardown = production
-        .find("send(PeerManagerCommand::Shutdown)")
+        .find("peer_mgr_tx.send(stop)")
         .expect("component failure must retain coordinated peer shutdown");
     let join = production
         .find("if !peer_mgr_exited && let Err(e) = peer_mgr_handle.await {")
@@ -2890,9 +2890,7 @@ fn bgp_ingress_tasks_are_retained_unconditionally_supervised_and_torn_down() {
         2
     );
     assert!(production.contains("let result = (&mut bgp_listener_handle).await;"));
-    let teardown = production
-        .find("send(PeerManagerCommand::Shutdown)")
-        .unwrap();
+    let teardown = production.find("peer_mgr_tx.send(stop)").unwrap();
     for (handle, diagnostic) in [
         (
             "bgp_listener_handle",
@@ -3610,6 +3608,16 @@ fn ipv4_end_of_rib() -> [u8; 23] {
 /// Establish IPv4 unicast with Graceful Restart from `source`, send End-of-RIB,
 /// and return the connection and whether the daemon's OPEN set Restart State.
 async fn establish_gr_bgp(port: u16, source: [u8; 4], asn: u16) -> (TcpStream, bool) {
+    establish_gr_bgp_as(port, source, asn, true).await
+}
+
+/// `notification`: with RFC 8538 rather than plain graceful restart.
+async fn establish_gr_bgp_as(
+    port: u16,
+    source: [u8; 4],
+    asn: u16,
+    notification: bool,
+) -> (TcpStream, bool) {
     use rustbgpd_wire::{Afi, Capability, GracefulRestartFamily, Safi};
 
     let socket = tokio::net::TcpSocket::new_v4().unwrap();
@@ -3635,7 +3643,7 @@ async fn establish_gr_bgp(port: u16, source: [u8; 4], asn: u16) -> (TcpStream, b
             Capability::MultiProtocol { afi, safi },
             Capability::GracefulRestart {
                 restart_state: false,
-                notification: true,
+                notification,
                 restart_time: 120,
                 families: vec![GracefulRestartFamily {
                     afi,
@@ -3821,4 +3829,138 @@ async fn a_stop_does_not_withdraw_the_routes_of_neighbors_it_closes() {
         0,
         "withdrawals before the Cease: {withdrawn:?}"
     );
+}
+
+/// Read to the end of the connection. Returns whether a NOTIFICATION came.
+fn notified_before_close(stream: &mut TcpStream) -> bool {
+    while stream.peek(&mut [0]).expect("a close, not a reset") != 0 {
+        if let Message::Notification(notification) = read_bgp_message(stream) {
+            assert_eq!(notification.code, NotificationCode::Cease);
+            return true;
+        }
+    }
+    false
+}
+
+/// `rbgp prepare-restart` changes exactly one stop: the next signal, for a
+/// neighbor with plain graceful restart, with a marker for the next start.
+/// Every other stop in the table sends the Cease as before.
+#[tokio::test]
+async fn prepare_restart_changes_only_the_next_signal_stop() {
+    use nix::sys::signal::Signal::{self, SIGINT, SIGTERM};
+
+    #[derive(Clone, Copy)]
+    struct Stop {
+        name: &'static str,
+        commands: &'static [&'static [&'static str]],
+        signal: Option<Signal>,
+        notification_gr: bool,
+        marker_fails: bool,
+        cease: bool,
+    }
+    const PREPARE: &[&str] = &["prepare-restart"];
+    let prepared = Stop {
+        name: "prepared, SIGTERM",
+        commands: &[PREPARE],
+        signal: Some(SIGTERM),
+        notification_gr: false,
+        marker_fails: false,
+        cease: false,
+    };
+    let stops = [
+        prepared,
+        Stop {
+            name: "prepared, SIGINT",
+            signal: Some(SIGINT),
+            ..prepared
+        },
+        Stop {
+            name: "not prepared",
+            commands: &[],
+            cease: true,
+            ..prepared
+        },
+        Stop {
+            name: "canceled",
+            commands: &[PREPARE, &["prepare-restart", "--cancel"]],
+            cease: true,
+            ..prepared
+        },
+        Stop {
+            name: "Shutdown RPC",
+            commands: &[PREPARE, &["shutdown"]],
+            signal: None,
+            cease: true,
+            ..prepared
+        },
+        Stop {
+            name: "no marker",
+            marker_fails: true,
+            cease: true,
+            ..prepared
+        },
+        Stop {
+            name: "notification graceful restart",
+            notification_gr: true,
+            cease: true,
+            ..prepared
+        },
+    ];
+    for stop in stops {
+        let name = stop.name;
+        let temp = private_tempdir();
+        let (mut daemon, port) = start_sources_and_keepers(temp.path(), 0, 1);
+        let (mut keeper, _) =
+            establish_gr_bgp_as(port, [127, 0, 2, 1], 65003, stop.notification_gr).await;
+        // Our End-of-RIB: the session is up in the RIB too.
+        while !matches!(read_bgp_message(&mut keeper), Message::Update(_)) {}
+        if stop.marker_fails {
+            std::fs::create_dir(temp.path().join("runtime/gr-restart.toml")).unwrap();
+        }
+        let grpc = format!("unix://{}", temp.path().join("runtime/grpc.sock").display());
+        for command in stop.commands {
+            let output = rbgp(&grpc, command);
+            assert!(output.status.success(), "{name}: {output:?}");
+            if *command == PREPARE {
+                let text = String::from_utf8(output.stdout).unwrap();
+                let reason = if stop.notification_gr {
+                    "notification graceful restart"
+                } else {
+                    "graceful restart"
+                };
+                let row = format!("{:<40} {:<13} {reason}\n", "127.0.2.1", "00:02:00");
+                assert!(text.contains(&row), "{name}: {text}");
+            }
+        }
+        if let Some(signal) = stop.signal {
+            let pid = nix::unistd::Pid::from_raw(daemon.child.id().cast_signed());
+            nix::sys::signal::kill(pid, signal).unwrap();
+        }
+        let notified = notified_before_close(&mut keeper);
+        assert_eq!(notified, stop.cease, "{name}\n{}", daemon.logs());
+        drop(keeper);
+        let status = daemon.wait_within(Duration::from_secs(30));
+        assert_eq!(status.code(), Some(0), "{name}\n{}", daemon.logs());
+        if stop.cease {
+            continue;
+        }
+        assert!(
+            daemon.logs().contains("start the daemon again now"),
+            "{name}\n{}",
+            daemon.logs()
+        );
+
+        // The next start is a restart to the neighbor, and until it is
+        // finished another one can't be prepared.
+        let mut daemon = spawn_daemon(temp.path(), &temp.path().join("rustbgpd.toml"));
+        let port = wait_for_bound_bgp_port(&mut daemon);
+        daemon.wait_for_log_line("rustbgpd ready:");
+        let refused = rbgp(&grpc, PREPARE);
+        assert_eq!(refused.status.code(), Some(1), "{name}: {refused:?}");
+        let text = String::from_utf8(refused.stderr).unwrap();
+        assert!(text.contains("the last start is not finished"), "{text}");
+        let (_keeper, restart_state) =
+            establish_gr_bgp_as(port, [127, 0, 2, 1], 65003, false).await;
+        assert!(restart_state, "{name}\n{}", daemon.logs());
+    }
 }

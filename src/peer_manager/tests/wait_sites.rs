@@ -3043,6 +3043,12 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "shutdown is the unnumbered discovery actor, not a peer command",
     ),
     (
+        "mod.rs::shutdown_managed_peer",
+        1,
+        "the stop of a prepared restart: one task per session while the daemon ends, \
+         bounded by 500 ms like the ordinary stop beside it",
+    ),
+    (
         "notifications.rs::wait",
         2,
         "an owned future: the notification round polls each retirement's Stop, optional \

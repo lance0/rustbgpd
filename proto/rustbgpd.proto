@@ -5944,6 +5944,12 @@ message DeleteEvpnRouteResponse {}
 
 service ControlService {
   rpc Shutdown(ShutdownRequest) returns (ShutdownResponse);
+  // Prepares the running daemon for one planned restart, for 5 minutes. The
+  // next SIGTERM or SIGINT then closes static neighbors that keep our routes
+  // only after a plain connection loss (RFC 4724) without a NOTIFICATION.
+  // Shutdown does not use the preparation. Fails FAILED_PRECONDITION while an
+  // earlier restart is still recovering or the daemon is shutting down.
+  rpc PrepareRestart(PrepareRestartRequest) returns (PrepareRestartResponse);
   // Answers only that the authenticated gRPC handler is serving, and which
   // process answered; no actor readiness or topology.
   rpc CheckLiveness(CheckLivenessRequest) returns (CheckLivenessResponse);
@@ -5971,6 +5977,33 @@ message ShutdownRequest {
 }
 
 message ShutdownResponse {}
+
+message PrepareRestartRequest {
+  // End an earlier preparation instead: the next stop is an ordinary one.
+  bool cancel = 1;
+}
+
+message PrepareRestartResponse {
+  // How long the preparation lasts. Zero after a cancel.
+  uint32 valid_seconds = 1;
+  // What the stop would do now, one entry per neighbor. The stop decides
+  // again from the state it finds. Empty after a cancel.
+  repeated PreparedRestartNeighbor neighbors = 2;
+}
+
+message PreparedRestartNeighbor {
+  string address = 1;
+  // Interface of a link-local neighbor, otherwise empty.
+  string interface = 2;
+  // The session is closed without a NOTIFICATION; otherwise with a Cease.
+  bool without_notification = 3;
+  // How long the neighbor keeps our routes after the stop, by our configured
+  // restart time plus the long-lived stale time where negotiated. Zero when
+  // it removes them at once.
+  uint64 keeps_routes_seconds = 4;
+  // Why, for people to read; the wording may change.
+  string reason = 5;
+}
 
 message CheckLivenessRequest {}
 

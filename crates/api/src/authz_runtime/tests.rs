@@ -599,10 +599,11 @@ async fn sensitive_read_listener_denies_every_mutating_and_operator_only_method(
 /// is written out, so a new mutating method has to be placed on one side.
 #[tokio::test]
 async fn changes_wait_for_the_configured_neighbors() {
-    const OPEN: [&str; 22] = [
+    const OPEN: [&str; 23] = [
         "/rustbgpd.v1.ConfigService/DiffRuntimeConfig",
         "/rustbgpd.v1.ConfigService/PlanConfigTransaction",
         "/rustbgpd.v1.ConfigService/StreamPlanConfigTransaction",
+        "/rustbgpd.v1.ControlService/PrepareRestart",
         "/rustbgpd.v1.ControlService/Shutdown",
         "/rustbgpd.v1.ControlService/TriggerMrtDump",
         "/rustbgpd.v1.EvpnService/ApplyEvpnRuntime",

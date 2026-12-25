@@ -2,7 +2,7 @@
 
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
@@ -41,6 +41,7 @@ struct DaemonGateInner {
     shutting_down: AtomicBool,
     initial_roster_pending: AtomicBool,
     grpc_server_down: AtomicBool,
+    restart_prepared_until: Mutex<Option<Instant>>,
 }
 
 impl DaemonGate {
@@ -97,6 +98,34 @@ impl DaemonGate {
     #[must_use]
     pub fn is_shutting_down(&self) -> bool {
         self.inner.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Prepare the next SIGTERM or SIGINT within `window` as a planned
+    /// restart. `false`, and nothing prepared, once shutdown has begun: a
+    /// caller told `true` is one the stop has honored.
+    #[must_use]
+    pub fn prepare_restart(&self, window: Duration) -> bool {
+        let mut until = self
+            .inner
+            .restart_prepared_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if self.is_shutting_down() {
+            return false;
+        }
+        *until = Some(Instant::now() + window);
+        true
+    }
+
+    /// End a preparation, by a cancel or by the stop it was made for;
+    /// whether it was still in force.
+    pub fn take_prepared_restart(&self) -> bool {
+        self.inner
+            .restart_prepared_until
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Record that the gRPC server ended on its own (`true`) or that its
@@ -572,6 +601,16 @@ impl std::error::Error for CoreReadinessError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_prepared_restart_expires() {
+        let gate = DaemonGate::new();
+        assert!(gate.prepare_restart(Duration::ZERO));
+        assert!(!gate.take_prepared_restart());
+        // Preparing again starts a new time.
+        assert!(gate.prepare_restart(Duration::from_mins(5)));
+        assert!(gate.take_prepared_restart());
+    }
 
     fn probe_with_closed_peer_manager() -> CoreReadinessProbe {
         let (peer_tx, peer_rx) = mpsc::channel(1);
