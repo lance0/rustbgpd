@@ -137,9 +137,7 @@ impl ActorState {
                 UnconfirmedUnstamped(_) => Value::Unstamped(*router_mac),
                 _ => Value::Neighbor(*router_mac),
             },
-            DataplaneOp::AddL3VxlanFdb { next_hop, .. } => Value::Fdb(SingleDst {
-                dst: Some(*next_hop),
-            }),
+            DataplaneOp::AddL3VxlanFdb { dst, .. } => Value::Fdb(SingleDst { dst: Some(*dst) }),
             DataplaneOp::InstallL3FdbNhg { group_key, .. } => {
                 let group = self.l3_groups.group(group_key).expect("pending group");
                 Value::Fdb(NexthopGroup { nh_id: group.id })

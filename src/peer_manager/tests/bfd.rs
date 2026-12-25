@@ -3670,6 +3670,45 @@ async fn a_strict_peer_restarted_after_a_session_crash_asks_bfd_for_an_ack() {
     );
 }
 
+/// The session that replaces a crashed one stays Idle while BFD holds the
+/// peer. A Down level report changes nothing. An operator enable starts it
+/// without strict mode; with strict mode only BFD does.
+#[tokio::test]
+async fn a_crash_replacement_starts_on_an_enable_or_a_permit_only() {
+    use super::events::session_state_where;
+    use super::session_crash::{accept_and_establish, crash_primary, install_crashing_primary};
+    for strict in [false, true] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = addr.ip();
+        let (mut mgr, _desired) = coupled_mgr(peer, strict, closed_peer_handle());
+        let managed = mgr.peers.get_mut(&key(peer)).unwrap();
+        managed.transport_config.remote_addr = addr;
+        let crash = install_crashing_primary(&mut mgr, &key(peer));
+        if !strict {
+            mgr.handle_bfd_state_change(down(peer)).await;
+        }
+        crash_primary(&mut mgr, crash).await;
+        mgr.handle_bfd_state_change(down_ack(peer)).await;
+        if strict {
+            mgr.enable_peer(key(peer)).await.unwrap();
+        }
+        assert!(mgr.bfd_withholding(&peer));
+        let held = session_state_where(&mgr, |_| true).await;
+        assert_eq!(
+            (held.fsm_state, held.reconnect_in_secs),
+            (SessionState::Idle, 0)
+        );
+        if strict {
+            mgr.handle_bfd_state_change(up_ack(peer)).await;
+        } else {
+            mgr.enable_peer(key(peer)).await.unwrap();
+        }
+        assert!(!mgr.bfd_withholding(&peer));
+        let _client = accept_and_establish(&listener).await;
+    }
+}
+
 #[tokio::test]
 async fn nonstrict_stale_local_admin_down_after_reenable_does_not_hold_bgp() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();

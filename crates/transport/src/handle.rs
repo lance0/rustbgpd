@@ -1805,6 +1805,11 @@ enum ImportClaim {
 #[derive(Debug, Default)]
 struct RetainedConnectionValue {
     retained: Option<crate::session::RetainedConnection>,
+    /// What a new connection cleared from `retained`, until the RIB admits its
+    /// `PeerUp`. This session's purges never read it, so they cannot end the
+    /// new connection's routes. A `PeerUp` that is not admitted dies with the
+    /// session, and then its successor still has to end the old routes.
+    unregistered: Option<crate::session::RetainedConnection>,
     /// Even clearing retention is actor progress that inheritance must preserve.
     session_written: bool,
     claim: ImportClaim,
@@ -1886,6 +1891,7 @@ impl RetainedConnectionState {
     pub(crate) fn establish(&self, id: u64) -> Option<Arc<RetainedRedial>> {
         let mut current = self.lock_ref();
         let retained = current.retained.take();
+        current.unregistered = current.unregistered.or(retained);
         let bound = matches!(current.claim, ImportClaim::Bound { .. });
         current.claim = ImportClaim::None;
         current.session_written = true;
@@ -1896,6 +1902,11 @@ impl RetainedConnectionState {
             return boundary;
         }
         None
+    }
+
+    /// The RIB admitted this connection's `PeerUp`: its end covers all routes.
+    pub(crate) fn registered(&self) {
+        self.lock_ref().unregistered = None;
     }
 
     pub(crate) fn redial(&self) -> Option<(u64, Option<Arc<RetainedRedial>>)> {
@@ -2000,7 +2011,8 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // A stopped actor owes no refresh either, whether or not it retained.
         current.claim = ImportClaim::None;
-        let retained = current.retained.take()?;
+        let unregistered = current.unregistered.take();
+        let retained = unregistered.or(current.retained.take())?;
         current.session_written = true;
         Some(retained.session_id)
     }
@@ -2329,7 +2341,8 @@ impl RetainedConnectionState {
                 ImportClaim::RestoredPreChange => ImportClaim::RestoredPreChange,
                 ImportClaim::None | ImportClaim::Replay(_) => ImportClaim::None,
             };
-            (value.retained, claim, value.redial.clone())
+            let retained = value.unregistered.or(value.retained);
+            (retained, claim, value.redial.clone())
         };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
