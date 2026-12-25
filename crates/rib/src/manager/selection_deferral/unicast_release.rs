@@ -14,10 +14,14 @@ use super::{
     UnicastReleaseInventory,
 };
 use crate::PeerId;
+use crate::loc_rib::{REGISTRATION_PAGE_SIZE, registration_page_rows};
 use crate::manager::distribution::{ReleaseDistribution, ReleaseSelection};
 use crate::manager::outbound_owing::OwedFamily;
+use crate::manager::update_groups::admitted_recovery::{Key, SnapshotHandle};
 use crate::outbound_credit::CHUNK_ROWS;
 
+// A release page goes out in one chunk.
+const _: () = assert!(REGISTRATION_PAGE_SIZE <= CHUNK_ROWS);
 const INVENTORY_STEPS: usize = 256;
 const SELECTION_STEPS: usize = 1024;
 pub(in crate::manager) const PEERS_PER_STEP: usize = 32;
@@ -33,6 +37,10 @@ pub(in crate::manager) struct UnicastReleases {
     /// Fast pages cannot advance either round-robin of parked writers.
     late_after: [[Option<PeerId>; 2]; 2],
     late_next: [usize; 2],
+    /// Per AFI, the one key list for the records of all clients a release
+    /// goes to. A walk that starts over after a cancel goes on with it. It
+    /// goes with the last record that uses it.
+    key_lists: [Option<SnapshotHandle>; 2],
     pub(in crate::manager) rejections: ReleaseRejections,
     // After the family gate opens, each unvisited peer still owns its marker.
     markers: HashMap<Afi, Option<PeerId>>,
@@ -655,11 +663,64 @@ impl RibManager {
             }
         }
         let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
+        self.join_release_key_list(&peers, family.0);
         for &peer in &peers {
             self.enroll_release_peer(peer, family);
         }
         *after = peers.last().copied();
         peers.len() < PEERS_PER_STEP
+    }
+
+    /// Clients with an empty record note what the release sends them as one
+    /// bit each in a common key list. Any other record, and one there is no
+    /// room for, lists its own keys.
+    fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
+        let index = usize::from(afi == Afi::Ipv6);
+        // No more prefixes than this can have a route to send.
+        let rows = self
+            .ribs
+            .values()
+            .map(|rib| rib.unicast_lens()[index])
+            .sum::<usize>()
+            .min(self.unicast_prefix_peers.prefixes.len());
+        if rows == 0 {
+            return;
+        }
+        let mut list = self.unicast_release.key_lists[index];
+        for &peer in peers {
+            // An Add-Path client's rows have path IDs, which no listed key has.
+            if self
+                .peer_sendable_families
+                .get(&peer)
+                .is_some_and(|families| families.contains(&(afi, Safi::Unicast)))
+                && self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) == 0
+            {
+                let joined = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
+                    ledger.join_key_list(peer, rows, list, &mut |force| {
+                        crate::manager::checkpoint_with_summary_reader(ready, None, force, live);
+                    })
+                });
+                list = joined.ok().flatten().or(list);
+            }
+        }
+        self.unicast_release.key_lists[index] = list;
+        self.refresh_group_recovery_gauges();
+    }
+
+    /// Before a page goes out, append its keys to the common list. A key the
+    /// list lacks is noted by each client itself: one behind the last page,
+    /// or one past the room the list was given.
+    fn extend_release_key_list(&mut self, afi: Afi, page: &HashSet<Prefix>) {
+        let Some(list) = self.unicast_release.key_lists[usize::from(afi == Afi::Ipv6)] else {
+            return;
+        };
+        let mut keys: Vec<_> = page.iter().map(|&prefix| Key::Unicast(prefix, 0)).collect();
+        keys.sort_unstable();
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("release_list_keys", keys.len());
+        // Once its last client is gone, so is the list.
+        self.pending_group_admitted
+            .extend_initial_replay_universe(list, keys.into_iter());
     }
 
     fn enroll_release_peer(&mut self, peer: PeerId, family: (Afi, Safi)) {
@@ -788,7 +849,8 @@ impl RibManager {
 
     fn poll_unicast_walk(&mut self, afi: Afi, walk: &mut Walk) -> bool {
         if walk.distribution.is_none() {
-            let slots = CHUNK_ROWS - walk.keys.len() - usize::from(walk.retry.is_some());
+            let slots =
+                registration_page_rows() - walk.keys.len() - usize::from(walk.retry.is_some());
             if slots > 0 && !walk.exhausted {
                 let (keys, exhausted) = self
                     .next_unicast_release_batch(&mut walk.inventory, slots.min(INVENTORY_STEPS));
@@ -802,7 +864,7 @@ impl RibManager {
             #[cfg(test)]
             let mut charged = 0;
             while budget > 0
-                && walk.covered.len() < CHUNK_ROWS
+                && walk.covered.len() < registration_page_rows()
                 && let Some(&key) = walk.keys.front()
             {
                 let selection = walk
@@ -854,15 +916,14 @@ impl RibManager {
                     .overflowed_families
                     .contains(&(afi, Safi::Unicast));
             if flush_withdrawals
-                || walk.covered.len() == CHUNK_ROWS
+                || walk.covered.len() == registration_page_rows()
                 || (!walk.covered.is_empty()
                     && walk.exhausted
                     && (walk.keys.is_empty() || walk.selection.is_some()))
             {
-                walk.distribution = Some(ReleaseDistribution::new(
-                    afi,
-                    std::mem::take(&mut walk.covered),
-                ));
+                let page = std::mem::take(&mut walk.covered);
+                self.extend_release_key_list(afi, &page);
+                walk.distribution = Some(ReleaseDistribution::new(afi, page));
             }
         }
         if let Some(pass) = &mut walk.distribution {

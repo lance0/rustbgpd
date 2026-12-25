@@ -69,9 +69,6 @@ struct Cohort {
     // The largest overlay a member completed with: keys the table gained
     // after the walk passed them.
     overlay: usize,
-    // Every peer that enrolled with this universe, including one that has
-    // since left the scan: only these can hold a proof that references it.
-    enrolled: Vec<PeerId>,
     // Registered on the first send turn, not during the proof walk.
     scan: Option<u32>,
     riders: usize,
@@ -860,26 +857,18 @@ impl RibManager {
         cohorts.retain(|cohort| {
             cohort.riders != 0 || ledger.replay_universe_capacity(cohort.handle).is_some()
         });
-        let index = cohorts
-            .iter()
-            .position(|cohort| cohort.handle == universe)
-            .unwrap_or_else(|| {
-                cohorts.push(Cohort {
-                    handle: universe,
-                    key,
-                    after: None,
-                    walked: false,
-                    overlay: 0,
-                    enrolled: Vec::new(),
-                    scan: None,
-                    riders: 0,
-                    log: VecDeque::new(),
-                    base: 0,
-                });
-                cohorts.len() - 1
+        if !cohorts.iter().any(|cohort| cohort.handle == universe) {
+            cohorts.push(Cohort {
+                handle: universe,
+                key,
+                after: None,
+                walked: false,
+                overlay: 0,
+                scan: None,
+                riders: 0,
+                log: VecDeque::new(),
+                base: 0,
             });
-        if !cohorts[index].enrolled.contains(&peer) {
-            cohorts[index].enrolled.push(peer);
         }
         Ok(Some(universe))
     }
@@ -1963,11 +1952,10 @@ impl RibManager {
                 visits += 1;
                 Key::Unicast(row.prefix, row.path_id)
             });
-        if !self.pending_group_admitted.extend_initial_replay_universe(
-            cohort.handle,
-            keys,
-            &cohort.enrolled,
-        ) {
+        if !self
+            .pending_group_admitted
+            .extend_initial_replay_universe(cohort.handle, keys)
+        {
             self.recover_initial_member_replay(peer, PacedFallbackCause::MissingProof);
             return false;
         }

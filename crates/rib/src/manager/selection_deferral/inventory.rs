@@ -3,7 +3,7 @@
 //! route payloads nor a second copy of the family.
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BTreeSet, BinaryHeap};
 use std::num::NonZeroU32;
 use std::ops::{Bound, RangeInclusive};
 
@@ -113,9 +113,9 @@ impl RibManager {
         &self,
         inventory: &mut UnicastReleaseInventory,
         budget: usize,
-    ) -> (HashSet<Prefix>, bool) {
+    ) -> (BTreeSet<Prefix>, bool) {
         debug_assert!(budget != 0);
-        let mut keys = HashSet::new();
+        let mut keys = BTreeSet::new();
         for _ in 0..budget {
             let seed = inventory
                 .initial
