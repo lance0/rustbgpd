@@ -1,4 +1,4 @@
-reviewed: bd11ee083ab5e78d
+reviewed: 74bff71d3a0f9069
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -50,7 +50,7 @@ crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbo
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
-crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition 5d85c8938b7bbbf9
+crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition ccc878086b98df55
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373

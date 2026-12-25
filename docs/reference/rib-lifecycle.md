@@ -1506,10 +1506,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   IPv4 unicast, IPv6 unicast, or both. Both families share one scan and
   one page budget. A possible selection hold rules out this build unless
   one unicast family is already waiting with no selected routes and the
-  other is live. Each export chain can contain
-  at most one policy with up to two terms. A term can test an inline prefix,
-  local preference, MED or RPKI state, or match unconditionally. It can deny
-  the route or permit it with up to two literal standard-community additions.
+  other is live. Any groupable export policy chain qualifies regardless of
+  its number of policies, terms, sets, datasets or attribute actions. If a
+  dataset that the new policy uses changes during the build, or evaluation
+  hits more than one error, the build retires its private table and falls
+  back (`reload_build/policy_evaluation`). A change to a dataset that only
+  the old policy uses does not stop it.
   The RIB skips absent peers. Both the paged commit and its fallback hand
   members whose session closed or was replaced back to the remaining-members
   path below. The same applies to members with an outbound prefix limit or
@@ -1529,7 +1531,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. A per-client-best page also ranks every candidate path of
   each prefix it visits, which the page does not limit; a changed losing
-  path is repaired like a changed winner. If more than 4,096 changed rows
+  path is repaired like a changed winner. A per-client-best page can take
+  longer than 25 ms when most prefixes have 32 paths or more and the policy
+  denies most of them. If more than 4,096 changed rows
   wait for repair, the build frees its table in pages and starts over, at
   most three times; the next overflow commits in one turn. The queue waits
   while the table is freed. It then also waits for the new scan if a session
@@ -1544,9 +1548,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Each page also compares the rows it built with the old
-  table, and one page of rows that input changed in the old table since. The
-  commit starts only once both are used up, and takes the finished comparison
-  without reading the tables
+  table, and one page of rows that input changed in the old table since, or
+  routes that the old policy denied since. The commit starts only once both
+  are used up, and takes the finished comparison without reading the tables
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
   and counts the cause under `reload_build`. Membership changes and outbound
@@ -1591,9 +1595,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   finishes its initial replay while the batch waits for a joining peer's
   table, the batch reuses that table and builds only the missing destinations.
   Below 10,000 winners, and
-  for larger or more complex policies or batches spanning multiple groups,
-  one turn builds any missing destination table, compares the tables and
-  commits the members (`apply_batched_group_transition` in
+  for batches spanning multiple groups, one turn builds any missing
+  destination table, compares the tables and commits the members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
   A cohort that cannot move together, such as one that also sends another
   family, joins the remaining members below.

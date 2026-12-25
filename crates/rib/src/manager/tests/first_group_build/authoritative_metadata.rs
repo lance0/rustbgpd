@@ -54,7 +54,7 @@ fn replace(
 }
 
 #[test]
-fn regex_export_policy_uses_the_synchronous_authoritative_path() {
+fn regex_export_policy_uses_the_paged_authoritative_path() {
     let (mut manager, _out) = installed(4, community_chain(64512));
     manager.first_group_build_min_routes = 1;
     let chain = rpol_chain(
@@ -65,7 +65,8 @@ fn regex_export_policy_uses_the_synchronous_authoritative_path() {
     assert!(!chain.requires_peer_context());
     assert!(chain.compiled().referenced_datasets().next().is_none());
     let mut reply = replace(&mut manager, Some(chain.clone()));
-    assert!(manager.first_group_build.is_none());
+    assert!(manager.first_group_build.is_some());
+    finish(&mut manager);
     assert_eq!(reply.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
     assert_eq!(manager.export_policy_for(receiver(1)), Some(&chain));
 }
