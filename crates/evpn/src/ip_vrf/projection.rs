@@ -156,66 +156,7 @@ pub struct ProjectedOverlayIndexRoute {
     pub sticky: bool,
 }
 
-/// Redundancy mode resolved for one ESI overlay-index Type 5 EAD candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum EsiOverlayRedundancyMode {
-    /// Every signal for the candidate says single-active.
-    SingleActive,
-    /// Every signal for the candidate says all-active.
-    AllActive,
-    /// Duplicate or cross-scope signals disagree; fail closed.
-    Conflicting,
-}
-
-impl EsiOverlayRedundancyMode {
-    const fn fold(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Conflicting, _) | (_, Self::Conflicting) => Self::Conflicting,
-            (Self::SingleActive, Self::SingleActive) => Self::SingleActive,
-            (Self::AllActive, Self::AllActive) => Self::AllActive,
-            (Self::SingleActive, Self::AllActive) | (Self::AllActive, Self::SingleActive) => {
-                Self::Conflicting
-            }
-        }
-    }
-}
-
-/// Trimmed EAD-per-EVI row usable as the future RFC 9136 §4.3
-/// receive-side resolver input for ESI overlay-index Type 5 routes.
-///
-/// This is intentionally scoped to the *local* L2VNI / MAC-VRF. The
-/// existing Type 2 alias index is keyed only by `(ESI, Ethernet Tag)`,
-/// which is sufficient for L2 aliasing but too broad for Type 5
-/// protected recursion: the Type 5 importer must resolve through an
-/// EAD-per-EVI row in an L2VNI linked to the matched IP-VRF.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ProjectedEsiOverlayEadPerEvi {
-    /// Local L2VNI / MAC-VRF that scoped the received EAD-per-EVI row.
-    pub l2vni: EvpnInstanceId,
-    /// Ethernet Segment Identifier from the EAD-per-EVI route.
-    pub esi: EthernetSegmentIdentifier,
-    /// Ethernet Tag from the EAD-per-EVI route.
-    pub ethernet_tag: EthernetTagId,
-    /// Remote VTEP next hop for the EAD-per-EVI route.
-    pub next_hop: IpAddr,
-    /// Redundancy mode resolved for the EAD-per-EVI next-hop.
-    ///
-    /// Callers must fold EAD-per-ES duplicates before constructing
-    /// this DTO so conflicting redundancy signals stay visible to
-    /// the Type 5 resolver instead of collapsing into all-active.
-    pub mode: EsiOverlayRedundancyMode,
-}
-
-/// Candidate remote VTEP for one scoped ESI overlay-index lookup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EsiOverlayEadCandidate {
-    /// Remote VTEP next hop from the matching EAD-per-EVI route.
-    pub next_hop: IpAddr,
-    /// Redundancy mode resolved from the candidate's EAD state.
-    pub mode: EsiOverlayRedundancyMode,
-}
-
-/// Deterministic remote-VTEP target set for all-active ESI Type 5 receive.
+/// Deterministic remote-VTEP target set of an all-active ESI Type 5 route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EsiOverlayAllActiveTargetSet {
     next_hops: Vec<IpAddr>,
@@ -262,11 +203,10 @@ impl EsiOverlayAllActiveTargetSet {
 
 /// Resolved dataplane next-hop shape for one remote IP prefix.
 ///
-/// The long-shipped Type 5 path is single-target. ADR-0090's
-/// all-active ESI overlay-index receive path needs a deterministic
-/// target set for the same `(IP-VRF, prefix)` route. Keeping the shape
-/// explicit here lets the L3 diff model reason about all-active routes
-/// without overloading the legacy scalar `next_hop` convenience field.
+/// The projection builds only the single-target shape. The all-active set
+/// (ADR-0090) is still the model of the L3 dataplane writer, which adopts
+/// and removes the rows that earlier versions installed for a Type 5 route
+/// with an ESI overlay index.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteIpPrefixTargets {
     /// Single remote VTEP target.
@@ -322,104 +262,6 @@ impl RemoteIpPrefixTargets {
     }
 }
 
-/// Model result for ESI overlay-index Type 5 protected recursion.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EsiOverlayResolvedTargets {
-    /// Existing single-active receive path: one remote VTEP.
-    SingleActive { next_hop: IpAddr },
-    /// Future all-active receive path: one or more remote VTEPs.
-    AllActive(EsiOverlayAllActiveTargetSet),
-}
-
-/// Scoped resolver index for ESI overlay-index Type 5 receive.
-///
-/// It preserves the load-bearing lookup key `(local L2VNI, ESI,
-/// Ethernet Tag)` and a deterministic set of candidate VTEP next hops.
-/// The production table still imports only an exactly-one single-active
-/// candidate, but ADR-0090's projection model can now distinguish
-/// all-active target sets from conflicting redundancy signals before the
-/// L3 dataplane writer is upgraded.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct EsiOverlayEadIndex {
-    by_key: BTreeMap<
-        (EvpnInstanceId, EthernetSegmentIdentifier, EthernetTagId),
-        Vec<EsiOverlayEadCandidate>,
-    >,
-}
-
-impl EsiOverlayEadIndex {
-    /// Build an empty index.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Build a scoped EAD-per-EVI resolver index.
-    ///
-    /// Zero ESI rows are ignored because they cannot satisfy an ESI
-    /// overlay-index Type 5 lookup. Duplicate next hops for the same
-    /// key are de-duplicated and returned in deterministic order.
-    #[must_use]
-    pub fn build<I>(routes: I) -> Self
-    where
-        I: IntoIterator<Item = ProjectedEsiOverlayEadPerEvi>,
-    {
-        let mut tmp: BTreeMap<
-            (EvpnInstanceId, EthernetSegmentIdentifier, EthernetTagId),
-            BTreeMap<IpAddr, EsiOverlayRedundancyMode>,
-        > = BTreeMap::new();
-        for route in routes {
-            if route.esi == EthernetSegmentIdentifier::ZERO {
-                continue;
-            }
-            tmp.entry((route.l2vni, route.esi, route.ethernet_tag))
-                .or_default()
-                .entry(route.next_hop)
-                .and_modify(|existing| *existing = existing.fold(route.mode))
-                .or_insert(route.mode);
-        }
-        Self {
-            by_key: tmp
-                .into_iter()
-                .map(|(key, next_hops)| {
-                    (
-                        key,
-                        next_hops
-                            .into_iter()
-                            .map(|(next_hop, mode)| EsiOverlayEadCandidate { next_hop, mode })
-                            .collect(),
-                    )
-                })
-                .collect(),
-        }
-    }
-
-    /// Candidate VTEPs for a scoped `(L2VNI, ESI, Ethernet Tag)` lookup.
-    #[must_use]
-    pub fn candidates_for(
-        &self,
-        l2vni: EvpnInstanceId,
-        esi: EthernetSegmentIdentifier,
-        ethernet_tag: EthernetTagId,
-    ) -> Option<&[EsiOverlayEadCandidate]> {
-        self.by_key
-            .get(&(l2vni, esi, ethernet_tag))
-            .map(Vec::as_slice)
-    }
-
-    /// Number of scoped resolver keys.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.by_key.len()
-    }
-
-    /// True when no non-zero-ESI EAD-per-EVI rows were indexed.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.by_key.is_empty()
-    }
-}
-
 impl ProjectedIpPrefixRoute {
     /// Convenience helper for callers that already have an
     /// `ExtendedCommunities` attribute on the route — pulls the RT
@@ -458,7 +300,8 @@ pub enum RemoteIpPrefixKind {
         /// VNI of the Type 2 route that resolved the gateway.
         l2vni: EvpnInstanceId,
     },
-    /// ESI overlay index (RFC 9136 §4.3).
+    /// ESI overlay index (RFC 9136 §4.3). The projection refuses these
+    /// routes ([`DropReason::UnsupportedEsiOverlayIndex`]).
     Esi,
 }
 
@@ -687,68 +530,10 @@ pub enum DropReason {
         vrf: String,
         candidates: usize,
     },
-    /// The route tried to use both RFC 9135 GW-IP overlay index and
-    /// RFC 9136 §4.3 ESI overlay index. Those are distinct recursive
-    /// resolution modes; accepting both would make the FIB nexthop and
-    /// inner MAC source ambiguous.
-    DualOverlayIndexes {
-        prefix: EvpnIpPrefixValue,
-        gateway: IpAddr,
-        next_hop: IpAddr,
-        vrf: String,
-    },
-    /// The route uses ESI overlay-index semantics, but the matched
-    /// IP-VRF has no linked local L2VNI to scope the protected
-    /// EAD-per-EVI lookup.
-    EsiOverlayNoLinkedL2Vni {
-        prefix: EvpnIpPrefixValue,
-        next_hop: IpAddr,
-        vrf: String,
-    },
-    /// The route uses ESI overlay-index semantics, but it carried no
-    /// Router MAC extended community. RFC 9136 §4.3 uses the Router
-    /// MAC as the inner destination MAC after protected recursion.
-    MissingEsiOverlayRouterMac {
-        prefix: EvpnIpPrefixValue,
-        next_hop: IpAddr,
-        vrf: String,
-    },
-    /// The route uses ESI overlay-index semantics, but no resolvable
-    /// EAD candidate in a linked L2VNI satisfied the `(ESI, Ethernet
-    /// Tag)` protected-recursion key. This covers both "no matching
-    /// EAD-per-EVI row" and the daemon-side case where an EAD-per-EVI
-    /// row existed but its companion EAD-per-ES mode was missing or
-    /// unknown (so the candidate was filtered out before resolution).
-    UnresolvedEsiOverlayIndex {
-        prefix: EvpnIpPrefixValue,
-        next_hop: IpAddr,
-        vrf: String,
-    },
-    /// The route resolved a conflicting EAD redundancy signal, or a mixed
-    /// set where the same ESI is advertised both single-active and
-    /// all-active. The signal is ambiguous, so import fails closed here.
-    /// (Unambiguous all-active sets with two or more targets now install
-    /// through the L3 ECMP / L3VXLAN FDB-NHG writer; a single-member
-    /// all-active set fails closed at the writer boundary instead.)
-    UnsupportedAllActiveEsiOverlayIndex {
-        prefix: EvpnIpPrefixValue,
-        next_hop: IpAddr,
-        vrf: String,
-        candidates: usize,
-    },
-    /// The route resolved more than one single-active EAD candidate.
-    /// There is no safe deterministic tie-break for a single-nexthop
-    /// L3 FIB entry, so the prefix remains unimported.
-    AmbiguousEsiOverlayIndex {
-        prefix: EvpnIpPrefixValue,
-        next_hop: IpAddr,
-        vrf: String,
-        candidates: usize,
-    },
-    /// The route uses RFC 9136 §4.3 ESI overlay-index semantics, but
-    /// the caller used a projection entry point without EAD
-    /// protected-recursion input. Importing it as Interface-less would
-    /// program the wrong recursive path.
+    /// The route has an ESI overlay index (RFC 9136 §4.3). Its frames must
+    /// go to the MAC of an appliance on an L2VNI of the active VTEP. The L3
+    /// dataplane does not program that path, so the route is not imported.
+    /// It stays in the RIB and is still reflected.
     UnsupportedEsiOverlayIndex {
         prefix: EvpnIpPrefixValue,
         next_hop: IpAddr,
@@ -800,14 +585,6 @@ impl DropReason {
             Self::OverlayIndexNoLinkedL2Vni { .. } => "overlay_index_no_linked_l2vni",
             Self::UnresolvedOverlayIndexGateway { .. } => "unresolved_overlay_index_gateway",
             Self::AmbiguousOverlayIndexGateway { .. } => "ambiguous_overlay_index_gateway",
-            Self::DualOverlayIndexes { .. } => "dual_overlay_indexes",
-            Self::EsiOverlayNoLinkedL2Vni { .. } => "esi_overlay_no_linked_l2vni",
-            Self::MissingEsiOverlayRouterMac { .. } => "missing_esi_overlay_router_mac",
-            Self::UnresolvedEsiOverlayIndex { .. } => "unresolved_esi_overlay_index",
-            Self::UnsupportedAllActiveEsiOverlayIndex { .. } => {
-                "unsupported_all_active_esi_overlay_index"
-            }
-            Self::AmbiguousEsiOverlayIndex { .. } => "ambiguous_esi_overlay_index",
             Self::UnsupportedEsiOverlayIndex { .. } => "unsupported_esi_overlay_index",
             Self::SelfOriginated { .. } => "self_originated",
             Self::L3VniMismatch { .. } => "l3vni_mismatch",
@@ -823,12 +600,6 @@ impl DropReason {
             Self::OverlayIndexNoLinkedL2Vni { vrf, .. }
             | Self::UnresolvedOverlayIndexGateway { vrf, .. }
             | Self::AmbiguousOverlayIndexGateway { vrf, .. }
-            | Self::DualOverlayIndexes { vrf, .. }
-            | Self::EsiOverlayNoLinkedL2Vni { vrf, .. }
-            | Self::MissingEsiOverlayRouterMac { vrf, .. }
-            | Self::UnresolvedEsiOverlayIndex { vrf, .. }
-            | Self::UnsupportedAllActiveEsiOverlayIndex { vrf, .. }
-            | Self::AmbiguousEsiOverlayIndex { vrf, .. }
             | Self::UnsupportedEsiOverlayIndex { vrf, .. }
             | Self::SelfOriginated { vrf, .. }
             | Self::L3VniMismatch { vrf, .. }
@@ -874,74 +645,13 @@ where
 /// existing Router-MAC-extcomm projection path. Non-zero Gateway
 /// Address routes are recursively resolved through exactly one Type 2
 /// MAC/IP route in an L2VNI linked to the matched IP-VRF; unresolved
-/// or ambiguous gateways are recorded as drops.
+/// or ambiguous gateways are recorded as drops. A route with an ESI
+/// overlay index is always a drop.
 #[must_use]
 pub fn project_ip_prefix_routes_with_overlay_index<I, O>(
     vrfs: &crate::ip_vrf::IpVrfTable,
     routes: I,
     overlay_index_routes: O,
-) -> RemoteIpPrefixTable
-where
-    I: IntoIterator<Item = ProjectedIpPrefixRoute>,
-    O: IntoIterator<Item = ProjectedOverlayIndexRoute>,
-{
-    project_ip_prefix_routes_inner(
-        vrfs,
-        routes,
-        overlay_index_routes,
-        EsiOverlayIndexMode::Unsupported,
-    )
-}
-
-/// Build a [`RemoteIpPrefixTable`] from Type 5 records, Type 2
-/// GW-IP overlay-index input, and EAD-per-EVI protected-recursion
-/// input for RFC 9136 §4.3 ESI overlay-index receive.
-///
-/// ESI overlay-index v1 imports only the shape that the current L3
-/// dataplane can represent: exactly one single-active EAD candidate in
-/// an L2VNI linked to the matched IP-VRF. All-active and ambiguous
-/// candidates are recorded as drops instead of picking a lossy
-/// single-nexthop tie-break.
-#[must_use]
-pub fn project_ip_prefix_routes_with_overlay_and_esi_index<I, O, E>(
-    vrfs: &crate::ip_vrf::IpVrfTable,
-    routes: I,
-    overlay_index_routes: O,
-    esi_overlay_ead_routes: E,
-) -> RemoteIpPrefixTable
-where
-    I: IntoIterator<Item = ProjectedIpPrefixRoute>,
-    O: IntoIterator<Item = ProjectedOverlayIndexRoute>,
-    E: IntoIterator<Item = ProjectedEsiOverlayEadPerEvi>,
-{
-    let esi_index = EsiOverlayEadIndex::build(esi_overlay_ead_routes);
-    project_ip_prefix_routes_inner(
-        vrfs,
-        routes,
-        overlay_index_routes,
-        EsiOverlayIndexMode::Enabled(&esi_index),
-    )
-}
-
-#[derive(Debug, Clone, Copy)]
-enum EsiOverlayIndexMode<'a> {
-    Unsupported,
-    Enabled(&'a EsiOverlayEadIndex),
-}
-
-#[derive(Debug, Clone, Copy)]
-enum PrefixResolution {
-    OverlayIndex,
-    EsiOverlayIndex,
-    UnsupportedEsiOverlayIndex,
-    InterfaceLess(MacAddress),
-}
-
-fn project_ip_prefix_routes_inner<I, O>(
-    vrfs: &crate::ip_vrf::IpVrfTable,
-    routes: I,
-    overlay_index_routes: O,
-    esi_overlay_mode: EsiOverlayIndexMode<'_>,
 ) -> RemoteIpPrefixTable
 where
     I: IntoIterator<Item = ProjectedIpPrefixRoute>,
@@ -979,7 +689,7 @@ where
 
         // A non-zero Ethernet Tag is never imported, so its RT, L3VNI and tag
         // verdict below takes precedence over a resolution-shape error.
-        let resolution = match classify_prefix_resolution(&route, esi_overlay_mode) {
+        let resolution = match classify_prefix_resolution(&route) {
             Ok(resolution) => Some(resolution),
             Err(_) if route.ethernet_tag.0 != 0 => None,
             Err(reason) => {
@@ -1025,21 +735,14 @@ where
             let Some(resolution) = resolution else {
                 continue;
             };
-            let (targets, router_mac, kind) = match resolve_prefix_for_vrf(
-                vrfs,
-                vrf,
-                &route,
-                resolution,
-                overlay_gateway,
-                &overlay_index,
-                esi_overlay_mode,
-            ) {
-                Ok(resolved) => resolved,
-                Err(reason) => {
-                    table.drops.push(reason);
-                    continue;
-                }
-            };
+            let (targets, router_mac, kind) =
+                match resolve_prefix_for_vrf(vrfs, vrf, &route, resolution, &overlay_index) {
+                    Ok(resolved) => resolved,
+                    Err(reason) => {
+                        table.drops.push(reason);
+                        continue;
+                    }
+                };
             let next_hop = targets.representative_next_hop();
             let entry = RemoteIpPrefixEntry {
                 prefix: route.prefix,
@@ -1072,16 +775,19 @@ where
     table
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PrefixResolution {
+    OverlayIndex,
+    EsiOverlayIndex,
+    InterfaceLess(MacAddress),
+}
+
 fn classify_prefix_resolution(
     route: &ProjectedIpPrefixRoute,
-    esi_overlay_mode: EsiOverlayIndexMode<'_>,
 ) -> Result<PrefixResolution, DropReason> {
     let overlay_gateway = !route.gateway.is_unspecified();
     if route.esi != EthernetSegmentIdentifier::ZERO {
-        return Ok(match esi_overlay_mode {
-            EsiOverlayIndexMode::Unsupported => PrefixResolution::UnsupportedEsiOverlayIndex,
-            EsiOverlayIndexMode::Enabled(_) => PrefixResolution::EsiOverlayIndex,
-        });
+        return Ok(PrefixResolution::EsiOverlayIndex);
     }
     if overlay_gateway {
         return Ok(PrefixResolution::OverlayIndex);
@@ -1113,18 +819,14 @@ fn resolve_prefix_for_vrf(
     vrf: &crate::ip_vrf::IpVrf,
     route: &ProjectedIpPrefixRoute,
     resolution: PrefixResolution,
-    overlay_gateway: bool,
     overlay_index: &OverlayIndexMap,
-    esi_overlay_mode: EsiOverlayIndexMode<'_>,
 ) -> Result<(RemoteIpPrefixTargets, MacAddress, RemoteIpPrefixKind), DropReason> {
     match resolution {
-        PrefixResolution::UnsupportedEsiOverlayIndex => {
-            Err(DropReason::UnsupportedEsiOverlayIndex {
-                prefix: route.prefix,
-                next_hop: route.next_hop,
-                vrf: vrf.name.clone(),
-            })
-        }
+        PrefixResolution::EsiOverlayIndex => Err(DropReason::UnsupportedEsiOverlayIndex {
+            prefix: route.prefix,
+            next_hop: route.next_hop,
+            vrf: vrf.name.clone(),
+        }),
         PrefixResolution::OverlayIndex => {
             resolve_overlay_index_gateway(vrfs, vrf, route, overlay_index).map(|resolved| {
                 (
@@ -1138,37 +840,6 @@ fn resolve_prefix_for_vrf(
                         l2vni: resolved.vni,
                     },
                 )
-            })
-        }
-        PrefixResolution::EsiOverlayIndex => {
-            if overlay_gateway {
-                return Err(DropReason::DualOverlayIndexes {
-                    prefix: route.prefix,
-                    gateway: route.gateway,
-                    next_hop: route.next_hop,
-                    vrf: vrf.name.clone(),
-                });
-            }
-            let Some(router_mac) = route.router_mac else {
-                return Err(DropReason::MissingEsiOverlayRouterMac {
-                    prefix: route.prefix,
-                    next_hop: route.next_hop,
-                    vrf: vrf.name.clone(),
-                });
-            };
-            let EsiOverlayIndexMode::Enabled(esi_overlay_index) = esi_overlay_mode else {
-                unreachable!("ESI overlay resolution only selected in enabled mode");
-            };
-            resolve_esi_overlay_index_targets(vrfs, vrf, route, esi_overlay_index).map(|resolved| {
-                let targets = match resolved {
-                    EsiOverlayResolvedTargets::SingleActive { next_hop } => {
-                        RemoteIpPrefixTargets::single(next_hop)
-                    }
-                    EsiOverlayResolvedTargets::AllActive(targets) => {
-                        RemoteIpPrefixTargets::AllActive(targets)
-                    }
-                };
-                (targets, router_mac, RemoteIpPrefixKind::Esi)
             })
         }
         PrefixResolution::InterfaceLess(router_mac) => Ok((
@@ -1274,106 +945,6 @@ fn distinct_count<T: Ord>(mut values: impl Iterator<Item = T>) -> usize {
     1 + others.len()
 }
 
-fn resolve_esi_overlay_index_targets(
-    vrfs: &crate::ip_vrf::IpVrfTable,
-    vrf: &crate::ip_vrf::IpVrf,
-    route: &ProjectedIpPrefixRoute,
-    esi_overlay_index: &EsiOverlayEadIndex,
-) -> Result<EsiOverlayResolvedTargets, DropReason> {
-    let Some(linked_l2vnis) = vrfs
-        .referenced_l2vnis(&vrf.name)
-        .filter(|vnis| !vnis.is_empty())
-    else {
-        return Err(DropReason::EsiOverlayNoLinkedL2Vni {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-        });
-    };
-    let candidates = esi_overlay_matches(linked_l2vnis, route, esi_overlay_index);
-    if candidates.is_empty() {
-        return Err(DropReason::UnresolvedEsiOverlayIndex {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-        });
-    }
-    if candidates
-        .iter()
-        .any(|candidate| candidate.mode == EsiOverlayRedundancyMode::Conflicting)
-    {
-        return Err(DropReason::UnsupportedAllActiveEsiOverlayIndex {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-            candidates: candidates.len(),
-        });
-    }
-    let has_single_active = candidates
-        .iter()
-        .any(|candidate| candidate.mode == EsiOverlayRedundancyMode::SingleActive);
-    let has_all_active = candidates
-        .iter()
-        .any(|candidate| candidate.mode == EsiOverlayRedundancyMode::AllActive);
-    match (has_single_active, has_all_active) {
-        (true, true) => Err(DropReason::UnsupportedAllActiveEsiOverlayIndex {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-            candidates: candidates.len(),
-        }),
-        (true, false) => match candidates.as_slice() {
-            [candidate] => Ok(EsiOverlayResolvedTargets::SingleActive {
-                next_hop: candidate.next_hop,
-            }),
-            _ => Err(DropReason::AmbiguousEsiOverlayIndex {
-                prefix: route.prefix,
-                next_hop: route.next_hop,
-                vrf: vrf.name.clone(),
-                candidates: candidates.len(),
-            }),
-        },
-        (false, true) => EsiOverlayAllActiveTargetSet::from_next_hops(
-            candidates.iter().map(|candidate| candidate.next_hop),
-        )
-        .map(EsiOverlayResolvedTargets::AllActive)
-        .ok_or(DropReason::UnresolvedEsiOverlayIndex {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-        }),
-        (false, false) => Err(DropReason::UnresolvedEsiOverlayIndex {
-            prefix: route.prefix,
-            next_hop: route.next_hop,
-            vrf: vrf.name.clone(),
-        }),
-    }
-}
-
-fn esi_overlay_matches(
-    linked_l2vnis: &BTreeSet<EvpnInstanceId>,
-    route: &ProjectedIpPrefixRoute,
-    esi_overlay_index: &EsiOverlayEadIndex,
-) -> Vec<EsiOverlayEadCandidate> {
-    let mut by_next_hop: BTreeMap<IpAddr, EsiOverlayRedundancyMode> = BTreeMap::new();
-    for vni in linked_l2vnis {
-        if let Some(candidates) =
-            esi_overlay_index.candidates_for(*vni, route.esi, route.ethernet_tag)
-        {
-            for candidate in candidates {
-                by_next_hop
-                    .entry(candidate.next_hop)
-                    .and_modify(|mode| *mode = mode.fold(candidate.mode))
-                    .or_insert(candidate.mode);
-            }
-        }
-    }
-    by_next_hop
-        .into_iter()
-        .map(|(next_hop, mode)| EsiOverlayEadCandidate { next_hop, mode })
-        .collect()
-}
-
 /// Intersection test: at least one RT in common.
 fn rt_match(vrf_rts: &[RouteTarget], route_rts: &[RouteTarget]) -> bool {
     vrf_rts.iter().any(|a| route_rts.iter().any(|b| a == b))
@@ -1469,186 +1040,10 @@ mod tests {
         }
     }
 
-    fn esi(bytes: [u8; 10]) -> EthernetSegmentIdentifier {
-        EthernetSegmentIdentifier::new(bytes)
-    }
-
-    fn esi_ead(
-        l2vni_raw: u32,
-        esi: EthernetSegmentIdentifier,
-        ethernet_tag: u32,
-        next_hop: &str,
-        single_active: bool,
-    ) -> ProjectedEsiOverlayEadPerEvi {
-        ProjectedEsiOverlayEadPerEvi {
-            l2vni: l2vni(l2vni_raw),
-            esi,
-            ethernet_tag: EthernetTagId(ethernet_tag),
-            next_hop: next_hop.parse().unwrap(),
-            mode: if single_active {
-                EsiOverlayRedundancyMode::SingleActive
-            } else {
-                EsiOverlayRedundancyMode::AllActive
-            },
-        }
-    }
-
     fn one_vrf(name: &str, vni: u32, local: &str, rts: &[&str]) -> IpVrfTable {
         let mut t = IpVrfTable::new();
         t.insert(vrf_with(name, vni, local, rts)).unwrap();
         t
-    }
-
-    #[test]
-    fn esi_overlay_ead_index_scopes_by_l2vni_and_ethernet_tag() {
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 7]);
-        let index = EsiOverlayEadIndex::build(vec![
-            ProjectedEsiOverlayEadPerEvi {
-                l2vni: l2vni(100),
-                esi,
-                ethernet_tag: EthernetTagId(0),
-                next_hop: "10.0.0.2".parse().unwrap(),
-                mode: EsiOverlayRedundancyMode::SingleActive,
-            },
-            ProjectedEsiOverlayEadPerEvi {
-                l2vni: l2vni(100),
-                esi,
-                ethernet_tag: EthernetTagId(0),
-                next_hop: "10.0.0.2".parse().unwrap(),
-                mode: EsiOverlayRedundancyMode::SingleActive,
-            },
-            ProjectedEsiOverlayEadPerEvi {
-                l2vni: l2vni(200),
-                esi,
-                ethernet_tag: EthernetTagId(0),
-                next_hop: "10.0.0.3".parse().unwrap(),
-                mode: EsiOverlayRedundancyMode::SingleActive,
-            },
-            ProjectedEsiOverlayEadPerEvi {
-                l2vni: l2vni(100),
-                esi,
-                ethernet_tag: EthernetTagId(42),
-                next_hop: "10.0.0.4".parse().unwrap(),
-                mode: EsiOverlayRedundancyMode::SingleActive,
-            },
-            ProjectedEsiOverlayEadPerEvi {
-                l2vni: l2vni(100),
-                esi: EthernetSegmentIdentifier::ZERO,
-                ethernet_tag: EthernetTagId(0),
-                next_hop: "10.0.0.5".parse().unwrap(),
-                mode: EsiOverlayRedundancyMode::SingleActive,
-            },
-        ]);
-
-        assert_eq!(index.len(), 3);
-        assert_eq!(
-            index.candidates_for(l2vni(100), esi, EthernetTagId(0)),
-            Some(
-                &[EsiOverlayEadCandidate {
-                    next_hop: "10.0.0.2".parse().unwrap(),
-                    mode: EsiOverlayRedundancyMode::SingleActive,
-                }][..]
-            )
-        );
-        assert_eq!(
-            index.candidates_for(l2vni(200), esi, EthernetTagId(0)),
-            Some(
-                &[EsiOverlayEadCandidate {
-                    next_hop: "10.0.0.3".parse().unwrap(),
-                    mode: EsiOverlayRedundancyMode::SingleActive,
-                }][..]
-            )
-        );
-        assert_eq!(
-            index.candidates_for(l2vni(100), esi, EthernetTagId(42)),
-            Some(
-                &[EsiOverlayEadCandidate {
-                    next_hop: "10.0.0.4".parse().unwrap(),
-                    mode: EsiOverlayRedundancyMode::SingleActive,
-                }][..]
-            )
-        );
-        assert_eq!(
-            index.candidates_for(
-                l2vni(100),
-                EthernetSegmentIdentifier::ZERO,
-                EthernetTagId(0)
-            ),
-            None
-        );
-    }
-
-    #[test]
-    fn esi_overlay_ead_index_preserves_conflicting_duplicate_mode() {
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 8]);
-        let index = EsiOverlayEadIndex::build(vec![
-            esi_ead(100, esi, 0, "10.0.0.2", true),
-            esi_ead(100, esi, 0, "10.0.0.2", false),
-        ]);
-
-        assert_eq!(
-            index.candidates_for(l2vni(100), esi, EthernetTagId(0)),
-            Some(
-                &[EsiOverlayEadCandidate {
-                    next_hop: "10.0.0.2".parse().unwrap(),
-                    mode: EsiOverlayRedundancyMode::Conflicting,
-                }][..]
-            )
-        );
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_models_all_active_target_set_deterministically() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let vrf = vrfs.iter().next().unwrap();
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
-        let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        r.ethernet_tag = EthernetTagId(42);
-        let index = EsiOverlayEadIndex::build(vec![
-            esi_ead(100, esi, 42, "10.0.0.3", false),
-            esi_ead(100, esi, 42, "10.0.0.2", false),
-            esi_ead(100, esi, 42, "10.0.0.3", false),
-        ]);
-
-        let resolved = resolve_esi_overlay_index_targets(&vrfs, vrf, &r, &index).unwrap();
-
-        match resolved {
-            EsiOverlayResolvedTargets::AllActive(targets) => assert_eq!(
-                targets.next_hops(),
-                &[
-                    "10.0.0.2".parse::<IpAddr>().unwrap(),
-                    "10.0.0.3".parse::<IpAddr>().unwrap()
-                ]
-            ),
-            EsiOverlayResolvedTargets::SingleActive { next_hop } => {
-                panic!("expected all-active target set, got single-active {next_hop}")
-            }
-        }
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_models_single_survivor_all_active_target_set() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let vrf = vrfs.iter().next().unwrap();
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
-        let mut r = route(v4([10, 2, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        let index = EsiOverlayEadIndex::build(vec![esi_ead(100, esi, 0, "10.0.0.2", false)]);
-
-        let resolved = resolve_esi_overlay_index_targets(&vrfs, vrf, &r, &index).unwrap();
-
-        match resolved {
-            EsiOverlayResolvedTargets::AllActive(targets) => assert_eq!(
-                targets.next_hops(),
-                &["10.0.0.2".parse::<IpAddr>().unwrap()]
-            ),
-            EsiOverlayResolvedTargets::SingleActive { next_hop } => {
-                panic!("expected all-active target set, got single-active {next_hop}")
-            }
-        }
     }
 
     #[test]
@@ -1683,50 +1078,6 @@ mod tests {
                 "10.0.0.3".parse().unwrap()
             ]
         );
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_model_fails_closed_on_mixed_modes() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let vrf = vrfs.iter().next().unwrap();
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
-        let mut r = route(v4([10, 3, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        let index = EsiOverlayEadIndex::build(vec![
-            esi_ead(100, esi, 0, "10.0.0.2", true),
-            esi_ead(100, esi, 0, "10.0.0.3", false),
-        ]);
-
-        let err = resolve_esi_overlay_index_targets(&vrfs, vrf, &r, &index).unwrap_err();
-
-        assert!(matches!(
-            err,
-            DropReason::UnsupportedAllActiveEsiOverlayIndex { ref vrf, candidates: 2, .. }
-                if vrf == "blue"
-        ));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_model_fails_closed_on_duplicate_mode_conflict() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let vrf = vrfs.iter().next().unwrap();
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
-        let mut r = route(v4([10, 4, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        let index = EsiOverlayEadIndex::build(vec![
-            esi_ead(100, esi, 0, "10.0.0.2", true),
-            esi_ead(100, esi, 0, "10.0.0.2", false),
-        ]);
-
-        let err = resolve_esi_overlay_index_targets(&vrfs, vrf, &r, &index).unwrap_err();
-
-        assert!(matches!(
-            err,
-            DropReason::UnsupportedAllActiveEsiOverlayIndex { ref vrf, candidates: 1, .. }
-                if vrf == "blue"
-        ));
     }
 
     #[test]
@@ -1821,24 +1172,55 @@ mod tests {
         );
     }
 
+    /// Neither the label (RFC 9136 §3.1 allows zero) nor a missing Router MAC
+    /// changes the reason, and the route never imports as Interface-less.
     #[test]
-    fn non_zero_esi_type5_drops_without_ead_recursion_input() {
+    fn non_zero_esi_type5_is_refused() {
         let vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.2", &["65000:5000"]);
-        r.esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
-        let table = project_ip_prefix_routes(&vrfs, vec![r]);
-        assert!(
-            table.is_empty(),
-            "ESI overlay-index Type 5 must not fall through as interface-less"
-        );
-        assert!(matches!(
-            table.drops()[0],
-            DropReason::UnsupportedEsiOverlayIndex { .. }
-        ));
-        assert_eq!(
-            table.drops()[0].reason_label(),
-            "unsupported_esi_overlay_index"
-        );
+        for label in [0, 5000] {
+            for router_mac in [None, Some(mac())] {
+                let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.2", &["65000:5000"]);
+                r.esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+                r.l3vni = label;
+                r.router_mac = router_mac;
+                let table = project_ip_prefix_routes(&vrfs, vec![r]);
+                assert!(table.is_empty(), "label {label}, {router_mac:?}");
+                assert_eq!(
+                    table.drop_counts_by_vrf_reason(),
+                    BTreeMap::from([(("blue".to_string(), "unsupported_esi_overlay_index"), 1)]),
+                    "label {label}, {router_mac:?}"
+                );
+            }
+        }
+    }
+
+    /// A refused ESI route does not hold the prefix, whatever its rank.
+    #[test]
+    fn another_route_for_the_prefix_of_an_esi_route_imports() {
+        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
+        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
+        let prefix = v4([10, 1, 0, 0], 24);
+        let mut esi = route(prefix, "10.0.0.2", &["65000:5000"]);
+        esi.esi = EthernetSegmentIdentifier::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        let ordinary = route(prefix, "10.0.0.3", &["65000:5000"]);
+        let mut gateway = route(prefix, "10.0.0.9", &["65000:5000"]);
+        gateway.gateway = "192.0.2.10".parse().unwrap();
+        gateway.router_mac = None;
+        for (other, vtep) in [(ordinary, "10.0.0.3"), (gateway, "10.0.0.4")] {
+            for routes in [
+                vec![esi.clone(), other.clone()],
+                vec![other.clone(), esi.clone()],
+            ] {
+                let table = project_ip_prefix_routes_with_overlay_index(
+                    &vrfs,
+                    routes,
+                    vec![overlay(100, "192.0.2.10", 0xaa, "10.0.0.4")],
+                );
+                let entries: Vec<_> = table.iter().map(|(_, entry)| entry.next_hop).collect();
+                assert_eq!(entries, [vtep.parse::<IpAddr>().unwrap()]);
+                assert_eq!(table.drops().len(), 1);
+            }
+        }
     }
 
     #[test]
@@ -1859,156 +1241,6 @@ mod tests {
         assert!(matches!(
             table.drops()[0],
             DropReason::UnsupportedEsiOverlayIndex { .. }
-        ));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_resolves_through_single_active_ead_per_evi() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
-        let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        r.router_mac = Some(mac_with_tail(0xee));
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![
-                esi_ead(100, esi, 0, "10.0.0.2", true),
-                esi_ead(100, esi, 42, "10.0.0.3", true),
-            ],
-        );
-
-        assert_eq!(table.drops().len(), 0);
-        let entries: Vec<_> = table.for_vrf(IpVrfId::new(5000).unwrap()).collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
-        assert_eq!(entries[0].1.router_mac, mac_with_tail(0xee));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_ignores_ead_outside_linked_l2vni_or_tag() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 10]);
-        let mut r = route(v4([10, 2, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![
-                esi_ead(200, esi, 0, "10.0.0.2", true),
-                esi_ead(100, esi, 43, "10.0.0.3", true),
-            ],
-        );
-
-        assert!(table.is_empty());
-        assert!(matches!(
-            table.drops()[0],
-            DropReason::UnresolvedEsiOverlayIndex { ref vrf, .. } if vrf == "blue"
-        ));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_imports_all_active_target_set_for_l3_writer() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 11]);
-        let mut r = route(v4([10, 3, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![esi_ead(100, esi, 0, "10.0.0.2", false)],
-        );
-
-        assert_eq!(table.drops().len(), 0);
-        let ((_id, prefix), entry) = table.iter().next().expect("route imported");
-        assert_eq!(*prefix, v4([10, 3, 0, 0], 24));
-        let expected = ["10.0.0.2".parse::<IpAddr>().unwrap()];
-        assert!(matches!(
-            &entry.targets,
-            RemoteIpPrefixTargets::AllActive(targets)
-                if targets.next_hops() == expected
-        ));
-        assert_eq!(entry.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_drops_ambiguous_single_active_candidates() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 12]);
-        let mut r = route(v4([10, 4, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![
-                esi_ead(100, esi, 0, "10.0.0.2", true),
-                esi_ead(100, esi, 0, "10.0.0.3", true),
-            ],
-        );
-
-        assert!(table.is_empty());
-        assert!(matches!(
-            table.drops()[0],
-            DropReason::AmbiguousEsiOverlayIndex { ref vrf, candidates: 2, .. }
-                if vrf == "blue"
-        ));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_requires_router_mac() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 13]);
-        let mut r = route(v4([10, 5, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        r.router_mac = None;
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![esi_ead(100, esi, 0, "10.0.0.2", true)],
-        );
-
-        assert!(table.is_empty());
-        assert!(matches!(
-            table.drops()[0],
-            DropReason::MissingEsiOverlayRouterMac { ref vrf, .. } if vrf == "blue"
-        ));
-    }
-
-    #[test]
-    fn esi_overlay_index_type5_rejects_dual_overlay_indexes() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 14]);
-        let mut r = route(v4([10, 6, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        r.gateway = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![esi_ead(100, esi, 0, "10.0.0.2", true)],
-        );
-
-        assert!(table.is_empty());
-        assert!(matches!(
-            table.drops()[0],
-            DropReason::DualOverlayIndexes { ref vrf, .. } if vrf == "blue"
         ));
     }
 
@@ -2377,32 +1609,6 @@ mod tests {
         assert_eq!(entries[0].1.l3vni, 5000);
         assert_eq!(entries[0].1.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(entries[0].1.router_mac, mac_with_tail(0xaa));
-    }
-
-    // RFC 9136 §3.1, ESI overlay index (§4.3): label 0 resolves through the
-    // EAD-per-EVI route and the IP-VRF supplies the L3VNI.
-    #[test]
-    fn label_zero_esi_overlay_resolves_with_vrf_l3vni() {
-        let mut vrfs = one_vrf("blue", 5000, "10.0.0.1", &["65000:5000"]);
-        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
-        let esi = esi([0, 0, 0, 0, 0, 0, 0, 0, 0, 9]);
-        let mut r = route(v4([10, 1, 0, 0], 24), "10.0.0.9", &["65000:5000"]);
-        r.esi = esi;
-        r.router_mac = Some(mac_with_tail(0xee));
-        r.l3vni = 0;
-
-        let table = project_ip_prefix_routes_with_overlay_and_esi_index(
-            &vrfs,
-            vec![r],
-            Vec::new(),
-            vec![esi_ead(100, esi, 0, "10.0.0.2", true)],
-        );
-
-        assert_eq!(table.drops().len(), 0, "{:?}", table.drops());
-        let entries: Vec<_> = table.for_vrf(IpVrfId::new(5000).unwrap()).collect();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.l3vni, 5000);
-        assert_eq!(entries[0].1.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
     }
 
     // RFC 9136 §3.1: label 0 with neither an ESI nor a GW IP overlay index

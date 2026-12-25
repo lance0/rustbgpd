@@ -51,7 +51,7 @@ those.
 | EVPN-VXLAN: Type 6 SMET relay | Shipped, alpha | Relay-only; [M113 raw-peer/TShark proof](../artifacts/interop/m113-smet-20261001T180815Z/README.md), vendor interoperability unproven |
 | EVPN-VXLAN: single-homed VTEP (Type-2 / Type-3 IMET origination, FDB program) | Partial (alpha) | Linux/VXLAN only |
 | EVPN-VXLAN: multi-homing (ESI, Type-1/4, DF election, BUM suppression, aliasing ECMP) | Partial (alpha) | Production-default enforcement with opt-out |
-| EVPN-VXLAN: symmetric IRB (Type-5 / L3VNI, 9136 §4.4.2) | Partial (alpha) | Receive-side GW-IP overlay-index recursion shipped; native GW-IP + ESI overlay-index origination shipped; single-active ESI overlay-index receive v1 shipped; all-active ESI overlay-index Type 5 writer shipped with same-host netns proof and M72 real-peer proof (ADR-0087/0090, FRR consume-side M68 for GW-IP, GoBGP receive-side M71 for single-active ESI recursion, GoBGP ×2 receive-side M72 for all-active ESI recursion) |
+| EVPN-VXLAN: symmetric IRB (Type-5 / L3VNI, 9136 §4.4.2) | Partial (alpha) | Receive-side GW-IP overlay-index recursion shipped; native GW-IP + ESI overlay-index origination shipped (ADR-0087, FRR consume-side M68 for GW-IP); a received Type 5 with an ESI overlay index is reflected but not installed (M71/M72 with GoBGP) |
 | FIB / dataplane: unicast Linux FIB install, ECMP, weighted multipath, BLACKHOLE discard | Shipped | Opt-in `[[fib_tables]]` (ADR-0061/0066/0068) |
 | Security: TCP MD5, GTSM, TCP-AO keyrings + live successor install/selection/deprecated-key deletion, native gRPC mTLS + tier authz | Shipped | TCP-AO BIRD-interop incl. observation-gated live rotation, deletion, and process-crash recovery from every durable phase config (M43); ADR-0062/0064 |
 | RPKI origin validation (6811 + 8210) | Partial | VRP table and policy match shipped; RTR epoch/reconnect-retention/identity/transaction-bound corrections shipped; M84 multi-cache RTR/ASPA epoch conformance lab shipped; per-cache RTR session visibility (`bgp_rpki_cache_connected`, `RpkiCacheDisconnected` alert, `rbgp doctor` session check) added |
@@ -754,9 +754,8 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
 - **EVPN standards tail.** The [status table](#evpn-standards-tail) tracks
   each row. The current VXLAN/Linux EVPN lane is broad but
   intentionally bounded. Native RFC 9136 GW-IP and ESI overlay-index Type 5
-  origination now ship, and both the single-active and all-active ESI
-  overlay-index receive paths have real-peer interop proofs (M71 and M72,
-  GoBGP route source); demand-shaped
+  origination now ship; a received Type 5 with an ESI is refused by the
+  dataplane (M71 and M72, GoBGP route source); demand-shaped
   VXLAN operability includes VLAN-aware bridge support and rustbgpd-managed
   bridge / VXLAN / VLAN upper / VRF netdev creation. **ADR-0088 records that boundary:**
   VLAN-aware bridges require an explicit EVPN-to-Linux binding, and managed
@@ -832,45 +831,14 @@ gobmp/pmacct already terminate it into Kafka), and BGPsec.
   `overlay_index_mode = "esi"` emits RT-5 with non-zero ESI, zero Gateway
   Address, L3VNI label, and the configured virtual/transit Router MAC, with
   config validation tying the selected ESI to a linked local L2VNI. The
-  receive side now ships a deliberately bounded single-active v1: non-zero-ESI
-  RT-5s import only when scoped EAD-per-EVI state in a linked L2VNI yields
-  exactly one single-active remote VTEP, using the RT-5 Router MAC as the inner
-  destination MAC. Ambiguous candidates stay fail-closed. ADR-0090 now owns the
-  all-active receive contract: deterministic remote-VTEP target sets,
-  route-level ECMP over the L3VXLAN device, per-VTEP L3 neighbors, L3VXLAN
-  FDB-NHG for the shared Router MAC, and M72 as the real-peer success proof. The
-  single-active receive path now has a real-peer ESI protected-recursion interop proof,
-  M71: a hosted GoBGP route source injects an ESI overlay-index Type 5 plus
-  the resolving EAD-per-ES (single-active) / EAD-per-EVI, and rustbgpd holds
-  it unresolved without the EADs, imports it into vrf1 once they arrive
-  (kernel route via the PE VTEP), and re-fails-closed when the EAD-per-ES is
-  advertised without the Single-Active flag. **The all-active L3 multipath
-  kernel mechanism receipt landed:** the privileged `l3_multipath` netns selector
-  proves that Linux accepts VRF-table route multipath over one L3VXLAN, that
-  duplicate single-dst FDB rows for one Router MAC collapse to one destination,
-  and that FDB nexthop groups work on the L3VXLAN device. That proves the
-  viable object model for the ADR-0090 all-active receive design. The pure
-  projection substrate also landed: Type 5 ESI resolution now distinguishes
-  single-active, all-active, and conflicting EAD redundancy signals and can
-  model deterministic all-active remote-VTEP target sets. The L3 diff boundary
-  now carries that target-set shape far enough to validate family and Router-MAC
-  conflicts; single-member all-active target sets and incompatible Router-MAC
-  claims fail closed instead of degrading to scalar state. The Linux dataplane
-  has the L3 ownership substrate and writer for that shape: distinct L3 NHID
-  ranges, a separate L3 owned-nexthop dump surface, Router-MAC FDB-NHG refcount
-  state partitioned from ADR-0059's L2 aliasing domain, VRF-table ECMP route
-  programming, per-VTEP L3 neighbors, and clean all-active withdraw/collapse
-  cleanup. Restart adoption now reclaims crash-leftover all-active ECMP routes,
-  every remote-VTEP neighbor, the Router-MAC L3VXLAN FDB-NHG row, and the
-  existing L3 NHID member/group tree before desired state reclaims it or the
-  deferred reap deletes it. **The all-active writer's same-host production-path proof landed:** the privileged
-  `l3_all_active_writer` netns selector drives a real
-  `ReconcileActor<LinuxDataplane>` through the all-active writer and asserts the
-  route, neighbor, FDB-NHG, cleanup, and restart-adoption state. **M72's real-peer proof landed:**
-  two GoBGP PEs advertise all-active EAD state, rustbgpd imports the ESI-overlay
-  Type 5 as a two-way VRF ECMP route over `l3vxlan100` with a Router-MAC
-  `nhid` FDB row, then withdraws cleanly on target-set collapse and Type 5
-  delete. The
+  receive side keeps a non-zero-ESI RT-5 in the BGP table and reflects it, but
+  does not install it (`unsupported_esi_overlay_index`, M71 and M72 with GoBGP
+  route sources). v0.40.0 to v0.90.1 installed it with the L3VNI; RFC 9136 §4.3
+  needs the VNI of the Ethernet A-D per EVI route, so a Linux VTEP dropped the
+  traffic. A correct receive path waits for a sender and a receiver that
+  forward this shape. The Linux L3 writer keeps the ADR-0090 support for
+  several VTEPs per prefix, so that a restarted daemon can adopt and remove the
+  rows of those versions. The
   single-active arc below is **done (ADR-0083, all four slices):** remote
   single-active MACs ride per-`(ESI, EthTag)` one-member FDB nexthop
   groups with a pre-created standby NH, and an EAD-per-ES withdrawal
@@ -1624,8 +1592,8 @@ demand.
 
 | Area | Status | First reviewable slice | Proof gate |
 |------|--------|------------------------|------------|
-| RFC 9136 ESI overlay-index Type 5 origination + single-active receive | Shipped (bounded first slice; alpha) | RT-5 carries non-zero ESI, zero Gateway Address, L3VNI label, and configured virtual/transit Router MAC; receive-side recursion imports exactly one single-active EAD-per-EVI candidate scoped by linked L2VNI and Ethernet Tag | Pure origination/projection + daemon tests plus M71 GoBGP real-peer receive proof |
-| ADR-0090 all-active ESI overlay-index Type 5 receive | Shipped (bounded first slice; alpha) | Extends the M71 shape to all-active ESI recursion with deterministic remote-VTEP target sets, route-level ECMP, per-VTEP L3 neighbors, and L3VXLAN FDB-NHG for the shared Router MAC. The model distinguishes single-active, all-active, and conflicting EAD redundancy signals; invalid one-member/mixed/family-conflict/Router-MAC-conflict shapes fail closed; valid all-active target sets install through the production L3 writer and reclaim crash-leftover L3 NHID/FDB-NHG state on restart | `l3_all_active_writer` same-host netns proof is CI-gated for both steady-state writer cleanup and abort/restart adoption; M72 real-peer proof is CI-gated with two GoBGP route-source PEs: unresolved before EAD, then VRF ECMP route + `nhid` Router-MAC FDB row, then deterministic target-set collapse/re-expand and withdraw cleanup |
+| RFC 9136 ESI overlay-index Type 5 | Origination shipped (alpha); receive refused | RT-5 carries non-zero ESI, zero Gateway Address, L3VNI label, and configured virtual/transit Router MAC. A received RT-5 with an ESI is reflected but not installed; no tested or documented receiver forwards this shape | Pure origination/projection + daemon tests; M71 and M72 prove the refusal with GoBGP route sources |
+| ADR-0090 all-active ESI overlay-index Type 5 receive | Withdrawn; writer kept | The Linux L3 writer still supports several remote VTEPs per prefix (route-level ECMP, per-VTEP L3 neighbors, L3VXLAN FDB-NHG), so that a restarted daemon can adopt and remove the rows of earlier versions. No received route uses it | `l3_all_active_writer` same-host netns proof is CI-gated for writer cleanup and abort/restart adoption |
 | VLAN-aware bridges | Demand-shaped Linux/VXLAN operability; ADR-0088 boundary accepted; ADR-0089 v1 VNI-per-broadcast-domain slice landed for traditional multi-VXLAN bridges and SVD / collect-metadata VXLAN: `bridge_vlan` schema/status, observed VLAN topology validation, `NDA_VLAN` remote-MAC FDB attribution for fixed-VNI devices, `NDA_SRC_VNI` attribution for SVD devices, AF_BRIDGE local-MAC VLAN attribution, VLAN-upper AF_INET / AF_INET6 MAC+IP attribution, M70 FRR interop proving same-MAC two-VNI isolation on a traditional rustbgpd-owned `vlan_filtering=1` bridge, `dataplane_vlan_fdb` + `macip_vlan_attribution` proving real-kernel VLAN-scoped FDB and MAC+IP isolation, and `svd_fdb_vni` proving SVD Ready + add + same-MAC two-VNI isolation + scoped delete on a real kernel. Ethernet Tag ID stays `0`; unattributable VLAN observations fail closed as normal "not ours" classifier outcomes, downstream observation backpressure is metered, and startup link-cache/probe priming bounds the boot window | Raw bridge-ifindex ARP/ND on `vlan_filtering=1` bridges remains fail-closed unless the ADR-0093 FDB-correlation design (Proposed) proves freshness and ambiguity handling; true VLAN-aware bundle / non-zero Ethernet Tag is covered by ADR-0092 (Accepted) — its RR reflect/receive slice is CI-gated by the M82 GoBGP-synthetic leg, with the Nokia SR Linux 25.10.1 vendor leg local-only. Single-homed bundle members now originate and import non-zero-tag Type 2/3 and can bind to an IP-VRF in `interface_less` mode (local SR Linux receipts [M119](../artifacts/interop/m119-evpn-bundle-vtep-20261010T124729Z/README.md) for L2 and [M120](../artifacts/interop/m120-evpn-bundle-irb-20261011T045852Z/README.md) for IRB); bundle members cannot join Ethernet Segments, and incoming GW-IP/ESI overlay-index resolution through bundle members and non-zero-tag Type 5 remain unsupported; managed netdev creation stays a separate ergonomics track | Unit tests, hosted/gated local kernel netns tests including `dataplane_vlan_fdb`, `macip_vlan_attribution`, and `svd_fdb_vni`, and hosted M70 FRR containerlab receipt |
 | rustbgpd-managed bridge / VXLAN / SVD / VLAN upper / VRF netdev creation | Demand-shaped operator ergonomics; boundary accepted in ADR-0088 and ADR-0091; bridge, fixed-VNI VXLAN, SVD / collect-metadata VXLAN, VLAN upper, VRF, and L3VXLAN lifecycle landed (`[managed_netdevs]`, derived altname stamps, `EvpnService.ListManagedNetdevs`, `rbgp evpn managed-netdevs`, create -> stamp -> fresh-dump confirm, crash-restart adoption, safe same-owner reap, foreign/unsafe preservation). Fixed-VNI VXLAN rows create traditional one-VNI VXLAN devices on the desired bridge and fail closed on SVD/collect-metadata, `vnifilter`, learning, bridge-attachment, or protected-attribute drift. SVD rows create one external / `vnifilter` / `nolearning` VXLAN per bridge, derive bridge-VLAN -> VNI tunnel mappings from configured `[[evpn_instances]] bridge` / `bridge_vlan` pairs, reject ambiguous bindings (a `bridge_vlan` mapping to more than one VNI) at config validation, report protected-attribute drift on an owned SVD as owned-unsafe, and reap exact same-owner SVD orphans. VLAN upper rows create `ip link add link BR name BR.VLAN type vlan id VID` helpers bound to configured `[[evpn_instances]] bridge` / `bridge_vlan` pairs, and reap before their parent bridge. VRF/L3VXLAN rows create the IP-VRF kernel topology, fail closed on protected-attribute drift, refuse VRF deletion while slave links remain, and cross-validate matching `[[evpn_ip_vrfs]]` table/L3VNI/local/Router-MAC identity | Managed-netdev creation is complete for the ADR-0091 classes; future work is class-specific only if a new link class is accepted | Unit + actor tests and hosted/gated local kernel netns tests `managed_bridge`, `managed_vxlan`, `managed_svd_vxlan`, `managed_vlan_upper`, `managed_ready`, and `managed_ip_vrf_ready`; the readiness proofs show rustbgpd-created L2, SVD, and IP-VRF topologies drive the real probes from NotReady to Ready on a real kernel |
 | RFC 9785 Don't-Preempt DF recovery | Shipped (bounded) | Preference DF election honors Don't-Preempt on recovery: a recovering segment holds its members non-DF while it waits three seconds for remote Type 4 routes (within 30 seconds of daemon start, also until established L2VPN/EVPN sessions have sent End-of-RIB), inherits a protected reference PE's preference with DP=0, and restores its configured values on becoming the reference. Mixed DP and remote routes arriving after the wait cannot guarantee non-preemption | Pure DF-election unit tests, segment-actor tests, and the hosted M123 cross-vendor leg against SR Linux 25.10.1 ([receipt](../artifacts/interop/m123-evpn-dont-preempt-20261013/README.md)) |

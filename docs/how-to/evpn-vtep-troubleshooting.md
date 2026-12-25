@@ -598,8 +598,7 @@ nexthop **group**, not a single-dst `dst <ip>` row.
    EAD-per-EVI routes for the shared ESI in the same local VNI. The label
    must name that VNI, at least one Route Target must match its configured
    `route_targets`, and Ethernet Tag must be zero. An EAD for another
-   configured VNI cannot supply an alias or single-active backup. The same
-   admission rule applies to EAD inputs for Type 5 ESI overlay resolution.
+   configured VNI cannot supply an alias or single-active backup.
    Check `rbgp evpn instances` or gRPC `ListEvpnInstances`, inspect the
    received routes, and verify peer sessions are Established.
 4. If the FDB row has `dst <ip>` (not `nhid`), the entry is in
@@ -886,13 +885,12 @@ or installs remote prefixes.
    `l3vni_mismatch` means the route's label differs from the IP-VRF's
    L3VNI. An overlay-index route (non-zero ESI or Gateway Address) with
    label 0 is not a mismatch: RFC 9136 §3.1 lets the sender zero the label,
-   and the route resolves recursively under the IP-VRF's L3VNI.
+   and a Gateway Address resolves under the IP-VRF's L3VNI.
+   `unsupported_esi_overlay_index` means the route has a non-zero ESI.
+   rustbgpd does not install such a route. Set
+   `overlay_index_mode = "interface_less"` on its sender.
    `missing_router_mac`, `no_matching_ip_vrf`, and
-   `self_originated` cover the other fail-closed projection gates, and
-   the ESI overlay-index gates emit their own reasons
-   (`unresolved_esi_overlay_index`, `ambiguous_esi_overlay_index`,
-   `esi_overlay_no_linked_l2vni`, and the other `*_esi_overlay_index`
-   labels in `crates/evpn/src/ip_vrf/projection.rs`).
+   `self_originated` cover the other fail-closed projection gates.
 5. If none of the projection reasons above fire but
    `installed_routes_count == 0`, the route cleared projection and was
    dropped at **L3 install time** instead. Install-time drops are counted
@@ -907,13 +905,9 @@ or installs remote prefixes.
    one FDB row (MAC to VTEP and VNI) or neighbor row (next hop to MAC):
    - Two ordinary prefixes with one Router MAC at different VTEPs are both
      dropped. Give each VTEP its own Router MAC.
-   - A prefix with a Gateway Address or an ESI gives way to the ordinary
-     prefix and is counted; the ordinary one keeps working. Give the gateway
-     host a MAC that is not a Router MAC, and an address that is not a VTEP
-     address. A prefix with an ESI gives way to any ordinary prefix of the same
-     VTEP, because its `overlay_index_mac` is the MAC of the appliance and not
-     the Router MAC of the VTEP. Set `overlay_index_mode = "interface_less"`
-     on its sender.
+   - A prefix with a Gateway Address gives way to the ordinary prefix and is
+     counted; the ordinary one keeps working. Give the gateway host a MAC that
+     is not a Router MAC, and an address that is not a VTEP address.
    - Two prefixes whose gateways have the same MAC in different L2VNIs, such
      as a firewall with VLAN subinterfaces, are both dropped. Give each
      subinterface its own MAC.
