@@ -2404,7 +2404,7 @@ async fn l3_row_lookup_agrees_with_the_read() {
             .unwrap();
         // The kernel's own multicast neighbors.
         read.foreign_neighbors
-            .retain(|&key| rows.contains(&L3RowKey::Neighbor(key)));
+            .retain(|&key, _| rows.contains(&L3RowKey::Neighbor(key)));
         let mut live = read.clone();
         live.routes.clear();
         live.neighbors.clear();

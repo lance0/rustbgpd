@@ -964,6 +964,38 @@ impl RibManager {
         });
     }
 
+    /// Choose the best route of each `affected` key among `ribs`, publish the
+    /// changes and add their keys to `changed_keys`. The caller holds the
+    /// received tables: `self.ribs` is empty in here.
+    fn select_evpn(
+        &mut self,
+        affected: &HashSet<rustbgpd_wire::EvpnRouteKey>,
+        ribs: &[&AdjRibIn],
+        changed_keys: &mut HashSet<rustbgpd_wire::EvpnRouteKey>,
+        checkpoint: &impl Fn(),
+    ) {
+        for key in affected {
+            checkpoint();
+            let candidates: Vec<_> = ribs
+                .iter()
+                .inspect(|_| checkpoint())
+                .filter_map(|rib| rib.get_evpn(key))
+                .collect();
+            // Capture old state BEFORE recompute_evpn so the event-type
+            // derivation below distinguishes Added / Withdrawn /
+            // BestChanged precisely. Inferring from the `did_change`
+            // bool alone collapses Added and BestChanged into one
+            // signal — Gate 7c subscribers (the daemon originator)
+            // need to know the difference to update their `last_seen
+            // _remote_seq` ratchets correctly.
+            let previous_best = self.loc_rib.get_evpn(key).cloned();
+            if self.loc_rib.recompute_evpn(*key, candidates.into_iter()) {
+                self.publish_evpn_winner_change(key, previous_best);
+                changed_keys.insert(*key);
+            }
+        }
+    }
+
     /// Mirrors `recompute_and_distribute_flowspec`. For each affected key,
     /// gather candidates from all peer Adj-RIB-Ins, run best-path, and if
     /// the selection changed, stage announces/withdraws for each outbound
@@ -996,18 +1028,12 @@ impl RibManager {
         self.recompute_and_distribute_evpn_inner(affected, true, false);
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one best-path pass preserves displaced group values until every owned and private consumer has admitted or captured OLD"
-    )]
     fn recompute_and_distribute_evpn_inner(
         &mut self,
         affected: &HashSet<rustbgpd_wire::EvpnRouteKey>,
         paced: bool,
         release: bool,
     ) {
-        use crate::route::EvpnRibRoute;
-
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             super::super::replacement_readiness_checkpoint_at(&readiness, "selection_evpn", false);
@@ -1033,28 +1059,14 @@ impl RibManager {
             });
         #[cfg(test)]
         let reserved = changed_keys.capacity();
-        for key in affected {
-            checkpoint();
-            let candidates: Vec<&EvpnRibRoute> = self
-                .ribs
-                .values()
-                .inspect(|_| checkpoint())
-                .filter_map(|rib| rib.get_evpn(key))
-                .collect();
-            // Capture old state BEFORE recompute_evpn so the event-type
-            // derivation below distinguishes Added / Withdrawn /
-            // BestChanged precisely. Inferring from the `did_change`
-            // bool alone collapses Added and BestChanged into one
-            // signal — Gate 7c subscribers (the daemon originator)
-            // need to know the difference to update their `last_seen
-            // _remote_seq` ratchets correctly.
-            let previous_best: Option<EvpnRibRoute> = self.loc_rib.get_evpn(key).cloned();
-            let did_change = self.loc_rib.recompute_evpn(*key, candidates.into_iter());
-            if did_change {
-                self.publish_evpn_winner_change(key, previous_best);
-                changed_keys.insert(*key);
-            }
-        }
+        // Publishing a winner needs `&mut self` but never reads the received
+        // tables, so they are out of `self` for this one call and the pass
+        // keeps plain references: one more lookup of each neighbor for each
+        // key costs more than an empty table does.
+        let ribs = std::mem::take(&mut self.ribs);
+        let with_routes: Vec<_> = ribs.values().filter(|rib| rib.evpn_len() > 0).collect();
+        self.select_evpn(affected, &with_routes, &mut changed_keys, &checkpoint);
+        self.ribs = ribs;
 
         #[cfg(test)]
         crate::orr::rebuild_growth::record_owned_set(

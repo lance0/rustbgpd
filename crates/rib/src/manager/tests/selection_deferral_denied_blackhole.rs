@@ -14,6 +14,8 @@ use crate::update::OutboundRouteUpdate;
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 91);
 const LATE_WAITER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 84);
 const ROUTER_AS: u32 = 65_000;
+/// As a community this is `0:64996`: do not announce to AS 64996.
+const BLOCKED_AS: u32 = 64_996;
 
 const FAMILIES: [(Afi, Safi); 2] = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
 
@@ -24,6 +26,7 @@ type Wire = HashMap<(Prefix, u32), Route>;
 enum Denied {
     Policy,
     Otc,
+    /// Only the last client, in another AS, may have it.
     Control,
     /// The policy arrives in the wait, before the blackhole.
     PolicyInTheWait,
@@ -76,6 +79,7 @@ struct Bed {
     manager: RibManager,
     clients: Vec<(PeerId, mpsc::Receiver<OutboundRouteUpdate>, Wire)>,
     others: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    withdrawn: Vec<(PeerId, (Prefix, u32))>,
 }
 
 fn deny_blackholes(other: u32) -> PolicyChain {
@@ -150,9 +154,11 @@ impl Bed {
                     .to_vec(),
             });
         let mut others = vec![connect(&mut manager, SOURCE, 64, false, false)];
-        let addresses = (1..=clients).map(|n| Ipv4Addr::new(198, 51, 100, n));
+        let addresses: Vec<_> = (1..=clients)
+            .map(|n| Ipv4Addr::new(198, 51, 100, n))
+            .collect();
         let mut clients = Vec::new();
-        for peer in addresses.map(peer_v4) {
+        for peer in addresses.iter().copied().map(peer_v4) {
             if case.denied == Denied::Control {
                 manager.handle_update(RibUpdate::SetPeerRsControl {
                     peer,
@@ -170,9 +176,14 @@ impl Bed {
             if let RibUpdate::PeerUp {
                 sendable_families,
                 export_policy,
+                peer_asn,
                 ..
             } = &mut up
             {
+                if case.denied == Denied::Control {
+                    let last = clients.len() + 1 == addresses.len();
+                    *peer_asn = if last { 64_997 } else { BLOCKED_AS };
+                }
                 *export_policy = (case.denied == Denied::Policy).then(|| deny_blackholes(1));
                 *sendable_families = FAMILIES.to_vec();
             }
@@ -193,6 +204,7 @@ impl Bed {
             manager,
             clients,
             others,
+            withdrawn: vec![],
         };
         assert!(bed.manager.selection_deferred(case.family));
         bed.manager.distribute_resync_request();
@@ -207,8 +219,11 @@ impl Bed {
     }
 
     fn read(&mut self) {
-        for (_, rx, wire) in &mut self.clients {
-            apply_wire(rx, wire);
+        for (peer, rx, wire) in &mut self.clients {
+            for update in apply_wire(rx, wire) {
+                let keys = update.unicast_withdrawals().map(|key| (*peer, *key));
+                self.withdrawn.extend(keys);
+            }
         }
         for rx in &mut self.others {
             while rx.try_recv().is_ok() {}
@@ -221,6 +236,13 @@ impl Bed {
             self.manager.distribute_resync_request();
             self.read();
         }
+    }
+
+    fn groups(&self) -> Vec<Option<usize>> {
+        let clients = self.clients.iter();
+        clients
+            .map(|(peer, _, _)| self.manager.grouped_member_of(*peer))
+            .collect()
     }
 
     /// Withdrawn keys that the groups and the single clients still note.
@@ -241,7 +263,7 @@ impl Bed {
             let mut communities = vec![rustbgpd_wire::COMMUNITY_BLACKHOLE];
             match case.denied {
                 Denied::Otc => attributes.push(PathAttribute::OnlyToCustomer(64_999)),
-                Denied::Control => communities.push(65_000),
+                Denied::Control => communities.push(BLOCKED_AS),
                 _ => {}
             }
             attributes.push(PathAttribute::Communities(communities));
@@ -253,7 +275,7 @@ impl Bed {
     }
 
     fn delete(&mut self, prefix: Prefix) {
-        let (reply, _result) = oneshot::channel();
+        let (reply, mut result) = oneshot::channel();
         self.manager.handle_update(RibUpdate::WithdrawInjected {
             prefix,
             path_id: 0,
@@ -262,6 +284,7 @@ impl Bed {
             override_owner: false,
             reply,
         });
+        result.try_recv().unwrap().unwrap();
     }
 
     fn reload(&mut self, policy: &PolicyChain) {
@@ -365,6 +388,9 @@ fn play(case: &Case) {
         case.family.0, case.room, case.denied, case.then, case.timer
     );
     let mut bed = Bed::new(case, 10, 3);
+    let gids = bed.groups();
+    assert!(gids.iter().all(|gid| *gid == gids[0]), "{name}: one group");
+    let allowed = (case.denied == Denied::Control).then_some(bed.clients[2].0);
     let gone = (network(case.family, 0), 0);
     let kept = (network(case.family, 1), 0);
     if case.denied == Denied::PolicyInTheWait {
@@ -388,11 +414,15 @@ fn play(case: &Case) {
         bed.manager.distribute_resync_request();
         bed.read();
     } else {
-        for (_, _, wire) in &bed.clients {
+        for (peer, _, wire) in &bed.clients {
+            if allowed == Some(*peer) {
+                continue;
+            }
             let route = wire.get(&gone).expect("a learned route stays in the wait");
             assert_ne!(route.peer, PeerId::LOCAL, "{name}");
         }
     }
+    let groups = bed.groups();
     match case.then {
         Then::Nothing | Then::SecondWait => {}
         Then::BlackholeDeleted => bed.delete(gone.0),
@@ -412,6 +442,15 @@ fn play(case: &Case) {
             reload_together(&mut bed.manager, &peers, &deny_blackholes(2));
         }
     }
+    for (now, before) in bed.groups().into_iter().zip(groups) {
+        match case.then {
+            Then::LeavesItsGroup => assert_eq!(now, None, "{name}"),
+            Then::AnotherPolicy | Then::AnotherPolicyTogether => {
+                assert!(now.is_some() && now != before, "{name}");
+            }
+            _ => assert_eq!(now, before, "{name}"),
+        }
+    }
     bed.read();
     bed.release(case, WAITER);
     if case.then == Then::SecondWait {
@@ -423,6 +462,16 @@ fn play(case: &Case) {
     }
     bed.settle();
     for (peer, _, wire) in &bed.clients {
+        if allowed == Some(*peer)
+            && matches!(
+                case.then,
+                Then::Nothing | Then::LeavesItsGroup | Then::SecondWait
+            )
+        {
+            assert_eq!(wire[&gone].peer, PeerId::LOCAL, "{name}: {peer}");
+            assert!(!bed.withdrawn.contains(&(*peer, gone)), "{name}: {peer}");
+            continue;
+        }
         assert!(!wire.contains_key(&gone), "{name}: {peer} keeps the route");
         assert!(
             wire.contains_key(&kept),
@@ -503,10 +552,15 @@ fn a_group_notes_a_frozen_withdrawal_once_for_all_its_members() {
     assert_eq!(bed.noted(), (0, 0));
 }
 
-/// The gauge reads every group, so one pass must not refresh it per member.
+/// The members of a pass bring the same key. Only the first of them notes it
+/// and refreshes the gauge, which reads every group.
 #[test]
-fn a_noted_withdrawal_refreshes_the_residue_gauge_once_for_any_group_size() {
-    for clients in [32, 128] {
+fn a_withdrawal_is_noted_once_for_any_group_size() {
+    let noted = || {
+        let counts = crate::manager::slice_timing::checkpoints();
+        counts.get("noted_withdrawal").copied().unwrap_or(0)
+    };
+    for clients in [8, 32, 128] {
         let case = Case {
             family: FAMILIES[0],
             room: Room::Entry,
@@ -515,8 +569,10 @@ fn a_noted_withdrawal_refreshes_the_residue_gauge_once_for_any_group_size() {
             timer: false,
         };
         let mut bed = Bed::new(&case, 10, clients);
+        let before = noted();
         let ((), work) = super::grouped_move_work::measured(|| bed.inject(&case, 0));
         assert_eq!(bed.noted(), (1, 0));
+        assert_eq!(noted() - before, 1, "{clients} clients");
         assert_eq!(work.at("residue gauge", "calls"), 1, "{clients} clients");
     }
 }

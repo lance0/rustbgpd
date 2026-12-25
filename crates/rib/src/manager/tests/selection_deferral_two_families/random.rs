@@ -7,6 +7,7 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod late_clients;
 mod live_family;
 mod record_in_use;
 mod returning_client;
@@ -380,6 +381,9 @@ struct Shape {
     stale: Option<u8>,
     /// Only neighbor 8 is awaited.
     late_hold: bool,
+    /// Rows from which a client's first table waits for a quiet turn. With a
+    /// large value a client connects in the middle of a release.
+    defer: usize,
 }
 
 /// An export policy that tags with `tag` and denies what `bits` choose.
@@ -755,6 +759,7 @@ impl World {
             deny: false,
             stale: None,
             late_hold: false,
+            defer: 0,
         };
         adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);
@@ -774,7 +779,7 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
-        manager.initial_dump_defer_min_routes = 0;
+        manager.initial_dump_defer_min_routes = shape.defer;
         manager.first_group_build_min_routes = shape.build;
         manager.initial_member_replays.min_routes = Some(shape.threshold);
         TEST_PAGE_ROWS.set(shape.page);

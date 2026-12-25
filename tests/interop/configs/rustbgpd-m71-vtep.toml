@@ -1,11 +1,10 @@
-# M71 VTEP (rustbgpd) — receive-side RFC 9136 §4.3 ESI overlay-index
-# Type 5 single-active recursion (PR #541).
+# M71 VTEP (rustbgpd) — receive side for RFC 9136 §4.3 ESI
+# overlay-index Type 5 routes.
 #
-# rustbgpd is the device under test: it imports a GoBGP-originated ESI
-# overlay-index Type 5 into vrf1 by recursively resolving the route's
-# ESI through the linked L2VNI's Type 1 EAD-per-EVI state, but only when
-# the matching EAD-per-ES advertises Single-Active. All-active or
-# missing EAD state must fail closed with a precise drop reason.
+# rustbgpd is the device under test: it keeps a GoBGP-originated ESI
+# overlay-index Type 5 in the BGP table and does not install it in vrf1,
+# with or without the Type 1 EAD routes of the segment. Ordinary Type 5
+# routes of the same peer are installed.
 #
 # Topology:
 #   - One IP-VRF (vrf1) bound to L3VNI 100, RT 65000:100. The
@@ -13,10 +12,9 @@
 #     start-rustbgpd-m71-vtep.sh before the daemon boots so the
 #     readiness probe lands Ready and an imported Type 5 installs a
 #     kernel route in table 100.
-#   - One L2VNI (vni 10, RT 65000:10) linked to vrf1 via `ip_vrf`. The
-#     received EAD-per-EVI rows scope by this L2VNI (their label names
-#     vni 10), so the instance must exist for the resolver to accept
-#     them. `overlay_index_mode` is irrelevant on the receive side.
+#   - One L2VNI (vni 10, RT 65000:10) linked to vrf1 via `ip_vrf`; the
+#     label of the received EAD-per-EVI rows names it.
+#     `overlay_index_mode` is irrelevant on the receive side.
 
 [global]
 asn = 65000
@@ -39,9 +37,7 @@ description = "gobgp-pe"
 hold_time = 180
 families = ["l2vpn_evpn"]
 
-# Linked L2VNI. Its presence lets the receive path accept EAD-per-EVI
-# rows whose label names vni 10 and tie the matched IP-VRF to that
-# L2VNI for ESI overlay-index protected recursion.
+# Linked L2VNI of the Ethernet Segment.
 [[evpn_instances]]
 vni = 10
 rd = "65000:10"

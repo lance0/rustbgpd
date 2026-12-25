@@ -4,7 +4,7 @@
 # Unlike the M65 single-active PE (start-gobgp-sa-pe.sh), the M71 PE has
 # no CE attachment circuit or VXLAN dataplane: it is purely the EVPN
 # route source for the rustbgpd VTEP's ESI overlay-index Type 5 receive
-# proof. All EVPN route state (the ESI overlay Type 5 and the Type 1
+# test. All EVPN route state (the ESI overlay Type 5 and the Type 1
 # EAD-per-ES / EAD-per-EVI rows) is injected/withdrawn by the test
 # driver through the gobgp CLI; gobgpd only speaks BGP here.
 
