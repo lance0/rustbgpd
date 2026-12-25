@@ -1,4 +1,4 @@
-reviewed: 9a3b2bf75b3f68b3
+reviewed: 709dba73e4fc6fbc
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for c93df2f5f37bdd45
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -12,7 +12,7 @@ crates/rib/src/manager/first_group_build.rs RibManager::commit_authoritative_rel
 crates/rib/src/manager/first_group_build.rs RibManager::retire_reload_build b09aa0aef73aab17
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::advance cc23b1b0551274c6
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::finish_turn ba54a22bd2a4e96c
-crates/rib/src/manager/outbound_prefix_limits.rs RibManager::install_outbound_limit 5d47a8cf78a64eae
+crates/rib/src/manager/outbound_prefix_limits.rs RibManager::install_outbound_limit 72794addaa93f87b
 crates/rib/src/manager/service_opportunity.rs RibManager::departure_read_allowed b01edcf88fa734b4
 crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_registration 1a2a77580644aa17
 crates/rib/src/loc_rib.rs RegistrationScan::record 523acd405bc0fb2d

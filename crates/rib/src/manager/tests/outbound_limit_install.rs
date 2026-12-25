@@ -753,7 +753,7 @@ fn outbound_limit_apply_installs_on_a_late_session_above_the_limit() {
 /// is logged or counted until usage drops below the limit.
 #[test]
 fn outbound_limit_raise_below_usage_is_not_a_recovery() {
-    for add_path_send_max in [0, 2] {
+    for (add_path_send_max, behind) in [(0, false), (0, true), (2, false), (2, true)] {
         let (mut manager, expected) = window_fixture();
         let source = peer_v4(Ipv4Addr::new(192, 0, 2, 240));
         let late = peer_v4(Ipv4Addr::new(192, 0, 2, 241));
@@ -788,6 +788,15 @@ fn outbound_limit_raise_below_usage_is_not_a_recovery() {
         };
         prepare(&mut manager, 2, config(3)).unwrap();
         apply(&mut manager, 2, true).unwrap();
+        if behind {
+            // The resync takes over the recovery and withholds nothing.
+            manager.mark_outbound_dirty(late);
+            manager.distribute_changes_without_stale_flush(None);
+            replay_wire(&mut output, &mut wire);
+            assert_eq!(wire, expected);
+            assert!(!manager.dirty_peers.contains(&late));
+            assert!(!manager.outbound_limit_recovery_pending());
+        }
         while manager.drain_outbound_limit_recovery() {}
         assert_eq!(row(&manager), (4, Some(3), Some(0), true));
         assert_eq!(recoveries(&manager), (0, 0));

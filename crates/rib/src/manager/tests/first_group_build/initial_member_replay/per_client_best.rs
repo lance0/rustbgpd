@@ -9,6 +9,7 @@ mod cohort;
 mod owed_withdrawal;
 
 use super::*;
+use crate::manager::initial_member_replay::PacedFallbackCause;
 use crate::manager::tests::lifecycle::test_session_routes_received;
 use crate::manager::tests::update_groups::deny_statement;
 
@@ -1093,6 +1094,111 @@ fn outbound_limit_transitions_mid_initial_replay() {
     }
 }
 
+/// A page withholds routes of member 1's table. The maximum is then raised.
+fn raised_between_pages(shape: Shape, limit: usize) -> Run {
+    let peer = receiver(1);
+    let mut paced = Run::start(true, shape);
+    while paced.table.is_empty() {
+        paced.turn();
+    }
+    assert!(paced.table.len() < 1_200);
+    apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
+    while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
+        paced.turn();
+    }
+    assert!(paced.replaying());
+    let raised = Some(u32::try_from(limit).unwrap());
+    apply_limit(&mut paced.manager, peer, 2, raised).unwrap();
+    assert!(!paced.manager.drain_outbound_limit_recovery());
+    paced
+}
+
+/// The preferred path of `prefix` changes, and no control tag hides it.
+fn change_preferred(manager: &mut RibManager, prefix: Prefix) {
+    let change = Change {
+        source: 0,
+        prefix,
+        pref: Some(400),
+        suppress: false,
+    };
+    change.apply(manager);
+}
+
+/// The maximum is raised to the size of the table between two pages. A later
+/// page sends what an earlier one withheld, because the routes changed or the
+/// pages started over. Nothing is withheld at the end, so the blocking episode
+/// ends. Pages that started over know that; otherwise the recovery finds out.
+#[test]
+fn a_raise_to_the_table_size_between_pages_ends_the_episode() {
+    let peer = receiver(1);
+    for shape in [PCB_RS, RS] {
+        let full = reference(shape, &[]);
+        for starts_over in [false, true] {
+            let mut paced = raised_between_pages(shape, full.len());
+            if starts_over {
+                let cause = PacedFallbackCause::ScanRepairLimit;
+                assert!(paced.manager.recover_initial_member_replay(peer, cause));
+            } else {
+                for &prefix in full.keys().filter(|key| !paced.table.contains_key(key)) {
+                    change_preferred(&mut paced.manager, prefix);
+                }
+            }
+            paced.churn(0, 0, 0);
+            let case = format!("{shape:?}, starts over: {starts_over}");
+            assert_eq!(paced.table.len(), full.len(), "{case}");
+            assert_eq!(
+                paced.manager.drain_outbound_limit_recovery(),
+                !starts_over,
+                "{case}"
+            );
+            paced.read();
+            assert!(!paced.manager.outbound_limit_recovery_pending(), "{case}");
+            assert!(!limit_row(&paced.manager, peer).blocking, "{case}");
+        }
+    }
+}
+
+/// The pages of a resync fill a raised maximum and withhold the rest. Then a
+/// withdrawal makes room, a change sends one withheld route into it, and the
+/// other withheld routes go away. The table fits exactly, so the recovery must
+/// still run after the last page: it ends the blocking episode.
+#[test]
+fn a_withdrawal_between_pages_leaves_the_episode_to_the_recovery() {
+    let peer = receiver(1);
+    for shape in [PCB_RS, RS] {
+        let full = reference(shape, &[]);
+        let limit = 1_800;
+        let mut paced = raised_between_pages(shape, limit);
+        while paced.table.len() < limit {
+            paced.turn();
+        }
+        assert!(paced.replaying(), "{shape:?}");
+        let mut withheld = full.keys().filter(|key| !paced.table.contains_key(key));
+        let sent_now = *withheld.next().unwrap();
+        let sent = *paced.table.keys().next().unwrap();
+        let gone: Vec<Prefix> = withheld.copied().chain([sent]).collect();
+        for prefix in gone {
+            for source in 0..3 {
+                let change = Change {
+                    source,
+                    prefix,
+                    pref: None,
+                    suppress: false,
+                };
+                change.apply(&mut paced.manager);
+            }
+        }
+        change_preferred(&mut paced.manager, sent_now);
+        paced.churn(0, 0, 0);
+        assert_eq!(paced.table.len(), limit, "{shape:?}");
+        assert!(paced.table.contains_key(&sent_now), "{shape:?}");
+        paced.manager.drain_outbound_limit_recovery();
+        paced.read();
+        assert!(!paced.manager.outbound_limit_recovery_pending());
+        assert!(!limit_row(&paced.manager, peer).blocking, "{shape:?}");
+    }
+}
+
 fn operator_replay(
     m: &mut RibManager,
     peer: PeerId,
@@ -1114,18 +1220,7 @@ fn operator_replay(
 }
 
 fn start_delayed_recovery_replay(peer: PeerId) -> Run {
-    let mut paced = Run::start(true, RS);
-    while paced.table.is_empty() {
-        paced.turn();
-    }
-    assert!(paced.table.len() < 1_200);
-    apply_limit(&mut paced.manager, peer, 1, Some(1_200)).unwrap();
-    while paced.replaying() && !paced.manager.outbound_blocking(peer, FAMILY.0) {
-        paced.turn();
-    }
-    assert!(paced.replaying());
-    apply_limit(&mut paced.manager, peer, 2, Some(1_800)).unwrap();
-    assert!(!paced.manager.drain_outbound_limit_recovery());
+    let mut paced = raised_between_pages(RS, 1_800);
     let (res, token) = operator_replay(&mut paced.manager, peer, 1);
     assert!(res.is_err() && !token.is_valid());
     paced

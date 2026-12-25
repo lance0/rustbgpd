@@ -46,11 +46,18 @@ pub(in crate::manager) fn family_label(afi: Afi) -> &'static str {
     }
 }
 
+/// What is known about an open blocking episode while a recovery is queued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitRecheck {
+    /// Nothing was withheld since a raise or a withdrawal made room for a
+    /// route. Earlier pages of a scan that is under way may have withheld one
+    /// that still waits for the recovery.
+    Room,
+    /// Nothing was withheld since the scan of the whole table began.
+    Scan,
+}
+
 /// One unicast family's admission state for a peer.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "accounting after removal, admission proof, blocking and a paged recheck have distinct lifetimes"
-)]
 #[derive(Debug, Default)]
 pub(in crate::manager) struct FamilyAdmission {
     /// Cap on distinct advertised prefixes; `None` is unlimited. While
@@ -65,10 +72,11 @@ pub(in crate::manager) struct FamilyAdmission {
     /// clears it; ordinary updates can free capacity but cannot prove that
     /// no previously withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
-    /// A raised limit is being rechecked by the private first table. Keep
-    /// the episode visible until the last page, unless a fresh denial has
-    /// already proved the new limit still blocks.
-    rechecking: bool,
+    /// Set while a complete scan or a queued recovery is still to find out
+    /// whether the limit withholds a route. The episode stays visible until
+    /// then. A fresh denial proves that the limit still blocks, and clears
+    /// this.
+    recheck: Option<LimitRecheck>,
     /// A first limit installed without the receiver's sent keys. Until a
     /// complete replay, a blocked replacement can hide an old advertisement.
     pub(in crate::manager) rebuilding: bool,
@@ -82,11 +90,14 @@ impl FamilyAdmission {
 
     /// Preserve an open episode across edits. A second raise during a
     /// recheck needs no further rewind until a page actually blocks.
-    fn install_limit(&mut self, limit: Option<NonZeroU32>, over_limit: bool, rewind: bool) {
+    fn install_limit(&mut self, limit: Option<NonZeroU32>, over_limit: bool, raised: bool) {
         self.limit = limit.or(Some(NonZeroU32::MAX));
         self.removed = limit.is_none();
         self.blocking = limit.is_some() && (self.blocking || over_limit);
-        self.rechecking = self.blocking && !over_limit && (rewind || self.rechecking);
+        self.recheck = self
+            .recheck
+            .or(raised.then_some(LimitRecheck::Room))
+            .filter(|_| self.blocking && !over_limit);
     }
 }
 
@@ -644,14 +655,17 @@ impl OutboundPrefixLimits {
             // ordinary batch either opens the episode (once) or notices that
             // capacity became available and schedules that resync.
             let transition = if blocked == 0 {
-                (family.blocking
-                    && !family.rechecking
-                    && family_verdict.post_usage < family_verdict.limit)
-                    .then_some(false)
+                let open = family.blocking && family.recheck != Some(LimitRecheck::Scan);
+                let headroom = family_verdict.post_usage < family_verdict.limit;
+                // One batch can free a slot and fill it again.
+                if open && (headroom || !family_verdict.verdict.admitted.is_empty()) {
+                    family.recheck = Some(LimitRecheck::Room);
+                }
+                (open && headroom).then_some(false)
             } else {
                 let started = !family.blocking;
                 family.blocking = true;
-                family.rechecking = false;
+                family.recheck = None;
                 started.then_some(true)
             };
             episodes.push((family_verdict.afi, blocked, transition));
@@ -1333,10 +1347,33 @@ impl RibManager {
         self.refresh_outbound_limit_gauges(peer);
     }
 
+    /// A scan of `peer`'s whole table starts, in one turn or in pages. It also
+    /// decides whether a raised maximum still withholds a route, so it can end
+    /// the blocking episode that the queued recovery would end.
+    pub(super) fn begin_limit_recheck(&mut self, peer: PeerId) {
+        let Some(owed) = self.outbound_limit_control.recovery.get(&peer) else {
+            return;
+        };
+        let Some(limits) = self.outbound_prefix_limits.get_mut(&peer) else {
+            return;
+        };
+        for afi in LIMITED_FAMILIES {
+            if let Some(family) = limits.family_mut(afi)
+                && family.blocking
+                && owed.contains(&afi)
+            {
+                family.recheck = Some(LimitRecheck::Scan);
+            }
+        }
+    }
+
     /// A private scan or a complete resync covered this family, even if another
-    /// family is held. If it filled a raised or reinstalled cap, only a later
-    /// withdrawal or limit change can make room. Keep the blocking episode
-    /// open until then.
+    /// family is held. If it withheld nothing, the blocking episode ends, also
+    /// if the table exactly fits the limit. If it filled a raised or
+    /// reinstalled cap and withheld the rest, only a later withdrawal or limit
+    /// change can make room: keep the episode open until then. Pages that
+    /// began before a raise or a withdrawal made room cannot tell whether they
+    /// sent later what they had withheld, so the recovery decides.
     pub(super) fn settle_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
         if self
             .outbound_limit_control
@@ -1347,22 +1384,27 @@ impl RibManager {
         {
             return;
         }
+        let usage = self.compare_outbound_usage(peer, afi);
+        let mut recheck = None;
         if let Some(family) = self
             .outbound_prefix_limits
             .get_mut(&peer)
             .and_then(|limits| limits.family_mut(afi))
-            && std::mem::take(&mut family.rechecking)
         {
-            family.blocking = false;
-            self.refresh_outbound_limit_gauges(peer);
+            recheck = family.recheck;
+            // A raise can leave the family above its limit.
+            if recheck == Some(LimitRecheck::Scan) && !usage.is_some_and(std::cmp::Ordering::is_gt)
+            {
+                family.blocking = false;
+                self.refresh_outbound_limit_gauges(peer);
+            }
         }
         if !self.outbound_blocking(peer, afi) {
             self.complete_outbound_limit_recovery(peer, afi);
             report_limit_recovered(peer, afi);
-        } else if self
-            .compare_outbound_usage(peer, afi)
-            .is_some_and(std::cmp::Ordering::is_ge)
-        {
+        } else if usage.is_some_and(|usage| {
+            usage.is_gt() || (usage.is_eq() && recheck != Some(LimitRecheck::Room))
+        }) {
             self.complete_outbound_limit_recovery(peer, afi);
         }
     }
@@ -1383,7 +1425,7 @@ impl RibManager {
                     .expect("LIMITED_FAMILIES are limited families");
                 family.limit = limit;
                 family.removed = false;
-                family.rechecking = false;
+                family.recheck = None;
                 if limit.is_none() {
                     let readiness = self.replacement_readiness.clone();
                     let entry = self
@@ -1677,7 +1719,7 @@ impl RibManager {
             .get_mut(&peer)
             .and_then(|limits| limits.family_mut(afi))
         {
-            family.rechecking = false;
+            family.recheck = None;
         }
         let remove_peer = self
             .outbound_limit_control
@@ -2262,7 +2304,8 @@ impl RibManager {
             return;
         }
         let previous = family.and_then(|family| family.limit);
-        let blocked = family.is_some_and(|family| family.blocking && !family.rechecking);
+        let blocked = family
+            .is_some_and(|family| family.blocking && family.recheck != Some(LimitRecheck::Scan));
         self.advance_export_settings();
         let grouped = self.grouped_member_of(peer).is_some();
         let incomplete = self.private_unicast_admission_incomplete(peer);
@@ -2355,7 +2398,7 @@ impl RibManager {
         let Some(family) = entry.family_mut(afi) else {
             return;
         };
-        family.install_limit(limit, over_limit, rewind);
+        family.install_limit(limit, over_limit, opens_capacity);
         family.rebuilding |= rebuilding;
         if let Some(materialized) = materialized {
             entry.replace_grouped_with_checkpoint(materialized, &mut checkpoint);

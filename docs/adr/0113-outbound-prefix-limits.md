@@ -549,4 +549,8 @@ which does not count a prefix that the client holds and is about to lose. The
 recovery of a later raise therefore waits for the resync that owes such a
 withdrawal. Ahead of it, the recovery would fill the new maximum and leave the
 client above it. A complete resync also ends the recovery of a raise when it
-withheld nothing or filled the new maximum.
+withheld nothing or filled the new maximum. If it withheld nothing, it ends the
+blocking episode too, also when the table exactly fits the new maximum. When a
+raise or a withdrawal makes room between two pages of a resync, an earlier page
+may have withheld a prefix that a later one sends. If no later page withheld a
+prefix, the recovery still runs and decides.
