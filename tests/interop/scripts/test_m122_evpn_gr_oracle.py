@@ -245,6 +245,17 @@ class OracleTests(unittest.TestCase):
                 with self.subTest(closer=closer, consumed=consumed), self.assertRaisesRegex(ValueError, "matching captured Cease"):
                     oracle.analyze_wire(fixture(), parse_logs(trace_fixture(closer, consumed)))
 
+    def test_crossed_collision_closes_need_one_captured_cease(self):
+        # Each end closes the same connection; only one Cease reaches the wire.
+        for closer, other in ((oracle.SOURCE, oracle.RR), (oracle.RR, oracle.SOURCE)):
+            lines = fixture() + collision_rows(closer)
+            with self.subTest(closer=closer):
+                traces = parse_logs({**trace_fixture(closer), **trace_fixture(other)})
+                self.assertEqual(len(oracle.analyze_wire(lines, traces)["collision_closes"]), 1)
+                traces = parse_logs({**trace_fixture(closer), **trace_fixture(other, True)})
+                with self.assertRaisesRegex(ValueError, "Established"):
+                    oracle.analyze_wire(lines, traces)
+
     def test_ten_unique_routes_and_complete_lifecycle(self):
         self.assertEqual(len(oracle.expected_nlri([1, 2])), 10)
         result = oracle.analyze_wire(fixture())
