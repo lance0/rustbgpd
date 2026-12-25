@@ -1189,15 +1189,15 @@ async fn a_hold_that_begins_again_refuses_no_page() {
 /// pages forget which routes changed.
 #[tokio::test(start_paused = true)]
 async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
-    for (changed, full) in [1, 2_499]
-        .into_iter()
-        .flat_map(|changed| [false, true].map(|full| (changed, full)))
-    {
+    for (changed, full, record) in [1, 2_499].into_iter().flat_map(|changed| {
+        [(false, true), (true, true), (true, false)].map(|(full, record)| (changed, full, record))
+    }) {
         for (turns, after, resend) in [0, 2, 8].into_iter().flat_map(|turns| {
             [(0, false), (2, false), (2, true)].map(|(after, resend)| (turns, after, resend))
         }) {
             let context = format!(
-                "{changed} change, writer full {full}, {turns} turns, then {after}, resend {resend}"
+                "{changed} change, writer full {full}, record {record}, {turns} turns, \
+                 then {after}, resend {resend}"
             );
             let (tx, rx) = mpsc::channel(64);
             let mut before = neighbor_first(2_500);
@@ -1242,6 +1242,9 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
                 manager.handle_update(update);
             }
             assert!(manager.selection_deferred(V6), "{context}");
+            if !record {
+                manager.pending_group_admitted.set_test_peer_limit(1);
+            }
             if resend {
                 manager.handle_update(RibUpdate::RefreshPeerOutbound {
                     peer: peer_v4(CLIENT),
@@ -1263,6 +1266,13 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     seen.read(&mut rx);
                 }
+                // The pages, then a resync if they stopped, and one more at the
+                // release, with a record or without.
+                let v4 = |prefix: &Prefix| matches!(prefix, Prefix::V4(_));
+                let copies = seen.sent.iter().filter(|(prefix, _)| v4(prefix));
+                let most = copies.map(|(_, sent)| *sent).max().unwrap();
+                let passes = if full { 2 + usize::from(released) } else { 1 };
+                assert!(resend || most <= passes, "{context}: {most} copies");
             }
             assert_eq!(seen.markers, [V4, V6], "{context}");
             let missed = changed.difference(&seen.with_med).count();

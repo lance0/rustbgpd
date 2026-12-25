@@ -1295,10 +1295,7 @@ impl RibManager {
     /// One that went out in pages is complete too: it rewinds when a maximum
     /// that withheld routes is removed ([`Self::install_outbound_limit`]).
     pub(super) fn settle_limit_inventory(&mut self, peer: PeerId, replay: Option<Afi>) {
-        if replay.is_none()
-            && !self.selection_resync_held(peer)
-            && !self.loc_rib.first_table_open(peer)
-        {
+        if replay.is_none() && !self.loc_rib.first_table_open(peer) {
             for afi in LIMITED_FAMILIES {
                 self.settle_limit_recovery(peer, afi);
             }
@@ -1439,6 +1436,15 @@ impl RibManager {
     /// A raised or removed limit is not evidence that the writer has caught up.
     pub(super) fn peer_has_outbound_limit_recovery(&self, peer: PeerId) -> bool {
         self.outbound_limit_control.recovery.contains_key(&peer)
+    }
+
+    /// The same, but not for a family that a selection hold keeps back.
+    pub(super) fn owes_live_limit_recovery(&self, peer: PeerId) -> bool {
+        let owed = self.outbound_limit_control.recovery.get(&peer);
+        owed.is_some_and(|families| {
+            let mut families = families.iter();
+            families.any(|&afi| !self.selection_deferred((afi, Safi::Unicast)))
+        })
     }
 
     /// Families with a pending capacity-recovery resync for `peer`.
@@ -2235,8 +2241,9 @@ impl RibManager {
     /// retain their keys so missing or blocked paths still get withdrawn.
     fn begin_grouped_limit_recovery(&mut self, peer: PeerId) {
         // A held join can be clean yet have sent none of the group
-        // table. Arrange a covering pass even without a missed send.
-        if !self.dirty_peers.contains(&peer) {
+        // table. Arrange a covering pass even without a missed send, and
+        // after one that has caught up beside a held family.
+        if !self.refresh_rides_resync(peer) {
             self.mark_outbound_dirty_inner(peer, false);
         }
         let Some(mut base) = self.pending_regroup_baseline.remove(&peer) else {
