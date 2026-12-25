@@ -785,6 +785,64 @@ async fn inject_mid_page_event(
     expect
 }
 
+/// What the clients asked for is done before the waiting family is released.
+async fn finish_in_the_hold(
+    event: MidPageEvent,
+    mut actor: std::pin::Pin<&mut impl Future<Output = RibManager>>,
+    outputs: &mut [Output],
+    wires: &mut [ClientWire],
+    dones: &mut Vec<oneshot::Receiver<()>>,
+    expect: &mut MidPageExpect,
+) {
+    let mut rr_done = false;
+    let mut idle = 0_u32;
+    for _ in 0..20_000 {
+        step(actor.as_mut());
+        idle += 1;
+        for (rx, w) in outputs.iter_mut().zip(&mut *wires) {
+            if w.read(rx, true) > 0 {
+                idle = 0;
+            }
+        }
+        if let Some(fut) = &mut expect.pending_reload
+            && fut
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_ready()
+        {
+            expect.pending_reload = None;
+        }
+        dones.retain_mut(|rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        rr_done = !expect.expect_rr_markers
+            || wires[0]
+                .refresh_markers
+                .iter()
+                .any(|&(a, s, st)| (a, s) == V4 && st == rustbgpd_wire::RouteRefreshSubtype::EoRR);
+        if dones.is_empty() && expect.pending_reload.is_none() && rr_done {
+            break;
+        }
+        // The refresh waits for a retry. All turns together take much
+        // less than the two minutes after which the hold ends by itself.
+        if idle >= 16 {
+            tokio::time::advance(Duration::from_millis(10)).await;
+            idle = 0;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(dones.is_empty(), "{event:?}: resends did not complete");
+    assert!(
+        expect.pending_reload.is_none(),
+        "{event:?}: reload did not finish"
+    );
+    assert!(rr_done, "{event:?}: no answer to the refresh in the hold");
+    for (i, w) in wires.iter().enumerate() {
+        assert!(
+            !w.markers.contains(&V6),
+            "{event:?}: client {i} received V6 EoR before V6 release"
+        );
+    }
+}
+
 async fn finish_mid_page_scenario(
     event: MidPageEvent,
     mut actor: std::pin::Pin<&mut impl Future<Output = RibManager>>,
@@ -795,40 +853,7 @@ async fn finish_mid_page_scenario(
     mut expect: MidPageExpect,
 ) {
     if !expect.v6_released {
-        for _ in 0..20_000 {
-            step(actor.as_mut());
-            for (rx, w) in outputs.iter_mut().zip(&mut *wires) {
-                w.read(rx, true);
-            }
-            if let Some(fut) = &mut expect.pending_reload
-                && fut
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop()))
-                    .is_ready()
-            {
-                expect.pending_reload = None;
-            }
-            dones.retain_mut(|rx| matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-            let rr_done = !expect.expect_rr_markers
-                || wires[0].refresh_markers.iter().any(|&(a, s, st)| {
-                    (a, s) == V4 && st == rustbgpd_wire::RouteRefreshSubtype::EoRR
-                });
-            if dones.is_empty() && expect.pending_reload.is_none() && rr_done {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(dones.is_empty(), "{event:?}: resends did not complete");
-        assert!(
-            expect.pending_reload.is_none(),
-            "{event:?}: reload did not finish"
-        );
-        for (i, w) in wires.iter().enumerate() {
-            assert!(
-                !w.markers.contains(&V6),
-                "{event:?}: client {i} received V6 EoR before V6 release"
-            );
-        }
+        finish_in_the_hold(event, actor.as_mut(), outputs, wires, dones, &mut expect).await;
         tx.try_send(end_of_rib(V6_WAITER, V6)).unwrap();
     }
 
