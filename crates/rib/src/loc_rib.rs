@@ -673,11 +673,13 @@ impl LocRib {
 
     /// A selection release opened these prefixes. The build staged them without
     /// the rows that the hold kept back, and a winner from before the hold
-    /// changes nothing here, so the release has to name it.
+    /// changes nothing here, so the release has to name it. It changes a
+    /// published policy table itself.
     pub(crate) fn record_released_registration(&mut self, prefixes: &HashSet<Prefix>) {
         if let Some(build) = self
             .registration_scans
             .as_mut()
+            .filter(|scans| scans.published_destination.is_none())
             .and_then(|scans| scans.build.as_mut())
         {
             for prefix in prefixes {
