@@ -15141,3 +15141,6 @@ mod moved_instance;
 
 #[path = "reconcile_actor/gateway_rows.rs"]
 mod gateway_rows;
+
+#[path = "reconcile_actor/refused_prefix.rs"]
+mod refused_prefix;
