@@ -1260,9 +1260,9 @@ pub struct RibManager {
     /// restart; `None` once nobody is awaited.
     eor_sources: Option<eor_sources::EorSources>,
     /// Absolute end of the planned-restart window (`None` on cold starts and
-    /// once expired). Bounds [`eor_hold::EorHold::FlowSpecValidation`] so
-    /// continuous unicast churn cannot delay `FlowSpec` End-of-RIB past the
-    /// restart window.
+    /// once expired). Bounds [`eor_hold::EorHold::RestartInputs`] so that
+    /// neither continuous unicast churn nor a long settle time can delay
+    /// End-of-RIB past the restart window.
     planned_restart_deadline: Option<tokio::time::Instant>,
     /// Process-start RFC 4724 route-selection gates. `None` on cold starts.
     selection_deferral: Option<selection_deferral::SelectionDeferral>,
@@ -4564,7 +4564,7 @@ impl RibManager {
     }
 
     /// The nearest `EoR` hold deadline: an RFC 4684 §6 or ORF cap, a grace
-    /// window, a route-source limit, or the planned-restart validation cap.
+    /// window, a route-source limit, or the end of the planned-restart window.
     fn next_eor_hold_deadline(&mut self) -> Option<tokio::time::Instant> {
         [
             self.eor.next_rt_membership_cap(),
@@ -4572,7 +4572,7 @@ impl RibManager {
             self.next_eor_grace_deadline(),
             self.next_eor_source_deadline(),
             self.planned_restart_deadline
-                .filter(|_| self.flowspec_validation_enabled()),
+                .filter(|_| self.flowspec_validation_enabled() || self.condition_window_open()),
         ]
         .into_iter()
         .flatten()
@@ -4594,12 +4594,10 @@ impl RibManager {
             .planned_restart_deadline
             .is_some_and(|deadline| deadline <= due)
         {
+            let followers = self.eor_followers(&eor_hold::UNICAST);
             self.planned_restart_deadline = None;
-            if self.flowspec_validation_enabled() {
-                self.eor.queue_released_markers(&[
-                    (Afi::Ipv4, Safi::FlowSpec),
-                    (Afi::Ipv6, Safi::FlowSpec),
-                ]);
+            if !followers.is_empty() {
+                self.eor.queue_released_markers(&followers);
                 self.schedule_release_helper_retirement();
             }
         }
@@ -5066,6 +5064,7 @@ impl RibManager {
             | RibUpdate::QueryPeerUpdateGroup { .. }
             | RibUpdate::QueryUpdateGroupSnapshot { .. }
             | RibUpdate::QueryLeasedKeys { .. }
+            | RibUpdate::QueryConditionalAdvertisements { .. }
             | RibUpdate::SubscribeEvpnRouteEvents { .. }
             | RibUpdate::QueryEvpnRouteEventHistory { .. }
             | RibUpdate::QueryEvpnRoutes { .. }
@@ -7464,6 +7463,9 @@ impl RibManager {
                 activate,
                 reply,
             } => self.handle_apply_outbound_prefix_limits(txn, LimitStep::Finish(activate), reply),
+            RibUpdate::ForgetOutboundPrefixLimit { txn, owner } => {
+                self.outbound_limit_control.forget(txn, &owner);
+            }
             RibUpdate::ReplacePeerExportPolicy {
                 peer,
                 expected_registration,
@@ -10605,6 +10607,12 @@ impl RibManager {
                 primary_run.clear();
                 release_primary_due = true;
                 self.advance_unicast_release();
+                // The next policy command can wait for a detached table to give
+                // up the build slot. Free a page even if this step opened a
+                // delivery: in an overflowed family every step can open one.
+                if self.optional_destination_retirement_active() {
+                    self.advance_optional_destination_retirement();
+                }
                 self.drain_readiness_queries(None);
                 if !self.release_delivery_pending() {
                     self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
@@ -10726,7 +10734,11 @@ impl RibManager {
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
                 let boost = self.pcb_burst_due();
-                if !boost && registration_primary_due && self.drain_ready_updates().await {
+                if !boost
+                    && !self.catch_up_unfinished()
+                    && registration_primary_due
+                    && self.drain_ready_updates().await
+                {
                     primary_run.clear();
                     registration_primary_due = false;
                     continue;

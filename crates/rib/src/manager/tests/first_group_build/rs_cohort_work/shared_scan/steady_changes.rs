@@ -1,0 +1,554 @@
+//! Clients that join while route changes never stop. Each gets its End-of-RIB
+//! after a limited number of turns, and holds the table of that moment.
+use super::*;
+use crate::loc_rib::TEST_PAGE_ROWS;
+
+/// Input that is always there: messages of `per` routes that walk over the
+/// first `hot` prefixes of the table and change every route they meet.
+#[derive(Clone, Copy, Debug)]
+struct Feed {
+    hot: usize,
+    per: usize,
+    pref: u32,
+    sent: usize,
+    /// Input slots that an unfinished catch-up took.
+    borrowed: usize,
+}
+
+impl Feed {
+    /// Routes that win against the table's.
+    fn new(hot: usize, per: usize) -> Self {
+        Self {
+            hot,
+            per,
+            pref: 200,
+            sent: 0,
+            borrowed: 0,
+        }
+    }
+
+    fn message(&mut self) -> RibUpdate {
+        let first = self.sent * self.per;
+        self.sent += 1;
+        let rows = (first..first + self.per).map(|i| {
+            let lap = u32::try_from(i / self.hot % 2).unwrap();
+            let key = prefixes(u16::try_from(i % self.hot).unwrap())[0];
+            route(key, OTHER, self.pref + lap)
+        });
+        test_routes_received(peer_v4(OTHER), rows.collect())
+    }
+
+    /// The local preferences that all messages so far leave behind.
+    fn last(&self) -> HashMap<Prefix, u32> {
+        let sent = self.sent * self.per;
+        (sent.saturating_sub(self.hot)..sent)
+            .map(|i| {
+                let lap = u32::try_from(i / self.hot % 2).unwrap();
+                (
+                    prefixes(u16::try_from(i % self.hot).unwrap())[0],
+                    self.pref + lap,
+                )
+            })
+            .collect()
+    }
+
+    /// One pass of the actor: a unit of input, unless a client borrows its
+    /// slot, and then a turn of the clients.
+    fn pass(&mut self, manager: &mut RibManager) {
+        if manager.catch_up_unfinished() {
+            self.borrowed += 1;
+        } else if !manager.process_next_route_chunk() {
+            let message = self.message();
+            manager.handle_update(message);
+        }
+        turn(manager);
+        if !manager.dirty_peers.is_empty() {
+            manager.resync_dirty_peers_bounded();
+        }
+    }
+}
+
+/// A client's table by source and local preference.
+struct Joiner {
+    n: u8,
+    rx: mpsc::Receiver<OutboundRouteUpdate>,
+    table: HashMap<Prefix, (PeerId, u32)>,
+    ended: bool,
+    envelopes: usize,
+}
+
+impl Joiner {
+    fn new(n: u8, rx: mpsc::Receiver<OutboundRouteUpdate>) -> Self {
+        Self {
+            n,
+            rx,
+            table: HashMap::new(),
+            ended: false,
+            envelopes: 0,
+        }
+    }
+
+    /// Read all that the writer holds.
+    fn read(&mut self) {
+        while let Ok(update) = self.rx.try_recv() {
+            self.envelopes += 1;
+            for (prefix, _) in update.unicast_withdrawals() {
+                self.table.remove(prefix);
+            }
+            for row in update
+                .announce
+                .iter()
+                .filter(|row| update.announce_source_exclusion != Some(row.peer))
+            {
+                let value = (row.peer, row.local_pref());
+                self.table.insert(row.prefix, value);
+            }
+            if !update.end_of_rib.is_empty() {
+                assert!(!self.ended, "client {}", self.n);
+                self.ended = true;
+            }
+        }
+    }
+
+    /// The table is the one that all the input so far gives this client.
+    fn check(&self, manager: &RibManager) {
+        let group = manager.grouped_member_of(receiver(self.n)).unwrap();
+        let rows: Vec<&Route> = if manager.group_ribs[&group].per_client_best {
+            // The best path is kept from every client of these tests.
+            manager.ribs[&peer_v4(OTHER)].iter().collect()
+        } else {
+            manager.loc_rib.iter().collect()
+        };
+        let live = rows
+            .into_iter()
+            .map(|row| (row.prefix, (row.peer, row.local_pref())));
+        assert!(self.table == live.collect(), "client {}", self.n);
+    }
+}
+
+struct Joined {
+    published: Published,
+    clients: Vec<Joiner>,
+}
+
+fn joined(rows: usize, clients: u8, room: usize) -> Joined {
+    let mut published = published_with(rows);
+    let manager = &mut published.manager;
+    // Only the page count ends a turn, however slow the host is.
+    manager.flush_poll_budget = std::time::Duration::MAX;
+    let clients = (1..=clients)
+        .map(|n| Joiner::new(n, client(manager, n, room, None, &V4)))
+        .collect();
+    Joined { published, clients }
+}
+
+impl Joined {
+    fn ended(&self) -> usize {
+        self.clients.iter().filter(|client| client.ended).count()
+    }
+
+    /// Passes until every client has its End-of-RIB. No turn takes more than
+    /// eight pages, and none sends more than eight envelopes and the marker.
+    fn passes(&mut self, limit: usize, mut pass: impl FnMut(&mut RibManager)) -> usize {
+        let manager = &mut self.published.manager;
+        for passes in 0..limit {
+            if self.clients.iter().all(|client| client.ended) {
+                return passes;
+            }
+            let units = work("initial_member_replay_units");
+            pass(manager);
+            let lagged = !manager.dirty_peers.is_empty();
+            let units = work("initial_member_replay_units") - units;
+            // The last key of a page can read a few fallback rows more.
+            assert!(units <= 8 * (TEST_PAGE_ROWS.get() + 32), "{units} units");
+            while self.published.founder.try_recv().is_ok() {}
+            for client in &mut self.clients {
+                let (before, ended) = (client.envelopes, client.ended);
+                client.read();
+                if client.ended != ended {
+                    client.check(manager);
+                    assert!(lagged || client.envelopes - before <= 9);
+                }
+            }
+        }
+        panic!("{} of {} clients ended", self.ended(), self.clients.len());
+    }
+
+    fn fallbacks(&self, cause: &str) -> f64 {
+        crate::manager::tests::counter_metric_value(
+            &self.published.manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[("job", "initial_replay"), ("cause", cause)],
+        )
+    }
+}
+
+// One replay turn for each unit of input, for a client alone and for
+// cohorts. A message of one chunk is admitted in one unit and distributed in
+// the next, so with an even number of clients the same half always meets an
+// open batch. The changed prefixes fit the repair log, so no scan overflows:
+// without the catch-up turns no client ever finishes.
+#[test]
+fn every_client_ends_while_changes_go_on() {
+    const ROWS: usize = 8 * REGISTRATION_PAGE_SIZE;
+    for (clients, per) in [
+        (1, 2_048),
+        (8, 1_024),
+        (8, 2_048),
+        (9, 1_024),
+        (32, 100),
+        (32, 1_024),
+    ] {
+        let mut feed = Feed::new(4_096, per);
+        let mut joined = joined(ROWS, clients, 64);
+        let passes = joined.passes(20 * usize::from(clients) + 100, |manager| {
+            feed.pass(manager);
+        });
+        assert_eq!(joined.fallbacks("lag"), 0.0, "{clients}, {per}: {passes}");
+    }
+}
+
+// Every client starts over with most of the table sent, so its sweep is far
+// longer than four pages of repairs or eight catch-up turns. The changes fill
+// more than half of the repair log while the sweep runs.
+#[test]
+fn a_client_that_starts_over_ends_after_its_sweep_while_changes_go_on() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ChangeOutsideScan;
+    const ROWS: usize = 60 * REGISTRATION_PAGE_SIZE;
+    for clients in [1, 4] {
+        let mut feed = Feed::new(4_096, 2_048);
+        let mut joined = joined(ROWS, clients, 64);
+        let manager = &mut joined.published.manager;
+        while joined
+            .clients
+            .iter()
+            .any(|client| client.table.len() < ROWS * 5 / 6)
+        {
+            turn(manager);
+            joined.clients.iter_mut().for_each(Joiner::read);
+        }
+        for n in 1..=clients {
+            assert!(manager.recover_initial_member_replay(receiver(n), ChangeOutsideScan));
+        }
+        joined.passes(3_000, |manager| feed.pass(manager));
+        for cause in ["scan_repair_limit", "lag"] {
+            assert_eq!(joined.fallbacks(cause), 0.0, "{clients} clients: {cause}");
+        }
+    }
+}
+
+// A writer with room for the last page but not for the End-of-RIB behind it,
+// and one that is read in every third pass only. Neither is charged, and each
+// End-of-RIB comes with the rows of its moment.
+#[test]
+fn a_small_writer_ends_while_changes_go_on() {
+    for (room, per, every) in [
+        (2, 100, 1),
+        (3, 1_024, 1),
+        (4, 1_024, 1),
+        (5, 1_024, 1),
+        (6, 1_024, 3),
+        (64, 1_024, 3),
+    ] {
+        let mut feed = Feed::new(4_096, per);
+        let mut joined = joined(4_096, 3, room);
+        let Joined { published, clients } = &mut joined;
+        let mut passes = 0;
+        while clients.iter().any(|client| !client.ended) {
+            feed.pass(&mut published.manager);
+            passes += 1;
+            assert!(passes < 100, "room {room}, read every {every}");
+            if passes % every == 0 {
+                while published.founder.try_recv().is_ok() {}
+                for client in clients.iter_mut() {
+                    client.read();
+                }
+            }
+        }
+        let manager = &mut published.manager;
+        drain_route_chunks(manager);
+        drain_resync_ticks(manager);
+        for client in clients {
+            client.read();
+            client.check(manager);
+        }
+        assert_eq!(joined.fallbacks("lag"), 0.0, "room {room}: {passes}");
+    }
+}
+
+// A release starts the clients over while they have a part of the table. Until
+// the scan reaches a row, changes of it go out beside the scan's pages when the
+// writer has two free slots. The page that then finds only current rows must
+// not keep the last slot from the marker.
+#[test]
+fn a_release_beside_a_small_writer_ends_while_changes_go_on() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+    const ROWS: usize = 8 * REGISTRATION_PAGE_SIZE;
+    for (room, per, every) in [
+        (2, 100, 1),
+        (2, 1_024, 3),
+        (3, 1_024, 1),
+        (3, 100, 3),
+        (4, 1_024, 2),
+        (64, 1_024, 3),
+    ] {
+        let mut feed = Feed::new(4_096, per);
+        let mut joined = joined(ROWS, 3, room);
+        let Joined { published, clients } = &mut joined;
+        while clients.iter().any(|client| client.table.len() < ROWS / 2) {
+            turn(&mut published.manager);
+            clients.iter_mut().for_each(Joiner::read);
+        }
+        for n in 1..=3 {
+            let manager = &mut published.manager;
+            assert!(manager.recover_initial_member_replay(receiver(n), ReleaseFanout));
+        }
+        let mut passes = 0;
+        while clients.iter().any(|client| !client.ended) {
+            feed.pass(&mut published.manager);
+            passes += 1;
+            assert!(passes < 400, "room {room}, read every {every}");
+            if passes % every == 0 {
+                while published.founder.try_recv().is_ok() {}
+                clients.iter_mut().for_each(Joiner::read);
+            }
+        }
+        // A client that fell behind after its marker catches up as it reads.
+        let manager = &mut published.manager;
+        drain_route_chunks(manager);
+        for _ in 0..100 {
+            manager.wake_initial_member_replay();
+            manager.service_initial_member_replay();
+            manager.resync_dirty_peers_bounded();
+            clients.iter_mut().for_each(Joiner::read);
+        }
+        for client in clients {
+            client.check(manager);
+        }
+        assert_eq!(joined.fallbacks("lag"), 0.0, "room {room}: {passes}");
+    }
+}
+
+// Clients that start over for a release take changes directly. Then their
+// writers have few free slots or none, and changes fill more than half of the
+// repair log or all of it, or start the scan over first. The catch-up turns begin at any place of
+// the scan and the sweep. No turn may keep a slot that it did not use, or park
+// a client whose writer has room. In every third run one client leaves among
+// these turns and comes back.
+#[test]
+fn catch_up_turns_after_a_release_keep_no_slot() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+    const ROWS: usize = 6 * REGISTRATION_PAGE_SIZE;
+    const ROOM: usize = 32;
+    for (free, bursts) in [
+        (0, &[3][..]),
+        (1, &[3]),
+        (2, &[3]),
+        (3, &[3]),
+        (1, &[4]),
+        (9, &[4]),
+        (1, &[6, 4]),
+        (2, &[6, 4]),
+        (ROOM, &[3]),
+    ] {
+        let (mut catch_ups, mut overflows, mut left) = (0, 0.0, 0);
+        for turns in 1..24 {
+            let mut joined = joined(ROWS, 2, ROOM);
+            let Joined { published, clients } = &mut joined;
+            let manager = &mut published.manager;
+            while clients.iter().any(|client| client.table.len() < ROWS / 2) {
+                turn(manager);
+                clients.iter_mut().for_each(Joiner::read);
+            }
+            for peer in [1, 2].map(receiver) {
+                assert!(manager.recover_initial_member_replay(peer, ReleaseFanout));
+                assert!(manager.replay_takes_change(peer));
+            }
+            // This one goes out beside the pages.
+            manager.handle_update(Feed::new(ROWS, 1).message());
+            drain_route_chunks(manager);
+            for client in clients.iter_mut() {
+                assert_eq!(client.rx.len(), 1);
+                client.read();
+            }
+            for _ in 0..turns {
+                turn(manager);
+                clients.iter_mut().for_each(Joiner::read);
+            }
+            let writers = [1, 2].map(|n| manager.outbound_peers[&receiver(n)].clone());
+            let mut taken = writers.each_ref().map(|writer| {
+                let permits = writer.try_reserve_many(ROOM - free).unwrap();
+                (ROOM - free, Some(permits))
+            });
+            let mut feed = Feed::new(ROWS, REGISTRATION_PAGE_SIZE);
+            for pages in bursts {
+                for _ in 0..*pages {
+                    manager.handle_update(feed.message());
+                    drain_route_chunks(manager);
+                }
+                if *pages > 4 {
+                    turn(manager);
+                    turn(manager);
+                    clients.iter_mut().for_each(Joiner::read);
+                }
+            }
+            let before = work("initial_replay_catch_ups");
+            let mut leaves = turns % 3 == 0;
+            for pass in 0.. {
+                let run = format!("{free} free, {bursts:?} pages, {turns} turns, pass {pass}");
+                assert!(pass < 200, "{run}");
+                manager.wake_initial_member_replay();
+                manager.advance_pending_initial_registration();
+                for (client, (held, _)) in clients.iter().zip(&taken) {
+                    let writer = &manager.outbound_peers[&receiver(client.n)];
+                    let used = client.rx.len() + held;
+                    assert_eq!(writer.capacity() + used, ROOM, "{run}");
+                }
+                assert!(!manager.wake_initial_member_replay(), "{run}");
+                clients.iter_mut().for_each(Joiner::read);
+                if clients.iter().all(|client| client.ended) {
+                    break;
+                }
+                if leaves && work("initial_replay_catch_ups") != before {
+                    leaves = false;
+                    left += 1;
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer: receiver(1),
+                        session_id: 1,
+                    });
+                    taken[0] = (0, None);
+                    clients[0] = Joiner::new(1, client(manager, 1, ROOM, None, &V4));
+                }
+                if pass == 40 {
+                    taken = [(0, None), (0, None)];
+                }
+            }
+            catch_ups += work("initial_replay_catch_ups") - before;
+            drop(taken);
+            drain_resync_ticks(manager);
+            for client in clients {
+                client.read();
+                client.check(manager);
+            }
+            overflows += joined.fallbacks("scan_repair_limit");
+            assert_eq!(joined.fallbacks("lag"), 0.0, "{free}, {bursts:?}, {turns}");
+        }
+        assert!(catch_ups != 0 && left != 0, "{free} free, {bursts:?} pages");
+        assert_eq!(
+            overflows != 0.0,
+            bursts[0] > 4,
+            "{free} free, {bursts:?} pages"
+        );
+    }
+}
+
+// A per-client-best group whose best paths are all kept from the client, so
+// each changed key also reads its other paths. With two of them, one turn has
+// room for all the repairs. With more, turns end unfinished: they borrow input
+// slots, and the last one hands the client to the one-turn resync.
+#[test]
+fn many_fallback_rows_take_several_catch_up_turns() {
+    const KEYS: u16 = 4_096;
+    for (paths, unfinished) in [(2, false), (8, true), (32, true)] {
+        let (mut manager, tx, _) = fixture(0);
+        super::super::super::pcb_work::seed_crowded_prefixes(&mut manager, KEYS, paths, 64_601);
+        let founder = shaped_client(&mut manager, 200, 1 << 14, Some(RS_ASN), &V4, true);
+        settle(&mut manager);
+        manager.initial_member_replays.min_routes = Some(1);
+        manager.initial_dump_defer_min_routes = 0;
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
+            .unwrap();
+        let rx = shaped_client(&mut manager, 1, 64, Some(RS_ASN), &V4, true);
+        let mut joined = Joined {
+            published: Published {
+                manager,
+                tx,
+                founder,
+                _dual_founder: None,
+            },
+            clients: vec![Joiner::new(1, rx)],
+        };
+        let mut feed = Feed {
+            pref: 101,
+            ..Feed::new(KEYS.into(), 2_048)
+        };
+        joined.passes(100, |manager| feed.pass(manager));
+        assert_eq!(feed.borrowed != 0, unfinished, "{paths} paths");
+        let lag = f64::from(u8::from(unfinished));
+        assert_eq!(joined.fallbacks("lag"), lag, "{paths} paths");
+    }
+}
+
+// Sources that come and go without a pause. The clients get one turn between
+// two departures.
+#[test]
+fn departures_one_after_another_do_not_hold_clients_back() {
+    const ROUTES: u16 = 2_000;
+    let mut joined = joined(8 * REGISTRATION_PAGE_SIZE, 4, 64);
+    let mut departures = 0_u16;
+    joined.passes(200, |manager| {
+        let source = Ipv4Addr::new(10, 9, 0, 1 + u8::try_from(departures % 2).unwrap());
+        let first = departures % 2 * ROUTES;
+        let rows = (first..first + ROUTES).map(|index| route(prefixes(index)[0], source, 300));
+        register_test_peer(manager, peer_v4(source), 0);
+        manager.handle_update(test_routes_received(peer_v4(source), rows.collect()));
+        drain_route_chunks(manager);
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(source),
+            session_id: 0,
+        });
+        assert!(manager.source_departure.is_some());
+        drain_source_departure(manager);
+        departures += 1;
+        turn(manager);
+    });
+    for cause in ["scan_repair_limit", "lag"] {
+        assert_eq!(joined.fallbacks(cause), 0.0, "{cause}");
+    }
+}
+
+// The real actor with a queue that is never empty.
+#[tokio::test]
+async fn the_actor_ends_every_client_while_its_queue_is_never_empty() {
+    for clients in [1, 8, 32] {
+        let mut feed = Feed::new(4_096, 1_024);
+        let Joined {
+            published,
+            mut clients,
+        } = joined(8 * REGISTRATION_PAGE_SIZE, clients, 64);
+        let Published {
+            manager,
+            tx,
+            mut founder,
+            ..
+        } = published;
+        let mut tx = Some(tx);
+        let mut actor = std::pin::pin!(manager.run_actor());
+        poll_fn(|cx| {
+            if let Some(input) = &tx {
+                while input.capacity() != 0 {
+                    assert!(feed.sent < 4_000, "the clients never ended");
+                    input.try_send(feed.message()).unwrap();
+                }
+            }
+            let polled = actor.as_mut().poll(cx);
+            while founder.try_recv().is_ok() {}
+            clients.iter_mut().for_each(Joiner::read);
+            if clients.iter().all(|client| client.ended) {
+                tx.take();
+            }
+            cx.waker().wake_by_ref();
+            polled
+        })
+        .await;
+        // Changes went on behind the End-of-RIB, so compare at the end.
+        let last = feed.last();
+        for client in &clients {
+            assert_eq!(client.table.len(), 8 * REGISTRATION_PAGE_SIZE);
+            for (prefix, &(_, pref)) in &client.table {
+                assert_eq!(pref, last.get(prefix).copied().unwrap_or(100));
+            }
+        }
+    }
+}

@@ -126,9 +126,8 @@ async fn dormant_conditional_timer_cannot_release_rtbh_during_a_new_gr_hold() {
         )
     );
     let mut observer_rx = connect(&mut manager, OBSERVER, false);
-    let initial = observer_rx.try_recv().unwrap();
-    assert_eq!(initial.end_of_rib, [FAMILY]);
-    assert_eq!(initial.announce.len(), 0);
+    // Nothing goes out: the helper's End-of-RIB waits for the condition too.
+    assert!(observer_rx.try_recv().is_err());
 
     let mut route = make_route(host, WAITER);
     set_peer(&mut route, crate::PeerId::LOCAL);

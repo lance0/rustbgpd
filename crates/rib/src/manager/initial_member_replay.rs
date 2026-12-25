@@ -30,7 +30,11 @@ use super::update_groups::admitted_recovery::{
 };
 use super::{PeerId, RibManager};
 use crate::fast_hash::FastSet;
-use crate::loc_rib::{RegistrationScanStatus, ScanBoundary, registration_page_rows};
+use crate::loc_rib::{
+    REGISTRATION_REPAIR_LIMIT, RegistrationScanStatus, ScanBoundary, ScanPlace,
+    registration_page_rows,
+};
+use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
 use crate::update::{
     ExactExportCandidate, ExactExportKey, OutboundRouteUpdate, RouteQueryKey, route_query_key,
@@ -173,6 +177,16 @@ enum ReconcileEntry {
 // resets on progress: steady changes could otherwise restart the job forever.
 pub(super) const MAX_REARMS: u16 = 8;
 
+/// Pages of repairs a member sends one by one before it is owed a catch-up.
+/// They empty the longest repair log, so only changes that go on use them up.
+const REPAIR_PAGES_BEFORE_CATCH_UP: u8 = 4;
+
+/// Pages one catch-up turn may send, and the pages a member may take in turns
+/// it leaves unfinished. The last one hands it to the dirty resync, cause
+/// `lag`. Pages, not turns: the time limit cuts turns short on a slow host.
+const CATCH_UP_PAGES: usize = 8;
+const MAX_UNFINISHED_PAGES: usize = 8 * CATCH_UP_PAGES;
+
 #[expect(
     clippy::struct_excessive_bools,
     reason = "rewind, forced resync, sweep completion, the sweep's turn and denial completion are independent replay states"
@@ -203,6 +217,11 @@ struct Replay {
     current: [bool; 2],
     // Rewinds this replay took after its scan had started.
     rearms: u16,
+    // Turns that found only repairs left, up to the count that owes a
+    // catch-up, and pages of catch-up turns that did not finish. Both are the
+    // scan's.
+    repair_pages: u8,
+    unfinished: usize,
     // The reconcile consumed a forced resync, which holds until R1 has
     // resent every row. A fallback before then must force its resync.
     forced: bool,
@@ -231,6 +250,11 @@ struct Replay {
 }
 
 impl Replay {
+    /// The first scan's join has nothing to withdraw.
+    fn sweeps_done(&self) -> bool {
+        self.mode == Mode::Initial || (self.sweep_done && self.denials_done)
+    }
+
     /// Successive batches of a release share one rewind. A release leaves a
     /// member's own changes on record, and so does a full scan log once each
     /// change is sent or named: any other recovery may have lost some.
@@ -366,6 +390,18 @@ impl InitialMemberReplays {
         }
         self.ready.retain(|peer| !self.members[peer].resync);
         self.blocked.retain(|peer| !self.members[peer].resync);
+    }
+}
+
+/// Give back the slot of a turn that has sent nothing so far: the End-of-RIB or
+/// the turn's next page may need it, since changes sent beside the pages can
+/// take every other one. After its first envelope the operation has to stay.
+fn free_unused_slot(held: &mut Option<OutboundOperation>) {
+    if held
+        .as_ref()
+        .is_some_and(|operation| operation.reserved() != 0)
+    {
+        *held = None;
     }
 }
 
@@ -758,6 +794,8 @@ impl RibManager {
                 rewind: false,
                 current: [false; 2],
                 rearms: 0,
+                repair_pages: 0,
+                unfinished: 0,
                 forced: false,
                 refresh_done: None,
                 swept: None,
@@ -967,18 +1005,125 @@ impl RibManager {
 
     pub(super) fn service_initial_member_replay(&mut self) -> bool {
         let batch_open = usize::from(!self.pending_route_batches.is_empty());
+        // A member owed a catch-up goes first wherever it stands: batches can
+        // open and close in step with these turns, so the one in front may be
+        // the one that only ever meets open batches.
+        let owed = self
+            .initial_member_replays
+            .ready
+            .iter()
+            .position(|peer| self.catch_up_owed(*peer));
         if self.initial_member_replays.registration_due[batch_open]
             && (self.first_group_build.is_some() || self.registration_runnable())
         {
             self.initial_member_replays.registration_due[batch_open] = false;
             return false;
         }
-        let Some(peer) = self.initial_member_replays.ready.pop_front() else {
+        let Some(peer) = self
+            .initial_member_replays
+            .ready
+            .remove(owed.unwrap_or_default())
+        else {
             return false;
         };
         self.initial_member_replays.registration_due[batch_open] = true;
-        self.advance_initial_member_replay(peer);
+        if owed.is_some() {
+            self.catch_up_initial_member(peer);
+        } else {
+            self.advance_initial_member_replay(peer, &mut None);
+        }
         true
+    }
+
+    /// Whether changes that do not pause hold `peer` back, and it may send in
+    /// this turn. Its scan has more than half a log of repairs, which take
+    /// every page. Or nothing else is left, and repairs have taken their
+    /// number of pages.
+    fn catch_up_owed(&self, peer: PeerId) -> bool {
+        let Some(replay) = self.initial_member_replays.members.get(&peer) else {
+            return false;
+        };
+        if replay.rewind
+            || matches!(replay.phase, Phase::PrepareProof)
+            || !self.pending_route_batches.is_empty()
+            || self.unicast_distribution_pending()
+        {
+            return false;
+        }
+        let (_, repairs, _) = self.replay_scan_view(peer);
+        repairs > REGISTRATION_REPAIR_LIMIT / 2
+            || replay.repair_pages == REPAIR_PAGES_BEFORE_CATCH_UP
+    }
+
+    /// Count `peer`'s next page if only repairs are left.
+    fn count_repair_page(&mut self, peer: PeerId) {
+        let (offered, repairs, _) = self.replay_scan_view(peer);
+        let replays = &mut self.initial_member_replays.members;
+        let replay = replays.get_mut(&peer).expect("live replay");
+        if offered && repairs != 0 && !replay.changes.has_pending() && replay.sweeps_done() {
+            replay.repair_pages = REPAIR_PAGES_BEFORE_CATCH_UP.min(replay.repair_pages + 1);
+        }
+    }
+
+    /// Borrow only the registration branch's intake slot, as
+    /// [`Self::pcb_burst_due`] does, for a catch-up that has not finished.
+    pub(super) fn catch_up_unfinished(&self) -> bool {
+        let replays = &self.initial_member_replays;
+        replays.ready.front().is_some_and(|peer| {
+            replays
+                .members
+                .get(peer)
+                .is_some_and(|replay| replay.unfinished != 0)
+                && self.catch_up_owed(*peer)
+        })
+    }
+
+    /// Send `peer` page after page, so that no input can add to its repairs
+    /// before End-of-RIB, or before the scan moves on. A turn is unfinished if
+    /// it began with only repairs left, or if it left the scan where it was.
+    /// The member then keeps its place and the next intake slot, and the
+    /// number of its pages in these turns is limited. A full writer ends the
+    /// turn uncounted.
+    fn catch_up_initial_member(&mut self, peer: PeerId) {
+        #[cfg(test)]
+        super::slice_timing::record_work("initial_replay_catch_ups", 1);
+        let start = std::time::Instant::now();
+        let (offered, _, log) = self.replay_scan_view(peer);
+        let place = self.replay_scan_place(peer);
+        let last = offered && self.initial_member_replays.members[&peer].sweeps_done();
+        let mut operation = None;
+        let mut pages = 0;
+        while pages < CATCH_UP_PAGES {
+            pages += 1;
+            self.advance_initial_member_replay(peer, &mut operation);
+            // Completed, parked, handed over, or about to start over.
+            if self.initial_member_replays.ready.back() != Some(&peer)
+                || self.initial_member_replays.members[&peer].rewind
+            {
+                return;
+            }
+            if pages == CATCH_UP_PAGES || start.elapsed() >= self.flush_poll_budget {
+                break;
+            }
+            self.initial_member_replays.ready.pop_back();
+        }
+        // Sweeps take every second page. Others move the scan of a member that
+        // is behind on its cohort's log.
+        if !last && (offered || log != 0 || place != self.replay_scan_place(peer)) {
+            return;
+        }
+        self.initial_member_replays.ready.pop_back();
+        let replay = self
+            .initial_member_replays
+            .members
+            .get_mut(&peer)
+            .expect("live replay");
+        replay.unfinished += pages;
+        if replay.unfinished >= MAX_UNFINISHED_PAGES {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::Lag);
+        } else {
+            self.initial_member_replays.ready.push_front(peer);
+        }
     }
 
     /// A caller does not requeue a live replay; a rewind that was pending
@@ -1067,6 +1212,8 @@ impl RibManager {
             } else {
                 replay.mode = Mode::Reconcile;
                 replay.rewind = true;
+                replay.repair_pages = 0;
+                replay.unfinished = 0;
                 let changes = std::mem::replace(&mut replay.changes, ReplayChanges::coalescing());
                 let admitted = self.pending_group_admitted.get(&peer);
                 replay.note_changed_rows(admitted, changes.into_unsent());
@@ -1492,6 +1639,8 @@ impl RibManager {
                 rewind: family.is_none(),
                 current: [false; 2],
                 rearms,
+                repair_pages: 0,
+                unfinished: 0,
                 forced,
                 refresh_done,
                 swept: None,
@@ -1582,7 +1731,12 @@ impl RibManager {
                 .is_some_and(|tx| tx.same_channel(&job.sender))
     }
 
-    fn advance_initial_member_replay(&mut self, peer: PeerId) {
+    /// One turn of `peer`. A catch-up keeps the `operation` of its pages.
+    fn advance_initial_member_replay(
+        &mut self,
+        peer: PeerId,
+        operation: &mut Option<OutboundOperation>,
+    ) {
         // The ingest owner publishes accumulated Loc-RIB changes to the group at
         // its window boundary. Never consume their repairs against the old table.
         // Keep the place, so that a turn between batches comes to this member.
@@ -1650,8 +1804,9 @@ impl RibManager {
             self.recover_initial_member_replay(peer, cause);
             return;
         }
+        free_unused_slot(operation);
         let full = self.outbound_channel_full(peer);
-        if full || self.outbound_operation_live(peer) {
+        if full || (operation.is_none() && self.outbound_operation_live(peer)) {
             if full {
                 self.initial_member_replays
                     .members
@@ -1681,8 +1836,7 @@ impl RibManager {
             .expect("live replay");
         if replay.mode == Mode::Reconcile
             && replay.carry.is_empty()
-            && (ready
-                || (discovered && replay.sweep_due && !(replay.sweep_done && replay.denials_done)))
+            && (ready || (discovered && replay.sweep_due && !replay.sweeps_done()))
         {
             // R1 has resent every row. Repairs queued since then reconcile
             // their keys against the current slot and admission, including
@@ -1692,11 +1846,12 @@ impl RibManager {
             if replay.sweep_done && !replay.denials_done {
                 self.sweep_initial_member_denials(peer, gid);
             } else {
-                self.sweep_initial_member_page(peer, gid);
+                self.sweep_initial_member_page(peer, gid, operation);
             }
         } else {
             replay.sweep_due = true;
-            self.send_initial_member_page(peer, gid);
+            self.count_repair_page(peer);
+            self.send_initial_member_page(peer, gid, operation);
         }
     }
 
@@ -1710,7 +1865,7 @@ impl RibManager {
         if job.changes.has_pending()
             || !job.carry.is_empty()
             || job.rewind
-            || (job.mode == Mode::Reconcile && !(job.sweep_done && job.denials_done))
+            || !job.sweeps_done()
             || self.replay_scan_status(peer) != RegistrationScanStatus::Ready
             || self.dirty_peers.contains(&peer)
         {
@@ -1815,9 +1970,29 @@ impl RibManager {
         false
     }
 
-    fn send_initial_member_page(&mut self, peer: PeerId, gid: usize) {
-        let Ok(mut operation) = self.begin_outbound_operation(peer, 1) else {
-            self.initial_member_replays.blocked.push_back(peer);
+    /// The operation of `peer`'s turn, begun by its first page. A refused one
+    /// parks the member.
+    fn replay_operation<'a>(
+        &mut self,
+        peer: PeerId,
+        operation: &'a mut Option<OutboundOperation>,
+    ) -> Option<&'a mut OutboundOperation> {
+        if operation.is_none() {
+            *operation = self.begin_outbound_operation(peer, 1).ok();
+            if operation.is_none() {
+                self.initial_member_replays.blocked.push_back(peer);
+            }
+        }
+        operation.as_mut()
+    }
+
+    fn send_initial_member_page(
+        &mut self,
+        peer: PeerId,
+        gid: usize,
+        held: &mut Option<OutboundOperation>,
+    ) {
+        let Some(operation) = self.replay_operation(peer, held) else {
             return;
         };
         let replay = self
@@ -1829,7 +2004,7 @@ impl RibManager {
             self.send_initial_replay_change(peer, operation);
             return;
         }
-        if replay.carry.is_empty() && !self.fill_replay_carry(peer, gid, &mut operation) {
+        if replay.carry.is_empty() && !self.fill_replay_carry(peer, gid, operation) {
             return;
         }
         let rs_control = self.rs_control_context(peer);
@@ -1919,9 +2094,7 @@ impl RibManager {
             .changes
             .settle_coalesced(&reconciled);
         self.apply_initial_replay_page_policy(peer, gid, &keys);
-        // A page of current rows sends nothing. Its slot is then free for the
-        // marker: the changes of those rows may have taken every other one.
-        drop(operation);
+        free_unused_slot(held);
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);
         }
@@ -2061,9 +2234,13 @@ impl RibManager {
     /// proof positions at a time in key order. A row that disappeared while
     /// the replay had lost track of its changes has no scan repair and may
     /// be found only here.
-    fn sweep_initial_member_page(&mut self, peer: PeerId, gid: usize) {
-        let Ok(mut operation) = self.begin_outbound_operation(peer, 1) else {
-            self.initial_member_replays.blocked.push_back(peer);
+    fn sweep_initial_member_page(
+        &mut self,
+        peer: PeerId,
+        gid: usize,
+        operation: &mut Option<OutboundOperation>,
+    ) {
+        let Some(operation) = self.replay_operation(peer, operation) else {
             return;
         };
         let rs_control = self.rs_control_context(peer);
@@ -2225,7 +2402,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         gid: usize,
-        operation: &mut crate::outbound_credit::OutboundOperation,
+        operation: &mut OutboundOperation,
     ) -> bool {
         let keys = if self.initial_member_replays.members[&peer].lap.is_some() {
             let Some(keys) = self.take_cohort_page(peer, gid, operation) else {
@@ -2398,12 +2575,43 @@ impl RibManager {
         if self.loc_rib.cohort_replay_overflowed(scan) {
             RegistrationScanStatus::Overflow
         } else if lap.seq == cohort.base + cohort.log.len() as u64
-            && !self.loc_rib.cohort_replay_repairs_pending(scan)
+            && self.loc_rib.cohort_replay_repairs(scan) == 0
             && self.loc_rib.cohort_replay_lap_reached(scan, lap.end)
         {
             RegistrationScanStatus::Ready
         } else {
             RegistrationScanStatus::Scanning
+        }
+    }
+
+    /// Where the scan stands that `peer` reads.
+    fn replay_scan_place(&self, peer: PeerId) -> Option<ScanPlace> {
+        match self.ride(peer) {
+            Some((_, scan, _)) => scan.map(|scan| self.loc_rib.cohort_replay_place(scan)),
+            None => self.loc_rib.member_replay_place(peer),
+        }
+    }
+
+    /// How far `peer` is on the scan it reads: whether it has been offered
+    /// every key, the changed keys no page has taken, and the pages of its
+    /// cohort's log that wait for it.
+    fn replay_scan_view(&self, peer: PeerId) -> (bool, usize, usize) {
+        if let Some((index, scan, lap)) = self.ride(peer) {
+            let cohort = &self.initial_member_replays.cohorts[index];
+            let newest = cohort.base + cohort.log.len() as u64;
+            scan.map_or((false, 0, 0), |scan| {
+                (
+                    self.loc_rib.cohort_replay_lap_reached(scan, lap.end),
+                    self.loc_rib.cohort_replay_repairs(scan),
+                    usize::try_from(newest - lap.seq).expect("log length"),
+                )
+            })
+        } else {
+            (
+                self.loc_rib.member_replay_discovery_finished(peer),
+                self.loc_rib.member_replay_repairs(peer).unwrap_or_default(),
+                0,
+            )
         }
     }
 
@@ -2532,7 +2740,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         gid: usize,
-        operation: &mut crate::outbound_credit::OutboundOperation,
+        operation: &mut OutboundOperation,
     ) -> Option<Vec<Prefix>> {
         let Some((index, _, seq)) = self.next_cohort_page(peer) else {
             return Some(Vec::new());
@@ -2595,7 +2803,7 @@ impl RibManager {
         peer: PeerId,
         gid: usize,
         (index, at, seq): (usize, usize, u64),
-        operation: &mut crate::outbound_credit::OutboundOperation,
+        operation: &mut OutboundOperation,
     ) {
         self.settle_cohort_writes(gid);
         if self.initial_member_replays.cohorts[index].log[at]

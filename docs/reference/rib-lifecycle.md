@@ -539,12 +539,17 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     but still be waiting for its first table and End-of-RIB. The delay
     does not cause the client to receive a wrong route. Two patterns can
     keep the RIB busy even when the table stays the same size:
-    - The first build for one group shares turns with another group's
-      initial replay. A steady stream of densely packed UPDATEs can
-      add a page of changes for each page the RIB finishes.
-      In an [actor test](../../formal/paced-work/README.md#what-the-actor-did-under-finite-input),
-      back-to-back UPDATEs of 1,024 routes delayed both groups at about
-      265,000 changes/s.
+    - Clients that join a published group share turns with route input. The
+      more of them join together, the fewer changes per second fill each
+      client's turns with repairs: 24 clients took no End-of-RIB at 60,000
+      changes/s, and 100 clients none at 30,000. A client that the changes
+      hold back now gets a catch-up turn, which sends up to eight pages
+      before the next change is read (see Initial table, below). This lets
+      clients end while the changes go on, but with many of them the last
+      can still wait long: in two of five runs with 100 clients at 30,000
+      changes/s, some had no End-of-RIB after 110 s. Every catch-up turn
+      delays the other peers' updates by that much. The first build for
+      another group takes its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
       still force the RIB to rank a prefix again for the client. After
       discovery, a first member with no competing claim on the build slot
@@ -564,9 +569,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       build, which can take a burst after its own 64 turns.
       This bounds the pause, not the time to join under arbitrary churn.
 
-    Once the changes slow enough for the RIB to catch up, the clients
-    receive the rest of their tables and End-of-RIB. The measured rate
-    above is an estimate for the test setup, not a live-session threshold.
+    Once the changes slow enough for the RIB to catch up, a first member
+    that they still hold back receives the rest of its table and End-of-RIB.
+    The rates above come from actor tests, not from live sessions, and
+    depend on the host.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions whose role can withhold routes
@@ -630,6 +636,16 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   member resumes discovery and receives the current rows for repaired keys.
   A page that sends the last repair can also send End-of-RIB, so changes that
   arrive between any two turns do not hold the marker back.
+  Changes that never pause could still fill every page with repairs. A member
+  is owed a catch-up turn when its scan holds more than half of the longest
+  repair log, or when only repairs were left for four of its pages. At the next
+  boundary between route batches, the first member in the queue that is owed
+  one sends up to eight pages in one turn, and End-of-RIB if nothing is
+  left. The turn starts no page after 25 ms. If the member had only repairs
+  left and still did not end, or its scan did not advance, it keeps its place
+  and the next input slot. After 64 pages in such turns of one scan it takes the
+  one-turn resync (counted as `lag`). A turn that ends because the client's
+  writer is full does not count.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
@@ -1631,6 +1647,12 @@ check, such as a peer-group lookup. A queued change or a read waiting
 for a complete view can still hold up later queries. Advertised-route
 pages wait for the batch to finish even when the caller accepts a release
 in progress.
+
+The release runs ahead of the preparation of an export policy change, so
+the preparation can time out after 5 seconds. The RIB then frees the
+discarded table, at most one page of 1,024 rows for each release step
+outside a delivery. The policy change that follows waits for that cleanup,
+not for the whole family to finish releasing.
 
 A grouped client that connects before the first awaited source can
 receive End-of-RIB for an empty table before the hold starts. Another

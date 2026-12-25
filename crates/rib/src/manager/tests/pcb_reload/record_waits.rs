@@ -966,3 +966,272 @@ async fn a_second_wait_does_not_make_up_for_the_commit_before_it() {
     assert_eq!(PHASE.get(), 4, "both reloads waited");
     assert!(TAKEN.get() > 0, "no input during the second wait");
 }
+
+/// While a reload waits for records, the API deletes a client with an outbound
+/// limit and adds it again, and the next limits are staged and committed. All
+/// of it ends as it does without the wait: the added client has no limit, and
+/// the other one the new limit.
+#[test]
+fn limits_behind_a_waiting_reload_apply_in_order() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    let run = |waits: bool| {
+        let (mut exchange, _) = moved(8, ROWS);
+        let [deleted, limited] = [exchange.members[1], exchange.members[2]];
+        let manager = &mut exchange.manager;
+        let old = limit_config(&[(deleted, Some(5), None), (limited, Some(5), None)], &[]);
+        prepare(manager, 1, old).unwrap();
+        apply(manager, 1, true).unwrap();
+        while !waits && manager.advance_denial_records() {}
+        let policy = community_chain(OLD + 7);
+        let (second, mut reloaded) = reload_command(&exchange.members, &policy);
+        manager.handle_update(second);
+        assert_eq!(manager.held_for_denial_records().is_some(), waits);
+
+        let (session, feed) = client_up(2, 1, &policy, PER_CLIENT_BEST);
+        let (reply, mut prepared) = oneshot::channel();
+        let (staged, mut stage) = oneshot::channel();
+        let (applied, mut commit) = oneshot::channel();
+        let ended = RibUpdate::PeerDown {
+            peer: deleted,
+            session_id: 0,
+        };
+        let removal = RibUpdate::ForgetOutboundPrefixLimit {
+            txn: 2,
+            owner: crate::OutboundPrefixLimitOwner::Neighbor(deleted.endpoint().unwrap()),
+        };
+        let limits = [
+            RibUpdate::PrepareOutboundPrefixLimits {
+                txn: 3,
+                config: limit_config(&[(limited, Some(9), None)], &[]),
+                reply,
+            },
+            RibUpdate::StageOutboundPrefixLimits {
+                txn: 3,
+                reply: staged,
+            },
+            RibUpdate::ApplyOutboundPrefixLimits {
+                txn: 3,
+                activate: true,
+                reply: applied,
+            },
+        ];
+        for message in [ended, removal].into_iter().chain(session).chain(limits) {
+            exchange.primary.try_send(message).unwrap();
+        }
+        exchange.read();
+        exchange.feeds[1] = feed;
+        exchange.wire[1].clear();
+        let mut quiet = 0;
+        while quiet < 8 {
+            let manager = &mut exchange.manager;
+            let next = manager.try_recv_primary();
+            let next = next.or_else(|| manager.take_first_group_deferred_intent());
+            if let Some(message) = next {
+                manager.handle_update(message);
+            } else if manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            } else if manager.optional_destination_retirement_active() {
+                manager.advance_optional_destination_retirement();
+            } else if manager.source_departure.is_some() {
+                manager.advance_source_departure();
+            } else if !manager.advance_denial_records() {
+                manager.advance_pending_initial_registration();
+                manager.resync_dirty_peers_bounded();
+                quiet += 1;
+                exchange.read();
+                continue;
+            }
+            quiet = 0;
+            exchange.read();
+        }
+        // Clients with a limit move on their own.
+        let pending = reloaded.try_recv().unwrap().unwrap();
+        assert_eq!(pending, [deleted, limited]);
+        finish_paced_replacements(&mut exchange.manager, pending, &policy);
+        exchange.read();
+        while exchange.manager.resync_tick_pending() {
+            exchange.manager.resync_dirty_peers_bounded();
+            exchange.read();
+        }
+        prepared.try_recv().unwrap().unwrap();
+        stage.try_recv().unwrap().unwrap();
+        commit.try_recv().unwrap().unwrap();
+        let limit = |peer| {
+            let rows = exchange.manager.outbound_prefix_limit_rows(peer);
+            rows.iter().find_map(|row| row.limit)
+        };
+        assert_eq!((limit(deleted), limit(limited)), (None, Some(9)));
+        exchange.wire.iter().map(Wire::len).collect::<Vec<_>>()
+    };
+    let all = usize::from(ROWS);
+    let expected = [all, all, 9, all, all, all, all, all];
+    assert_eq!(
+        (run(true), run(false)),
+        (expected.to_vec(), expected.to_vec())
+    );
+}
+
+/// Clients join while input never stops and the records of the last reload
+/// are still written, with or without a reload that waits for those. A
+/// client that catches up borrows the slot of the input, not that of the
+/// records. Everything ends, and the tables and records are complete.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one run with steady input, with and without the waiting reload"
+)]
+async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input() {
+    const JOINERS: u8 = 1;
+    const FIRST: u8 = 30;
+    const ROWS: u16 = 1024;
+    const HOT: u16 = 96;
+    thread_local! {
+        /// Turns in which a reload waited.
+        static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Catch-up turns while records were still owed.
+        static BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Whether nothing is left to end.
+        static ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    fn catch_ups() -> usize {
+        let work = group_work();
+        work.get("initial_replay_catch_ups").copied().unwrap_or(0)
+    }
+    let permitted = |rows: std::ops::Range<u16>, lap: u32| {
+        let address = Ipv4Addr::new(192, 0, 2, 4);
+        let routes = rows.map(|i| make_route_with_lp(prefix(i), address, 200 + lap));
+        test_routes_received(source(4), routes.collect())
+    };
+    for reload in [false, true] {
+        WAITS.set(0);
+        let before = catch_ups();
+        BESIDE.set(before);
+        crate::loc_rib::TEST_PAGE_ROWS.set(16);
+        let (mut exchange, _) = moved(12, ROWS);
+        exchange.manager.handle_update(permitted(0..ROWS, 0));
+        drain_route_chunks(&mut exchange.manager);
+        exchange.read();
+        let Exchange {
+            mut manager,
+            primary,
+            mut members,
+            mut feeds,
+            mut wire,
+        } = exchange;
+        let older = members.clone();
+        manager.actor_turn_check = Some(|manager| {
+            let owed = manager.denial_records_runnable();
+            if owed {
+                BESIDE.set(catch_ups());
+            }
+            WAITS.set(WAITS.get() + usize::from(manager.held_for_denial_records().is_some()));
+            let joined = |n| {
+                let peer = peer_v4(Ipv4Addr::new(198, 51, 100, n));
+                manager.grouped_member_of(peer).is_some() && !manager.is_initial_member_replay(peer)
+            };
+            ENDED.set(!owed && (FIRST..=FIRST + JOINERS).all(joined));
+        });
+        // Only clients without a policy get their first table in pages. One
+        // of them is there before, and its table is complete.
+        for n in FIRST..=FIRST + JOINERS {
+            let ([control, mut up], rx) = client_up(n, 0, &community_chain(OLD), PER_CLIENT_BEST);
+            let RibUpdate::PeerUp {
+                peer,
+                export_policy,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *export_policy = None;
+            members.push(*peer);
+            feeds.push(rx);
+            wire.push(Wire::new());
+            if n == FIRST {
+                manager.handle_update(control);
+                manager.handle_update(up);
+                while manager.registration_runnable() || manager.first_group_build.is_some() {
+                    manager.advance_pending_initial_registration();
+                    if manager.first_group_build.is_some() {
+                        manager.advance_first_group_build();
+                    }
+                }
+                let first = manager.grouped_member_of(members[older.len()]);
+                assert!(first.is_some());
+                manager.initial_member_replays.min_routes = Some(1);
+                manager.flush_poll_budget = std::time::Duration::from_millis(5);
+            } else {
+                primary.try_send(control).unwrap();
+                primary.try_send(up).unwrap();
+            }
+        }
+        let next = community_chain(OLD + 7);
+        let mut response = reload.then(|| {
+            let (command, response) = reload_command(&older, &next);
+            primary.try_send(command).unwrap();
+            response
+        });
+        let (mut primary, mut sent, mut polls) = (Some(primary), 0_u16, 0);
+        let mut actor = Box::pin(manager.run_actor());
+        let manager = std::future::poll_fn(|cx| {
+            cx.waker().wake_by_ref();
+            polls += 1;
+            assert!(polls < 20_000, "reload={reload}");
+            while let Some(input) = &primary
+                && input.capacity() > 256
+            {
+                let first = sent % 2 * (HOT / 2);
+                let lap = u32::from(sent / 2 % 2) + 1;
+                input
+                    .try_send(permitted(first..first + HOT / 2, lap))
+                    .unwrap();
+                sent = sent.wrapping_add(1);
+            }
+            let polled = std::future::Future::poll(actor.as_mut(), cx);
+            for (rx, wire) in feeds.iter_mut().zip(&mut wire) {
+                read_feed(rx, wire);
+            }
+            if let Some(waiting) = &mut response
+                && let Ok(answer) = waiting.try_recv()
+            {
+                assert_eq!(answer.unwrap(), []);
+                response = None;
+            }
+            // Input stops once nothing is left to end.
+            if response.is_none() && ENDED.get() {
+                primary.take();
+            }
+            polled
+        })
+        .await;
+        crate::loc_rib::TEST_PAGE_ROWS.set(1024);
+        assert_eq!(WAITS.get() > 0, reload);
+        assert!(catch_ups() > before);
+        assert!(reload || BESIDE.get() > before);
+        assert_paced_fallbacks_where(&manager.metrics, |job| job == "initial_replay", &[]);
+        let denied = (0..ROWS).map(|i| (source(3), Prefix::V4(prefix(i))));
+        let denied: HashSet<_> = denied.collect();
+        for (ix, &member) in members.iter().enumerate() {
+            // Only the older clients that did not move again deny anything.
+            let moved = reload || ix >= older.len();
+            let record = retained_policy_rejection_keys(&manager, member);
+            let record: HashSet<_> = record.iter().map(|k| (k.source_peer, k.prefix)).collect();
+            assert!(
+                if moved {
+                    record.is_empty()
+                } else {
+                    record == denied
+                },
+                "client {ix}"
+            );
+            let like = &wire[if ix < older.len() { 0 } else { older.len() }];
+            assert!(wire[ix] == *like, "client {ix}");
+            let sent = wire[ix].iter().map(|(key, row)| (*key, row.0));
+            let best = manager
+                .loc_rib
+                .iter()
+                .map(|row| ((row.prefix, 0), row.peer));
+            assert!(sent.eq(best.collect::<BTreeMap<_, _>>()), "client {ix}");
+        }
+    }
+}
