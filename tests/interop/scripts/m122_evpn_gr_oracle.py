@@ -258,6 +258,7 @@ def collided_streams(parts, connections, traces):
                 ceases.append((stream, src, dst, position))
     witnesses = []
     seen = set()
+    crossed = set()
     for stream, src, dst, position in ceases:
         sent_update = first_update.get((stream, src))
         need(sent_update is None or sent_update > position,
@@ -274,7 +275,15 @@ def collided_streams(parts, connections, traces):
         need(matching == {stream}, "collision TCP tuple reused across capture streams")
         witnesses.append({"stream": stream, "cease_completion": position,
                           **collision_witness(traces, connection)})
+        crossed.add(reverse)
     matched = {(row["log"], row["close_line"]) for row in witnesses}
+    # Both ends can close the losing connection at once. The Cease that comes
+    # second then finds a closed socket and never reaches the wire.
+    for row in traces:
+        if (row["event"] == "collision_close" and tuple(row["connection"]) in crossed
+                and (row["log"], row["line"]) not in matched):
+            witness = collision_witness(traces, tuple(row["connection"]))
+            matched.add((witness["log"], witness["close_line"]))
     expected = {(row["log"], row["line"]) for row in traces if row["event"] == "collision_close"}
     need(matched == expected, "FSM collision close lacks matching captured Cease")
     return {stream for stream, _, _, _ in ceases}, witnesses
