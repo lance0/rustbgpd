@@ -869,6 +869,23 @@ policy bogon-filter {
         )]);
         assert!(chain.requires_as_path_string());
         assert!(!chain.requires_rpki_validation());
+
+        let file = RpolFile::parse(
+            "asn-set one { 1 }
+             policy p { term t {
+                 for a in one { if a == 1 && route.rpki == invalid { reject } }
+                 accept
+             } }",
+        )
+        .expect("clean rpol");
+        let in_loop = file
+            .compile_policy("p", &[], &mut store)
+            .expect("policy exists");
+        let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+            "p".to_string(),
+            Arc::new(in_loop),
+        )]);
+        assert!(chain.requires_rpki_validation());
     }
 
     #[test]
