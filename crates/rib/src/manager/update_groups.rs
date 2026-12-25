@@ -1019,11 +1019,7 @@ impl GroupRibOut {
         release_hash_map(&mut self.visible_rejections, checkpoint);
         self.policy_filtered
             .release_with(checkpoint, |(_, paths), checkpoint| {
-                if self.counts_denials {
-                    self.denial_counts.retire_prefix(paths, checkpoint);
-                } else {
-                    paths.release(checkpoint);
-                }
+                paths.release(checkpoint);
             });
         crate::adj_rib_out::release_sharded_map(&mut self.vpn_policy_denied, checkpoint);
         self.otc_blocked.retire_with(checkpoint);
@@ -1823,11 +1819,11 @@ impl GroupRibOut {
         let Some(new) = self.adv_entry_for(member, &prefix, path_id, Some(rs)) else {
             return old.map_or(SlotChange::Same, |_| SlotChange::Withdraw);
         };
-        let route = self.rewritten_entry_route(new, rs);
+        let route = self.rewritten_entry_route(new, Some(rs));
         if old.is_some_and(|old| {
             old.nh == new.nh
                 && old.local_source == new.local_source
-                && routes_equal(&source.rewritten_entry_route(old, rs), &route)
+                && routes_equal(&source.rewritten_entry_route(old, Some(rs)), &route)
         }) {
             return SlotChange::Same;
         }
@@ -2369,14 +2365,15 @@ impl GroupRibOut {
             .filter(|entry| !super::distribution::otc_egress_blocked(entry.route, self.local_role))
     }
 
+    /// RFC 7947: prepend from the source tags, scrub the post-policy route.
     pub(in crate::manager) fn rewritten_entry_route(
         &self,
         entry: AdvEntry<'_>,
-        rs: (u32, u32),
+        rs: Option<(u32, u32)>,
     ) -> Route {
         let (_, large) = self.source_control_for_route(entry.route, entry.source_attrs);
         let mut route = entry.route.clone();
-        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, Some(rs));
+        super::distribution::rs_control::rs_control_route_rewrite(&mut route, large, rs);
         route
     }
 
@@ -2388,7 +2385,7 @@ impl GroupRibOut {
         rs: Option<(u32, u32)>,
         writer: &dyn crate::update::ExactExportSnapshot,
     ) -> bool {
-        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, rs));
+        let rewritten = rs.map(|rs| self.rewritten_entry_route(entry, Some(rs)));
         let route = rewritten.as_ref().unwrap_or(entry.route);
         writer
             .probe_announcement(crate::update::ExactExportCandidate::Unicast {
@@ -2778,7 +2775,8 @@ impl GroupRibOut {
                 #[cfg(test)]
                 super::slice_timing::record_work("group_denials_removed", denials.len());
                 if self.counts_denials {
-                    self.denial_counts.retire_prefix(denials, checkpoint);
+                    self.denial_counts
+                        .retire_prefix(prefix, denials, checkpoint);
                 } else {
                     denials.release(checkpoint);
                 }
@@ -2792,9 +2790,11 @@ impl GroupRibOut {
                 .insert((key.source_peer, key.path_id), label.clone());
             if self.counts_denials {
                 if let Some(prior) = old {
-                    self.denial_counts.remove(key.source_peer, prior);
+                    self.denial_counts
+                        .remove(&key.prefix, key.source_peer, prior);
                 }
-                self.denial_counts.add(key.source_peer, label.clone());
+                self.denial_counts
+                    .add(&key.prefix, key.source_peer, label.clone());
             }
             #[cfg(test)]
             super::slice_timing::record_work("group_denials_written", 1);
@@ -2823,11 +2823,12 @@ impl GroupRibOut {
                 .lane_by_winner_source
                 .insert(winner, permits(counts[0] + counts[1]));
         }
-        for (label, (total, sources)) in &self.denial_counts.labels {
-            counters.deny_totals.insert(label.clone(), *total);
+        // Both families can have a label.
+        for ((_, label), (total, sources)) in &self.denial_counts.labels {
+            *counters.deny_totals.entry(label.clone()).or_default() += total;
             for (&source, &denied) in sources {
                 let rows = counters.deny_by_source.entry(source).or_default();
-                rows.insert(label.clone(), denied);
+                *rows.entry(label.clone()).or_default() += denied;
             }
         }
         counters

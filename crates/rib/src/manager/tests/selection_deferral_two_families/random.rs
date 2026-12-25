@@ -11,7 +11,7 @@ mod live_family;
 mod record_in_use;
 mod returning_client;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,6 +163,8 @@ struct Client {
     /// Those that a hold lets go at once.
     exempt: BTreeSet<(Prefix, u32)>,
     kept: returning_client::Kept,
+    /// The injected routes that an earlier session may have been sent.
+    before: BTreeSet<Prefix>,
     /// Rows from before the last resend that did not come again.
     owed: BTreeSet<(Prefix, u32)>,
     ends: Vec<Family>,
@@ -190,6 +192,11 @@ struct Client {
     received: usize,
 }
 
+/// Whether a row that a client holds is one of ours.
+fn injected(row: &str) -> bool {
+    row.starts_with(&PeerId::LOCAL.to_string())
+}
+
 impl Client {
     fn new(
         n: u8,
@@ -205,6 +212,7 @@ impl Client {
             rows: BTreeMap::new(),
             exempt: BTreeSet::new(),
             kept: returning_client::Kept::default(),
+            before: BTreeSet::new(),
             owed: BTreeSet::new(),
             ends: Vec::new(),
             policy: None,
@@ -269,13 +277,15 @@ impl Client {
                 let old = self.rows.remove(key).or(stale.map(|(row, _)| row));
                 self.owed.remove(key);
                 // A held route stays until the release, unless we injected it.
-                // A client that was away may get a withdrawal of an injected
-                // route that it no longer has, and so may, outside a hold, a
-                // client that is sent its whole table again.
+                // A session can also withdraw, once each, the injected routes
+                // of the one before it, which the client may have kept over
+                // our restart. Outside a hold, a client that is sent its whole
+                // table again may get withdrawals of routes that it does not
+                // have.
                 assert!(
                     !self.quiet_rows[slot_of(&key.0)]
                         || !self.held[slot_of(&key.0)].contains(&key.0)
-                        || old.is_none_or(|row| row.starts_with(&PeerId::LOCAL.to_string())),
+                        || old.map_or_else(|| self.before.remove(&key.0), |row| injected(&row)),
                     "{context}: client {} got a withdrawal of {key:?} while its family is held",
                     self.n
                 );
@@ -419,6 +429,16 @@ impl Wake for Flag {
     }
 }
 
+/// What a history has besides the usual changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Extra {
+    Nothing,
+    /// Injected routes that change all the time.
+    Injected,
+    /// Some policies deny routes.
+    Denials,
+}
+
 struct World {
     actor: Pin<Box<dyn Future<Output = RibManager>>>,
     tx: mpsc::Sender<RibUpdate>,
@@ -426,7 +446,7 @@ struct World {
     shape: Shape,
     clients: Vec<Client>,
     /// What the clients that are away still have.
-    kept: BTreeMap<u8, returning_client::Kept>,
+    away: BTreeMap<u8, returning_client::Kept>,
     /// Each policy that clients have, and the injected routes that their
     /// group has had.
     groups: Vec<(Option<PolicyChain>, BTreeSet<(Prefix, u32)>)>,
@@ -456,10 +476,12 @@ struct World {
     context: String,
     seen: Seen,
     trace: bool,
+    extra: Extra,
+    /// The routes that we injected so far, and those before each client left.
+    ours: BTreeSet<Prefix>,
+    kept: BTreeMap<u8, BTreeSet<Prefix>>,
     /// Turns without a message after which nothing more is expected.
     quiet: usize,
-    /// Some policies deny routes.
-    denying: bool,
 }
 
 impl Drop for World {
@@ -477,6 +499,8 @@ struct Seen {
     ends: usize,
     stable_rows: usize,
     joins_beside_a_hold: usize,
+    joins_beside_injected: usize,
+    injected_rows: usize,
     restarted_holds: usize,
     expired: usize,
     reloads: usize,
@@ -757,7 +781,7 @@ impl World {
             metrics,
             shape,
             clients: Vec::new(),
-            kept: BTreeMap::new(),
+            away: BTreeMap::new(),
             groups: Vec::new(),
             keys: KEYS,
             senders: BTreeMap::new(),
@@ -779,8 +803,10 @@ impl World {
             context: format!("seed={seed} {shape:?}"),
             seen: Seen::default(),
             trace: setting("HOLD_TRACE", 0) != 0,
+            extra: Extra::Nothing,
+            ours: BTreeSet::new(),
+            kept: BTreeMap::new(),
             quiet: 400,
-            denying: false,
         }
     }
 
@@ -905,6 +931,33 @@ impl World {
             if ends.is_empty() || client.changed {
                 continue;
             }
+            // The table of the live family brings the other one's injected
+            // routes that the hold lets pass. No route is from before the hold,
+            // and no control community or OTC keeps one from a client.
+            if self.extra == Extra::Injected
+                && self.seen.restarted_holds == 0
+                && !self.shape.blackholes
+            {
+                for (&(prefix, _), row) in self.input.get(&LOCAL).into_iter().flatten() {
+                    let hold = &self.holds[slot_of(&prefix)];
+                    let family = BOTH[slot_of(&prefix)];
+                    if !hold.holds_rows()
+                        || !client.families.contains(&family)
+                        || !crate::manager::helpers::unicast_deferral_exempt(row)
+                        || self.touched[&prefix] >= client.joined
+                    {
+                        continue;
+                    }
+                    assert!(
+                        client.rows.keys().any(|key| key.0 == prefix),
+                        "{}: client {} has no {prefix:?} at End-of-RIB {ends:?}, step {}",
+                        self.context,
+                        client.n,
+                        self.clock
+                    );
+                    self.seen.injected_rows += 1;
+                }
+            }
             // A key that nothing changed since the client joined, or since its
             // family's release was asked for, must be right at the marker. So
             // must one whose last change was applied before the marker was queued.
@@ -996,7 +1049,9 @@ impl World {
         row.attributes = AttrSet::new(attributes);
         if n == LOCAL {
             row.origin_type = crate::route::RouteOrigin::Local;
-            if self.shape.blackholes && self.next(4) != 0 {
+            if (self.shape.blackholes && self.next(4) != 0)
+                || (self.extra == Extra::Injected && self.next(2) == 0)
+            {
                 let tags = vec![tag, rustbgpd_wire::COMMUNITY_BLACKHOLE];
                 let mut attributes = row.attributes.to_vec();
                 attributes[3] = PathAttribute::Communities(tags);
@@ -1029,6 +1084,9 @@ impl World {
             attributes.push(PathAttribute::OnlyToCustomer(64_999));
         }
         row.attributes = AttrSet::new(attributes);
+        if n == LOCAL && crate::manager::helpers::unicast_deferral_exempt(&row) {
+            self.ours.insert(prefix);
+        }
         row
     }
 
@@ -1148,6 +1206,7 @@ impl World {
         let mut client = Client::new(n, session, rx, families);
         client.policy.clone_from(&policy);
         client.joined = self.clock;
+        client.before = self.kept.get(&n).cloned().unwrap_or_default();
         client.changed = self.limits.contains_key(&n);
         client.kept = self.kept_by(n, families);
         self.session_up(n, families, false);
@@ -1156,6 +1215,14 @@ impl World {
         client.joins_in(&self.holds);
         if families.len() == 2 && client.quiet_rows[0] != client.quiet_rows[1] {
             self.seen.joins_beside_a_hold += 1;
+            let held = usize::from(client.quiet_rows[1]);
+            let injected = self.input.get(&LOCAL).is_some_and(|rows| {
+                rows.values().any(|row| {
+                    slot_of(&row.prefix) == held
+                        && crate::manager::helpers::unicast_deferral_exempt(row)
+                })
+            });
+            self.seen.joins_beside_injected += usize::from(injected);
         }
         self.clients.push(client);
         self.note_joined_groups();
@@ -1175,8 +1242,10 @@ impl World {
             self.seen.received += client.received;
             let kept = client.end_session();
             if !delete {
-                self.kept.insert(n, kept);
+                self.away.insert(n, kept);
             }
+            // Any of them may still be on its way to the client.
+            self.kept.insert(n, self.ours.clone());
         }
         self.senders.remove(&n);
         for slot in 0..2 {
@@ -1326,7 +1395,7 @@ impl World {
             tag => Some(community_chain(0x0002_0000 + u32::try_from(tag).unwrap())),
         };
         let policy = policy.map(|chain| {
-            if self.denying {
+            if self.extra == Extra::Denials {
                 self.deny_some(chain)
             } else {
                 chain
@@ -1538,7 +1607,34 @@ impl World {
         self.announce(n, 60).await;
     }
 
+    /// One family goes live, the other one waits with only injected routes.
+    async fn start_injected(&mut self) {
+        let before = self.next(3);
+        for _ in 0..before {
+            self.local().await;
+        }
+        self.join(7).await;
+        let live = BOTH[self.next(2)];
+        self.end_of_rib(7, live).await;
+        for _ in 0..=self.next(4) {
+            self.local().await;
+        }
+        self.join(5).await;
+        self.announce(5, 60).await;
+        for _ in 0..self.next(4) {
+            let n = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            if self.session(n).is_none() {
+                self.join(n).await;
+            }
+            self.local().await;
+        }
+        self.announce(7, 60).await;
+    }
+
     async fn step(&mut self) {
+        if self.extra == Extra::Injected && self.next(4) == 0 {
+            self.local().await;
+        }
         let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
         match self.next(24) {
             0..=6 => {
@@ -1790,7 +1886,8 @@ const LITTLE_ROOM: [u64; 8] = [21, 25, 322, 795, 871, 1024, 1191, 1235];
 /// Histories that found a planted defect no early history finds: a policy move
 /// that holds no rows back (64), or moves a client without a record of sent
 /// routes with the others (193 and 291), a paced table that ignores a release
-/// (328 and 666), and pages beside a held family that has routes (the rest).
+/// (328 and 666), and pages that send or forget a held family's routes (the
+/// rest).
 const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
 
 // A long run chooses the histories itself: HOLD_FIRST=1000 HOLD_SEEDS=3000
@@ -1799,9 +1896,39 @@ const FOUND: [u64; 8] = [64, 193, 291, 328, 638, 652, 666, 739];
 async fn random_holds_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
     match setting("HOLD_SEEDS", 0) {
-        0 => run((0..60).chain(FOUND), None, false).await,
-        count => run(first..first + count, None, false).await,
-    }
+        0 => run((0..60).chain(FOUND), None, false, Extra::Nothing).await,
+        count => run(first..first + count, None, false, Extra::Nothing).await,
+    };
+}
+
+/// The same with injected routes that change all the time, beside a family
+/// that waits and has no other route yet. Many of them pass the hold.
+#[tokio::test(start_paused = true)]
+async fn random_holds_with_injected_routes() {
+    let first = setting("HOLD_FIRST", 0);
+    let seen = run(
+        first..first + setting("HOLD_SEEDS", 60),
+        None,
+        false,
+        Extra::Injected,
+    )
+    .await;
+    assert!(seen.joins_beside_injected > 0 && seen.injected_rows > 0);
+}
+
+/// The same with the policies and controls of
+/// [`random_holds_with_route_controls`].
+#[tokio::test(start_paused = true)]
+async fn random_holds_with_injected_routes_and_controls() {
+    let first = setting("HOLD_FIRST", 0);
+    let seen = run(
+        first..first + setting("HOLD_SEEDS", 60),
+        None,
+        true,
+        Extra::Injected,
+    )
+    .await;
+    assert!(seen.joins_beside_injected > 0);
 }
 
 /// The same with room for only a few dozen routes in each client's record.
@@ -1812,7 +1939,7 @@ async fn random_holds_with_little_record_room() {
     let first = setting("HOLD_FIRST", 0);
     let limit = usize::try_from(setting("HOLD_LIMIT", 3_000)).unwrap();
     let seeds = first..first + setting("HOLD_SEEDS", 20);
-    run(seeds.chain(LITTLE_ROOM), Some(limit), false).await;
+    run(seeds.chain(LITTLE_ROOM), Some(limit), false, Extra::Nothing).await;
 }
 
 /// The same with policies that deny routes. A client can still owe records of
@@ -1820,7 +1947,13 @@ async fn random_holds_with_little_record_room() {
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
-    run_with(first..first + setting("HOLD_SEEDS", 40), None, false, true).await;
+    run(
+        first..first + setting("HOLD_SEEDS", 40),
+        None,
+        false,
+        Extra::Denials,
+    )
+    .await;
 }
 
 /// The same with policies that deny routes and are taken back, injected
@@ -1831,19 +1964,15 @@ async fn random_holds_with_route_controls() {
     let first = setting("HOLD_FIRST", 0);
     let limit = usize::try_from(setting("HOLD_LIMIT", 0)).unwrap();
     let seeds = first..first + setting("HOLD_SEEDS", 60);
-    run(seeds, (limit > 0).then_some(limit), true).await;
+    run(seeds, (limit > 0).then_some(limit), true, Extra::Nothing).await;
 }
 
-async fn run(seeds: impl Iterator<Item = u64>, record_limit: Option<usize>, controls: bool) {
-    run_with(seeds, record_limit, controls, false).await;
-}
-
-async fn run_with(
+async fn run(
     seeds: impl Iterator<Item = u64>,
     record_limit: Option<usize>,
     controls: bool,
-    denying: bool,
-) {
+    extra: Extra,
+) -> Seen {
     let steps = setting("HOLD_STEPS", 160);
     let work = |name: &str| {
         crate::manager::slice_timing::group_work()
@@ -1864,22 +1993,28 @@ async fn run_with(
     for seed in seeds {
         count += 1;
         let mut world = World::new(seed, record_limit, controls);
-        world.denying = denying;
+        world.extra = extra;
         // Some routes arrive before the first hold, some clients inside it.
-        world.start().await;
+        if extra == Extra::Injected {
+            world.start_injected().await;
+        } else {
+            world.start().await;
+        }
         for _ in 0..steps {
             world.step().await;
         }
         world.finish().await;
         world.compare();
         world.fallbacks(&mut causes);
-        if !denying {
+        if extra != Extra::Denials {
             world.empty().await;
         }
         let seen = std::mem::take(&mut world.seen);
         all.ends += seen.ends;
         all.stable_rows += seen.stable_rows;
         all.joins_beside_a_hold += seen.joins_beside_a_hold;
+        all.joins_beside_injected += seen.joins_beside_injected;
+        all.injected_rows += seen.injected_rows;
         all.restarted_holds += seen.restarted_holds;
         all.expired += seen.expired;
         all.reloads += seen.reloads;
@@ -1888,7 +2023,7 @@ async fn run_with(
         all.rows += seen.rows;
         all.received += seen.received;
         all.undone += seen.undone;
-        if denying {
+        if extra == Extra::Denials {
             all.denials += world.compare_denials().await;
         }
     }
@@ -1898,9 +2033,10 @@ async fn run_with(
         .map(|(name, before)| (*name, work(name) - before))
         .collect();
     eprintln!("{count} seeds: {all:?}; {did:?}; fallbacks {causes:?}");
-    if denying {
+    if extra == Extra::Denials {
         assert!(all.denials > 0 && did[3].1 > 0);
     }
+    all
 }
 
 #[derive(Clone, Copy, Debug)]

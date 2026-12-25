@@ -316,6 +316,7 @@ async fn revert(old: Config, earlier: bool, binding: Binding) -> (Harness, PeerK
         h.reconcile().await;
     }
     let key = if lose_binding {
+        assert_eq!(admin_gauge(&h), Some(unbound_state(&h).is_none()));
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
         h.bind("swp1", Some(endpoint(3, 7))).await;
         swp1_key(3)

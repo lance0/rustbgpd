@@ -73,7 +73,7 @@ fn permits(policy: Option<&PolicyChain>, prefix: &Prefix) -> bool {
 impl World {
     /// What `n` still has when it returns with `families`.
     pub(super) fn kept_by(&mut self, n: u8, families: &[Family]) -> Kept {
-        let mut kept = self.kept.remove(&n).unwrap_or_default();
+        let mut kept = self.away.remove(&n).unwrap_or_default();
         let has = |key: &(Prefix, u32)| families.contains(&BOTH[slot_of(&key.0)]);
         kept.stale.retain(|key, _| has(key));
         kept
@@ -254,7 +254,7 @@ impl World {
             }
         }
         // Most injected routes that they kept are gone when they return.
-        let kept = self.kept.values().flat_map(|kept| &kept.stale);
+        let kept = self.away.values().flat_map(|kept| &kept.stale);
         let kept = kept.filter(|(_, (_, exempt))| *exempt);
         let gone: BTreeSet<Prefix> = kept.map(|(key, _)| key.0).collect();
         for prefix in gone {
