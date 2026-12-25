@@ -842,7 +842,8 @@ impl RibManager {
         peers: &[PeerId],
         last_members: bool,
     ) {
-        self.with_selection_readiness(|manager| {
+        // A bounded page: it takes the readiness lane but keeps its worker.
+        self.with_readiness_owner(std::time::Duration::ZERO, true, |manager| {
             let withdrawals_only = manager.loc_rib.flowspec_len() == 0;
             manager.distribute_flowspec_to_peers(changed_keys, peers, withdrawals_only, true);
             // The departure owns the actor until every member page has

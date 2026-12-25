@@ -103,6 +103,11 @@ use crate::route::FlowSpecKey;
 
 /// Let independent response tasks run while a synchronous actor retains
 /// exclusive state ownership. Current-thread embedders remain synchronous.
+///
+/// Each call moves the runtime worker to another thread, and starts one when
+/// none is idle. Use it for work that can be table-sized. A job that runs in
+/// bounded pages keeps its worker instead: the worker's other tasks run when
+/// the job yields.
 fn with_executor_handoff<T>(work: impl FnOnce() -> T) -> T {
     #[cfg(test)]
     EXECUTOR_HANDOFFS.with(|handoffs| {
@@ -4109,16 +4114,20 @@ impl RibManager {
 
     /// End changing-count teardown before detached-table and attribute cleanup.
     fn with_peer_teardown_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        with_executor_handoff(|| self.with_peer_teardown_page_readiness(work))
+    }
+
+    /// [`Self::with_peer_teardown_readiness`] for one bounded page, which
+    /// keeps its worker.
+    fn with_peer_teardown_page_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
         let age = self.pending_clean_policy_transition.as_ref().map_or(
             std::time::Duration::ZERO,
             distribution::PendingCleanPolicyTransition::elapsed,
         );
-        with_executor_handoff(|| {
-            let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
-            let result = work(self);
-            self.finish_readiness_owner(installed);
-            result
-        })
+        let installed = self.begin_readiness_owner_kind(age, ReadinessOwnerKind::PeerTeardown);
+        let result = work(self);
+        self.finish_readiness_owner(installed);
+        result
     }
 
     /// Table-sized work inside ordinary ingest, which holds no owner and so

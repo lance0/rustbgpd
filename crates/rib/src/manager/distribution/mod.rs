@@ -15350,12 +15350,17 @@ impl RibManager {
         // A clean member with rejection-inventory work owns a readiness
         // episode below; the pass scope bounds each member's scope, so this
         // finds every such member before the fanout starts.
-        let fanout_handoff = replay_handoff
+        let mut fanout_handoff = replay_handoff
             || peers.iter().any(|&peer| {
                 let member_of = self.grouped_member_of(peer);
                 self.clean_member_rejection_work(peer, member_of, best_changed)
                     || self.clean_member_rejection_work(peer, member_of, all_affected)
             });
+        // A departure page is bounded and defers every dirty or forced resync.
+        // It keeps its worker, and the actor yields after it instead.
+        if release_departure && std::mem::take(&mut fanout_handoff) {
+            self.note_departure_refusal_read();
+        }
         // Shared preparation cannot donate its age to later independent
         // member transactions. A genuine outer owner remains unchanged.
         self.finish_readiness_owner(prep_installed);
@@ -18403,7 +18408,7 @@ impl RibManager {
             self.replacement_checkpoint(true);
             self.finish_readiness_owner(retirement_installed);
         };
-        if retirement_owned {
+        if retirement_owned && !release_departure {
             super::with_executor_handoff(retire);
         } else {
             retire();

@@ -845,6 +845,14 @@ impl RibManager {
         })
     }
 
+    /// Let this unit end a quiet run, as [`Self::take_departure_refusal_read`]
+    /// describes.
+    pub(super) fn note_departure_refusal_read(&mut self) {
+        if let Some(work) = self.source_departure.as_mut() {
+            work.refusals.read = true;
+        }
+    }
+
     /// Whether the last unit read refusals, for a page or a batch of clients.
     /// Such a unit ends a quiet run, however fast it was.
     pub(super) fn take_departure_refusal_read(&mut self) -> bool {
@@ -856,7 +864,7 @@ impl RibManager {
     pub(super) fn advance_source_departure(&mut self) {
         if self.departure_input_page_due() {
             let started = std::time::Instant::now();
-            self.with_peer_teardown_readiness(Self::select_departure_input_page);
+            self.with_peer_teardown_page_readiness(Self::select_departure_input_page);
             self.metrics
                 .observe_rib_actor_work(RibActorWorkUnit::SourceDepartureInput, started.elapsed());
             return;
