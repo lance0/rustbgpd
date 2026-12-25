@@ -6,5 +6,5 @@
   new routes, changes or withdrawals of that family until the other family was
   released too, up to `gr_restart_time`. The RIB also built the client's whole
   table again on every retry. It now sends the released family once, with
-  withdrawals for everything else that the client may have, and then only
-  changes. See [known issues](../docs/reference/known-issues.md#resolved).
+  withdrawals for everything else that the client may have, and then usually
+  only changes. See [known issues](../docs/reference/known-issues.md#resolved).

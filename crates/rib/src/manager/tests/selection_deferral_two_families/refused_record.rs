@@ -1053,6 +1053,12 @@ fn vpn_routes_and_end_of_rib_go_out_beside_the_hold() {
         let in_hold: BTreeSet<_> = v4.iter().copied().chain(sent).collect();
         assert_eq!(got, in_hold, "{context}: in the hold");
         assert_eq!(vpn, 1, "{context}: the VPN route in the hold");
+        // A pass that also carries VPN routes is not counted. Zero VPN routes
+        // beside the whole IPv4 table would be wrong.
+        if !add_path && room == 0 {
+            let counts = m.initial_group_admitted_counts(peer);
+            assert_eq!(counts, None, "{context}: the count in the hold");
+        }
         let ends = if early {
             &[V4, VPN, V6][..]
         } else {
@@ -1069,4 +1075,30 @@ fn vpn_routes_and_end_of_rib_go_out_beside_the_hold() {
         assert_eq!(markers, [V4, VPN, V6], "{context}: at the end");
         assert!(!m.dirty_peers.contains(&peer), "{context}");
     }
+}
+
+/// The new policy denies one route and changes no other. The record goes after
+/// the client has moved to its new update group and before its pass. That pass
+/// only names the difference, so it is not a count of what the client has.
+#[test]
+fn a_pass_that_names_only_the_difference_is_not_counted() {
+    let peer = peer_v4(CLIENTS[0]);
+    let mut lab = Lab::new(usize::MAX, String::new());
+    let [before, received] = [lab.clients[0].rows.len(), lab.clients[0].received];
+    lab.m.pending_group_admitted.set_test_daemon_limit(0);
+    let (reply, _) = oneshot::channel();
+    lab.m.handle_update(RibUpdate::ReplacePeerExportPolicy {
+        peer,
+        expected_registration: None,
+        export_policy: Some(deny_prefixes_chain(&[make_indexed_route(0, SOURCE).prefix])),
+        reply,
+    });
+    lab.step(Step::Add);
+    assert!(lab.m.initial_group_admitted(peer).is_none());
+    assert!(lab.m.pending_regroup_baseline.contains_key(&peer));
+    lab.settle();
+    let client = &lab.clients[0];
+    assert_eq!(client.rows.len(), before - 1 + 10);
+    assert_eq!(client.received, received + 10, "only the new routes");
+    assert_eq!(lab.m.initial_group_admitted_counts(peer), None);
 }

@@ -974,6 +974,21 @@ resolved.
   A standalone withdrawal needs no extra space. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
+- **A client without a sent-route record can get the same routes many times
+  while an address family waits after a restart.** The daemon had no space left
+  for the record, as above, and one family is already released. Then the client
+  gets all routes of its released families again after each change of a VPN
+  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
+  family waits, or of a local blackhole route of the waiting family that is not
+  a host route. Changes that come together cost one such pass. The routes are
+  right, but this costs CPU time and bandwidth until the last family is
+  released.
+
+  The advertised route count of such a client can be wrong during the wait. The
+  routes that it gets do not depend on this count, but a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
+  against it.
+
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
   standard capability that makes the remote implementation enforce rustbgpd's
