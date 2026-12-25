@@ -114,8 +114,8 @@ IPv4/IPv6 `Prefix` routes.
     and symmetric Interface-less IRB / L3VNI / Type 5 (RFC 9136 §4.4.2)
     end-to-end with transactional L3 ownership, receive-side GW-IP
     overlay-index recursion, native GW-IP + ESI overlay-index Type 5
-    origination, single-active ESI overlay-index receive proven by M71, and
-    all-active ESI overlay-index receive proven by M72. The VXLAN underlay
+    origination. Type 5 routes with an ESI overlay index are reflected but not
+    installed. The VXLAN underlay
     runs on IPv4 or IPv6: against FRR 10.7.1 on Linux 7.0, an IPv6 VTEP
     carries the L2 path end to end (M109 — IPv6 tunnel source, IPv6 BGP
     transport, 16-octet Type 2 and Type 3 next hops, remote-MAC FDB rows

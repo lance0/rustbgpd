@@ -15144,3 +15144,9 @@ mod gateway_rows;
 
 #[path = "reconcile_actor/refused_prefix.rs"]
 mod refused_prefix;
+
+#[path = "reconcile_actor/router_mac_change.rs"]
+mod router_mac_change;
+
+#[path = "reconcile_actor/random_l3_changes.rs"]
+mod random_l3_changes;

@@ -118,10 +118,9 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 - M67: ADR-0085 link-driven ES drain failover (rustbgpd ×3).
 - M69: EVPN preference-DF election against FRR.
 - M70: ADR-0089 VLAN-aware bridge FDB attribution against FRR.
-- M71: RFC 9136 §4.3 ESI overlay-index Type 5 single-active receive against
-  GoBGP (uses `vrf`).
-- M72: RFC 9136 §4.3 ESI overlay-index Type 5 all-active receive against
-  GoBGP (uses `vrf`).
+- M71: refusal of RFC 9136 §4.3 ESI overlay-index Type 5 routes from GoBGP
+  (uses `vrf`).
+- M72: the same with an all-active segment on two GoBGP PEs (uses `vrf`).
 - M109: EVPN L2 (Type 2 / Type 3, kernel FDB) over an IPv6-only VXLAN underlay
   against FRR.
 - M110: EVPN Type 5 symmetric Interface-less IRB over an IPv6-only VXLAN
