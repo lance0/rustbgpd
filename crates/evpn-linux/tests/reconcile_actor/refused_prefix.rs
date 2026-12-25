@@ -334,3 +334,72 @@ async fn failed_deletes_are_tried_again() {
     case.assert_cleaned(&h.handle, "after the retries");
     h.shutdown().await;
 }
+
+/// Earlier versions installed a Type 5 route with an ESI overlay index. This
+/// version never plans one, so its old rows go away after a restart. Another
+/// route for the prefix replaces the old route without waiting for that
+/// cleanup. The end state is that of a host without a previous version.
+#[tokio::test(start_paused = true)]
+async fn rows_of_an_esi_prefix_from_an_earlier_version_go_away() {
+    let both_vteps = [ipa("10.0.0.2"), ipa("10.0.0.3")];
+    let all_active = |router_mac| {
+        RemoteIpPrefixEntry::all_active(refused(), both_vteps, l3_vrf_id().as_u32(), router_mac)
+            .unwrap()
+    };
+    let gateway = RemoteIpPrefixEntry {
+        router_mac: mac(0xaa),
+        kind: RemoteIpPrefixKind::Gateway {
+            route_via: ipa("192.0.2.10"),
+            l2vni: vni(100),
+        },
+        ..ordinary(refused(), "10.0.0.2")
+    };
+    let other_vtep = RemoteIpPrefixEntry {
+        router_mac: mac(0x04),
+        ..ordinary(refused(), "10.0.0.4")
+    };
+    let kept = ordinary(l3_prefix(), "10.0.0.2");
+    for (name, old) in [
+        ("one VTEP", esi("10.0.0.2", appliance_mac())),
+        ("Router MAC of the VTEP", esi("10.0.0.2", l3_router_mac())),
+        ("two VTEPs", all_active(appliance_mac())),
+        ("two VTEPs, one Router MAC", all_active(l3_router_mac())),
+    ] {
+        for new in [
+            None,
+            Some(ordinary(refused(), "10.0.0.2")),
+            Some(other_vtep.clone()),
+            Some(gateway.clone()),
+        ] {
+            let desired = || table([kept.clone()].into_iter().chain(new.clone()));
+            let (fresh, _) = spawn_l3_ready(desired()).await;
+            assert_eq!(
+                fresh.handle.l3_routes().len(),
+                1 + usize::from(new.is_some())
+            );
+            let case = Case {
+                name,
+                prefix: old.clone(),
+                other: kept.clone(),
+                other_stays: true,
+            };
+            let mut h = restart(&case, Duration::from_secs(150)).await;
+            h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+            send(&h, 1, desired());
+            wait_for_generation(&mut h, 1).await;
+            checks(&mut h, 1).await;
+            if new.is_some() {
+                assert_eq!(
+                    h.handle.l3_routes(),
+                    fresh.handle.l3_routes(),
+                    "{name}, before the cleanup: {new:?}"
+                );
+            }
+            checks(&mut h, 6).await;
+            assert_eq!(rows(&h.handle), rows(&fresh.handle), "{name}: {new:?}");
+            assert!(h.handle.nexthop_ops().is_empty(), "{name}: {new:?}");
+            fresh.shutdown().await;
+            h.shutdown().await;
+        }
+    }
+}
