@@ -285,7 +285,7 @@ impl PendingWrite {
             }
             L3RowKey::Neighbor(key) => match (
                 live.neighbors.get(&key),
-                live.foreign_neighbors.contains(&key),
+                live.foreign_neighbors.contains_key(&key),
             ) {
                 (None, true)
                     if let Value::Unstamped(mac) = self.intended

@@ -2134,9 +2134,33 @@ pub(in crate::manager) struct VpnGroupStageOutput {
     pub(in crate::manager) evals: GroupEvalAccumulator,
     pub(in crate::manager) shared_announce: std::sync::OnceLock<std::sync::Arc<Vec<VpnRibRoute>>>,
     pub(in crate::manager) shared_encode: std::sync::Arc<crate::update::SharedGroupEncode>,
+    #[cfg(test)]
+    pub(in crate::manager) tracked: bool,
+}
+
+#[cfg(test)]
+impl Drop for VpnGroupStageOutput {
+    fn drop(&mut self) {
+        if self.tracked {
+            vpn_stage_peak::note_dropped();
+        }
+    }
 }
 
 impl VpnGroupStageOutput {
+    pub(in crate::manager) fn with_capacity(capacity: usize) -> Self {
+        #[cfg(test)]
+        vpn_stage_peak::note_created();
+        Self {
+            deltas: Vec::with_capacity(capacity),
+            evals: GroupEvalAccumulator::default(),
+            shared_announce: std::sync::OnceLock::new(),
+            shared_encode: std::sync::Arc::default(),
+            #[cfg(test)]
+            tracked: true,
+        }
+    }
+
     /// Retire a table-build pass's unused route shells cooperatively.
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut(bool)) {
         checkpoint(true);
@@ -2460,5 +2484,36 @@ pub(in crate::manager) fn emit_evpn_group_deltas_for_member_with_checkpoint(
             Some(EvpnMemberDelta::Withdraw) => withdraw.push(delta.key),
             None => {}
         }
+    }
+}
+
+#[cfg(test)]
+pub(in crate::manager) mod vpn_stage_peak {
+    use std::cell::Cell;
+
+    thread_local! {
+        static LIVE: Cell<usize> = const { Cell::new(0) };
+        static PEAK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::manager) fn reset() {
+        LIVE.set(0);
+        PEAK.set(0);
+    }
+
+    pub(in crate::manager) fn peak() -> usize {
+        PEAK.get()
+    }
+
+    pub(in crate::manager) fn note_created() {
+        let next = LIVE.get() + 1;
+        LIVE.set(next);
+        if next > PEAK.get() {
+            PEAK.set(next);
+        }
+    }
+
+    pub(super) fn note_dropped() {
+        LIVE.set(LIVE.get().saturating_sub(1));
     }
 }

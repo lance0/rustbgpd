@@ -617,6 +617,7 @@ fn run_source(
             let line =
                 match super::testing::assemble_chain(expect, &mut lowerer, &mut store, &bindings) {
                     Ok((mut chain, _)) => {
+                        assert_eq!(chain.reads, Some(chain.walk_reads()), "{id}: {call}");
                         chain.local_asn = fixture.local_asn;
                         let defs: Vec<&PolicyDef> = expect
                             .calls
@@ -658,6 +659,11 @@ fn run_source(
             ));
             continue;
         }
+        // The answers stored with the spliced policy are those of a walk
+        // over the policy as lowered.
+        let unspliced = lowerer.instantiate_chain(name, &[], &mut store, &empty);
+        assert_eq!(unspliced.reads, None, "{id}: {name}");
+        assert_eq!(chain.reads, Some(unspliced.walk_reads()), "{id}: {name}");
         corpus.record_names(&format!("{id} | {name}"), &chain);
         for (route, fixture) in matrix {
             chain.local_asn = fixture.local_asn;

@@ -1,33 +1,27 @@
 #!/usr/bin/env bash
-# M71 interop test — rustbgpd receive-side RFC 9136 §4.3 ESI
-# overlay-index Type 5 SINGLE-ACTIVE recursion (PR #541), against a
-# real GoBGP peer.
+# M71 interop test — rustbgpd refuses to install RFC 9136 §4.3 ESI
+# overlay-index Type 5 routes from a real GoBGP peer.
 #
 # rustbgpd is the device under test (VTEP / receive side) with a full
 # L3 VRF datapath. GoBGP is the route source. The driver injects an
 # ESI overlay-index Type 5 (non-zero ESI, Router-MAC extcomm, Gateway
-# Address 0.0.0.0) and the Type 1 EAD-per-ES / EAD-per-EVI rows that
-# rustbgpd recursively resolves it through, then exercises the four
-# correctness phases:
+# Address 0.0.0.0) and the Type 1 EAD-per-ES / EAD-per-EVI rows of the
+# segment. In every phase the route must stay in the BGP table, have no
+# kernel rows, and count once in `evpn_ip_vrf_remote_prefix_drops{
+# vrf="vrf1",reason="unsupported_esi_overlay_index"}`:
 #
-#   Phase 1 (fail-closed, no EAD): the Type 5 alone is held unresolved.
-#     `evpn_ip_vrf_remote_prefix_drops{vrf="vrf1",reason=
-#     "unresolved_esi_overlay_index"}` >= 1, no kernel route in vrf1.
-#   Phase 2 (single-active resolves): EAD-per-ES (single-active) +
-#     EAD-per-EVI let rustbgpd import the prefix into vrf1 — kernel
-#     route via the PE VTEP, the unresolved drop gauge falls to 0.
-#   Phase 3 (single-PE all-active fail-closed): advertising the same
-#     EAD-per-ES without the Single-Active flag withdraws the import.
-#     The all-active writer refuses a target set with fewer than two
-#     candidates, so `...{reason="unsupported_all_active_target_set"}` >= 1
-#     and the kernel route is gone.
-#   Phase 4 (withdraw): deleting the Type 5 leaves vrf1 clean.
+#   Phase 1: the Type 5 alone.
+#   Phase 2: with a single-active EAD-per-ES and an EAD-per-EVI.
+#   Phase 3: with an all-active EAD-per-ES.
+#   Phase 4: an ordinary Type 5 for the same prefix is installed.
+#   Phase 5: withdrawing both leaves vrf1 and the metric clean.
 #
-# Why GoBGP and not FRR: the proof needs byte-exact, independent
-# control over the EAD-per-ES Single-Active vs All-Active ESI Label
-# flag injected/withdrawn separately from the Type 5. FRR's EVPN
-# multi-homing is all-active only and cannot originate a single-active
-# EAD-per-ES, so it cannot drive phase 2.
+# An ordinary Type 5 for another prefix, sent after the EAD rows on the
+# same session, shows that rustbgpd has processed them.
+#
+# Why GoBGP and not FRR: the EAD-per-ES Single-Active flag and the ESI in
+# the Type 5 need exact control. FRR's EVPN multi-homing is all-active
+# only, and FRR does not originate a Type 5 with an ESI.
 #
 # Usage:
 #   containerlab deploy -t tests/interop/m71-evpn-esi-overlay-type5-receive-gobgp.clab.yml
@@ -72,6 +66,13 @@ TYPE5_ROUTER_MAC="02:00:00:00:71:01"
 # 10-byte wire ESI 00:00:00:00:00:00:00:00:00:01 — gobgp CLI form is
 # `esi 0 <9 value bytes>` (type 0 + 9 value bytes); same shape as M65.
 ESI_GOBGP=(esi 0 00:00:00:00:00:00:00:00:01)
+ESI_WIRE="00:00:00:00:00:00:00:00:00:01"
+REFUSED="unsupported_esi_overlay_index"
+
+# Ordinary (interface-less) Type 5 routes of the same PE.
+ORDINARY_ROUTER_MAC="02:00:00:00:71:02"
+ORDINARY_RD="65000:101"
+FENCE_PREFIX="198.51.100.0/24"
 
 if ! command -v jq >/dev/null 2>&1; then
     echo "ERROR: jq is required (apt-get install jq)" >&2
@@ -114,14 +115,6 @@ drop_gauge() {
             print $2
             found=1
         }'
-}
-
-# True once the named drop gauge is >= 1.
-drop_gauge_at_least_1() {
-    local reason=${1:?}
-    local got
-    got=$(drop_gauge "$reason")
-    [ "${got:-0}" -ge 1 ] 2>/dev/null
 }
 
 # True once the named drop gauge reads 0 (or the series is absent).
@@ -169,7 +162,43 @@ vrf_installed_count_is() {
     [ "$(vrf_installed_count)" = "$want" ]
 }
 
-not() { ! "$@"; }
+# The BGP table still holds the Type 5 route with the ESI.
+bgp_table_has_esi_type5() {
+    list_best_evpn_routes "$GRPC_ADDR" \
+        "{\"route_type_filter\": 5, \"esi_filter\": \"$ESI_WIRE\"}" 2>/dev/null \
+        | jq -e '(.routes // []) | length == 1' >/dev/null
+}
+
+# No route for $TARGET_PREFIX, and no neighbor or FDB row with the MAC of
+# the ESI route.
+no_esi_kernel_rows() {
+    local neighbors fdb
+    neighbors=$(docker exec "$VTEP" ip neigh show dev "$L3VXLAN") || return 1
+    fdb=$(docker exec "$VTEP" bridge fdb show dev "$L3VXLAN") || return 1
+    vrf_route_absent || return 1
+    ! grep -qi "$TYPE5_ROUTER_MAC" <<<"$neighbors$fdb"
+}
+
+drop_gauge_is_1() { [ "$(drop_gauge "$REFUSED")" = 1 ]; }
+
+dump_state() {
+    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
+    docker exec "$VTEP" ip neigh show dev "$L3VXLAN" >&2 || true
+    docker exec "$VTEP" bridge fdb show dev "$L3VXLAN" >&2 || true
+    docker exec "$VTEP" ip nexthop show >&2 || true
+    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
+    docker exec "$VTEP" tail -60 /var/log/rustbgpd.log >&2 2>/dev/null || true
+}
+
+assert_refused() {
+    local phase=${1:?}
+    if wait_until 20 2 drop_gauge_is_1 && no_esi_kernel_rows && bgp_table_has_esi_type5; then
+        ok "$phase: route in the BGP table, no kernel rows, $REFUSED = 1"
+    else
+        fail "$phase: the ESI overlay-index Type 5 is not refused as expected"
+        dump_state
+    fi
+}
 
 # Inject / withdraw the ESI overlay-index Type 5 from the PE. Non-zero
 # ESI, Router-MAC extcomm, Gateway Address 0.0.0.0 (the `gw` arg
@@ -200,10 +229,7 @@ pe_del_ead_per_es() {
         rd "$RD_L2" 2>/dev/null || true
 }
 
-# EAD-per-ES advertised as ALL-ACTIVE (no single-active flag). The
-# receive path projects an all-active target set; with only one PE in
-# M71, the L3 writer refuses it fail-closed instead of downgrading it
-# to the scalar single-active path.
+# EAD-per-ES advertised as ALL-ACTIVE (no single-active flag).
 pe_add_ead_per_es_all_active() {
     pe_rib add -a evpn a-d "${ESI_GOBGP[@]}" etag 4294967295 label 0 \
         rd "$RD_L2" rt "$RT_L2" encap vxlan esi-label 0 \
@@ -220,6 +246,17 @@ pe_add_ead_per_evi() {
 pe_del_ead_per_evi() {
     pe_rib del -a evpn a-d "${ESI_GOBGP[@]}" etag 0 label "$L2VNI" \
         rd "$RD_L2" 2>/dev/null || true
+}
+
+pe_add_ordinary() {
+    pe_rib add -a evpn prefix "${1:?}" etag 0 label "$L3VNI" \
+        rd "$ORDINARY_RD" rt "$RT_L3" encap vxlan router-mac "$ORDINARY_ROUTER_MAC" \
+        nexthop "$PE_IP"
+}
+
+pe_del_ordinary() {
+    pe_rib del -a evpn prefix "${1:?}" etag 0 label "$L3VNI" \
+        rd "$ORDINARY_RD" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------------------
@@ -241,128 +278,90 @@ log "Clearing any stale M71 routes from the GoBGP RIB"
 pe_del_type5
 pe_del_ead_per_es
 pe_del_ead_per_evi
+pe_del_ordinary "$TARGET_PREFIX"
+pe_del_ordinary "$FENCE_PREFIX"
 
 # ---------------------------------------------------------------------------
-# Phase 1 — fail-closed: ESI overlay Type 5 with no resolving EAD state
+# Phase 1 — the ESI overlay Type 5 alone
 # ---------------------------------------------------------------------------
 
-log "[phase 1] PE injects ONLY the ESI overlay-index Type 5 (no EAD)"
-if pe_add_type5; then
-    ok "PE originated the ESI overlay-index Type 5 for $TARGET_PREFIX"
-else
-    fail "PE Type 5 injection failed"
-fi
-
-log "[phase 1] rustbgpd must hold it unresolved (no EAD-per-ES/EVI)"
-if wait_until 20 2 drop_gauge_at_least_1 "unresolved_esi_overlay_index"; then
-    ok "drop gauge unresolved_esi_overlay_index >= 1 (= $(drop_gauge unresolved_esi_overlay_index))"
-else
-    fail "drop gauge unresolved_esi_overlay_index never reached >= 1"
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
-    docker exec "$VTEP" tail -60 /var/log/rustbgpd.log >&2 2>/dev/null || true
-fi
-
-log "[phase 1] no kernel route may exist in vrf1 before resolution"
-if vrf_route_absent && vrf_installed_count_is 0; then
-    ok "no vrf1 kernel route / installed_routes_count=0 before EAD state"
-else
-    fail "vrf1 route present before the ESI was resolvable"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-fi
+log "[phase 1] PE injects only the ESI overlay-index Type 5"
+pe_add_type5 || fail "PE Type 5 injection failed"
+assert_refused "Type 5 without EAD routes"
 
 # ---------------------------------------------------------------------------
-# Phase 2 — single-active resolves: EAD-per-ES (SA) + EAD-per-EVI
+# Phase 2 — single-active segment
 # ---------------------------------------------------------------------------
 
-log "[phase 2] PE adds the single-active EAD-per-ES + EAD-per-EVI"
-if pe_add_ead_per_es_single_active; then
-    ok "PE originated EAD-per-ES (single-active)"
+log "[phase 2] PE adds a single-active EAD-per-ES, an EAD-per-EVI and an ordinary Type 5"
+pe_add_ead_per_es_single_active || fail "PE EAD-per-ES (single-active) injection failed"
+pe_add_ead_per_evi || fail "PE EAD-per-EVI injection failed"
+pe_add_ordinary "$FENCE_PREFIX" || fail "PE ordinary Type 5 injection failed"
+if wait_until 45 2 vrf_installed_count_is 1; then
+    ok "the ordinary Type 5 for $FENCE_PREFIX is installed"
 else
-    fail "PE EAD-per-ES (single-active) injection failed"
+    fail "the ordinary Type 5 for $FENCE_PREFIX was not installed"
+    dump_state
 fi
-if pe_add_ead_per_evi; then
-    ok "PE originated EAD-per-EVI on L2VNI $L2VNI"
-else
-    fail "PE EAD-per-EVI injection failed"
-fi
+assert_refused "single-active segment"
 
-log "[phase 2] rustbgpd resolves the ESI overlay and imports $TARGET_PREFIX into vrf1"
-if wait_until 45 2 vrf_route_installed_via_pe; then
-    ok "vrf1 kernel route installed: $(vrf_route_line)"
-else
-    fail "rustbgpd did not install the expected vrf1 kernel route for $TARGET_PREFIX"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
-    docker exec "$VTEP" tail -80 /var/log/rustbgpd.log >&2 2>/dev/null || true
-fi
+# ---------------------------------------------------------------------------
+# Phase 3 — all-active segment
+# ---------------------------------------------------------------------------
 
-log "[phase 2] gRPC installed_routes_count must report exactly one imported route"
-if wait_until 15 2 vrf_installed_count_is 1; then
-    ok "rustbgpd reports installed_routes_count=1 for vrf1"
+log "[phase 3] PE advertises the EAD-per-ES as all-active and withdraws the ordinary Type 5"
+pe_add_ead_per_es_all_active || fail "PE EAD-per-ES (all-active) advertise failed"
+pe_del_ordinary "$FENCE_PREFIX"
+if wait_until 45 2 vrf_installed_count_is 0; then
+    ok "the ordinary Type 5 for $FENCE_PREFIX is removed"
 else
-    fail "rustbgpd kernel route exists but installed_routes_count != 1"
+    fail "the ordinary Type 5 for $FENCE_PREFIX is still installed"
+    dump_state
 fi
+assert_refused "all-active segment"
 
-log "[phase 2] the unresolved-overlay drop gauge must fall back to 0"
-if wait_until 15 2 drop_gauge_is_zero "unresolved_esi_overlay_index"; then
-    ok "drop gauge unresolved_esi_overlay_index back to 0 after resolution"
+# ---------------------------------------------------------------------------
+# Phase 4 — an ordinary Type 5 for the same prefix
+# ---------------------------------------------------------------------------
+
+log "[phase 4] PE adds an ordinary Type 5 for $TARGET_PREFIX"
+pe_add_ordinary "$TARGET_PREFIX" || fail "PE ordinary Type 5 injection failed"
+if wait_until 45 2 vrf_route_installed_via_pe && wait_until 15 2 vrf_installed_count_is 1; then
+    ok "the ordinary route is installed: $(vrf_route_line)"
 else
-    fail "drop gauge unresolved_esi_overlay_index still nonzero after import (= $(drop_gauge unresolved_esi_overlay_index))"
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
+    fail "the ordinary Type 5 for $TARGET_PREFIX was not installed"
+    dump_state
+fi
+if drop_gauge_is_1 && bgp_table_has_esi_type5; then
+    ok "the ESI route is still in the BGP table and still counted"
+else
+    fail "the ordinary route changed the state of the ESI route"
+    dump_state
 fi
 
 # ---------------------------------------------------------------------------
-# Phase 3 — all-active fail-closed: advertise EAD-per-ES all-active
+# Phase 5 — withdraw both
 # ---------------------------------------------------------------------------
 
-log "[phase 3] PE advertises the EAD-per-ES as ALL-ACTIVE"
-# Advertising the same (RD, ESI, etag) EAD-per-ES without the
-# single-active flag must make the folded mode non-single-active,
-# whether GoBGP replaces the prior row or briefly exposes mixed signals.
-if pe_add_ead_per_es_all_active; then
-    ok "PE advertised EAD-per-ES (all-active)"
+log "[phase 5] PE withdraws the ordinary Type 5, then the ESI overlay-index Type 5"
+pe_del_ordinary "$TARGET_PREFIX"
+if wait_until 30 2 vrf_installed_count_is 0; then
+    ok "the ordinary route is removed"
 else
-    fail "PE EAD-per-ES (all-active) advertise failed"
+    fail "the ordinary route survived its withdrawal"
+    dump_state
+fi
+assert_refused "after the ordinary route is gone"
+pe_del_type5
+if wait_until 20 2 drop_gauge_is_zero "$REFUSED" && no_esi_kernel_rows; then
+    ok "vrf1 and the metric are clean after the withdrawal"
+else
+    fail "vrf1 or the metric is not clean after the withdrawal"
+    dump_state
 fi
 
-log "[phase 3] rustbgpd must withdraw the import and fail closed"
-if wait_until 30 2 drop_gauge_at_least_1 "unsupported_all_active_target_set"; then
-    ok "drop gauge unsupported_all_active_target_set >= 1 (= $(drop_gauge unsupported_all_active_target_set))"
-else
-    fail "drop gauge unsupported_all_active_target_set never reached >= 1"
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
-fi
-
-log "[phase 3] the vrf1 kernel route must be withdrawn"
-if wait_until 30 2 vrf_route_absent && wait_until 15 2 vrf_installed_count_is 0; then
-    ok "vrf1 kernel route withdrawn / installed_routes_count=0 under all-active"
-else
-    fail "vrf1 route survived the all-active downgrade"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-fi
-
-# ---------------------------------------------------------------------------
-# Phase 4 — withdraw: delete the Type 5
-# ---------------------------------------------------------------------------
-
-log "[phase 4] PE withdraws the ESI overlay-index Type 5"
-if pe_del_type5; then
-    ok "PE withdrew the Type 5 for $TARGET_PREFIX"
-else
-    fail "PE Type 5 withdrawal failed"
-fi
-
-log "[phase 4] vrf1 must be clean (no route, no residual import)"
-if wait_until 15 2 vrf_route_absent && wait_until 15 2 vrf_installed_count_is 0; then
-    ok "vrf1 clean after the Type 5 withdraw"
-else
-    fail "vrf1 not clean after the Type 5 withdraw"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-fi
-
-log "[phase 4] PE cleans up residual EAD state for rerun safety"
+log "[phase 5] PE removes the EAD routes for a rerun"
 pe_del_ead_per_es
 pe_del_ead_per_evi
-ok "PE EAD state cleaned up"
 
 print_summary

@@ -58,8 +58,9 @@ record, [gobgp-parity.md](../explanation/gobgp-parity.md) for the cross-daemon c
   receive-path aliasing-ECMP via FDB nexthop groups, validated
   against FRR EVPN-MH by the hosted M40 smoke.
   ADR-0087/0090 close the near-term overlay-index ladder through native
-  GW-IP origination, ESI origination, single-active receive, and all-active
-  receive proofs (M68/M71/M72). Remaining big investments are the remaining
+  GW-IP origination and ESI origination (M68). A received Type 5 with an ESI
+  is refused by the dataplane (M71/M72). Remaining big investments are the
+  remaining
   ADR-0063 runtime convergence exceptions and lower-priority VTEP operability
   gaps such as bridge-ifindex MAC+IP VLAN correlation and true shared-VNI /
   non-zero Ethernet Tag service — for which ADR-0092 is Accepted and the
@@ -838,32 +839,15 @@ Shipped pieces (v0.18.0):
   `[[ethernet_segments]]` ESI, the IP-VRF has at least one linked
   `[[evpn_instances]].ip_vrf` L2VNI, and the selected/implicit
   `overlay_index_l2vni` is a member of that ES.
-- RFC 9136 §4.3 single-active ESI overlay-index Type 5 receive:
-  receive-side projection preserves non-zero Type 5 ESI and Ethernet Tag
-  metadata, scopes protected recursion through EAD-per-EVI state in an
-  L2VNI linked to the matched IP-VRF, and imports only the installable v1
-  shape: exactly one single-active remote VTEP. Missing scope, missing
-  Router MAC, unresolved EAD, dual GW-IP+ESI overlay indexes,
-  and ambiguous single-active candidates stay fail-closed and are counted
-  through the existing remote-prefix drop surface. M71 proves the single-active
-  receive path against a GoBGP route source.
-- RFC 9136 §4.3 all-active ESI overlay-index Type 5 receive:
-  ADR-0090 defines the all-active receive contract. Projection carries
-  deterministic all-active remote-VTEP target sets, the Linux L3 writer installs
-  valid two-or-more-member target sets as route-level ECMP over the L3VXLAN with
-  per-VTEP L3 neighbors and an L3VXLAN Router-MAC FDB-NHG row, and the actor
-  cleans up the route, neighbors, FDB row, and L3-tagged nexthop objects on
-  withdraw or all-active-to-single collapse. Crash-leftover all-active rows are
-  adopted on restart, including the existing L3 NHID group/member tree, so
-  desired state reclaims the prior NHG ID rather than allocating a fresh tree.
-  Single-member all-active target
-  sets, mixed single-active/all-active signals, family mismatches, and
-  incompatible Router-MAC target-set claims stay fail-closed. The
-  `l3_all_active_writer` netns selector proves the production writer path
-  against a real kernel; M72 proves the real-peer path with two GoBGP PEs:
-  unresolved before EAD, then a two-way VRF ECMP route plus Router-MAC `nhid`
-  FDB row, then deterministic target-set collapse/re-expand and withdraw
-  cleanup.
+- RFC 9136 §4.3 ESI overlay-index Type 5 receive: a Type 5 with a non-zero
+  ESI stays in the BGP table and is reflected, but it is not installed and
+  counts as `unsupported_esi_overlay_index`. v0.40.0 to v0.90.1 installed it
+  with the L3VNI, while §4.3 needs the VNI of the Ethernet A-D per EVI route,
+  so a Linux VTEP dropped the traffic unless the MAC in the route was its own
+  Router MAC. M71 and M72 prove the refusal against GoBGP route sources. The
+  Linux L3 writer keeps its support for several VTEPs per prefix (ADR-0090,
+  `l3_all_active_writer` netns selector), so that a restarted daemon can adopt
+  and remove the rows of those versions.
 - Linux `ip_vrf::dump_ip_vrf_observations` (VRF + L3 VXLAN
   rtnetlink dumps), `Dataplane::probe_ip_vrfs` trait method +
   Linux implementation, `IpVrfTable` plumbed through
@@ -879,9 +863,7 @@ Closed arcs and remaining bounds:
 - Overlay-index IRB follow-through is no longer a near-term gap: GW-IP
   receive-side recursive resolution, bounded drop metrics, aggregated per-VRF /
   per-reason drop counts in gRPC / CLI status, native GW-IP origination
-  (ADR-0087), ESI origination, single-active ESI receive recursion, the
-  FRR consume-side M68 GW-IP proof, the M71 real-peer single-active ESI proof,
-  ADR-0090's all-active L3 writer, and the M72 real-peer all-active proof now
+  (ADR-0087), ESI origination, and the FRR consume-side M68 GW-IP proof now
   ship. Broader service-provider EVPN route families remain demand-shaped.
 - Runtime instance mutation bounds (ADR-0063 / #268): single L2VNI add/delete/
   redefine, single IP-VRF add/delete/redefine with unchanged L3VNI/device/table
