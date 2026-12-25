@@ -521,6 +521,20 @@ impl RibManager {
                 .is_some_and(|(old, new, _)| (old, new) == (source.gid, job.gid))
     }
 
+    /// Whether a restarted scan still has the old table and a client to move
+    /// from it. One in a paced reconcile or a release can be ready again by
+    /// the commit, which checks everything.
+    fn reload_source_remains(&self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {
+        let writer = job.writer.as_deref().expect("accepted reload");
+        self.group_ribs.contains_key(&source.gid)
+            && authoritative_replacements(writer).iter().any(|r| {
+                self.grouped_member_of(r.peer) == Some(source.gid)
+                    && !self.outbound_prefix_limits.contains_key(&r.peer)
+                    && !self.outbound_channel_gone(r.peer)
+                    && self.reload_session_member(r.peer, None)
+            })
+    }
+
     pub(super) fn reload_destination_ready(&self) -> bool {
         self.authoritative_reload
             .as_ref()
@@ -1453,7 +1467,12 @@ impl RibManager {
             } else if self.group_ribs.contains_key(&job.gid) {
                 PacedFallbackCause::GroupChanged
             } else if self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow {
-                PacedFallbackCause::ScanRepairLimit
+                match &job.reload {
+                    Some(source) if !self.reload_source_remains(&job, source) => {
+                        PacedFallbackCause::SourceChanged
+                    }
+                    _ => PacedFallbackCause::ScanRepairLimit,
+                }
             } else {
                 PacedFallbackCause::Lag
             };
@@ -2039,9 +2058,16 @@ impl RibManager {
                 return;
             }
             self.clear_first_group_commit_frontier();
-            if job.reload.as_ref().is_some_and(|reload| reload.restarting) {
-                self.restart_reload_scan(job);
-                return;
+            if let Some(source) = &job.reload
+                && source.restarting
+            {
+                // The last client can have left while the pages retired.
+                if self.reload_source_remains(&job, source) {
+                    self.restart_reload_scan(job);
+                    return;
+                }
+                let cause = PacedFallbackCause::SourceChanged;
+                self.note_paced_fallback(PacedJob::ReloadBuild, cause, job.peer);
             }
             let writer = job.writer.take().expect("accepted reload");
             drop(job);

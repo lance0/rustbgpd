@@ -561,6 +561,39 @@ fn discarding_a_stage_either_side_of_redial_leaves_no_end_for_the_next_commit() 
     }
 }
 
+/// A connection that is up has no old routes to purge, but its successor does
+/// until the RIB has admitted the connection. An end of that connection's own
+/// means nothing before.
+#[test]
+fn a_successor_ends_old_routes_until_the_connection_is_registered() {
+    let inherited = |from: &crate::handle::RetainedConnectionState| {
+        let successor = crate::handle::RetainedConnectionState::default();
+        successor.inherit(from);
+        successor.get().map(|retained| retained.session_id)
+    };
+    let cell = crate::handle::RetainedConnectionState::default();
+    cell.set(Some(retained()));
+    cell.establish(8);
+    assert!(cell.get().is_none(), "nothing for its own purge");
+    assert_eq!(inherited(&cell), Some(7));
+    let own = RetainedConnection {
+        session_id: 8,
+        ..retained()
+    };
+    assert!(cell.finish_connection(Some(own), "test", |_, _| true));
+    assert_eq!(inherited(&cell), Some(7));
+    cell.registered();
+    assert_eq!(inherited(&cell), Some(8));
+    cell.establish(8);
+    cell.registered();
+    assert_eq!(inherited(&cell), None);
+
+    cell.set(Some(retained()));
+    cell.establish(8);
+    assert_eq!(cell.take(), Some(7), "the manager's end of a joined actor");
+    assert_eq!(inherited(&cell), None);
+}
+
 /// A failed purge must not acknowledge the restore or forget its owner.
 #[tokio::test]
 async fn restore_of_inherited_retention_requires_an_ordered_end() {

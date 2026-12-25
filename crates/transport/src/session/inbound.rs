@@ -1746,6 +1746,7 @@ impl PeerSession {
             OnRibAdmission::Nothing => {}
             OnRibAdmission::Registered(registration) => {
                 self.established.publish_registered();
+                self.gr_retained_connection.registered();
                 if self.rib_epoch == Some(registration.peer)
                     && registration.matches_writer(&self.outbound_tx)
                 {

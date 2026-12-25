@@ -201,7 +201,7 @@ async fn a_new_bound_change_after_an_unconfirmed_redial_ends_both_suppliers() {
     fixture.rib_task.abort();
 }
 
-async fn restore(mgr: &mut PeerManager, priors: Vec<ResolvedPeerPolicy>) {
+pub(super) async fn restore(mgr: &mut PeerManager, priors: Vec<ResolvedPeerPolicy>) {
     let (reply, restored) = oneshot::channel();
     let _ = Box::pin(
         mgr.dispatch_command(PeerManagerCommand::RestoreResolvedPolicySnapshot {
