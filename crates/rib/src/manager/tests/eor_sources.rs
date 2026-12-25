@@ -2077,8 +2077,11 @@ async fn flowspec_rfc9117_eor_source_flaps_and_restart_window_caps_validation() 
         vec![EorHold::RestartInputs]
     );
 
-    // Without running validation chunks, advancing past the restart window still ends the wait.
+    // At the restart deadline pending FlowSpec validation gets its bounded
+    // post-window grace; without validation chunks the 10 s limit releases EOR.
     after(&mut manager, MARKER).await;
+    assert_eq!(eors(&mut manager, &mut helper), []);
+    after(&mut manager, crate::manager::FLOWSPEC_EOR_VALIDATION_GRACE).await;
     assert_eq!(eors(&mut manager, &mut helper), [V4_FS]);
 }
 

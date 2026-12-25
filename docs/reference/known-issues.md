@@ -614,7 +614,7 @@ resolved.
   checked against the unicast routes and these were not back yet. The helper
   then deleted the rules it had kept and filtered nothing for them until
   rustbgpd sent them again. FlowSpec End-of-RIB now waits for the unicast
-  routes and the check, at most until the
+  routes and the check, at most until 10 seconds after the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends. Rules added through the API were not affected: on these versions, have a
   controller add the rules you cannot do without through the API right after the
