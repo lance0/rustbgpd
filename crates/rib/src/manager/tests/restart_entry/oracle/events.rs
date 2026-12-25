@@ -405,6 +405,34 @@ impl Side {
     }
 }
 
+impl Side {
+    /// Session 2 sends half and drops with a restart time, session 3 sends a
+    /// quarter. Then the time of session 1 is over.
+    async fn drops_twice(&mut self, long_lived: bool, settled: Duration) {
+        self.half_returns(2, long_lived).await;
+        tokio::time::sleep(settled).await;
+        let mut end = ended(SOURCE, 2, true, false);
+        if let RibUpdate::PeerGracefulRestart {
+            restart_time,
+            gr_families,
+            ..
+        } = &mut end
+        {
+            *restart_time = 60;
+            *gr_families = ipv4_sendable();
+        }
+        self.send(end).await;
+        self.wires.remove(&SOURCE);
+        self.up(Session::new(SOURCE, 3, long_lived, Receives::Winner))
+            .await;
+        let routes = source_rows().into_iter().step_by(4).collect();
+        self.send(received(SOURCE, 3, routes)).await;
+        tokio::time::sleep(settled).await;
+        self.outcome().await;
+        self.replaying = 3;
+    }
+}
+
 async fn until(reached: impl Fn() -> bool) {
     let mut spins = 0;
     while !reached() {
@@ -474,29 +502,7 @@ async fn check(
             side.end_of_rib(2, Afi::Ipv4).await;
         }
         if job == Job::Expiry {
-            // Session 2 sends half and drops with a restart time, session 3
-            // sends a quarter. Then the time of session 1 is over.
-            side.half_returns(2, long_lived).await;
-            tokio::time::sleep(settled).await;
-            let mut end = ended(SOURCE, 2, true, false);
-            if let RibUpdate::PeerGracefulRestart {
-                restart_time,
-                gr_families,
-                ..
-            } = &mut end
-            {
-                *restart_time = 60;
-                *gr_families = ipv4_sendable();
-            }
-            side.send(end).await;
-            side.wires.remove(&SOURCE);
-            side.up(Session::new(SOURCE, 3, long_lived, Receives::Winner))
-                .await;
-            let routes = source_rows().into_iter().step_by(4).collect();
-            side.send(received(SOURCE, 3, routes)).await;
-            tokio::time::sleep(settled).await;
-            side.outcome().await;
-            side.replaying = 3;
+            side.drops_twice(long_lived, settled).await;
             before = PAGE_TURNS.get()[0];
             tokio::time::advance(Duration::from_secs(10)).await;
             if matches!(entry, Entry::Paged(_)) {

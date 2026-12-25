@@ -413,6 +413,18 @@ fn denying(tag: u32, bits: usize) -> PolicyChain {
 }
 
 impl Shape {
+    fn set_page_sizes(&self, manager: &mut RibManager) {
+        manager.initial_dump_defer_min_routes = 0;
+        manager.first_group_build_min_routes = self.build;
+        manager.initial_member_replays.min_routes = Some(self.threshold);
+        TEST_PAGE_ROWS.set(self.page);
+        if let Some(rows) = self.restart_page {
+            manager.retention_page_rows = rows;
+        } else {
+            manager.full_restart_entry = true;
+        }
+    }
+
     fn roster(&self, n: u8) -> &'static [Family] {
         match (self.late_hold, n) {
             (false, _) => roster(n),
@@ -783,15 +795,7 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
-        manager.initial_dump_defer_min_routes = 0;
-        manager.first_group_build_min_routes = shape.build;
-        manager.initial_member_replays.min_routes = Some(shape.threshold);
-        TEST_PAGE_ROWS.set(shape.page);
-        if let Some(rows) = shape.restart_page {
-            manager.retention_page_rows = rows;
-        } else {
-            manager.full_restart_entry = true;
-        }
+        shape.set_page_sizes(&mut manager);
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
         }
