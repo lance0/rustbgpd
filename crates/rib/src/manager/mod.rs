@@ -708,33 +708,42 @@ impl RtcMembership {
         &EMPTY
     }
 
-    /// Build from unsorted NLRI entries, sorting and deduping them before
-    /// partitioning into the exact list and short list.
     #[cfg(test)]
-    fn from_entries(has_default: bool, mut entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
-        entries.sort_unstable();
-        entries.dedup();
-        Self::from_sorted_entries(has_default, entries)
+    fn from_entries(has_default: bool, entries: Vec<rustbgpd_wire::RtcNlri>) -> Self {
+        Self::from_entries_with_checkpoint(has_default, entries, &mut || {})
     }
 
-    /// Build from entries that were already sorted and deduped under the
-    /// caller's readiness checkpoints. The single ownership boundary: every
-    /// lookup value is derived here and never mutated afterwards.
-    fn from_sorted_entries(
+    /// Split unsorted entries into the exact and the short list, and sort and
+    /// dedup each, with a checkpoint per entry and comparison. The single
+    /// ownership boundary: every lookup value is derived here and never
+    /// mutated afterwards.
+    fn from_entries_with_checkpoint(
         has_default: bool,
-        entries: impl IntoIterator<Item = rustbgpd_wire::RtcNlri>,
+        entries: Vec<rustbgpd_wire::RtcNlri>,
+        checkpoint: &mut impl FnMut(),
     ) -> Self {
+        fn sort_and_dedup<T: Ord>(list: &mut Vec<T>, checkpoint: &mut impl FnMut()) {
+            list.sort_unstable_by(|left, right| {
+                checkpoint();
+                left.cmp(right)
+            });
+            list.dedup_by(|left, right| {
+                checkpoint();
+                left == right
+            });
+        }
         let mut exact = Vec::new();
         let mut short = Vec::new();
         for entry in entries {
+            checkpoint();
             if entry.prefix_len == 96 {
                 exact.push(entry.route_target_bits);
             } else {
                 short.push(entry);
             }
         }
-        exact.sort_unstable();
-        exact.dedup();
+        sort_and_dedup(&mut exact, checkpoint);
+        sort_and_dedup(&mut short, checkpoint);
         Self(std::sync::Arc::new(RtcMembershipInner {
             has_default,
             exact,
@@ -783,10 +792,6 @@ impl RtcMembership {
         if inner.has_default {
             return true;
         }
-        if rts.is_empty() {
-            return false;
-        }
-        checkpoint();
         for &rt in rts {
             let bits = rt.as_u64();
             let is_rt = rt.route_target().is_some();
@@ -794,6 +799,7 @@ impl RtcMembership {
             if !is_rt && !is_es_import {
                 continue;
             }
+            checkpoint();
             let found = inner.exact.binary_search_by(|entry| {
                 #[cfg(test)]
                 record_rtc_membership_entry_inspected();
@@ -9351,15 +9357,9 @@ impl RibManager {
                 }
             }
         }
-        entries.sort_unstable_by(|left, right| {
+        RtcMembership::from_entries_with_checkpoint(has_default, entries, &mut || {
             self.replacement_checkpoint_at("rtc_membership_sort", false);
-            left.cmp(right)
-        });
-        entries.dedup_by(|left, right| {
-            self.replacement_checkpoint_at("rtc_membership_sort", false);
-            left == right
-        });
-        RtcMembership::from_sorted_entries(has_default, entries)
+        })
     }
 
     /// Membership equality with a publication checkpoint per compared entry.
