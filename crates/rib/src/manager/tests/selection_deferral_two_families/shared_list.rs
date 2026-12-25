@@ -850,6 +850,43 @@ fn two_releases_note_each_key_once_for_8_or_32_clients() {
     }
 }
 
+/// A page looks up its own prefixes in the lists. It does not step through the
+/// keys of the pages before it, so the last page costs what the first one does.
+#[test]
+fn each_page_of_two_releases_steps_through_its_own_keys_only() {
+    let stepped = || {
+        crate::manager::slice_timing::group_work()
+            .get("prefix_walk_keys")
+            .copied()
+            .unwrap_or(0)
+    };
+    for v6_first in [false, true] {
+        let mut rig = Rig::held(ROWS, 3, &[V4, V6]);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(4_000)));
+        drain_route_chunks(&mut rig.m);
+        let mut ends = [end_of_rib(SOURCE, V4), end_of_rib(V6_WAITER, V6)];
+        ends.rotate_left(usize::from(v6_first));
+        for end in ends {
+            rig.m.handle_update(end);
+            let mut pages = vec![];
+            while rig.m.unicast_release_runnable() {
+                let before = stepped();
+                rig.m.advance_unicast_release();
+                pages.push(stepped() - before);
+                rig.read();
+            }
+            rig.settle();
+            pages.retain(|steps| *steps > 0);
+            assert_eq!(pages.len(), 4, "{v6_first}: {pages:?}");
+            // Three clients, up to two walks for each of 1,024 prefixes, and in
+            // each walk the prefix's key and the one behind it.
+            let most = 3 * 2 * 1_024 * 2;
+            assert!(pages.iter().all(|steps| *steps <= most), "{pages:?}");
+        }
+        rig.check("steps", &[V4, V6]);
+    }
+}
+
 /// Clients with one family or both use the same lists. The second list goes
 /// with its last client, or with the first list if that is later: the first
 /// one's link to it counts as a user.

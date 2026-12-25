@@ -612,8 +612,13 @@ impl<'a> AdmittedKeyView<'a> {
                     *key < lower
                 })
             });
-        for (position, key) in (list.base + begin..).zip(&list.keys[begin..]) {
+        // Counted where the list is read, so keys that a walk only skips count too.
+        let keys = list.keys[begin..].iter().inspect(|_| {
             checkpoint(false);
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("prefix_walk_keys", 1);
+        });
+        for (position, key) in (list.base + begin..).zip(keys) {
             let Key::Unicast(key_prefix, path_id) = key else {
                 break;
             };

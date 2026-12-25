@@ -1712,7 +1712,10 @@ release records the keys itself. So do an Add-Path client, and any client for
 a key outside the lists, such as a route injected while its family was held.
 The limit for one client (64 MiB) counts the larger of its two lists, not
 both, besides what the client records itself. The limit for the daemon
-(512 MiB) counts each list once, however many clients share it.
+(512 MiB) counts each list once, however many clients share it. A list is
+freed when its last client is done with it. The second list also stays while
+the first one does: if only clients without the second family are left, it is
+freed, and stops counting toward the daemon limit, when they are done too.
 
 A client that connects while the release is running gets the rest of the
 release with the other clients. It still owes what went out before it
