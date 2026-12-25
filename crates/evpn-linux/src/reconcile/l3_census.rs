@@ -267,6 +267,16 @@ pub(super) fn resolves_standing_route(
     else {
         return false;
     };
+    // A neighbor leaves a MAC before the FDB row of that MAC is written.
+    if let L3RowKey::Neighbor(key) = row
+        && let Some(neighbor) = owned.kernel_neighbors.get(&key)
+        && ops.iter().any(|op| {
+            matches!(op, DataplaneOp::AddL3VxlanFdb { l3vxlan_ifindex, router_mac, .. }
+                if (*l3vxlan_ifindex, *router_mac) == (key.0, neighbor.value))
+        })
+    {
+        return false;
+    }
     live.has_resolution(row)
         && held
             .get_or_insert_with(|| resolution_of_standing_routes(ops, owned))

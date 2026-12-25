@@ -370,7 +370,9 @@ landing, tracked here for visibility)
     `.replace()` ops on the kernel-side rows). Four-phase apply
     ordering — route removes → resolution adds (FDB → neighbor)
     → route adds → resolution removes — keeps the kernel in a
-    forwarding-safe state across transitions. Router MAC
+    forwarding-safe state across transitions. When a Router MAC
+    goes to another VTEP, neighbors that should no longer name
+    it are removed before its FDB row is written. Router MAC
     conflicts (two prefixes mapping `(L3VXLAN idx, router_mac)`
     to different next-hops) drop all conflicting prefixes with
     `L3Drop::RouterMacConflict` rather than silently

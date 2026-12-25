@@ -81,9 +81,12 @@
 //!    route holds no MAC.
 //! 2. **Resolution adds** — FDB adds then neighbor adds, so any
 //!    fresh route in phase 3 has a complete inner-DMAC resolution, and
-//!    a neighbor never names a MAC that has no FDB row yet.
+//!    a neighbor never names a MAC that has no FDB row yet. If a MAC goes
+//!    to another VTEP, the neighbors that should no longer name it are
+//!    removed before its FDB row is written. Until they are written again,
+//!    their routes drop packets instead of sending them to the wrong VTEP.
 //! 3. **Route adds** — only after neighbor/FDB are in the kernel.
-//! 4. **Resolution removes** — neighbor + FDB rows the diff
+//! 4. **Resolution removes** — the other neighbor + FDB rows the diff
 //!    determined are no longer needed (no want entry references
 //!    them after phase 1's removals).
 //!
@@ -438,17 +441,31 @@ pub struct L3Plan {
 /// L3VXLAN ifindex, next hop and Router MAC of a route.
 pub(crate) type L3Hop = (u32, IpAddr, MacAddress);
 
-/// Drop reason of [`L3Plan::routes_with_old_mac`]. The routes are installed.
+/// An [`L3Hop`] whose routes do not use this Router MAC. `None` if they drop
+/// their packets.
+pub(crate) type StaleL3Hop = (u32, IpAddr, Option<MacAddress>);
+
+/// Table and prefix of a kernel route, its hop, its IP-VRF, and the Router MAC
+/// on record.
+pub(crate) type StaleL3Route = (
+    (u32, EvpnIpPrefixValue),
+    StaleL3Hop,
+    IpVrfId,
+    Option<MacAddress>,
+);
+
+/// Drop reason of [`L3Plan::routes_with_old_mac`], and of routes that drop
+/// their packets because their next hop has no neighbor or FDB row. The kernel
+/// has the routes.
 pub(crate) const ROUTER_MAC_NOT_UPDATED: &str = "router_mac_not_updated";
 
 impl L3Plan {
-    /// After the ops of this plan ran: the adds of routes that stay although
-    /// the FDB or neighbor row of their new Router MAC was not written. Each
-    /// with its new hop, its IP-VRF, and the Router MAC on record.
+    /// After the ops of this plan ran: the routes that stay although the FDB or
+    /// neighbor row of their new Router MAC was not written.
     pub(crate) fn routes_with_old_mac<'a>(
         &'a self,
         owned: &'a L3OwnedState,
-    ) -> impl Iterator<Item = (&'a DataplaneOp, L3Hop, IpVrfId, MacAddress)> {
+    ) -> impl Iterator<Item = StaleL3Route> + 'a {
         self.ops.iter().filter_map(|op| {
             let DataplaneOp::AddRemoteIpRoute {
                 vrf_id,
@@ -470,10 +487,10 @@ impl L3Plan {
                 && old_mac != *router_mac
                 && neighbor.is_none_or(|row| row.value != *router_mac))
             .then_some((
-                op,
-                (*l3vxlan_ifindex, *next_hop, *router_mac),
+                route,
+                (*l3vxlan_ifindex, *next_hop, Some(*router_mac)),
                 *vrf_id,
-                old_mac,
+                Some(old_mac),
             ))
         })
     }
@@ -616,33 +633,42 @@ pub fn compute_l3_diff(
         }
     }
 
-    // A MAC that goes to another VTEP changes its FDB row and the neighbors
-    // that name it one after the other. In between, a route that uses such a
-    // neighbor would send packets to the wrong VTEP.
-    let mac_moves = |ifindex: u32, mac: MacAddress| {
-        owned
-            .kernel_fdb
-            .get(&(ifindex, mac))
-            .zip(desired_fdb.get(&(ifindex, mac)))
-            .is_some_and(|(row, (_, target))| target.fdb_dst() != Some(row.value))
+    // FDB rows to write. A neighbor that names such a MAC, but is to name
+    // another one or go away, would send its routes to the wrong VTEP then.
+    // It leaves the MAC first.
+    let writes_fdb = |ifindex: u32, mac: MacAddress| {
+        let Some((vrf_id, target)) = desired_fdb.get(&(ifindex, mac)) else {
+            return false;
+        };
+        target.fdb_dst().is_some_and(|dst| {
+            owned
+                .kernel_fdb
+                .get(&(ifindex, mac))
+                .is_none_or(|row| row.vrf_id != *vrf_id || row.value != dst)
+        })
     };
+    let leaving: BTreeMap<(u32, IpAddr), L3ResolutionReceipt<MacAddress>> = owned
+        .kernel_neighbors
+        .iter()
+        .filter(|(row, receipt)| {
+            writes_fdb(row.0, receipt.value)
+                && desired_neighbors
+                    .get(row)
+                    .is_none_or(|(_, mac)| *mac != receipt.value)
+        })
+        .map(|(row, receipt)| (*row, *receipt))
+        .collect();
+    let left_first: BTreeSet<(u32, MacAddress)> = leaving
+        .iter()
+        .map(|(row, receipt)| (row.0, receipt.value))
+        .collect();
     // The kernel route holds no Router MAC. If its next hop stays, the route
     // stays too, and the FDB and neighbor rows carry a changed MAC.
-    let route_stays = |target: &Target, install: &InstallState| {
-        let L3RouteTargetSet::Single { next_hop } = &target.targets else {
-            return target.shape_matches(install);
-        };
-        let ifindex = target.l3vxlan_ifindex;
-        let row = (ifindex, *next_hop);
-        let now = owned.kernel_neighbors.get(&row).map(|row| row.value);
-        let then = desired_neighbors.get(&row).map(|(_, mac)| *mac);
-        target.targets == install.targets
-            && ifindex == install.l3vxlan_ifindex
-            && (now == then
-                || ![now, then]
-                    .into_iter()
-                    .flatten()
-                    .any(|mac| mac_moves(ifindex, mac)))
+    let route_stays = |target: &Target, install: &InstallState| match target.targets {
+        L3RouteTargetSet::Single { .. } => {
+            target.targets == install.targets && target.l3vxlan_ifindex == install.l3vxlan_ifindex
+        }
+        L3RouteTargetSet::AllActive { .. } => target.shape_matches(install),
     };
 
     // ── Phase A: route removes ─────────────────────────────────
@@ -700,6 +726,7 @@ pub fn compute_l3_diff(
     // router-MAC-stable VTEP migration would silently misforward.
     // The receipt moves only in `record_l3_success` for a confirmed
     // Add, so a failed write re-emits next pass.
+    let mut moves = Vec::new();
     for ((idx, router_mac), (vrf_id, target)) in &desired_fdb {
         let installed = owned.kernel_fdb.get(&(*idx, *router_mac));
         let Some(dst) = target.fdb_dst() else {
@@ -714,8 +741,13 @@ pub fn compute_l3_diff(
             }
             continue;
         };
-        if installed.is_none_or(|r| r.vrf_id != *vrf_id || r.value != dst) {
-            plan.ops.push(DataplaneOp::AddL3VxlanFdb {
+        if writes_fdb(*idx, *router_mac) {
+            let ops = if left_first.contains(&(*idx, *router_mac)) {
+                &mut moves
+            } else {
+                &mut plan.ops
+            };
+            ops.push(DataplaneOp::AddL3VxlanFdb {
                 vrf_id: *vrf_id,
                 l3vxlan_ifindex: *idx,
                 router_mac: *router_mac,
@@ -723,6 +755,14 @@ pub fn compute_l3_diff(
             });
         }
     }
+    for (row, receipt) in &leaving {
+        plan.ops.push(DataplaneOp::RemoveL3Neighbor {
+            vrf_id: receipt.vrf_id,
+            l3vxlan_ifindex: row.0,
+            next_hop: row.1,
+        });
+    }
+    plan.ops.append(&mut moves);
     for ((idx, nh), (vrf_id, desired_router_mac)) in &desired_neighbors {
         let installed = owned.kernel_neighbors.get(&(*idx, *nh));
         let changed =
@@ -828,7 +868,8 @@ pub fn compute_l3_diff(
     // fallback and no current-ifindex owner inference — either would
     // authorize or withhold the delete against another VRF's identity.
     for ((idx, nh), receipt) in &owned.kernel_neighbors {
-        if !desired_neighbors.contains_key(&(*idx, *nh)) {
+        let row = (*idx, *nh);
+        if !desired_neighbors.contains_key(&row) && !leaving.contains_key(&row) {
             plan.ops.push(DataplaneOp::RemoveL3Neighbor {
                 vrf_id: receipt.vrf_id,
                 l3vxlan_ifindex: *idx,
@@ -1465,8 +1506,8 @@ mod tests {
 
     /// Two prefixes, two VTEPs and three Router MACs, from each state to each
     /// other one. After every single write, a prefix is sent only to its old
-    /// or new VTEP. It is always sent if it keeps its VTEP and no Router MAC
-    /// goes from one VTEP to the other.
+    /// or new VTEP. It is always sent if it keeps its VTEP and no Router MAC of
+    /// that VTEP comes from the other one or goes there.
     #[test]
     fn router_mac_changes_keep_the_routes_and_the_vtep() {
         let prefixes = [v4([10, 1, 0, 0], 24), v4([10, 2, 0, 0], 24)];
@@ -1493,9 +1534,13 @@ mod tests {
                     kernel.apply(op);
                     record_l3_success(&mut owned, op);
                 }
-                let mac_moves = from
-                    .iter()
-                    .any(|a| to.iter().any(|b| a % 3 == b % 3 && a != b));
+                let mac_moves = |at: IpAddr| {
+                    from.iter().any(|a| {
+                        let goes = |b: &usize| a % 3 == b % 3 && a != b;
+                        to.iter()
+                            .any(|b| goes(b) && (vtep(*a) == at || vtep(*b) == at))
+                    })
+                };
                 let plan = compute_l3_diff(&intent(to), &owned, &groups, &ready, &ip_vrfs);
                 for op in &plan.ops {
                     kernel.apply(op);
@@ -1508,14 +1553,14 @@ mod tests {
                             "{from:?} to {to:?}, prefix {i}: {sent_to:?} after {op:?}"
                         );
                         let installed = !refused(from) && !refused(to);
-                        if installed && both[0] == both[1] && !mac_moves {
+                        if installed && both[0] == both[1] && !mac_moves(both[0]) {
                             kept += 1;
                             assert!(
                                 sent_to.is_some(),
                                 "{from:?} to {to:?}, prefix {i}: not sent after {op:?}"
                             );
                         }
-                        moved += usize::from(mac_moves);
+                        moved += usize::from(mac_moves(both[0]));
                     }
                 }
                 let again = compute_l3_diff(&intent(to), &owned, &groups, &ready, &ip_vrfs);

@@ -1,0 +1,273 @@
+//! A Router MAC goes from one VTEP to another. The neighbors that should no
+//! longer name it leave it first, so no route sends packets to the wrong VTEP,
+//! and a write that fails for the old VTEP does not hold back the new one.
+
+use super::*;
+
+const IFINDEX: u32 = VRFS[0].2;
+const TABLE: u32 = VRFS[0].1;
+const MOVED: u8 = 0x50;
+const NEW: u8 = 0x51;
+
+fn hop(at: usize, router_mac: u8) -> Hop {
+    Hop {
+        next_hop: vtep(at),
+        router_mac: mac(router_mac),
+        dst: vtep(at).into(),
+    }
+}
+
+/// Prefix 0 at VTEP 0, which has the MAC that moves later.
+fn before() -> Want {
+    [((0, 0), hop(0, MOVED))].into()
+}
+
+/// The MAC is at VTEP 1 now, with prefix 1. VTEP 0 has a new MAC or is gone.
+fn after(old_vtep_stays: bool) -> Want {
+    let mut want = Want::from([((0, 1), hop(1, MOVED))]);
+    if old_vtep_stays {
+        want.insert((0, 0), hop(0, NEW));
+    }
+    want
+}
+
+async fn start(want: &Want) -> Harness {
+    let mut h = spawn(150);
+    h.intent_tx.send(intent(1, want)).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    h
+}
+
+/// A new daemon on the rows of the old one.
+fn restart(h: Harness) -> Harness {
+    let kernel = h.crash();
+    let h = spawn(150);
+    copy_l3_kernel_state(&kernel, &h.handle);
+    h
+}
+
+async fn change(h: &mut Harness, want: &Want) -> rustbgpd_evpn::DataplaneReport {
+    h.intent_tx.send(intent(2, want)).unwrap();
+    wait_for_generation(h, 2).await
+}
+
+/// The VTEP that gets the packets for a prefix. `None` if they are dropped.
+fn sent_to(h: &Harness, i: usize) -> Option<IpAddr> {
+    let rows = Rows::of(&h.handle);
+    let (next_hop, _) = rows.routes.get(&(TABLE, prefix(i)))?;
+    let (router_mac, _) = rows.neighbors.get(&(IFINDEX, *next_hop))?;
+    let (dst, _) = rows.fdb.get(&(IFINDEX, *router_mac))?;
+    Some(dst.vtep)
+}
+
+fn has_route(h: &Harness, i: usize) -> bool {
+    h.handle.l3_routes().contains_key(&(TABLE, prefix(i)))
+}
+
+/// Routes that the report counts because they use the old MAC or drop packets.
+fn counted(report: &rustbgpd_evpn::DataplaneReport) -> u64 {
+    let key = ("vrf101".to_string(), "router_mac_not_updated".to_string());
+    let count = report.ip_vrf_install_drop_counts.get(&key);
+    count.copied().unwrap_or(0)
+}
+
+fn remove_route() -> DataplaneOp {
+    DataplaneOp::RemoveRemoteIpRoute {
+        vrf_id: vrf_id(0),
+        prefix: prefix(0),
+        table_id: TABLE,
+        l3vxlan_ifindex: IFINDEX,
+        next_hop: vtep(0),
+    }
+}
+
+fn remove_neighbor() -> DataplaneOp {
+    DataplaneOp::RemoveL3Neighbor {
+        vrf_id: vrf_id(0),
+        l3vxlan_ifindex: IFINDEX,
+        next_hop: vtep(0),
+    }
+}
+
+fn write_fdb(router_mac: u8, at: usize) -> DataplaneOp {
+    DataplaneOp::AddL3VxlanFdb {
+        vrf_id: vrf_id(0),
+        l3vxlan_ifindex: IFINDEX,
+        router_mac: mac(router_mac),
+        dst: vtep(at).into(),
+    }
+}
+
+/// How often the log warned about dropped packets.
+fn warnings(log: &Capture) -> usize {
+    let lines = log.lines.lock().unwrap();
+    let warned = |(level, line): &&(tracing::Level, String)| {
+        *level == tracing::Level::WARN && line.contains("drop their packets")
+    };
+    lines.iter().filter(warned).count()
+}
+
+/// The new daemon has no table entry for prefix 0 yet. Its route drops packets
+/// until it is announced again or cleaned up, and that is reported.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_the_old_next_hop_leaves_the_mac_first() {
+    let (log, _guards) = capture_logs("dropping");
+    let mut h = restart(start(&before()).await);
+    let mut report = change(&mut h, &after(false)).await;
+    let ops = h.handle.l3_op_log();
+    assert_eq!(ops[..2], [remove_neighbor(), write_fdb(MOVED, 1)]);
+    for _ in 0..2 {
+        assert!(has_route(&h, 0));
+        assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (None, Some(vtep(1))));
+        assert_eq!((counted(&report), warnings(&log)), (1, 1));
+        report = next_periodic_report(&mut h).await;
+    }
+    h.intent_tx.send(intent(3, &after(true))).unwrap();
+    let report = wait_for_generation(&mut h, 3).await;
+    let sent = (sent_to(&h, 0), sent_to(&h, 1));
+    assert_eq!(sent, (Some(vtep(0)), Some(vtep(1))));
+    assert_eq!(counted(&report), 0);
+    h.shutdown().await;
+}
+
+/// Another program has the neighbor entry of the old VTEP. It stays.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_foreign_neighbor_stays() {
+    let mut h = restart(start(&before()).await);
+    h.handle
+        .pre_load_l3_neighbor(IFINDEX, vtep(0), mac(MOVED), false);
+    let report = change(&mut h, &after(false)).await;
+    let row = h.handle.l3_neighbors()[&(IFINDEX, vtep(0))];
+    assert_eq!((row.router_mac, row.marked), (mac(MOVED), false));
+    assert_eq!(sent_to(&h, 1), Some(vtep(1)));
+    assert_eq!(counted(&report), 0);
+    h.shutdown().await;
+}
+
+/// Two addresses of one gateway host have one MAC, which stays where it is.
+/// Only one of them is announced again so far.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_mac_that_stays_keeps_all_its_next_hops() {
+    let gateway = |address: &str| Hop {
+        next_hop: ipa(address),
+        router_mac: mac(MOVED),
+        dst: L3FdbDst {
+            vtep: vtep(0),
+            vni: Some(300),
+        },
+    };
+    let mut want = Want::from([((0, 0), gateway("10.9.0.1")), ((0, 1), gateway("10.9.0.2"))]);
+    let mut h = restart(start(&want).await);
+    want.remove(&(0, 1));
+    let report = change(&mut h, &want).await;
+    let sent = (sent_to(&h, 0), sent_to(&h, 1));
+    assert_eq!(sent, (Some(vtep(0)), Some(vtep(0))));
+    assert_eq!(counted(&report), 0);
+    let removed = |op: &DataplaneOp| matches!(op, DataplaneOp::RemoveL3Neighbor { .. });
+    assert!(!h.handle.l3_op_log().iter().any(removed));
+    h.shutdown().await;
+}
+
+/// The kernel keeps the route that should go. It drops its packets, which is
+/// reported, and the new VTEP does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_failed_route_removal_does_not_hold_back_the_new_vtep() {
+    for refused in [false, true] {
+        let (log, _guards) = capture_logs("dropping");
+        let mut h = start(&before()).await;
+        if refused {
+            h.handle
+                .inject_failure_permission_denied(Some(remove_route()));
+        } else {
+            h.handle.inject_failure_io(Some(remove_route()));
+        }
+        let report = change(&mut h, &after(false)).await;
+        assert!(has_route(&h, 0));
+        assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (None, Some(vtep(1))));
+        assert_eq!((counted(&report), warnings(&log)), (1, 1), "{refused}");
+        next_periodic_report(&mut h).await;
+        let report = next_periodic_report(&mut h).await;
+        assert!(!has_route(&h, 0));
+        assert_eq!(counted(&report), 0);
+        h.shutdown().await;
+    }
+}
+
+/// The FDB row of the old VTEP's new MAC fails. Its route drops packets, which
+/// is reported, and the new VTEP does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_failed_new_mac_does_not_hold_back_the_new_vtep() {
+    let (log, _guards) = capture_logs("dropping");
+    let mut h = start(&before()).await;
+    h.handle.inject_failure_io(Some(write_fdb(NEW, 0)));
+    let report = change(&mut h, &after(true)).await;
+    assert!(has_route(&h, 0));
+    assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (None, Some(vtep(1))));
+    assert_eq!((counted(&report), warnings(&log)), (1, 1));
+    next_periodic_report(&mut h).await;
+    let report = next_periodic_report(&mut h).await;
+    assert_eq!(sent_to(&h, 0), Some(vtep(0)));
+    assert_eq!(counted(&report), 0);
+    h.shutdown().await;
+}
+
+/// The kernel refuses to remove the neighbor, but takes its new MAC in the same
+/// pass. The new VTEP waits for one short retry, not for the periodic check.
+#[tokio::test(start_paused = true)]
+async fn a_refused_neighbor_removal_holds_back_the_new_vtep_only_shortly() {
+    for restarted in [false, true] {
+        let mut h = start(&before()).await;
+        if restarted {
+            h = restart(h);
+        }
+        h.handle
+            .inject_failure_permission_denied(Some(remove_neighbor()));
+        let since = tokio::time::Instant::now();
+        change(&mut h, &after(true)).await;
+        assert_eq!((sent_to(&h, 0), has_route(&h, 1)), (Some(vtep(0)), false));
+        while !has_route(&h, 1) {
+            h.report_rx.recv().await.unwrap();
+        }
+        assert!(since.elapsed() < Duration::from_secs(1), "{restarted}");
+        let sent = (sent_to(&h, 0), sent_to(&h, 1));
+        assert_eq!(sent, (Some(vtep(0)), Some(vtep(1))));
+        h.shutdown().await;
+    }
+}
+
+/// Only the neighbor of the old VTEP is left. No route uses it, so the new VTEP
+/// does not wait for its removal.
+#[tokio::test(start_paused = true)]
+async fn an_unused_neighbor_does_not_hold_back_the_new_vtep() {
+    let mut h = start(&before()).await;
+    h.handle
+        .inject_failure_permission_denied(Some(remove_neighbor()));
+    let report = change(&mut h, &after(false)).await;
+    let neighbors = h.handle.l3_neighbors();
+    assert!(neighbors.contains_key(&(IFINDEX, vtep(0))));
+    assert_eq!((has_route(&h, 0), sent_to(&h, 1)), (false, Some(vtep(1))));
+    assert_eq!(counted(&report), 0);
+    h.shutdown().await;
+}
+
+/// While neither the route nor its neighbor can be removed, the MAC stays at
+/// the old VTEP.
+#[tokio::test(start_paused = true)]
+async fn a_mac_stays_while_an_old_route_still_uses_it() {
+    for restarted in [false, true] {
+        let mut h = start(&before()).await;
+        if restarted {
+            h = restart(h);
+        }
+        for op in [remove_route(), remove_neighbor()] {
+            h.handle.inject_failure_permission_denied(Some(op));
+        }
+        change(&mut h, &after(false)).await;
+        assert_eq!((sent_to(&h, 0), has_route(&h, 1)), (Some(vtep(0)), false));
+        next_periodic_report(&mut h).await;
+        next_periodic_report(&mut h).await;
+        assert_ne!(sent_to(&h, 0), Some(vtep(1)));
+        assert_eq!(sent_to(&h, 1), Some(vtep(1)), "{restarted}");
+        h.shutdown().await;
+    }
+}

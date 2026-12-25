@@ -6569,8 +6569,10 @@ message IpVrfState {
   // `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` gauge; per-route
   // values such as prefixes, gateways, next-hops, MACs, RDs, and RTs
   // are intentionally omitted. Routes with the reason
-  // `router_mac_not_updated` are installed and also count in
-  // `installed_routes_count`; they still use the old Router MAC.
+  // `router_mac_not_updated` are in the kernel, but still use the old
+  // Router MAC or drop their packets. They also count in
+  // `installed_routes_count`, except routes from before a daemon
+  // restart that were not announced again yet.
   repeated IpVrfRemotePrefixDropCount remote_prefix_drop_counts = 16;
 }
 
