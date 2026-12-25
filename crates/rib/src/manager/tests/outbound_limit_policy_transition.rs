@@ -17,7 +17,7 @@ use super::exportability::MockExactExportEncoder;
 use super::outbound_prefix_limits::{advertised_prefixes, apply, limit_config, prepare};
 use super::update_groups::community_chain;
 use super::*;
-use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
+use crate::update::{ExactExportKey, ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
 use rustbgpd_policy::PolicyChain;
 
 const OLD: u32 = 0xFDE8_0001;
@@ -922,6 +922,7 @@ async fn clean_limit_proof_requires_complete_family_state_without_retained_work(
         "retained proof cannot share"
     );
     lab.manager.pending_group_admitted.remove(&peer);
+    assert!(!lab.manager.set_aside_limited_mover(peer, true));
     lab.manager
         .outbound_prefix_limits
         .get_mut(&peer)
@@ -931,6 +932,12 @@ async fn clean_limit_proof_requires_complete_family_state_without_retained_work(
         !lab.manager.clean_admission_complete(peer),
         "incomplete family cannot share"
     );
+    // A refused route is not withheld by the limit, but no clean move takes a
+    // client with refused routes.
+    let refused = ExactExportKey::Unicast(prefix(1), 0);
+    lab.manager.set_exact_export_rejection(peer, refused, true);
+    assert!(lab.manager.clean_admission_complete(peer));
+    assert!(lab.manager.set_aside_limited_mover(peer, true));
 }
 
 /// Resolve the limit from the peer-group config exactly as a grouped

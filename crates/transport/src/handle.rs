@@ -807,6 +807,11 @@ pub enum PeerCommand {
     CheckLinks,
     /// Shut down the task entirely.
     Shutdown,
+    /// [`Self::Shutdown`] for a prepared restart: an Established session
+    /// whose peer keeps our routes only when the connection ends without a
+    /// NOTIFICATION sends what is queued and closes that way. Any other
+    /// session stops as for [`Self::Shutdown`].
+    ShutdownForRestart,
     /// Shut down the task for a replacement that re-adds the peer under the
     /// same RIB slot. The actor first ends GR/LLGR retention an earlier
     /// connection left behind, against that retention's own session id, and
@@ -1196,6 +1201,7 @@ impl PeerCommand {
                 | Self::StopForReconnect { .. }
                 | Self::BfdDown
                 | Self::Shutdown
+                | Self::ShutdownForRestart
                 | Self::ShutdownForReplacement { .. }
                 | Self::PurgeReset
                 | Self::AdministrativeReset { .. }
@@ -1498,6 +1504,18 @@ pub struct NegotiatedGracefulRestartState {
     pub effective_retention_time: Option<u16>,
 }
 
+/// How a prepared restart closes one Established session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreparedRestartClose {
+    /// Close without a NOTIFICATION; otherwise with the ordinary Cease.
+    pub without_notification: bool,
+    /// How long the peer keeps our routes after that close, by our settings.
+    /// Zero when it removes them at once.
+    pub keeps_routes_for: Duration,
+    /// Why, in words for the operator.
+    pub reason: &'static str,
+}
+
 /// Authoritative negotiation values for the current Established session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[expect(
@@ -1512,6 +1530,9 @@ pub struct NegotiatedSessionState {
     /// The periodic BMP sampler must not report this connection before Peer Up.
     #[doc(hidden)]
     pub bmp_peer_up_pending: bool,
+    /// What a prepared restart would do with this session now.
+    #[doc(hidden)]
+    pub prepared_restart: PreparedRestartClose,
     /// Cached local IP address for the current connection. Absent when
     /// the established export profile could not read it.
     pub local_address: Option<IpAddr>,
@@ -3571,6 +3592,22 @@ impl PeerHandle {
     ) -> Result<Result<(), TransportError>, PeerShutdownError> {
         let deadline = deadline_at.saturating_duration_since(tokio::time::Instant::now());
         self.shutdown_at(deadline_at, deadline).await
+    }
+
+    /// [`Self::shutdown_until`] with [`PeerCommand::ShutdownForRestart`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same outcomes as [`Self::shutdown_timeout`].
+    #[doc(hidden)]
+    pub async fn shutdown_for_restart_until(
+        self,
+        deadline_at: tokio::time::Instant,
+    ) -> Result<Result<(), TransportError>, PeerShutdownError> {
+        let deadline = deadline_at.saturating_duration_since(tokio::time::Instant::now());
+        self.shutdown_command_at(deadline_at, deadline, PeerCommand::ShutdownForRestart, None)
+            .await
+            .0
     }
 
     /// Stop and join a session whose peer is being re-added under the same
