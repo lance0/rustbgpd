@@ -1784,9 +1784,17 @@ impl Config {
     /// `rustbgpd_telemetry`: the key a session's `peer` span carries. That
     /// is an interface-only neighbor's stable `interface:<name>` label, so
     /// the level follows every address it binds; otherwise the neighbor's
-    /// address in the canonical form the span records as `peer_addr`.
+    /// address in the canonical form the span records as `peer_addr`. A
+    /// group's own level is listed too, for the members of a dynamic range.
     pub fn per_peer_log_levels(&self) -> Vec<(String, String)> {
-        let mut levels = Vec::new();
+        let mut levels: Vec<_> = self
+            .peer_groups
+            .iter()
+            .filter_map(|(name, group)| {
+                let level = group.log_level.clone()?;
+                Some((rustbgpd_telemetry::peer_group_level_key(name), level))
+            })
+            .collect();
         for neighbor in self.neighbors.all() {
             let level = neighbor.log_level.as_deref().or_else(|| {
                 neighbor
