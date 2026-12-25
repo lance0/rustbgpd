@@ -14203,8 +14203,12 @@ impl RibManager {
         if !owed.is_empty()
             && let Some(group) = unrecorded.and_then(|gid| self.group_ribs.get_mut(&gid))
         {
+            let noted = group.tombstones.len();
             group.tombstones.extend(owed);
-            self.refresh_group_residue_gauge();
+            // The other members of a pass bring the same keys.
+            if group.tombstones.len() != noted {
+                self.refresh_group_residue_gauge();
+            }
         }
         if batch.vpn_announce.iter().any(|route| {
             super::gate_row_checkpoint(self);

@@ -585,11 +585,12 @@ resolved.
   prefix was announced and withdrawn again, or when the session reset. A client
   with Enhanced Route Refresh can also drop it by asking for its routes again.
   On v0.90.0, inject such blackholes only when `bgp_selection_deferral_active`
-  is 0 for their family. If one was injected earlier and
-  `bgp_update_group_recovery_fallback_total` with the cause `daemon_limit` or
-  `peer_limit` rose during the restart, compare the client's table with
-  `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` if the
-  client has more routes.
+  is 0 for their family. If one was injected earlier, look at
+  `bgp_update_group_recovery_fallback_total`. If it rose during the restart with
+  the cause `daemon_limit`, `peer_limit` or `allocation_failure`, look for
+  the blackhole's prefix on the client and in
+  `rbgp rib --prefix PREFIX advertised ADDRESS`. If only the client has it, run
+  `rbgp neighbor ADDRESS reset`.
 
 - **After a planned restart, a deleted blackhole could stay at a client until
   the wait for returning neighbors ended (affected: v0.90.0 and v0.88.0;

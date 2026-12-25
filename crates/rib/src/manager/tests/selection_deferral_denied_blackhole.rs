@@ -135,9 +135,9 @@ fn end_of_rib(manager: &mut RibManager, waiter: Ipv4Addr, family: (Afi, Safi)) {
 }
 
 impl Bed {
-    /// Three clients of one group have `networks` learned routes. Then the
-    /// wait begins.
-    fn new(case: &Case, networks: u8) -> Self {
+    /// `clients` of one group have `networks` learned routes. Then the wait
+    /// begins.
+    fn new(case: &Case, networks: u8, clients: u8) -> Self {
         let (_tx, rx) = mpsc::channel(16);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
             .with_selection_deferral(SelectionDeferralConfig {
@@ -150,9 +150,9 @@ impl Bed {
                     .to_vec(),
             });
         let mut others = vec![connect(&mut manager, SOURCE, 64, false, false)];
+        let addresses = (1..=clients).map(|n| Ipv4Addr::new(198, 51, 100, n));
         let mut clients = Vec::new();
-        for n in 1..=3 {
-            let peer = peer_v4(Ipv4Addr::new(192, 0, 2, n));
+        for peer in addresses.map(peer_v4) {
             if case.denied == Denied::Control {
                 manager.handle_update(RibUpdate::SetPeerRsControl {
                     peer,
@@ -313,7 +313,6 @@ impl Bed {
     }
 
     fn release(&mut self, case: &Case, waiter: Ipv4Addr) {
-        Room::Enough.limit(&mut self.manager);
         if case.timer {
             self.manager.expire_selection_deferral();
         } else if case.then == Then::SecondWait && waiter == WAITER {
@@ -366,7 +365,7 @@ fn play(case: &Case) {
         "{:?}, room {:?}, {:?}, then {:?}, timer {}",
         case.family.0, case.room, case.denied, case.then, case.timer
     );
-    let mut bed = Bed::new(case, 10);
+    let mut bed = Bed::new(case, 10, 3);
     let gone = (network(case.family, 0), 0);
     let kept = (network(case.family, 1), 0);
     if case.denied == Denied::PolicyInTheWait {
@@ -379,6 +378,13 @@ fn play(case: &Case) {
     bed.manager.distribute_resync_request();
     bed.read();
     if case.denied == Denied::PolicyAfterTheBlackhole {
+        for (peer, _, wire) in &bed.clients {
+            // Without a record the client gets the blackhole at the release.
+            let has = wire
+                .get(&gone)
+                .is_some_and(|route| route.peer == PeerId::LOCAL);
+            assert_eq!(has, case.room == Room::Enough, "{name}: {peer}");
+        }
         bed.reload(&deny_blackholes(1));
         bed.manager.distribute_resync_request();
         bed.read();
@@ -407,7 +413,6 @@ fn play(case: &Case) {
     bed.read();
     bed.release(case, WAITER);
     if case.then == Then::SecondWait {
-        case.room.limit(&mut bed.manager);
         let late = waiter(&mut bed.manager, LATE_WAITER, 12, case.family);
         bed.others.push(late);
         assert!(bed.manager.selection_deferred(case.family), "{name}");
@@ -469,7 +474,7 @@ fn a_group_notes_a_frozen_withdrawal_once_for_all_its_members() {
         then: Then::Nothing,
         timer: false,
     };
-    let mut bed = Bed::new(&case, 10);
+    let mut bed = Bed::new(&case, 10, 3);
     for n in 0..5 {
         bed.inject(&case, n);
     }
@@ -494,4 +499,22 @@ fn a_group_notes_a_frozen_withdrawal_once_for_all_its_members() {
         assert_eq!(sent, Some([5, 0]));
     }
     assert_eq!(bed.noted(), (0, 0));
+}
+
+/// The gauge reads every group, so one pass must not refresh it per member.
+#[test]
+fn a_noted_withdrawal_refreshes_the_residue_gauge_once_for_any_group_size() {
+    for clients in [32, 128] {
+        let case = Case {
+            family: FAMILIES[0],
+            room: Room::Entry,
+            denied: Denied::Policy,
+            then: Then::Nothing,
+            timer: false,
+        };
+        let mut bed = Bed::new(&case, 10, clients);
+        let ((), work) = super::grouped_move_work::measured(|| bed.inject(&case, 0));
+        assert_eq!(bed.noted(), (1, 0));
+        assert_eq!(work.at("residue gauge", "calls"), 1, "{clients} clients");
+    }
 }
