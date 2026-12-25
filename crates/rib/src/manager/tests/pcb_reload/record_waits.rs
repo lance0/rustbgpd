@@ -1075,7 +1075,10 @@ fn limits_behind_a_waiting_reload_apply_in_order() {
 /// are still written, with or without a reload that waits for those. A
 /// client that catches up borrows the slot of the input, not that of the
 /// records. Everything ends, and the tables and records are complete.
-#[tokio::test]
+///
+/// The order of the turns does not depend on the speed of the build: the
+/// timers stand still, and pages and messages are taken one at a time.
+#[tokio::test(start_paused = true)]
 #[expect(
     clippy::too_many_lines,
     reason = "one run with steady input, with and without the waiting reload"
@@ -1085,11 +1088,14 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
     const FIRST: u8 = 30;
     const ROWS: u16 = 1024;
     const HOT: u16 = 96;
+    const PAGE: u16 = 16;
     thread_local! {
         /// Turns in which a reload waited.
         static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        /// Catch-up turns while records were still owed.
+        /// Catch-up turns that wrote a page of records too.
         static BESIDE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// Catch-ups and record entries before the current turn.
+        static LAST: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
         /// Whether nothing is left to end.
         static ENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
@@ -1105,8 +1111,8 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
     for reload in [false, true] {
         WAITS.set(0);
         let before = catch_ups();
-        BESIDE.set(before);
-        crate::loc_rib::TEST_PAGE_ROWS.set(16);
+        BESIDE.set(0);
+        crate::loc_rib::TEST_PAGE_ROWS.set(usize::from(PAGE));
         let (mut exchange, _) = moved(12, ROWS);
         exchange.manager.handle_update(permitted(0..ROWS, 0));
         drain_route_chunks(&mut exchange.manager);
@@ -1121,9 +1127,9 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
         let older = members.clone();
         manager.actor_turn_check = Some(|manager| {
             let owed = manager.denial_records_runnable();
-            if owed {
-                BESIDE.set(catch_ups());
-            }
+            let now = [catch_ups(), entries()];
+            let last = LAST.replace(now);
+            BESIDE.set(BESIDE.get() + usize::from(now[0] > last[0] && now[1] > last[1]));
             WAITS.set(WAITS.get() + usize::from(manager.held_for_denial_records().is_some()));
             let joined = |n| {
                 let peer = peer_v4(Ipv4Addr::new(198, 51, 100, n));
@@ -1159,7 +1165,7 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
                 let first = manager.grouped_member_of(members[older.len()]);
                 assert!(first.is_some());
                 manager.initial_member_replays.min_routes = Some(1);
-                manager.flush_poll_budget = std::time::Duration::from_millis(5);
+                manager.flush_poll_budget = std::time::Duration::ZERO;
             } else {
                 primary.try_send(control).unwrap();
                 primary.try_send(up).unwrap();
@@ -1175,11 +1181,14 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
         // A joining client sends pages between distribution windows. How many
         // messages one window takes would depend on the speed of the build.
         manager.distribution_window_limits.messages = 1;
+        LAST.set([catch_ups(), entries()]);
+        // A run takes about seven polls for each page of the first records.
+        let most_polls = 16 * older.len() * usize::from(ROWS / PAGE);
         let mut actor = Box::pin(manager.run_actor());
         let manager = std::future::poll_fn(|cx| {
             cx.waker().wake_by_ref();
             polls += 1;
-            assert!(polls < 20_000, "reload={reload}");
+            assert!(polls < most_polls, "reload={reload}");
             while let Some(input) = &primary
                 && input.capacity() > 256
             {
@@ -1209,8 +1218,13 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
         .await;
         crate::loc_rib::TEST_PAGE_ROWS.set(1024);
         assert_eq!(WAITS.get() > 0, reload);
-        assert!(catch_ups() > before);
-        assert!(reload || BESIDE.get() > before);
+        let turns = catch_ups() - before;
+        assert!(turns > 0);
+        assert!(
+            reload || BESIDE.get() == turns,
+            "{} of {turns}",
+            BESIDE.get()
+        );
         assert_paced_fallbacks_where(&manager.metrics, |job| job == "initial_replay", &[]);
         let denied = (0..ROWS).map(|i| (source(3), Prefix::V4(prefix(i))));
         let denied: HashSet<_> = denied.collect();
