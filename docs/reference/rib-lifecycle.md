@@ -1668,6 +1668,11 @@ client can connect while the release is running. The RIB keeps a sorted
 record of the routes each of them was sent, and merges each page of new
 keys into it. The merge uses only the slots already reserved for those
 keys.
+Clients whose record is empty when a family's release starts share one list
+of its keys, and each client's record is one bit per key. The list has room
+for the prefixes known at that time. A client that was sent routes before
+the release records the keys itself. So do an Add-Path client, and any
+client for a key outside the list.
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
