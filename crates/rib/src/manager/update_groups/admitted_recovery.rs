@@ -393,19 +393,6 @@ impl<'a> AdmittedKeyView<'a> {
         Key::try_from(key).is_ok_and(|key| self.contains_key(key))
     }
 
-    /// How many of these unicast keys at path ID zero are admitted, given
-    /// each key's position in this view's universe as
-    /// [`AdmittedRecovery::replay_universe_positions`] resolved it. A
-    /// universe key is admitted by its mask bit alone; any other key by the
-    /// sparse overlay.
-    pub(in crate::manager) fn admitted_unicast(
-        self,
-        rows: impl Iterator<Item = (u32, Prefix)>,
-    ) -> usize {
-        rows.filter(|&(position, prefix)| self.admitted_at(position, prefix))
-            .count()
-    }
-
     /// Whether the unicast key of `prefix` at path ID zero is admitted, given
     /// its position in this view's universe.
     pub(in crate::manager) fn admitted_at(self, position: u32, prefix: Prefix) -> bool {
@@ -2858,7 +2845,8 @@ impl AdmittedRecovery {
         // A parked record is one of them. Search only the overlays with a key
         // inside this page.
         let keys: Vec<_> = keys.collect();
-        let (first, last) = (keys.iter().min(), keys.iter().max());
+        debug_assert!(keys.is_sorted(), "a page is in key order");
+        let (first, last) = (keys.first(), keys.last());
         let overlays: Vec<_> = self
             .records
             .iter()

@@ -1,10 +1,13 @@
 //! Clients that join while route changes never stop. Each gets its End-of-RIB
 //! after a limited number of turns, and holds the table of that moment.
+use std::rc::Rc;
+
 use super::*;
-use crate::loc_rib::TEST_PAGE_ROWS;
+use crate::loc_rib::{REGISTRATION_REPAIR_LIMIT, TEST_PAGE_ROWS};
 
 /// Input that is always there: messages of `per` routes that walk over the
-/// first `hot` prefixes of the table and change every route they meet.
+/// first `hot` prefixes of the table and change every route they meet. Each lap
+/// has a higher local preference than the one before.
 #[derive(Clone, Copy, Debug)]
 struct Feed {
     hot: usize,
@@ -31,7 +34,7 @@ impl Feed {
         let first = self.sent * self.per;
         self.sent += 1;
         let rows = (first..first + self.per).map(|i| {
-            let lap = u32::try_from(i / self.hot % 2).unwrap();
+            let lap = u32::try_from(i / self.hot).unwrap();
             let key = prefixes(u16::try_from(i % self.hot).unwrap())[0];
             route(key, OTHER, self.pref + lap)
         });
@@ -43,7 +46,7 @@ impl Feed {
         let sent = self.sent * self.per;
         (sent.saturating_sub(self.hot)..sent)
             .map(|i| {
-                let lap = u32::try_from(i / self.hot % 2).unwrap();
+                let lap = u32::try_from(i / self.hot).unwrap();
                 (
                     prefixes(u16::try_from(i % self.hot).unwrap())[0],
                     self.pref + lap,
@@ -73,6 +76,9 @@ struct Joiner {
     n: u8,
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     table: HashMap<Prefix, (PeerId, u32)>,
+    /// The routes, by local preference, that had gone out to the clients or
+    /// were queued for them when the RIB had read the table once for this one.
+    queued: Option<Rc<[(Prefix, u32)]>>,
     ended: bool,
     envelopes: usize,
 }
@@ -83,6 +89,7 @@ impl Joiner {
             n,
             rx,
             table: HashMap::new(),
+            queued: None,
             ended: false,
             envelopes: 0,
         }
@@ -110,19 +117,37 @@ impl Joiner {
         }
     }
 
-    /// The table is the one that all the input so far gives this client.
-    fn check(&self, manager: &RibManager) {
+    /// The table that all the input so far gives this client.
+    fn rows<'a>(&self, manager: &'a RibManager) -> Box<dyn Iterator<Item = &'a Route> + 'a> {
         let group = manager.grouped_member_of(receiver(self.n)).unwrap();
-        let rows: Vec<&Route> = if manager.group_ribs[&group].per_client_best {
+        if manager.group_ribs[&group].per_client_best {
             // The best path is kept from every client of these tests.
-            manager.ribs[&peer_v4(OTHER)].iter().collect()
+            Box::new(manager.ribs[&peer_v4(OTHER)].iter())
         } else {
-            manager.loc_rib.iter().collect()
-        };
-        let live = rows
-            .into_iter()
+            Box::new(manager.loc_rib.iter())
+        }
+    }
+
+    /// The client has exactly that table.
+    fn check(&self, manager: &RibManager) {
+        let live = self
+            .rows(manager)
             .map(|row| (row.prefix, (row.peer, row.local_pref())));
         assert!(self.table == live.collect(), "client {}", self.n);
+    }
+
+    /// At End-of-RIB the client has each of the `queued` routes, or a later one.
+    fn check_queued(&self) {
+        let queued = self.queued.as_ref().expect("the RIB read the table");
+        let old = queued
+            .iter()
+            .filter(|(prefix, pref)| self.table[prefix].1 < *pref)
+            .count();
+        assert_eq!(
+            old, 0,
+            "client {}: End-of-RIB before queued changes",
+            self.n
+        );
     }
 }
 
@@ -151,9 +176,26 @@ impl Joined {
     /// eight pages, and none sends more than eight envelopes and the marker.
     fn passes(&mut self, limit: usize, mut pass: impl FnMut(&mut RibManager)) -> usize {
         let manager = &mut self.published.manager;
+        let mut queued: Rc<[_]> = Rc::default();
         for passes in 0..limit {
             if self.clients.iter().all(|client| client.ended) {
                 return passes;
+            }
+            // An open batch is not queued for the clients yet. The scan can end
+            // now only if its first reader lacks no more than a turn sends and
+            // the repair log holds.
+            let missing = 8 * (TEST_PAGE_ROWS.get() + 32) + REGISTRATION_REPAIR_LIMIT;
+            let near = manager.loc_rib.len().saturating_sub(missing);
+            if manager.pending_route_batches.is_empty()
+                && self.clients.iter().any(|client| client.queued.is_none())
+                && let Some(client) = self
+                    .clients
+                    .iter()
+                    .filter(|client| manager.grouped_member_of(receiver(client.n)).is_some())
+                    .find(|client| client.table.len() >= near)
+            {
+                let rows = client.rows(manager);
+                queued = rows.map(|row| (row.prefix, row.local_pref())).collect();
             }
             let units = work("initial_member_replay_units");
             pass(manager);
@@ -165,8 +207,21 @@ impl Joined {
             for client in &mut self.clients {
                 let (before, ended) = (client.envelopes, client.ended);
                 client.read();
+                if !manager.replay_table_read(receiver(client.n)) {
+                    // Not yet, or the client starts over.
+                    client.queued = None;
+                } else if client.queued.is_none() {
+                    client.queued = Some(Rc::clone(&queued));
+                }
                 if client.ended != ended {
-                    client.check(manager);
+                    if manager.is_initial_member_replay(receiver(client.n)) {
+                        // Later changes are still on their way.
+                        let rows = manager.loc_rib.len();
+                        assert_eq!(client.table.len(), rows, "client {}", client.n);
+                        client.check_queued();
+                    } else {
+                        client.check(manager);
+                    }
                     assert!(lagged || client.envelopes - before <= 9);
                 }
             }
@@ -208,6 +263,67 @@ fn every_client_ends_while_changes_go_on() {
     }
 }
 
+// Changed rows are worked out once per page of repairs, whatever the clients.
+// Every round gives each client one turn and then changes a page of the first
+// 4,096 prefixes: all of them in turn, or a mixed choice, so that a prefix
+// often changes again while an earlier page still holds it. Route-server
+// clients send no change in order first, which each client does on its own.
+#[test]
+fn a_page_of_repairs_is_resolved_once_for_all_clients() {
+    const HOT: u32 = 4_096;
+    let mut counts = Vec::new();
+    for mixed in [false, true] {
+        for clients in [8_u8, 32] {
+            let mut joined = joined(8 * REGISTRATION_PAGE_SIZE, 0, 64);
+            joined.clients = (1..=clients)
+                .map(|n| Joiner::new(n, rs_client(&mut joined.published.manager, n, 64)))
+                .collect();
+            let count = || {
+                [
+                    work("cohort_page_resolves"),
+                    // Rows that a client resolved on its own.
+                    work("initial_member_replay_units") - work("cohort_shared_rows"),
+                ]
+            };
+            let before = count();
+            let (mut turns, mut rounds) = (0, 0_u32);
+            joined.passes(60 * usize::from(clients), |manager| {
+                turns += 1;
+                if turns % usize::from(clients) == 0 {
+                    let page = u32::try_from(REGISTRATION_PAGE_SIZE).unwrap();
+                    let changed = (rounds * page..(rounds + 1) * page).map(|i| {
+                        let index = if mixed {
+                            i.wrapping_mul(0x9e37_79b1).rotate_left(13)
+                        } else {
+                            i
+                        };
+                        let key = prefixes(u16::try_from(index % HOT).unwrap())[0];
+                        route(key, OTHER, 200 + rounds)
+                    });
+                    let changed = test_routes_received(peer_v4(OTHER), changed.collect());
+                    rounds += 1;
+                    manager.handle_update(changed);
+                    drain_route_chunks(manager);
+                }
+                turn(manager);
+            });
+            assert_eq!(joined.fallbacks("lag"), 0.0, "{clients} clients");
+            let after = count();
+            let per_round = (after[0] - before[0]) / usize::try_from(rounds).unwrap();
+            counts.push((mixed, clients, per_round, after[1] - before[1]));
+        }
+    }
+    eprintln!("mixed, clients, rows resolved per round, rows per client alone: {counts:?}");
+    for pair in counts.chunks(2) {
+        assert!(pair[1].2 <= pair[0].2 * 3 / 2, "{counts:?}");
+        for (_, clients, _, alone) in pair {
+            // Parts of the pass whose other keys the client has as repairs.
+            let most = usize::from(*clients) * 2 * REGISTRATION_PAGE_SIZE;
+            assert!(*alone <= most, "{counts:?}");
+        }
+    }
+}
+
 // Every client starts over with most of the table sent, so its sweep is far
 // longer than four pages of repairs or eight catch-up turns. The changes fill
 // more than half of the repair log while the sweep runs.
@@ -238,8 +354,8 @@ fn a_client_that_starts_over_ends_after_its_sweep_while_changes_go_on() {
 }
 
 // A writer with room for the last page but not for the End-of-RIB behind it,
-// and one that is read in every third pass only. Neither is charged, and each
-// End-of-RIB comes with the rows of its moment.
+// and one that is read in every third pass only. Neither is charged, and
+// both have the exact table once the input stops.
 #[test]
 fn a_small_writer_ends_while_changes_go_on() {
     for (room, per, every) in [
@@ -268,8 +384,13 @@ fn a_small_writer_ends_while_changes_go_on() {
         let manager = &mut published.manager;
         drain_route_chunks(manager);
         drain_resync_ticks(manager);
+        // Changes behind an End-of-RIB can still wait for the writer.
+        for _ in 0..100 {
+            turn(manager);
+            clients.iter_mut().for_each(Joiner::read);
+        }
         for client in clients {
-            client.read();
+            assert!(!manager.is_initial_member_replay(receiver(client.n)));
             client.check(manager);
         }
         assert_eq!(joined.fallbacks("lag"), 0.0, "room {room}: {passes}");
@@ -284,6 +405,7 @@ fn a_small_writer_ends_while_changes_go_on() {
 fn a_release_beside_a_small_writer_ends_while_changes_go_on() {
     use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
     const ROWS: usize = 8 * REGISTRATION_PAGE_SIZE;
+    let mut direct_behind = 0;
     for (room, per, every) in [
         (2, 100, 1),
         (2, 1_024, 3),
@@ -312,6 +434,11 @@ fn a_release_beside_a_small_writer_ends_while_changes_go_on() {
                 while published.founder.try_recv().is_ok() {}
                 clients.iter_mut().for_each(Joiner::read);
             }
+            direct_behind += clients
+                .iter()
+                .filter(|client| client.ended)
+                .filter(|client| published.manager.replay_takes_change(receiver(client.n)))
+                .count();
         }
         // A client that fell behind after its marker catches up as it reads.
         let manager = &mut published.manager;
@@ -327,12 +454,14 @@ fn a_release_beside_a_small_writer_ends_while_changes_go_on() {
         }
         assert_eq!(joined.fallbacks("lag"), 0.0, "room {room}: {passes}");
     }
+    // Changes went out beside the pages behind End-of-RIB too.
+    assert_ne!(direct_behind, 0);
 }
 
 // Clients that start over for a release take changes directly. Then their
 // writers have few free slots or none, and changes fill more than half of the
-// repair log or all of it, or start the scan over first. The catch-up turns begin at any place of
-// the scan and the sweep. No turn may keep a slot that it did not use, or park
+// repair log or all of it, or start the scan over first. The catch-up turns
+// begin at any place of the scan and the sweep. No turn may keep a slot that it did not use, or park
 // a client whose writer has room. In every third run one client leaves among
 // these turns and comes back.
 #[test]
@@ -440,42 +569,162 @@ fn catch_up_turns_after_a_release_keep_no_slot() {
     }
 }
 
+/// One client with `room` in its writer, in a per-client-best group that keeps
+/// the best of the `paths` of each prefix from it, and the input that changes
+/// 2,048 of the 4,096 prefixes in every pass.
+fn crowded(paths: u32, room: usize) -> (Joined, Feed) {
+    const KEYS: u16 = 4_096;
+    let (mut manager, tx, _) = fixture(0);
+    super::super::super::pcb_work::seed_crowded_prefixes(&mut manager, KEYS, paths, 64_601);
+    let founder = shaped_client(&mut manager, 200, 1 << 14, Some(RS_ASN), &V4, true);
+    settle(&mut manager);
+    manager.initial_member_replays.min_routes = Some(1);
+    manager.initial_dump_defer_min_routes = 0;
+    manager.flush_poll_budget = std::time::Duration::MAX;
+    tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
+        .unwrap();
+    let rx = shaped_client(&mut manager, 1, room, Some(RS_ASN), &V4, true);
+    let joined = Joined {
+        published: Published {
+            manager,
+            tx,
+            founder,
+            _dual_founder: None,
+        },
+        clients: vec![Joiner::new(1, rx)],
+    };
+    let feed = Feed {
+        pref: 101,
+        ..Feed::new(KEYS.into(), 2_048)
+    };
+    (joined, feed)
+}
+
 // A per-client-best group whose best paths are all kept from the client, so
 // each changed key also reads its other paths. With two of them, one turn has
-// room for all the repairs. With more, turns end unfinished: they borrow input
-// slots, and the last one hands the client to the one-turn resync.
+// room for all the repairs. With more, turns end unfinished and borrow input
+// slots, also when the writer has room for just the eight pages of a turn. If
+// they are too many, the last one hands the client to the one-turn resync.
 #[test]
 fn many_fallback_rows_take_several_catch_up_turns() {
-    const KEYS: u16 = 4_096;
-    for (paths, unfinished) in [(2, false), (8, true), (32, true)] {
-        let (mut manager, tx, _) = fixture(0);
-        super::super::super::pcb_work::seed_crowded_prefixes(&mut manager, KEYS, paths, 64_601);
-        let founder = shaped_client(&mut manager, 200, 1 << 14, Some(RS_ASN), &V4, true);
-        settle(&mut manager);
-        manager.initial_member_replays.min_routes = Some(1);
-        manager.initial_dump_defer_min_routes = 0;
-        manager.flush_poll_budget = std::time::Duration::MAX;
-        tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
-            .unwrap();
-        let rx = shaped_client(&mut manager, 1, 64, Some(RS_ASN), &V4, true);
-        let mut joined = Joined {
-            published: Published {
-                manager,
-                tx,
-                founder,
-                _dual_founder: None,
-            },
-            clients: vec![Joiner::new(1, rx)],
-        };
-        let mut feed = Feed {
-            pref: 101,
-            ..Feed::new(KEYS.into(), 2_048)
-        };
-        joined.passes(100, |manager| feed.pass(manager));
-        assert_eq!(feed.borrowed != 0, unfinished, "{paths} paths");
-        let lag = f64::from(u8::from(unfinished));
-        assert_eq!(joined.fallbacks("lag"), lag, "{paths} paths");
+    for (paths, room, unfinished, lag) in [
+        (2, 64, false, 0.0),
+        (8, 64, true, 0.0),
+        (32, 64, true, 1.0),
+        (4, 8, true, 0.0),
+    ] {
+        let (mut joined, mut feed) = crowded(paths, room);
+        joined.passes(300, |manager| feed.pass(manager));
+        // The replay can go on behind End-of-RIB, but not for long.
+        let manager = &mut joined.published.manager;
+        for _ in 0..50 {
+            if manager.is_initial_member_replay(receiver(1)) {
+                feed.pass(manager);
+                joined.clients[0].read();
+            }
+        }
+        let context = format!("{paths} paths, room {room}");
+        assert!(!manager.is_initial_member_replay(receiver(1)), "{context}");
+        assert_eq!(feed.borrowed != 0, unfinished, "{context}");
+        assert_eq!(joined.fallbacks("lag"), lag, "{context}");
     }
+}
+
+// The same clients with writers that fill before a turn is over: such a turn
+// is not counted, and the changes come faster than the writer takes them. They
+// get End-of-RIB behind the changes that were queued when the pass ended, and
+// the later ones once the input stops, without a resync.
+#[test]
+fn a_writer_slower_than_the_changes_gets_its_end_of_rib() {
+    for (paths, room) in [(4, 7), (2, 2), (2, 1)] {
+        let (mut joined, mut feed) = crowded(paths, room);
+        let passes = joined.passes(200, |manager| feed.pass(manager));
+        let manager = &mut joined.published.manager;
+        let context = format!("{paths} paths, room {room}, {passes} passes");
+        assert!(manager.is_initial_member_replay(receiver(1)), "{context}");
+        for _ in 0..200 {
+            while manager.process_next_route_chunk() {}
+            turn(manager);
+            joined.clients[0].read();
+        }
+        assert!(!manager.is_initial_member_replay(receiver(1)), "{context}");
+        joined.clients[0].check(manager);
+        assert_eq!(joined.fallbacks("lag"), 0.0, "{context}");
+    }
+}
+
+/// A client reads one page while two pages change. It starts over from the
+/// shared scan right before its End-of-RIB. The pages and changes it then
+/// waits for are those of its own new scan.
+#[test]
+fn a_restart_right_before_end_of_rib_counts_the_changes_again() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+
+    let run = |restart: Option<usize>| {
+        let mut feed = Feed::new(2_048, 2 * TEST_PAGE_ROWS.get());
+        let mut joined = joined(8 * REGISTRATION_PAGE_SIZE, 1, 1);
+        let mut pass = 0;
+        let passes = joined.passes(200, |manager| {
+            if restart == Some(pass) {
+                assert!(manager.recover_initial_member_replay(receiver(1), ReleaseFanout));
+            }
+            pass += 1;
+            feed.pass(manager);
+        });
+        assert_eq!(joined.fallbacks("lag"), 0.0, "{restart:?}");
+        passes
+    };
+    let ended = run(None);
+    for before in 1..=3 {
+        assert!(run(Some(ended - before)) > ended, "{before} before {ended}");
+    }
+}
+
+// The end of another hold can come with routes. After it, End-of-RIB waits for
+// the changes queued by then, although the replay had passed that point before.
+#[tokio::test(start_paused = true)]
+async fn routes_from_the_end_of_another_hold_go_before_end_of_rib() {
+    use crate::manager::tests::eor_grace::grace;
+    let (Joined { published, clients }, mut feed) = crowded(2, 1);
+    // Room for the routes that the end of the hold brings.
+    feed.hot /= 2;
+    let mut manager = published.manager.with_eor_grace(grace(&[receiver(1)]));
+    manager.eor_grace_classify_session(receiver(1), true, false);
+    let mut joined = Joined {
+        published: Published {
+            manager,
+            ..published
+        },
+        clients,
+    };
+    let manager = &mut joined.published.manager;
+    let client = &mut joined.clients[0];
+    for _ in 0..200 {
+        feed.pass(manager);
+        client.read();
+    }
+    assert!(!client.ended && manager.is_initial_member_replay(receiver(1)));
+    let added: Vec<_> = (0..8).map(|i| prefixes(5_000 + i)[0]).collect();
+    let rows = added.iter().map(|key| route(*key, OTHER, 100)).collect();
+    manager.handle_update(test_routes_received(peer_v4(OTHER), rows));
+    drain_route_chunks(manager);
+    let window = std::time::Duration::from_hours(1);
+    manager.expire_eor_grace(tokio::time::Instant::now() + window);
+    let mut passes = 0;
+    while !client.ended {
+        assert!(passes < 100);
+        passes += 1;
+        client.read();
+        if !client.ended {
+            feed.pass(manager);
+        }
+    }
+    assert!(manager.is_initial_member_replay(receiver(1)));
+    for cause in ["scan_repair_limit", "cohort_lag", "lag"] {
+        assert_eq!(joined.fallbacks(cause), 0.0, "{cause}");
+    }
+    let client = &joined.clients[0];
+    assert!(added.iter().all(|key| client.table.contains_key(key)));
 }
 
 // Sources that come and go without a pause. The clients get one turn between

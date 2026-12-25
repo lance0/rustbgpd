@@ -228,10 +228,35 @@ impl RibManager {
         }
     }
 
-    pub(in crate::manager) fn recover_late_release_join(&mut self) {
+    /// Serve one waiting client. True if another one can be served soon.
+    pub(in crate::manager) fn recover_late_release_join(&mut self) -> bool {
         if let Some((index, peer)) = self.next_late_release_join() {
             self.recover_selected_release(index, peer);
         }
+        self.late_release_join_runnable()
+    }
+
+    /// Whether a waiting client can take its rows now. One that waits for its
+    /// writer or for a replay slot must not keep the resync tick at its short
+    /// interval, where every other failed resync would be tried again too.
+    fn late_release_join_runnable(&self) -> bool {
+        [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .enumerate()
+            .any(|(index, afi)| {
+                !self.initial_selection_deferred((afi, Safi::Unicast))
+                    && self.unicast_release.late_joins[index]
+                        .range((Excluded(LateJoin::RetryStart), Unbounded))
+                        .map_while(|join| match join {
+                            LateJoin::Ready(peer) => Some(*peer),
+                            _ => None,
+                        })
+                        .any(|peer| {
+                            !self.outbound_channel_full(peer)
+                                && !self.outbound_operation_live(peer)
+                                && !self.late_join_waits_for_slot(peer)
+                        })
+            })
     }
 
     fn recover_selected_release(&mut self, index: usize, peer: PeerId) {
@@ -263,7 +288,7 @@ impl RibManager {
             self.wake_unicast_release_resync(peer, family);
         } else if self.grouped_member_of(peer).is_none() {
             self.mark_release_resync(peer, PacedFallbackCause::Ungrouped);
-        } else {
+        } else if !self.reconcile_late_join(peer, index) {
             match self.send_route_refresh_response_inner(
                 peer,
                 family.0,
@@ -671,18 +696,37 @@ impl RibManager {
         peers.len() < PEERS_PER_STEP
     }
 
+    /// Prefixes of `afi` that a neighbor sent. One that all its neighbors
+    /// withdrew, or that left with them, counts until its page: a release
+    /// selects for it too.
+    fn indexed_prefixes(&self, afi: Afi) -> usize {
+        self.unicast_prefix_peers.family_lens[usize::from(afi == Afi::Ipv6)]
+    }
+
+    /// No more prefixes of `afi` than this have a route. It is too high only
+    /// if some left in the hold and others came from several neighbors.
+    pub(in crate::manager) fn most_held_prefixes(&self, afi: Afi) -> usize {
+        let index = usize::from(afi == Afi::Ipv6);
+        let ribs = self.ribs.values();
+        let held = ribs.map(|rib| rib.unicast_prefix_counts()[index]).sum();
+        self.indexed_prefixes(afi).min(held)
+    }
+
+    /// Room for the best paths of `afi`, before the first of them.
+    fn make_room_for_release(&mut self, afi: Afi) {
+        let prefixes = self.most_held_prefixes(afi);
+        let readiness = &self.replacement_readiness;
+        self.loc_rib.reserve_prefixes(prefixes, &mut || {
+            super::super::replacement_readiness_checkpoint(readiness, false);
+        });
+    }
+
     /// Clients with an empty record note what the release sends them as one
     /// bit each in a common key list. Any other record, and one there is no
     /// room for, lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
-        // No more prefixes than this can have a route to send.
-        let rows = self
-            .ribs
-            .values()
-            .map(|rib| rib.unicast_lens()[index])
-            .sum::<usize>()
-            .min(self.unicast_prefix_peers.prefixes.len());
+        let rows = self.indexed_prefixes(afi);
         if rows == 0 {
             return;
         }
@@ -779,6 +823,7 @@ impl RibManager {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }
+            self.make_room_for_release(job.afi);
             job.phase = Phase::Walk(Box::new(Walk {
                 inventory: self.unicast_release_inventory(job.afi),
                 exhausted: false,
@@ -811,6 +856,8 @@ impl RibManager {
             }
             let closed = self.owed_release_open(family);
             self.set_owed_release_open(family, false);
+            // Clients that connected during the walk wait for the resync tick.
+            self.outbound_latch_released.notify_one();
             if ![Afi::Ipv4, Afi::Ipv6]
                 .into_iter()
                 .any(|afi| self.unicast_release_in_progress(afi))

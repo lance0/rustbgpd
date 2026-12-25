@@ -508,6 +508,8 @@ enum PrefixAnnouncers {
 #[derive(Default)]
 struct UnicastPrefixPeers {
     prefixes: crate::fast_hash::FastMap<Prefix, PrefixAnnouncers>,
+    /// Entries of `prefixes`, `[IPv4, IPv6]`.
+    family_lens: [usize; 2],
     spills: Vec<smallvec::SmallVec<[AdjRibInEpoch; 2]>>,
     free_spills: Vec<u32>,
     peer_epochs: HashMap<PeerId, AdjRibInEpoch>,
@@ -542,6 +544,7 @@ impl UnicastPrefixPeers {
             None => {
                 self.prefixes
                     .insert(prefix, PrefixAnnouncers::Inline(epoch));
+                self.family_lens[usize::from(matches!(prefix, Prefix::V6(_)))] += 1;
             }
             Some(PrefixAnnouncers::Inline(existing)) if existing == epoch => {}
             Some(PrefixAnnouncers::Inline(existing)) => {
@@ -570,6 +573,12 @@ impl UnicastPrefixPeers {
         }
     }
 
+    fn remove(&mut self, prefix: &Prefix) {
+        if self.prefixes.remove(prefix).is_some() {
+            self.family_lens[usize::from(matches!(prefix, Prefix::V6(_)))] -= 1;
+        }
+    }
+
     fn epochs(&self, prefix: &Prefix) -> impl Iterator<Item = AdjRibInEpoch> + '_ {
         let slice: &[AdjRibInEpoch] = match self.prefixes.get(prefix) {
             None => &[],
@@ -593,7 +602,7 @@ impl UnicastPrefixPeers {
         };
         match value {
             PrefixAnnouncers::Inline(epoch) if !live_epoch(&epoch, &mut live) => {
-                self.prefixes.remove(prefix);
+                self.remove(prefix);
             }
             PrefixAnnouncers::Inline(_) => {}
             PrefixAnnouncers::Spill(handle) => {
@@ -601,7 +610,7 @@ impl UnicastPrefixPeers {
                 peers.retain(|epoch| live_epoch(epoch, &mut live));
                 match peers.as_slice() {
                     [] => {
-                        self.prefixes.remove(prefix);
+                        self.remove(prefix);
                         self.release_spill(handle);
                     }
                     [epoch] => {
@@ -5653,11 +5662,11 @@ impl RibManager {
         include_markers: bool,
         owed_cut: &mut bool,
     ) -> bool {
-        self.recover_late_release_join();
+        let late_join_waits = self.recover_late_release_join();
         // ADR-0113 capacity recovery is family-scoped and already coalesced.
         // One live peer/family is replayed per timer tick; any runnable
         // remainder keeps `resync_tick_pending` true and re-arms the timer.
-        let recovered = self.drain_outbound_limit_recovery();
+        let recovered = self.drain_outbound_limit_recovery() || late_join_waits;
         self.retry_pending_inbound_refresh_bounded();
         self.flush_helper_stale_exempt(&HashSet::new());
         if include_markers {

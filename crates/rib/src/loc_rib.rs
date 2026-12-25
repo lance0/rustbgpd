@@ -153,8 +153,8 @@ impl ScanBoundary {
     }
 }
 
-/// Everything that a page of discovery moves in a scan.
-pub(crate) type ScanPlace = (Option<ScanBoundary>, usize, Option<usize>);
+/// Repair pages a client's scan takes in a row while its pass is unfinished.
+const MAX_REPAIR_PAGES: u8 = 4;
 type CandidateLimit<'a> = (usize, &'a mut dyn FnMut(&Prefix) -> usize);
 
 /// Changes behind the cursor include replacements and withdrawals, so callers
@@ -181,6 +181,10 @@ pub(crate) struct RegistrationScan {
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
     repair_due: bool,
+    // Repair pages since the last page of discovery.
+    repair_pages: u8,
+    // Repairs that pages have taken, in all.
+    served: u64,
     track_candidates: bool,
     repairs: VecDeque<Prefix>,
     // Only policy founders need the previous winner of each queued repair.
@@ -286,13 +290,20 @@ impl RegistrationScan {
         self.repairs.len() > REGISTRATION_REPAIR_LIMIT / 2
     }
 
-    fn place(&self) -> ScanPlace {
-        let slots = self.group_slots.as_ref().map(|(_, slots)| slots.start);
-        (self.circle, self.bucket, slots)
+    /// A client's pass gets a page after [`MAX_REPAIR_PAGES`], however many
+    /// repairs wait: changes that go on do not hold its first table back.
+    fn repair_turn(&self) -> bool {
+        let client = self.circle.is_some() || self.group_slots.is_some();
+        self.discovery_finished
+            || (self.repair_due && !self.repairs.is_empty())
+            || (self.behind() && !(client && self.repair_pages >= MAX_REPAIR_PAGES))
     }
 
-    fn repair_turn(&self) -> bool {
-        self.discovery_finished || (self.repair_due && !self.repairs.is_empty()) || self.behind()
+    /// The repairs that pages have taken, and that count once the queue of
+    /// this moment is served. A key that changes while it is queued keeps its
+    /// place, and one that was served goes to the end.
+    fn progress(&self) -> (u64, u64) {
+        (self.served, self.served + self.repairs.len() as u64)
     }
 
     fn status(&self) -> RegistrationScanStatus {
@@ -885,9 +896,10 @@ impl LocRib {
             .is_some_and(|scan| scan.discovery_finished)
     }
 
-    pub(crate) fn member_replay_place(&self, peer: PeerId) -> Option<ScanPlace> {
+    /// The repairs taken so far, and the count that serves all of this moment.
+    pub(crate) fn member_replay_progress(&self, peer: PeerId) -> Option<(u64, u64)> {
         let scan = self.registration_scans.as_ref()?.members.get(&peer)?;
-        Some(scan.place())
+        Some(scan.progress())
     }
 
     pub(crate) fn member_replay_change_recorded(&self, peer: PeerId, prefix: Prefix) -> bool {
@@ -1068,8 +1080,8 @@ impl LocRib {
         cursor >= end && cut.is_none_or(|cut| end.position <= ScanPosition::Table(Some(cut)))
     }
 
-    pub(crate) fn cohort_replay_place(&self, id: u32) -> ScanPlace {
-        self.cohort_scan(id).place()
+    pub(crate) fn cohort_replay_progress(&self, id: u32) -> (u64, u64) {
+        self.cohort_scan(id).progress()
     }
 
     pub(crate) fn cohort_replay_overflowed(&self, id: u32) -> bool {
@@ -1328,6 +1340,11 @@ impl LocRib {
         // span several chunks cannot fill the log. Discovery keeps the turns
         // on which the log is at most half full, at least one per message.
         if !discover || scan.repair_turn() {
+            scan.repair_pages = if scan.repair_due {
+                1
+            } else {
+                scan.repair_pages.saturating_add(1)
+            };
             scan.repair_due = false;
             // No candidate limit here: input adds keys, however many paths they
             // have, and a page that serves fewer of them loses ground to it.
@@ -1344,6 +1361,7 @@ impl LocRib {
                 page.displaced.extend(displaced.drain(..count).flatten());
             }
             page.repairs = count;
+            scan.served += count as u64;
             return page;
         }
         let mut candidates = 0usize;
@@ -1572,6 +1590,17 @@ impl LocRib {
     #[must_use]
     pub fn len(&self) -> usize {
         self.routes.len()
+    }
+
+    /// Make room for `prefixes` in a table that never had a row. Without it
+    /// the parts of the table, which fill alike, all grow within a few pages.
+    /// An empty table that had rows still has buckets, and an open scan can be
+    /// at one of them. Without buckets every scan is at the start of a part.
+    pub(crate) fn reserve_prefixes(&mut self, prefixes: usize, checkpoint: &mut impl FnMut()) {
+        let mut parts = self.routes.shards().iter();
+        if parts.all(|part| part.allocation_size() == 0) {
+            self.routes.reserve_count_with(prefixes, checkpoint);
+        }
     }
 
     /// Best routes per family pair, `[first, second]`: unicast, `FlowSpec`,
@@ -3304,6 +3333,37 @@ mod tests {
                 .repairs,
             []
         );
+    }
+
+    /// A scan that opened before the first row reads all rows after room was
+    /// made. A table that had rows keeps its buckets.
+    #[test]
+    fn room_is_made_only_before_the_first_row() {
+        let rows = u32::try_from(REGISTRATION_REPAIR_LIMIT).unwrap();
+        for read in [false, true] {
+            let mut loc = LocRib::new();
+            loc.start_registration_scan();
+            if read {
+                assert_eq!(loc.take_registration_page().keys, []);
+            }
+            loc.reserve_prefixes(40_000, &mut || {});
+            let buckets = loc.physical_buckets();
+            assert!(buckets > 40_000);
+            for n in 0..rows {
+                let route = registration_route(n);
+                loc.recompute(route.prefix, [&route].into_iter());
+            }
+            let mut seen = HashSet::new();
+            while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+                seen.extend(loc.take_registration_page().keys);
+            }
+            assert_eq!(seen, loc.prefixes().collect());
+            for prefix in seen {
+                loc.recompute(prefix, std::iter::empty());
+            }
+            loc.reserve_prefixes(400_000, &mut || {});
+            assert!(loc.is_empty() && loc.physical_buckets() == buckets);
+        }
     }
 
     /// The per-family gauges read these counts instead of walking a table:

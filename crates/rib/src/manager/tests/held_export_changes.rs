@@ -9,6 +9,7 @@ use rustbgpd_policy::datasets::{DatasetBindings, DatasetData, DatasetHandle, Dat
 use rustbgpd_policy::rpol::RpolFile;
 use rustbgpd_policy::sets::{AsnSet, SetStore};
 
+use super::selection_deferral_denied_blackhole::reload_together;
 use super::*;
 use crate::update::DatasetSwap;
 
@@ -40,6 +41,8 @@ enum Change {
     ClientRole { to: bool },
     /// Each client's export policy starts or stops denying the first row.
     Policy { deny: bool },
+    /// All clients take a policy that denies the first row, as one reload.
+    PolicyTogether,
     /// Each client swaps its interest from the first row to the second.
     RouteTargets,
 }
@@ -424,6 +427,7 @@ impl Case {
                     result.try_recv().unwrap().unwrap();
                 }
             }
+            Change::PolicyTogether => reload_together(&mut self.manager, &peers, after),
             Change::RouteTargets => {
                 for peer in peers {
                     self.interest(peer, ROWS[1].1, Some(ROWS[0].1));
@@ -454,7 +458,8 @@ fn end_wait(case: &mut Case) {
     case.settle();
 }
 
-/// `clients` clients that already have the source's rows of `family`.
+/// `clients` clients that already have the source's rows of `family`. `open`
+/// adds IPv6 unicast, which is never held.
 fn case(
     family: (Afi, Safi),
     change: Change,
@@ -462,6 +467,7 @@ fn case(
     clients: u8,
     before: &PolicyChain,
     awaited: bool,
+    open: bool,
 ) -> Case {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(
@@ -490,6 +496,9 @@ fn case(
     let mut sendable = vec![family];
     if change == Change::RouteTargets {
         sendable.push(RTC);
+    }
+    if open {
+        sendable.push((Afi::Ipv6, Safi::Unicast));
     }
     let mut case = Case {
         manager,
@@ -533,29 +542,55 @@ fn case(
 
 /// What is wrong with the clients' tables after `change`, if anything. `hold`
 /// is the ledger limit of the hold it happens in; a limit of 0 overflows.
+/// If `no_record`, there is no space to record what the clients were sent.
 fn check(
     family: (Afi, Safi),
     change: Change,
     grouped: bool,
     hold: Option<usize>,
     awaited: Option<Awaited>,
+    no_record: bool,
 ) -> Result<(), String> {
-    let label = format!("{family:?} {change:?} grouped={grouped} hold={hold:?} {awaited:?}");
+    let label = format!(
+        "{family:?} {change:?} grouped={grouped} hold={hold:?} {awaited:?} no_record={no_record}"
+    );
     let handle = dataset("denied", &[]);
     let (open, denying) = (policy(&handle), policy(&dataset("blocked", &[ROWS[0].0])));
     let (before, after) = match change {
         Change::Policy { deny: false } => (&denying, &open),
-        Change::Policy { deny: true } => (&open, &denying),
+        Change::Policy { deny: true } | Change::PolicyTogether => (&open, &denying),
         _ => (&open, &open),
     };
-    let mut case = case(family, change, grouped, 2, before, awaited.is_some());
+    let mut case = case(
+        family,
+        change,
+        grouped,
+        2,
+        before,
+        awaited.is_some(),
+        no_record,
+    );
     if matches!(change, Change::ClientRole { .. }) {
         // Enter retention before the hold so the new session can change role.
         case.retain_source();
         case.settle();
     }
+    if no_record {
+        let records = &mut case.manager.pending_group_admitted;
+        records.set_test_peer_limit(0);
+    }
     if let Some(ledger) = hold {
         case.hold(ledger);
+    }
+    if no_record {
+        // The resync of the open family brings the clients up to date while
+        // unicast is held. With another family held they stay behind.
+        case.settle();
+        for Client { peer, .. } in &case.clients {
+            assert!(!case.manager.pending_group_admitted.contains_key(peer));
+            let behind = case.manager.dirty_peers.contains(peer);
+            assert!(!behind || family.1 != Safi::Unicast, "{label}");
+        }
     }
     let initial = case.tables();
     case.apply(change, &handle, after);
@@ -635,9 +670,32 @@ fn an_export_change_during_a_hold_reaches_every_client_at_the_release() {
                         Some(Awaited::BeforeRelease),
                         Some(Awaited::AfterRelease),
                     ] {
-                        wrong.extend(check(family, change, grouped, hold, awaited).err());
+                        wrong.extend(check(family, change, grouped, hold, awaited, false).err());
                     }
                 }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The space for the record of sent routes can run out. The clients must still
+/// get the change at the release.
+#[test]
+fn an_export_change_during_a_hold_reaches_clients_without_a_record() {
+    let mut wrong = Vec::new();
+    for change in [
+        Change::Dataset { bounded: true },
+        Change::Dataset { bounded: false },
+        Change::ClientRole { to: false },
+        Change::ClientRole { to: true },
+        Change::Policy { deny: true },
+        Change::Policy { deny: false },
+        Change::PolicyTogether,
+    ] {
+        for family in FAMILIES {
+            for ledger in [LEDGER, 0] {
+                wrong.extend(check(family, change, true, Some(ledger), None, true).err());
             }
         }
     }
@@ -659,7 +717,15 @@ fn a_vpn_release_evaluates_each_touched_key_once_for_a_group() {
             (true, true, 2),
         ] {
             let handle = dataset("denied", &[]);
-            let mut case = case(family, change, true, clients, &policy(&handle), false);
+            let mut case = case(
+                family,
+                change,
+                true,
+                clients,
+                &policy(&handle),
+                false,
+                false,
+            );
             case.hold(LEDGER);
             if refreshed {
                 case.refresh(&handle, true);

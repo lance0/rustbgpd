@@ -317,7 +317,9 @@ table, and hands updates to each session over a bounded channel.
   rows the tick can run, or an ORR client whose writer has room waits for a
   resync, including when a slower one-second deadline was
   already armed, and every 10 ms while such a backlog remains. That is how
-  the RIB notices returned credit, which arrives without a message. Other
+  the RIB notices returned credit, which arrives without a message. The end
+  of a restart release also brings the next tick to within 10 ms
+  ([Restart](#restart)). Other
   retry work waits one second; an End-of-RIB a full writer refused is
   offered again one second after the first outstanding refusal, on its own
   timer ([Restart](#restart)). A tick checks a 25 ms budget between units of work. That is a
@@ -545,11 +547,14 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       more of them join together, the fewer changes per second fill each
       client's turns with repairs: 24 clients took no End-of-RIB at 60,000
       changes/s, and 100 clients none at 30,000. A client that the changes
-      hold back now gets a catch-up turn, which sends up to eight pages
-      before the next change is read (see Initial table, below). This lets
-      clients end while the changes go on, but with many of them the last
-      can still wait long: in two of five runs with 100 clients at 30,000
-      changes/s, some had no End-of-RIB after 110 s. Every catch-up turn
+      hold back now gets a catch-up turn, which sends up to eight pages before
+      the next change is read, and End-of-RIB does not wait for changes that
+      come after the table (see Initial table, below). This lets clients end
+      while the changes go on. A client that falls 64 pages behind the others
+      leaves their scan and works out its pages alone. With 100 clients at
+      30,000 changes/s on a busy machine, runs without that took a few
+      seconds. In others the last client had its full table after 40 to 55 s,
+      or up to 77 clients had no End-of-RIB after 90 s. Every catch-up turn
       delays the other peers' updates by that much. The first build for
       another group takes its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
@@ -631,23 +636,32 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   A rule arriving during replay uses normal FlowSpec delivery. This
   exception does not apply to building the group or resynchronizing a
   lagging member.
-  End-of-RIB follows the last page, at a route-batch
+  End-of-RIB follows the pass over the table and the changes that were
+  queued when the pass ended. Changes behind those belong to later updates
+  (RFC 4724, section 2), so a client whose writer is slower than the input
+  gets End-of-RIB too. A family that something else held at that moment, such
+  as a selection hold, waits for the changes queued once that hold has ended.
+  The replay itself ends when no change is left, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
   Once it has spent eight writer turns on those changes, new changes
   use the scan's key repairs. The existing queue drains first, then the
   member resumes discovery and receives the current rows for repaired keys.
-  A page that sends the last repair can also send End-of-RIB, so changes that
-  arrive between any two turns do not hold the marker back.
-  Changes that never pause could still fill every page with repairs. A member
+  A page that sends the last repair can also end the replay, so changes that
+  arrive between any two turns do not hold it open.
+  A member's scan takes a page of its pass after at most four pages of
+  repairs, but changes that never pause could still fill every page after the
+  pass. A member
   is owed a catch-up turn when its scan holds more than half of the longest
   repair log, or when only repairs were left for four of its pages. At the next
   boundary between route batches, the first member in the queue that is owed
-  one sends up to eight pages in one turn, and End-of-RIB if nothing is
+  one sends up to eight pages in one turn, and ends if nothing is
   left. The turn starts no page after 25 ms. If the member had only repairs
-  left and still did not end, or its scan did not advance, it keeps its place
+  left and still did not end, it keeps its place
   and the next input slot. After 64 pages in such turns of one scan it takes the
-  one-turn resync (counted as `lag`). A turn that ends because the client's
-  writer is full does not count.
+  one-turn resync (counted as `lag`). A turn that the client's full writer
+  cuts short does not count. A turn that fills it with the last page it may
+  send does. A client whose writer fills earlier in every turn therefore keeps
+  its replay, one of 64, until the changes slow down.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change
@@ -710,11 +724,14 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   keys that have no row in the group table. If input adds rows ahead of the
   scan until a pass has read a quarter more than the table held at its
   start, the pass leaves the table there and reads the rest from the
-  Loc-RIB. A page none of whose keys a joiner holds goes to it as rows
-  resolved once for all of them (keys that carry an RFC 7947 control
-  community for the route server's ASN are still resolved per joiner). A
-  change to a row drops the resolved rows of the pages that hold its key,
-  not of the others. A
+  Loc-RIB. A page none of whose keys a joiner holds, or that has a changed
+  key it is owed, goes to it as rows resolved once for all of them. Rows of
+  a changed page that it has already are sent again unchanged. Keys that
+  carry an RFC 7947 control community for the route server's ASN are still
+  resolved per joiner. A change to a row drops the resolved rows of the
+  pages that hold its key, not of the others. Many small messages that
+  change prefixes all over the table can therefore still cost every turn a
+  page of work. A
   late joiner starts at the scan's position and completes when the scan
   comes back around to it. Each joiner works through the log at its own
   writer's pace; one that falls 64 pages behind the newest, or whose scan
@@ -1169,11 +1186,12 @@ against what it holds.
   retained advertised table has at least 10,000 routes. The tick enrolls the
   member. The reconcile rescans the table in pages against the keys the member
   was sent, then sweeps those keys in pages to withdraw what the table no
-  longer holds. A resync owes no End-of-RIB of its own; a marker
-  the member already owed is held until the reconcile completes. The
-  member's Adj-RIB-Out listing is refused, and it counts in
-  `bgp_rib_outbound_dirty_peers`, until then. A full writer parks the
-  reconcile at its cursor without a new dirty mark, and another dirty mark
+  longer holds. A resync owes no End-of-RIB of its own. If the member
+  already owed one, it follows the rescan, the sweep and the changes that
+  were queued by then, as for an initial table. The reconcile itself ends
+  when no change is left. Until then the member's Adj-RIB-Out listing is
+  refused, and it counts in `bgp_rib_outbound_dirty_peers`. A full writer
+  parks the reconcile at its cursor without a new dirty mark, and another dirty mark
   restarts the rescan, as a dirty mark the tick finds on it does; more than
   8 rewinds take one resync counted `lag`. Tests:
   [`grouped_resync.rs`](../../crates/rib/src/manager/tests/first_group_build/initial_member_replay/grouped_resync.rs).
@@ -1690,6 +1708,32 @@ of its keys, and each client's record is one bit per key. The list has room
 for the prefixes known at that time. A client that was sent routes before
 the release records the keys itself. So do an Add-Path client, and any
 client for a key outside the list.
+
+A client that connects while the release is running gets the rest of the
+release with the other clients. It still owes what went out before it
+came. The end of the release wakes the resync tick, and each tick starts
+one such client. With a table of 10,000 routes or more, the client then
+gets only the routes that it lacks, in the pages of an initial replay, and
+its End-of-RIB behind them. It takes one of the 64 replay slots. With all
+of them taken it waits until a replay ends, which wakes the tick, and no
+fallback is counted. A smaller
+table goes out in one turn. So does the table of a client that a paged
+resync refuses: for example one with an outbound prefix limit, with a role
+that withholds routes per client (OTC), with address families besides IPv4
+and IPv6 unicast on the session, or with both of these while the other one is
+still held or going out. For a large table that is counted in
+`bgp_rib_paced_fallback_total` with `job="initial_replay"`.
+
+The ticks follow each other every 10 ms while another waiting client has
+room in its writer and does not wait for a slot, so 100 clients take about
+one second more than the work itself. The same holds for the clients of a
+policy change that had to pause in a release. A client whose writer is full waits for a later tick, at the
+ordinary one-second interval, and does not hold back the others. If the
+family starts to wait again, the clients that are left get their routes
+after the next release. A route refresh that a client asked for during the
+release is answered from the same tick. So is one that waited for End-of-RIB
+in any family: sending the marker wakes the tick. Tests:
+[`tests/selection_deferral_two_families/late_joiners.rs`](../../crates/rib/src/manager/tests/selection_deferral_two_families/late_joiners.rs).
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent

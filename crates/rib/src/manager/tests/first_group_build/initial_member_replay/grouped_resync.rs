@@ -1000,8 +1000,8 @@ fn a_removed_limit_leaves_the_resync_in_pages() {
     crate::manager::tests::assert_paced_fallbacks(&lagged.manager.metrics, &[]);
 }
 
-// A marker the member already owes is held through the reconcile and sent
-// once, after the complete table.
+// A marker the member already owes is sent once, after the complete table of
+// the reconcile.
 #[test]
 fn an_owed_end_of_rib_follows_the_reconciled_table() {
     let mut lagged = Lagged::new(V4_ROWS, 2, 30);

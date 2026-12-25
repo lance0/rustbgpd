@@ -889,6 +889,11 @@ fn check_invariants(manager: &RibManager, step: usize) {
         }
     }
 
+    assert!(
+        super::unicast_prefix_peers::check_counts(manager),
+        "step {step}: a prefix that nobody holds is counted"
+    );
+
     // Loc-RIB equivalence: from-scratch full scan over every peer's
     // Adj-RIB-In (the pre-index reference collection) must select a best
     // identical to what the incremental/indexed path installed.
