@@ -330,6 +330,44 @@ async fn refused_then_retired(graceful: bool, case: AfterRefusal) {
     rib.abort();
 }
 
+/// A reload that changes only an honor setting reaches the live client of
+/// an accept-any range that is in our AS, as the next accept would: it is
+/// asked for its routes again under the new rules, both ways.
+#[tokio::test]
+async fn an_honor_reload_reaches_an_internal_wildcard_member() {
+    for graceful in [true, false] {
+        let (mut mgr, _, rib) = manager_with_rib();
+        let mut runtime = load_test_config(CONFIG);
+        let mut client = internal_wildcard_member(&mut mgr, runtime.clone(), true).await;
+        let (tx, rx) = mpsc::channel(2);
+        let (internal, internal_rx) = mpsc::channel(1);
+        mgr.rx = rx;
+        mgr.internal_rx = Some(internal_rx);
+        let actor = tokio::spawn(mgr.run());
+        let mut redrive = HonorRedrive::default();
+        let mut buf = BytesMut::new();
+        for enabled in [true, false] {
+            let mut desired = runtime.clone();
+            if graceful {
+                desired.global.honor_graceful_shutdown = enabled;
+            } else {
+                desired.global.honor_blackhole = enabled;
+            }
+            let completion = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+            assert!(matches!(completion, SighupCompletion::Complete));
+            let asked = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !matches!(
+                    read_bgp_message(&mut client, &mut buf).await,
+                    Message::RouteRefresh(_)
+                ) {}
+            });
+            asked.await.expect("asked for its routes again");
+        }
+        actor.abort();
+        rib.abort();
+    }
+}
+
 async fn honor_reload(graceful: bool, lose_reply: bool, redial: bool) {
     let (mut mgr, peer, rib) = fixture().await;
     let through = mgr.retained_dynamic[&key(MEMBER)].last_session.unwrap();
