@@ -2172,6 +2172,7 @@ mod selection_deferral_startup_gate_edges;
 mod selection_deferral_two_families;
 mod selection_release_drain;
 mod session_export_policy;
+mod skip_empty_tables;
 mod slice_timing;
 pub(super) mod source_departure;
 mod source_departure_alternates;
