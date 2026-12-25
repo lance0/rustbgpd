@@ -6,6 +6,7 @@ Every scenario-specific gate gets a plausible broken run that must fail."""
 import csv
 import gzip
 import hashlib
+import importlib.util
 import json
 import subprocess
 import tempfile
@@ -19,7 +20,7 @@ T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 FIELDS = [
     "timestamp", "elapsed_sec", "rss_mb", "intern_size", "established",
     "flaps_total", "msgs_sent_total", "max_prefix_exceeded_total",
-    "readyz_code", "readyz_ms", "registration_pending_oldest_sec",
+    "readyz_code", "readyz_ms", "registration_pending_oldest_sec", "allocated_mb",
 ]
 OPERATIONS = ("metrics", "neighbor", "evpn_received", "evpn_advertised", "doctor")
 PEERS = 12
@@ -118,9 +119,26 @@ def smoke_rows():
             "intern_size": 50, "established": PEERS, "flaps_total": flaps,
             "msgs_sent_total": 1000 + elapsed * 50, "max_prefix_exceeded_total": 0,
             "readyz_code": 200, "readyz_ms": 5.0,
-            "registration_pending_oldest_sec": 0,
+            "registration_pending_oldest_sec": 0, "allocated_mb": 90.0,
         })
     return rows
+
+
+def slope_rows(rss=lambda late: 100.0, allocated=lambda late: 90.0):
+    """Six hours of samples; each memory column is a function of the hours
+    since 4.5 h, where the late window starts. Only the memory gates are
+    meant to be read from such a run."""
+    rows = []
+    for elapsed in range(0, 21601, 30):
+        late = max(0.0, elapsed / 3600 - 4.5)
+        rows.append({**smoke_rows()[-1], "timestamp": ts(elapsed), "elapsed_sec": elapsed,
+                     "rss_mb": rss(late), "allocated_mb": allocated(late)})
+    return rows
+
+
+def rss_jump(late):
+    """A 60 MB step half an hour before the end."""
+    return 100.0 if late < 1 else 160.0
 
 
 def snapshots(values_by_snapshot):
@@ -204,12 +222,12 @@ CLEAN_DAEMON = daemon_record("daemon ready", 70) + daemon_record(
 
 
 def run_analyzer(rows=None, cycles=None, meta=None, management=None,
-                 snapshots_blob=CLEAN_SNAPSHOTS, daemon=CLEAN_DAEMON):
+                 snapshots_blob=CLEAN_SNAPSHOTS, daemon=CLEAN_DAEMON, fields=FIELDS):
     meta = smoke_meta() if meta is None else meta
     with tempfile.TemporaryDirectory() as tmp:
         run_dir = Path(tmp)
         with (run_dir / "samples.csv").open("w", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(smoke_rows() if rows is None else rows)
         (run_dir / "cycles.log").write_text(
@@ -241,7 +259,7 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         self.assertEqual(result.returncode, 0, payload)
         self.assertEqual(set(payload["gates"]), {
             "min_samples", "msgs_sent_monotone", "readyz", "rss_peak_mb",
-            "rss_late_slope_per_hour", "intern_late_slope_per_hour", "no_abort",
+            "allocated_late_slope_per_hour", "intern_late_slope_per_hour", "no_abort",
             "outbound_registration_wait", "reload_accounting", "session_floor", "flap_accounting", "flap_budget",
             "max_prefix_flat", "evpn_convergence", "evpn_terminal_receipt",
             "evpn_sessions_not_lost", "sent_counters_monotone",
@@ -290,6 +308,46 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         for row in rows[4:]:
             row["flaps_total"] += 1
         self.assert_only_failure("flap_budget", rows=rows)
+
+    def test_leak_in_allocated_memory_fails(self):
+        result, payload = run_analyzer(rows=slope_rows(allocated=lambda late: 90.0 + 20.0 * late))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        gate = payload["gates"]["allocated_late_slope_per_hour"]
+        self.assertFalse(gate["pass"])
+        self.assertAlmostEqual(gate["value"], 20.0)
+
+    def test_late_window_of_exactly_the_minimum_is_evaluated(self):
+        spec = importlib.util.spec_from_file_location("evpn_rr_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        # In hours, this window of 3600 s comes out a little too short.
+        rows = [{"elapsed_sec": t, "allocated_mb": 90 + 20 * t / 3600}
+                for t in range(240, 14641, 120)]
+        gate = analyzer.allocated_slope_gate(rows, 3600)
+        self.assertAlmostEqual(gate["value"], 20)
+        self.assertFalse(gate["pass"])
+
+    def test_late_rss_jump_with_flat_allocated_memory_passes_and_is_reported(self):
+        _, payload = run_analyzer(rows=slope_rows(rss=rss_jump))
+        self.assertEqual(payload["gates"]["allocated_late_slope_per_hour"]["value"], 0.0)
+        self.assertTrue(payload["gates"]["allocated_late_slope_per_hour"]["pass"])
+        self.assertTrue(payload["gates"]["rss_peak_mb"]["pass"])
+        self.assertNotIn("rss_late_slope_per_hour", payload["gates"])
+        self.assertGreater(payload["rss_late_slope_per_hour"], 10.0)
+
+    def test_run_recorded_without_allocated_memory_keeps_the_rss_slope_gate(self):
+        _, payload = run_analyzer(rows=slope_rows(rss=rss_jump), fields=FIELDS[:-1])
+        self.assertFalse(payload["gates"]["rss_late_slope_per_hour"]["pass"])
+        self.assertNotIn("allocated_late_slope_per_hour", payload["gates"])
+
+    def test_missing_allocated_sample_is_an_input_error(self):
+        for value in ("", "nan", "inf", "0.0", "-1"):
+            rows = smoke_rows()
+            rows[3]["allocated_mb"] = value
+            result, payload = run_analyzer(rows=rows)
+            self.assertEqual(result.returncode, 2, repr(value))
+            self.assertIn("row 5: invalid allocated_mb", result.stderr)
+            self.assertIsNone(payload)
 
     def test_rss_peak_uses_the_scenario_ceiling(self):
         rows = smoke_rows()

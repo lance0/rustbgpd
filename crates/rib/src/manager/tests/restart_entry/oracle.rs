@@ -162,6 +162,10 @@ fn ended(address: Ipv4Addr, id: u64, long_lived: bool, keep: bool) -> RibUpdate 
 
 impl Side {
     fn new(entry: Entry) -> Self {
+        Self::with(entry, |manager| manager)
+    }
+
+    fn with(entry: Entry, adjust: impl FnOnce(RibManager) -> RibManager) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
         super::super::distribution_window::untimed_window(&mut manager);
@@ -170,6 +174,7 @@ impl Side {
             manager.retention_page_rows = rows;
             manager.actor_turn_check = Some(count_page_turn);
         }
+        let manager = adjust(manager);
         let fib = manager.fib_candidate_changes_tx.subscribe();
         Self {
             tx,
