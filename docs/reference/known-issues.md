@@ -610,6 +610,17 @@ resolved.
   `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
   limit.
 
+- **With EVPN Type 5 routes from two PEs for one prefix, the kernel route could
+  point to the wrong PE (fixed after v0.90.0).** This affects a VTEP with
+  `[[evpn_ip_vrfs]]` when both PEs use their own RD, in v0.90.0, v0.89.1 and
+  older versions. LOCAL_PREF and the other best-path steps were ignored, and the
+  choice could change when unrelated routes were added. If one PE was down and
+  its route was long-lived stale, the kernel route could stay on that PE until
+  the long-lived stale time ended, although the other PE worked. On these
+  versions, let only one PE advertise the prefix, or accept only one of the
+  routes in the import policy. Newer versions use the
+  [best-path order](../how-to/evpn-vtep-setup.md#several-type-5-routes-for-one-prefix).
+
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
   device is taken off its bridge before the reload that deletes or moves the
