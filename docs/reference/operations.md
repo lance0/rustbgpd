@@ -2817,11 +2817,6 @@ than the limit while the pages run. Recovery fills the free slots,
 normally within about one second after the departure. A backlog or a slow
 reader can delay recovery. `slot_busy` means another departure owns the cursor.
 `selection_release` means selection deferral may hold a family.
-That step grows with the source's routes, the export policy statements and the
-number of update groups. While it runs, sessions stay up and `/readyz` stays
-200, but updates from other neighbors wait. A step over 200 ms logs `slow RIB
-actor turn` with `kind` `peer_lifecycle`; see
-[known issues](known-issues.md#open-issues).
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
@@ -2856,6 +2851,11 @@ after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
 cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
+For GR entry during a selection release, that one turn grows with the source's
+routes, the export policy statements and the number of update groups. While it
+runs, sessions stay up and `/readyz` stays 200, but updates from other
+neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
+`peer_lifecycle`; see [known issues](known-issues.md#open-issues).
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
