@@ -4043,12 +4043,28 @@ impl<'a> ExportTarget<'a> {
     /// an explain dry run takes the IR-level non-counting evaluation so
     /// a one-shot operator query cannot skew `rbgp policy stats` — the
     /// two are pinned to agree by the policy crate's parity tests.
-    fn evaluate_export_chain(
+    ///
+    /// `ctx` runs only if something reads it: a live target with no chain
+    /// permits the route as it is, and the context is several attribute
+    /// scans for every route and receiver.
+    fn evaluate_export_chain<'r>(
         &mut self,
         export_pol: Option<&PolicyChain>,
-        ctx: &RouteContext<'_>,
+        ctx: impl FnOnce() -> RouteContext<'r>,
     ) -> (rustbgpd_policy::PolicyResult, PolicyEvaluation) {
-        self.evaluate_export_chain_in(export_pol, ctx, None)
+        if export_pol.is_none() && self.trace().is_none() {
+            return (
+                rustbgpd_policy::PolicyResult::permit(),
+                PolicyEvaluation {
+                    action: PolicyAction::Permit,
+                    matched_policy: None,
+                    eval_error: None,
+                },
+            );
+        }
+        #[cfg(test)]
+        super::slice_timing::record_work("export_policy_context", 1);
+        self.evaluate_export_chain_in(export_pol, &ctx(), None)
     }
 
     fn evaluate_export_chain_in(

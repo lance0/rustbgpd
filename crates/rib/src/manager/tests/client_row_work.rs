@@ -3,6 +3,8 @@
 //! Each contract runs a fleet of reflection clients and counts one kind of
 //! repeated work, and pins what every client receives.
 
+use rustbgpd_policy::{Policy, PolicyAction};
+
 use crate::manager::slice_timing::group_work;
 
 use super::*;
@@ -88,15 +90,27 @@ fn receive_evpn(manager: &mut RibManager) {
 }
 
 fn receive_vpn(manager: &mut RibManager) {
+    receive_vpn_with(manager, 100);
+}
+
+fn receive_vpn_with(manager: &mut RibManager, local_pref: u32) {
     manager.handle_update(RibUpdate::VpnRoutesReceived {
         peer: peer_v4(source()),
         session_id: 0,
         announced: (0..ROUTES)
-            .map(|n| make_vpn_rib_route(source(), n, 100, 100))
+            .map(|n| make_vpn_rib_route(source(), n, 100, local_pref))
             .collect(),
         withdrawn: vec![],
     });
     while manager.process_next_route_chunk() {}
+}
+
+/// A chain that permits every route as it is.
+fn permit_all() -> PolicyChain {
+    PolicyChain::new(vec![Policy {
+        entries: vec![],
+        default_action: PolicyAction::Permit,
+    }])
 }
 
 /// How many EVPN and VPN routes each receiver was sent.
@@ -148,5 +162,43 @@ fn a_client_receives_routes_without_a_lookup_of_their_source() {
             vec![each; usize::from(CLIENTS)],
             "{case}"
         );
+    }
+}
+
+/// A client without an export policy is permitted every route, so nothing
+/// reads the route's policy context. The permitted counts are still kept.
+#[test]
+fn routes_without_an_export_policy_build_no_policy_context() {
+    let routes = usize::from(ROUTES);
+    let clients = usize::from(CLIENTS);
+    for (families, evaluated_once_per) in [(evpn_sendable(), clients), (vpn_sendable(), 1)] {
+        for (policy, contexts) in [(None, 0), (Some(permit_all()), routes * evaluated_once_per)] {
+            let (mut manager, mut receivers) = Fleet {
+                source_is_client: true,
+                policy,
+                ..Fleet::clients(families.clone())
+            }
+            .start();
+            let evpn = families == evpn_sendable();
+            let built = units("export_policy_context", || {
+                if evpn {
+                    receive_evpn(&mut manager);
+                } else {
+                    receive_vpn(&mut manager);
+                }
+            });
+            assert_eq!(built, contexts, "{families:?}");
+            let each = if evpn { (routes, 0) } else { (0, routes) };
+            assert_eq!(announced(&mut receivers), vec![each; clients]);
+            for n in 0..CLIENTS {
+                assert_eq!(
+                    manager.export_policy_counters[&client(n)]
+                        .snapshot()
+                        .export_policy_routes_permitted,
+                    u64::from(ROUTES),
+                    "{families:?}"
+                );
+            }
+        }
     }
 }
