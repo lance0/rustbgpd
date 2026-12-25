@@ -395,9 +395,8 @@ impl RibManager {
     /// Stage `FlowSpec` announces and withdrawals for a set of rules.
     ///
     /// Uses `loc_rib` as the current best-route source and diffs against the
-    /// provided outbound view. Passing an empty `AdjRibOut` view causes a full
-    /// re-advertisement of the current `FlowSpec` export set, which is useful
-    /// for initial table dump and ROUTE-REFRESH responses.
+    /// provided outbound view. Every permitted rule is announced again, also
+    /// one the view already holds, which ROUTE-REFRESH responses rely on.
     #[expect(
         clippy::too_many_arguments,
         reason = "FlowSpec staging keeps the family-local export ladder together"
