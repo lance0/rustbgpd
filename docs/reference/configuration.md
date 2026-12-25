@@ -7432,6 +7432,10 @@ it.
   receive side and FRR both keep it).
 - A via change re-originates in place (same route key, new Gateway
   Address) — one UPDATE, no withdraw/announce pulse.
+- When a prefix has several kernel routes, the Type 5 carries the via of
+  the route the kernel uses: the lowest metric and, among equal metrics,
+  the first one in `ip route show`. A multipath route counts as a route
+  with no via.
 
 ### ESI overlay-index origination (`overlay_index_mode = "esi"`)
 
