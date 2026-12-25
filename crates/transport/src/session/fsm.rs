@@ -1555,8 +1555,12 @@ impl PeerSession {
                     // The new session takes over from any GR-retained one.
                     // During local restart the RIB may hold restored routes even
                     // without a predecessor session or a remote restart bit.
-                    self.inherited_stale_replay = self.gr_retained_connection.get().is_some()
-                        || self.local_gr_restart_active();
+                    // A returning dynamic neighbor has no predecessor here:
+                    // its RIB identity says whether routes were kept.
+                    self.inherited_stale_replay =
+                        self.config.rib_peer.take_stale_routes(self.rib_peer())
+                            || self.gr_retained_connection.get().is_some()
+                            || self.local_gr_restart_active();
                     let session_id = self.session_identity.id;
                     if let Some(boundary) = self.gr_retained_connection.establish(session_id) {
                         let _ = self.send_to_rib(RibUpdate::CaptureRetainedRedial {
