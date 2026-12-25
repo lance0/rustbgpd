@@ -177,7 +177,8 @@ RankPoll ==
 \* after the already admitted frontier (zero further messages here).
 ReloadInput ==
     /\ \E n \in 0..1 : work' = IF sealed THEN work ELSE Write(job,work,n)
-    /\ UNCHANGED <<member, behind, sealed, slots, pcb>>
+    /\ behind' = IF work'.tries > work.tries THEN 0 ELSE behind
+    /\ UNCHANGED <<member, sealed, slots, pcb>>
 ReloadPoll ==
     /\ behind' = IF ~sealed /\ work.debt > 2 THEN behind+1 ELSE behind
     /\ work' = IF behind' = 64 /\ ~sealed THEN Whole(work,"lag") ELSE Poll(work)
