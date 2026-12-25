@@ -12,11 +12,13 @@ Lag == 2
 \* A replay that sent this many pages with only repairs left is owed a
 \* catch-up. One such turn sends up to CatchUp pages; the time limit can cut
 \* it to one. The last page of its unfinished turns takes the counted
-\* one-turn path. Rust: four pages, eight pages, 64 pages.
+\* one-turn path. Rust: four pages, eight pages, 64 pages. Its pass gets a
+\* page after InARow pages of repairs, however many wait. Rust: four.
 Repairs == 2
+InARow == 2
 CatchUp == 3
 Unfinished == 6
-Replay == [work |-> Fresh, pages |-> 0, unfinished |-> 0]
+Replay == [work |-> Fresh, pages |-> 0, unfinished |-> 0, row |-> 0]
 VARIABLES turn, member, behind, sealed, slots, pcb, clients
 allVars == <<vars, turn, member, behind, sealed, slots, pcb, clients>>
 Start ==
@@ -36,21 +38,25 @@ Write(j,s,n) ==
     ELSE IF s.debt+n > 4 THEN Overflow(j,s)
     ELSE [s EXCEPT !.debt = @+n]
 
-\* Repairs past half the log take every page, so discovery needs the
+\* Repairs past half the log take most pages, so discovery needs the
 \* catch-up as much as the last repairs do.
 Owed(c) == c.work.phase = "scan" /\ (c.work.debt > 2 \/ c.pages = Repairs)
+PassDue(c) == c.work.left > 0 /\ ~c.work.repairDue /\ c.row >= InARow
 Send(c) ==
     LET s == c.work
         repair == s.left = 0 /\ s.debt > 0 /\ c.pages < Repairs
-    IN [c EXCEPT !.work = Page(s), !.pages = IF repair THEN @+1 ELSE @]
+        next == IF PassDue(c) THEN [s EXCEPT !.left = @-1, !.repairDue = TRUE] ELSE Page(s)
+    IN [c EXCEPT !.work = next, !.pages = IF repair THEN @+1 ELSE @,
+                 !.row = IF next.debt = s.debt THEN @
+                         ELSE IF s.repairDue THEN 1 ELSE IF @ < InARow THEN @+1 ELSE @]
 RECURSIVE Pages(_, _)
 Pages(c,n) == IF n = 0 \/ c.work.left+c.work.debt = 0 THEN c ELSE Pages(Send(c),n-1)
-\* Unfinished: every key was offered before, or the scan has not moved.
+\* Unfinished: every key was offered before.
 CatchUpTurn(c,sent) ==
     LET next == Pages(c,sent)
         s == next.work
     IN IF s.left+s.debt = 0 THEN [next EXCEPT !.work = Finish(s)]
-       ELSE IF s.left < c.work.left THEN next
+       ELSE IF c.work.left > 0 THEN next
        ELSE IF c.unfinished+sent >= Unfinished THEN [next EXCEPT !.work = Whole(s,"lag")]
        ELSE [next EXCEPT !.unfinished = @+sent]
 \* One page. Inside a batch it cannot finish the replay.

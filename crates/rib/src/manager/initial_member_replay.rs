@@ -31,8 +31,7 @@ use super::update_groups::admitted_recovery::{
 use super::{PeerId, RibManager};
 use crate::fast_hash::FastSet;
 use crate::loc_rib::{
-    REGISTRATION_REPAIR_LIMIT, RegistrationScanStatus, ScanBoundary, ScanPlace,
-    registration_page_rows,
+    REGISTRATION_REPAIR_LIMIT, RegistrationScanStatus, ScanBoundary, registration_page_rows,
 };
 use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
@@ -86,6 +85,8 @@ const COHORT_LOG_PAGES: usize = 64;
 /// One page of the cohort's scan: discovered or changed keys.
 struct LogPage {
     keys: Vec<Prefix>,
+    // The repairs that the scan had taken with this page.
+    served: u64,
     // Set by the first rider to take the page.
     shared: Option<SharedPage>,
 }
@@ -96,7 +97,7 @@ struct SharedPage {
     // complete before any rider sends, so these outlive the rows.
     positions: Vec<u32>,
     prefixes: Arc<HashSet<Prefix>>,
-    // Resolved for the first rider that holds none of the page's keys, and
+    // Resolved for the first rider that takes the page as a whole, and
     // dropped when the group table is written at one of them.
     rows: Option<SharedRows>,
 }
@@ -112,10 +113,51 @@ struct SharedRows {
     positions: Arc<Vec<u32>>,
     actions: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     private: Vec<Prefix>,
-    // A selection hold kept a row of the page back.
-    held_back: bool,
+    // Page keys without a winner, each with its position in the universe: a
+    // member that holds one is owed its withdrawal.
+    gone: Vec<(Prefix, u32)>,
+    // Page keys whose row a selection hold keeps back, and the families that
+    // waited then.
+    held_back: Vec<(Prefix, u32)>,
+    waiting: [bool; 2],
+    // The group table's count of writes that these rows include.
+    written: u64,
     encode: Arc<crate::update::SharedGroupEncode>,
     probes: SharedUnicastProbeCache,
+}
+
+impl SharedRows {
+    /// The keys that only `peer` can resolve, and the withdrawals it is owed
+    /// for rows that it holds.
+    fn own_view(
+        &self,
+        peer: PeerId,
+        admitted: Option<AdmittedKeyView<'_>>,
+        per_client_best: bool,
+    ) -> (Vec<Prefix>, Vec<(Prefix, u32)>) {
+        let held = |position: u32, prefix| {
+            admitted
+                .as_ref()
+                .is_some_and(|admitted| admitted.admitted_at(position, prefix))
+        };
+        // Where the member sourced the winner, a per-client-best group
+        // serves it the runner-up, and any group owes it the withdrawal of
+        // a row it held. Only the member's own slot tells.
+        let sourced = self.routes.iter().zip(self.positions.iter());
+        let sourced = sourced.filter(|(route, position)| {
+            route.peer == peer && (per_client_best || held(**position, route.prefix))
+        });
+        let mut own = self.private.clone();
+        own.extend(sourced.map(|(route, _)| route.prefix));
+        // The member may hold the older row of a key that is kept back now.
+        // Its own visit of the key then hands over to a resync.
+        let held_back = self.held_back.iter();
+        let held_back = held_back.filter(|(prefix, position)| held(*position, *prefix));
+        own.extend(held_back.map(|(prefix, _)| *prefix));
+        let gone = self.gone.iter();
+        let gone = gone.filter(|(prefix, position)| held(*position, *prefix));
+        (own, gone.map(|(prefix, _)| (*prefix, 0)).collect())
+    }
 }
 
 /// A rider's place on its cohort's scan: the boundary at which the scan has
@@ -125,6 +167,8 @@ struct SharedRows {
 struct Lap {
     end: ScanBoundary,
     seq: u64,
+    // The repairs in the log up to the member's page.
+    served: u64,
     // The member's pass must read the Loc-RIB buckets too. A denied key has
     // no row in the group table, and the member's own denial history can name
     // keys the group no longer denies. Changes from here on are repairs.
@@ -176,6 +220,19 @@ enum ReconcileEntry {
 // resets on progress: steady changes could otherwise restart the job forever.
 pub(super) const MAX_REARMS: u16 = 8;
 
+/// How far a member's first table is. Changes that come after its pass are
+/// not part of it: they follow as updates (RFC 4724, section 2).
+#[derive(Default)]
+struct FirstTable {
+    // Set once the pass is finished. The changes queued then end at this page
+    // of the cohort's log and this count of repairs.
+    changes: Option<(u64, u64)>,
+    // The families whose End-of-RIB nothing else held then.
+    families: Vec<(Afi, Safi)>,
+    // The families whose End-of-RIB waits for this replay no longer.
+    complete: Vec<(Afi, Safi)>,
+}
+
 /// Pages of repairs a member sends one by one before it is owed a catch-up.
 /// They empty the longest repair log, so only changes that go on use them up.
 const REPAIR_PAGES_BEFORE_CATCH_UP: u8 = 4;
@@ -225,6 +282,7 @@ struct Replay {
     // scan's.
     repair_pages: u8,
     unfinished: usize,
+    first_table: FirstTable,
     // The reconcile consumed a forced resync, which holds until R1 has
     // resent every row. A fallback before then must force its resync.
     forced: bool,
@@ -269,6 +327,7 @@ impl Replay {
             _ => self.current = [false; 2],
         }
         if !self.rewind {
+            self.first_table = FirstTable::default();
             self.rearms += 1;
         }
         self.rewind
@@ -411,6 +470,13 @@ fn free_unused_slot(held: &mut Option<OutboundOperation>) {
 impl RibManager {
     pub(super) fn is_initial_member_replay(&self, peer: PeerId) -> bool {
         self.initial_member_replays.members.contains_key(&peer)
+    }
+
+    /// Whether a paged replay still owes `peer` part of its first table of
+    /// `family`.
+    pub(super) fn owes_first_table(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        let replay = self.initial_member_replays.members.get(&peer);
+        replay.is_some_and(|replay| !replay.first_table.complete.contains(&family))
     }
 
     /// Whether the close stopped `peer`'s resync. Its scan sends no repairs,
@@ -800,6 +866,7 @@ impl RibManager {
                 held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
+                first_table: FirstTable::default(),
                 forced: false,
                 refresh_done: None,
                 swept: None,
@@ -1075,17 +1142,16 @@ impl RibManager {
     }
 
     /// Send `peer` page after page, so that no input can add to its repairs
-    /// before End-of-RIB, or before the scan moves on. A turn is unfinished if
+    /// before its replay ends, or before the scan moves on. A turn is unfinished if
     /// it began with only repairs left, or if it left the scan where it was.
     /// The member then keeps its place and the next intake slot, and the
     /// number of its pages in these turns is limited. A full writer ends the
-    /// turn uncounted.
+    /// turn uncounted, unless it filled on the last page that the turn allows.
     fn catch_up_initial_member(&mut self, peer: PeerId) {
         #[cfg(test)]
         super::slice_timing::record_work("initial_replay_catch_ups", 1);
         let start = std::time::Instant::now();
-        let (offered, _, log) = self.replay_scan_view(peer);
-        let place = self.replay_scan_place(peer);
+        let (offered, ..) = self.replay_scan_view(peer);
         let last = offered && self.initial_member_replays.members[&peer].sweeps_done();
         let mut operation = None;
         let mut pages = 0;
@@ -1103,9 +1169,8 @@ impl RibManager {
             }
             self.initial_member_replays.ready.pop_back();
         }
-        // Sweeps take every second page. Others move the scan of a member that
-        // is behind on its cohort's log.
-        if !last && (offered || log != 0 || place != self.replay_scan_place(peer)) {
+        // Sweeps take every second page, and the pass at least every fifth.
+        if !last {
             return;
         }
         self.initial_member_replays.ready.pop_back();
@@ -1496,9 +1561,10 @@ impl RibManager {
     /// in this turn: R1 rescans the Loc-RIB against the member's captured
     /// proof, which is what it was sent, and R2 sweeps that proof for keys
     /// that are gone. The reconcile owes no End-of-RIB of its own; a marker
-    /// the member already owes stays held until it completes. `Err` leaves
-    /// the one-turn resync to run, with the cause
-    /// [`Self::grouped_resync_ran`] counts once it is built.
+    /// the member already owes follows R1, R2 and the changes queued by then
+    /// ([`Self::settle_first_table`]). `Err` leaves the one-turn resync to
+    /// run, with the cause [`Self::grouped_resync_ran`] counts once it is
+    /// built.
     ///
     /// A member whose replay is already live (parked on a full writer, or
     /// its rewind held behind a source departure) keeps it: the replay takes
@@ -1527,7 +1593,7 @@ impl RibManager {
     }
 
     /// Take over a dirty writer or redirect a resync or partial join. The
-    /// join's End-of-RIB stays held until the new reconcile finishes.
+    /// join's End-of-RIB follows the table that the new reconcile sends.
     pub(super) fn move_blocked_policy_member(&mut self, peer: PeerId, destination: usize) -> bool {
         let replay = self.initial_member_replays.members.get(&peer);
         let live = replay.is_some();
@@ -1637,6 +1703,7 @@ impl RibManager {
                 held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
+                first_table: FirstTable::default(),
                 forced,
                 refresh_done,
                 swept: None,
@@ -1853,19 +1920,23 @@ impl RibManager {
     }
 
     /// Complete once nothing is left to send. A page that drains the last
-    /// repair completes in its own turn when the writer has room for the
+    /// repair completes in its own turn when the writer has room for a
     /// marker behind it: input that lands before the next turn would
     /// otherwise queue a repair again, so steady churn slower than the
-    /// drain could hold back End-of-RIB indefinitely.
+    /// drain could keep the replay open indefinitely. End-of-RIB can go out
+    /// earlier ([`Self::settle_first_table`]).
     fn complete_initial_member_replay(&mut self, peer: PeerId) -> bool {
         let job = &self.initial_member_replays.members[&peer];
         if job.changes.has_pending()
             || !job.carry.is_empty()
             || job.rewind
             || !job.sweeps_done()
-            || self.replay_scan_status(peer) != RegistrationScanStatus::Ready
             || self.dirty_peers.contains(&peer)
         {
+            return false;
+        }
+        if self.replay_scan_status(peer) != RegistrationScanStatus::Ready {
+            self.settle_first_table(peer);
             return false;
         }
         debug_assert!(!job.changes.unsent(), "a coalesced key outlived its repair");
@@ -2462,6 +2533,7 @@ impl RibManager {
                 self.loc_rib.cohort_replay_lap_end(scan)
             }),
             seq: cohort.base + cohort.log.len() as u64,
+            served: 0,
             denials,
         }
     }
@@ -2590,11 +2662,42 @@ impl RibManager {
         }
     }
 
-    /// Where the scan stands that `peer` reads.
-    fn replay_scan_place(&self, peer: PeerId) -> Option<ScanPlace> {
-        match self.ride(peer) {
-            Some((_, scan, _)) => scan.map(|scan| self.loc_rib.cohort_replay_place(scan)),
-            None => self.loc_rib.member_replay_place(peer),
+    /// Send End-of-RIB once `peer` has every key of its pass and every change
+    /// that was queued when the pass ended. Otherwise a member whose writer is
+    /// slower than the input would never get one. A family that something
+    /// else held at that moment can gain routes from the end of that hold, so
+    /// it waits for the changes queued by then.
+    fn settle_first_table(&mut self, peer: PeerId) {
+        if !self.replay_scan_view(peer).0 {
+            return;
+        }
+        let (page, newest, (taken, queued)) =
+            if let Some((index, Some(scan), lap)) = self.ride(peer) {
+                let cohort = &self.initial_member_replays.cohorts[index];
+                let newest = cohort.base + cohort.log.len() as u64;
+                let (_, queued) = self.loc_rib.cohort_replay_progress(scan);
+                (lap.seq, newest, (lap.served, queued))
+            } else if let Some(progress) = self.loc_rib.member_replay_progress(peer) {
+                (0, 0, progress)
+            } else {
+                return;
+            };
+        let table = self.initial_member_replays.members.get_mut(&peer);
+        let table = &mut table.expect("live replay").first_table;
+        if let Some((end, served)) = table.changes {
+            if page >= end && taken >= served {
+                table.changes = None;
+                table.complete.append(&mut table.families);
+                self.settle_free_eor(peer);
+            }
+            return;
+        }
+        let families = self.eor_waiting_for_first_table(peer);
+        if !families.is_empty() {
+            let replay = self.initial_member_replays.members.get_mut(&peer);
+            let table = &mut replay.expect("live replay").first_table;
+            table.changes = Some((newest, queued));
+            table.families = families;
         }
     }
 
@@ -2619,6 +2722,12 @@ impl RibManager {
                 0,
             )
         }
+    }
+
+    /// Whether the scan that `peer` reads has offered it every key.
+    #[cfg(test)]
+    pub(super) fn replay_table_read(&self, peer: PeerId) -> bool {
+        self.is_initial_member_replay(peer) && self.replay_scan_view(peer).0
     }
 
     /// Queue a repair at `prefix` on the scan `peer` reads. `false` once
@@ -2725,23 +2834,31 @@ impl RibManager {
                 .log
                 .push_back(LogPage {
                     keys: page.keys,
+                    served: self.loc_rib.cohort_replay_progress(scan).0,
                     shared: None,
                 });
         }
+        let cohort = &self.initial_member_replays.cohorts[index];
+        let served = cohort.log[usize::try_from(lap.seq - cohort.base).expect("log index")].served;
         let replay = self
             .initial_member_replays
             .members
             .get_mut(&peer)
             .expect("live replay");
-        replay.lap.as_mut().expect("rider").seq += 1;
+        let place = replay.lap.as_mut().expect("rider");
+        place.seq += 1;
+        place.served = served;
         Some((index, scan, lap.seq))
     }
 
-    /// Rider `peer`'s next page of its cohort's log. A page whose keys the
-    /// member holds none of goes out as the rows the cohort resolved once,
-    /// and `None` is returned: the page is sent, or the replay recovered.
-    /// Otherwise the keys the member must resolve one by one are returned:
-    /// all of them when it holds some, none when it holds every one.
+    /// Rider `peer`'s next page of its cohort's log. A page with a changed key
+    /// that the member is owed, or with no key that it holds, goes out as the
+    /// rows the cohort resolved once, and `None` is returned: the page is
+    /// sent, or the replay recovered. Rows of a changed page that the member
+    /// has already are repeated: to leave them out, each member would have to
+    /// resolve and encode the page on its own. Otherwise the keys the member
+    /// must resolve one by one are returned: all of them when it holds some,
+    /// none when it holds every one.
     fn take_cohort_page(
         &mut self,
         peer: PeerId,
@@ -2754,13 +2871,6 @@ impl RibManager {
         let replays = &mut self.initial_member_replays;
         let cohort = &mut replays.cohorts[index];
         let at = usize::try_from(seq - cohort.base).expect("log index");
-        // A key with a change the member has not settled reconciles against
-        // its own admission.
-        if replays.members[&peer].changes.touches(&cohort.log[at].keys) {
-            let keys = cohort.log[at].keys.clone();
-            self.trim_cohort_log(index);
-            return Some(keys);
-        }
         let page = &mut cohort.log[at];
         if page.shared.is_none() {
             page.shared = Some(SharedPage {
@@ -2771,18 +2881,30 @@ impl RibManager {
                 rows: None,
             });
         }
-        let page = &self.initial_member_replays.cohorts[index].log[at];
+        let replays = &self.initial_member_replays;
+        let page = &replays.cohorts[index].log[at];
         let shared = page.shared.as_ref().expect("resolved above");
-        let held = self.pending_group_admitted.get(&peer).map(|admitted| {
-            admitted.admitted_unicast(
-                shared
-                    .positions
-                    .iter()
-                    .copied()
-                    .zip(page.keys.iter().copied()),
-            )
-        });
-        if held == Some(page.keys.len()) {
+        let Some(admitted) = self.pending_group_admitted.get(&peer) else {
+            // The next step restarts a member without its proof.
+            let keys = page.keys.clone();
+            self.trim_cohort_log(index);
+            return Some(keys);
+        };
+        let changes = &replays.members[&peer].changes;
+        let held = |(position, prefix): (&u32, &Prefix)| admitted.admitted_at(*position, *prefix);
+        let mut owed = false;
+        let mut absent = false;
+        for prefix in &page.keys {
+            owed |= changes.coalesced(prefix);
+            absent |= changes.owns_absent(prefix);
+        }
+        let held = shared
+            .positions
+            .iter()
+            .zip(&page.keys)
+            .filter(|key| held(*key))
+            .count();
+        if held == page.keys.len() && !owed {
             // A second pass over keys the member already holds, with no
             // change of its own to settle: nothing to send.
             #[cfg(test)]
@@ -2790,9 +2912,9 @@ impl RibManager {
             self.trim_cohort_log(index);
             return Some(Vec::new());
         }
-        if held != Some(0) {
-            // The member holds some of these keys, from a repair or an
-            // earlier pass: each key reconciles against its admission.
+        if absent || (held != 0 && !owed) {
+            // The member needs no row at some of these keys, after an ordered
+            // change or an earlier page: each key reconciles on its own.
             let keys = page.keys.clone();
             self.trim_cohort_log(index);
             return Some(keys);
@@ -2802,8 +2924,8 @@ impl RibManager {
     }
 
     /// Send rider `peer` the rows its cohort resolved for the log page at
-    /// `at` (sequence `seq`) of cohort `index`, none of whose keys it holds,
-    /// and leave it the keys only it can resolve.
+    /// `at` (sequence `seq`) of cohort `index`, and leave it the keys only it
+    /// can resolve. A row or a withdrawal replaces the row the member holds.
     fn send_shared_page(
         &mut self,
         peer: PeerId,
@@ -2811,15 +2933,29 @@ impl RibManager {
         (index, at, seq): (usize, usize, u64),
         operation: &mut OutboundOperation,
     ) {
-        self.settle_cohort_writes(gid);
-        if self.initial_member_replays.cohorts[index].log[at]
-            .shared
-            .as_ref()
-            .is_some_and(|shared| shared.rows.is_none())
-        {
-            let rows = self.resolve_cohort_rows(gid, index, at);
-            let page = &mut self.initial_member_replays.cohorts[index].log[at];
-            page.shared.as_mut().expect("resolved page").rows = Some(rows);
+        // Rows stay as resolved until the group table is written at one of
+        // the page's keys, or a selection hold begins or ends.
+        let waiting = self.held_unicast();
+        let writes = self
+            .group_ribs
+            .get_mut(&gid)
+            .expect("replayed group")
+            .cohort_writes
+            .get_or_insert_default();
+        let count = writes.count();
+        let page = &mut self.initial_member_replays.cohorts[index].log[at];
+        let shared = page.shared.as_mut().expect("resolved page");
+        match &mut shared.rows {
+            Some(rows)
+                if rows.waiting == waiting && !writes.touched(rows.written, &shared.prefixes) =>
+            {
+                rows.written = count;
+            }
+            _ => {
+                let rows = self.resolve_cohort_rows(gid, index, at, count);
+                let page = &mut self.initial_member_replays.cohorts[index].log[at];
+                page.shared.as_mut().expect("resolved page").rows = Some(rows);
+            }
         }
         let cohort = &mut self.initial_member_replays.cohorts[index];
         let universe = cohort.handle;
@@ -2832,23 +2968,12 @@ impl RibManager {
         let actions = Arc::clone(&rows.actions);
         let encode = Arc::clone(&rows.encode);
         let mut probes = std::mem::take(&mut rows.probes);
-        let mut carry = rows.private.clone();
-        if rows.held_back {
-            self.initial_member_replays
-                .members
-                .get_mut(&peer)
-                .expect("live replay")
-                .held_back = true;
-        }
-        // Where the member sourced the winner, a per-client-best group
-        // serves it the runner-up, which only the member's own slot names.
-        if self.group_ribs[&gid].per_client_best {
-            carry.extend(
-                routes
-                    .iter()
-                    .filter(|route| route.peer == peer)
-                    .map(|route| route.prefix),
-            );
+        let admitted = self.pending_group_admitted.get(&peer);
+        let per_client_best = self.group_ribs[&gid].per_client_best;
+        let (carry, withdraw) = rows.own_view(peer, admitted, per_client_best);
+        if !rows.held_back.is_empty() {
+            let replay = self.initial_member_replays.members.get_mut(&peer);
+            replay.expect("live replay").held_back = true;
         }
         #[cfg(test)]
         {
@@ -2857,7 +2982,7 @@ impl RibManager {
         }
         // A page whose every row the member sourced would be an envelope
         // that carries nothing once transport drops them.
-        if routes.iter().any(|route| route.peer != peer) {
+        if !withdraw.is_empty() || routes.iter().any(|route| route.peer != peer) {
             let batch = OutboundCommitBatch {
                 slot: operation.slot(),
                 force_unicast_replay: true,
@@ -2865,17 +2990,17 @@ impl RibManager {
                 // Transport drops the rows this member sourced.
                 announce_source_exclusion: Some(peer),
                 shared_group_encode: Some(Arc::clone(&encode)),
-                // The member holds none of the page's keys.
-                fresh_unicast: Some(FreshUnicast {
+                fresh_unicast: withdraw.is_empty().then_some(FreshUnicast {
                     universe,
                     positions,
                 }),
+                withdraw,
                 ..OutboundCommitBatch::with_unicast(routes, actions)
             };
             let precommit = SharedUnicastPrecommit {
                 group_id: gid,
                 probe_cache: &mut probes,
-                // The member holds none of these keys.
+                // The commit reads what the member holds from its proof.
                 lazy_group_prior: Some(LazyCleanGroupPrior { peer, deltas: &[] }),
                 paced_job: PacedJob::InitialReplay,
             };
@@ -2904,45 +3029,20 @@ impl RibManager {
             .members
             .get_mut(&peer)
             .expect("live replay");
+        // The keys left to the member keep their changes until its next page.
+        let left: FastSet<_> = carry.iter().collect();
+        replay
+            .changes
+            .settle_coalesced(prefixes.iter().filter(|prefix| !left.contains(prefix)));
         replay.carry = carry.into();
         if self.outbound_channel_full(peer) || !self.complete_initial_member_replay(peer) {
             self.initial_member_replays.ready.push_back(peer);
         }
     }
 
-    /// Drop the resolved rows of every log page that holds a key written
-    /// to group `gid`'s table since the last look, and keep listening. Only
-    /// those pages are resolved again; a burst of more keys than the
-    /// table's write list holds drops the rows of every page.
-    fn settle_cohort_writes(&mut self, gid: usize) {
-        let Some(group) = self.group_ribs.get_mut(&gid) else {
-            return;
-        };
-        let writes = group.cohort_writes.get_or_insert_default();
-        if writes.keys.is_empty() {
-            return;
-        }
-        let every = std::mem::take(&mut writes.overflow);
-        let keys = std::mem::take(&mut writes.keys);
-        let cohorts = &mut self.initial_member_replays.cohorts;
-        for cohort in cohorts.iter_mut().filter(|cohort| cohort.key.0 == gid) {
-            for shared in cohort
-                .log
-                .iter_mut()
-                .filter_map(|page| page.shared.as_mut())
-            {
-                if shared.rows.is_some()
-                    && (every || keys.iter().any(|key| shared.prefixes.contains(key)))
-                {
-                    shared.rows = None;
-                }
-            }
-        }
-    }
-
     /// Resolve the rows every rider shares at log page `at` of cohort
     /// `index`: one winner per key, whatever the riders.
-    fn resolve_cohort_rows(&self, gid: usize, index: usize, at: usize) -> SharedRows {
+    fn resolve_cohort_rows(&self, gid: usize, index: usize, at: usize, written: u64) -> SharedRows {
         use super::distribution::rs_control::rs_control_route_tagged;
 
         let cohort = &self.initial_member_replays.cohorts[index];
@@ -2955,14 +3055,16 @@ impl RibManager {
         let mut positions = Vec::with_capacity(keys.len());
         let mut actions = Vec::with_capacity(keys.len());
         let mut private = Vec::new();
-        let held = self.held_unicast();
-        let mut held_back = false;
+        let mut gone = Vec::new();
+        let mut held_back = Vec::new();
+        let waiting = self.held_unicast();
         for (prefix, position) in keys.iter().zip(resolved) {
             let Some(entry) = group.replay_winner(prefix) else {
+                gone.push((*prefix, *position));
                 continue;
             };
-            if entry.held_back(held) {
-                held_back = true;
+            if entry.held_back(waiting) {
+                held_back.push((*prefix, *position));
                 continue;
             }
             // RFC 7947 decides on the source's control communities and
@@ -2993,7 +3095,10 @@ impl RibManager {
             positions: positions.into(),
             actions: actions.into(),
             private,
+            gone,
             held_back,
+            waiting,
+            written,
             encode: Arc::default(),
             probes: SharedUnicastProbeCache::default(),
         }

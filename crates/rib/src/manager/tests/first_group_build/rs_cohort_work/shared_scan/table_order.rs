@@ -367,6 +367,14 @@ fn moving_table(anchored: bool, budget: std::time::Duration) -> u16 {
             if rider.markers == 0 {
                 continue;
             }
+            // Changes of this round can follow the marker.
+            rider.markers = 0;
+            for _ in 0..8 {
+                turn(&mut manager);
+                rider.read();
+            }
+            assert_eq!(rider.markers, 0, "a second End-of-RIB");
+            assert!(!manager.is_initial_member_replay(receiver(1)));
             let expected: HashMap<_, _> = (low + page..low + page + rows)
                 .map(|i| prefixes(i)[0])
                 .chain(anchor)
