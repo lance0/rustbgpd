@@ -1368,6 +1368,8 @@ impl RibManager {
     // Keep the existing queue as the authority on pending registrations, even
     // while this job is building. GR and collision handling consult that queue.
     pub(super) fn advance_first_group_build(&mut self) {
+        #[cfg(feature = "bench-internals")]
+        super::bench_support::begin_group_build_step();
         self.advance_first_group_build_inner(true);
     }
 
@@ -1556,12 +1558,14 @@ impl RibManager {
                 return;
             }
             if !page.keys.is_empty() {
-                let prefixes = page.keys.into_iter().collect();
+                let prefixes: HashSet<rustbgpd_wire::Prefix> = page.keys.into_iter().collect();
                 if let Some(comparison) = &mut job.comparison {
                     self.forget_reload_rows(comparison, &job.table, &prefixes);
                 }
                 let memo = page_memo(&mut job.memo);
                 job.table = if job.reload.is_some() {
+                    #[cfg(feature = "bench-internals")]
+                    super::bench_support::record_group_build_rows(prefixes.len());
                     #[cfg(any(test, feature = "bench-internals"))]
                     RELOAD_BUILD_PAGES.with(|pages| pages.set(pages.get() + 1));
                     self.stage_private_group_page(job.gid, job.table, &prefixes, true, memo)

@@ -12,7 +12,8 @@ pub use bench_support::{
     EvpnGroupBenchReceipt, EvpnPeerBenchReceipt, GroupCaptureBenchEvent,
     PolicyTransitionBenchReceipt, RecoveryScanReceipt, RecoveryScanSpec,
     UnicastPrefixPeersMemoryReceipt, bench_evpn_dataplane_generation_query,
-    bench_evpn_dataplane_generation_snapshot, bench_recovery_capture_scan,
+    bench_evpn_dataplane_generation_snapshot, bench_group_build_max_step_rows,
+    bench_group_build_observe_task, bench_recovery_capture_scan,
 };
 mod conditional_advertisement;
 #[cfg(feature = "bench-internals")]
@@ -6456,6 +6457,8 @@ impl RibManager {
     /// (primary, general and summary queries) dispatches through here, except
     /// summaries answered from a synchronous replacement's frozen projection.
     fn handle_update(&mut self, update: RibUpdate) {
+        #[cfg(feature = "bench-internals")]
+        bench_support::begin_group_build_step();
         if self.release_fences_read(&update) {
             if let RibUpdate::ConfirmImportRollbackTeardown {
                 peer,

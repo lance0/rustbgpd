@@ -1205,3 +1205,482 @@ async fn native_reload_batch_acknowledgements_preserve_nonexclusive_serials() {
         );
     }
 }
+
+/// Register the harness peers in a real RIB as two update groups that share
+/// the harness's export policy pair: group A is IPv4-only, group B also
+/// negotiates IPv6.
+async fn register_split_inventory(
+    harness: &mut GenerationHarness,
+    group_a: usize,
+) -> (
+    mpsc::Sender<RibUpdate>,
+    Vec<mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>>,
+) {
+    harness.rib.abort();
+    let (tx, rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = tx.clone();
+    let rib = rustbgpd_rib::RibManager::new(
+        rx,
+        mpsc::channel(1).1,
+        None,
+        None,
+        harness.mgr.metrics.clone(),
+    )
+    .with_conditional_advertisements(harness.mgr.conditional_advertisements.clone());
+    harness.rib = tokio::spawn(rib.run());
+    let mut keys: Vec<PeerKey> = harness.mgr.peers.keys().cloned().collect();
+    keys.sort_by_key(|key| key.address);
+    let mut receivers = Vec::new();
+    for (index, key) in keys.iter().enumerate() {
+        let managed = &harness.mgr.peers[key];
+        let peer = harness.mgr.rib_peer_of(key);
+        let session_id = managed.session_id();
+        tx.send(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder: Arc::new(crate::test_support::AnyExport),
+        })
+        .await
+        .unwrap();
+        let (mut registration, receiver) =
+            generation_peer_up(peer, session_id, managed.export_policy.clone());
+        if index >= group_a
+            && let RibUpdate::PeerUp {
+                sendable_families, ..
+            } = &mut registration
+        {
+            sendable_families.push((rustbgpd_wire::Afi::Ipv6, rustbgpd_wire::Safi::Unicast));
+        }
+        managed
+            .handle()
+            .rib_registration_state()
+            .send_test_lifecycle(&tx, registration)
+            .await
+            .unwrap();
+        receivers.push(receiver);
+    }
+    (tx, receivers)
+}
+
+fn fold_route_updates(
+    receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>],
+    seen: &mut [usize],
+    tables: &mut [BTreeMap<rustbgpd_wire::Prefix, Vec<u32>>],
+) -> usize {
+    let mut moved = 0;
+    for ((rx, count), table) in receivers
+        .iter_mut()
+        .zip(seen.iter_mut())
+        .zip(tables.iter_mut())
+    {
+        while let Ok(update) = rx.try_recv() {
+            moved += 1;
+            *count += 1;
+            for (prefix, path_id) in update.unicast_withdrawals() {
+                assert_eq!(*path_id, 0);
+                table.remove(prefix);
+            }
+            for row in update.announce.iter() {
+                table.insert(row.prefix, row.communities().to_vec());
+            }
+        }
+    }
+    moved
+}
+
+async fn drain_initial_counts(
+    receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>],
+    rows: usize,
+) {
+    let mut counts = vec![0usize; receivers.len()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        for (rx, count) in receivers.iter_mut().zip(counts.iter_mut()) {
+            while let Ok(update) = rx.try_recv() {
+                *count += update.announce.len();
+                *count = (*count).saturating_sub(update.unicast_withdrawals().count());
+            }
+        }
+        if counts.iter().all(|&count| count == rows) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial inventory did not settle: {counts:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn drain_initial_inventory(
+    receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>],
+    rows: usize,
+) -> Vec<BTreeMap<rustbgpd_wire::Prefix, Vec<u32>>> {
+    let mut tables = vec![BTreeMap::new(); receivers.len()];
+    let mut sends = vec![0usize; receivers.len()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    loop {
+        fold_route_updates(receivers, &mut sends, &mut tables);
+        if tables.iter().all(|table| table.len() == rows) {
+            return tables;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "initial inventory did not settle: {:?}",
+            tables.iter().map(BTreeMap::len).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn drain_final_inventory(
+    receivers: &mut [mpsc::Receiver<rustbgpd_rib::OutboundRouteUpdate>],
+    tables: &mut [BTreeMap<rustbgpd_wire::Prefix, Vec<u32>>],
+    rows: usize,
+    expected_tag: u32,
+) {
+    let mut sends = vec![0usize; receivers.len()];
+    let deadline = std::time::Instant::now() + Duration::from_secs(120);
+    let mut quiet = 0usize;
+    loop {
+        let moved = fold_route_updates(receivers, &mut sends, tables);
+        let settled = tables.iter().all(|table| {
+            table.len() == rows && table.values().all(|tags| tags.contains(&expected_tag))
+        });
+        quiet = if settled && moved == 0 { quiet + 1 } else { 0 };
+        if quiet >= 2 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "final inventory did not settle: {:?}",
+            tables.iter().map(BTreeMap::len).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "test totals are small non-negative integer counters"
+)]
+fn ineligible_reload_fallbacks(metrics: &rustbgpd_telemetry::BgpMetrics) -> u64 {
+    let mut total = 0;
+    for family in metrics.registry().gather() {
+        if family.name() != "bgp_rib_paced_fallback_total" {
+            continue;
+        }
+        for metric in family.get_metric() {
+            let label = |name: &str| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.name() == name)
+                    .map(|label| label.value().to_owned())
+            };
+            if label("job").as_deref() == Some("reload_build")
+                && label("cause").as_deref() == Some("ineligible_shape")
+            {
+                total += metric.get_counter().get_value() as u64;
+            }
+        }
+    }
+    total
+}
+
+async fn installed_chains(
+    tx: &mpsc::Sender<RibUpdate>,
+    harness: &GenerationHarness,
+) -> Vec<(IpAddr, Option<Arc<rustbgpd_policy::ir::CompiledChain>>)> {
+    let mut rows = Vec::new();
+    for key in harness.mgr.peers.keys() {
+        let peer = harness.mgr.rib_peer_of(key);
+        rows.push((key.address, rib_installed_export_chain(tx, peer).await));
+    }
+    rows.sort_by_key(|(addr, _)| *addr);
+    rows
+}
+
+#[tokio::test]
+async fn split_policy_batch_work_count_is_one_page_for_both_group_sizes() {
+    let mut peaks = Vec::new();
+    for group_size in [8usize, 32usize] {
+        let size = (group_size * 2).to_string();
+        let fixture = generated_scenario_fixture(&size, &size, &[]);
+        let mut harness = GenerationHarness::new(&fixture.load());
+        let (rib_tx, mut receivers) = register_split_inventory(&mut harness, group_size).await;
+        let _source = seed_inventory(&rib_tx, 32_768).await;
+        drain_initial_counts(&mut receivers, 32_768).await;
+        let _ = rustbgpd_rib::bench_group_build_max_step_rows();
+        rustbgpd_rib::bench_group_build_observe_task(Some(harness.rib.id()));
+        std::fs::copy(
+            fixture.dir.path().join("gen-b.rpol"),
+            fixture.dir.path().join("member.rpol"),
+        )
+        .unwrap();
+        let outcome = harness.apply(&fixture.load()).await;
+        assert!(
+            matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+            "group_size={group_size}: {outcome:?}"
+        );
+        let peak = rustbgpd_rib::bench_group_build_max_step_rows();
+        rustbgpd_rib::bench_group_build_observe_task(None);
+        peaks.push(peak);
+        harness.rib.abort();
+        harness.shutdown().await;
+    }
+    assert_eq!(
+        peaks[0], peaks[1],
+        "the largest RIB step must not depend on client count"
+    );
+    assert!(
+        peaks[0] <= 1_024,
+        "a RIB step evaluated {} rows, more than one page",
+        peaks[0]
+    );
+    assert!(peaks[0] > 0, "the work counter saw no staged rows");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the stale-label test keeps the overwritten labels, the mixed batch and final routes together"
+)]
+async fn stale_update_group_label_loses_only_paging() {
+    let fixture = generated_scenario_fixture("4", "4", &[]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let (tx, mut receivers) = register_split_inventory(&mut harness, 2).await;
+    let _source = seed_inventory(&tx, 16).await;
+    let mut tables = drain_initial_inventory(&mut receivers, 16).await;
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let new_chain = fixture
+        .load()
+        .resolved_neighbors()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap()
+        .export_policy
+        .as_ref()
+        .map(PolicyChain::compiled_shared);
+    let downstream = tx.clone();
+    let batch_sizes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let relay = tokio::spawn({
+        let batch_sizes = Arc::clone(&batch_sizes);
+        async move {
+            while let Some(update) = relay_rx.recv().await {
+                match update {
+                    RibUpdate::QueryNeighborRibSnapshots {
+                        peers,
+                        comparison,
+                        include_retained,
+                        reply,
+                    } => {
+                        let (proxy, response) = oneshot::channel();
+                        downstream
+                            .send(RibUpdate::QueryNeighborRibSnapshots {
+                                peers,
+                                comparison,
+                                include_retained,
+                                reply: proxy,
+                            })
+                            .await
+                            .unwrap();
+                        let mut snapshot = response.await.unwrap();
+                        for row in &mut snapshot.snapshots {
+                            row.outbound.update_group = "group:stale".to_string();
+                        }
+                        let _ = reply.send(snapshot);
+                    }
+                    RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                        replacements,
+                        reply,
+                    } => {
+                        batch_sizes.lock().unwrap().push(replacements.len());
+                        downstream
+                            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                                replacements,
+                                reply,
+                            })
+                            .await
+                            .unwrap();
+                    }
+                    other => {
+                        if downstream.send(other).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    let pages_before = rustbgpd_rib::authoritative_reload_build_pages();
+    let outcome = harness.apply(&fixture.load()).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_eq!(
+        *batch_sizes.lock().unwrap(),
+        [4],
+        "stale label kept one mixed batch"
+    );
+    assert_eq!(
+        rustbgpd_rib::authoritative_reload_build_pages(),
+        pages_before,
+        "the mixed batch lost paging"
+    );
+    let chains = installed_chains(&tx, &harness).await;
+    assert!(
+        chains.iter().all(|(_, chain)| chain == &new_chain),
+        "every client must finish on the new policy"
+    );
+    drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_07D0).await;
+    assert!(
+        tables
+            .iter()
+            .all(|table| table.values().all(|tags| tags.contains(&0xFF78_07D0))),
+        "every client must finish with the new policy's routes"
+    );
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the refusal test keeps both group stages and the final policy and route checks together"
+)]
+async fn refused_second_group_restores_first_group_policy_and_routes_once() {
+    let fixture = generated_scenario_fixture("4", "4", &[]);
+    let mut harness = GenerationHarness::new(&fixture.load());
+    let (tx, mut receivers) = register_split_inventory(&mut harness, 2).await;
+    let _source = seed_inventory(&tx, 16).await;
+    let mut tables = drain_initial_inventory(&mut receivers, 16).await;
+    let old_chains = installed_chains(&tx, &harness).await;
+    let old_policies: BTreeMap<IpAddr, Option<Arc<rustbgpd_policy::ir::CompiledChain>>> = harness
+        .mgr
+        .peers
+        .iter()
+        .map(|(key, managed)| {
+            (
+                key.address,
+                managed
+                    .export_policy
+                    .as_ref()
+                    .map(PolicyChain::compiled_shared),
+            )
+        })
+        .collect();
+    let probe_peer = harness
+        .mgr
+        .peers
+        .keys()
+        .map(|key| harness.mgr.rib_peer_of(key))
+        .min()
+        .unwrap();
+    let first_committed = Arc::new(AtomicBool::new(false));
+    let downstream = tx.clone();
+    let (relay_tx, mut relay_rx) = mpsc::channel(64);
+    harness.mgr.rib_tx = relay_tx;
+    let relay = tokio::spawn({
+        let first_committed = Arc::clone(&first_committed);
+        async move {
+            let mut batches = 0usize;
+            while let Some(update) = relay_rx.recv().await {
+                match update {
+                    RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                        replacements,
+                        reply,
+                    } => {
+                        batches += 1;
+                        if batches == 1 {
+                            let (proxy, response) = oneshot::channel();
+                            downstream
+                                .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                                    replacements,
+                                    reply: proxy,
+                                })
+                                .await
+                                .unwrap();
+                            let result = response.await.unwrap();
+                            let (probe, probe_reply) = oneshot::channel();
+                            downstream
+                                .send(RibUpdate::QueryInstalledExportChain {
+                                    peer: probe_peer,
+                                    reply: probe,
+                                })
+                                .await
+                                .unwrap();
+                            let _ = probe_reply.await.unwrap();
+                            first_committed.store(true, Ordering::SeqCst);
+                            let _ = reply.send(result);
+                        } else {
+                            let _ = reply.send(Err(rustbgpd_rib::RibCommandError::internal(
+                                "second group batch refused",
+                            )));
+                        }
+                    }
+                    other => {
+                        if downstream.send(other).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+    std::fs::copy(
+        fixture.dir.path().join("gen-b.rpol"),
+        fixture.dir.path().join("member.rpol"),
+    )
+    .unwrap();
+    let outcome = harness.apply(&fixture.load()).await;
+    let ReloadGenerationOutcome::FullyCompensated(CompensatedGeneration { error, .. }) = outcome
+    else {
+        panic!("expected compensated refusal, got {outcome:?}");
+    };
+    assert!(first_committed.load(Ordering::SeqCst));
+    assert_eq!(
+        error.matches("second group batch refused").count(),
+        1,
+        "the reload reports the refusal once: {error}"
+    );
+    assert_eq!(
+        ineligible_reload_fallbacks(&harness.mgr.metrics),
+        0,
+        "both split batches were eligible; the second was refused"
+    );
+    let chains = installed_chains(&tx, &harness).await;
+    assert_eq!(chains, old_chains, "every client's policy is restored");
+    for (address, counters) in &harness.counters {
+        let installed = counters
+            .installed_export
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(PolicyChain::compiled_shared);
+        assert_eq!(
+            installed, old_policies[address],
+            "session {address} restored"
+        );
+    }
+    drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_03E8).await;
+    assert!(
+        tables
+            .iter()
+            .all(|table| table.values().all(|tags| tags.contains(&0xFF78_03E8))),
+        "every client has its old policy's routes again"
+    );
+    relay.abort();
+    harness.rib.abort();
+    harness.shutdown().await;
+}

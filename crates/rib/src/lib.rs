@@ -95,7 +95,10 @@ pub use manager::{
 #[cfg(feature = "bench-internals")]
 pub use manager::{SourceDepartureProbe, SourceDepartureSnapshot};
 #[cfg(feature = "bench-internals")]
-pub use manager::{authoritative_reload_build_pages, source_retirement_policy_deferrals};
+pub use manager::{
+    authoritative_reload_build_pages, bench_group_build_max_step_rows,
+    bench_group_build_observe_task, source_retirement_policy_deferrals,
+};
 #[cfg(feature = "bench-internals")]
 pub use orf::bench_orf_filter;
 pub use orr::{

@@ -1370,6 +1370,8 @@ impl RibManager {
                     .inspect(|_| crate::manager::group_build_row_checkpoint(self))
                     .map(|r| r.prefix),
             );
+            #[cfg(feature = "bench-internals")]
+            super::super::bench_support::record_group_build_rows(prefixes.len());
             let mut memo = crate::manager::distribution::ExportMemo::default();
             // Deltas of the build passes are discarded: there are no
             // members yet, and the joining member replays the whole

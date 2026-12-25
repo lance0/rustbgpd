@@ -13,12 +13,62 @@ use crate::PeerId;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_wire::{Afi, Prefix, Safi};
 use tokio::sync::{mpsc, oneshot};
+
+static GROUP_BUILD_STEP_ROWS: AtomicUsize = AtomicUsize::new(0);
+static GROUP_BUILD_MAX_STEP_ROWS: AtomicUsize = AtomicUsize::new(0);
+static GROUP_BUILD_OBSERVED_TASK: Mutex<Option<tokio::task::Id>> = Mutex::new(None);
+
+fn observes_current_task() -> bool {
+    let observed = GROUP_BUILD_OBSERVED_TASK
+        .lock()
+        .expect("group build observer lock");
+    match &*observed {
+        None => true,
+        Some(task) => *task == tokio::task::id(),
+    }
+}
+
+/// Restrict counting to one RIB task, or all tasks when unset.
+///
+/// # Panics
+///
+/// Panics if the observer mutex is poisoned.
+pub fn bench_group_build_observe_task(task: Option<tokio::task::Id>) {
+    *GROUP_BUILD_OBSERVED_TASK
+        .lock()
+        .expect("group build observer lock") = task;
+}
+
+fn flush_group_build_rows() -> usize {
+    let rows = GROUP_BUILD_STEP_ROWS.swap(0, Ordering::SeqCst);
+    GROUP_BUILD_MAX_STEP_ROWS.fetch_max(rows, Ordering::SeqCst);
+    GROUP_BUILD_MAX_STEP_ROWS.load(Ordering::SeqCst)
+}
+
+pub(super) fn begin_group_build_step() {
+    if observes_current_task() {
+        flush_group_build_rows();
+    }
+}
+
+pub(super) fn record_group_build_rows(rows: usize) {
+    if observes_current_task() {
+        GROUP_BUILD_STEP_ROWS.fetch_add(rows, Ordering::SeqCst);
+    }
+}
+
+#[must_use]
+pub fn bench_group_build_max_step_rows() -> usize {
+    let rows = flush_group_build_rows();
+    GROUP_BUILD_MAX_STEP_ROWS.store(0, Ordering::SeqCst);
+    rows
+}
 
 use super::{PeerUpRegistration, RibManager};
 use crate::route::Route;

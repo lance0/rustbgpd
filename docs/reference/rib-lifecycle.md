@@ -1569,8 +1569,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   it in pages before the authoritative batch. If another cohort
   finishes its initial replay while the batch waits for a joining peer's
   table, the batch reuses that table and builds only the missing destinations.
-  Below 10,000 winners, and
-  for larger or more complex policies or batches spanning multiple groups,
+  The peer manager splits a policy-reload batch by update-group membership
+  before sending the authoritative command, so each command carries one
+  group's members; ungrouped members go last in one batch. A command that
+  still spans multiple groups, for example from another caller or after a
+  stale group label, takes the fallback here. Below 10,000 winners, and
+  for larger or more complex policies or other batches spanning multiple groups,
   one turn builds any missing destination table, compares the tables and
   commits the members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
