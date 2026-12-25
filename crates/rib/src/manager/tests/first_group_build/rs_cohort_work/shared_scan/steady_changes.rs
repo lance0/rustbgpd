@@ -604,6 +604,33 @@ fn a_writer_slower_than_the_changes_gets_its_end_of_rib() {
     }
 }
 
+/// A client reads one page while two pages change. It starts over from the
+/// shared scan right before its End-of-RIB. The pages and changes it then
+/// waits for are those of its own new scan.
+#[test]
+fn a_restart_right_before_end_of_rib_counts_the_changes_again() {
+    use crate::manager::initial_member_replay::PacedFallbackCause::ReleaseFanout;
+
+    let run = |restart: Option<usize>| {
+        let mut feed = Feed::new(2_048, 2 * TEST_PAGE_ROWS.get());
+        let mut joined = joined(8 * REGISTRATION_PAGE_SIZE, 1, 1);
+        let mut pass = 0;
+        let passes = joined.passes(200, |manager| {
+            if restart == Some(pass) {
+                assert!(manager.recover_initial_member_replay(receiver(1), ReleaseFanout));
+            }
+            pass += 1;
+            feed.pass(manager);
+        });
+        assert_eq!(joined.fallbacks("lag"), 0.0, "{restart:?}");
+        passes
+    };
+    let ended = run(None);
+    for before in 1..=3 {
+        assert!(run(Some(ended - before)) > ended, "{before} before {ended}");
+    }
+}
+
 // The end of another hold can come with routes. After it, End-of-RIB waits for
 // the changes queued by then, although the replay had passed that point before.
 #[tokio::test(start_paused = true)]
