@@ -365,7 +365,8 @@ v0.90.1 (2026-12-25) is a patch release for planned restarts: large tables reach
 clients much sooner, withdrawn or newly denied routes no longer stay at a client,
 and `rbgp prepare-restart` lets configured neighbors with plain graceful restart
 keep their routes. Routes kept by graceful restart have their normal rank again.
-Read the [upgrade notes](../../CHANGELOG.md) before upgrading.
+Read the [upgrade notes](../../CHANGELOG.md) before upgrading. No 24-hour soak
+receipt covers this version; it ships on its regression tests and CI.
 
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
