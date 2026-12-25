@@ -6570,9 +6570,10 @@ message IpVrfState {
   // values such as prefixes, gateways, next-hops, MACs, RDs, and RTs
   // are intentionally omitted. Routes with the reason
   // `router_mac_not_updated` are in the kernel, but still use the old
-  // Router MAC or drop their packets. They also count in
-  // `installed_routes_count`, except routes from before a daemon
-  // restart that were not announced again yet.
+  // Router MAC, or drop their packets because it is at another VTEP
+  // now. They also count in `installed_routes_count`, except routes
+  // from before a daemon restart that were not announced again yet.
+  // Routes whose neighbor or FDB row the kernel lost are not among them.
   repeated IpVrfRemotePrefixDropCount remote_prefix_drop_counts = 16;
 }
 

@@ -1505,8 +1505,10 @@ struct ActorState {
 }
 
 impl ActorState {
-    /// Routes in the kernel whose next hop has no neighbor row, or one that names
-    /// a MAC without an FDB row. Rows of another program count: they can work.
+    /// Routes in the kernel whose next hop has no neighbor on record, or one that
+    /// names a MAC without an FDB row on record. Rows of another program count:
+    /// they can work. A lost row is still on record, so it is no reason here:
+    /// its repair is reported by itself.
     fn dropping_routes(&self, live: &crate::l3_adoption::L3AdoptionDump) -> Vec<StaleL3Route> {
         let owned = &self.l3_owned;
         let drops = |ifindex: u32, next_hop: IpAddr| {
@@ -1514,7 +1516,7 @@ impl ActorState {
             let written = owned.kernel_neighbors.get(&row).map(|row| Some(row.value));
             let mac = written.or_else(|| self.adopted_l3_neighbors.get(&row).map(|row| row.value));
             let Some(mac) = mac else {
-                return !live.foreign_neighbors.contains(&row);
+                return !live.foreign_neighbors.contains_key(&row);
             };
             mac.map(|mac| (ifindex, mac)).is_some_and(|row| {
                 !owned.kernel_fdb.contains_key(&row)
@@ -1545,14 +1547,8 @@ impl ActorState {
 
     /// Take over the neighbors of the previous daemon that name a MAC which
     /// `ops` sends to another VTEP, so that they leave it first. They carry our
-    /// marks, or they would not be adopted. A MAC whose FDB row is in
-    /// `foreign_fdb` does not move, because that row blocks ours. Returns
-    /// whether there was one.
-    fn own_adopted_neighbors_of(
-        &mut self,
-        ops: &[DataplaneOp],
-        foreign_fdb: &BTreeSet<(u32, MacAddress)>,
-    ) -> bool {
+    /// marks, or they would not be adopted. Returns whether there was one.
+    fn own_adopted_neighbors_of(&mut self, ops: &[DataplaneOp]) -> bool {
         if self.adopted_l3_neighbors.is_empty() {
             return false;
         }
@@ -1569,7 +1565,8 @@ impl ActorState {
                     let row = (l3vxlan_ifindex, router_mac);
                     let same = AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) };
                     let old = self.adopted_l3_fdb.get(&row);
-                    if old.is_none_or(|old| old.value != same) && !foreign_fdb.contains(&row) {
+                    let blocked = self.l3_owned.foreign_fdb.contains(&row);
+                    if old.is_none_or(|old| old.value != same) && !blocked {
                         moved.insert(row);
                     }
                 }
@@ -3693,11 +3690,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 };
             let mut l3_plan = l3_diff(&self.state.l3_owned, &self.state.l3_groups);
             // Without a read, nothing is written in this pass.
-            if let Some(live) = &l3_live
-                && self
-                    .state
-                    .own_adopted_neighbors_of(&l3_plan.ops, &live.foreign_fdb)
-            {
+            if l3_live.is_some() && self.state.own_adopted_neighbors_of(&l3_plan.ops) {
                 l3_plan = l3_diff(&self.state.l3_owned, &self.state.l3_groups);
             }
             let tried = &mut self.state.l3_neighbors_tried;
@@ -3859,7 +3852,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     l3_pass_had_failures = true;
                     continue;
                 }
-                if l3_mac_change_held(op, &self.state, &failed_neighbor_keys, &failed_fdb_keys) {
+                if l3_mac_change_held(
+                    op,
+                    &self.state,
+                    l3_live.as_ref(),
+                    &failed_neighbor_keys,
+                    &failed_fdb_keys,
+                ) {
                     tracing::debug!(?op, "L3 op waits for the other row of a Router MAC change");
                     held_fdb.extend(
                         l3_key
@@ -4584,7 +4583,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // The neighbor left the MAC later in this pass, or its last route is
             // gone. So the next pass can write the FDB row, and comes soon.
             for (op, key) in held_fdb {
-                if !l3_mac_change_held(op, &self.state, &failed_neighbor_keys, &failed_fdb_keys) {
+                if !l3_mac_change_held(
+                    op,
+                    &self.state,
+                    l3_live.as_ref(),
+                    &failed_neighbor_keys,
+                    &failed_fdb_keys,
+                ) {
                     self.state.l3_retry.record_failure(key, l3_now_ms);
                 }
             }
@@ -14159,7 +14164,7 @@ fn l3_foreign_disposition(
             ..
         } => live
             .foreign_neighbors
-            .contains(&(*l3vxlan_ifindex, *next_hop))
+            .contains_key(&(*l3vxlan_ifindex, *next_hop))
             .then_some(L3ForeignDisposition::BlockReplace),
         DataplaneOp::AddL3VxlanFdb {
             l3vxlan_ifindex,
@@ -14200,7 +14205,7 @@ fn l3_foreign_disposition(
             ..
         } => {
             let key = (*l3vxlan_ifindex, *next_hop);
-            (live.foreign_neighbors.contains(&key) && !live.neighbors.contains_key(&key))
+            (live.foreign_neighbors.contains_key(&key) && !live.neighbors.contains_key(&key))
                 .then_some(L3ForeignDisposition::SkipDelete)
         }
         DataplaneOp::RemoveL3VxlanFdb {
@@ -14341,7 +14346,7 @@ fn l3_neighbor_receipt_withdrawal(
         return L3Withdrawal::Inconclusive;
     };
     let key = (ifindex, next_hop);
-    let foreign = live.foreign_neighbors.contains(&key);
+    let foreign = live.foreign_neighbors.contains_key(&key);
     match live.neighbors.get(&key) {
         Some(_) if foreign => L3Withdrawal::Inconclusive,
         Some(row) if row.vrf_id != census_vrf => L3Withdrawal::Inconclusive,
@@ -14903,16 +14908,25 @@ fn neighbors_naming<'a>(
 /// neighbor and FDB rows must work until the new ones do. True for a neighbor
 /// that would name a MAC whose FDB row this pass could not write, and for the
 /// removal of the FDB row that such a neighbor, or one that this pass could
-/// not write, still uses.
+/// not write, still uses, also if that is now the row of another program.
 fn l3_mac_change_held(
     op: &DataplaneOp,
     state: &ActorState,
+    live: Option<&crate::l3_adoption::L3AdoptionDump>,
     failed_neighbor_keys: &std::collections::HashSet<(u32, IpAddr)>,
     failed_fdb_keys: &std::collections::HashSet<(u32, MacAddress)>,
 ) -> bool {
     let owned = &state.l3_owned;
     let named_by_failed =
         |ifindex, mac| neighbors_naming(owned, failed_neighbor_keys, ifindex, mac);
+    let has_route = |&(ifindex, next_hop): &(u32, IpAddr)| {
+        let written = owned.installs.values().filter(|it| it.route_installed);
+        let adopted = state.adopted_l3_routes.values();
+        written
+            .map(|it| (it.l3vxlan_ifindex, it.targets.next_hops()))
+            .chain(adopted.map(|it| (it.l3vxlan_ifindex, &it.next_hops[..])))
+            .any(|(device, hops)| device == ifindex && hops.contains(&next_hop))
+    };
     match op {
         DataplaneOp::AddL3Neighbor {
             l3vxlan_ifindex,
@@ -14935,28 +14949,20 @@ fn l3_mac_change_held(
             l3vxlan_ifindex,
             router_mac,
             ..
-        } => named_by_failed(*l3vxlan_ifindex, *router_mac).any(|&(ifindex, next_hop)| {
-            let owned_routes = owned
-                .installs
-                .values()
-                .filter(|route| route.route_installed);
-            owned_routes
-                .map(|route| (route.l3vxlan_ifindex, route.targets.next_hops()))
-                .chain(
-                    state
-                        .adopted_l3_routes
-                        .values()
-                        .map(|route| (route.l3vxlan_ifindex, &route.next_hops[..])),
-                )
-                .any(|(device, hops)| device == ifindex && hops.contains(&next_hop))
-        }),
+        } => named_by_failed(*l3vxlan_ifindex, *router_mac).any(has_route),
         DataplaneOp::RemoveL3VxlanFdb {
             l3vxlan_ifindex,
             router_mac,
             ..
-        } => named_by_failed(*l3vxlan_ifindex, *router_mac)
-            .next()
-            .is_some(),
+        } => {
+            let mut foreign = live.iter().flat_map(|live| &live.foreign_neighbors);
+            named_by_failed(*l3vxlan_ifindex, *router_mac)
+                .next()
+                .is_some()
+                || foreign.any(|(row, mac)| {
+                    (row.0, *mac) == (*l3vxlan_ifindex, Some(*router_mac)) && has_route(row)
+                })
+        }
         _ => false,
     }
 }
@@ -17653,7 +17659,7 @@ mod l3_delete_bookkeeping_tests {
         };
         let mut live = crate::L3AdoptionDump::default();
         live.verified_scopes.insert(vrf(), (TABLE_ID, IFINDEX));
-        live.foreign_neighbors.insert(key);
+        live.foreign_neighbors.insert(key, None);
         for (error, held) in [
             (Unconfirmed(String::new()), false),
             (UnconfirmedUnstamped(String::new()), true),
@@ -18332,7 +18338,7 @@ mod l3_identity_guard_tests {
         live.verified_scopes.insert(owner, (next_table, IFINDEX));
         live.verified_prior_tables.insert(TABLE_ID, owner);
         live.foreign_routes.insert((owner, prefix()));
-        live.foreign_neighbors.insert((IFINDEX, hop()));
+        live.foreign_neighbors.insert((IFINDEX, hop()), None);
         live.foreign_fdb.insert((IFINDEX, router_mac()));
         actor.relinquish_foreign_l3(&live);
         assert_eq!(actor.state.foreign_since_report.owned_relinquished, 2);
@@ -18660,7 +18666,7 @@ mod l3_identity_guard_tests {
 
         // Mixed foreign + marked evidence is inconsistent under the
         // shared guard: neither deleted nor discarded.
-        live.foreign_neighbors.insert((IFINDEX, hop()));
+        live.foreign_neighbors.insert((IFINDEX, hop()), None);
         live.foreign_fdb.insert((IFINDEX, router_mac()));
         check(&live, L3Withdrawal::Inconclusive);
         live.foreign_neighbors.clear();

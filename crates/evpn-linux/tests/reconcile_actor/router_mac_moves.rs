@@ -353,3 +353,27 @@ async fn after_a_restart_a_foreign_fdb_row_leaves_the_neighbor_alone() {
     assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (None, Some(vtep(1))));
     h.shutdown().await;
 }
+
+/// The same without a restart. The old route works until its own change is
+/// complete, whichever write of that fails.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_fdb_row_leaves_the_neighbor_alone() {
+    for (old_vtep_stays, failed) in [(false, remove_route()), (true, write_fdb(NEW, 0))] {
+        let mut h = start(&before()).await;
+        h.handle
+            .pre_load_l3_vxlan_fdb(IFINDEX, mac(MOVED), vtep(0), false);
+        h.handle.inject_failure_io(Some(failed));
+        change(&mut h, &after(old_vtep_stays)).await;
+        let sent = (sent_to(&h, 0), has_route(&h, 1));
+        assert_eq!(sent, (Some(vtep(0)), false), "{old_vtep_stays}");
+        next_periodic_report(&mut h).await;
+        let old = old_vtep_stays.then(|| vtep(0));
+        assert_eq!((sent_to(&h, 0), has_route(&h, 1)), (old, false));
+        assert_eq!(has_mac(&h, 0, NEW), old_vtep_stays);
+        let foreign = h.handle.force_remove_l3_vxlan_fdb(IFINDEX, mac(MOVED));
+        assert!(foreign.is_some());
+        next_periodic_report(&mut h).await;
+        assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (old, Some(vtep(1))));
+        h.shutdown().await;
+    }
+}

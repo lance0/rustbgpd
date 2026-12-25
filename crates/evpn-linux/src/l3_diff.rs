@@ -167,6 +167,9 @@ pub struct L3OwnedState {
     /// right row. A read can skip a live row, so this is no proof. Each
     /// complete read renews the set; a route also leaves it when written.
     pub missing: BTreeSet<L3RowKey>,
+    /// L3VXLAN FDB keys that another program held in the last complete read.
+    /// Its row blocks ours, so that MAC does not move.
+    pub foreign_fdb: BTreeSet<(u32, MacAddress)>,
 }
 
 /// Exact receipt for one programmed L3 resolution row: the
@@ -652,6 +655,7 @@ pub fn compute_l3_diff(
         .iter()
         .filter(|(row, receipt)| {
             writes_fdb(row.0, receipt.value)
+                && !owned.foreign_fdb.contains(&(row.0, receipt.value))
                 && desired_neighbors
                     .get(row)
                     .is_none_or(|(_, mac)| *mac != receipt.value)
