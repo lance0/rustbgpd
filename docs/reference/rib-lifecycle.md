@@ -1580,8 +1580,7 @@ changed sessions to the RIB, which moves them by one of three paths.
   finishes its initial replay while the batch waits for a joining peer's
   table, the batch reuses that table and builds only the missing destinations.
   Below 10,000 winners, and
-  for larger or more complex policies or batches spanning multiple groups,
-  one turn builds any missing destination table, compares the tables and
+  for batches spanning multiple groups, one turn builds any missing destination table, compares the tables and
   commits the members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).
   A cohort that cannot move together, such as one that also sends another
