@@ -682,6 +682,15 @@ resolved.
   opposite case, where reloads replaced a denied blackhole by a learned route,
   the withdrawal of that route could go out before the wait ended.
 
+- **A client that had fallen behind could wait for a route refresh until the end
+  of a planned restart (affected: v0.88.0 to v0.90.1).** If the export policy
+  changed while one address family
+  [waited for its neighbors](configuration.md#planned-restart-wait-for-returning-neighbors),
+  and the client's full queue then refused an update, a route refresh got no
+  answer and a raised or removed outbound prefix limit sent no more routes
+  until the last family was released. New changes still went out, and the
+  client's routes were right after the wait.
+
 - **A dynamic neighbor's old route could stay in use after a reconnect although
   rustbgpd refused the new version (fixed in v0.90.1).** In v0.90.0 and
   v0.89.1, this affects neighbors from `[[dynamic_neighbors]]` that use graceful
@@ -1153,7 +1162,10 @@ resolved.
   through the remaining selection window and the sweep of old routes.
   A standalone withdrawal needs no extra space. If the policy changes before
   the first family is released, the client can miss most routes of that family,
-  or keep their old attributes, until the other family is released too. See
+  or keep their old attributes, until the other family is released too. If the
+  record names more than 1,024 routes to withdraw, a route refresh for a
+  released family can get no answer, and new changes then also wait, until the
+  last family is released. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
 - **The advertised route count of a client without a sent-route record can be
