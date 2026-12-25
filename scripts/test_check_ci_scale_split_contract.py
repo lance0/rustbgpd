@@ -542,7 +542,7 @@ class ScaleSplitContractTests(unittest.TestCase):
                 self.mutate(old, new, workflow=workflow)
 
     def test_staged_test_builds_fail_closed(self) -> None:
-        self.assertEqual(3, len(contract.STAGED_TEST_BUILDS))
+        self.assertEqual(2, len(contract.STAGED_TEST_BUILDS))
         for (workflow, job), step in contract.STAGED_TEST_BUILDS.items():
             name, run, bins, rest = step.splitlines(keepends=True)
             unlimited = re.sub(r" --(?:build-)?jobs 2", "", rest)
@@ -627,9 +627,9 @@ class ScaleSplitContractTests(unittest.TestCase):
             target = root / WORKFLOW
             target.write_text(
                 target.read_text().replace(
-                    "- run: cargo test --locked --workspace --doc",
-                    "- run: cargo test --locked --workspace --doc\n"
-                    "      - run: cargo check --locked -p rustbgpd-api",
+                    "      - run: cargo test --locked --workspace --doc",
+                    "      - run: cargo check --locked -p rustbgpd-api\n"
+                    "      - run: cargo test --locked --workspace --doc",
                     1,
                 )
             )
@@ -660,8 +660,17 @@ class ScaleSplitContractTests(unittest.TestCase):
                 "          cargo build --locked -p rs-config-render --bin rs-config-render",
                 "cargo build --locked -p rustbgpctl -p birdwatcher-adapter -p rs-config-render",
             ),
-            ("--profile ci --partition hash:${{ matrix.shard }}/2", "--partition hash:${{ matrix.shard }}/2"),
-            ("--profile ci --partition hash:${{ matrix.shard }}/2", '--profile ci --partition hash:1/2'),
+            ("--exclude rustbgpd-rib --no-run", "--no-run"),
+            ("--exclude rustbgpd-rib --profile ci", "--exclude rustbgpd-rib"),
+            ("--exclude rustbgpd-rib --profile ci", "--exclude rustbgpd-wire --profile ci"),
+            ("part: [rib, rest]", "part: [rest]"),
+            ("-p rustbgpd-rib --all-features --profile ci", "-p rustbgpd-rib --profile ci"),
+            ("if: matrix.part == 'rib'", "if: matrix.part == 'none'"),
+            ("CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.part == 'rib' && '1' || '0' }}", "CARGO_PROFILE_TEST_OPT_LEVEL: '0'"),
+            (
+                "- run: cargo test --locked --workspace --doc\n        if: matrix.part == 'rest'",
+                "- run: cargo test --locked --workspace --doc\n        if: matrix.part == 'none'",
+            ),
             ("cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation", "true"),
             ("- name: Smoke benchmark targets without dedicated checks\n        run: bash bench/smoke-benches.sh --locked", "- name: Smoke benchmark targets without dedicated checks\n        run: true"),
             ("--bench selection_deferral_release -- --self-test", "--bench selection_deferral_release"),
@@ -750,13 +759,10 @@ class ScaleSplitContractTests(unittest.TestCase):
 
     def test_sharded_jobs_fail_closed(self) -> None:
         # Occurrence 0 is bench_smoke, occurrence 1 is core_tests.
+        self.mutate("        shard: [1, 2]\n", "        shard: [1]\n")
         for occurrence in (0, 1):
-            for old, new in (
-                ("        shard: [1, 2]\n", "        shard: [1]\n"),
-                ("      fail-fast: false\n      matrix:\n        shard: [1, 2]", "      matrix:\n        shard: [1, 2]"),
-            ):
-                with self.subTest(occurrence=occurrence, seam=old):
-                    self.mutate(old, new, occurrence)
+            with self.subTest(occurrence=occurrence):
+                self.mutate("      fail-fast: false\n      matrix:\n", "      matrix:\n", occurrence)
         sharded = '--shard "${{ matrix.shard }}"'
         cases = (
             # Unsharded, the script would run every target in both shards.

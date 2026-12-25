@@ -69,7 +69,6 @@ STAGED_TEST_BUILDS = {
         f"          {cargo} --locked --workspace --no-run {jobs} 2\n"
     )
     for workflow, job, cargo, jobs in (
-        (WORKFLOWS[0], "core_tests", "cargo nextest run", "--build-jobs"),
         (WORKFLOWS[1], "test", "cargo nextest run", "--build-jobs"),
         (WORKFLOWS[4], "test", "cargo nextest run", "--build-jobs"),
     )
@@ -101,16 +100,26 @@ BENCH_SMOKE_COMMANDS = (
     "cargo test --locked -p rustbgpd-mrt --features snapshot-allocation-diagnostics --bench snapshot_allocation -- diagnostic --candidate --smoke",
     "cargo test --locked -p rustbgpd-wire --features codec-allocation-diagnostics --bench codec",
 )
-# Every shard builds the full workspace test set and runs its own nextest
-# hash partition; the steps nextest cannot run (the harness=false allocation
-# binary, doc tests and the wire codec tests) and both rustdoc builds run once.
+# One part builds and runs the RIB's tests, optimized. The other excludes
+# exactly that package and does all the rest: the other tests, the steps nextest
+# cannot run (the harness=false allocation binary, doc tests and the wire codec
+# tests) and both rustdoc builds.
 # The binaries root tests start through a nested Cargo `run -p` build first,
 # one package per command, so no test compiles them inside its own timeout.
+CORE_TESTS_RIB_STEP = """\
+      - name: Build and run the RIB's tests
+        if: matrix.part == 'rib'
+        run: |
+          cargo nextest run --locked -p rustbgpd-rib --all-features --no-run
+          cargo nextest run --locked -p rustbgpd-rib --all-features --profile ci
+"""
+CORE_TESTS_OPT_LEVEL = "      CARGO_PROFILE_TEST_OPT_LEVEL: ${{ matrix.part == 'rib' && '1' || '0' }}\n"
 CORE_TESTS_COMMANDS = (
+    "cargo nextest run --locked --workspace --exclude rustbgpd-rib --no-run",
     "cargo build --locked -p rustbgpctl --bin rbgp",
     "cargo build --locked -p birdwatcher-adapter --bin birdwatcher-adapter",
     "cargo build --locked -p rs-config-render --bin rs-config-render",
-    "cargo nextest run --locked --workspace --profile ci --partition hash:${{ matrix.shard }}/2",
+    "cargo nextest run --locked --workspace --exclude rustbgpd-rib --profile ci",
     "cargo test --locked -p rustbgpd-transport --bin rejected-route-store-allocation",
     "cargo test --locked --workspace --doc",
     "cargo test --locked -p rustbgpd-wire --features tokio-codec",
@@ -492,8 +501,15 @@ def check(root: Path) -> list[str]:
     for command in CORE_TESTS_COMMANDS:
         if text.count(command) != 1 or command not in core_tests:
             errors.append(f"{command} must exist exactly once in core_tests")
-    if "        shard: [1, 2]\n" not in core_tests or "      fail-fast: false\n" not in core_tests:
-        errors.append("core_tests must run both shards on separate matrix runners without canceling either")
+    if "        part: [rib, rest]\n" not in core_tests or "      fail-fast: false\n" not in core_tests:
+        errors.append("core_tests must run both parts on separate matrix runners without canceling either")
+    if CORE_TESTS_RIB_STEP not in core_tests or CORE_TESTS_OPT_LEVEL not in core_tests:
+        errors.append("core_tests must build and run the RIB's tests, optimized, in their own part")
+    core_steps = re.split(r"(?m)^ {6}- ", core_tests)[1:]
+    for command in CORE_TESTS_COMMANDS:
+        guards = [re.findall(r"(?m)^ {8}if: (.*)$", step) for step in core_steps if command in step]
+        if guards != [["matrix.part == 'rest'"]]:
+            errors.append(f"{command} must run in the rest part")
     if core_tests.count('RUSTDOCFLAGS: "-D warnings"') != 2:
         errors.append("core_tests rustdoc warnings contract drifted")
 
