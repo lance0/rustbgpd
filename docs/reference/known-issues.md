@@ -457,6 +457,16 @@ resolved.
   `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
   It ends by itself, so do not restart the daemon.
 
+- **Some forced outbound resends beside a waiting family still take one step.**
+  After a planned restart, while one unicast family still waits for End-of-RIB,
+  a forced resend (for example `rbgp gshut`) runs in one step for clients that
+  keep a record of sent routes until the wait ends. The other clients get it in
+  pages. If the wait ends in the middle of these pages and the client has got
+  more than 1,024 new routes since they began, the resend starts again in one
+  step, and the client can get some routes twice.
+  `bgp_rib_paced_fallback_total{job="grouped_resync",cause="group_changed"}`
+  counts this.
+
 - **Many clients that join together can wait long for their first table while
   many routes keep changing.** The RIB then sends the changes and the tables in
   turns, and clients that fall too far behind the others no longer share the

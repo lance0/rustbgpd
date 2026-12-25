@@ -80,6 +80,8 @@ struct Joiner {
     /// were queued for them when the RIB had read the table once for this one.
     queued: Option<Rc<[(Prefix, u32)]>>,
     ended: bool,
+    /// The table when End-of-RIB came, without what followed it.
+    at_end: HashMap<Prefix, (PeerId, u32)>,
     envelopes: usize,
 }
 
@@ -91,6 +93,7 @@ impl Joiner {
             table: HashMap::new(),
             queued: None,
             ended: false,
+            at_end: HashMap::new(),
             envelopes: 0,
         }
     }
@@ -113,6 +116,7 @@ impl Joiner {
             if !update.end_of_rib.is_empty() {
                 assert!(!self.ended, "client {}", self.n);
                 self.ended = true;
+                self.at_end = self.table.clone();
             }
         }
     }
@@ -141,7 +145,7 @@ impl Joiner {
         let queued = self.queued.as_ref().expect("the RIB read the table");
         let old = queued
             .iter()
-            .filter(|(prefix, pref)| self.table[prefix].1 < *pref)
+            .filter(|(prefix, pref)| self.at_end.get(prefix).is_none_or(|row| row.1 < *pref))
             .count();
         assert_eq!(
             old, 0,
@@ -207,19 +211,20 @@ impl Joined {
             for client in &mut self.clients {
                 let (before, ended) = (client.envelopes, client.ended);
                 client.read();
-                if !manager.replay_table_read(receiver(client.n)) {
+                let peer = receiver(client.n);
+                let replays = manager.is_initial_member_replay(peer);
+                if replays && !manager.replay_table_read(peer) {
                     // Not yet, or the client starts over.
                     client.queued = None;
                 } else if client.queued.is_none() {
                     client.queued = Some(Rc::clone(&queued));
                 }
                 if client.ended != ended {
-                    if manager.is_initial_member_replay(receiver(client.n)) {
-                        // Later changes are still on their way.
-                        let rows = manager.loc_rib.len();
-                        assert_eq!(client.table.len(), rows, "client {}", client.n);
-                        client.check_queued();
-                    } else {
+                    let rows = manager.loc_rib.len();
+                    assert_eq!(client.at_end.len(), rows, "client {}", client.n);
+                    client.check_queued();
+                    // While the replay goes on, later changes are on their way.
+                    if !replays {
                         client.check(manager);
                     }
                     assert!(lagged || client.envelopes - before <= 9);
@@ -724,7 +729,7 @@ async fn routes_from_the_end_of_another_hold_go_before_end_of_rib() {
         assert_eq!(joined.fallbacks(cause), 0.0, "{cause}");
     }
     let client = &joined.clients[0];
-    assert!(added.iter().all(|key| client.table.contains_key(key)));
+    assert!(added.iter().all(|key| client.at_end.contains_key(key)));
 }
 
 // Sources that come and go without a pause. The clients get one turn between
