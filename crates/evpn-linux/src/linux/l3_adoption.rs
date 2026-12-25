@@ -141,7 +141,7 @@ pub(crate) fn classify_adoption_route(
     }
 }
 
-fn route_metric(msg: &RouteMessage) -> u32 {
+pub(super) fn route_metric(msg: &RouteMessage) -> u32 {
     msg.attributes
         .iter()
         .find_map(|attribute| match attribute {

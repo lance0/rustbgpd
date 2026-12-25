@@ -482,6 +482,19 @@ resolved.
   is removed about 8 minutes after the start, with other unused kernel entries,
   or later if other IP-VRF kernel writes keep failing.
 
+- **A stop could withdraw routes from neighbors that keep them through a
+  restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  neighbors with notification graceful restart (RFC 8538), shown as
+  `Notification GR: true` in `rbgp neighbor <addr>`, on a daemon with more than
+  64 neighbors. A stop closes 64 sessions at a time. A neighbor that was still
+  up could be sent withdrawals for the routes of neighbors that had just been
+  closed. It then had no such route during the restart, unless it had another
+  path. The routes came back once rustbgpd was up again and had them from their
+  neighbors, so there is nothing to clean up. In our test, 100 neighbors
+  announced one route each, and in each run 8 to 13 of the 20 other neighbors
+  lost one route. Before a planned restart on these versions, move traffic that
+  must not be interrupted to another router.
+
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is
@@ -514,6 +527,20 @@ resolved.
   lists it all the same. This affects every address family except FlowSpec. On
   these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
   routes again.
+
+- **A dynamic neighbor's old route could stay in use after a reconnect although
+  rustbgpd refused the new version (fixed after v0.90.0).** In v0.90.0 and
+  v0.89.1, this affects neighbors from `[[dynamic_neighbors]]` that use graceful
+  restart, lose their connection and come back. If such a neighbor announces a
+  route again and a prefix limit with `max_prefix_action = "block"`, import
+  policy or the check for our own AS in the path refuses it, the route from
+  before the reconnect stays in use with its old next hop. It goes at the
+  neighbor's End-of-RIB, normally the end of its first table. Without one it
+  stays until `gr_stale_routes_time` ends (360 s by default), and longer with
+  long-lived graceful restart. Configured neighbors are not affected, nor are
+  neighbors that set the Restart State bit when they come back. On these
+  versions, `rbgp neighbor ADDRESS reset` removes the old route, but it also
+  interrupts the neighbor's other routes for a moment.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
@@ -639,6 +666,15 @@ resolved.
   versions, let only one PE advertise the prefix, or accept only one of the
   routes in the import policy. Newer versions use the
   [best-path order](../how-to/evpn-vtep-setup.md#several-type-5-routes-for-one-prefix).
+
+- **With a primary and a backup static route, the EVPN Type 5 route carried the
+  backup's gateway (fixed after v0.90.0).** In v0.90.0, v0.89.1 and older
+  versions this affects an IP-VRF with `overlay_index_mode = "gateway_ip"` that
+  has two routes for one prefix with different metrics. The kernel uses the
+  lowest metric, but rustbgpd advertised the gateway of the highest one. Remote
+  VTEPs then sent the traffic to the backup, or could not resolve the prefix if
+  the backup host was not known. On these versions, keep only one route per
+  prefix in the VRF, or use `overlay_index_mode = "interface_less"`.
 
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
   without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the

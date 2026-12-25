@@ -61,8 +61,9 @@
 //!
 //! ## Overlay-index routes
 //!
-//! A Gateway Address route uses the gateway as the kernel next hop, with
-//! its own neighbor row, and an FDB row that carries the VNI of the
+//! A Gateway Address route has a kernel next hop of its own: the gateway
+//! for IPv4, a link-local address made from its MAC for IPv6. It has its
+//! own neighbor row, and an FDB row that carries the VNI of the
 //! gateway's Type 2 route. An ESI route still uses the VTEP as next hop.
 //! Either can need the FDB or neighbor row of an ordinary (interface-less)
 //! route with another value. The ordinary route then stays and the
@@ -202,8 +203,8 @@ pub struct InstallState {
     pub vrf_id: IpVrfId,
 }
 
-/// Next hops of the kernel route: the remote VTEPs, or the Gateway Address
-/// of a Type 5 route that has one.
+/// Next hops of the kernel route: the remote VTEPs, or the next hop of a
+/// Type 5 route's gateway (link-local for IPv6).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum L3RouteTargetSet {
     /// Route with one next hop.

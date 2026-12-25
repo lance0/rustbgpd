@@ -65,6 +65,7 @@ use rustbgpd_evpn::ip_vrf::{
 };
 use rustbgpd_evpn::{EvpnIpPrefixValue, Ipv4Prefix, Ipv6Prefix};
 
+use super::l3_adoption::route_metric;
 use super::request::{FdbRequest, SKIPPED_L3_ROW_TIMEOUT};
 use crate::dataplane::RoutePresence;
 use crate::error::DataplaneError;
@@ -489,6 +490,7 @@ pub(crate) fn ingest_route_message(
     let l3vxlan_ifindex = resolution.l3vxlan_ifindexes.get(&vrf_id).copied();
     match classify_message(msg, prefix, l3vxlan_ifindex) {
         Classification::Keep(source) => {
+            let all_traffic = msg.header.tos == 0 && msg.header.source_prefix_length == 0;
             note_observation(
                 out,
                 LocalIpRouteObservation {
@@ -496,6 +498,11 @@ pub(crate) fn ingest_route_message(
                     prefix,
                     source,
                     via: extract_gateway(msg),
+                    metric: if all_traffic {
+                        route_metric(msg).into()
+                    } else {
+                        u64::MAX
+                    },
                 },
             );
         }
@@ -984,6 +991,53 @@ mod tests {
             RouteSource::Static,
         );
         assert!(out.filter_counts.is_empty());
+    }
+
+    /// The kernel sends no `RTA_PRIORITY` for IPv4 metric 0. A route for one
+    /// TOS or one source prefix does not carry the other traffic, so it ranks
+    /// last whatever its metric is.
+    #[test]
+    fn ingest_records_the_metric() {
+        let mut table = IpVrfTable::new();
+        table.insert(vrf(100, 100)).unwrap();
+        let res = resolution(&table, &[]);
+        let v4 = || {
+            (
+                AddressFamily::Inet,
+                RouteAddress::Inet([198, 51, 100, 0].into()),
+            )
+        };
+        let v6 = || {
+            let addr = "2001:db8:1::".parse().unwrap();
+            (AddressFamily::Inet6, RouteAddress::Inet6(addr))
+        };
+        for ((family, dest), priority, tos, source_len, metric) in [
+            (v4(), None, 0, 0, 0),
+            (v4(), Some(200), 0, 0, 200),
+            // The highest real metric still ranks before a restricted route.
+            (v4(), Some(u32::MAX), 0, 0, u64::from(u32::MAX)),
+            (v4(), Some(5), 0x10, 0, u64::MAX),
+            (v6(), Some(1024), 0, 0, 1024),
+            (v6(), Some(5), 0, 64, u64::MAX),
+        ] {
+            let mut msg = route_msg(
+                family,
+                24,
+                Some(dest),
+                RouteProtocol::Static,
+                RouteType::Unicast,
+                100,
+                Some(10),
+            );
+            msg.header.tos = tos;
+            msg.header.source_prefix_length = source_len;
+            msg.attributes
+                .extend(priority.map(RouteAttribute::Priority));
+            let mut out = IpVrfRouteDump::default();
+            ingest_route_message(&msg, &res, &mut out);
+            let seen = &out.observations[&IpVrfId::new(100).unwrap()];
+            assert_eq!(seen[0].metric, metric, "{msg:?}");
+        }
     }
 
     #[test]

@@ -2742,6 +2742,9 @@ impl RibManager {
             negotiated_orf_recv,
             negotiated_llgr_families,
         } = registration;
+        // After `CloseOutbound` a session registers as if it had already
+        // ended; its own end follows.
+        let outbound_tx = self.outbound_closed.clone().unwrap_or(outbound_tx);
         // A retired session cannot come up again: the peer manager ended
         // its task before starting the replacement that named it.
         if session_id != 0 && self.superseded_session.get(&peer) == Some(&session_id) {
