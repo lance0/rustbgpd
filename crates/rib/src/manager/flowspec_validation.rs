@@ -154,15 +154,15 @@ pub(super) struct ValidationState {
 }
 
 impl ValidationState {
-    /// One lookup per source unless it has stored nonzero path IDs.
+    /// One lookup per non-empty source unless it has stored nonzero path IDs.
     fn retained_paths<'a>(
         key: &FlowSpecKey,
-        ribs: &'a HashMap<PeerId, AdjRibIn>,
+        ribs: &[&'a AdjRibIn],
         checkpoint: &impl Fn(),
     ) -> Vec<&'a FlowSpecRoute> {
         let single = key.route_key(0);
         let mut paths = Vec::new();
-        for rib in ribs.values() {
+        for rib in ribs {
             checkpoint();
             if rib.flowspec_add_path_seen() {
                 paths.extend(
@@ -183,13 +183,17 @@ impl ValidationState {
         &self,
         key: &FlowSpecKey,
         ribs: &'a HashMap<PeerId, AdjRibIn>,
+        flowspec_ribs: &mut Option<Vec<&'a AdjRibIn>>,
         loc: &LocRib,
         checkpoint: &impl Fn(),
     ) -> Vec<&'a FlowSpecRoute> {
         // VPN keys never enter the validation index (ADR-0146), so their
         // candidates come straight from the Adj-RIBs-In, as without RFC 9117.
         if self.local_as.is_none() || key.rd.is_some() {
-            return Self::retained_paths(key, ribs, checkpoint);
+            let non_empty = flowspec_ribs.get_or_insert_with(|| {
+                ribs.values().filter(|rib| rib.flowspec_len() > 0).collect()
+            });
+            return Self::retained_paths(key, non_empty, checkpoint);
         }
         self.candidates
             .get(key)
@@ -288,7 +292,9 @@ impl ValidationState {
             if key.rd.is_some() {
                 return;
             }
-            let rows = Self::retained_paths(key, ribs, checkpoint);
+            let flowspec_ribs: Vec<_> =
+                ribs.values().filter(|rib| rib.flowspec_len() > 0).collect();
+            let rows = Self::retained_paths(key, &flowspec_ribs, checkpoint);
             self.sync_rule(key, &rows, loc, checkpoint)
         } else {
             self.sync_batch(affected, ribs, loc, checkpoint)
@@ -1666,7 +1672,7 @@ mod tests {
             let visits = Cell::new(0);
             let mut paths: Vec<u32> = manager
                 .flowspec_validation
-                .selection_candidates(key, &manager.ribs, &manager.loc_rib, &|| {
+                .selection_candidates(key, &manager.ribs, &mut None, &manager.loc_rib, &|| {
                     visits.set(visits.get() + 1);
                 })
                 .into_iter()

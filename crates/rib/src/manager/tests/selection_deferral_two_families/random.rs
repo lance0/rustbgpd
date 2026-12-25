@@ -7,6 +7,7 @@
 //! go out. The expected tables come from a new manager without a hold that is
 //! given only the final state.
 
+mod late_clients;
 mod live_family;
 mod record_in_use;
 mod restarting_source;
@@ -384,6 +385,9 @@ struct Shape {
     /// Rows per page of a restart, or `None` to take each table in one turn
     /// and select all of it again.
     restart_page: Option<usize>,
+    /// Rows from which a client's first table waits for a quiet turn. With a
+    /// large value a client connects in the middle of a release.
+    defer: usize,
 }
 
 /// An export policy that tags with `tag` and denies what `bits` choose.
@@ -414,7 +418,7 @@ fn denying(tag: u32, bits: usize) -> PolicyChain {
 
 impl Shape {
     fn set_page_sizes(&self, manager: &mut RibManager) {
-        manager.initial_dump_defer_min_routes = 0;
+        manager.initial_dump_defer_min_routes = self.defer;
         manager.first_group_build_min_routes = self.build;
         manager.initial_member_replays.min_routes = Some(self.threshold);
         TEST_PAGE_ROWS.set(self.page);
@@ -778,6 +782,7 @@ impl World {
             stale: None,
             late_hold: false,
             restart_page: Some(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
+            defer: 0,
         };
         adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);

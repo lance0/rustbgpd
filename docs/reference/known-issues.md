@@ -36,20 +36,6 @@ resolved.
   [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
   send it again.
 
-- **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
-  This affects a rustbgpd VTEP that receives such prefixes, for example from a
-  sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
-  shown as installed and no drop counter rises. Its packets go out with the
-  L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
-  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
-  route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
-  that A-D route, so receivers refuse their prefixes and count them as
-  `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
-  `overlay_index_mode = "interface_less"` on the sender. `"gateway_ip"` works
-  too if the receiver is newer than v0.90.0. Such a receiver refuses an ESI
-  prefix (`router_mac_conflict`) when its VTEP also has ordinary prefixes with
-  another Router MAC.
-
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -517,6 +503,19 @@ resolved.
   waits for End-of-RIB, for example after its own restart, uses its own timer.
 
 ## Resolved
+
+- **Traffic to an EVPN Type 5 prefix with an ESI was lost at a Linux VTEP
+  (affected: v0.40.0 to v0.90.1; now refused).** A rustbgpd VTEP installed
+  such a prefix, for example from a sender with `overlay_index_mode = "esi"`,
+  and no drop counter rose. Its packets went out with the L3VNI and the MAC in
+  the route (`overlay_index_mac`). A Linux VTEP drops them unless that MAC is
+  its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D
+  per EVI route. rustbgpd now keeps the route in the BGP table and reflects it,
+  but does not install it, and counts it in `evpn_ip_vrf_remote_prefix_drops`
+  with the reason `unsupported_esi_overlay_index`. A route for the same prefix
+  without an ESI is installed. On the sender, use
+  `overlay_index_mode = "interface_less"`. `"gateway_ip"` works too if the
+  receiver runs v0.90.1 or later.
 
 - **Clients that joined during a planned restart could hold the RIB for a long
   time (affected: v0.90.0 and v0.89.1).** In v0.90.0 this affects clients with
