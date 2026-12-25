@@ -1421,6 +1421,7 @@ async fn shared_pages_follow_a_hold_that_begins_again() {
         }
         for (peer, _, seen) in &readers {
             assert_eq!(seen.ipv6().len(), 2_501, "{context}, {peer}");
+            assert_eq!(seen.markers, [V4, V6], "{context}, {peer}");
             let missed = changed.difference(&seen.with_med).count();
             assert_eq!(missed, 0, "{context}, {peer}");
         }
