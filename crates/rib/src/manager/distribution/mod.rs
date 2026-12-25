@@ -11051,9 +11051,18 @@ impl RibManager {
             if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
-            if let Some((table, compared)) = self.take_authoritative_destination(destination) {
+            if let Some((mut table, compared)) = self.take_authoritative_destination(destination) {
                 paged_build = true;
                 comparison = compared;
+                // The one-turn build below counts straight into the installed
+                // chain, whether or not the cohort can then move. A table that
+                // nobody takes now can also still get members later.
+                if let (Some(staged), Some(installed)) =
+                    (&mut table.export_chain, self.export_policy_for(exemplar))
+                {
+                    let merged = staged.merge_counters_into(Arc::clone(installed.hit_counters()));
+                    debug_assert!(merged, "the table was built with the installed policy");
+                }
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
