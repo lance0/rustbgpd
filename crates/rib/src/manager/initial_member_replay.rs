@@ -158,6 +158,9 @@ enum ReconcileEntry {
     Clean,
     Dirty,
     Live,
+    /// Connected while a release ran, which is over: its record names what
+    /// it got since then, and those rows are current.
+    Late,
 }
 
 /// Rewinds a replay may take before it takes the dirty resync with cause
@@ -1361,7 +1364,8 @@ impl RibManager {
             || (!live && !large_table)
             || self.owed_row_evicted.contains(&peer)
             || self.held_rebuilds.iter().any(|peers| peers.contains(&peer))
-            || record.selection_initial_pending
+            || (record.selection_initial_pending
+                && matches!(entry, ReconcileEntry::Clean | ReconcileEntry::Dirty))
             || record.selection_partial_pending.contains(&true)
             || self.selection_resync_held(peer)
             || self.selection_release_resync_pending(peer)
@@ -1489,6 +1493,43 @@ impl RibManager {
         #[cfg(test)]
         super::slice_timing::record_work("paged_forced_refreshes", 1);
         true
+    }
+
+    /// Send a client that connected while a release ran the rows it lacks, in
+    /// pages. With every replay slot taken it goes on waiting. `false` leaves
+    /// it to the one-turn release replay, with a cause counted if its table is
+    /// large.
+    pub(super) fn reconcile_late_join(&mut self, peer: PeerId, index: usize) -> bool {
+        if let Some(replay) = self.initial_member_replays.members.get(&peer) {
+            // The pages for the client's other family cover this one too,
+            // unless they had to skip some of it.
+            return !replay.held_back;
+        }
+        let refusal = match self.resync_reconcile_refusal(peer, ReconcileEntry::Late, None) {
+            Ok(gid) if self.pending_group_admitted.begin_paged_reconcile(peer) => {
+                self.enroll_grouped_reconcile(peer, gid, 0, None, None, None);
+                let replays = &mut self.initial_member_replays.members;
+                let replay = replays.get_mut(&peer).expect("live replay");
+                // The rest of a first table, not the resync of a dirty member.
+                replay.resync = false;
+                replay.dirty_since = None;
+                replay.current = [true; 2];
+                self.refresh_group_recovery_gauges();
+                #[cfg(test)]
+                super::slice_timing::record_work("paged_late_joins", 1);
+                return true;
+            }
+            Ok(_) => Some(PacedFallbackCause::MissingProof),
+            Err(Some(PacedFallbackCause::ReplayCap)) => {
+                self.park_held_policy_release(peer, index);
+                return true;
+            }
+            Err(cause) => cause,
+        };
+        if let Some(cause) = refusal {
+            self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
+        }
+        false
     }
 
     /// The resync tick's unit for dirty `peer`. An eligible grouped member

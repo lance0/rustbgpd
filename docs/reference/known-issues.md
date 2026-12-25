@@ -490,6 +490,18 @@ resolved.
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
 
+- **Clients that connected during a restart release got their routes one per
+  second (fixed after v0.90.0).** After a planned restart, the daemon first
+  waits for its neighbors and then sends out the routes of each family. In
+  v0.90.0, a client that connected while those routes were going out got the
+  rest of its table and End-of-RIB only later: one second after the end for
+  the first client, two seconds for the second, and so on. With 32 such
+  clients the last one waited 32 seconds. A route refresh that a client asked
+  for in that time was answered up to one second late. Clients whose export
+  policy changed during the wait could be served as slowly, if their part of
+  the release had to pause. No route was wrong or lost. Versions from v0.84.0
+  have the same code. There is no setting that avoids it.
+
 - **An EVPN Type 5 route with a Gateway Address could break ordinary Type 5
   routes from the same VTEP (fixed after v0.90.0).** In v0.90.0, v0.89.1 and
   older versions this affects a VTEP that receives both kinds for one IP-VRF

@@ -11,6 +11,7 @@ use std::task::{Context, Waker};
 mod conditions;
 mod loss;
 mod reload_release;
+mod waiting_clients;
 
 const TAG: u32 = 0xfde8_0001;
 

@@ -5653,11 +5653,11 @@ impl RibManager {
         include_markers: bool,
         owed_cut: &mut bool,
     ) -> bool {
-        self.recover_late_release_join();
+        let late_join_waits = self.recover_late_release_join();
         // ADR-0113 capacity recovery is family-scoped and already coalesced.
         // One live peer/family is replayed per timer tick; any runnable
         // remainder keeps `resync_tick_pending` true and re-arms the timer.
-        let recovered = self.drain_outbound_limit_recovery();
+        let recovered = self.drain_outbound_limit_recovery() || late_join_waits;
         self.retry_pending_inbound_refresh_bounded();
         self.flush_helper_stale_exempt(&HashSet::new());
         if include_markers {

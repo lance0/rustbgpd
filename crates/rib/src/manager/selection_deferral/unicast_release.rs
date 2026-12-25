@@ -228,10 +228,33 @@ impl RibManager {
         }
     }
 
-    pub(in crate::manager) fn recover_late_release_join(&mut self) {
+    /// Serve one waiting client. True if another one can be served soon.
+    pub(in crate::manager) fn recover_late_release_join(&mut self) -> bool {
         if let Some((index, peer)) = self.next_late_release_join() {
             self.recover_selected_release(index, peer);
         }
+        self.late_release_join_runnable()
+    }
+
+    /// Whether a waiting client's writer can take its rows now. One that
+    /// waits for its writer must not keep the resync tick at its short
+    /// interval, where every other failed resync would be tried again too.
+    fn late_release_join_runnable(&self) -> bool {
+        [Afi::Ipv4, Afi::Ipv6]
+            .into_iter()
+            .enumerate()
+            .any(|(index, afi)| {
+                !self.initial_selection_deferred((afi, Safi::Unicast))
+                    && self.unicast_release.late_joins[index]
+                        .range((Excluded(LateJoin::RetryStart), Unbounded))
+                        .map_while(|join| match join {
+                            LateJoin::Ready(peer) => Some(*peer),
+                            _ => None,
+                        })
+                        .any(|peer| {
+                            !self.outbound_channel_full(peer) && !self.outbound_operation_live(peer)
+                        })
+            })
     }
 
     fn recover_selected_release(&mut self, index: usize, peer: PeerId) {
@@ -263,7 +286,7 @@ impl RibManager {
             self.wake_unicast_release_resync(peer, family);
         } else if self.grouped_member_of(peer).is_none() {
             self.mark_release_resync(peer, PacedFallbackCause::Ungrouped);
-        } else {
+        } else if !self.reconcile_late_join(peer, index) {
             match self.send_route_refresh_response_inner(
                 peer,
                 family.0,
@@ -811,6 +834,8 @@ impl RibManager {
             }
             let closed = self.owed_release_open(family);
             self.set_owed_release_open(family, false);
+            // Clients that connected during the walk wait for the resync tick.
+            self.outbound_latch_released.notify_one();
             if ![Afi::Ipv4, Afi::Ipv6]
                 .into_iter()
                 .any(|afi| self.unicast_release_in_progress(afi))

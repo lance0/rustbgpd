@@ -317,7 +317,9 @@ table, and hands updates to each session over a bounded channel.
   rows the tick can run, or an ORR client whose writer has room waits for a
   resync, including when a slower one-second deadline was
   already armed, and every 10 ms while such a backlog remains. That is how
-  the RIB notices returned credit, which arrives without a message. Other
+  the RIB notices returned credit, which arrives without a message. The end
+  of a restart release also brings the next tick to within 10 ms
+  ([Restart](#restart)). Other
   retry work waits one second; an End-of-RIB a full writer refused is
   offered again one second after the first outstanding refusal, on its own
   timer ([Restart](#restart)). A tick checks a 25 ms budget between units of work. That is a
@@ -1686,6 +1688,31 @@ of its keys, and each client's record is one bit per key. The list has room
 for the prefixes known at that time. A client that was sent routes before
 the release records the keys itself. So do an Add-Path client, and any
 client for a key outside the list.
+
+A client that connects while the release is running gets the rest of the
+release with the other clients. It still owes what went out before it
+came. The end of the release wakes the resync tick, and each tick starts
+one such client. With a table of 10,000 routes or more, the client then
+gets only the routes that it lacks, in the pages of an initial replay, and
+its End-of-RIB behind them. It takes one of the 64 replay slots; with all
+of them taken it goes on waiting, and no fallback is counted. A smaller
+table goes out in one turn. So does the table of a client that a paged
+resync refuses: for example one with an outbound prefix limit, with a role
+that withholds routes per client (OTC), with address families besides IPv4
+and IPv6 unicast on the session, or with both of these while the other one is
+still held or going out. For a large table that is counted in
+`bgp_rib_paced_fallback_total` with `job="initial_replay"`.
+
+The ticks follow each other every 10 ms while the writer of another waiting
+client has room, so 100 clients take about one second more than the work
+itself. The same holds for the clients of a policy change that had to pause
+in a release. A client whose writer is full waits for a later tick, at the
+ordinary one-second interval, and does not hold back the others. If the
+family starts to wait again, the clients that are left get their routes
+after the next release. A route refresh that a client asked for during the
+release is answered from the same tick. So is one that waited for End-of-RIB
+in any family: sending the marker wakes the tick. Tests:
+[`tests/selection_deferral_two_families/late_joiners.rs`](../../crates/rib/src/manager/tests/selection_deferral_two_families/late_joiners.rs).
 
 Best-path selection normally spends at most 1,024 steps per call. If the
 walk discards eight partial selections across its prefixes, each subsequent
