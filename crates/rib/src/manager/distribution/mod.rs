@@ -4263,6 +4263,8 @@ impl RibManager {
         &mut self,
         mut pending: PendingCleanPolicyTransition,
     ) -> CleanPolicyTransitionAdvance {
+        #[cfg(feature = "bench-internals")]
+        super::bench_support::begin_group_build_step();
         self.with_replacement_readiness_age(pending.elapsed(), |manager| {
         let readiness = manager.replacement_readiness.clone();
         let checkpoint = || super::replacement_readiness_checkpoint(&readiness, false);
@@ -12279,6 +12281,8 @@ impl RibManager {
     /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
         use crate::update::DestinationPreparation;
+        #[cfg(feature = "bench-internals")]
+        super::bench_support::begin_group_build_step();
         if self.retire_abandoned_destination_prestage() {
             return;
         }

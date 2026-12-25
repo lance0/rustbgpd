@@ -1280,3 +1280,10 @@ Restoring prior policies after a failed, aborted or unconfirmed change keeps
 the original fence. So do a second event, a closed or guarded seam and a
 cohort with deferred members. The change gives no scheduling guarantee
 to timers, general reads or later reloads.
+
+**Amended:** 2026-12-25 — the peer manager splits each remainder export-pair
+chunk of a policy reload by current RIB update-group label before sending its
+authoritative commands. Grouped chunks run in first-member order, ungrouped
+members last as one batch, and the labels come from one bounded neighbor
+snapshot query. A failed or late query keeps the prior single command. The
+captured priors, rollback order and one-turn restore limit are unchanged.
