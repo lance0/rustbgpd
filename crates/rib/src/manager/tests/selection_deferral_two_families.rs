@@ -652,6 +652,10 @@ fn stopped_tables_held_again(stop: Stop, kept: Kept, leaving_v6: usize, clients:
         work.get("owed_record_keys").copied().unwrap_or(0)
     };
     let before = keys_read();
+    let recorded: usize = clients
+        .iter()
+        .map(|(.., rows)| rows.iter().filter(|row| **row != v4_left).count())
+        .sum();
     for resync in 0..4 * clients.len() {
         for (peer, ..) in clients.iter().filter(|_| then == Then::Slow(resync)) {
             manager.handle_update(RibUpdate::PeerSlowState {
@@ -733,8 +737,11 @@ fn stopped_tables_held_again(stop: Stop, kept: Kept, leaving_v6: usize, clients:
     }
     if leaving_v6 == 1 && then == Then::Resync {
         // A record that goes is read once, whatever else the hold brings.
-        let rows: usize = held.iter().map(BTreeSet::len).sum();
-        assert_eq!(keys_read, rows, "{context}");
+        assert_eq!(keys_read, recorded, "{context}");
+        // Then the IPv4 table goes out, though IPv6 is still held.
+        for rows in &held {
+            assert_eq!(sent_v4(rows).len(), last as usize - 1, "{context}");
+        }
     }
 }
 
@@ -814,4 +821,5 @@ mod injected;
 mod live_work;
 mod one_sender;
 mod random;
+mod refused_record;
 mod shared_list;

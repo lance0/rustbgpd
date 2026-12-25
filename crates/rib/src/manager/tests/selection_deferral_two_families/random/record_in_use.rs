@@ -289,3 +289,104 @@ async fn a_policy_move_before_the_marker_drops_a_record_without_room() {
         "{refused:?}"
     );
 }
+
+impl World {
+    /// With one family held and every client reading, wait until nothing moves
+    /// and compare the tables of the other family. How many it compared.
+    /// `records`: a client may have a record. A policy change in a hold needs
+    /// it afterward, so if it is full, even the released family waits.
+    async fn compare_released(&mut self, records: bool) -> usize {
+        for client in &mut self.clients {
+            client.parked = false;
+        }
+        let messages = |world: &Self| -> usize {
+            let clients = world.clients.iter();
+            clients.map(|client| client.messages).sum()
+        };
+        let mut quiet = 0;
+        for _ in 0..20_000 {
+            let [v4, v6] = [0, 1].map(|slot| self.holds[slot].holds_rows());
+            if v4 == v6 {
+                return 0;
+            }
+            if quiet > 200 {
+                break;
+            }
+            let before = messages(self);
+            self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+            quiet = if before == messages(self) {
+                quiet + 1
+            } else {
+                0
+            };
+        }
+        assert!(quiet > 200, "{}: never quiet", self.context);
+        let released = usize::from(self.holds[0].holds_rows());
+        if self.refreshing.keys().any(|key| key.1 == released) {
+            return 0;
+        }
+        let clients: Vec<_> = self
+            .clients
+            .iter()
+            .map(|client| (client.n, client.families.clone(), client.policy.clone()))
+            .collect();
+        let expected = reference(&self.input, self.shape, &clients);
+        let mut compared = 0;
+        for (client, mut expected) in self.clients.iter().zip(expected) {
+            if records && client.changed {
+                continue;
+            }
+            compared += 1;
+            let mut got = client.table();
+            got.retain(|prefix, _| slot_of(prefix) == released);
+            expected.retain(|prefix, _| slot_of(prefix) == released);
+            let keys = expected.keys().chain(got.keys());
+            let wrong: BTreeMap<_, _> = keys
+                .filter(|key| got.get(key) != expected.get(key))
+                .map(|key| (key, (got.get(key), expected.get(key))))
+                .collect();
+            assert!(
+                wrong.is_empty(),
+                "{}: step {}: client {}, whose other family is held: got, expected {wrong:?}",
+                self.context,
+                self.clock,
+                client.n,
+            );
+        }
+        compared
+    }
+}
+
+/// A client whose record of sent routes has no room follows a released family
+/// while the other one is held, whatever came before: joins, policy moves,
+/// full writers, refreshes, and a release that is taken back. In the named
+/// histories the RIB once held back the whole resync of such a client.
+#[tokio::test(start_paused = true)]
+async fn random_released_families_follow_beside_a_hold_without_record_room() {
+    let first = setting("HOLD_FIRST", 0);
+    let (mut compared, mut restarted) = (0, 0);
+    let named = [44, 164, 192, 242];
+    for seed in named
+        .into_iter()
+        .chain(first..first + setting("HOLD_SEEDS", 30))
+    {
+        let room = [0, 400, 1_500, 4_000][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, Some(room), |shape, pick| {
+            shape.limits = false;
+            shape.deny = pick(2) == 0;
+        });
+        world.start().await;
+        for step in 0..160 {
+            world.step().await;
+            if step % 8 == 7 {
+                compared += world.compare_released(room > 0).await;
+            }
+        }
+        world.finish().await;
+        world.compare();
+        restarted += world.seen.restarted_holds;
+    }
+    eprintln!("compared {compared} tables, {restarted} holds started again");
+    assert!(compared > 0 && restarted > 0);
+}

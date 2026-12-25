@@ -1,4 +1,4 @@
-reviewed: 5015c4da017d3824
+reviewed: e5be4d382404a52f
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_gate 242bfb27afd92f6a
 crates/rib/src/manager/outbound_owing.rs RibManager::mark_owed_inner 92a3609480381f2d
 crates/rib/src/manager/outbound_owing.rs RibManager::owing_resync_covered 3ac7af7beb063612
@@ -17,6 +17,6 @@ crates/rib/src/manager/update_groups/views.rs HoldHosts::collect 6646d834ecf0bae
 crates/rib/src/manager/update_groups/views.rs GroupRibOut::visible_rejected_slot 77470fc95c7e6a90
 crates/rib/src/manager/update_groups/views.rs RibManager::refused_group_hosts 7d1c0945cd987bc8
 crates/rib/src/manager/route_refresh.rs sweep_owed_withdrawals 355d158031c8789b
-crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_group_withdrawals 660f5df613906f02
+crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_group_withdrawals 30968fb80f065fb7
 crates/rib/src/manager/distribution/mod.rs RibManager::replaced_exempt_rows 7d34357e0b2e7110
 crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 86ae421b65822373
