@@ -1,6 +1,7 @@
 //! Clients that are up before the first awaited source share one key list
 //! during the release. Each test acts in the middle of that release.
 
+use super::super::update_groups::batch_replacements;
 use super::early_clients::{Table, early_client};
 use super::*;
 use crate::manager::update_groups::admitted_recovery::{AdmittedRecovery, SnapshotHandle};
@@ -66,6 +67,15 @@ impl Client {
 struct Rig {
     m: RibManager,
     clients: Vec<Client>,
+    /// What the policy of the clients denies.
+    denied: Vec<Prefix>,
+}
+
+fn v4_blackhole(prefix: Prefix) -> Route {
+    let mut route = v6_blackhole();
+    route.prefix = prefix;
+    route.next_hop = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    route
 }
 
 fn waiter(address: Ipv4Addr, family: (Afi, Safi)) -> SelectionDeferralWaiterConfig {
@@ -94,7 +104,11 @@ impl Rig {
         let clients = (0..).zip(clients);
         let clients = clients.map(|(n, families)| Client::up(&mut m, n, 1, families));
         let clients = clients.collect();
-        let mut rig = Self { m, clients };
+        let mut rig = Self {
+            m,
+            clients,
+            denied: vec![],
+        };
         rig.feed(early);
         let m = &mut rig.m;
         for (source, family) in [(SOURCE, V4), (V6_WAITER, V6)] {
@@ -176,7 +190,11 @@ impl Rig {
         }
         self.settle();
         let fresh = Client::up(&mut self.m, MARKER_CLIENT, 1, families);
+        let id = fresh.id();
         self.clients.push(fresh);
+        if !self.denied.is_empty() {
+            self.set_policy(&[id]);
+        }
         self.settle();
         let fresh = self.clients.pop().unwrap();
         for client in &self.clients {
@@ -287,6 +305,83 @@ impl Rig {
         ] {
             self.m.handle_update(event);
         }
+    }
+
+    /// The client is isolated as slow and leaves its group.
+    fn slow(&mut self, at: usize) {
+        let peer = self.clients[at].id();
+        self.m.handle_update(RibUpdate::PeerSlowState {
+            peer,
+            session_id: self.clients[at].session,
+            slow: true,
+        });
+        while self.m.slow_handoff_runnable() {
+            self.m.advance_slow_handoff();
+        }
+        assert!(self.m.grouped_member_of(peer).is_none());
+    }
+
+    /// One policy change for all clients.
+    fn deny(&mut self, prefixes: &[Prefix]) {
+        self.denied = prefixes.to_vec();
+        let clients: Vec<_> = self.clients.iter().map(Client::id).collect();
+        self.set_policy(&clients);
+    }
+
+    fn set_policy(&mut self, clients: &[PeerId]) {
+        while self.m.advance_denial_records() {}
+        while self.m.optional_destination_retirement_active() {
+            self.m.advance_optional_destination_retirement();
+        }
+        let policy = deny_prefixes_chain(&self.denied);
+        let (reply, mut response) = oneshot::channel();
+        self.m
+            .handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: batch_replacements(clients, &policy),
+                reply,
+            });
+        // A hold hands the clients back for one command each.
+        let mut pending = response.try_recv().unwrap().unwrap();
+        while !pending.is_empty() {
+            let (reply, mut response) = oneshot::channel();
+            self.m.handle_update(RibUpdate::ApplyPacedExportPolicies {
+                replacements: batch_replacements(&pending, &policy),
+                cost: None,
+                reply,
+            });
+            let left = response.try_recv().unwrap().unwrap().pending;
+            assert!(left.len() < pending.len());
+            pending = left;
+        }
+        self.read();
+    }
+
+    fn inject(&mut self, route: Route) {
+        let reply = oneshot::channel().0;
+        self.m
+            .handle_update(RibUpdate::InjectRoute { route, reply });
+        self.read();
+    }
+
+    /// Delete an injected route.
+    fn delete(&mut self, prefix: Prefix) {
+        self.m.handle_update(RibUpdate::WithdrawInjected {
+            prefix,
+            path_id: 0,
+            allow_missing: false,
+            owner: String::new(),
+            override_owner: false,
+            reply: oneshot::channel().0,
+        });
+    }
+
+    /// Which of `prefixes` each client has as a blackhole.
+    fn blackholes(&self, prefixes: [Prefix; 3]) -> [[bool; 3]; 3] {
+        let blackhole = (crate::PeerId::LOCAL, IpAddr::V4(Ipv4Addr::LOCALHOST));
+        [0, 1, 2].map(|at| {
+            let table = &self.clients[at].table;
+            prefixes.map(|prefix| table.get(&(prefix, 0)) == Some(&blackhole))
+        })
     }
 
     /// The key list that the record of client `at` is on.
@@ -822,16 +917,10 @@ fn a_record_that_leaves_the_list_first_withdraws_what_left() {
             apply(rig, Event::NewPrefixes, &[V4, V6]);
             drain_unicast_release(&mut rig.m);
         });
-        let late = rig.clients[1].id();
         assert!(rig.clients[1].table.contains_key(&(left.prefix, 0)));
         rig.m.pending_group_admitted.set_test_peer_limit(1);
         if slow {
-            rig.m.handle_update(RibUpdate::PeerSlowState {
-                peer: late,
-                session_id: 1,
-                slow: true,
-            });
-            assert!(rig.m.grouped_member_of(late).is_none());
+            rig.slow(1);
         }
         for _ in 0..4 {
             // The group remembers the row that left until no resync is owed.
@@ -841,8 +930,7 @@ fn a_record_that_leaves_the_list_first_withdraws_what_left() {
         }
         assert!(!rig.clients[1].table.contains_key(&(left.prefix, 0)));
         assert_eq!(rig.list_of(1), None, "slow {slow}: the record had room");
-        // If it comes back, no late withdrawal takes it away again. Outside a
-        // group, a client without a record gets it at the last release.
+        // If it comes back, no late withdrawal takes it away again.
         rig.change(vec![left.clone()], vec![]);
         for _ in 0..4 {
             rig.m.resync_dirty_peers_bounded();
@@ -850,7 +938,12 @@ fn a_record_that_leaves_the_list_first_withdraws_what_left() {
         }
         let sizes = [0, 1].map(|at| rig.clients[at].table.len());
         let same = rig.clients[1].table == rig.clients[0].table;
-        assert!(slow || same, "{sizes:?} beside the wait");
+        assert!(same, "slow {slow}: {sizes:?} beside the wait");
+        // It got the rest and at most the pages before it again, once.
+        let repeats = rig.clients[1].repeats;
+        assert!(repeats < sizes[0], "slow {slow}: {repeats} repeats");
+        rig.settle();
+        assert_eq!(rig.clients[1].repeats, repeats, "slow {slow}: sent again");
         assert!(rig.m.selection_deferred(V6));
         for at in [0, 2] {
             assert_eq!(rig.list_of(at), list, "slow {slow}");
@@ -863,74 +956,72 @@ fn a_record_that_leaves_the_list_first_withdraws_what_left() {
 }
 
 /// Injected blackholes pass a hold that stops the release. Each client notes
-/// the ones it lacked itself, and the list then leaves those prefixes out. One
-/// of them can go again, or turn into a route that waits.
+/// the ones it lacked itself, and the list then leaves those prefixes out. In
+/// the hold, one of them can go again, be denied, or be replaced by another
+/// injected host route, which passes the hold too.
 #[test]
 fn injected_routes_in_a_stopped_release_stay_out_of_the_list() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Then {
         Stays,
         Goes,
-        Waits,
+        /// By an injected host route without the blackhole community.
+        Replaced,
+        /// A policy change in the hold denies them.
+        Denied,
     }
-    let blackhole = |prefix| {
-        let mut route = v6_blackhole();
-        route.prefix = prefix;
-        route.next_hop = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        route
-    };
-    let inject = |rig: &mut Rig, route| {
-        let reply = oneshot::channel().0;
-        rig.m.handle_update(RibUpdate::InjectRoute { route, reply });
-        rig.read();
-    };
-    for then in [Then::Stays, Then::Goes, Then::Waits] {
+    for then in [Then::Stays, Then::Goes, Then::Replaced, Then::Denied] {
         let mut rig = Rig::held(0, 3, &[V4]);
         rig.feed(v4_rows(ROWS));
         rig.falls_back(2);
         rig.advance_past(0);
+        let [listed, unlisted] = rig.sent_and_unsent().map(|row| row.prefix);
+        let new = make_indexed_route(ROWS + 9, FEED).prefix;
+        let prefixes = [listed, unlisted, new];
         rig.second_connection(3);
         let list = rig.list_of(0);
         assert!(list.is_some() && rig.m.selection_deferred(V4));
         let sent = rig.clients[0].table.len();
-        let [listed, unlisted] = rig.sent_and_unsent().map(|row| row.prefix);
-        let new = make_indexed_route(ROWS + 9, FEED).prefix;
-        for prefix in [listed, unlisted, new] {
-            inject(&mut rig, blackhole(prefix));
-            for client in &rig.clients {
-                assert_eq!(client.table[&(prefix, 0)].0, crate::PeerId::LOCAL);
-            }
+        for prefix in prefixes {
+            rig.inject(v4_blackhole(prefix));
         }
         // Two of them, noted by each of three clients.
         assert_eq!(rig.m.pending_group_admitted.stored_keys(), sent + 6);
+        assert_eq!(rig.blackholes(prefixes), [[true; 3]; 3], "{then:?}");
         match then {
             Then::Stays => {}
             Then::Goes => {
-                for prefix in [listed, unlisted, new] {
-                    rig.m.handle_update(RibUpdate::WithdrawInjected {
-                        prefix,
-                        path_id: 0,
-                        allow_missing: false,
-                        owner: String::new(),
-                        override_owner: false,
-                        reply: oneshot::channel().0,
-                    });
+                for prefix in prefixes {
+                    rig.delete(prefix);
                 }
             }
-            Then::Waits => {
-                for prefix in [listed, unlisted, new] {
-                    let mut route = blackhole(prefix);
+            Then::Replaced => {
+                for prefix in prefixes {
+                    let mut route = v4_blackhole(prefix);
                     let mut attributes = route.attributes.to_vec();
                     attributes.pop();
                     route.attributes = AttrSet::new(attributes);
                     route.next_hop = IpAddr::V4(FEED);
-                    inject(&mut rig, route);
+                    rig.inject(route);
                 }
             }
+            Then::Denied => rig.deny(&prefixes),
+        }
+        for _ in 0..4 {
+            rig.m.resync_dirty_peers_bounded();
         }
         rig.read();
+        assert!(rig.m.selection_deferred(V4));
+        assert_eq!(
+            rig.blackholes(prefixes),
+            [[then == Then::Stays; 3]; 3],
+            "{then:?}: in the hold"
+        );
         rig.connection_goes(3);
-        rig.advance_past(sent + 2);
+        // A policy change in the hold owes each client the rest of its table.
+        if then != Then::Denied {
+            rig.advance_past(sent + 2);
+        }
         assert!((0..3).all(|at| rig.list_of(at) == list), "{then:?}");
         rig.refreshed();
         rig.check(&format!("{then:?}"), &[V4]);
@@ -938,10 +1029,56 @@ fn injected_routes_in_a_stopped_release_stay_out_of_the_list() {
     }
 }
 
+/// IPv4 is released and IPv6 still waits, so the clients are still on the list
+/// when a policy change sends them injected blackholes that the old policy
+/// denied. Then IPv4 waits again. Deleted or denied, each blackhole leaves the
+/// clients in that hold.
+#[test]
+fn a_blackhole_that_a_policy_change_sent_leaves_clients_on_the_list_in_a_hold() {
+    for denied in [false, true] {
+        let mut rig = Rig::held(0, 3, &[V4, V6]);
+        rig.feed(v4_rows(ROWS));
+        rig.falls_back(2);
+        drain_unicast_release(&mut rig.m);
+        rig.read();
+        let list = rig.list_of(0);
+        assert!(list.is_some() && rig.lists() == 1);
+        let [listed, other] = [7, 9].map(|n| make_indexed_route(n, FEED).prefix);
+        let prefixes = [listed, other, make_indexed_route(ROWS + 9, FEED).prefix];
+        rig.deny(&prefixes);
+        for prefix in prefixes {
+            rig.inject(v4_blackhole(prefix));
+        }
+        assert_eq!(rig.blackholes(prefixes), [[false; 3]; 3]);
+        rig.deny(&[]);
+        rig.settle();
+        assert_eq!(rig.blackholes(prefixes), [[true; 3]; 3]);
+        rig.second_connection(3);
+        assert!(rig.m.selection_deferred(V4) && rig.m.selection_deferred(V6));
+        assert!((0..3).all(|at| rig.list_of(at) == list));
+        if denied {
+            rig.deny(&prefixes);
+        } else {
+            for prefix in prefixes {
+                rig.delete(prefix);
+            }
+        }
+        for _ in 0..4 {
+            rig.m.resync_dirty_peers_bounded();
+        }
+        rig.read();
+        assert!(rig.m.selection_deferred(V4));
+        assert_eq!(rig.blackholes(prefixes), [[false; 3]; 3], "{denied}");
+        rig.connection_goes(3);
+        rig.refreshed();
+        rig.check(&format!("denied {denied}"), &[V4, V6]);
+    }
+}
+
 /// One client has no record while the others share the list, because there was
 /// no room for its bits, or later for its own keys. It gets IPv4 whole and
 /// then the changes, IPv6 waits, and what is counted for it is what it was
-/// sent. For the others nothing changes.
+/// sent. It can leave its group as slow. For the others nothing changes.
 #[test]
 fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
     let families = [V4, V6];
@@ -963,7 +1100,7 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
     apply(&mut roomy, Event::NewPrefixes, &families);
     let own_keys = (bytes(&roomy) - listed) / 3;
     assert!(own_keys > 0 && roomy.list_of(2).is_some());
-    for joined in [false, true] {
+    for (joined, slow) in [(false, false), (false, true), (true, false), (true, true)] {
         for event in [
             Event::Nothing,
             Event::Withdraw,
@@ -972,7 +1109,7 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
             Event::Refresh,
             Event::FullWriter,
         ] {
-            let what = format!("joined {joined}, {event:?}");
+            let what = format!("joined {joined}, slow {slow}, {event:?}");
             let mut rig = held();
             rig.clients.iter_mut().for_each(|c| c.lost_record = true);
             let records = &mut rig.m.pending_group_admitted;
@@ -999,6 +1136,9 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
             assert_eq!(recorded(&rig), [true, false, true], "{what}");
             let list = rig.list_of(0);
             assert!(list.is_some(), "{what}");
+            if slow {
+                rig.slow(1);
+            }
             apply(&mut rig, event, &families);
             rig.settle();
             assert_eq!(recorded(&rig), [true, false, true], "{what}");
@@ -1008,6 +1148,9 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
             rig.change(vec![], vec![(gone, 0)]);
             rig.settle();
             assert!(!rig.m.selection_deferred(V4) && rig.m.selection_deferred(V6));
+            let repeats = rig.repeats();
+            rig.settle();
+            assert_eq!(rig.repeats(), repeats, "{what}: sent again");
             for (at, client) in rig.clients.iter().enumerate() {
                 let sizes = (client.table.len(), rig.clients[0].table.len());
                 let same = client.table == rig.clients[0].table;

@@ -2849,6 +2849,9 @@ async fn random_shared_releases_match_a_new_manager() {
             shape.page = 2 + pick(12);
             shape.failback = true;
             shape.control = pick(4) == 0;
+            shape.blackholes = pick(3) == 0;
+            shape.local |= shape.blackholes;
+            shape.deny = pick(3) == 0;
         });
         let families = [&BOTH[..1], &BOTH[1..], &BOTH[..]];
         // An awaited neighbor without a family would end that hold early.
