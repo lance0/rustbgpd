@@ -709,8 +709,9 @@ impl World {
         panic!("{}: the actor stopped reading", self.context);
     }
 
-    /// One actor poll, then every client that reads does.
-    async fn poll(&mut self) {
+    /// One actor poll, then every client that reads does. `true` if the actor
+    /// did not ask for another turn: it waits for a message or a timer.
+    async fn poll(&mut self) -> bool {
         let flag = Arc::new(Flag(AtomicBool::new(false)));
         let waker = Waker::from(Arc::clone(&flag));
         let actor = &mut self.actor;
@@ -732,6 +733,7 @@ impl World {
                 }
             }
         }
+        idle
     }
 
     /// Call before the message that can end a hold is sent.
@@ -1509,9 +1511,11 @@ impl World {
                 clients.map(|client| client.messages).sum()
             };
             let before = messages(self);
-            self.poll().await;
+            // A paged resend can go through many changes that this client is
+            // not sent, so a poll without a message can still have work.
+            let idle = self.poll().await;
             self.advance(Duration::from_millis(20)).await;
-            quiet = if before == messages(self) {
+            quiet = if idle && before == messages(self) {
                 quiet + 1
             } else {
                 0
@@ -1529,7 +1533,7 @@ impl World {
                 state.collect::<Vec<_>>()
             );
         }
-        panic!("{}: never quiet", self.context);
+        panic!("{}: the work never ended", self.context);
     }
 
     /// Nothing stays charged once every neighbor is gone.
