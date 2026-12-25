@@ -4352,6 +4352,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     "routes wait for a missing or failed L3 nexthop; retrying"
                 );
             }
+            self.report_old_router_macs(&l3_plan, &intent.ip_vrfs);
             if l3_plan.restores.is_empty() {
                 self.state.l3_repair_errors.clear();
             }
@@ -8877,6 +8878,34 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 removed,
                 "pruned stale managed-netdev permanent-failure suppressions"
             );
+        }
+    }
+
+    /// Routes that stay with their old Router MAC still count as installed.
+    /// So log them, and count them with the drops of their IP-VRF.
+    fn report_old_router_macs(&mut self, plan: &crate::l3_diff::L3Plan, ip_vrfs: &IpVrfTable) {
+        let mut by_vrf: BTreeMap<IpVrfId, u64> = BTreeMap::new();
+        let mut example = None;
+        for (op, vrf_id, old_router_mac) in plan.routes_with_old_mac(&self.state.l3_owned) {
+            *by_vrf.entry(vrf_id).or_insert(0) += 1;
+            example.get_or_insert((op, old_router_mac));
+        }
+        let Some((op, old_router_mac)) = example else {
+            return;
+        };
+        tracing::warn!(
+            routes = by_vrf.values().sum::<u64>(),
+            example = ?op,
+            %old_router_mac,
+            "routes still use the old Router MAC: the FDB or neighbor row of the new one \
+             is not written; retrying"
+        );
+        for (vrf_id, routes) in by_vrf {
+            let vrf = ip_vrfs
+                .get_by_id(vrf_id)
+                .map_or_else(|| vrf_id.as_u32().to_string(), |vrf| vrf.name.clone());
+            let reason = crate::l3_diff::ROUTER_MAC_NOT_UPDATED.to_string();
+            self.state.last_l3_drop_counts.insert((vrf, reason), routes);
         }
     }
 

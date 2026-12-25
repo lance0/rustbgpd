@@ -430,8 +430,45 @@ pub struct L3Plan {
     /// counters.
     pub drops: Vec<L3Drop>,
     /// Rows that `ops` adds only because they are in
-    /// [`L3OwnedState::missing`]. Their records already match.
+    /// [`L3OwnedState::missing`], or routes that stay while their Router MAC
+    /// changes.
     pub restores: BTreeSet<L3RowKey>,
+}
+
+/// Drop reason of [`L3Plan::routes_with_old_mac`]. The routes are installed.
+pub(crate) const ROUTER_MAC_NOT_UPDATED: &str = "router_mac_not_updated";
+
+impl L3Plan {
+    /// After the ops of this plan ran: the adds of routes that stay although
+    /// the FDB or neighbor row of their new Router MAC was not written, with
+    /// the Router MAC on record.
+    pub(crate) fn routes_with_old_mac<'a>(
+        &'a self,
+        owned: &'a L3OwnedState,
+    ) -> impl Iterator<Item = (&'a DataplaneOp, IpVrfId, MacAddress)> {
+        self.ops.iter().filter_map(|op| {
+            let DataplaneOp::AddRemoteIpRoute {
+                vrf_id,
+                prefix,
+                table_id,
+                l3vxlan_ifindex,
+                next_hop,
+                router_mac,
+            } = op
+            else {
+                return None;
+            };
+            let route = (*table_id, *prefix);
+            let old_mac = owned.installs.get(&route)?.router_mac;
+            let neighbor = owned.kernel_neighbors.get(&(*l3vxlan_ifindex, *next_hop));
+            let row = L3RowKey::Route(route);
+            (self.restores.contains(&row)
+                && !owned.missing.contains(&row)
+                && old_mac != *router_mac
+                && neighbor.is_none_or(|row| row.value != *router_mac))
+            .then_some((op, *vrf_id, old_mac))
+        })
+    }
 }
 
 /// Resolved install target derived from one `(vrf, prefix)` in

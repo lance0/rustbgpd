@@ -59,6 +59,22 @@ fn sent_with(h: &InMemoryHandle) -> MacAddress {
     router_mac
 }
 
+/// Sends the new Router MAC. Returns how many routes the report counts as
+/// installed, and how many of them as still using the old MAC.
+async fn change_mac(h: &mut Harness) -> (u32, u64) {
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), prefixes(mac(8))))
+        .unwrap();
+    counts(&wait_for_generation(h, 2).await)
+}
+
+fn counts(report: &rustbgpd_evpn::DataplaneReport) -> (u32, u64) {
+    let key = ("vrf101".to_string(), "router_mac_not_updated".to_string());
+    let old = report.ip_vrf_install_drop_counts.get(&key);
+    let installed = report.ip_vrf_installed_routes[&l3_vrf_id()];
+    (installed, old.copied().unwrap_or(0))
+}
+
 /// The new MAC is in use, the old FDB row is gone, and a withdrawal still
 /// removes every row.
 async fn finish(mut h: Harness, generation: u64) {
@@ -76,7 +92,7 @@ async fn finish(mut h: Harness, generation: u64) {
 async fn routes_stay_and_the_fdb_row_comes_first() {
     let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
     let before = h.handle.l3_op_log().len();
-    publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+    assert_eq!(change_mac(&mut h).await, (2, 0));
     assert_eq!(
         h.handle.l3_op_log()[before..],
         [
@@ -110,11 +126,13 @@ async fn a_failed_row_keeps_the_old_rows_until_a_later_pass() {
         for (name, fail) in failures {
             let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
             fail(&h.handle, op.clone());
-            publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+            assert_eq!(change_mac(&mut h).await, (2, 2), "{name}: {op:?}");
             let new = name == "no reply, written" && op == write_neighbor();
             let expected = if new { mac(8) } else { l3_router_mac() };
             assert_eq!(sent_with(&h.handle), expected, "{name}: {op:?}");
             next_periodic_report(&mut h).await;
+            let report = next_periodic_report(&mut h).await;
+            assert_eq!(counts(&report), (2, 0), "{name}: {op:?}");
             finish(h, 3).await;
         }
     }
@@ -127,15 +145,35 @@ async fn a_foreign_fdb_row_keeps_the_old_rows() {
     let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
     h.handle
         .pre_load_l3_vxlan_fdb(L3_IFINDEX, mac(8), ipa("10.9.9.9"), false);
-    publish_l3(&mut h, 2, &l3_ip_vrfs(), prefixes(mac(8))).await;
+    let mut report = change_mac(&mut h).await;
     for _ in 0..2 {
+        assert_eq!(report, (2, 2));
         assert_eq!(sent_with(&h.handle), l3_router_mac());
         assert!(!h.handle.l3_vxlan_fdb()[&(L3_IFINDEX, mac(8))].marked);
-        next_periodic_report(&mut h).await;
+        report = counts(&next_periodic_report(&mut h).await);
     }
     let removed = h.handle.force_remove_l3_vxlan_fdb(L3_IFINDEX, mac(8));
     assert!(removed.is_some());
-    next_periodic_report(&mut h).await;
+    assert_eq!(counts(&next_periodic_report(&mut h).await), (2, 0));
+    finish(h, 3).await;
+}
+
+/// Another program took over the neighbor entry of the VTEP. It stays, and
+/// the routes are reported until it is gone.
+#[tokio::test(start_paused = true)]
+async fn a_foreign_neighbor_is_reported() {
+    let (mut h, _) = spawn_l3_ready(prefixes(l3_router_mac())).await;
+    h.handle
+        .pre_load_l3_neighbor(L3_IFINDEX, hop(), mac(9), false);
+    let mut report = change_mac(&mut h).await;
+    for _ in 0..2 {
+        assert_eq!(report, (2, 2));
+        let neighbor = h.handle.l3_neighbors()[&(L3_IFINDEX, hop())];
+        assert_eq!((neighbor.router_mac, neighbor.marked), (mac(9), false));
+        report = counts(&next_periodic_report(&mut h).await);
+    }
+    h.handle.force_remove_l3_neighbor(L3_IFINDEX, hop());
+    assert_eq!(counts(&next_periodic_report(&mut h).await), (2, 0));
     finish(h, 3).await;
 }
 
