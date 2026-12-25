@@ -35,11 +35,11 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `everything` | 2 | 3 | 875,649 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
 | `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 3,019,490 |
-| `hold-prepared`: route and session changes, pages and prepared moves only | 2 | 4 | 1,592,145 |
-| `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 1,597,671 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 3,044,005 |
+| `hold-prepared`: route and session changes, pages and prepared moves only | 2 | 4 | 1,610,990 |
+| `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 1,615,354 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,270,617 |
-| `hold-injected`: route and session changes, pages and injected routes that pass the hold only | 2 | 4 | 2,015,336 |
+| `hold-injected`: route and session changes, pages and injected routes that pass the hold only | 2 | 4 | 2,036,572 |
 
 An event is a route change, a session change, a move, giving up the pages, the start of a hold, or an injected route that comes or goes in it. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
 
