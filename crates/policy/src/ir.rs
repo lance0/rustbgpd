@@ -26,10 +26,9 @@ use rustbgpd_wire::{AspaValidation, Prefix, RpkiValidation};
 
 use crate::datasets::{DatasetHandle, DatasetKind};
 use crate::engine::{
-    AsPathRegex, CommunityMatch, NeighborSetMatch, PolicyAction, RouteFamily, RouteModifications,
-    RouteType,
+    AsPathRegex, CommunityMatch, PolicyAction, RouteFamily, RouteModifications, RouteType,
 };
-use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet};
+use crate::sets::{AsPathSet, AsnSet, CommunitySet, NeighborSet, PrefixSet};
 
 /// Index of a match set within its owning [`CompiledChain`]'s table
 /// (`prefix_sets` or `community_sets`, per the referencing node).
@@ -682,11 +681,11 @@ pub enum MatchExpr {
     /// it counts toward [`CompiledChain::requires_peer_context`].
     NextHopNePeer,
     /// The evaluation peer matches a neighbor set (address, ASN, or
-    /// peer-group membership — OR within the set). Boxed: the set is
-    /// three `Vec`s (72 bytes) and would otherwise dominate every
+    /// peer-group membership — OR within the set). Boxed: the set holds
+    /// three `Vec`s and would otherwise dominate every
     /// `MatchExpr`'s size — And-children are walked as a contiguous
     /// `Vec`, so small nodes are cache locality.
-    NeighborIn(Box<NeighborSetMatch>),
+    NeighborIn(Box<NeighborSet>),
     /// The evaluation peer is known and matches **no** set member.
     /// Unlike `Not(NeighborIn(_))`, this never matches when the
     /// compared peer field is absent (an ungrouped peer has no
@@ -695,7 +694,7 @@ pub enum MatchExpr {
     /// (LAN-895). Reads peer identity, so like
     /// [`NeighborIn`](Self::NeighborIn) it counts toward
     /// [`CompiledChain::requires_peer_context`].
-    NeighborNe(Box<NeighborSetMatch>),
+    NeighborNe(Box<NeighborSet>),
     /// The route's source class equals this type.
     RouteTypeIs(RouteType),
     /// The route's source class differs from this type. Unlike
