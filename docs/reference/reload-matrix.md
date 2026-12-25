@@ -585,8 +585,11 @@ reload, nothing changes. Retry after the member leaves that roster.
 
 For an accept-any range (`remote_asn = 0`), the import policy at acceptance
 includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
-when enabled. Learning the local ASN in OPEN does not replace that policy.
-A later honor change skips live iBGP sessions. For retained routes,
+when enabled. Learning the local ASN in OPEN does not replace that policy:
+the client stays external until its session ends, so an unrelated reload keeps
+those rules and a later honor change reaches it. That change skips the
+sessions of static iBGP neighbors and of ranges whose `remote_asn` is the
+local ASN. For retained routes,
 rustbgpd compares the new rules with the policy the session actually
 used. Changing the range for future connections does not by itself
 install those rules on a live session.

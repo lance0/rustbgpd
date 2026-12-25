@@ -389,10 +389,11 @@ async fn scoped_honor_resolves_dataset_names_from_the_installed_catalog() {
     harness.shutdown().await;
 }
 
-/// A same-AS dynamic peer is excluded from the honor loop. Separately check
-/// the identity and pinned policy posture available at the resolution seam.
+/// The honor loop resolves a client of an accept-any range by its learned AS
+/// and the external class it was accepted with. It does not install the
+/// reserved deny that the client already runs again.
 #[tokio::test]
-async fn scoped_honor_dynamic_classification_and_same_as_admission_stay_distinct() {
+async fn scoped_honor_resolves_a_same_as_client_by_its_accepted_class() {
     let mut config = marker_fixture();
     config.neighbors.clear();
     config.global.ebgp_requires_policy = Some(true);

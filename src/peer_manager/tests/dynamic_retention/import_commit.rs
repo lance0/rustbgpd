@@ -1522,6 +1522,59 @@ async fn wildcard_accept_installs_the_external_honor_tail_before_learning_the_lo
     rib.abort();
 }
 
+/// A live client of the accept-any range that turned out to be in our AS.
+async fn internal_wildcard_member(
+    mgr: &mut PeerManager,
+    config: Config,
+    route_refresh: bool,
+) -> tokio::net::TcpStream {
+    let local = config.global.asn;
+    mgr.replace_current_config(config);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(mgr).await;
+    let mut open = restarting_open(local);
+    if route_refresh {
+        open.capabilities.push(Capability::RouteRefresh);
+    }
+    establish_with_open(mgr, &mut client, MEMBER, open).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].remote_asn, local);
+    client
+}
+
+/// ADR-0112: a client of an accept-any range stays external for as long as
+/// its session lives. A reload of something else therefore changes none of
+/// its rules, is not refused when the client has no Route Refresh, and
+/// leaves a reconnect admitted, which gets the same rules.
+#[tokio::test]
+async fn an_unrelated_reload_keeps_the_rules_of_an_internal_wildcard_member() {
+    for route_refresh in [true, false] {
+        let (mut mgr, _, rib) = manager_with_rib();
+        let honoring = |text: &str| {
+            let mut config = load_test_config(text);
+            config.global.honor_graceful_shutdown = true;
+            config.global.honor_blackhole = true;
+            config
+        };
+        let client = internal_wildcard_member(&mut mgr, honoring(CONFIG), route_refresh).await;
+        let member = key(MEMBER);
+        let accepted = mgr.peers[&member].import_policy.clone();
+        assert_eq!(accepted.as_ref().unwrap().policies.len(), 3);
+        let unrelated = "[policy.definitions.unrelated]\ndefault_action = ";
+        let edited = CONFIG.replace(
+            &format!("{unrelated}\"permit\""),
+            &format!("{unrelated}\"deny\""),
+        );
+        reload(&mut mgr, honoring(&edited)).await;
+        assert_eq!(mgr.peers[&member].import_policy, accepted);
+        assert!(mgr.dynamic_takeover_admitted(&member));
+        drop(client);
+        wait_until_member_leaves(&mut mgr).await;
+        let _client = accept(&mut mgr).await;
+        assert_eq!(mgr.peers[&member].import_policy, accepted);
+        rib.abort();
+    }
+}
+
 #[tokio::test]
 async fn disabling_an_honor_tail_the_supplier_never_installed_keeps_its_routes() {
     let (mut mgr, real, rib) = manager_with_rib();
