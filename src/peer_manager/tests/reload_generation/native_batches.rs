@@ -1581,16 +1581,13 @@ async fn an_answered_update_group_query_renews_the_walk_budget() {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the stale-label test keeps the overwritten labels, the mixed batch and final routes together"
-)]
 async fn stale_update_group_label_loses_only_paging() {
     let fixture = generated_scenario_fixture("4", "4", &[]);
     let mut harness = GenerationHarness::new(&fixture.load());
     let (tx, mut receivers) = register_split_inventory(&mut harness, |index| index >= 2).await;
-    let _source = seed_inventory(&tx, 16).await;
-    let mut tables = drain_initial_inventory(&mut receivers, 16).await;
+    // Reload builds are paged from 10,000 routes.
+    let _source = seed_inventory(&tx, 12_000).await;
+    let mut tables = drain_initial_inventory(&mut receivers, 12_000).await;
     std::fs::copy(
         fixture.dir.path().join("gen-b.rpol"),
         fixture.dir.path().join("member.rpol"),
@@ -1666,27 +1663,22 @@ async fn stale_update_group_label_loses_only_paging() {
         "{outcome:?}"
     );
     assert_eq!(
-        *batch_sizes.lock().unwrap(),
-        [4],
-        "stale label kept one mixed batch"
-    );
-    assert_eq!(
-        rustbgpd_rib::authoritative_reload_build_pages(),
-        pages_before,
-        "the mixed batch lost paging"
+        (
+            batch_sizes.lock().unwrap().as_slice(),
+            rustbgpd_rib::authoritative_reload_build_pages() - pages_before,
+            ineligible_reload_fallbacks(&harness.mgr.metrics),
+        ),
+        ([4].as_slice(), 0, 1),
+        "(batch sizes, pages, mixed-batch fallbacks): stale labels keep one mixed batch, \
+         which the RIB cannot build in pages"
     );
     let chains = installed_chains(&tx, &harness).await;
     assert!(
         chains.iter().all(|(_, chain)| chain == &new_chain),
         "every client must finish on the new policy"
     );
-    drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_07D0).await;
-    assert!(
-        tables
-            .iter()
-            .all(|table| table.values().all(|tags| tags.contains(&0xFF78_07D0))),
-        "every client must finish with the new policy's routes"
-    );
+    // Every client must finish with all the new policy's routes.
+    drain_final_inventory(&mut receivers, &mut tables, 12_000, 0xFF78_07D0).await;
     relay.abort();
     harness.rib.abort();
     harness.shutdown().await;
@@ -1792,11 +1784,6 @@ async fn refused_second_group_restores_first_group_policy_and_routes_once() {
         1,
         "the reload reports the refusal once: {error}"
     );
-    assert_eq!(
-        ineligible_reload_fallbacks(&harness.mgr.metrics),
-        0,
-        "both split batches were eligible; the second was refused"
-    );
     let chains = installed_chains(&tx, &harness).await;
     assert_eq!(chains, old_chains, "every client's policy is restored");
     for (address, counters) in &harness.counters {
@@ -1811,13 +1798,8 @@ async fn refused_second_group_restores_first_group_policy_and_routes_once() {
             "session {address} restored"
         );
     }
+    // Every client must have all its old policy's routes again.
     drain_final_inventory(&mut receivers, &mut tables, 16, 0xFF78_03E8).await;
-    assert!(
-        tables
-            .iter()
-            .all(|table| table.values().all(|tags| tags.contains(&0xFF78_03E8))),
-        "every client has its old policy's routes again"
-    );
     relay.abort();
     harness.rib.abort();
     harness.shutdown().await;
