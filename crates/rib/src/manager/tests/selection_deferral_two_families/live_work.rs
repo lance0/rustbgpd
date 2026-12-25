@@ -10,6 +10,7 @@ use std::task::{Context, Waker};
 
 mod conditions;
 mod loss;
+mod prepared_reload;
 mod reload_release;
 mod waiting_clients;
 
