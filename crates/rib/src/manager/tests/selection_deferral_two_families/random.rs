@@ -276,6 +276,7 @@ impl Client {
                 let stale = stale.filter(|_| !self.kept.may_be_injected(key));
                 let old = self.rows.remove(key).or(stale.map(|(row, _)| row));
                 self.owed.remove(key);
+                self.exempt.remove(key);
                 // A held route stays until the release, unless we injected it.
                 // A session can also withdraw, once each, the injected routes
                 // of the one before it, which the client may have kept over

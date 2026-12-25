@@ -7,8 +7,8 @@ use std::sync::Arc;
 use super::{ExactExportKey, LOCAL_PEER, PeerId, Prefix, RibManager};
 use crate::adj_rib_out::{AdjRibOut, SharedLocalSources};
 use crate::fast_hash::FastMap;
+use crate::manager::HoldWithdrawOwner;
 use crate::manager::update_groups::GroupRibOut;
-use crate::manager::{ExemptKey, HoldWithdrawOwner};
 
 /// What one cohort shares: a table of injected routes with thousands of
 /// rows is read once, not once for each client.
@@ -19,14 +19,19 @@ pub(super) struct MovedSources {
     /// rest.
     behind_own: FastMap<PeerId, Vec<(Prefix, u32)>>,
     /// Exempt rows of the old group that the new one lacks. Each client
-    /// keeps them itself: others in the new group, now or later, never had
-    /// them.
-    withdrawn: Vec<ExemptKey>,
+    /// keeps those that it had itself: others in the new group, now or
+    /// later, never had them.
+    withdrawn: Vec<(Prefix, u32)>,
 }
 
 impl MovedSources {
     pub(super) fn is_empty(&self) -> bool {
         self.shared.is_none() && self.withdrawn.is_empty()
+    }
+
+    /// The injected routes behind `peer`'s own ones.
+    pub(super) fn behind_own_rows(&self, peer: PeerId) -> usize {
+        self.behind_own.get(&peer).map_or(0, Vec::len)
     }
 }
 
@@ -62,7 +67,7 @@ impl RibManager {
                 }
             }
         }
-        let mut withdrawn: Vec<ExemptKey> = Vec::new();
+        let mut withdrawn = Vec::new();
         if self.helper_stale_may_hold_any() {
             withdrawn = old
                 .table
@@ -75,7 +80,7 @@ impl RibManager {
                             .local_export_source(&key.0, key.1)
                             .is_some_and(|local| local.deferral_exempt)
                 })
-                .map(|(&key, _)| key.into())
+                .map(|(&key, _)| key)
                 .collect();
         }
         MovedSources {
@@ -85,7 +90,17 @@ impl RibManager {
         }
     }
 
-    /// The rows that [`Self::commit_moved_member`] copies for one client.
+    /// The withdrawn rows that [`Self::commit_moved_member`] looks up for
+    /// `peer`.
+    pub(super) fn withdrawn_rows(&self, peer: PeerId, moved: &MovedSources) -> usize {
+        if self.helper_stale_may_hold(peer) {
+            moved.withdrawn.len()
+        } else {
+            0
+        }
+    }
+
+    /// The most ledger rows that a move reads for one client.
     pub(super) fn moved_ledger_rows(&self, source: usize, moved: &MovedSources) -> usize {
         let ledger = HoldWithdrawOwner::Group(source);
         let ledger = self.hold_exempt_withdrawn.get(&ledger);
@@ -112,12 +127,19 @@ impl RibManager {
         sent: bool,
     ) {
         // Their withdrawal may not reach the client before its session ends.
-        if !moved.withdrawn.is_empty() && self.helper_stale_may_hold(peer) {
-            self.record_hold_exempt_withdrawn(
-                HoldWithdrawOwner::Peer(peer),
-                moved.withdrawn.iter().cloned(),
-                "group_leave",
-            );
+        // The old group had them, but a control community or the encoder can
+        // have kept one from this client.
+        if self.withdrawn_rows(peer, moved) > 0 {
+            let rib = self.adj_ribs_out.get(&peer);
+            let had = moved.withdrawn.iter().filter(|key| {
+                #[cfg(test)]
+                super::super::slice_timing::record_work("moved_ledger", 1);
+                self.replacement_checkpoint(false);
+                rib.and_then(|rib| rib.local_export_source(&key.0, key.1))
+                    .is_some_and(|local| local.deferral_exempt)
+            });
+            let had: Vec<_> = had.copied().collect();
+            self.record_hold_exempt_withdrawn(HoldWithdrawOwner::Peer(peer), had, "group_leave");
         }
         // A control community can hide the old group's route from the client,
         // which then has an injected one. The new group may have neither.

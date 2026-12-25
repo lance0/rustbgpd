@@ -619,3 +619,91 @@ fn a_second_cohort_that_never_had_an_rtbh_keeps_the_learned_route() {
         assert!(has, "clean={clean}: the client never had the RTBH");
     }
 }
+
+/// A control community keeps an RTBH from one client of a group. A policy
+/// change takes it from all of them, and a learned route follows at the same
+/// prefix. After its next flap that client keeps the learned route in a hold.
+#[test]
+fn a_client_that_controls_kept_from_an_rtbh_keeps_the_learned_route() {
+    let other = [Prefix::V4(host(7, 1))];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    for (client, asn, had_rtbh) in [(OBSERVER, 65004, false), (MATE, 65005, true)] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        let mut clients = [(OBSERVER, 65004), (MATE, 65005)]
+            .map(|(peer, asn)| (peer, connect_under(&mut manager, peer, &[], asn, true)));
+        let communities = vec![rustbgpd_wire::COMMUNITY_BLACKHOLE, 65004];
+        inject_with_communities(&mut manager, prefix, communities);
+        for (peer, rx) in &mut clients {
+            let sent = std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|update| update.announce.iter().any(|route| route.prefix == key.0));
+            assert_eq!(sent, *peer == MATE);
+        }
+        set_policy(&mut manager, &[key.0]);
+        delete(&mut manager, prefix);
+        set_policy(&mut manager, &other);
+        announce(&mut manager, [prefix]);
+        let has = has_key_in_the_next_hold(
+            &mut manager,
+            client,
+            key,
+            |manager| withdraw_received(manager, prefix),
+            |manager| connect_under(manager, client, &other, asn, true),
+        );
+        assert_eq!(has, !had_rtbh, "{client}");
+    }
+}
+
+/// A policy change that takes many RTBHs away looks them up for each client
+/// that moves. Those lookups are no more than the two tables have rows; the
+/// rest of the clients move on their own.
+#[test]
+fn a_policy_change_bounds_the_withdrawn_rtbhs_it_looks_up() {
+    for clients in [8, 32] {
+        let mut manager = manager_with_dormant_waiter();
+        // The smallest table that is not moved in one turn.
+        manager.initial_member_replays.min_routes = Some(1);
+        let routes = manager.initial_member_replay_min_routes();
+        let peers: Vec<_> = (0..clients)
+            .map(|n| Ipv4Addr::new(192, 0, 2, 100 + n))
+            .collect();
+        let mut receivers: Vec<_> = peers
+            .iter()
+            .map(|&peer| connect_waiter_for(&mut manager, peer, &[FAMILY]))
+            .collect();
+        let peers: Vec<_> = peers.into_iter().map(peer_v4).collect();
+        let prefixes: Vec<_> = (0..routes).map(|index| host(1, index)).collect();
+        for &prefix in &prefixes {
+            inject_rtbh(&mut manager, prefix);
+            for client in &mut receivers {
+                while client.try_recv().is_ok() {}
+            }
+        }
+        let denied: Vec<_> = prefixes.iter().map(|&prefix| Prefix::V4(prefix)).collect();
+        let policy = deny_prefixes_chain(&denied);
+        let read = || {
+            let work = crate::manager::slice_timing::group_work();
+            ["moved_source", "moved_ledger"].map(|stage| work.get(stage).copied().unwrap_or(0))
+        };
+        let before = read();
+        let (reply, mut response) = oneshot::channel();
+        let command = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: super::super::update_groups::batch_replacements(&peers, &policy),
+            reply,
+        };
+        manager.handle_update(command);
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        let after = read();
+        let pending = response.try_recv().unwrap().unwrap();
+        let moved = peers.len() - pending.len();
+        // The new table is empty.
+        assert_eq!(
+            [after[0] - before[0], after[1] - before[1], moved],
+            [routes, routes, 1],
+            "clients={clients}"
+        );
+    }
+}

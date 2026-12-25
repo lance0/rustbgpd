@@ -69,6 +69,10 @@ impl LocalSources {
         }
         if shadowed {
             self.hidden.insert(key);
+            if (self.shared.as_ref()).is_some_and(|rows| rows.rows.len() == self.hidden.len()) {
+                self.shared = None;
+                self.hidden = FastSet::default();
+            }
         }
         match source {
             Some(source) => self.own.insert(key, source) && !shadowed,
@@ -199,6 +203,13 @@ mod tests {
         }
         assert_eq!((rows.own.len(), rows.hidden.len()), (0, 0), "no copies");
         assert_eq!(rows.len(), 4);
+        rows.set(key(0), Some(source(2, true)));
+        for n in 1..4 {
+            assert!(rows.shared.is_some());
+            assert!(rows.set(key(n), None));
+        }
+        assert!(rows.shared.is_none() && rows.hidden.is_empty(), "let go");
+        assert_eq!((rows.len(), rows.get(&key(0))), (1, Some(&source(2, true))));
         rows.share(Some(shared));
         assert_eq!((rows.len(), rows.get(&key(0))), (4, Some(&source(1, true))));
         rows.clear();

@@ -5295,7 +5295,7 @@ impl RibManager {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
-                        charged += ledger_rows;
+                        charged += ledger_rows + moved.behind_own_rows(member.peer);
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
                         });
@@ -11164,6 +11164,10 @@ impl RibManager {
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
         // The same for the routes that records of sent routes gain.
         let mut record_growth = correction_visits;
+        // And for the withdrawn blackholes looked up for each member, which
+        // a small table does not limit.
+        let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
+        let moved = self.moved_sources(source, destination);
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11264,6 +11268,17 @@ impl RibManager {
                     &mut probe_cache,
                 )
             };
+            if handback.is_some() && result.is_ok() {
+                let rows = self.withdrawn_rows(peer, &moved);
+                if let Some(left) = withdrawn_lookups.checked_sub(rows) {
+                    withdrawn_lookups = left;
+                } else {
+                    result = Err((
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn looks up no further member's withdrawn blackholes",
+                    ));
+                }
+            }
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
                 // A member is handed back once its list is too long, and that
@@ -11408,7 +11423,6 @@ impl RibManager {
                 .expect("installed destination")
                 .tombstones = tombstones;
         }
-        let moved = self.moved_sources(source, destination);
         let mut shared_sources = None;
         for &peer in members.iter() {
             self.replacement_checkpoint(false);
