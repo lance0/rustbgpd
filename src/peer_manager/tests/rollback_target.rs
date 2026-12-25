@@ -3,6 +3,7 @@ use super::*;
 fn context() -> PolicySnapshotContext {
     PolicySnapshotContext {
         forward: LazyRibBudget::default(),
+        forward_labels: BTreeMap::new(),
         preparation_timed_out: false,
         rollback: LazyRibBudget::default(),
         clean_state_window: CleanStateQueryWindow::default(),
@@ -42,6 +43,88 @@ async fn resume_without_a_batch_id_hands_the_suffix_back_before_prepare() {
         rx.try_recv(),
         Err(tokio::sync::mpsc::error::TryRecvError::Empty)
     ));
+}
+
+/// Labels only decide which clients share a command. Clients without one, in
+/// no group or in a group larger than one command are each restored once, and
+/// groups keep the forward order.
+#[tokio::test]
+async fn restore_sends_every_client_once_whatever_its_label() {
+    let peer = |index: u8| PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, index));
+    let labels: Vec<String> = (0..204_u8)
+        .map(|index| match index {
+            0 => String::new(),
+            1 => "slow_peer".to_string(),
+            _ if index % 2 == 1 => "group:9".to_string(),
+            _ => "group:4".to_string(),
+        })
+        .collect();
+    let replacements = (0..204)
+        .map(|index| PeerExportPolicyReplacement {
+            peer: peer(index),
+            export_policy: None,
+            original_registration: None,
+        })
+        .collect();
+    let (rib_tx, mut rib_rx) = tokio::sync::mpsc::channel(1);
+    let (enqueued, _enqueued) = oneshot::channel();
+    let (progress, _progress) = tokio::sync::watch::channel(None);
+    let task = tokio::spawn(restore_export_policies_in_rib(
+        None,
+        rib_tx,
+        replacements,
+        labels,
+        enqueued,
+        progress,
+    ));
+    let mut commands: Vec<Vec<PeerId>> = Vec::new();
+    while let Some(update) = rib_rx.recv().await {
+        let restored = |replacements: Vec<PeerExportPolicyReplacement>| {
+            (replacements.iter().rev())
+                .map(|row| PeerExportPolicyRestoreReceipt::Restored {
+                    peer: row.peer,
+                    original_matched: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        let peers = |replacements: &[PeerExportPolicyReplacement]| {
+            replacements.iter().map(|row| row.peer).collect()
+        };
+        match update {
+            RibUpdate::RestorePeerExportPolicies {
+                replacements,
+                reply,
+            } => {
+                commands.push(peers(&replacements));
+                let _ = reply.send(Ok(ExportPolicyRestoreOutcome::Committed(restored(
+                    replacements,
+                ))));
+            }
+            RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            } => {
+                commands.push(peers(&replacements));
+                let _ = reply.send(Ok(restored(replacements)));
+            }
+            _ => panic!("unexpected RIB command"),
+        }
+    }
+    // Forward order inside a command, newest clients first across commands.
+    assert_eq!(
+        commands,
+        [
+            (4..204).step_by(2).map(peer).collect::<Vec<_>>(),
+            vec![peer(2)],
+            (5..204).step_by(2).map(peer).collect(),
+            vec![peer(3)],
+            vec![peer(0), peer(1)],
+        ]
+    );
+    let receipts = task.await.unwrap().unwrap();
+    assert!(
+        (receipts.iter().map(PeerExportPolicyRestoreReceipt::peer)).eq((0..204).rev().map(peer))
+    );
 }
 
 impl PeerManager {
