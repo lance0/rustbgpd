@@ -1470,12 +1470,13 @@ fn shaped(shape: Shape, pages: u16) -> (RibManager, mpsc::Sender<RibUpdate>, Vec
         Shape::PerClientBest => *per_client_best = true,
         Shape::PeerPolicy => {
             let mut policy = deny_prefixes_chain(&[prefixes(1)[0]]);
-            policy.policies[0].policy.entries[0].match_neighbor_set =
-                Some(rustbgpd_policy::NeighborSetMatch {
-                    addresses: vec![],
+            policy.policies[0].policy.entries[0].match_neighbor_set = Some(
+                rustbgpd_policy::NeighborSetMatch {
                     remote_asns: vec![u32::MAX],
-                    peer_groups: vec![],
-                });
+                    ..Default::default()
+                }
+                .into(),
+            );
             *export_policy = Some(PolicyChain::from_named(policy.policies));
         }
         Shape::OrfRefreshed => negotiated_orf_recv.push(V4),

@@ -58,11 +58,14 @@ fn deny_prefix_chain_peer_context(prefix: Ipv4Prefix) -> PolicyChain {
         Ipv4Prefix::new(Ipv4Addr::new(192, 168, 255, 0), 24),
         PolicyAction::Deny,
     );
-    never_matching.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65099],
-        peer_groups: vec![],
-    });
+    never_matching.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65099],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     PolicyChain::new(vec![Policy {
         entries: vec![never_matching, statement(prefix, PolicyAction::Deny)],
         default_action: PolicyAction::Permit,

@@ -5,11 +5,14 @@ use super::*;
 #[test]
 fn neighbor_set_matches_peer_address() {
     let mut statement = stmt(None, PolicyAction::Deny, vec![]);
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
-        remote_asns: vec![],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            remote_asns: vec![],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     let policy = Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -34,11 +37,14 @@ fn neighbor_set_matches_peer_address() {
 #[test]
 fn neighbor_set_matches_peer_group_or_asn() {
     let mut statement = stmt(None, PolicyAction::Deny, vec![]);
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65020],
-        peer_groups: vec!["ix-rs".to_string()],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65020],
+            peer_groups: vec!["ix-rs".to_string()],
+        }
+        .into(),
+    );
     let policy = Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -248,11 +254,14 @@ fn next_hop_match_requires_exact_address() {
 #[test]
 fn requires_peer_context_true_for_toml_neighbor_set() {
     let mut statement = stmt(None, PolicyAction::Deny, vec![]);
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65020],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65020],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     let chain = PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -321,11 +330,14 @@ policy med-tag {
 #[test]
 fn requires_peer_context_survives_share_and_clone() {
     let mut statement = stmt(None, PolicyAction::Deny, vec![]);
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))],
-        remote_asns: vec![],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))],
+            remote_asns: vec![],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     let chain = PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,

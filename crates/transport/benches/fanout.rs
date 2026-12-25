@@ -298,11 +298,14 @@ fn representative_export_chain() -> PolicyChain {
 
 fn peer_context_export_chain() -> PolicyChain {
     let mut miss = blank_stmt();
-    miss.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: Vec::new(),
-        remote_asns: vec![65_099],
-        peer_groups: Vec::new(),
-    });
+    miss.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: Vec::new(),
+            remote_asns: vec![65_099],
+            peer_groups: Vec::new(),
+        }
+        .into(),
+    );
     miss.action = PolicyAction::Deny;
     PolicyChain::new(vec![Policy {
         entries: vec![miss],
