@@ -25,7 +25,7 @@ const SOURCE_JOB: &str = "source_departure";
     reason = "each flag is an independent observation of the actor"
 )]
 pub(super) struct Turn {
-    paging: bool,
+    pub(super) paging: bool,
     /// The source's rows, those GR-stale, and those retained in all.
     rows: [usize; 3],
     /// `OTHER` has a row at the followed prefix.
