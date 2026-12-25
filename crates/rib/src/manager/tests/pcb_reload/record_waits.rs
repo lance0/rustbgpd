@@ -627,14 +627,20 @@ async fn a_busy_resync_leaves_turns_for_a_due_marker() {
 async fn a_busy_resync_leaves_turns_for_input() {
     thread_local! {
         static TAKEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static FEEDS: std::cell::RefCell<Vec<mpsc::Receiver<OutboundRouteUpdate>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
     for (step, idle) in [(1, false), (11, true)] {
         TAKEN.set(0);
-        let (feeds, _feeds) = std::sync::mpsc::channel();
+        let (feeds, owed_feeds) = std::sync::mpsc::channel();
         let (keep, _kept) = std::sync::mpsc::channel();
         let owe = |manager: &mut RibManager, peer: PeerId| {
             crate::loc_rib::TEST_PAGE_ROWS.set(64);
             owe_routes(8192, feeds)(manager, peer);
+            FEEDS.set(owed_feeds.try_iter().collect());
+            // The clients read after each turn. A resync sends each of them
+            // at most this much, however fast the build is.
+            manager.outbound_row_credit_override = Some(1024);
             if idle {
                 keep.send(spend_credit(manager)).unwrap();
             }
@@ -644,6 +650,11 @@ async fn a_busy_resync_leaves_turns_for_input() {
             }));
         };
         let due = |manager: &RibManager| {
+            FEEDS.with_borrow_mut(|feeds| {
+                for feed in feeds {
+                    while feed.try_recv().is_ok() {}
+                }
+            });
             let waits = TAKEN.get() < 6;
             assert!(
                 !waits || !manager.owing_peers.is_empty(),
