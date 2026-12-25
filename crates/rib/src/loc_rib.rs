@@ -1559,6 +1559,13 @@ impl LocRib {
         self.routes.len()
     }
 
+    /// Make room for `prefixes` in an empty table. Without it the parts of the
+    /// table, which fill alike, all grow within a few pages.
+    pub(crate) fn reserve_prefixes(&mut self, prefixes: usize, checkpoint: &mut impl FnMut()) {
+        debug_assert_eq!(self.routes.len(), 0, "rows move away from scans");
+        self.routes.reserve_count_with(prefixes, checkpoint);
+    }
+
     /// Best routes per family pair, `[first, second]`: unicast, `FlowSpec`,
     /// VPN and labeled split `[IPv4, IPv6]`; BGP-LS splits
     /// `[linkstate, linkstate_vpn]`. O(1) from maintained counts.

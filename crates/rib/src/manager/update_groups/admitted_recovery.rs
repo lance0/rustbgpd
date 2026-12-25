@@ -2858,7 +2858,8 @@ impl AdmittedRecovery {
         // A parked record is one of them. Search only the overlays with a key
         // inside this page.
         let keys: Vec<_> = keys.collect();
-        let (first, last) = (keys.iter().min(), keys.iter().max());
+        debug_assert!(keys.is_sorted(), "a page is in key order");
+        let (first, last) = (keys.first(), keys.last());
         let overlays: Vec<_> = self
             .records
             .iter()
