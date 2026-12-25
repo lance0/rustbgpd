@@ -1150,12 +1150,21 @@ fn orf_gate_holds_back_only_its_own_family() {
 }
 
 fn announce(manager: &mut RibManager, prefixes: impl IntoIterator<Item = Ipv4Prefix>) {
+    announce_from(manager, SOURCE, 100, prefixes);
+}
+
+fn announce_from(
+    manager: &mut RibManager,
+    source: Ipv4Addr,
+    local_pref: u32,
+    prefixes: impl IntoIterator<Item = Ipv4Prefix>,
+) {
     manager.handle_update(RibUpdate::RoutesReceived {
-        peer: peer_v4(SOURCE),
-        session_id: u64::from(SOURCE.octets()[3]),
+        peer: peer_v4(source),
+        session_id: u64::from(source.octets()[3]),
         announced: prefixes
             .into_iter()
-            .map(|prefix| make_route_with_lp(prefix, SOURCE, 100))
+            .map(|prefix| make_route_with_lp(prefix, source, local_pref))
             .collect(),
         withdrawn: vec![],
         flowspec_announced: vec![],
@@ -2359,6 +2368,17 @@ fn connect_waiter_for(
     address: Ipv4Addr,
     families: &[(Afi, Safi)],
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    connect_client(manager, address, families, false)
+}
+
+/// [`connect_waiter_for`], also for a client that gets the best route of the
+/// others where its own is the best.
+fn connect_client(
+    manager: &mut RibManager,
+    address: Ipv4Addr,
+    families: &[(Afi, Safi)],
+    best_of_others: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = peer_v4(address);
     let session_id = u64::from(address.octets()[3]);
     manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
@@ -2375,10 +2395,13 @@ fn connect_waiter_for(
     let (tx, rx) = mpsc::channel(64);
     let mut up = super::lifecycle::test_peer_up(peer, session_id, tx);
     if let RibUpdate::PeerUp {
-        sendable_families, ..
+        sendable_families,
+        per_client_best,
+        ..
     } = &mut up
     {
         *sendable_families = families.to_vec();
+        *per_client_best = best_of_others;
     }
     manager.handle_update(up);
     rx
