@@ -17,7 +17,7 @@ use super::schema::{
 use super::schema::{
     MAX_POLICY_CACHE_ENTRIES, ManagedBridgeNetdevConfig, ManagedL3VxlanNetdevConfig,
     ManagedNetdevsConfig, ManagedSvdVxlanNetdevConfig, ManagedVlanUpperNetdevConfig,
-    ManagedVrfNetdevConfig, ManagedVxlanNetdevConfig, Rfc8212PolicySource,
+    ManagedVrfNetdevConfig, ManagedVxlanNetdevConfig, OverlayIndexModeConfig, Rfc8212PolicySource,
 };
 use super::{
     ChunkedSetStore, Config, ConfigError, DEFAULT_HOLD_TIME, InboundAdmissionConfig, Neighbor,
@@ -2369,8 +2369,36 @@ impl Config {
         }
 
         self.push_inert_gr_timer_advisories(&mut advisories);
+        self.push_esi_overlay_index_advisory(&mut advisories);
 
         advisories
+    }
+
+    /// Append one advisory that names the IP-VRFs with
+    /// `overlay_index_mode = "esi"`.
+    fn push_esi_overlay_index_advisory(&self, advisories: &mut Vec<ConfigAdvisory>) {
+        let esi_vrfs = self
+            .evpn_ip_vrfs
+            .iter()
+            .filter(|vrf| vrf.overlay_index_mode == OverlayIndexModeConfig::Esi)
+            .map(|vrf| vrf.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if !esi_vrfs.is_empty() {
+            advisories.push(ConfigAdvisory {
+                headline: "overlay_index_mode = \"esi\" originates routes that no known receiver forwards.",
+                detail: format!(
+                    "IP-VRFs: {esi_vrfs}.\n\
+                     Their EVPN Type 5 routes carry an Ethernet Segment as overlay index\n\
+                     (RFC 9136 section 4.3). No receiver that was tested, or found\n\
+                     documented, forwards traffic to such a prefix; rustbgpd itself keeps\n\
+                     the route in the BGP table and does not install it. Use\n\
+                     \"interface_less\" or \"gateway_ip\" unless you know that your receivers\n\
+                     resolve it."
+                )
+                .into(),
+            });
+        }
     }
 
     /// Append one advisory per peer group or static neighbor whose effective

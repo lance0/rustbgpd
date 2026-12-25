@@ -64,10 +64,11 @@
 //! A Gateway Address route has a kernel next hop of its own: the gateway
 //! for IPv4, a link-local address made from its MAC for IPv6. It has its
 //! own neighbor row, and an FDB row that carries the VNI of the
-//! gateway's Type 2 route. An ESI route still uses the VTEP as next hop.
-//! Either can need the FDB or neighbor row of an ordinary (interface-less)
-//! route with another value. The ordinary route then stays and the
-//! overlay-index route is dropped as [`L3Drop::RouterMacConflict`].
+//! gateway's Type 2 route. It can need the FDB or neighbor row of an
+//! ordinary (interface-less) route with another value. The ordinary route
+//! then stays and the overlay-index route is dropped as
+//! [`L3Drop::RouterMacConflict`]. The projection refuses received ESI
+//! routes, so none reaches this diff.
 //!
 //! ## Apply / withdraw order
 //!
@@ -209,8 +210,9 @@ pub struct InstallState {
 pub enum L3RouteTargetSet {
     /// Route with one next hop.
     Single { next_hop: IpAddr },
-    /// Future all-active route install. Members are sorted and
-    /// de-duplicated by the EVPN projection layer.
+    /// Route with several VTEPs. No received route has this shape now;
+    /// earlier versions installed it, and their rows must still be adopted
+    /// and removed. Members are sorted and de-duplicated.
     AllActive { next_hops: Vec<IpAddr> },
 }
 
