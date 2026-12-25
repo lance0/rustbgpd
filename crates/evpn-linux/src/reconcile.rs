@@ -15006,6 +15006,7 @@ fn l3_mac_change_held<'a>(
             let open = state.l3_adoption_open();
             // Whether a route over `row` is not announced over it any more. One
             // that is removed first is still the old one if it is on record here.
+            // One that goes to `dst` with this MAC gets there sooner without a wait.
             let left_over = |row: &(u32, IpAddr), route, ours: bool| {
                 let route = L3RowKey::Route(route);
                 let removed = planned.removed.contains(&route);
@@ -15013,8 +15014,13 @@ fn l3_mac_change_held<'a>(
                     Some(DataplaneOp::AddRemoteIpRoute {
                         l3vxlan_ifindex,
                         next_hop,
+                        router_mac,
                         ..
-                    }) if (*l3vxlan_ifindex, *next_hop) == *row => false,
+                    }) if (*l3vxlan_ifindex, *next_hop) == *row
+                        || (*l3vxlan_ifindex, *router_mac) == fdb =>
+                    {
+                        false
+                    }
                     // The cleanup keeps it, and its replacement can wait for
                     // this row. So the takeover time ends the wait.
                     Some(_) => open || removed,
