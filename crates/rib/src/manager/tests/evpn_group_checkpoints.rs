@@ -553,13 +553,9 @@ fn capture_states(rtc: bool, non_client: bool) -> OwnedPass {
             .unwrap()
             .sendable
             .push((Afi::Ipv4, Safi::RtConstrain));
-        pass.manager.peer_rt_membership.insert(
-            pass.peers[5],
-            RtcMembership {
-                has_default: true,
-                entries: Vec::new(),
-            },
-        );
+        pass.manager
+            .peer_rt_membership
+            .insert(pass.peers[5], RtcMembership::from_entries(true, Vec::new()));
     }
     if non_client {
         pass.manager.group_ribs.get_mut(&gid).unwrap().is_rr_client = false;
