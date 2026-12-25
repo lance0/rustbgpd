@@ -500,6 +500,24 @@ resolved.
   versions. Newer versions no longer sort all previously sent routes again for
   each batch; 400,000 routes took about 18 s in the same test.
 
+- **One dynamic neighbor in our own AS could make every reload fail (affected:
+  v0.90.0 and older).** This needs `honor_graceful_shutdown` or
+  `honor_blackhole` in `[global]`, and a connected client in our own AS that
+  came in through a `[[dynamic_neighbors]]` range with `remote_asn = 0`, the
+  default. If the client does not support Route Refresh, any reload that changes
+  a neighbor, group or policy is refused as a whole with
+  `policy_preflight_rejected` and the client's address, even when the change has
+  nothing to do with it. If it does support Route Refresh, the reload works but
+  removes the honor rule from this client. A route it tagged
+  `GRACEFUL_SHUTDOWN` then gets its normal preference back, and one tagged
+  `BLACKHOLE` can be sent on to other neighbors. The rule returns when the
+  client connects again.
+  On these versions, give such clients a range with `remote_asn` set to the local
+  AS. They then never get the rules, as any iBGP neighbor. A reload that adds
+  the range is refused too while the client is connected, so run
+  `rbgp neighbor ADDRESS disable` first, reload, and then
+  `rbgp neighbor ADDRESS enable`.
+
 - **After a policy reload, a route-server client's advertised count
   (`prefixes_sent`) could be too high (affected: v0.90.0).** This concerns
   clients with `per_client_best` that use control communities. A reload can
@@ -1065,7 +1083,8 @@ resolved.
 - **RFC 8326 receiver gating is scoped to non-confederation topologies.**
   When `[global] honor_graceful_shutdown = true`, the implicit chain-
   tail demotion rule fires only on EBGP peers. The current EBGP gate
-  is a simple `neighbor.remote_asn != self.global.asn` comparison.
+  compares the configured `remote_asn` with the local ASN; clients of an
+  accept-any dynamic range always count as EBGP.
   This is correct for traditional EBGP/iBGP topologies (which is all
   rustbgpd supports today). RFC 5065 support is rejected under the
   current roadmap. If a future recorded decision revives confederations,

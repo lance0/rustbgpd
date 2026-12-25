@@ -690,7 +690,7 @@ fn insert_dialing_source_with_retry(
                 export_policy: None,
                 pending_inbound: None,
                 is_dynamic: false,
-                rfc8212_external: false,
+                rfc8212_external: true,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
                 next_dynamic_range: None,

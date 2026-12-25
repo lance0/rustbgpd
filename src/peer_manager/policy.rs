@@ -2637,7 +2637,7 @@ impl PeerManager {
         through: u64,
     ) -> Option<(RetainedImportOwner, bool)> {
         let live = self.peers.get(key);
-        let counted = live.is_some_and(|p| p.remote_asn != self.local_asn);
+        let counted = live.is_some_and(|p| p.rfc8212_external);
         let matching = live.filter(|m| m.transport_config.rib_peer.get() == Some(peer));
         if let Some(successor) = matching.filter(|m| !m.is_dynamic) {
             // Static takeovers inherit the stopped supplier's delivery gate.
@@ -8832,8 +8832,6 @@ impl PeerManager {
         if !redrive {
             let previous = self.replace_current_config(next);
             if self.import_retention_scope.is_none() {
-                // Wildcard accepts that learned our ASN skip the live
-                // eBGP walk but may have ended with an external honor tail.
                 self.claim_retained_dynamic_imports(&previous, ImportEdit::Honor(step));
             }
             self.reconcile_stale_dynamic_max_prefix_restarts();
@@ -8890,8 +8888,7 @@ impl PeerManager {
             .peers
             .iter()
             .filter(|(_, managed)| {
-                managed.remote_asn != self.local_asn
-                    && !managed.dynamic_policy_deferred(&next_config, false)
+                managed.rfc8212_external && !managed.dynamic_policy_deferred(&next_config, false)
             })
             .map(|(peer, _)| peer.clone())
             .collect();
@@ -9071,8 +9068,7 @@ impl PeerManager {
             .peers
             .iter()
             .filter(|(_, managed)| {
-                managed.remote_asn != self.local_asn
-                    && !managed.dynamic_policy_deferred(&next_config, false)
+                managed.rfc8212_external && !managed.dynamic_policy_deferred(&next_config, false)
             })
             .map(|(peer, _)| peer.clone())
             .collect();

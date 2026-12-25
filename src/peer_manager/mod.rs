@@ -722,8 +722,11 @@ struct ManagedPeerState {
     /// reproduce later: an accept-any (`remote_asn = 0`) range's child has its
     /// sentinel overwritten by the ASN learned from OPEN, so a re-resolution
     /// keyed on `remote_asn` alone could reclassify a live external session as
-    /// iBGP and silently drop its reserved deny. Every later chain
-    /// re-resolution for this peer feeds it back in as `external_pinned`.
+    /// iBGP and silently drop its reserved deny or its implicit
+    /// `honor_graceful_shutdown` / `honor_blackhole` rules. Every later chain
+    /// re-resolution for this peer feeds it back in as `external_pinned`, and
+    /// an honor change visits the peers it marks. What the session does on the
+    /// wire follows the negotiated ASN instead.
     rfc8212_external: bool,
     /// Durable, non-secret TCP-AO protection identity used when the bounded
     /// session-state query times out or the task has exited.
