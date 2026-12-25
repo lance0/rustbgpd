@@ -386,7 +386,20 @@ impl L3Drop {
         }
     }
 
-    /// The prefix, unless it only waits for its IP-VRF.
+    /// The prefix, if it runs on a later route than the refused one.
+    pub(crate) fn prefix_on_fallback(&self) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
+        match self {
+            Self::RouterMacConflict {
+                vrf_id,
+                prefix,
+                fallback_installed: true,
+                ..
+            } => Some((*vrf_id, *prefix)),
+            _ => None,
+        }
+    }
+
+    /// The prefix, unless it only waits for its IP-VRF or has another route.
     #[must_use]
     pub(crate) fn refused_prefix(&self) -> Option<(IpVrfId, EvpnIpPrefixValue)> {
         match self {

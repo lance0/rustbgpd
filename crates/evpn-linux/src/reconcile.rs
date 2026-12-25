@@ -67,7 +67,7 @@ use crate::diff::{Plan, compute_diff, peer_sync_target};
 use crate::enforcement::{SegmentService, build_bum_enforcement_status, hidden_blocked_ports};
 use crate::error::{DataplaneError, FailureClass, ProbeError};
 use crate::l3_adoption::{AdoptedL3VxlanFdbTarget, L3RowKey, own_route_metric};
-use crate::l3_diff::{L3Hop, L3ResolutionReceipt, StaleL3Hop, StaleL3Route};
+use crate::l3_diff::{L3Drop, L3Hop, L3ResolutionReceipt, StaleL3Hop, StaleL3Route};
 use crate::snapshot::{
     ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
     KernelSnapshot, KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry,
@@ -3709,11 +3709,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for drop in &l3_plan.drops {
                 tracing::debug!(?drop, "L3 install drop");
             }
-            let refused_l3: BTreeSet<_> = l3_plan
-                .drops
-                .iter()
-                .filter_map(crate::l3_diff::L3Drop::refused_prefix)
-                .collect();
             self.state.last_l3_drop_counts =
                 crate::l3_diff::drop_counts_by_vrf_reason(&l3_plan.drops, intent.ip_vrfs.as_ref());
             // Prune retry entries whose op left the plan (withdrawn or
@@ -4573,7 +4568,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .collect();
             self.reap_adopted_l3(
                 intent.remote_ip_prefixes.as_ref(),
-                &refused_l3,
+                &l3_plan.drops,
                 intent.ip_vrfs.as_ref(),
                 &scope,
                 &ready_l3vxlan_ifindex,
@@ -8111,7 +8106,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn reap_adopted_l3(
         &mut self,
         desired: &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable,
-        refused: &BTreeSet<(IpVrfId, EvpnIpPrefixValue)>,
+        drops: &[L3Drop],
         ip_vrfs: &rustbgpd_evpn::ip_vrf::IpVrfTable,
         scope: &IpVrfTable,
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
@@ -8166,6 +8161,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // `desired_fdb`: per desired prefix with a Ready VRF,
         // `(l3vxlan_ifindex, route next hop)` and `(l3vxlan_ifindex,
         // router_mac)`.
+        let refused: BTreeSet<_> = drops.iter().filter_map(L3Drop::refused_prefix).collect();
+        let on_fallback: BTreeSet<_> = drops
+            .iter()
+            .filter_map(L3Drop::prefix_on_fallback)
+            .collect();
         let mut desired_route_keys: BTreeSet<(u32, EvpnIpPrefixValue)> = BTreeSet::new();
         let mut desired_neighbor_keys: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
         let mut desired_fdb_keys: BTreeSet<(u32, MacAddress)> = BTreeSet::new();
@@ -8176,6 +8176,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             if let Some(vrf) = ip_vrfs.get_by_id(*vrf_id) {
                 desired_route_keys.insert((vrf.table_id, *prefix));
+            }
+            // The rows of the fallback are claimed when this pass gets to the
+            // neighbors. Those of the refused `entry` are not wanted.
+            if on_fallback.contains(&(*vrf_id, *prefix)) {
+                continue;
             }
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
                 for next_hop in entry.route_next_hops() {
@@ -9149,10 +9154,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             desired_vrfs.insert(*vrf_id);
             if let Some(ifindex) = ready_l3vxlan_ifindex.get(vrf_id) {
-                for next_hop in entry.route_next_hops() {
-                    wanted.insert(ReceiptKey::Neighbor((*ifindex, *next_hop)));
+                // The plan may use a fallback route of the prefix.
+                for entry in desired.candidates_for(*vrf_id, *prefix) {
+                    for next_hop in entry.route_next_hops() {
+                        wanted.insert(ReceiptKey::Neighbor((*ifindex, *next_hop)));
+                    }
+                    wanted.insert(ReceiptKey::Fdb((*ifindex, entry.router_mac)));
                 }
-                wanted.insert(ReceiptKey::Fdb((*ifindex, entry.router_mac)));
                 if entry.targets.next_hops().len() >= 2 {
                     wanted.insert(ReceiptKey::Group(
                         crate::group_state::L3NhgKey::new(*vrf_id, *ifindex, entry.router_mac),

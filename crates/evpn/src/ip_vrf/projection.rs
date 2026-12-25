@@ -798,14 +798,19 @@ fn insert_project_entry(
         *kept = entry;
         return;
     }
-    let best = matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. });
-    let closed = table
-        .fallbacks
-        .get(&key)
-        .and_then(|fallbacks| fallbacks.last())
-        .is_some_and(|route| matches!(route.kind, RemoteIpPrefixKind::InterfaceLess));
-    if best && !closed && entry.is_installable() {
-        table.fallbacks.entry(key).or_default().push(entry);
+    // Several PEs announce one gateway: an equal route is no other choice.
+    if !matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. })
+        || *kept == entry
+        || !entry.is_installable()
+    {
+        return;
+    }
+    let fallbacks = table.fallbacks.entry(key).or_default();
+    let closed = fallbacks
+        .last()
+        .is_some_and(|route| route.kind == RemoteIpPrefixKind::InterfaceLess);
+    if !closed && !fallbacks.contains(&entry) {
+        fallbacks.push(entry);
     }
 }
 
