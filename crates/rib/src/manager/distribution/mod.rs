@@ -38,7 +38,7 @@ use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::admitted_recovery::{
     AdmittedKeyView, AdmittedRecovery, OnReservationRefusal, SnapshotHandle,
 };
-use super::update_groups::{GroupMembership, GroupRibOut};
+use super::update_groups::{GroupMembership, GroupRibOut, WithdrawnSlot};
 use super::{
     AuthoritativeTransitionReceipt, PendingRouteChunk, PendingRoutesReceived,
     PolicyFilteredRouteKey, RibManager, UnicastPrefixPeers,
@@ -78,7 +78,7 @@ mod unicast;
 mod vpn;
 
 pub(in crate::manager) use export_memo::{
-    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers,
+    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers, TypedExport,
 };
 pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,
@@ -426,7 +426,8 @@ fn shape_with_rows<'a>(
         for (route, position) in rows {
             let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
             if source_exclusion != Some(route.peer) && !proof.contains(&key) {
-                shape[usize::from(AdmittedKeyView::outside(fresh_position(route, *position)))] += 1;
+                let outside = proof.outside(route.prefix, fresh_position(route, *position));
+                shape[usize::from(outside)] += 1;
             }
         }
     });
@@ -540,7 +541,8 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     /// Explicit family replay re-emits even a wire-equivalent action change.
     pub(in crate::manager) force_unicast_replay: bool,
     /// This live grouped delta has exact pre-stage admission for unheld
-    /// families. Initial dumps, resyncs and release pages never set it.
+    /// families, and its member owes no resync of them. Initial dumps,
+    /// resyncs and release pages never set it.
     pub(in crate::manager) clean_sibling_delta: bool,
     /// A resync, or the replay of one family. For which unicast families, if
     /// they are not held, it names every row that the peer should have. Every
@@ -576,6 +578,10 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) bgpls_withdraw: Vec<crate::route::BgpLsRouteKey>,
     pub(in crate::manager) vpn_announce: Arc<Vec<crate::route::VpnRibRoute>>,
     pub(in crate::manager) vpn_withdraw: Vec<crate::route::VpnRibRouteKey>,
+    /// The group pass the VPN rows come from. What the member held before it
+    /// is read only if an exact probe fails, so no other member builds a set
+    /// of those keys.
+    pub(in crate::manager) vpn_member_stage: Option<super::update_groups::VpnMemberStage<'a>>,
     pub(in crate::manager) labeled_announce: Vec<crate::route::LabeledRibRoute>,
     pub(in crate::manager) labeled_withdraw: Vec<crate::route::LabeledRibRouteKey>,
     pub(in crate::manager) rtc_announce: Vec<crate::route::RtcRibRoute>,
@@ -4043,12 +4049,28 @@ impl<'a> ExportTarget<'a> {
     /// an explain dry run takes the IR-level non-counting evaluation so
     /// a one-shot operator query cannot skew `rbgp policy stats` — the
     /// two are pinned to agree by the policy crate's parity tests.
-    fn evaluate_export_chain(
+    ///
+    /// `ctx` runs only if something reads it: a live target with no chain
+    /// permits the route as it is, and the context is several attribute
+    /// scans for every route and receiver.
+    fn evaluate_export_chain<'r>(
         &mut self,
         export_pol: Option<&PolicyChain>,
-        ctx: &RouteContext<'_>,
+        ctx: impl FnOnce() -> RouteContext<'r>,
     ) -> (rustbgpd_policy::PolicyResult, PolicyEvaluation) {
-        self.evaluate_export_chain_in(export_pol, ctx, None)
+        if export_pol.is_none() && self.trace().is_none() {
+            return (
+                rustbgpd_policy::PolicyResult::permit(),
+                PolicyEvaluation {
+                    action: PolicyAction::Permit,
+                    matched_policy: None,
+                    eval_error: None,
+                },
+            );
+        }
+        #[cfg(test)]
+        super::slice_timing::record_work("export_policy_context", 1);
+        self.evaluate_export_chain_in(export_pol, &ctx(), None)
     }
 
     fn evaluate_export_chain_in(
@@ -5330,7 +5352,6 @@ impl RibManager {
                 let first = moved.is_none();
                 let moved =
                     moved.unwrap_or_else(|| manager.moved_sources(source, destination));
-                let ledger_rows = manager.moved_ledger_rows(source, &moved);
                 let mut spent =
                     first && !moved.is_empty() && manager.poll_budget_spent(poll_start);
                 while !spent && !prepared.as_slice().is_empty() {
@@ -5347,7 +5368,8 @@ impl RibManager {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
-                        charged += ledger_rows + moved.behind_own_rows(member.peer);
+                        charged += manager.withdrawn_rows(member.peer, &moved);
+                        charged += moved.behind_own_rows(member.peer);
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
                         });
@@ -6325,6 +6347,11 @@ impl RibManager {
         let admission = match admission {
             Ok(admission) => admission,
             Err(failure) => {
+                if self.held_policy_retry_parked(peer)
+                    && !self.refused_blackholes(peer, &batch).is_empty()
+                {
+                    self.set_held_policy_resync_due(peer, true);
+                }
                 batch.retire_with(
                     &mut || self.replacement_checkpoint(false),
                     #[cfg(test)]
@@ -6456,10 +6483,24 @@ impl RibManager {
                     Ok(true) => held_proof_reserved = true,
                     Ok(false) => {}
                     Err(error) => {
+                        // A refused page parks a resync that has not run yet
+                        // and may withdraw a deleted blackhole. Once parked,
+                        // it stays so: page and resync would take turns.
+                        let resync_due = batch.held_policy_release_page
+                            && self.dirty_peers.contains(&peer)
+                            && !self.selection_partial_caught_up(peer)
+                            && !self.held_policy_retry_parked(peer);
+                        self.set_held_policy_resync_due(peer, resync_due);
                         self.record_group_recovery_refusal(peer, error, false);
                         let mut stop = protect_old;
-                        if resync_owes {
-                            let withdraw = self.recorded_withdrawals(peer, &batch);
+                        if protect_old || resync_owes {
+                            // The sweep of the old policy withdraws the other
+                            // rows, but a hold does not keep a blackhole back.
+                            let withdraw = if resync_owes {
+                                self.recorded_withdrawals(peer, &batch)
+                            } else {
+                                self.refused_blackholes(peer, &batch)
+                            };
                             withdrawals_only = !withdraw.is_empty();
                             if withdrawals_only {
                                 // Withdrawing needs no room, and makes some. The
@@ -6476,7 +6517,8 @@ impl RibManager {
                                 shared_unicast_precommit = None;
                                 fresh_unicast = None;
                                 held_proof_reserved = true;
-                            } else {
+                                stop = false;
+                            } else if resync_owes {
                                 stop = !self.owe_recorded_withdrawals(peer, error);
                             }
                         }
@@ -6685,7 +6727,10 @@ impl RibManager {
                                 }
                             }
                             None => {
-                                candidate_refused = true;
+                                // The release sends all of a held family, so
+                                // a change in it costs no pass now.
+                                candidate_refused |=
+                                    !(batch.clean_sibling_delta && held_families[slot]);
                                 continue;
                             }
                         }
@@ -6924,6 +6969,7 @@ impl RibManager {
             mut bgpls_withdraw,
             mut vpn_announce,
             mut vpn_withdraw,
+            vpn_member_stage,
             mut labeled_announce,
             mut labeled_withdraw,
             mut rtc_announce,
@@ -7211,13 +7257,29 @@ impl RibManager {
                 })
                 .flatten()
                 .and_then(Result::ok);
+            // The members of a VPN group that share one payload prove it the
+            // same way, from an equal member's probes of this pass.
+            let shared_vpn_stage = vpn_member_stage.filter(|member| {
+                !vpn_announce.is_empty()
+                    && family_lengths.iter().sum::<usize>() == vpn_announce.len()
+                    && member.announces_all(&vpn_announce)
+                    && !self.peer_unexportable.contains_key(&peer)
+            });
+            #[cfg(test)]
+            let shared_vpn_stage =
+                shared_vpn_stage.filter(|_| !self.test_force_exact_export_slow_path);
+            let reused_maximum = reused_maximum.or_else(|| {
+                shared_vpn_stage.and_then(|member| member.reuse_probe(snapshot.as_ref()))
+            });
+            #[cfg(any(test, feature = "bench-internals"))]
+            let reused_rows = announce.len() + vpn_announce.len();
             if reused_maximum.is_some() {
                 #[cfg(any(test, feature = "bench-internals"))]
                 {
                     self.adj_rib_out_commit_stats.exact_probe_cache_reuses = self
                         .adj_rib_out_commit_stats
                         .exact_probe_cache_reuses
-                        .saturating_add(announce.len());
+                        .saturating_add(reused_rows);
                 }
             }
             let candidates = if reused_maximum.is_some() {
@@ -7316,6 +7378,17 @@ impl RibManager {
                     &candidates,
                     &mut || self.replacement_checkpoint(true),
                 );
+                if let Some(member) = shared_vpn_stage
+                    && cardinality_correct
+                    && let Some(longest) = results
+                        .iter()
+                        .inspect(|_| self.replacement_checkpoint(false))
+                        .try_fold(0, |longest: usize, result| {
+                            result.as_ref().ok().map(|ok| longest.max(ok.encoded_len))
+                        })
+                {
+                    member.keep_probe(snapshot, longest, MAX_SHARED_UNICAST_PROBE_COHORTS);
+                }
                 if cache_eligible
                     && cardinality_correct
                     && results
@@ -7376,7 +7449,7 @@ impl RibManager {
                                 })
                                 .count()
                         },
-                        |result| usize::from(result.encoded_len > 0) * announce.len(),
+                        |result| usize::from(result.encoded_len > 0) * reused_rows,
                     ));
             }
 
@@ -7474,6 +7547,17 @@ impl RibManager {
                         .and_then(|precommit| precommit.lazy_group_prior)
                     {
                         previously_advertised.extend(materialize_clean_group_prior(self, lazy));
+                    }
+                    if let Some(member) = vpn_member_stage {
+                        let rejected = self.peer_unexportable.get(&peer);
+                        previously_advertised.extend(
+                            member
+                                .prior_keys(peer, || {
+                                    self.replacement_checkpoint_at("selection_vpn", false);
+                                })
+                                .map(ExactExportKey::Vpn)
+                                .filter(|key| !rejected.is_some_and(|keys| keys.contains(key))),
+                        );
                     }
                     if let Some(rib_out) = self.adj_ribs_out.get(&peer) {
                         previously_advertised.extend(
@@ -8734,11 +8818,7 @@ impl RibManager {
                 }
             }
             if !queued_exempt_withdrawals.is_empty() {
-                self.record_hold_exempt_withdrawn(
-                    super::HoldWithdrawOwner::Peer(peer),
-                    queued_exempt_withdrawals,
-                    "family_commit",
-                );
+                self.record_hold_exempt_withdrawn(peer, queued_exempt_withdrawals, "family_commit");
             }
         }
         // The table is up to date, so the gauges and the receipt below agree.
@@ -11259,6 +11339,8 @@ impl RibManager {
         // a small table does not limit.
         let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
         let moved = self.moved_sources(source, destination);
+        // Who held each withdrawn route, once for all members without a hold.
+        let mut withdrawn_slots = None;
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11348,13 +11430,17 @@ impl RibManager {
                     "rs-control member needs individual delivery for fallback, hold or refusal",
                 ))
             } else {
+                let slots = (!held).then(|| {
+                    &**withdrawn_slots
+                        .get_or_insert_with(|| self.withdrawn_slots(source, &inventory.withdraw))
+                });
                 self.prepare_batched_member_envelopes(
                     peer,
                     source,
                     destination,
                     view,
                     &inventory.withdraw,
-                    held,
+                    slots,
                     encode,
                     &mut probe_cache,
                 )
@@ -11684,6 +11770,25 @@ impl RibManager {
         true
     }
 
+    /// The [`WithdrawnSlot`] of each withdrawn key, in the same order. All of
+    /// them come from the group table that the moving members still use.
+    fn withdrawn_slots(
+        &self,
+        source: usize,
+        withdraw: &[(Prefix, u32)],
+    ) -> Vec<Option<WithdrawnSlot>> {
+        let group = &self.group_ribs[&source];
+        let rs_control = !self.peer_rs_control.is_empty();
+        self.replacement_checkpoint(true);
+        let slots = withdraw.iter().map(|(prefix, path_id)| {
+            self.replacement_checkpoint(false);
+            #[cfg(test)]
+            super::slice_timing::record_work("withdrawn_row_search", 1);
+            group.withdrawn_slot(prefix, *path_id, rs_control)
+        });
+        slots.collect()
+    }
+
     /// Prepare one clean cohort member's reserved wire delta: the
     /// shared announce payload (split horizon via
     /// `announce_source_exclusion`, encode-once via the shared cell)
@@ -11692,6 +11797,8 @@ impl RibManager {
     /// everything against the member's exact-export snapshot before
     /// reserving anything; the caller admits envelopes after committing
     /// memberships. A preparation failure leaves the wire untouched.
+    /// `withdrawn_slots` is `None` for a member with a selection hold: its
+    /// own record names the keys it holds.
     #[expect(
         clippy::too_many_lines,
         clippy::too_many_arguments,
@@ -11704,7 +11811,7 @@ impl RibManager {
         destination: usize,
         inventory: &super::update_groups::BatchedTransitionInventory,
         shared_withdraw: &[(Prefix, u32)],
-        held: bool,
+        withdrawn_slots: Option<&[Option<WithdrawnSlot>]>,
         shared_encode: Option<&Arc<crate::update::SharedGroupEncode>>,
         probe_cache: &mut SharedUnicastProbeCache,
     ) -> Result<Vec<ReservedEnvelope>, (PacedFallbackCause, &'static str)> {
@@ -11731,7 +11838,7 @@ impl RibManager {
         // from its own source (split horizon) or from an rs-control member
         // it was suppressed toward.
         let rs_control = self.rs_control_context(peer);
-        let source_group = self.group_ribs.get(&source);
+        let source_group = &self.group_ribs[&source];
         let refused = self.peer_unexportable.get(&peer);
         // A key the member's encoder refused was never sent, so withdrawing
         // it would retract a route the wire never carried (ADR-0099 §F).
@@ -11744,20 +11851,20 @@ impl RibManager {
         };
         let mut supplement_withdraw: Vec<(Prefix, u32)> = shared_withdraw
             .iter()
+            .enumerate()
             .inspect(|_| self.replacement_checkpoint(false))
-            .filter(|(prefix, path_id)| {
-                if held {
+            .filter(|&(at, key)| {
+                let (prefix, path_id) = key;
+                if let Some(slots) = withdrawn_slots {
+                    source_group.member_retained(slots[at], peer, key, rs_control)
+                        && !refused_by_encoder(prefix, *path_id)
+                } else {
                     self.initial_group_admitted(peer).is_some_and(|proof| {
                         proof.contains(&ExactExportKey::Unicast(*prefix, *path_id))
                     }) && !self.frozen_unicast_withdraw(peer, prefix, *path_id)
-                } else {
-                    let retains = source_group.is_none_or(|group| {
-                        group.member_retains(peer, prefix, *path_id, rs_control)
-                    });
-                    retains && !refused_by_encoder(prefix, *path_id)
                 }
             })
-            .copied()
+            .map(|(_, key)| *key)
             .chain(
                 supplement
                     .into_iter()
@@ -11772,7 +11879,7 @@ impl RibManager {
                     }),
             )
             .collect();
-        if held {
+        if withdrawn_slots.is_none() {
             supplement_withdraw.sort_unstable();
             supplement_withdraw.dedup();
         }
@@ -14087,11 +14194,27 @@ impl RibManager {
             .collect()
     }
 
+    fn withdraw_replaced_exempt_rows(
+        &self,
+        peer: PeerId,
+        batch: &mut OutboundCommitBatch<'_>,
+        keep: &[bool],
+    ) {
+        let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, keep);
+        if !replaced.is_empty() {
+            if let Some(shared) = batch.shared_withdraw.take() {
+                batch.withdraw = shared.to_vec();
+            }
+            batch.withdraw.extend(replaced);
+        }
+    }
+
     /// The unicast families that a resync or a replay to a member without a
     /// record settles, each of them even if it has no row for the member. A
-    /// slow member that left its group without a record is one too. Of
-    /// the held ones it keeps the local RTBH rows that it can place on the
-    /// wire or off it, and that changed. The others wait for the release.
+    /// slow member that left its group without a record is one too. A change
+    /// of VPN routes settles none, but needs no record either. Of the held
+    /// families it keeps the local RTBH rows that it can place on the wire or
+    /// off it, and that changed. The others wait for the release.
     /// [`Self::filter_deferred_unicast_recovery`] has dropped the frozen rows.
     fn released_without_record(
         &self,
@@ -14099,7 +14222,11 @@ impl RibManager {
         batch: &mut OutboundCommitBatch<'_>,
         staged: bool,
     ) -> Option<[bool; 2]> {
-        let complete = batch.complete?;
+        // A member that is up to date gets a change of its VPN routes as it is.
+        // Those of a held family are gone from the batch.
+        let vpn_change = batch.clean_sibling_delta
+            && !(batch.vpn_announce.is_empty() && batch.vpn_withdraw.is_empty());
+        let complete = batch.complete.or(vpn_change.then_some([false; 2]))?;
         if (self.grouped_member_of(peer).is_none()
             && !self.private_common_admission_incomplete(peer))
             || !self.selection_resync_held(peer)
@@ -14127,6 +14254,23 @@ impl RibManager {
         }
         let held = [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)));
         Some([0, 1].map(|at| complete[at] && !held[at]))
+    }
+
+    /// Add keys that every member of `gid` still has to the group's list.
+    fn note_withdrawals(&mut self, gid: usize, owed: Vec<(Prefix, u32)>) {
+        self.with_staged_group(gid, |group, readiness, live| {
+            group.tombstones.reserve(owed.len());
+            for key in owed {
+                super::checkpoint_with_summary_reader(
+                    readiness,
+                    Some("noted_withdrawal"),
+                    false,
+                    live,
+                );
+                group.tombstones.insert(key);
+            }
+        });
+        self.refresh_group_residue_gauge();
     }
 
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
@@ -14159,13 +14303,7 @@ impl RibManager {
             .collect();
         let mut partial = keep.iter().any(|keep| !keep);
         if partial {
-            let replaced = self.replaced_exempt_rows(peer, &batch.unicast.announce, &keep);
-            if !replaced.is_empty() {
-                if let Some(shared) = batch.shared_withdraw.take() {
-                    batch.withdraw = shared.to_vec();
-                }
-                batch.withdraw.extend(replaced);
-            }
+            self.withdraw_replaced_exempt_rows(peer, batch, &keep);
             batch
                 .unicast
                 .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
@@ -14176,12 +14314,16 @@ impl RibManager {
         let unrecorded = self.grouped_member_of(peer).filter(|_| {
             !self.dirty_peers.contains(&peer) && !self.pending_group_admitted.contains_key(&peer)
         });
+        let noted = unrecorded
+            .and_then(|gid| self.group_ribs.get(&gid))
+            .map(|group| &group.tombstones);
         let mut owed = Vec::new();
         let mut retain_withdrawal = |(prefix, path_id): &(Prefix, u32)| {
             super::gate_row_checkpoint(self);
             let frozen = self.frozen_unicast_withdraw(peer, prefix, *path_id);
             partial |= frozen;
-            if frozen && unrecorded.is_some() {
+            // The other members of a pass bring the same keys.
+            if frozen && noted.is_some_and(|noted| !noted.contains(&(*prefix, *path_id))) {
                 owed.push((*prefix, *path_id));
             }
             !frozen
@@ -14202,15 +14344,8 @@ impl RibManager {
         } else {
             batch.withdraw.retain(retain_withdrawal);
         }
-        if !owed.is_empty()
-            && let Some(group) = unrecorded.and_then(|gid| self.group_ribs.get_mut(&gid))
-        {
-            let noted = group.tombstones.len();
-            group.tombstones.extend(owed);
-            // The other members of a pass bring the same keys.
-            if group.tombstones.len() != noted {
-                self.refresh_group_residue_gauge();
-            }
+        if let Some(gid) = unrecorded.filter(|_| !owed.is_empty()) {
+            self.note_withdrawals(gid, owed);
         }
         if batch.vpn_announce.iter().any(|route| {
             super::gate_row_checkpoint(self);
@@ -15460,6 +15595,7 @@ impl RibManager {
                         if self.unicast_pass_reaches(peer, best_changed, all_affected) {
                             // Keep withdrawals missed while shared staging
                             // advanced the desired table until the final resync.
+                            self.unpark_resync_of_deleted_blackhole(peer, all_affected);
                             self.defer_unsent_outbound_pass(
                                 peer,
                                 member_of,
@@ -15518,6 +15654,9 @@ impl RibManager {
                         && !parked_delta
                         && self.dirty_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer);
+                    if change_event && is_dirty && member_of.is_none() {
+                        self.unpark_resync_of_deleted_blackhole(peer, all_affected);
+                    }
                     // `is_force` peers are dirty-equivalent for prefix enumeration AND
                     // bypass the AdjRibOut equality suppression in the per-prefix
                     // helpers — see `RibUpdate::RefreshPeerOutbound` rationale on
@@ -17844,7 +17983,6 @@ impl RibManager {
                             && self.selection_deferred_any()
                             && member_of.is_some_and(|gid| group_stage.contains_key(&gid))
                             && self.admission_proof_refused(peer)
-                            && self.has_live_unicast_sibling(peer)
                             && !self.owes_live_limit_recovery(peer)
                             && self.selection_resync_held(peer)
                             && !self.pending_regroup_baseline.contains_key(&peer);

@@ -50,6 +50,7 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
 use std::sync::Arc;
@@ -3266,4 +3267,160 @@ async fn linux_reconcile_actor_removes_old_rows_of_a_refused_prefix() {
 
     shutdown.cancel();
     actor_join.await.unwrap();
+}
+
+#[tokio::test]
+async fn linux_reconcile_actor_moves_router_macs_without_misdirected_ipv4_packets() {
+    router_mac_moves(
+        "linux_reconcile_actor_moves_router_macs_without_misdirected_ipv4_packets",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn linux_reconcile_actor_moves_router_macs_without_misdirected_ipv6_packets() {
+    router_mac_moves(
+        "linux_reconcile_actor_moves_router_macs_without_misdirected_ipv6_packets",
+        true,
+    )
+    .await;
+}
+
+/// Packets for each prefix leave while Router MACs go from one VTEP to
+/// another, with the same daemon and with a new one. None may go to a wrong
+/// VTEP.
+async fn router_mac_moves(test: &str, v6: bool) {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    /// (prefix, VTEP, Router MAC) of each route.
+    type Routes = &'static [(u8, u8, u8)];
+    // The last part of a case is what follows 300 ms later.
+    const CASES: [(&str, Routes, Routes, Option<Routes>); 4] = [
+        (
+            "the old VTEP gets a new MAC",
+            &[(0, 0, 0), (1, 1, 1)],
+            &[(0, 0, 2), (1, 1, 0)],
+            None,
+        ),
+        (
+            "swap",
+            &[(0, 0, 0), (1, 1, 1)],
+            &[(0, 0, 1), (1, 1, 0)],
+            None,
+        ),
+        (
+            "rotation",
+            &[(0, 0, 0), (1, 1, 1), (2, 2, 2)],
+            &[(0, 0, 1), (1, 1, 2), (2, 2, 0)],
+            None,
+        ),
+        (
+            "the old VTEP is announced later",
+            &[(0, 0, 0), (1, 1, 1)],
+            &[(1, 1, 0)],
+            Some(&[(0, 0, 2), (1, 1, 0)]),
+        ),
+    ];
+
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 install test");
+        return;
+    }
+    let local_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x01]);
+    let vtep = |i: u8| match v6 {
+        true => format!("2001:db8:ffff::{}", i + 2),
+        false => format!("10.0.0.{}", i + 2),
+    };
+    let host = |i: u8| match v6 {
+        true => format!("2001:db8:10{i}::1"),
+        false => format!("10.5{i}.0.1"),
+    };
+    let (family, local, client) = match v6 {
+        true => ("6", "2001:db8:ffff::1", "2001:db8:1::1"),
+        false => ("4", LOCAL_VTEP, "172.16.1.1"),
+    };
+    if !is_inner() {
+        let ns = NetnsFixture::create("mac-moves");
+        setup_topology(&ns, TABLE_ID, L3VNI, local, local_mac);
+        ns.exec("ip", &["link", "add", "uplink", "type", "dummy"]);
+        ns.exec("ip", &["link", "set", "uplink", "up"]);
+        ns.exec("ip", &["addr", "add", client, "dev", "vrf-test"]);
+        for i in 0..3 {
+            let (vtep, mac) = (vtep(i), format!("02:00:00:00:01:0{i}"));
+            ns.exec("ip", &["route", "add", &vtep, "dev", "uplink"]);
+            ns.exec(
+                "ip",
+                &["neigh", "add", &vtep, "lladdr", &mac, "dev", "uplink"],
+            );
+        }
+        run_inner(&ns, test);
+        return;
+    }
+
+    let ip_vrfs = actor_ip_vrfs_with(local.parse().unwrap(), local_mac);
+    let intent = |generation, routes: Routes| {
+        let mut table = RemoteIpPrefixTable::new();
+        for &(prefix, at, mac) in routes {
+            let prefix = match host(prefix).parse().unwrap() {
+                IpAddr::V4(ip) => rustbgpd_evpn::EvpnIpPrefixValue::V4(Ipv4Prefix::new(ip, 32)),
+                IpAddr::V6(ip) => {
+                    rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(ip, 128))
+                }
+            };
+            let mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x50 + mac]);
+            let entry = RemoteIpPrefixEntry::single(prefix, vtep(at).parse().unwrap(), L3VNI, mac);
+            table.insert_resolved(IpVrfId::new(L3VNI).unwrap(), entry);
+        }
+        actor_intent(generation, ip_vrfs.clone(), table)
+    };
+    for restart in [false, true] {
+        for (name, before, after, later) in CASES {
+            let context = format!("{name}, restart {restart}");
+            let mut actor = spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+            actor.0.send(intent(1, before)).unwrap();
+            wait_for_report_generation(&mut actor.1, 1).await;
+            let script = include_str!("scripts/router-mac-traffic.py");
+            let mut traffic = Command::new("python3")
+                .args(["-c", script, family, client])
+                .args(
+                    before
+                        .iter()
+                        .map(|&(p, v, _)| format!("{}={}", host(p), vtep(v))),
+                )
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut out = BufReader::new(traffic.stdout.take().unwrap()).lines();
+            assert_eq!(out.next().unwrap().unwrap(), "ready");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if restart {
+                actor.3.abort();
+                assert!(actor.3.await.unwrap_err().is_cancelled());
+                actor = spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+            }
+            for (generation, routes) in [(2, Some(after)), (3, later)] {
+                let Some(routes) = routes else { continue };
+                if generation == 3 {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+                actor.0.send(intent(generation, routes)).unwrap();
+                wait_for_report_generation(&mut actor.1, generation).await;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(traffic.stdin.take());
+            for _ in before {
+                let line = out.next().unwrap().unwrap();
+                println!("{context}: host, right VTEP, wrong VTEP, longest gap in ms: {line}");
+                let fields: Vec<_> = line.split(' ').collect();
+                assert!(fields[1].parse::<u32>().unwrap() > 100, "{context}: {line}");
+                assert_eq!(fields[2], "0", "{context}: {line}");
+            }
+            assert!(traffic.wait().unwrap().success());
+            actor.2.cancel();
+            actor.3.await.unwrap();
+        }
+    }
 }

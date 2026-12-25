@@ -481,11 +481,14 @@ pub(super) fn community_chain(community: u32) -> PolicyChain {
 /// A chain with a peer-set criterion (matches on peer ASN).
 pub(super) fn peer_context_chain() -> PolicyChain {
     let mut statement = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8));
-    statement.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65099],
-        peer_groups: vec![],
-    });
+    statement.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65099],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     PolicyChain::new(vec![Policy {
         entries: vec![statement],
         default_action: PolicyAction::Permit,
@@ -862,6 +865,64 @@ fn distribution_clones_metrics_once_per_pass() {
             Err(mpsc::error::TryRecvError::Empty)
         ));
     }
+}
+
+/// What a chain's statements read is worked out when the chain is compiled.
+/// Sending more routes to a group asks again for each route, but must not
+/// walk the statements again.
+#[test]
+fn distribution_walks_no_policy_statements_per_route() {
+    let walks = |routes: u8| {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peers = [1, 2].map(|host| peer_v4(Ipv4Addr::new(10, 63, 2, host)));
+        let mut outbound = peers.map(|peer| {
+            let (outbound_tx, outbound_rx) = mpsc::channel(8);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65_000,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: Some(deny_chain(Ipv4Prefix::new(
+                    Ipv4Addr::new(198, 18, 0, 0),
+                    24,
+                ))),
+                sendable_families: ipv4_sendable(),
+                is_ebgp: false,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            });
+            outbound_rx
+        });
+        assert!(
+            peers
+                .iter()
+                .all(|&peer| manager.grouped_member_of(peer).is_some())
+        );
+        let before = rustbgpd_policy::ir::CHAIN_READ_WALKS.get();
+        distribute_direct_routes(
+            &mut manager,
+            Ipv4Addr::new(192, 0, 2, 6),
+            (0..routes).map(|index| Ipv4Prefix::new(Ipv4Addr::new(203, 0, index, 0), 24)),
+        );
+        let walks = rustbgpd_policy::ir::CHAIN_READ_WALKS.get() - before;
+        for receiver in &mut outbound {
+            let mut announced = 0;
+            while let Ok(update) = receiver.try_recv().map(delivered) {
+                announced += update.announce.len();
+            }
+            assert_eq!(announced, usize::from(routes));
+        }
+        walks
+    };
+    assert_eq!([walks(8), walks(32)], [0, 0]);
 }
 
 /// A plain route-server-shaped group whose members are also route sources
@@ -20599,11 +20660,13 @@ fn retire_watch(
 /// [`peer_context_chain`] matching `asn`: peer-dependent, so never grouped.
 fn peer_context_chain_for(asn: u32) -> PolicyChain {
     let mut chain = peer_context_chain();
-    chain.policies[0].policy.entries[0]
-        .match_neighbor_set
-        .as_mut()
-        .unwrap()
-        .remote_asns = vec![asn];
+    chain.policies[0].policy.entries[0].match_neighbor_set = Some(
+        NeighborSetMatch {
+            remote_asns: vec![asn],
+            ..NeighborSetMatch::default()
+        }
+        .into(),
+    );
     chain
 }
 
@@ -22937,65 +23000,6 @@ async fn canceled_optional_preparation_returns_the_healthy_scan_to_the_founder()
     assert_eq!(ends, 1);
 }
 
-#[tokio::test(start_paused = true)]
-async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
-    let (manager, members, _receivers) = direct_clean_transition_manager(1, 0, None);
-    let mut manager = manager.with_eor_grace(super::eor_grace::grace(&members));
-    manager.outbound_row_credit_override = None;
-    distribute_direct_routes(&mut manager, OVERLAP_SOURCE, (0..2050).map(overlap_prefix));
-    manager.first_group_build_min_routes = 1;
-    let _founder = join_overlap_founder(&mut manager, 1);
-    let (reply, mut prepared) = oneshot::channel();
-    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
-        preparation: None,
-        peer: members[0],
-        export_policy: None,
-        reply,
-    });
-    competing_policy_destination::compare_handed_off_destination(&mut manager);
-    prepared.try_recv().unwrap().unwrap();
-    let gid = manager.paced_policy_destination.unwrap();
-    assert_eq!(manager.prepared_destination, Some(gid));
-
-    let route = super::eor_grace::local_route(88);
-    let prefix = route.prefix;
-    let (reply, mut injected) = oneshot::channel();
-    manager.handle_update(RibUpdate::InjectRoute { route, reply });
-    drain_route_chunks(&mut manager);
-    injected.try_recv().unwrap().unwrap();
-    assert!(manager.group_ribs[&gid].table.get(&prefix, 0).is_some());
-    let (reply, mut removed) = oneshot::channel();
-    manager.handle_update(RibUpdate::WithdrawInjected {
-        prefix,
-        path_id: 0,
-        allow_missing: false,
-        owner: String::new(),
-        override_owner: false,
-        reply,
-    });
-    drain_route_chunks(&mut manager);
-    assert!(removed.try_recv().unwrap().unwrap().removed);
-    let owner = super::super::HoldWithdrawOwner::Group(gid);
-    assert!(manager.hold_exempt_withdrawn[&owner].contains(&(prefix, 0).into()));
-
-    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
-        prepared_batch: None,
-        peer: members[0],
-        export_policy: None,
-    });
-    assert!(!manager.hold_exempt_withdrawn.contains_key(&owner));
-    assert!(!manager.group_ribs.contains_key(&gid));
-    assert_eq!(
-        manager.advance_optional_destination_retirement(),
-        crate::loc_rib::REGISTRATION_PAGE_SIZE
-    );
-    assert!(!manager.first_group_slot_available());
-    while manager.optional_destination_retirement_active() {
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(manager.first_group_slot_available());
-}
-
 mod action_repair;
 mod alternate_writes;
 mod authoritative_cohort;
@@ -23082,6 +23086,611 @@ fn rtc_membership_changes_keep_refused_vpn_counts_exact_after_resync() {
         manager.handle_rtc_routes_received(peer, vec![interest.clone()], vec![]);
         check(&manager);
         drain(&mut receiver);
+    }
+}
+
+#[test]
+fn vpn_distribution_holds_at_most_one_staged_group_at_once() {
+    for groups in [2usize, 17] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut receivers = Vec::with_capacity(groups);
+        let mut seen_gids = HashSet::new();
+        for i in 0..groups {
+            let peer = peer_v4(Ipv4Addr::new(
+                10,
+                253,
+                0,
+                u8::try_from(i + 1).expect("group index fits in u8"),
+            ));
+            let mut stmt = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+            stmt.prefix = None;
+            stmt.action = PolicyAction::Permit;
+            stmt.modifications.set_med =
+                Some(100 + u32::try_from(i).expect("group index fits in u32"));
+            let chain = PolicyChain::new(vec![Policy {
+                entries: vec![stmt],
+                default_action: PolicyAction::Permit,
+            }]);
+            let (tx_out, mut rx_out) = mpsc::channel(8);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65001,
+                peer_router_id: Ipv4Addr::new(10, 253, 0, u8::try_from(i + 1).unwrap()),
+                outbound_tx: tx_out,
+                export_policy: Some(chain),
+                sendable_families: vpn_sendable(),
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: Vec::new(),
+                negotiated_orf_recv: Vec::new(),
+                negotiated_llgr_families: Vec::new(),
+            });
+            while rx_out.try_recv().map(delivered).is_ok() {}
+            seen_gids.insert(manager.vpn_grouped_member_of(peer).expect("grouped VPN"));
+            receivers.push((peer, rx_out));
+        }
+        assert_eq!(seen_gids.len(), groups);
+
+        let source = Ipv4Addr::new(192, 0, 2, 253);
+        let routes: Vec<_> = (0..16u8)
+            .map(|k| {
+                let mut route = make_vpn_rib_route(source, k, 100 + u32::from(k), 100);
+                route.origin_type = crate::route::RouteOrigin::Ebgp;
+                route
+            })
+            .collect();
+        register_test_peer(&mut manager, peer_v4(source), 0);
+
+        crate::manager::update_groups::vpn_stage_peak::reset();
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: routes,
+            withdrawn: vec![],
+        });
+        while manager.process_next_route_chunk() {}
+
+        assert_eq!(
+            crate::manager::update_groups::vpn_stage_peak::peak(),
+            1,
+            "peak concurrently staged VPN groups must stay 1 for {groups} groups"
+        );
+        for (i, (_, rx_out)) in receivers.iter_mut().enumerate() {
+            let update = rx_out.try_recv().map(delivered).unwrap();
+            assert_eq!(update.vpn_announce.len(), 16);
+            let expected_med = 100 + u32::try_from(i).unwrap();
+            assert!(
+                update
+                    .vpn_announce
+                    .iter()
+                    .all(|r| r.med_attr() == Some(expected_med))
+            );
+        }
+    }
+}
+
+#[test]
+fn vpn_group_staging_reuses_export_memo_across_keys() {
+    let measure = |count: u8| -> (usize, Vec<VpnRibRoute>) {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peer = peer_v4(Ipv4Addr::new(10, 253, 1, 1));
+        let mut stmt = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+        stmt.prefix = None;
+        stmt.action = PolicyAction::Permit;
+        stmt.modifications.set_med = Some(123);
+        let chain = PolicyChain::new(vec![Policy {
+            entries: vec![stmt],
+            default_action: PolicyAction::Permit,
+        }]);
+        let (tx_out, mut rx_out) = mpsc::channel(8);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 0,
+            peer_asn: 65001,
+            peer_router_id: Ipv4Addr::new(10, 253, 1, 1),
+            outbound_tx: tx_out,
+            export_policy: Some(chain),
+            sendable_families: vpn_sendable(),
+            is_ebgp: true,
+            route_reflector_client: false,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: Vec::new(),
+            negotiated_orf_recv: Vec::new(),
+            negotiated_llgr_families: Vec::new(),
+        });
+        while rx_out.try_recv().map(delivered).is_ok() {}
+        assert!(manager.vpn_grouped_member_of(peer).is_some());
+
+        let source = Ipv4Addr::new(192, 0, 2, 251);
+        let routes: Vec<_> = (0..count)
+            .map(|k| {
+                let mut route = make_vpn_rib_route(source, k, 100 + u32::from(k), 100);
+                route.origin_type = crate::route::RouteOrigin::Ebgp;
+                route
+            })
+            .collect();
+        register_test_peer(&mut manager, peer_v4(source), 0);
+
+        let before = crate::manager::slice_timing::group_work()
+            .get("export_intern_lookups")
+            .copied()
+            .unwrap_or_default();
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: routes,
+            withdrawn: vec![],
+        });
+        while manager.process_next_route_chunk() {}
+        let after = crate::manager::slice_timing::group_work()
+            .get("export_intern_lookups")
+            .copied()
+            .unwrap_or_default();
+        let update = rx_out.try_recv().map(delivered).unwrap();
+        (after - before, update.vpn_announce.as_ref().clone())
+    };
+
+    let (lookups_small, routes_small) = measure(16);
+    let (lookups_large, routes_large) = measure(200);
+    assert_eq!(routes_small.len(), 16);
+    assert_eq!(routes_large.len(), 200);
+    assert_eq!(
+        lookups_small, 1,
+        "16 keys sharing one attribute set should perform 1 export intern lookup, got {lookups_small}"
+    );
+    assert_eq!(
+        lookups_large, 1,
+        "200 keys sharing one attribute set should stay flat at 1 export intern lookup, got {lookups_large}"
+    );
+    for route in &routes_large[1..] {
+        assert!(
+            Arc::ptr_eq(&routes_large[0].attributes, &route.attributes),
+            "memoized export outcomes must share one AttrSet allocation"
+        );
+        assert_eq!(route.med_attr(), Some(123));
+    }
+}
+
+#[test]
+fn vpn_group_export_memo_preserves_prefix_specific_verdicts() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(10, 253, 2, 1));
+    let mut med11 = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24));
+    med11.action = PolicyAction::Permit;
+    med11.modifications.set_med = Some(11);
+    let mut med22 = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 2, 0), 24));
+    med22.action = PolicyAction::Permit;
+    med22.modifications.set_med = Some(22);
+    let deny3 = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 3, 0), 24));
+    let chain = PolicyChain::new(vec![Policy {
+        entries: vec![med11, med22, deny3],
+        default_action: PolicyAction::Permit,
+    }]);
+    let (tx_out, mut rx_out) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: 65001,
+        peer_router_id: Ipv4Addr::new(10, 253, 2, 1),
+        outbound_tx: tx_out,
+        export_policy: Some(chain),
+        sendable_families: vpn_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: Vec::new(),
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    while rx_out.try_recv().map(delivered).is_ok() {}
+
+    let source = Ipv4Addr::new(192, 0, 2, 250);
+    let mut r1 = make_vpn_rib_route(source, 1, 101, 100);
+    let mut r2 = make_vpn_rib_route(source, 2, 102, 100);
+    let mut r3 = make_vpn_rib_route(source, 3, 103, 100);
+    let mut r1_rd2 = make_vpn_rib_route(source, 1, 104, 100);
+    r1_rd2.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, 2]);
+    let shared_attrs = Arc::clone(&r1.attributes);
+    for r in [&mut r1, &mut r2, &mut r3, &mut r1_rd2] {
+        r.origin_type = crate::route::RouteOrigin::Ebgp;
+        r.attributes = Arc::clone(&shared_attrs);
+    }
+    register_test_peer(&mut manager, peer_v4(source), 0);
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(source),
+        session_id: 0,
+        announced: vec![r1.clone(), r2.clone(), r3.clone(), r1_rd2.clone()],
+        withdrawn: vec![],
+    });
+    while manager.process_next_route_chunk() {}
+
+    let update = rx_out.try_recv().map(delivered).unwrap();
+    let by_key: HashMap<_, _> = update
+        .vpn_announce
+        .iter()
+        .map(|r| (r.key(), r.med_attr()))
+        .collect();
+    assert_eq!(by_key.len(), 3);
+    assert_eq!(by_key.get(&r1.key()), Some(&Some(11)));
+    assert_eq!(by_key.get(&r2.key()), Some(&Some(22)));
+    assert_eq!(by_key.get(&r1_rd2.key()), Some(&Some(11)));
+    assert!(!by_key.contains_key(&r3.key()));
+    let stats = manager
+        .export_policy_counters
+        .get(&peer)
+        .unwrap()
+        .snapshot();
+    assert_eq!(stats.export_policy_routes_permitted, 3);
+    assert_eq!(stats.export_policy_routes_denied, 1);
+}
+
+fn vpn_diff_policies() -> [PolicyChain; 3] {
+    // Chain 0: prefix-based policy (deny 10.0.0.0/24, MED 11 on 10.0.1.0/24, default MED 50)
+    let deny0 = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
+    let mut med11 = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24));
+    med11.action = PolicyAction::Permit;
+    med11.modifications.set_med = Some(11);
+    let mut def50 = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    def50.prefix = None;
+    def50.action = PolicyAction::Permit;
+    def50.modifications.set_med = Some(50);
+    let prefix_chain = PolicyChain::new(vec![Policy {
+        entries: vec![deny0, med11, def50],
+        default_action: PolicyAction::Permit,
+    }]);
+
+    // Chain 1: community-based policy (match 65001:1 -> MED 77 + tag 65000:99)
+    let mut comm_stmt = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    comm_stmt.prefix = None;
+    comm_stmt.action = PolicyAction::Permit;
+    comm_stmt.match_community = vec![rustbgpd_policy::CommunityMatch::Standard {
+        value: (65001u32 << 16) | 0x0001,
+    }];
+    comm_stmt.modifications.set_med = Some(77);
+    comm_stmt
+        .modifications
+        .communities_add
+        .push((65000u32 << 16) | 0x0063);
+    let comm_chain = PolicyChain::new(vec![Policy {
+        entries: vec![comm_stmt],
+        default_action: PolicyAction::Permit,
+    }]);
+
+    // Chain 2: RT-modifying policy (adds RT 65001:300 so !vpn_rt_passthrough)
+    let mut rt_stmt = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    rt_stmt.prefix = None;
+    rt_stmt.action = PolicyAction::Permit;
+    rt_stmt.modifications.set_med = Some(33);
+    rt_stmt.modifications.extended_communities_add.push(rt(300));
+    let rt_chain = PolicyChain::new(vec![Policy {
+        entries: vec![rt_stmt],
+        default_action: PolicyAction::Permit,
+    }]);
+
+    [prefix_chain, comm_chain, rt_chain]
+}
+
+type VpnWireView = HashMap<crate::route::VpnRibRouteKey, (VpnNlri, IpAddr, Arc<AttrSet>)>;
+
+struct VpnDiffClient {
+    peer: PeerId,
+    ip: Ipv4Addr,
+    rtc: bool,
+    chain_idx: usize,
+    rx_grouped: Option<mpsc::Receiver<OutboundRouteUpdate>>,
+    rx_private: Option<mpsc::Receiver<OutboundRouteUpdate>>,
+    wire_grouped: VpnWireView,
+    wire_private: VpnWireView,
+}
+
+fn drain_vpn_wire(rx: &mut Option<mpsc::Receiver<OutboundRouteUpdate>>, wire: &mut VpnWireView) {
+    let Some(rx) = rx.as_mut() else {
+        return;
+    };
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for key in update.vpn_withdraw {
+            wire.remove(&key);
+        }
+        for route in update.vpn_announce.iter() {
+            wire.insert(
+                route.key(),
+                (
+                    route.nlri.clone(),
+                    route.next_hop,
+                    Arc::clone(&route.attributes),
+                ),
+            );
+        }
+    }
+}
+
+fn register_vpn_diff_client(
+    mgr: &mut RibManager,
+    peer: PeerId,
+    ip: Ipv4Addr,
+    chain: PolicyChain,
+    rtc: bool,
+    private: bool,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (tx_out, rx_out) = mpsc::channel(2);
+    let mut fams = vpn_sendable();
+    if rtc {
+        fams.push((Afi::Ipv4, Safi::RtConstrain));
+    }
+    mgr.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: 65001,
+        peer_router_id: ip,
+        outbound_tx: tx_out,
+        export_policy: Some(chain),
+        sendable_families: fams,
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: Vec::new(),
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    if private {
+        mgr.handle_update(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 0,
+            slow: true,
+        });
+    }
+    rx_out
+}
+
+fn make_random_vpn_route(source: Ipv4Addr, next_u64: &mut impl FnMut() -> u64) -> VpnRibRoute {
+    let octet = u8::try_from(next_u64() % 5).unwrap();
+    let rd_lo = u8::try_from(1 + (next_u64() % 2)).unwrap();
+    let lp = 100 + u32::try_from((next_u64() % 3) * 50).unwrap();
+    let label = 100 + u32::try_from(next_u64() % 4).unwrap();
+    let rt_id = if next_u64().is_multiple_of(2) {
+        100
+    } else {
+        200
+    };
+    let mut route = make_vpn_rib_route_with_rts(source, octet, vec![rt(rt_id)]);
+    route.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, rd_lo]);
+    route.nlri.labels = vec![MplsLabelEntry::try_new(label, 0, true).unwrap()];
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    let add_comm = next_u64().is_multiple_of(2);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        for attr in attrs.iter_mut() {
+            if let PathAttribute::LocalPref(v) = attr {
+                *v = lp;
+            }
+        }
+        if add_comm {
+            attrs.push(PathAttribute::Communities(vec![(65001u32 << 16) | 0x0001]));
+        }
+    });
+    route
+}
+
+fn run_vpn_diff_step(
+    next_u64: &mut impl FnMut() -> u64,
+    grouped: &mut RibManager,
+    private: &mut RibManager,
+    clients: &mut [VpnDiffClient],
+    policies: &[PolicyChain; 3],
+    sources: [Ipv4Addr; 2],
+    source_live: &mut [Vec<crate::route::VpnRibRouteKey>; 2],
+) {
+    let op = next_u64() % 10;
+    let hold_back_idx = (op == 8).then(|| usize::try_from(next_u64() % 5).unwrap());
+    for (idx, c) in clients.iter_mut().enumerate() {
+        if hold_back_idx != Some(idx) {
+            drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
+            drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
+        }
+    }
+    if op <= 4 || op == 8 {
+        let s = usize::try_from(next_u64() % 2).unwrap();
+        let batch = usize::try_from(1 + (next_u64() % 4)).unwrap();
+        let mut announced = Vec::with_capacity(batch);
+        for _ in 0..batch {
+            let route = make_random_vpn_route(sources[s], next_u64);
+            if !source_live[s].contains(&route.key()) {
+                source_live[s].push(route.key());
+            }
+            announced.push(route);
+        }
+        grouped.handle_vpn_routes_received(peer_v4(sources[s]), announced.clone(), vec![]);
+        private.handle_vpn_routes_received(peer_v4(sources[s]), announced, vec![]);
+    } else if op == 5 || op == 6 {
+        let s = usize::try_from(next_u64() % 2).unwrap();
+        if !source_live[s].is_empty() {
+            let idx = usize::try_from(next_u64()).unwrap() % source_live[s].len();
+            let key = source_live[s].swap_remove(idx);
+            grouped.handle_vpn_routes_received(peer_v4(sources[s]), vec![], vec![key.clone()]);
+            private.handle_vpn_routes_received(peer_v4(sources[s]), vec![], vec![key]);
+        }
+    } else if op == 7 {
+        let ci = if next_u64().is_multiple_of(2) { 3 } else { 4 };
+        let c = &clients[ci];
+        let rt_admin = if next_u64().is_multiple_of(2) {
+            100
+        } else {
+            200
+        };
+        let interest = make_rtc_rib_route(c.ip, rt_admin, 100);
+        if next_u64().is_multiple_of(2) {
+            grouped.handle_rtc_routes_received(c.peer, vec![interest.clone()], vec![]);
+            private.handle_rtc_routes_received(c.peer, vec![interest], vec![]);
+        } else {
+            grouped.handle_rtc_routes_received(c.peer, vec![], vec![interest.key()]);
+            private.handle_rtc_routes_received(c.peer, vec![], vec![interest.key()]);
+        }
+    } else {
+        let c = &mut clients[5];
+        if c.rx_grouped.is_some() {
+            grouped.handle_update(RibUpdate::PeerDown {
+                peer: c.peer,
+                session_id: 0,
+            });
+            private.handle_update(RibUpdate::PeerDown {
+                peer: c.peer,
+                session_id: 0,
+            });
+            c.rx_grouped = None;
+            c.rx_private = None;
+            c.wire_grouped.clear();
+            c.wire_private.clear();
+        } else {
+            c.rx_grouped = Some(register_vpn_diff_client(
+                grouped,
+                c.peer,
+                c.ip,
+                policies[c.chain_idx].share(),
+                c.rtc,
+                false,
+            ));
+            c.rx_private = Some(register_vpn_diff_client(
+                private,
+                c.peer,
+                c.ip,
+                policies[c.chain_idx].share(),
+                c.rtc,
+                true,
+            ));
+        }
+    }
+}
+
+fn init_vpn_diff_clients(
+    grouped: &mut RibManager,
+    private: &mut RibManager,
+    policies: &[PolicyChain; 3],
+) -> Vec<VpnDiffClient> {
+    let specs = [
+        (1u8, false, 0usize),
+        (2, false, 0),
+        (3, false, 1),
+        (4, true, 2),
+        (5, true, 2),
+        (6, false, 0),
+    ];
+    let mut clients: Vec<VpnDiffClient> = specs
+        .iter()
+        .map(|&(octet, rtc, chain_idx)| {
+            let ip = Ipv4Addr::new(10, 254, 0, octet);
+            VpnDiffClient {
+                peer: peer_v4(ip),
+                ip,
+                rtc,
+                chain_idx,
+                rx_grouped: None,
+                rx_private: None,
+                wire_grouped: HashMap::new(),
+                wire_private: HashMap::new(),
+            }
+        })
+        .collect();
+    for c in &mut clients[..5] {
+        c.rx_grouped = Some(register_vpn_diff_client(
+            grouped,
+            c.peer,
+            c.ip,
+            policies[c.chain_idx].share(),
+            c.rtc,
+            false,
+        ));
+        c.rx_private = Some(register_vpn_diff_client(
+            private,
+            c.peer,
+            c.ip,
+            policies[c.chain_idx].share(),
+            c.rtc,
+            true,
+        ));
+        if c.rtc {
+            let r100 = make_rtc_rib_route(c.ip, 100, 100);
+            grouped.handle_rtc_routes_received(c.peer, vec![r100.clone()], vec![]);
+            private.handle_rtc_routes_received(c.peer, vec![r100], vec![]);
+        }
+        drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
+        drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
+    }
+    clients
+}
+
+#[test]
+fn vpn_grouped_stage_matches_private_reference_over_random_histories() {
+    let policies = vpn_diff_policies();
+    let sources = [Ipv4Addr::new(192, 0, 2, 10), Ipv4Addr::new(192, 0, 2, 11)];
+    for seed in 1u64..=16 {
+        let mut rng = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (_txg, rxg) = mpsc::channel(1);
+        let (_txp, rxp) = mpsc::channel(1);
+        let mut grouped = RibManager::new(rxg, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut private = RibManager::new(rxp, dummy_query_rx(), None, None, BgpMetrics::new());
+        for src in sources {
+            register_test_peer(&mut grouped, peer_v4(src), 0);
+            register_test_peer(&mut private, peer_v4(src), 0);
+        }
+        let mut clients = init_vpn_diff_clients(&mut grouped, &mut private, &policies);
+
+        let mut source_live: [Vec<crate::route::VpnRibRouteKey>; 2] = [Vec::new(), Vec::new()];
+        for step in 0..36 {
+            run_vpn_diff_step(
+                &mut next_u64,
+                &mut grouped,
+                &mut private,
+                &mut clients,
+                &policies,
+                sources,
+                &mut source_live,
+            );
+            if step % 9 == 8 || step == 35 {
+                for _ in 0..12 {
+                    for c in &mut clients {
+                        drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
+                        drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
+                    }
+                    grouped.resync_dirty_peers_bounded();
+                    private.resync_dirty_peers_bounded();
+                    while grouped.process_next_route_chunk() {}
+                    while private.process_next_route_chunk() {}
+                }
+                for c in &mut clients {
+                    drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
+                    drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
+                    if c.rx_grouped.is_some() {
+                        assert_eq!(
+                            c.wire_grouped, c.wire_private,
+                            "seed {seed} step {step} peer {}: grouped wire diverged from private reference",
+                            c.peer
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 

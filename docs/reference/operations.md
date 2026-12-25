@@ -2615,8 +2615,8 @@ Each fallback carries one cause, the `cause` label of
 
 | Cause | Meaning |
 |-------|---------|
-| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap |
-| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap |
+| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap. Of the two key lists that clients share after a restart, one per unicast family, the cap counts only the larger |
+| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap, which counts each shared list once |
 | `allocation_failure` | A proof allocation or checked capacity calculation failed |
 | `missing_proof` | No complete pre-commit proof or valid admitted batch existed for the missed delivery. This is the ordinary outcome of some missed sends, not resource pressure |
 
@@ -2634,19 +2634,10 @@ out at once. Look for
 IPv4 and IPv6 unicast are released separately. A client without a sent-route
 record gets the released family right away, although the other one is still
 held: every route once, and conservative withdrawals for everything else that
-it may have. After that it usually gets only changes. Its resync stays pending
-until the other family is released, and that resync may send the same
-withdrawals again.
-
-In three cases, the client gets all routes of its released families again after
-each change, until the last family is released:
-
-- a VPN route changes while IPv4 or IPv6 unicast is held;
-- an IPv4 or IPv6 route changes while a VPN family is held;
-- a local blackhole route of the held family changes that is not a host route.
-
-Changes that come together cost one such pass. With a sent-route record, the
-client gets only the changes in these cases too.
+it may have. After that it gets only changes, those of its VPN routes
+included. The same applies while a VPN family is held and unicast is released.
+Its resync stays pending until the last family is released. That resync sends
+the routes again, and it may send the same withdrawals again.
 
 If the client changes or leaves its update group before the new policy's
 routes reach it, rustbgpd may send route attributes again after the hold,
@@ -2721,11 +2712,12 @@ negotiated coincide.
 A third exception applies if you change export policy during the hold and
 the client's sent-route record cannot grow. The RIB keeps that record to
 withdraw routes the new policy denies. A new RTBH host route that needs
-space in the record, or an RTBH withdrawal in the same update as an
-announcement that needs space, can wait until the hold ends and the RIB
-finishes sweeping the old routes. A standalone withdrawal needs no extra
-space. The same wait can apply if a paged first table stopped for lack of space
-and more than 1,024 routes of the held family still have to be withdrawn. Check
+space in the record, or the withdrawal of another route in the same update as
+an announcement that needs space, can wait until the hold ends and the RIB
+finishes sweeping the old routes. The same wait can apply if a paged first
+table stopped for lack of space and more than 1,024 routes of the held family
+still have to be withdrawn. A deleted RTBH route does not wait for that. If the
+other address family is being released, it waits at most for that release. Check
 `bgp_update_group_recovery_fallback_total` and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 
@@ -2851,6 +2843,11 @@ after a restart removes the routes that did not come back in the same pages,
 and counts once for the same causes when a table of more than 1,024 slots
 cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
+For GR entry during a selection release, that one turn grows with the source's
+routes, the export policy statements and the number of update groups. While it
+runs, sessions stay up and `/readyz` stays 200, but updates from other
+neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
+`peer_lifecycle`; see [known issues](known-issues.md#open-issues).
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
@@ -4599,7 +4596,7 @@ per-cache readiness metrics and RTR logs for those questions.
 | `evpn_ip_vrf_origination_suppressed_total{vrf,reason}` | Type 5 candidates withheld because the IP-VRF is not ready, the address family does not match, or the overlay index (interface-less, GW-IP or ESI form) is invalid |
 | `evpn_ip_vrf_originated_routes{vrf}` | Locally originated Type 5 routes currently advertised from each IP-VRF |
 | `evpn_ip_vrf_installed_routes{vrf}` | Our remote Type 5 routes in each IP-VRF kernel table. A route that the kernel has lost does not count until it is back |
-| `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 projection drops by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. |
+| `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` | Current remote Type 5 drops of the projection and the kernel install, by bounded IP-VRF/reason labels. Overlay-index reasons include `overlay_index_no_linked_l2vni`, `unresolved_overlay_index_gateway`, and `ambiguous_overlay_index_gateway`; `unsupported_esi_overlay_index` counts routes with a non-zero ESI, which are not installed; `vrf="_unscoped"` means the drop happened before a configured IP-VRF could be selected. `non_zero_ethernet_tag` counts routes for a configured IP-VRF that carry a non-zero Ethernet Tag; Type 5 VLAN-aware bundle routes are not imported. `router_mac_not_updated` counts routes in the kernel that still use the old Router MAC, or drop their packets because it is at another VTEP now and their new rows are not written. It does not count routes whose neighbor or FDB row the kernel lost: the log lines about repairs start with `drift:`, and refused repairs count in `evpn_current_apply_failures{kind="l3"}`. |
 | `evpn_l2_remote_route_drops{vni,reason}` | Current remote Type 1 EAD-per-EVI, Type 2 and Type 3 IMET routes that select a local L2VNI but that the VTEP does not program, by local VNI and reason. A route selects an instance by VNI (the IMET PMSI label) and route target, or a VLAN-aware bundle member by route target and Ethernet Tag. `ethernet_tag_mismatch` means the route carries another Ethernet Tag than the instance (`0` for `vlan_based` rows). `vni_mismatch` means a bundle member's route target and Ethernet Tag select the route but its VNI differs (locally assigned VNIs are unsupported). `multihoming_unsupported` counts multi-homed Type 2 and EAD-per-EVI routes for a bundle member. The routes stay in Adj-RIB-In and are still reflected. `rbgp evpn instances` shows the same counts per instance. |
 | `evpn_current_apply_failures{vni,kind,class}` | Still-current Linux apply failures. L2 kinds include operations suppressed after a permanent error, which run again at each periodic kernel check, and those waiting for transient backoff. `kind` is one of `fdb`, `flood`, `fdb_nhg`, `bum_port`, `ac_gate`, `managed_netdev`, `l3`; `class` is `transient` or `permanent`. `l3` counts the IP-VRF route, neighbor and Router MAC writes that the kernel refuses, also those that repair a lost row, under the L3VNI and always as `permanent`; a route that only waits for one of them is not counted, and neither is a write whose IP-VRF is not `Ready` at the check, because it is not tried (`rbgp evpn vrfs` shows the reason). `vni="unscoped"` identifies bridge-port and managed-netdev operations without per-instance attribution. The actor removes a resolved or retired tuple; absent series mean zero. While the kernel link list is incomplete, a `bum_port`, `ac_gate` or `managed_netdev` failure stays until a complete list settles it. No MAC or interface name is a label. |
 | `evpn_foreign_replaces_blocked_total` | Installs or replaces withheld because an exact-key foreign kernel row already exists |
@@ -6629,8 +6626,7 @@ session machinery:
 > recovery, and homogeneous IPv6 alias members. Production-default
 > multi-homing enforcement, auto-derived RTs, partial ADR-0063 live
 > EVPN runtime mutation, receive-side RFC 9135 overlay-index recursion,
-> native GW-IP + ESI overlay-index Type 5 origination, single-active
-> and all-active ESI overlay-index Type 5 receive, controller Gateway
+> native GW-IP + ESI overlay-index Type 5 origination, controller Gateway
 > Address Type 5 injection, single-homed VLAN-aware bundle members (non-zero
 > Ethernet Tag) and managed netdevs have since shipped.
 > Still ahead: remaining ADR-0063 shapes, Linux softswitch local-bias

@@ -709,7 +709,27 @@ fn display_peer(peer: PeerId, addr: Option<IpAddr>) -> String {
 
 impl Hash for PeerId {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        #[cfg(test)]
+        peer_hashes::record();
         state.write_u64(self.to_raw());
+    }
+}
+
+/// Neighbor handles hashed on this thread, one per map lookup, for the
+/// selection work tests.
+#[cfg(test)]
+pub(crate) mod peer_hashes {
+    thread_local! {
+        static HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        HASHES.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The hashes since the last call.
+    pub(crate) fn take() -> usize {
+        HASHES.with(|count| count.replace(0))
     }
 }
 

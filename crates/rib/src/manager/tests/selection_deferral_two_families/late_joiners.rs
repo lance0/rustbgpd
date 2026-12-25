@@ -487,3 +487,62 @@ async fn event_in_between(event: Event, paged: bool) {
     drop(tx);
     actor.await.unwrap();
 }
+
+/// Every slot has a client that does not read, and two more wait. One replay
+/// ends, by a disconnect beside other input or by a reload, and a waiting
+/// client gets its slot at once.
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_replay_gives_its_slot_to_a_waiting_client() {
+    for reload in [false, true] {
+        let (mut m, tx, early) = mid_release(false, true);
+        let mut clients = vec![early];
+        let mut writers = Vec::new();
+        for n in 1..=66 {
+            let (message, client) = up(n, 1, None, 64);
+            let RibUpdate::PeerUp { outbound_tx, .. } = &message else {
+                unreachable!()
+            };
+            writers.push(outbound_tx.clone());
+            m.handle_update(message);
+            clients.push(client);
+        }
+        while m.unicast_release_runnable() {
+            m.advance_unicast_release();
+        }
+        let _room: Vec<_> = writers
+            .iter()
+            .map(|writer| writer.try_reserve_many(writer.capacity() - 1).unwrap())
+            .collect();
+        let start = paged_late_joins();
+        let actor = tokio::spawn(m.run_actor());
+        let since = tokio::time::Instant::now();
+        // Just behind a tick, so that the next one is far away.
+        read_until(&mut clients[..1], since, Duration::from_millis(5_500)).await;
+        let limit = crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
+        assert_eq!(paged_late_joins() - start, limit);
+        let peer = peer_v4(client(1));
+        if reload {
+            let (reply, _) = oneshot::channel();
+            tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
+                peer,
+                export_policy: Some(community_chain(TAG)),
+                reply,
+            })
+            .unwrap();
+        } else {
+            let rows = || {
+                let rows = (0..3_000).map(|n| make_indexed_route(n, NEIGHBOR));
+                update(NEIGHBOR, rows.collect())
+            };
+            tx.try_send(rows()).unwrap();
+            let session_id = 1;
+            tx.try_send(RibUpdate::PeerDown { peer, session_id })
+                .unwrap();
+            tx.try_send(rows()).unwrap();
+        }
+        read_until(&mut clients[..1], since, since.elapsed() + 3 * STEP).await;
+        assert!(paged_late_joins() - start > limit, "reload {reload}");
+        actor.abort();
+    }
+}

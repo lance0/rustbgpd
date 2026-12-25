@@ -324,38 +324,6 @@ async fn release_after_rejection_cleanup(end: RibUpdate) {
     assert!(!end.selection_deferred(V4));
 }
 
-#[tokio::test(start_paused = true)]
-async fn client_teardown_charges_the_last_groups_withdrawals_during_a_hold() {
-    use crate::manager::HoldWithdrawOwner;
-
-    let (mut manager, _tx) = deferred_selection(Duration::from_mins(1));
-    let before = gauge_metric_value(&manager.metrics, "bgp_update_groups", &[]).to_bits();
-    let _receiver = join(&mut manager, 0, Shape::Grouped);
-    let gid = manager.grouped_member_of(member(0)).unwrap();
-    let owner = HoldWithdrawOwner::Group(gid);
-    manager.record_hold_exempt_withdrawn(
-        owner,
-        (0..4096).map(|i| (Prefix::V4(prefix(i)), 0)),
-        "group_leave",
-    );
-    take_retired_work();
-    manager.handle_update(down_member(0, 1));
-    assert!(!manager.hold_exempt_withdrawn.contains_key(&owner));
-    assert_eq!(
-        gauge_metric_value(&manager.metrics, "bgp_update_groups", &[]).to_bits(),
-        before
-    );
-    let mut total = take_retired_work();
-    while manager.source_departure.is_some() {
-        manager.advance_source_departure();
-        let work = take_retired_work();
-        assert!(work <= REGISTRATION_PAGE_SIZE);
-        total += work;
-    }
-    assert!(total >= 4096);
-    assert!(manager.selection_deferred(V4));
-}
-
 #[test]
 fn client_teardown_counts_one_fallback_for_a_last_shared_evpn_member() {
     let (mut manager, peer, gid, _writer) = super::super::evpn_group_storage::fixture();

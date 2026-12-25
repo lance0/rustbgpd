@@ -135,6 +135,8 @@ thread_local! {
     pub(super) static PREPARED_UNICAST_BUNDLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static UNICAST_PROBE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static EXACT_BATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LAST_UNICAST_PROBE_CACHE_CAPACITIES: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
     pub(super) static REUSED_EXACT_LENGTHS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 
     pub(super) static WIRE_HOP_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2845,7 +2847,6 @@ impl ExactExportSnapshot for SessionExportProfile {
         #[cfg(test)]
         EXACT_BATCH_ROWS.set(EXACT_BATCH_ROWS.get() + candidates.len());
         let mut prepared_attr_cache = PreparedAttrCache::default();
-        prepared_attr_cache.entries.reserve(candidates.len());
         checkpoint();
         // Exact length-reuse cache for unicast probes. A probed message's
         // length is a pure function of the prepared attribute bytes, the MP
@@ -2859,20 +2860,29 @@ impl ExactExportSnapshot for SessionExportProfile {
         // profile constant). The first candidate of each shape runs the
         // real message build; equal-shape candidates reuse its exact
         // result. Errors are never cached: they are the rare aborting case
-        // and stay on the fully built path.
+        // and stay on the fully built path. Both caches stay unallocated when
+        // the batch carries no unicast candidates.
         let mut length_cache: FastMap<UnicastProbeShapeKey, ExactExportResult> =
-            FastMap::with_capacity_and_hasher(candidates.len(), FastState::default());
+            FastMap::with_hasher(FastState::default());
+        let mut unicast_caches_reserved = false;
         let mut typed = TypedProbe::default();
         checkpoint();
         let results = candidates
             .iter()
             .copied()
+            .enumerate()
             .inspect(|_| checkpoint())
-            .map(|candidate| match candidate {
+            .map(|(index, candidate)| match candidate {
                 ExactExportCandidate::Unicast {
                     route,
                     next_hop_override,
                 } => {
+                    if !unicast_caches_reserved {
+                        unicast_caches_reserved = true;
+                        let remaining = candidates.len() - index;
+                        prepared_attr_cache.entries.reserve(remaining);
+                        length_cache.reserve(remaining);
+                    }
                     let attrs = self.prepared_unicast_attributes_cached(
                         &mut prepared_attr_cache,
                         route,
@@ -2892,15 +2902,24 @@ impl ExactExportSnapshot for SessionExportProfile {
             })
             .collect();
         checkpoint();
-        for entry in prepared_attr_cache.entries.drain() {
-            drop(entry);
-            checkpoint();
+        #[cfg(test)]
+        LAST_UNICAST_PROBE_CACHE_CAPACITIES.set((
+            prepared_attr_cache.entries.capacity(),
+            length_cache.capacity(),
+        ));
+        if !prepared_attr_cache.entries.is_empty() {
+            for entry in prepared_attr_cache.entries.drain() {
+                drop(entry);
+                checkpoint();
+            }
         }
         drop(prepared_attr_cache);
         checkpoint();
-        for entry in length_cache.drain() {
-            let _ = entry;
-            checkpoint();
+        if !length_cache.is_empty() {
+            for entry in length_cache.drain() {
+                let _ = entry;
+                checkpoint();
+            }
         }
         drop(length_cache);
         checkpoint();
@@ -4880,5 +4899,79 @@ mod tests {
                 "{name} must break wire equivalence"
             );
         }
+    }
+
+    #[test]
+    fn vpn_exact_probe_skips_unicast_caches() {
+        let snapshot = as4_projection_snapshot(true);
+        let vpn_routes: Vec<_> = (0..64u8)
+            .map(|k| rustbgpd_rib::VpnRibRoute {
+                nlri: rustbgpd_wire::VpnNlri {
+                    labels: vec![rustbgpd_wire::MplsLabelEntry::try_new(1000, 0, true).unwrap()],
+                    route_distinguisher: rustbgpd_wire::RouteDistinguisher([
+                        0, 0, 0xFD, 0xE8, 0, 0, 0, 1,
+                    ]),
+                    prefix: rustbgpd_wire::VpnPrefix::v4(Ipv4Addr::new(10, 0, k, 0), 24).unwrap(),
+                },
+                next_hop: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                link_local_next_hop: None,
+                next_hop_scope: None,
+                peer: rustbgpd_rib::PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+                attributes: rustbgpd_rib::AttrSet::new(vec![
+                    PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+                    PathAttribute::AsPath(AsPath { segments: vec![] }),
+                    PathAttribute::LocalPref(100),
+                ]),
+                received_at: std::time::Instant::now(),
+                origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+                peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
+                is_stale: false,
+                is_llgr_stale: false,
+                path_id: 0,
+            })
+            .collect();
+        let vpn_candidates: Vec<_> = vpn_routes
+            .iter()
+            .map(rustbgpd_rib::ExactExportCandidate::Vpn)
+            .collect();
+        let results =
+            <SessionExportProfile as ExactExportSnapshot>::probe_announcements_with_checkpoint(
+                snapshot.as_ref(),
+                &vpn_candidates,
+                &mut || {},
+            );
+        assert_eq!(results.len(), 64);
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(
+            LAST_UNICAST_PROBE_CACHE_CAPACITIES.get(),
+            (0, 0),
+            "VPN-only exact probe must not allocate unicast hash maps"
+        );
+
+        let unicast_routes: Vec<_> = (0..8u8)
+            .map(|k| {
+                as4_projection_route(
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, k), 32)),
+                    IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+                )
+            })
+            .collect();
+        let unicast_candidates: Vec<_> = unicast_routes
+            .iter()
+            .map(|route| rustbgpd_rib::ExactExportCandidate::Unicast {
+                route,
+                next_hop_override: None,
+            })
+            .collect();
+        let uresults =
+            <SessionExportProfile as ExactExportSnapshot>::probe_announcements_with_checkpoint(
+                snapshot.as_ref(),
+                &unicast_candidates,
+                &mut || {},
+            );
+        assert_eq!(uresults.len(), 8);
+        assert!(uresults.iter().all(Result::is_ok));
+        let (attr_cap, len_cap) = LAST_UNICAST_PROBE_CACHE_CAPACITIES.get();
+        assert!(attr_cap >= 8 && len_cap >= 8);
     }
 }

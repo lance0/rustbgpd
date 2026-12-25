@@ -1710,12 +1710,12 @@ pub struct RibManager {
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
     /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn or replaced
     /// while End-of-RIB may be held (a selection gate, replay grace or an
-    /// awaited source): per update group and per receiver. A session that ends
-    /// before the change reaches the peer leaves that row stale at a GR helper.
-    /// The group table or Adj-RIB-Out no longer names it. Bounded per owner by
+    /// awaited source), per receiver. A session that ends before the change
+    /// reaches the peer leaves that row stale at a GR helper. Its Adj-RIB-Out
+    /// no longer names it. Bounded per receiver by
     /// [`HELPER_STALE_EXEMPT_LIMIT`]; retired once nothing can hold that
     /// End-of-RIB.
-    hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<ExemptKey>>,
+    hold_exempt_withdrawn: BTreeMap<PeerId, BTreeSet<ExemptKey>>,
     /// Hold sources (a selection family, a grace window) that went away
     /// since the last retirement pass; nonzero means a carry or ledger may
     /// have become retirable. The wait for route sources starts its own pass.
@@ -2717,6 +2717,9 @@ pub(super) struct LiveSessionRecord {
     release_missing_admitted: [bool; 2],
     /// Per-family progress over the existing proof and current group after a held move.
     held_policy_page: [Option<distribution::HeldPolicyPage>; 2],
+    /// This writer's full record parks its resync, but a deleted blackhole can
+    /// still wait for one.
+    held_policy_resync_due: bool,
     /// Per-family refresh and marker duties of this exact displaced writer.
     /// All route evidence remains inside the existing charged ledger.
     suspended_policy_duties: Option<u8>,
@@ -2785,6 +2788,7 @@ impl LiveSessionRecord {
             selection_initial_pending: false,
             release_missing_admitted: [false; 2],
             held_policy_page: [None; 2],
+            held_policy_resync_due: false,
             suspended_policy_duties: None,
             selection_partial_pending: [false; 4],
             selection_initial_admitted: [0; 8],
@@ -2799,13 +2803,6 @@ impl LiveSessionRecord {
 /// remaining keys stay at the helper until our End-of-RIB, as without the
 /// carry.
 const HELPER_STALE_EXEMPT_LIMIT: usize = 1 << 16;
-
-/// Who a hold-scoped exempt withdrawal was sent to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum HoldWithdrawOwner {
-    Group(usize),
-    Peer(PeerId),
-}
 
 /// `FlowSpec` families in [`ExemptKey`] order.
 const EXEMPT_FLOWSPEC: [(Afi, Safi); 4] = [

@@ -1221,9 +1221,12 @@ impl RibManager {
     /// It can be the only record of withdrawals in the *other* family after
     /// a policy move. A single-family send may free the entire proof on a
     /// reservation refusal, so wait for the full resync to consume it first.
+    /// Do not wait for one that is only still owed for a held family: until
+    /// the release, the send keeps what the proof says about that family.
     fn family_replay_waits_for_member(&self, peer: PeerId) -> bool {
         self.is_initial_member_replay(peer)
             || (self.dirty_peers.contains(&peer)
+                && !self.selection_partial_caught_up(peer)
                 && self
                     .pending_group_admitted
                     .initial_replay_sparse_len(peer)

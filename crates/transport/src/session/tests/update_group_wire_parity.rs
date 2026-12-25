@@ -54,7 +54,7 @@ fn statement(
         action,
         match_community: vec![],
         match_as_path: None,
-        match_neighbor_set,
+        match_neighbor_set: match_neighbor_set.map(Into::into),
         match_route_type: None,
         match_evpn_route_type: None,
         match_rpki_validation: None,
@@ -1045,6 +1045,78 @@ async fn grouped_and_private_rib_output_match_on_the_wire() {
             "receiver {receiver}: grouped wire output differs from per-peer output"
         );
     }
+}
+
+/// The EVPN dataplane does not install a Type 5 route with an ESI overlay
+/// index. Reflection must not depend on that: the NLRI, next hop and extended
+/// communities leave as they came.
+#[tokio::test]
+async fn esi_overlay_index_type5_is_reflected_byte_for_byte() {
+    const RD: [u8; 8] = [0, 0, 0xfd, 0xe9, 0, 0, 0, 1];
+    const ESI: [u8; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+    const NEXT_HOP: [u8; 4] = [10, 0, 0, 11];
+    // Route Target 65001:5000, encapsulation VXLAN, Router's MAC.
+    const COMMUNITIES: [u8; 27] = [
+        0xc0, 16, 24, 0, 2, 0xfd, 0xe9, 0, 0, 0x13, 0x88, 3, 0x0c, 0, 0, 0, 0, 0, 8, 6, 3, 2, 0x50,
+        0, 0, 0, 1,
+    ];
+    let nlri = |v6: bool, label: [u8; 3]| {
+        let mut bytes = vec![5, if v6 { 58 } else { 34 }];
+        bytes.extend(RD);
+        bytes.extend(ESI);
+        bytes.extend([0; 4]);
+        if v6 {
+            bytes.push(64);
+            bytes.extend(Ipv6Addr::new(0x2001, 0xdb8, 1, 0, 0, 0, 0, 0).octets());
+            bytes.extend([0; 16]);
+        } else {
+            bytes.extend([24, 10, 58, u8::from(label != [0; 3]), 0, 0, 0, 0, 0]);
+        }
+        bytes.extend(label);
+        bytes
+    };
+    let mut sent = vec![
+        nlri(false, [0, 0x13, 0x88]),
+        nlri(false, [0; 3]),
+        nlri(true, [0, 0x13, 0x88]),
+    ];
+    // ORIGIN, empty AS_PATH, LOCAL_PREF 100.
+    let mut attrs = vec![0x40, 1, 1, 0, 0x40, 2, 0, 0x40, 5, 4, 0, 0, 0, 100];
+    attrs.extend(COMMUNITIES);
+    let mut reach = vec![0, 25, 70, 4];
+    reach.extend(NEXT_HOP);
+    reach.push(0);
+    reach.extend(sent.concat());
+    attrs.extend([0x80, 14, u8::try_from(reach.len()).unwrap()]);
+    attrs.extend(reach);
+
+    let mut run = Run::start(false);
+    run.peer_up(A).await;
+    run.peer_up(B).await;
+    run.receivers[0]
+        .session
+        .process_update(rfc7606_update(attrs, &[]))
+        .await;
+    run.settle().await;
+    let output = run.finish().await;
+
+    let mut reflected = Vec::new();
+    for ((family, _), events) in trace(&output.frames[&B]).events {
+        assert_eq!(family, (25, 70));
+        let [(nlri, Some((attrs, next_hop)))] = events.as_slice() else {
+            panic!("one announcement per route: {events:?}");
+        };
+        assert_eq!(next_hop, &NEXT_HOP);
+        assert!(
+            attrs
+                .windows(COMMUNITIES.len())
+                .any(|attr| attr == COMMUNITIES)
+        );
+        reflected.push(nlri.clone());
+    }
+    sent.sort();
+    reflected.sort();
+    assert_eq!(reflected, sent);
 }
 
 /// Negative control: the comparison above must notice a changed attribute

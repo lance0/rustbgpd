@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# M72 interop test — rustbgpd receive-side RFC 9136 §4.3 ESI
-# overlay-index Type 5 ALL-ACTIVE recursion against two real GoBGP
+# M72 interop test — rustbgpd refuses to install an RFC 9136 §4.3 ESI
+# overlay-index Type 5 route of an ALL-ACTIVE segment on two real GoBGP
 # peers.
 #
 # rustbgpd is the device under test (VTEP / receive side) with a full
 # L3 VRF datapath. pe1 originates an ESI overlay-index Type 5 (non-zero
 # ESI, Router-MAC extcomm, Gateway Address 0.0.0.0). pe1 and pe2
-# originate all-active EAD-per-ES + EAD-per-EVI state for that ESI, so
-# rustbgpd should resolve the Type 5 to a deterministic multi-VTEP
-# target set and install:
+# originate all-active EAD-per-ES + EAD-per-EVI routes for that ESI.
+# rustbgpd keeps the Type 5 in the BGP table, installs no route,
+# neighbor, FDB row or nexthop for it, and counts it once in
+# `evpn_ip_vrf_remote_prefix_drops{vrf="vrf1",reason=
+# "unsupported_esi_overlay_index"}`.
 #
-#   - a VRF-table ECMP route over l3vxlan100,
-#   - one L3 neighbor per remote VTEP,
-#   - one Router-MAC FDB row carrying nhid,
-#   - an FDB nexthop group whose members resolve to both PEs.
+# Ordinary Type 5 routes, sent after the EAD routes on both sessions,
+# show that rustbgpd has processed them.
 #
 # Usage:
 #   containerlab deploy -t tests/interop/m72-evpn-esi-overlay-type5-all-active-gobgp.clab.yml
@@ -55,6 +55,14 @@ RD_L2_PE2="65000:12"
 RT_L2="65000:10"
 TYPE5_ROUTER_MAC="02:00:00:00:72:01"
 ESI_GOBGP=(esi 0 00:00:00:00:00:00:00:00:01)
+ESI_WIRE="00:00:00:00:00:00:00:00:00:01"
+REFUSED="unsupported_esi_overlay_index"
+
+# One ordinary (interface-less) Type 5 per PE.
+ORDINARY_PREFIX_PE1="198.51.100.0/25"
+ORDINARY_PREFIX_PE2="198.51.100.128/25"
+ORDINARY_ROUTER_MAC_PE1="02:00:00:00:72:11"
+ORDINARY_ROUTER_MAC_PE2="02:00:00:00:72:12"
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -93,13 +101,6 @@ drop_gauge() {
         }'
 }
 
-drop_gauge_at_least_1() {
-    local reason=${1:?}
-    local got
-    got=$(drop_gauge "$reason")
-    [ "${got:-0}" -ge 1 ] 2>/dev/null
-}
-
 drop_gauge_is_zero() {
     local reason=${1:?}
     local got
@@ -115,16 +116,6 @@ vrf_route_absent() {
     [ -z "$(route_dump)" ]
 }
 
-vrf_route_installed_ecmp() {
-    local dump
-    dump=$(route_dump)
-    [ -n "$dump" ] || return 1
-    echo "$dump" | grep -q "^${TARGET_PREFIX}" || return 1
-    echo "$dump" | grep -q " proto bgp" || return 1
-    echo "$dump" | grep -q "nexthop via ${PE1_IP} dev ${L3VXLAN} .*onlink" || return 1
-    echo "$dump" | grep -q "nexthop via ${PE2_IP} dev ${L3VXLAN} .*onlink" || return 1
-}
-
 vrf_installed_count() {
     grpcurl_call \
         -d '{"name":"'"$TENANT_VRF"'"}' \
@@ -137,110 +128,43 @@ vrf_installed_count_is() {
     [ "$(vrf_installed_count)" = "$want" ]
 }
 
-l3_neigh_dump() {
-    docker exec "$VTEP" ip neigh show dev "$L3VXLAN" 2>/dev/null || true
+# The BGP table still holds the Type 5 route with the ESI.
+bgp_table_has_esi_type5() {
+    list_best_evpn_routes "$GRPC_ADDR" \
+        "{\"route_type_filter\": 5, \"esi_filter\": \"$ESI_WIRE\"}" 2>/dev/null \
+        | jq -e '(.routes // []) | length == 1' >/dev/null
 }
 
-nh_dump() {
-    docker exec "$VTEP" ip nexthop show 2>/dev/null || true
+# No route for $TARGET_PREFIX, and no neighbor or FDB row with the MAC of
+# the ESI route, and no nexthop object.
+no_esi_kernel_rows() {
+    local neighbors fdb
+    neighbors=$(docker exec "$VTEP" ip neigh show dev "$L3VXLAN") || return 1
+    fdb=$(docker exec "$VTEP" bridge fdb show dev "$L3VXLAN") || return 1
+    vrf_route_absent || return 1
+    [ -z "$(docker exec "$VTEP" ip nexthop show)" ] || return 1
+    ! grep -qi "$TYPE5_ROUTER_MAC" <<<"$neighbors$fdb"
 }
 
-fdb_dump() {
-    docker exec "$VTEP" bridge fdb show dev "$L3VXLAN" 2>/dev/null || true
+drop_gauge_is_1() { [ "$(drop_gauge "$REFUSED")" = 1 ]; }
+
+dump_state() {
+    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
+    docker exec "$VTEP" ip neigh show dev "$L3VXLAN" >&2 || true
+    docker exec "$VTEP" bridge fdb show dev "$L3VXLAN" >&2 || true
+    docker exec "$VTEP" ip nexthop show >&2 || true
+    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
+    docker exec "$VTEP" tail -60 /var/log/rustbgpd.log >&2 2>/dev/null || true
 }
 
-nh_id_for_via() {
-    local ip=${1:?}
-    nh_dump | grep -E "^id [0-9]+ via ${ip} " | grep -E ' fdb' \
-        | awk '{print $2}' | head -1 || true
-}
-
-nh_line() {
-    local id=${1:?}
-    nh_dump | grep -E "^id ${id} " | head -1 || true
-}
-
-group_members_of() {
-    local gid=${1:?}
-    nh_line "$gid" | grep -oE 'group [0-9/]+' | awk '{print $2}' | tr '/' ' ' || true
-}
-
-router_mac_fdb_row() {
-    fdb_dump | grep -i "$TYPE5_ROUTER_MAC" | head -1 || true
-}
-
-router_mac_group_id() {
-    router_mac_fdb_row | grep -oE ' nhid [0-9]+' | awk '{print $2}' | head -1 || true
-}
-
-no_duplicate_single_dst_router_mac_rows() {
-    ! fdb_dump | grep -i "$TYPE5_ROUTER_MAC" | grep -qE '[[:space:]]dst[[:space:]][^[:space:]]+'
-}
-
-l3_nhg_absent() {
-    local group_id=${1:?}
-    local member1=${2:?}
-    local member2=${3:?}
-    ! nh_dump | grep -qE "^id ${group_id} " \
-        && ! nh_dump | grep -qE "^id ${member1} " \
-        && ! nh_dump | grep -qE "^id ${member2} "
-}
-
-router_mac_fdb_absent() {
-    [ -z "$(router_mac_fdb_row)" ]
-}
-
-l3_neighbors_absent() {
-    ! l3_neigh_dump | grep -qE "^(${PE1_IP}|${PE2_IP}) "
-}
-
-assert_l3_resolution_state() {
-    local group_id member1 member2 members line1 line2 gline row
-
-    if ! vrf_route_installed_ecmp; then
-        return 1
+assert_refused() {
+    local phase=${1:?}
+    if wait_until 20 2 drop_gauge_is_1 && no_esi_kernel_rows && bgp_table_has_esi_type5; then
+        ok "$phase: route in the BGP table, no kernel rows, $REFUSED = 1"
+    else
+        fail "$phase: the ESI overlay-index Type 5 is not refused as expected"
+        dump_state
     fi
-
-    if ! l3_neigh_dump | grep -qE "^${PE1_IP} .*lladdr ${TYPE5_ROUTER_MAC} "; then
-        return 1
-    fi
-    if ! l3_neigh_dump | grep -qE "^${PE2_IP} .*lladdr ${TYPE5_ROUTER_MAC} "; then
-        return 1
-    fi
-
-    row=$(router_mac_fdb_row)
-    [ -n "$row" ] || return 1
-    echo "$row" | grep -qE ' self( |$)' || return 1
-    echo "$row" | grep -qE ' nhid [0-9]+' || return 1
-    no_duplicate_single_dst_router_mac_rows || return 1
-
-    group_id=$(echo "$row" | grep -oE ' nhid [0-9]+' | awk '{print $2}' | head -1)
-    [ -n "$group_id" ] || return 1
-    gline=$(nh_line "$group_id")
-    [ -n "$gline" ] || return 1
-    echo "$gline" | grep -qE ' fdb( |$)' || return 1
-    echo "$gline" | grep -q " group " || return 1
-
-    member1=$(nh_id_for_via "$PE1_IP")
-    member2=$(nh_id_for_via "$PE2_IP")
-    [ -n "$member1" ] && [ -n "$member2" ] || return 1
-    [ "$member1" != "$member2" ] || return 1
-
-    line1=$(nh_line "$member1")
-    line2=$(nh_line "$member2")
-    echo "$line1" | grep -qE ' fdb( |$)' || return 1
-    echo "$line2" | grep -qE ' fdb( |$)' || return 1
-
-    members=$(group_members_of "$group_id")
-    echo "$members" | tr ' ' '\n' | grep -qx "$member1" || return 1
-    echo "$members" | tr ' ' '\n' | grep -qx "$member2" || return 1
-}
-
-record_l3_ids() {
-    CAPTURED_GROUP_ID=$(router_mac_group_id)
-    CAPTURED_MEMBER1_ID=$(nh_id_for_via "$PE1_IP")
-    CAPTURED_MEMBER2_ID=$(nh_id_for_via "$PE2_IP")
-    [ -n "${CAPTURED_GROUP_ID:-}" ] && [ -n "${CAPTURED_MEMBER1_ID:-}" ] && [ -n "${CAPTURED_MEMBER2_ID:-}" ]
 }
 
 pe1_add_type5() {
@@ -252,6 +176,17 @@ pe1_add_type5() {
 pe1_del_type5() {
     pe1_rib del -a evpn prefix "$TARGET_PREFIX" "${ESI_GOBGP[@]}" etag 0 label "$L3VNI" \
         rd "$RD_L3" 2>/dev/null || true
+}
+
+add_ordinary() {
+    local pe=${1:?} prefix=${2:?} rd=${3:?} mac=${4:?} ip=${5:?}
+    "$pe" add -a evpn prefix "$prefix" etag 0 label "$L3VNI" \
+        rd "$rd" rt "$RT_L3" encap vxlan router-mac "$mac" nexthop "$ip"
+}
+
+del_ordinary() {
+    local pe=${1:?} prefix=${2:?} rd=${3:?}
+    "$pe" del -a evpn prefix "$prefix" etag 0 label "$L3VNI" rd "$rd" 2>/dev/null || true
 }
 
 add_ead_per_es_all_active() {
@@ -325,164 +260,67 @@ log "Clearing any stale M72 routes from the GoBGP RIBs"
 pe1_del_type5
 pe1_del_all_active_eads
 pe2_del_all_active_eads
+del_ordinary pe1_rib "$ORDINARY_PREFIX_PE1" "$RD_L2_PE1"
+del_ordinary pe2_rib "$ORDINARY_PREFIX_PE2" "$RD_L2_PE2"
 
 # ---------------------------------------------------------------------------
-# Phase 1 — fail-closed: ESI overlay Type 5 with no resolving EAD state
+# Phase 1 — the ESI overlay Type 5 alone
 # ---------------------------------------------------------------------------
 
-log "[phase 1] PE1 injects ONLY the ESI overlay-index Type 5 (no EAD)"
-if pe1_add_type5; then
-    ok "PE1 originated the ESI overlay-index Type 5 for $TARGET_PREFIX"
-else
-    fail "PE1 Type 5 injection failed"
-fi
-
-log "[phase 1] rustbgpd must hold it unresolved (no EAD-per-ES/EVI)"
-if wait_until 20 2 drop_gauge_at_least_1 "unresolved_esi_overlay_index"; then
-    ok "drop gauge unresolved_esi_overlay_index >= 1 (= $(drop_gauge unresolved_esi_overlay_index))"
-else
-    fail "drop gauge unresolved_esi_overlay_index never reached >= 1"
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
-    docker exec "$VTEP" tail -80 /var/log/rustbgpd.log >&2 2>/dev/null || true
-fi
-
-if vrf_route_absent && vrf_installed_count_is 0; then
-    ok "no vrf1 kernel route / installed_routes_count=0 before EAD state"
-else
-    fail "vrf1 route present before the ESI was resolvable"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-fi
+log "[phase 1] PE1 injects only the ESI overlay-index Type 5"
+pe1_add_type5 || fail "PE1 Type 5 injection failed"
+assert_refused "Type 5 without EAD routes"
 
 # ---------------------------------------------------------------------------
-# Phase 2 — all-active resolves: two PEs supply EAD-per-ES/EVI
+# Phase 2 — two PEs with all-active EAD routes
 # ---------------------------------------------------------------------------
 
-log "[phase 2] PE1 and PE2 add all-active EAD-per-ES + EAD-per-EVI"
-if pe1_add_all_active_eads; then
-    ok "PE1 all-active EAD state injected"
+log "[phase 2] PE1 and PE2 add all-active EAD routes, then one ordinary Type 5 each"
+pe1_add_all_active_eads || fail "PE1 all-active EAD injection failed"
+pe2_add_all_active_eads || fail "PE2 all-active EAD injection failed"
+add_ordinary pe1_rib "$ORDINARY_PREFIX_PE1" "$RD_L2_PE1" "$ORDINARY_ROUTER_MAC_PE1" "$PE1_IP" \
+    || fail "PE1 ordinary Type 5 injection failed"
+add_ordinary pe2_rib "$ORDINARY_PREFIX_PE2" "$RD_L2_PE2" "$ORDINARY_ROUTER_MAC_PE2" "$PE2_IP" \
+    || fail "PE2 ordinary Type 5 injection failed"
+if wait_until 45 2 vrf_installed_count_is 2; then
+    ok "both ordinary Type 5 routes are installed"
 else
-    fail "PE1 all-active EAD injection failed"
+    fail "the ordinary Type 5 routes were not installed"
+    dump_state
 fi
-if pe2_add_all_active_eads; then
-    ok "PE2 all-active EAD state injected"
-else
-    fail "PE2 all-active EAD injection failed"
-fi
-
-log "[phase 2] rustbgpd resolves all-active target set and installs ECMP route + FDB-NHG"
-if wait_until 45 2 assert_l3_resolution_state; then
-    ok "all-active L3 resolution installed"
-    printf "%s\n" "$(route_dump)"
-    ok "Router-MAC FDB row: $(router_mac_fdb_row)"
-    ok "ip nexthop group/member state captured"
-else
-    fail "rustbgpd did not install the expected all-active L3 resolution"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-    l3_neigh_dump >&2
-    fdb_dump >&2
-    nh_dump >&2
-    prom_scrape "$VTEP" | grep '^evpn_ip_vrf_remote_prefix_drops' >&2 || true
-    docker exec "$VTEP" tail -100 /var/log/rustbgpd.log >&2 2>/dev/null || true
-fi
-
-if wait_until 15 2 vrf_installed_count_is 1; then
-    ok "rustbgpd reports installed_routes_count=1 for vrf1"
-else
-    fail "rustbgpd kernel route exists but installed_routes_count != 1"
-fi
-
-if wait_until 15 2 drop_gauge_is_zero "unresolved_esi_overlay_index"; then
-    ok "drop gauge unresolved_esi_overlay_index back to 0 after resolution"
-else
-    fail "drop gauge unresolved_esi_overlay_index still nonzero after import (= $(drop_gauge unresolved_esi_overlay_index))"
-fi
-
-if drop_gauge_is_zero "unsupported_all_active_esi_overlay_index"; then
-    ok "drop gauge unsupported_all_active_esi_overlay_index stayed 0 for valid all-active"
-else
-    fail "valid all-active target set still reported unsupported_all_active_esi_overlay_index (= $(drop_gauge unsupported_all_active_esi_overlay_index))"
-fi
-
-if record_l3_ids; then
-    ok "captured L3 NHG ids: group=$CAPTURED_GROUP_ID pe1=$CAPTURED_MEMBER1_ID pe2=$CAPTURED_MEMBER2_ID"
-else
-    fail "could not capture L3 NHG ids"
-fi
+assert_refused "all-active segment on two PEs"
 
 # ---------------------------------------------------------------------------
-# Phase 3 — member change: remove PE2, then restore it
+# Phase 3 — one PE leaves the segment
 # ---------------------------------------------------------------------------
 
-log "[phase 3] PE2 withdraws its all-active EAD state (target set collapses below minimum)"
+log "[phase 3] PE2 withdraws its EAD routes and its ordinary Type 5"
 pe2_del_all_active_eads
-ok "PE2 all-active EAD state withdrawn"
-
-if wait_until 30 2 vrf_route_absent && wait_until 15 2 router_mac_fdb_absent && wait_until 15 2 vrf_installed_count_is 0; then
-    ok "all-active route and Router-MAC FDB row withdrawn after one-member collapse"
+del_ordinary pe2_rib "$ORDINARY_PREFIX_PE2" "$RD_L2_PE2"
+if wait_until 45 2 vrf_installed_count_is 1; then
+    ok "the ordinary Type 5 of PE2 is removed"
 else
-    fail "all-active route/FDB state survived a one-member collapse"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-    fdb_dump >&2
-    nh_dump >&2
+    fail "the ordinary Type 5 of PE2 is still installed"
+    dump_state
 fi
-
-log "[phase 3] PE2 re-adds its all-active EAD state"
-if pe2_add_all_active_eads; then
-    ok "PE2 all-active EAD state re-injected"
-else
-    fail "PE2 all-active EAD reinjection failed"
-fi
-
-if wait_until 45 2 assert_l3_resolution_state && wait_until 15 2 vrf_installed_count_is 1; then
-    ok "two-way all-active ECMP route returned after PE2 re-add"
-else
-    fail "all-active ECMP route did not return after PE2 re-add"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
-    fdb_dump >&2
-    nh_dump >&2
-fi
-
-record_l3_ids || fail "could not recapture L3 NHG ids after re-add"
+assert_refused "all-active segment on one PE"
 
 # ---------------------------------------------------------------------------
-# Phase 4 — withdraw: delete the Type 5 and assert cleanup
+# Phase 4 — withdraw
 # ---------------------------------------------------------------------------
 
 log "[phase 4] PE1 withdraws the ESI overlay-index Type 5"
 pe1_del_type5
-ok "PE1 withdrew the Type 5 for $TARGET_PREFIX"
-
-if wait_until 30 2 vrf_route_absent && wait_until 15 2 vrf_installed_count_is 0; then
-    ok "vrf1 route withdrawn / installed_routes_count=0 after Type 5 withdraw"
+if wait_until 20 2 drop_gauge_is_zero "$REFUSED" && no_esi_kernel_rows \
+    && vrf_installed_count_is 1; then
+    ok "metric clean after the withdrawal, the ordinary route of PE1 stays"
 else
-    fail "vrf1 route survived Type 5 withdraw"
-    docker exec "$VTEP" ip route show table "$TABLE_ID" >&2 || true
+    fail "unexpected state after the withdrawal"
+    dump_state
 fi
 
-if wait_until 30 2 router_mac_fdb_absent; then
-    ok "Router-MAC FDB nhid row removed after Type 5 withdraw"
-else
-    fail "Router-MAC FDB row survived Type 5 withdraw"
-    fdb_dump >&2
-fi
-
-if wait_until 30 2 l3_nhg_absent "$CAPTURED_GROUP_ID" "$CAPTURED_MEMBER1_ID" "$CAPTURED_MEMBER2_ID"; then
-    ok "captured L3 NHG/member nexthops removed after Type 5 withdraw"
-else
-    fail "captured L3 NHG/member nexthops survived Type 5 withdraw"
-    nh_dump >&2
-fi
-
-if wait_until 30 2 l3_neighbors_absent; then
-    ok "per-VTEP L3 neighbors removed after Type 5 withdraw"
-else
-    fail "per-VTEP L3 neighbors survived Type 5 withdraw"
-    l3_neigh_dump >&2
-fi
-
-log "[phase 4] PEs clean residual EAD state for rerun safety"
+log "[phase 4] PE1 removes its other routes for a rerun"
 pe1_del_all_active_eads
-pe2_del_all_active_eads
-ok "PE EAD state cleaned up"
+del_ordinary pe1_rib "$ORDINARY_PREFIX_PE1" "$RD_L2_PE1"
 
 print_summary

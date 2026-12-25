@@ -85,13 +85,15 @@ mod views;
 
 #[cfg(test)]
 pub(in crate::manager) use payload::emit_evpn_group_deltas_for_member;
+#[cfg(test)]
+pub(in crate::manager) use payload::vpn_stage_peak;
 pub(in crate::manager) use payload::{
     AdvEntry, BatchedMemberSupplement, BatchedTransitionInventory, CleanPolicyTransitionInventory,
     CleanPolicyTransitionInventoryBuilder, EvpnGroupDelta, EvpnGroupEntry, EvpnGroupInput,
     EvpnGroupStageOutput, GroupDelta, GroupEvalAccumulator, GroupStageOutput, LaneDelta,
     PerClientBestPrefixStage, PolicyTransitionGroupStart, PriorGroupSlots, RsTagTransition,
-    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, capture_source_attrs,
-    emit_evpn_group_deltas_for_member_with_checkpoint,
+    RunnerUp, SharedUnicastPayload, VpnGroupDelta, VpnGroupStageOutput, VpnMemberStage,
+    WithdrawnSlot, capture_source_attrs, emit_evpn_group_deltas_for_member_with_checkpoint,
     emit_group_deltas_for_member_with_checkpoint, emit_lane_deltas_for_member_with_checkpoint,
     emit_pcb_rs_member_with_checkpoint, emit_rs_tag_transitions_with_checkpoint,
     emit_vpn_group_deltas_for_member_with_checkpoint, may_suppress, rt_passes,
@@ -776,10 +778,13 @@ pub(in crate::manager) struct GroupRibOut {
     /// O(1) instead of walking every source. Maintained at the only two
     /// sites that move a slot.
     family_totals: [usize; 4],
-    /// Keys withdrawn from the table since the first member went dirty;
-    /// empty (and unmaintained) while no member is dirty. A dirty
-    /// member's resync intersects candidates with its actually admitted keys
-    /// and withdraws only those no longer retained.
+    /// Keys withdrawn from the table since the first member went dirty, and
+    /// keys whose withdrawal a selection hold keeps from a member without a
+    /// record of what it was sent. One of the latter can still be in the
+    /// table if route-server control hides its row from that member. Empty
+    /// (and unmaintained) while no member is dirty. A dirty member's resync
+    /// intersects candidates with its actually admitted keys and withdraws
+    /// only those that this member no longer retains.
     pub(in crate::manager) tombstones: HashSet<(Prefix, u32)>,
     /// VPN sibling of `tombstones` (`path_id` fixed at 0).
     pub(in crate::manager) vpn_tombstones: HashSet<VpnRouteKey>,
@@ -2268,6 +2273,66 @@ impl GroupRibOut {
             .is_some()
     }
 
+    /// What decides [`Self::member_retains`] for every member at a key that
+    /// leaves the table, from one search per key instead of one per member.
+    /// `None` where the table has no row. `rs_control` says whether a member
+    /// uses RFC 7947 control communities.
+    pub(in crate::manager) fn withdrawn_slot(
+        &self,
+        prefix: &Prefix,
+        path_id: u32,
+        rs_control: bool,
+    ) -> Option<WithdrawnSlot> {
+        let staged = self.table.get(prefix, path_id)?;
+        let lane = self
+            .per_client_best
+            .then(|| self.runner_up.get(prefix))
+            .flatten();
+        let controlled = |route: &Route, source_attrs: Option<&Arc<AttrSet>>| {
+            let (standard, large) = self.source_control_for_route(route, source_attrs);
+            may_suppress(standard, large)
+        };
+        let rs_search = rs_control
+            && ((self.per_client_best && self.rs_fallback.contains_key(prefix))
+                || controlled(staged, self.source_attrs.get(&(*prefix, path_id)))
+                || lane.is_some_and(|lane| {
+                    let entry = lane.adv_entry();
+                    controlled(entry.route, entry.source_attrs)
+                }));
+        Some(WithdrawnSlot {
+            without: lane.is_none().then_some(staged.peer),
+            rs_search,
+        })
+    }
+
+    /// [`Self::member_retains`] from the key's [`WithdrawnSlot`]. It searches
+    /// again only for a control member at a key where a control community can
+    /// suppress a path.
+    pub(in crate::manager) fn member_retained(
+        &self,
+        slot: Option<WithdrawnSlot>,
+        member: PeerId,
+        (prefix, path_id): &(Prefix, u32),
+        rs_control: Option<(u32, u32)>,
+    ) -> bool {
+        let retained = slot.is_some_and(|slot| {
+            if slot.rs_search && rs_control.is_some() {
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("withdrawn_row_search", 1);
+                self.member_retains(member, prefix, *path_id, rs_control)
+            } else {
+                slot.without != Some(member)
+            }
+        });
+        #[cfg(test)]
+        assert_eq!(
+            retained,
+            self.member_retains(member, prefix, *path_id, rs_control),
+            "{prefix} of {member}"
+        );
+        retained
+    }
+
     /// At most the fallback rows an RS-control member's resolved `slot` at
     /// `prefix` searched: none where the winner serves the member, and none
     /// in a single-best group, whose slots never search them.
@@ -3195,6 +3260,16 @@ impl RibManager {
     ) {
         #[cfg(feature = "bench-internals")]
         super::bench_support::record_group_capture_refusal(error);
+        // A refused capture runs before the group table changes, so the counts
+        // are still exact. A member that joined clean inside a hold has none
+        // yet, and without them a new blackhole can wait for the release.
+        if mark_dirty_on_refusal
+            && self.selection_deferred_any()
+            && self.stored_admitted_counts(peer).is_none()
+            && let Some(counts) = self.clean_admitted_counts(peer)
+        {
+            self.set_initial_group_admitted_counts(peer, counts);
+        }
         if self.start_group_recovery_fallback(peer, error.cause) {
             warn!(%peer, limiting_peer = ?error.limiting_peer,
                 cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
@@ -4030,9 +4105,13 @@ impl RibManager {
     }
 
     pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
-        if !self.retain_initial_group_admitted(peer) {
-            return None;
-        }
+        self.retain_initial_group_admitted(peer)
+            .then(|| self.stored_admitted_counts(peer))
+            .flatten()
+    }
+
+    /// This session's valid counts, also while nothing retains them.
+    fn stored_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
         let session = self.outbound_session_ids.get(&peer)?;
         self.live_sessions
             .get(&peer)?
@@ -4489,31 +4568,9 @@ impl RibManager {
             }
             // Freeze known clean counts before a bounded capture can refuse;
             // desired group state may advance after this activation hook.
-            let previous = self.initial_group_admitted_counts(peer).or_else(|| {
-                (!self.dirty_peers.contains(&peer)
-                    && !self.pending_regroup_baseline.contains_key(&peer))
-                .then(|| {
-                    if self.grouped_member_of(peer).is_none() {
-                        self.adj_ribs_out.get(&peer).map(AdjRibOut::admitted_counts)
-                    } else {
-                        let uc = self.grouped_advertised_unicast_lens(peer)?;
-                        let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
-                        // A successful capture seeds hosts from the proof.
-                        // Leave both unknown until we know we need a recount.
-                        Some([
-                            uc[0],
-                            uc[1],
-                            vpn[0],
-                            vpn[1],
-                            uc[0],
-                            uc[1],
-                            usize::MAX,
-                            usize::MAX,
-                        ])
-                    }
-                })
-                .flatten()
-            });
+            let previous = self
+                .initial_group_admitted_counts(peer)
+                .or_else(|| self.clean_admitted_counts(peer));
             // Taking a snapshot does not miss a send. Keep a clean dual-stack
             // writer on the delta path for its live family. A real refusal to
             // enqueue still marks it dirty and retains its recovery duties.
@@ -4552,6 +4609,36 @@ impl RibManager {
             }
         }
         self.refresh_group_residue_gauge();
+    }
+
+    /// The counts of what a clean writer was sent, from its group or private
+    /// table. `None` for a writer that missed a send or a move, and for one
+    /// whose admission is retained: a hold may have left out rows that its
+    /// group has, so only its own counts describe it. A grouped member's host
+    /// counts stay unknown: a successful capture seeds them from the proof,
+    /// and a recount walks the table.
+    fn clean_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer)
+            || self.retain_initial_group_admitted(peer)
+        {
+            return None;
+        }
+        if self.grouped_member_of(peer).is_none() {
+            return self.adj_ribs_out.get(&peer).map(AdjRibOut::admitted_counts);
+        }
+        let uc = self.grouped_advertised_unicast_lens(peer)?;
+        let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
+        Some([
+            uc[0],
+            uc[1],
+            vpn[0],
+            vpn[1],
+            uc[0],
+            uc[1],
+            usize::MAX,
+            usize::MAX,
+        ])
     }
 
     pub(super) fn complete_initial_selection_replay(&mut self, peer: PeerId) {
@@ -5841,28 +5928,6 @@ impl RibManager {
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         self.settle_denial_record(peer);
-        // A withdrawal the group queued to this member may not have
-        // reached it; the member's own hold ledger keeps it for a flap after
-        // the move. A session teardown has already deregistered the peer and
-        // carried what it needs, so it skips the copy.
-        if self.outbound_peers.contains_key(&peer)
-            && let Some(group_ledger) = self
-                .hold_exempt_withdrawn
-                .get(&super::HoldWithdrawOwner::Group(gid))
-            // A released group's ledger can still be awaiting its page.
-            && self.helper_stale_may_hold(peer)
-        {
-            let keys: Vec<_> = group_ledger
-                .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .cloned()
-                .collect();
-            self.record_hold_exempt_withdrawn(
-                super::HoldWithdrawOwner::Peer(peer),
-                keys,
-                "group_leave",
-            );
-        }
         if !self.group_ribs.contains_key(&gid) {
             return false;
         }
@@ -5883,12 +5948,6 @@ impl RibManager {
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {
-        if let Some(ledger) = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid))
-        {
-            self.retire_helper_set(ledger);
-        }
         if let Some(mut group) = self.group_ribs.remove(&gid) {
             group.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
             self.replacement_checkpoint_at("retirement", true);
@@ -5923,10 +5982,7 @@ impl RibManager {
                     && !self.group_ribs[&gid].owns_evpn_routes()
                 {
                     let group = self.group_ribs.remove(&gid).expect("memberless group");
-                    let ledger = self
-                        .hold_exempt_withdrawn
-                        .remove(&super::HoldWithdrawOwner::Group(gid));
-                    tables.add_group(group, ledger.unwrap_or_default());
+                    tables.add_group(group);
                 } else {
                     if last {
                         self.note_paced_fallback(

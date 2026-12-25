@@ -419,10 +419,9 @@ fn a_later_session_replaces_the_record_of_an_earlier_one() {
 
         let _second = connect(&mut manager, SESSION, family, false, true);
         assert_eq!(carried(&manager), only, "{afi:?}");
-        manager.hold_exempt_withdrawn.insert(
-            super::super::super::HoldWithdrawOwner::Peer(client),
-            [injected.clone()].into(),
-        );
+        manager
+            .hold_exempt_withdrawn
+            .insert(client, [injected.clone()].into());
         manager
             .adj_ribs_out
             .entry(client)
