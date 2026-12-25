@@ -1507,7 +1507,7 @@ impl RibManager {
             || self.outbound_operation_live(peer)
             // The scoped pass owns any earlier force and its marker order.
             || self.force_outbound_peers.contains(&peer)
-            || self.eor.owes_peer(peer)
+            || self.owes_non_held_eor(peer)
             || self.pending_refresh.contains_key(&peer)
             // A group capture alone cannot cover extra withdrawals.
             || self.pending_extra_withdraws.contains_key(&peer)
@@ -1906,7 +1906,10 @@ impl RibManager {
             // outside its original mask, not the current tables: either group
             // can change while its writer waits. A page can shift the whole
             // sparse run, so don't start another over more than a page.
-            if sparse > registration_page_rows() && job.resync && self.eor.owes_peer(peer) {
+            // The End-of-RIB of a family that still waits does not count: new
+            // routes of the live one may go past a page, as after the wait.
+            // Once the other family is released, its routes may not.
+            if sparse > registration_page_rows() && job.resync && self.owes_non_held_eor(peer) {
                 Some(PacedFallbackCause::GroupChanged)
             } else {
                 if rewind {
