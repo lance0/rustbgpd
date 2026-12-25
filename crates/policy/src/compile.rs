@@ -577,7 +577,7 @@ struct ChainSets {
 
 impl ChainSets {
     fn into_chain(self, policies: Vec<CompiledPolicy>, local_asn: Option<u32>) -> CompiledChain {
-        CompiledChain {
+        let mut chain = CompiledChain {
             policies,
             prefix_sets: self.prefix_sets,
             community_sets: self.community_sets,
@@ -590,7 +590,10 @@ impl ChainSets {
             asn_set_names: self.asn_set_names,
             datasets: self.datasets,
             local_asn,
-        }
+            reads: None,
+        };
+        chain.reads = Some(chain.walk_reads());
+        chain
     }
 
     fn prefix_set_id(&mut self, set: Arc<PrefixSet>, name: Option<String>) -> SetId {
