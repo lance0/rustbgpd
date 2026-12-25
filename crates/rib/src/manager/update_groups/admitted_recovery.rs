@@ -232,7 +232,6 @@ const SLOT_MISMATCH_BUDGET: usize = 4_096;
 struct Snapshot {
     handle: SnapshotHandle,
     references: usize,
-    parked_references: usize,
     keys: Keys,
     /// Unicast slab slot -> key position for `..vpn_base`, then open-addressed
     /// VPN key buckets: VPN rows have no slab slot to index. An initial
@@ -374,6 +373,12 @@ impl<'a> AdmittedKeyView<'a> {
 
     pub(in crate::manager) fn is_empty(self) -> bool {
         self.len() == 0
+    }
+
+    /// Whether an empty record may still take its group's pool: it has not
+    /// joined a key list that fills in pages.
+    pub(in crate::manager) fn takes_group_pool(self) -> bool {
+        self.is_empty() && self.index.is_empty()
     }
 
     fn contains_key(self, key: Key) -> bool {
@@ -1272,7 +1277,6 @@ impl AdmittedRecovery {
         self.snapshots.push(Snapshot {
             handle,
             references: 0,
-            parked_references: 0,
             keys: owned,
             slot_positions,
             vpn_base: slot_count,
@@ -1491,10 +1495,8 @@ impl AdmittedRecovery {
             if shared_pin { 0 } else { snapshot_charge },
             checkpoint,
         )?;
-        for _ in 0..actual_words {
-            checkpoint(false);
-            self.records[index].words.push(0);
-        }
+        self.records[index].words.resize(actual_words, 0);
+        checkpoint(true);
         let handle = match reused {
             Some(handle) => handle,
             None => self
@@ -2330,10 +2332,6 @@ impl AdmittedRecovery {
         {
             return false;
         }
-        if let Some(h) = self.records[i].snapshot {
-            let s = self.snapshot_index(h).expect("referenced snapshot");
-            self.snapshots[s].parked_references += 1;
-        }
         self.records[i].state = State::Complete(Some(id));
         true
     }
@@ -2351,10 +2349,6 @@ impl AdmittedRecovery {
             || (i != 0 && self.records[i - 1].peer == peer)
         {
             return false;
-        }
-        if let Some(h) = self.records[i].snapshot {
-            let s = self.snapshot_index(h).expect("referenced snapshot");
-            self.snapshots[s].parked_references -= 1;
         }
         self.records[i].state = State::Complete(None);
         true
@@ -2559,6 +2553,25 @@ impl AdmittedRecovery {
         table_rows: usize,
         shared: Option<SnapshotHandle>,
     ) -> Result<Option<SnapshotHandle>, Failure> {
+        let handle = self.join_key_list(peer, table_rows, shared, &mut |_| {})?;
+        if handle.is_some() {
+            let index = self.index(peer).expect("joined record");
+            self.records[index].initial_replay = true;
+        }
+        Ok(handle)
+    }
+
+    /// Give `peer`'s empty record one bit per key of the `shared` list, or of
+    /// a new list with room for `table_rows` keys if that one is gone. The
+    /// list is charged once and goes with the last record that uses it.
+    /// `None` when the record is not complete and empty.
+    pub(in crate::manager) fn join_key_list(
+        &mut self,
+        peer: PeerId,
+        table_rows: usize,
+        shared: Option<SnapshotHandle>,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<Option<SnapshotHandle>, Failure> {
         let Ok(index) = self.index(peer) else {
             return Ok(None);
         };
@@ -2572,7 +2585,7 @@ impl AdmittedRecovery {
         let rows = shared
             .and_then(|handle| self.replay_universe_capacity(handle))
             .unwrap_or(table_rows);
-        let handle = self.attach_snapshot_with_checkpoint(
+        self.attach_snapshot_with_checkpoint(
             index,
             shared,
             rows,
@@ -2580,10 +2593,28 @@ impl AdmittedRecovery {
             (rows, 0),
             None,
             true,
-            &mut |_| {},
-        )?;
-        self.records[index].initial_replay = handle.is_some();
-        Ok(handle)
+            checkpoint,
+        )
+    }
+
+    /// Every key any list holds, shared or a client's own.
+    #[cfg(test)]
+    pub(in crate::manager) fn stored_keys(&self) -> usize {
+        let shared: usize = self.snapshots.iter().map(|s| s.keys.len()).sum();
+        let own: usize = self.records.iter().map(|r| r.keys.0.len()).sum();
+        shared + own
+    }
+
+    /// Keys that a client notes itself although its shared list has them.
+    #[cfg(test)]
+    pub(in crate::manager) fn keys_noted_twice(&self) -> usize {
+        let twice = |record: &Record| {
+            let (list, index) = Self::universe(&self.snapshots, record.snapshot);
+            let own = record.keys.0.iter();
+            own.filter(|key| !index.is_empty() && universe_position(list, index, key).is_some())
+                .count()
+        };
+        self.records.iter().map(twice).sum()
     }
 
     /// Live replay universes.
@@ -2812,7 +2843,6 @@ impl AdmittedRecovery {
         &mut self,
         handle: SnapshotHandle,
         keys: impl Iterator<Item = Key>,
-        enrolled: &[PeerId],
     ) -> bool {
         let Some(snapshot) = self
             .snapshot_index(handle)
@@ -2825,29 +2855,22 @@ impl AdmittedRecovery {
         // reconcile, admits keys into its overlay while the others still
         // walk. A universe key must be admitted by its mask bit alone, so a
         // key any such overlay holds stays out of the universe.
-        // Only a peer that enrolled with this universe references it.
-        let mut overlays: SmallVec<[usize; 0]> = enrolled
+        // A parked record is one of them. Search only the overlays with a key
+        // inside this page.
+        let keys: Vec<_> = keys.collect();
+        let (first, last) = (keys.iter().min(), keys.iter().max());
+        let overlays: Vec<_> = self
+            .records
             .iter()
-            .filter_map(|peer| self.index(*peer).ok())
-            .filter(|&index| {
-                let record = &self.records[index];
-                record.snapshot == Some(handle) && !record.keys.0.is_empty()
+            .filter(|record| record.snapshot == Some(handle))
+            .map(|record| {
+                let held = &record.keys.0[..];
+                let from = held.partition_point(|key| Some(key) < first);
+                let to = held.partition_point(|key| Some(key) <= last);
+                &held[from..to]
             })
+            .filter(|held| !held.is_empty())
             .collect();
-        if self.snapshots[snapshot].parked_references != 0 {
-            // Enrollment remembers the peer even after its writer changes.
-            // Keep the original sparse identities outside the growing pool.
-            overlays.extend(
-                enrolled
-                    .iter()
-                    .filter_map(|&peer| self.parked_index(peer))
-                    .filter(|&i| {
-                        let r = &self.records[i];
-                        r.snapshot == Some(handle) && !r.keys.0.is_empty()
-                    }),
-            );
-        }
-        let records = &self.records;
         let Snapshot {
             keys: universe,
             slot_positions,
@@ -2858,9 +2881,11 @@ impl AdmittedRecovery {
                 break;
             }
             if universe.last().is_some_and(|last| key <= *last)
-                || overlays
-                    .iter()
-                    .any(|&index| records[index].keys.0.binary_search(&key).is_ok())
+                || overlays.iter().any(|held| {
+                    #[cfg(test)]
+                    crate::manager::slice_timing::record_work("overlay_searches", 1);
+                    held.binary_search(&key).is_ok()
+                })
             {
                 continue;
             }
@@ -2993,16 +3018,12 @@ impl AdmittedRecovery {
         record.masked = 0;
         record.initial_replay = false;
         let snapshot = record.snapshot.take();
-        let parked = record.parked();
         self.used -= bytes;
         checkpoint(true);
         if let Some(handle) = snapshot
             && let Some(snapshot) = self.snapshot_index(handle)
         {
             self.snapshots[snapshot].references -= 1;
-            if parked {
-                self.snapshots[snapshot].parked_references -= 1;
-            }
             self.release_snapshot(handle, checkpoint);
         }
     }
@@ -3252,8 +3273,8 @@ impl AdmittedRecovery {
         paged: bool,
         checkpoint: &mut impl FnMut(bool),
     ) -> Option<usize> {
-        // Two repairs can be at opposite ends of the whole replay universe.
-        if paged {
+        // Two repairs can be at opposite ends of a whole shared key list.
+        if paged || !key_index.is_empty() {
             return universe_position(keys, key_index, &key);
         }
         let position = cursor.get_or_insert_with(|| {
@@ -3857,9 +3878,9 @@ mod tests {
                 .unwrap(),
             Some(universe)
         );
-        // Both writers share one enrolled PeerId. B must not cause A's
+        // Both writers share one PeerId. B must not cause A's
         // sparse admission to acquire an unset position in the shared pool.
-        assert!(ledger.extend_initial_replay_universe(universe, (0..2).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..2).map(slot_key)));
         ledger
             .apply_admitted(who, [slot_key(1)].into_iter(), [].into_iter())
             .unwrap();
@@ -4472,7 +4493,6 @@ mod tests {
             assert!(ledger.extend_initial_replay_universe(
                 universe,
                 (start..(start + 63).min(rows)).map(|n| key(u32::try_from(n).unwrap())),
-                &[who],
             ));
         }
         let prepared = ledger.get(&who).unwrap();
@@ -4523,7 +4543,7 @@ mod tests {
         let who = peer(1);
         ledger.insert_empty(who).unwrap();
         let universe = ledger.begin_initial_replay(who, 64, None).unwrap().unwrap();
-        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key)));
         // Even keys above the universe, admitted in order: one sorted run.
         for start in (0..sparse).step_by(PAGE as usize) {
             let page = (start..(start + PAGE).min(sparse)).map(|n| slot_key(1_000 + 2 * n));
@@ -4586,7 +4606,7 @@ mod tests {
         let who = peer(1);
         ledger.insert_empty(who).unwrap();
         let universe = ledger.begin_initial_replay(who, 64, None).unwrap().unwrap();
-        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key), &[who]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..64).map(slot_key)));
         let Key::Unicast(prefix, 0) = slot_key(3) else {
             unreachable!()
         };
@@ -4620,7 +4640,7 @@ mod tests {
         assert_eq!(ledger.bytes() - seeded - first, rows as usize / 8);
         assert!(first - rows as usize / 8 >= rows as usize * size_of::<Key>());
         assert_eq!(ledger.snapshots.len(), 1);
-        assert!(ledger.extend_initial_replay_universe(universe, (0..rows).map(key), &[a, b]));
+        assert!(ledger.extend_initial_replay_universe(universe, (0..rows).map(key)));
 
         // The same keys with different outcomes, plus one outside the universe.
         let outside = key(rows + 7);
@@ -5084,6 +5104,22 @@ mod tests {
             AdmittedRecovery::merge_page(&mut keys, run, &mut |_| {});
             assert_eq!(keys, expected, "case {case}, run {run}");
         }
+    }
+
+    #[test]
+    fn joining_a_key_list_costs_the_same_for_a_long_list() {
+        let [short, long] = [1_000, 1_000_000].map(|rows| {
+            let mut ledger = AdmittedRecovery::new();
+            let (mut list, mut checkpoints) = (None, 0);
+            for n in 0..32 {
+                capture(&mut ledger, peer(n), &[]);
+                let joined = ledger.join_key_list(peer(n), rows, list, &mut |_| checkpoints += 1);
+                list = joined.unwrap();
+                assert!(list.is_some());
+            }
+            checkpoints
+        });
+        assert_eq!(short, long);
     }
 
     #[test]

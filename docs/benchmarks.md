@@ -1614,7 +1614,9 @@ main `aa38905a8` passed the RSS gates (peak 680.0 MiB, 5th–95th percentile
 and has a separate one-hour run in the same receipt. The
 [2026-12-22 run](soaks/soak-rs-flagship-24h-2026-12-22.md) on untagged main
 `64029ebe4`, with neighbor churn on, passed the RSS gates (peak 684.9 MiB,
-late slope −0.50 MiB/h). The
+late slope −0.50 MiB/h), and so did the
+[2026-12-24 run](soaks/soak-rs-flagship-24h-2026-12-24.md) on untagged main
+`4cb465b36` with the same shape (peak 693.4 MiB, late slope +2.18 MiB/h). The
 [2026-09-28 route-reflector run](soaks/soak-rr-flagship-24h-2026-09-28.md) on
 the v0.73.0 tag, on the same virtualized host shape, passed its RSS gates
 (hold band 237.7–254.6 MB, peak 427.6 MB in the terminal refresh). Different hosts

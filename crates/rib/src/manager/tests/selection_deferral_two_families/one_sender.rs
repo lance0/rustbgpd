@@ -558,7 +558,7 @@ fn filled_beside(
         let reply = oneshot::channel().0;
         m.handle_update(RibUpdate::InjectRoute { route, reply });
     }
-    let mut client = Client::join_as(&mut m, 0, 1, 256, shape);
+    let mut client = Client::join_as(&mut m, 0, 1, 512, shape);
     while client.rows.is_empty() {
         assert!(m.service_initial_member_replay());
         client.read(V4);

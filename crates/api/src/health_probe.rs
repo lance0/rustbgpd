@@ -160,6 +160,17 @@ impl DaemonGate {
         true
     }
 
+    /// Whether the last preparation ran out: it was neither used nor ended.
+    #[must_use]
+    pub fn prepared_restart_expired(&self) -> bool {
+        self.inner
+            .prepared_restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .until
+            .is_some_and(|until| until <= Instant::now())
+    }
+
     /// End a preparation, by a cancel or by the stop it was made for;
     /// whether it was still in force.
     #[must_use]
@@ -644,10 +655,14 @@ mod tests {
     #[test]
     fn a_prepared_restart_expires() {
         let gate = DaemonGate::new();
+        assert!(!gate.prepared_restart_expired(), "never prepared");
         assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::ZERO));
+        assert!(gate.prepared_restart_expired());
         assert!(!gate.take_prepared_restart());
+        assert!(!gate.prepared_restart_expired(), "canceled");
         // Preparing again starts a new time.
         assert!(gate.prepare_restart(gate.begin_prepare_restart(), Duration::from_mins(5)));
+        assert!(!gate.prepared_restart_expired(), "in force");
         assert!(gate.take_prepared_restart());
     }
 

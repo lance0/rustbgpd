@@ -3945,6 +3945,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
                 };
                 let row = format!("{:<40} {:<13} {reason}\n", "127.0.2.1", "00:02:00");
                 assert!(text.contains(&row), "{name}: {text}");
+                assert!(text.contains("must be back within 00:02:00"), "{text}");
             }
         }
         if let Some(signal) = stop.signal {
@@ -3957,6 +3958,7 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         // Only now is the log complete, with any error of the marker.
         assert_eq!(notified, stop.cease, "{name}\n{}", daemon.logs());
         assert_eq!(status.code(), Some(0), "{name}\n{}", daemon.logs());
+        assert!(!daemon.logs().contains("had run out"), "{name}");
         if stop.cease {
             continue;
         }

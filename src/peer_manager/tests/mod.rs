@@ -232,18 +232,62 @@ async fn skip_destination_prestage(rib_rx: &mut mpsc::Receiver<RibUpdate>) {
     let _ = reply.send(Err("test: prestage skipped".to_string()));
 }
 
+/// A neighbor snapshot that names no update group, so the walk sends its
+/// members as one batch.
+fn ungrouped_snapshot_response(
+    peers: Vec<rustbgpd_rib::PeerId>,
+) -> rustbgpd_rib::NeighborRibSnapshotResponse {
+    let snapshots = peers
+        .into_iter()
+        .map(|peer| rustbgpd_rib::NeighborRibSnapshot {
+            peer,
+            advertised_count: 0,
+            policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
+            outbound: rustbgpd_rib::PeerOutboundState {
+                update_group: String::new(),
+                effective_distribution_mode: rustbgpd_rib::EffectiveDistributionMode::Unknown,
+                selection_deferral: Vec::new(),
+                outbound_prefix_limits: Vec::new(),
+            },
+            remote_asn: None,
+            gr_retention: Vec::new(),
+            outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
+        })
+        .collect();
+    rustbgpd_rib::NeighborRibSnapshotResponse {
+        snapshots,
+        comparison: None,
+        retained: Vec::new(),
+    }
+}
+
 /// The next RIB command, after handing back a rollback's clean restore
 /// ([`RibUpdate::RestorePeerExportPolicies`]) with no member moved: for a
 /// mock written against the authoritative restore that then follows.
-async fn recv_after_clean_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
-    let update = rib_rx.recv().await?;
-    if let RibUpdate::RestorePeerExportPolicies { reply, .. } = update {
-        let _ = reply.send(Ok(
-            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
-        ));
-        return rib_rx.recv().await;
+async fn recv_after_clean_restore_raw(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
+    loop {
+        let update = rib_rx.recv().await?;
+        if let RibUpdate::RestorePeerExportPolicies { reply, .. } = update {
+            let _ = reply.send(Ok(
+                rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore,
+            ));
+            continue;
+        }
+        return Some(update);
     }
-    Some(update)
+}
+
+/// As [`recv_after_clean_restore_raw`], also answering the update-group query
+/// before an authoritative batch.
+async fn recv_after_clean_restore(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> Option<RibUpdate> {
+    loop {
+        let update = recv_after_clean_restore_raw(rib_rx).await?;
+        if let RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. } = update {
+            let _ = reply.send(ungrouped_snapshot_response(peers));
+            continue;
+        }
+        return Some(update);
+    }
 }
 
 async fn wait_for_session_event(

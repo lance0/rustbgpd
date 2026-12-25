@@ -1280,3 +1280,15 @@ Restoring prior policies after a failed, aborted or unconfirmed change keeps
 the original fence. So do a second event, a closed or guarded seam and a
 cohort with deferred members. The change gives no scheduling guarantee
 to timers, general reads or later reloads.
+
+**Amended:** 2026-12-25 — the peer manager splits each remainder export-pair
+chunk of a policy reload, and each cohort that the RIB hands back, by current
+RIB update-group label before sending its authoritative commands. Grouped
+chunks run in first-member order, ungrouped members last as one batch, and the
+labels come from one bounded neighbor snapshot query. If the RIB drops the
+query's reply, the chunk goes out as one command. The query shares the walk's
+two-minute stall timeout: an answer renews it, and a query without one by then
+fails the walk, which rolls back. If a later group's command fails, the groups
+before it have already committed. Their clients receive the new routes and
+then the old ones. The captured priors, rollback order and one-turn restore
+limit are unchanged.
