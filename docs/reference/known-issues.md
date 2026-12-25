@@ -11,6 +11,29 @@ resolved.
 
 ## Open issues
 
+- **Taking back a policy reload that denied very many routes can take longer.**
+  This affects v0.90.1. After an export policy reload denies routes to clients
+  of an update group, the RIB writes a record for every denied route and client
+  in the background. The next reload that gives these clients another policy
+  starts only when the records are complete. Other neighbors' updates go on
+  meanwhile. In a test with 70 clients and 400,000 denied routes, writing the
+  records took 44 seconds. The test undid the deny 5 seconds after it was sent:
+
+  | | v0.90.0 | v0.90.1 |
+  |---|---|---|
+  | All clients have their routes again, counted from the deny | 37 s | 50 s |
+  | Longest wait of another neighbor's update | 28 s | 2.6 s |
+
+  In v0.90.1 the deny reaches all clients within seconds, so they are also
+  without the routes for longer than most were in v0.90.0. An undo sent 75
+  seconds after the deny had arrived took 4 seconds. The wait grows with the
+  number of denied routes times the number of clients, so ordinary policy
+  changes hardly notice it. A reload that waits for more than 2 minutes fails,
+  and the clients keep the policy they have. **What to do:** before you reload a
+  policy that could deny most routes, see what it would remove with
+  [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
+  send it again.
+
 - **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
   This affects a rustbgpd VTEP that receives such prefixes, for example from a
   sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
