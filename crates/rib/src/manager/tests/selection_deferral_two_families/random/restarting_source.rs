@@ -1,0 +1,222 @@
+//! Histories in which neighbors restart in the middle of a release: they keep
+//! their routes, return, send some again, and drop again before the end.
+//!
+//! Each runs twice, with restarts taken in small pages and by a manager that
+//! never pages one and selects every kept route again. Both end like a new
+//! manager that is given only the final routes, and like each other.
+
+use super::*;
+use std::cell::Cell;
+
+thread_local! {
+    /// Turns with pages of a restart left while a family's routes are held,
+    /// and while a release is on its way.
+    static PAGES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    /// Whether [`check_turn`] compares the flags of the best routes.
+    static FLAGS: Cell<bool> = const { Cell::new(false) };
+    static COMPARED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// After each turn. With no hold, release or job left, every best route has the
+/// stale flag of the path it came from.
+pub(super) fn check_turn(manager: &RibManager) {
+    live_family::records_are_complete(manager);
+    let releasing = manager.release_owns_selection();
+    if manager.paging_retention() {
+        let [held, released] = PAGES.get();
+        PAGES.set([
+            held + usize::from(manager.selection_deferred_any()),
+            released + usize::from(releasing),
+        ]);
+    }
+    if !FLAGS.get()
+        || releasing
+        || manager.source_departure.is_some()
+        || manager.selection_deferred_any()
+    {
+        return;
+    }
+    for best in manager.loc_rib.iter() {
+        let path = manager.ribs[&best.peer]
+            .get(&best.prefix, best.path_id)
+            .unwrap();
+        assert_eq!(
+            best.is_stale, path.is_stale,
+            "{} {}",
+            best.prefix, best.peer
+        );
+        COMPARED.set(COMPARED.get() + usize::from(best.is_stale));
+    }
+}
+
+impl World {
+    /// `n` sent or withdrew `key`: what it kept there is gone.
+    pub(super) fn fresh(&mut self, n: u8, key: (Prefix, u32)) {
+        if let Some(stale) = self.stale.get_mut(&n) {
+            stale.remove(&key);
+        }
+    }
+
+    fn forget(&mut self, n: u8, gone: Vec<(Prefix, u32)>) {
+        for key in gone {
+            self.input.get_mut(&n).unwrap().remove(&key);
+            self.fresh(n, key);
+            self.touch(key.0);
+        }
+    }
+
+    /// End-of-RIB removes what a restarted neighbor did not send again.
+    pub(super) fn sweep_stale(&mut self, n: u8, family: Family) {
+        let stale = self.stale.get(&n).into_iter().flatten();
+        let gone = stale.filter(|key| BOTH[slot_of(&key.0)] == family);
+        self.forget(n, gone.copied().collect());
+        self.clock += 1;
+    }
+
+    /// The session of `n` ends and its routes stay. `keep` says whether those
+    /// that stayed from the session before may stay again.
+    async fn restart(&mut self, n: u8, keep: bool) {
+        // A refresh that is still open could remove routes of the first of two
+        // sessions, which this model does not follow.
+        let open = |slot| self.refreshing.contains_key(&(n, slot));
+        if self.session(n).is_none() || open(0) || open(1) {
+            return;
+        }
+        let session_id = self.session(n).unwrap();
+        self.clock += 1;
+        self.log(|| format!("{n} restarts, keeps {keep}"));
+        let client = self.clients.iter().find(|client| client.n == n);
+        let families = client.map_or(BOTH.to_vec(), |client| client.families.clone());
+        self.end_client(n, false);
+        if !keep {
+            let gone = self.stale.remove(&n).unwrap_or_default();
+            self.forget(n, gone.into_iter().collect());
+        }
+        let rows = self.input.get(&n).into_iter().flatten();
+        self.stale.insert(n, rows.map(|(key, _)| *key).collect());
+        self.restarting.insert(n, families.clone());
+        self.clock += 1;
+        for hold in &mut self.holds {
+            hold.waiters.remove(&n);
+        }
+        self.settle_holds();
+        self.send(RibUpdate::PeerGracefulRestart {
+            peer: id(n),
+            session_id,
+            // Neither time ends in a history.
+            restart_time: 4_000,
+            stale_routes_time: 1_000_000,
+            gr_families: families,
+            peer_notification_gr: keep,
+            peer_llgr_capable: false,
+            peer_llgr_families: vec![],
+            llgr_stale_time: 0,
+        })
+        .await;
+    }
+
+    /// `n` restarts, or returns if it is away.
+    async fn restart_or_return(&mut self) {
+        let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
+        if self.session(n).is_some() {
+            let keep = self.next(2) == 0;
+            self.restart(n, keep).await;
+        } else if !self.deleted.contains(&n) {
+            self.join(n).await;
+        }
+    }
+
+    /// Clients wait in a hold with the routes of several neighbors. In the
+    /// release that follows, some of those restart, return and drop again.
+    async fn restarts_in_a_release(&mut self) {
+        let families = [&BOTH[..1], &BOTH[1..], &BOTH[..]];
+        let clients = [5, 6, 1, 2, 3, 4].map(|n| {
+            let family = if n > 4 { self.next(3) } else { 2 };
+            (n, families[family])
+        });
+        let clients = &clients[..2 + self.next(5)];
+        let batches = 1 + self.next(4);
+        self.waiting_clients(clients, batches).await;
+        for &(n, _) in clients {
+            self.announce(n, 30).await;
+        }
+        if self.next(3) == 0 {
+            // Before any release.
+            self.restart_or_return().await;
+        }
+        let first = self.next(2);
+        for family in [BOTH[first], BOTH[1 - first]] {
+            for n in [7, 8] {
+                self.end_of_rib(n, family).await;
+            }
+            for _ in 0..setting("HOLD_STEPS", 30) {
+                for _ in 0..self.next(4) {
+                    self.poll().await;
+                }
+                match self.next(5) {
+                    0 | 1 => self.restart_or_return().await,
+                    2 => {
+                        let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
+                        self.announce(n, 20).await;
+                    }
+                    _ => self.step().await,
+                }
+            }
+        }
+        // The others are still away at the end.
+        for n in 1..=PEERS {
+            if self.restarting.contains_key(&n) && self.next(2) == 0 {
+                self.join(n).await;
+                self.announce(n, 20).await;
+            }
+        }
+    }
+}
+
+/// The long run is `HOLD_SEEDS=2000 cargo test --release -p rustbgpd-rib --lib
+/// random_restarts_in_a_release`.
+#[tokio::test(start_paused = true)]
+async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
+    let first = setting("HOLD_FIRST", 0);
+    let count = setting("HOLD_SEEDS", 60);
+    FLAGS.set(true);
+    let mut causes = BTreeMap::new();
+    for seed in first..first + count {
+        let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
+        let mut ends = Vec::new();
+        for paged in [false, true] {
+            let mut world = World::shaped(seed, limit, |shape, pick| {
+                shape.page = 2 + pick(12);
+                shape.failback = pick(2) == 0;
+                shape.control = pick(4) == 0;
+                shape.blackholes = pick(3) == 0;
+                shape.local |= shape.blackholes;
+                shape.deny = pick(4) == 0;
+                let rows = 1 + pick(8);
+                shape.restart_page = paged.then_some(rows);
+            });
+            world.restarts_in_a_release().await;
+            world.finish().await;
+            world.compare();
+            if paged {
+                world.fallbacks(&mut causes);
+            }
+            let clients = world.clients.iter();
+            let tables: Vec<_> = clients.map(|client| (client.n, client.table())).collect();
+            ends.push((tables, world.stale.clone()));
+        }
+        assert!(ends[0] == ends[1], "seed {seed}: the two managers differ");
+    }
+    let [held, released] = PAGES.get();
+    eprintln!(
+        "{count} seeds; turns with pages left [in a hold, in a release] {:?}; stale best routes \
+         compared {}; fallbacks {causes:?}",
+        [held, released],
+        COMPARED.get()
+    );
+    assert!(
+        released > 10 * usize::try_from(count).unwrap(),
+        "{released}"
+    );
+    assert!(held > 0 && COMPARED.get() > 0);
+}

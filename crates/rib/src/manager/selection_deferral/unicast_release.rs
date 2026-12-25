@@ -82,6 +82,25 @@ struct Walk {
     covered: HashSet<Prefix>,
 }
 
+impl UnicastReleases {
+    /// Start an unfinished selection again if its prefix `changed`.
+    fn discard_selection(&mut self, changed: impl Fn(&Prefix) -> bool) {
+        for job in &mut self.jobs {
+            if let Phase::Walk(walk) = &mut job.phase
+                && walk.selection.is_some()
+                && walk.keys.front().is_some_and(&changed)
+            {
+                // Revisit a changing prefix after other queued and newly discovered work.
+                walk.discards += 1;
+                #[cfg(test)]
+                tests::note_discard();
+                walk.selection = None;
+                walk.retry = walk.keys.pop_front();
+            }
+        }
+    }
+}
+
 impl RibManager {
     pub(in crate::manager) fn initialize_release_peers(&mut self) {
         let needed = self.selection_deferral.as_ref().is_some_and(|gate| {
@@ -528,18 +547,16 @@ impl RibManager {
     }
 
     pub(super) fn invalidate_release_selection(&mut self, affected: &HashSet<Prefix>) {
-        for job in &mut self.unicast_release.jobs {
-            if let Phase::Walk(walk) = &mut job.phase
-                && walk.selection.is_some()
-                && walk.keys.front().is_some_and(|key| affected.contains(key))
-            {
-                // Revisit a changing prefix after other queued and newly discovered work.
-                walk.discards += 1;
-                #[cfg(test)]
-                tests::note_discard();
-                walk.selection = None;
-                walk.retry = walk.keys.pop_front();
-            }
+        self.unicast_release
+            .discard_selection(|key| affected.contains(key));
+    }
+
+    /// The routes of `source` turn stale, which is not recorded as a change. A
+    /// selection spread over several turns can hold a copy of one from before.
+    pub(in crate::manager) fn restart_release_selection(&mut self, source: PeerId) {
+        if let Some(rib) = self.ribs.get(&source) {
+            self.unicast_release
+                .discard_selection(|key| rib.iter_prefix(key).next().is_some());
         }
     }
 

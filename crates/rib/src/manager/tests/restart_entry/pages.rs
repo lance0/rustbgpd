@@ -763,9 +763,15 @@ async fn a_large_table_in_one_turn_is_counted_once() {
     check_counted("one page", holding(new_manager(), LARGE - 1), end(), None);
     check_counted("pages", holding(new_manager(), LARGE), end(), None);
 
-    let held = super::super::selection_deferral_dirty_rtbh::manager_with_dormant_waiter();
+    // The pages select nothing, so a selection hold does not keep them out.
+    let held = super::super::selection_deferral_dirty_rtbh::manager_with_dormant_waiter;
+    check_counted("selection hold", holding(held(), LARGE), end(), None);
+    // With Loc-RIB monitoring they do.
+    let mut monitored = holding(held(), LARGE);
+    let (monitor, _events) = mpsc::channel(8192);
+    monitored.bmp_tx = Some(monitor);
     let cause = Some("selection_release");
-    check_counted("selection hold", holding(held, LARGE), end(), cause);
+    check_counted("monitored selection hold", monitored, end(), cause);
 
     let cause = Some("ineligible_shape");
     let definitions = crate::ConditionalAdvertisementSet {
@@ -800,6 +806,46 @@ async fn a_large_table_in_one_turn_is_counted_once() {
     leaves.handle_update(received(SOURCE, 1, vec![v6]));
     drain_route_chunks(&mut leaves);
     check_counted("a family that leaves", leaves, end(), cause);
+}
+
+/// An entry that also ends or promotes routes selects their prefixes again,
+/// which a selection hold keeps in one turn: a restart time of zero, and a
+/// second restart that deletes what the first one kept.
+#[tokio::test(start_paused = true)]
+async fn an_entry_that_selects_beside_a_hold_is_counted_once() {
+    let held = || {
+        let manager = super::super::selection_deferral_dirty_rtbh::manager_with_dormant_waiter();
+        holding(manager, LARGE)
+    };
+    let counted = [(SOURCE_JOB, "selection_release", 1.0)];
+
+    let mut promoted = held();
+    promoted.handle_update(llgr_end(SOURCE));
+    assert!(!promoted.paging_retention());
+    assert!((0..LARGE).all(|row| best(&promoted, row).is_llgr_stale));
+    assert_paced_fallbacks(&promoted.metrics, &counted);
+
+    for keep in [false, true] {
+        let mut again = held();
+        again.handle_update(restart(SOURCE, 1, 120, 360));
+        drain_source_departure(&mut again);
+        again.handle_update(registering_peer_up(peer_v4(SOURCE), 2));
+        let mut end = restart(SOURCE, 2, 120, 360);
+        let RibUpdate::PeerGracefulRestart {
+            peer_notification_gr,
+            ..
+        } = &mut end
+        else {
+            unreachable!()
+        };
+        *peer_notification_gr = keep;
+        again.handle_update(end);
+        assert_eq!(again.paging_retention(), keep);
+        drain_source_departure(&mut again);
+        let left = if keep { LARGE as usize } else { 0 };
+        assert_eq!(again.loc_rib.len(), left);
+        assert_paced_fallbacks(&again.metrics, if keep { &[] } else { &counted });
+    }
 }
 
 /// The two entries the job cannot take: one inside a registration, and one

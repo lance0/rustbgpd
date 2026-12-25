@@ -30,6 +30,7 @@ enum Event {
     SourceRefreshes,
     SecondEndOfRib,
     OtherFamilyEndsOfRib,
+    OtherHoldEnds,
     TimersDue,
 }
 
@@ -42,6 +43,31 @@ enum Job {
     EndOfRib,
     /// The LLST of session 1 in the replay of session 3.
     Expiry,
+    /// The end of session 1 in the middle of a selection release. IPv6 is
+    /// held too, and stays so if `ipv6_waits`.
+    Release { ipv6_waits: bool },
+}
+
+/// Awaited for the End-of-RIB of IPv4 and of IPv6. They send no routes.
+const AWAITED: [(Ipv4Addr, (Afi, Safi)); 2] = [
+    (Ipv4Addr::new(203, 0, 113, 4), FAMILY),
+    (Ipv4Addr::new(203, 0, 113, 6), (Afi::Ipv6, Safi::Unicast)),
+];
+
+thread_local! {
+    /// Turns that ended with pages of an entry left in the middle of a release.
+    static PAGES_IN_RELEASE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether the source has restarted. Its end waits for the open page of the
+    /// release.
+    static ENTERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn count_release_page_turn(manager: &RibManager) {
+    count_page_turn(manager);
+    ENTERED.set(manager.gr_peers.contains_key(&peer_v4(SOURCE)));
+    if manager.paging_retention() && manager.unicast_release_in_progress(Afi::Ipv4) {
+        PAGES_IN_RELEASE.set(PAGES_IN_RELEASE.get() + 1);
+    }
 }
 
 const AT_END_OF_RIB: [Event; 19] = [
@@ -115,6 +141,53 @@ fn other_rows() -> Vec<Route> {
 }
 
 impl Side {
+    /// A manager that waits for both of [`AWAITED`].
+    async fn held(entry: Entry) -> Self {
+        crate::loc_rib::TEST_PAGE_ROWS.set(PAGE);
+        let mut side = Self::with(entry, |manager| {
+            let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
+                timeout: Duration::from_mins(5),
+                waiters: AWAITED
+                    .map(|(address, family)| SelectionDeferralWaiterConfig {
+                        peer: peer_v4(address).into(),
+                        families: vec![family],
+                    })
+                    .into(),
+            });
+            manager.actor_turn_check = Some(count_release_page_turn);
+            manager
+        });
+        for (address, family) in AWAITED {
+            for message in receive_only_waiter(peer_v4(address), 1, &[family]) {
+                side.send(message).await;
+            }
+        }
+        side.outcome().await;
+        side
+    }
+
+    async fn awaited_end(&self, index: usize) {
+        let (address, (afi, safi)) = AWAITED[index];
+        self.send(RibUpdate::EndOfRib {
+            peer: peer_v4(address),
+            session_id: 1,
+            afi,
+            safi,
+        })
+        .await;
+    }
+
+    /// Start the release of IPv4 and stop once a client has its first rows.
+    async fn half_released(&self) {
+        self.awaited_end(0).await;
+        let mut spins = 0;
+        while self.wires[&client(0)].0.is_empty() {
+            tokio::task::yield_now().await;
+            spins += 1;
+            assert!(spins < 10_000, "the release sends nothing");
+        }
+    }
+
     /// Half the rows come back. End-of-RIB sweeps the others.
     async fn half_returns(&mut self, session: u64, long_lived: bool) {
         let up = Session::new(SOURCE, session, long_lived, Receives::Winner);
@@ -274,6 +347,7 @@ impl Side {
                 .await;
                 self.wires.remove(&client(1));
             }
+            Event::OtherHoldEnds => self.awaited_end(1).await,
             // Past the wait for End-of-RIB and the long-lived stale time.
             Event::TimersDue => tokio::time::advance(Duration::from_secs(70)).await,
             _ => self.returned_source(event, long_lived).await,
@@ -331,6 +405,15 @@ impl Side {
     }
 }
 
+async fn until(reached: impl Fn() -> bool) {
+    let mut spins = 0;
+    while !reached() {
+        tokio::task::yield_now().await;
+        spins += 1;
+        assert!(spins < 10_000, "never reached");
+    }
+}
+
 /// `event` after `turns` turns of the job ends like the full entry, before
 /// and after every timer. Returns whether pages were left behind it.
 async fn check(
@@ -346,7 +429,11 @@ async fn check(
     let mut met_pages = false;
     let mut reference: Option<Vec<Outcome>> = None;
     for entry in [Entry::Full, Entry::Paged(PAGE)] {
-        let mut side = Side::new(entry);
+        let mut side = if matches!(job, Job::Release { .. }) {
+            Side::held(entry).await
+        } else {
+            Side::new(entry)
+        };
         for (index, receives) in [Receives::Winner, Receives::Winner, ranks]
             .into_iter()
             .enumerate()
@@ -366,7 +453,16 @@ async fn check(
         }
         tokio::time::sleep(settled).await;
         side.outcome().await;
+        if let Job::Release { ipv6_waits } = job {
+            assert!(side.wires.values().all(|(_, table)| table.is_empty()));
+            if !ipv6_waits {
+                side.awaited_end(1).await;
+                side.outcome().await;
+            }
+            side.half_released().await;
+        }
         let mut before = PAGE_TURNS.get()[0];
+        let in_release = PAGES_IN_RELEASE.get();
 
         side.send(ended(SOURCE, 1, long_lived, false)).await;
         side.wires.remove(&SOURCE);
@@ -404,13 +500,11 @@ async fn check(
             before = PAGE_TURNS.get()[0];
             tokio::time::advance(Duration::from_secs(10)).await;
             if matches!(entry, Entry::Paged(_)) {
-                let mut spins = 0;
-                while PAGE_TURNS.get()[0] == before {
-                    tokio::task::yield_now().await;
-                    spins += 1;
-                    assert!(spins < 10_000, "no page");
-                }
+                until(|| PAGE_TURNS.get()[0] != before).await;
             }
+        }
+        if turns > 0 && matches!(job, Job::Release { .. }) {
+            until(|| ENTERED.get()).await;
         }
         for _ in 0..turns {
             tokio::task::yield_now().await;
@@ -426,6 +520,10 @@ async fn check(
             assert!(PAGE_TURNS.get()[0] > before, "{event:?} the entry is paged");
             assert!(turns == 0 || at_event > before, "{event:?} meets a page");
             met_pages = PAGE_TURNS.get()[0] > at_event;
+            assert!(
+                !matches!(job, Job::Release { .. }) || PAGES_IN_RELEASE.get() > in_release,
+                "{event:?} no page in the release"
+            );
         }
         if let Some(reference) = &reference {
             for (index, (got, want)) in outcomes.iter().zip(reference).enumerate() {
@@ -457,6 +555,27 @@ async fn every_event_between_pages_ends_like_the_full_entry() {
             }
         }
         assert_eq!(met, 18, "{event:?} always leaves pages behind it");
+    }
+}
+
+/// A source restarts in the middle of a selection release. Its pages run
+/// before the rest of the release, and every event between two of them leaves
+/// the tables, the reads and what each client holds as the full entry does.
+#[tokio::test(start_paused = true)]
+async fn every_event_between_pages_in_a_release_ends_like_the_full_entry() {
+    for event in EVENTS
+        .into_iter()
+        .chain([Event::OtherHoldEnds, Event::TimersDue])
+    {
+        for ipv6_waits in [false, true] {
+            for ranks in [Receives::Winner, Receives::AddPath, Receives::ClientBest] {
+                for turns in [0, 4, 9] {
+                    let job = Job::Release { ipv6_waits };
+                    let met = check(job, event, false, ranks, turns, None).await;
+                    assert!(met, "{event:?} leaves pages behind it");
+                }
+            }
+        }
     }
 }
 
