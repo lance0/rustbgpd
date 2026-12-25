@@ -21426,10 +21426,7 @@ fn vpn_shared_fanout_isolates_rtc_and_exact_export_rejections() {
                 register_direct_peer_with_families(&mut manager, *peer, families.clone());
             manager.peer_rt_membership.insert(
                 *peer,
-                super::super::RtcMembership {
-                    has_default: true,
-                    entries: vec![],
-                },
+                super::super::RtcMembership::from_entries(true, Vec::new()),
             );
             while receiver.try_recv().map(delivered).is_ok() {}
             receiver
@@ -21437,10 +21434,10 @@ fn vpn_shared_fanout_isolates_rtc_and_exact_export_rejections() {
         .collect();
     manager.peer_rt_membership.insert(
         peers[2],
-        super::super::RtcMembership {
-            has_default: false,
-            entries: vec![make_rtc_rib_route(Ipv4Addr::new(192, 0, 2, 252), 100, 100).nlri],
-        },
+        super::super::RtcMembership::from_entries(
+            false,
+            vec![make_rtc_rib_route(Ipv4Addr::new(192, 0, 2, 252), 100, 100).nlri],
+        ),
     );
     let source = Ipv4Addr::new(192, 0, 2, 252);
     let routes: Vec<_> = [(1, 100), (2, 200)]

@@ -5160,30 +5160,27 @@ fn membership(rts: &[u64]) -> RtcMembership {
         .collect();
     entries.sort_unstable();
     entries.dedup();
-    RtcMembership {
-        has_default: false,
-        entries,
-    }
+    RtcMembership::from_entries(false, entries)
 }
 
 #[test]
 fn rtc_membership_matches_es_import_and_ignores_length_above_96() {
     let es_import = ExtendedCommunity::es_import_rt([0x02, 0, 0, 0, 0, 1]);
-    let exact = RtcMembership {
-        has_default: false,
-        entries: vec![rustbgpd_wire::RtcNlri::new(0, es_import.as_u64(), 96).unwrap()],
-    };
+    let exact = RtcMembership::from_entries(
+        false,
+        vec![rustbgpd_wire::RtcNlri::new(0, es_import.as_u64(), 96).unwrap()],
+    );
     assert!(exact.matches_any(&[es_import]));
     assert!(!exact.matches_any(&[ExtendedCommunity::new(0x0002_FDE8_0000_0001)]));
 
-    let too_long = RtcMembership {
-        has_default: false,
-        entries: vec![rustbgpd_wire::RtcNlri {
+    let too_long = RtcMembership::from_entries(
+        false,
+        vec![rustbgpd_wire::RtcNlri {
             origin_as: 0,
             route_target_bits: u64::MAX,
             prefix_len: 97,
         }],
-    };
+    );
     assert!(!too_long.matches_any(&[es_import]));
     assert!(!too_long.matches_any(&[ExtendedCommunity::new(0x0002_FDE8_0000_0001)]));
 }
@@ -8833,4 +8830,223 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         assert_eq!(g.family_totals, [0, 0, 0, 0]);
         assert!(g.source_counts.is_empty());
     }
+}
+
+/// The original linear membership match, kept only as the randomized oracle
+/// for the indexed lookup. No production path calls this.
+fn rtc_membership_linear_reference(
+    has_default: bool,
+    entries: &[rustbgpd_wire::RtcNlri],
+    rts: &[ExtendedCommunity],
+) -> bool {
+    if has_default {
+        return true;
+    }
+    rts.iter().any(|&rt| {
+        entries.iter().any(|nlri| {
+            nlri.matches(rt)
+                || (rt.as_es_import_rt().is_some()
+                    && nlri.prefix_len <= 96
+                    && (rt.as_u64() ^ nlri.route_target_bits)
+                        .checked_shr(96 - u32::from(nlri.prefix_len))
+                        .unwrap_or(0)
+                        == 0)
+        })
+    })
+}
+
+#[test]
+fn rtc_membership_lookup_work_is_constant_and_default_and_short_entries_stay_safe() {
+    let query = ExtendedCommunity::new(rt(100));
+    let exact_membership = |range: std::ops::Range<u64>| {
+        RtcMembership::from_entries(
+            false,
+            range
+                .map(|value| rustbgpd_wire::RtcNlri::new(0, rt(value), 96).unwrap())
+                .collect(),
+        )
+    };
+    let one = exact_membership(1..2);
+    let thousand = exact_membership(200..1200);
+    let work = |membership: &RtcMembership| {
+        let mut lookups = 0usize;
+        crate::manager::reset_rtc_membership_entries_inspected();
+        let hit = membership.matches_any_with_checkpoint(&[query], &mut || lookups += 1);
+        (
+            hit,
+            lookups,
+            crate::manager::rtc_membership_entries_inspected(),
+        )
+    };
+    let one_work = work(&one);
+    let thousand_work = work(&thousand);
+    assert_eq!(one_work, (false, 1, 1));
+    assert_eq!(
+        thousand_work, one_work,
+        "exact-entry lookup work must not grow with membership entries"
+    );
+    assert!(
+        thousand.shares_storage(&thousand.clone()),
+        "a membership clone must share the indexed lookup tables"
+    );
+
+    // Short-prefix entries and the default NLRI keep their older covering
+    // rule; a /32 matches every Route Target and the ES-Import RT.
+    let short_32 =
+        RtcMembership::from_entries(false, vec![rustbgpd_wire::RtcNlri::new(0, 0, 32).unwrap()]);
+    let es_import = ExtendedCommunity::es_import_rt([2, 0, 0, 0, 0, 1]);
+    assert!(short_32_matches(&short_32, &[query]));
+    assert!(short_32_matches(&short_32, &[es_import]));
+}
+
+fn short_32_matches(membership: &RtcMembership, rts: &[ExtendedCommunity]) -> bool {
+    let mut lookups = 0usize;
+    membership.matches_any_with_checkpoint(rts, &mut || lookups += 1)
+}
+
+#[test]
+fn rtc_membership_index_matches_linear_reference_randomized() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let lengths = [0u8, 32, 33, 48, 64, 80, 96];
+    for _ in 0..2000 {
+        let entry_count = (next() % 48) as usize;
+        let mut entries = Vec::with_capacity(entry_count);
+        for _ in 0..entry_count {
+            let origin_as = (next() & 0xffff_ffff) as u32;
+            let value = next();
+            let entry = if next() % 8 == 0 {
+                rustbgpd_wire::RtcNlri {
+                    origin_as,
+                    route_target_bits: value,
+                    prefix_len: if next() % 2 == 0 { 97 } else { 31 },
+                }
+            } else {
+                let len = lengths[usize::try_from(next()).unwrap() % lengths.len()];
+                rustbgpd_wire::RtcNlri::new(origin_as, value, len).unwrap()
+            };
+            entries.push(entry);
+        }
+        let has_default = next() % 8 == 0;
+        let membership = RtcMembership::from_entries(has_default, entries.clone());
+        let rt_count = (next() % 4) as usize;
+        let mut rts = Vec::with_capacity(rt_count);
+        for _ in 0..rt_count {
+            let rt = match next() % 6 {
+                0 => ExtendedCommunity::new(0x0002_fde8_0000_0000 | (next() & 0xffff)),
+                1 => ExtendedCommunity::new(0x0002_0000_0000_0000 | (next() & 0xffff_ffff)),
+                2 => {
+                    let bytes = next().to_be_bytes();
+                    ExtendedCommunity::es_import_rt([
+                        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5],
+                    ])
+                }
+                3 => {
+                    ExtendedCommunity::mac_mobility(next() & 1 == 0, (next() & 0xffff_ffff) as u32)
+                }
+                4 => ExtendedCommunity::new(next()),
+                _ => ExtendedCommunity::new(0x0003_0000_0000_0000 | (next() & 0xffff_ffff)),
+            };
+            rts.push(rt);
+        }
+        let expected = rtc_membership_linear_reference(has_default, &entries, &rts);
+        assert_eq!(
+            membership.matches_any(&rts),
+            expected,
+            "entries={entries:?} rts={rts:?}"
+        );
+    }
+}
+
+#[test]
+fn rtc_membership_index_matches_linear_reference_for_matching_route_targets() {
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for _ in 0..2000 {
+        let rt = if next() % 2 == 0 {
+            let bytes = next().to_be_bytes();
+            let more = next().to_be_bytes();
+            ExtendedCommunity::es_import_rt([
+                bytes[0], bytes[1], bytes[2], bytes[3], more[0], more[1],
+            ])
+        } else {
+            ExtendedCommunity::new(0x0002_fde8_0000_0000 | (next() & 0xffff_ffff))
+        };
+        let entry =
+            rustbgpd_wire::RtcNlri::new((next() & 0xffff_ffff) as u32, rt.as_u64(), 96).unwrap();
+        let mut entries = vec![entry];
+        for _ in 0..40 {
+            entries.push(
+                rustbgpd_wire::RtcNlri::new(0, 0x0002_0000_0000_0000 | (next() & 0xffff_ffff), 96)
+                    .unwrap(),
+            );
+        }
+        let membership = RtcMembership::from_entries(false, entries.clone());
+        let other = ExtendedCommunity::new(0x0002_0000_0000_0000 | (next() & 0xffff_ffff));
+        let rts = if next() % 2 == 0 {
+            vec![other, rt]
+        } else {
+            vec![rt]
+        };
+        let expected = rtc_membership_linear_reference(false, &entries, &rts);
+        assert_eq!(membership.matches_any(&rts), expected, "rts={rts:?}");
+        assert!(
+            expected,
+            "the correlated Route Target must match its /96 entry"
+        );
+    }
+}
+
+#[test]
+fn l3vpn_rt_filter_looks_at_the_same_number_of_entries_for_1_and_1000() {
+    let make_membership = |count: usize| {
+        let mut rts: Vec<u64> = (0..count - 1).map(|n| rt(n as u64)).collect();
+        rts.push(rt(0xffff));
+        membership(&rts)
+    };
+    let route = vpn_route_with_rts(1, OTHER1, &[rt(0xffff)]);
+    let delta = VpnGroupDelta {
+        key: route.key().nlri_key,
+        new: Some(route.clone()),
+        new_source_attrs: None,
+        old: Some(route),
+        old_source_attrs: None,
+        post_policy_unchanged: false,
+        policy_label: None,
+    };
+    let work = |count: usize| {
+        let filter = make_membership(count);
+        crate::manager::reset_rtc_membership_entries_inspected();
+        let mut withdraw = Vec::new();
+        let mut announces = 0usize;
+        let count = emit_vpn_group_deltas_for_member_with_checkpoint(
+            std::slice::from_ref(&delta),
+            MEMBER,
+            Some(&filter),
+            &mut |_route| announces += 1,
+            &mut withdraw,
+            &mut || {},
+        );
+        assert_eq!(count, [0, 0]);
+        assert_eq!(announces, 1);
+        assert_eq!(withdraw.len(), 0);
+        crate::manager::rtc_membership_entries_inspected()
+    };
+    let one = work(1);
+    let thousand = work(1000);
+    assert!(one > 0);
+    assert_eq!(
+        one, thousand,
+        "L3VPN RT filtering must inspect the same entries per route for 1 and 1000 entries"
+    );
 }

@@ -1882,11 +1882,11 @@ fn run_rtc_restage_expiry_case(fresh: u16, vpn: u8) -> BTreeMap<&'static str, us
 }
 
 /// The re-established client is a VPN group member, so publishing its
-/// rebuilt membership walks the group's staged VPN routes and compares each
-/// against the old and the new membership. Every staged route and every
-/// membership entry compared answers readiness inside the expiry: growing
-/// the membership by 128 non-matching RTs adds at least one answer per
-/// staged route per added entry.
+/// rebuilt membership walks the group's staged VPN routes and looks each
+/// up in the old and the new membership. Every staged route and every
+/// membership lookup answers readiness inside the expiry; the indexed lookup
+/// means growing the membership by 128 non-matching RTs adds no per-entry
+/// answers.
 #[test]
 fn llgr_expiry_rtc_restage_matching_answers_readiness() {
     let small = run_rtc_restage_expiry_case(8, 64);
@@ -1894,7 +1894,7 @@ fn llgr_expiry_rtc_restage_matching_answers_readiness() {
     let count = |answered: &BTreeMap<&str, usize>, stage| answered.get(stage).copied().unwrap_or(0);
     let failures: Vec<_> = [
         ("rtc_membership_delta", 64, 0),
-        ("rtc_membership_match", 64 * 9, 64 * 128),
+        ("rtc_membership_match", 64 * 2, 0),
     ]
     .into_iter()
     .map(|(unit, floor, growth)| {
