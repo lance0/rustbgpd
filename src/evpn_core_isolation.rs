@@ -1291,16 +1291,6 @@ impl Controller {
     }
 
     fn publish_states(&mut self) {
-        if self.snapshot.settings.is_none() && self.receipt.is_empty() {
-            for interface in self.snapshot.bindings.keys() {
-                self.deps
-                    .metrics
-                    .remove_evpn_es_core_isolation_state(interface);
-            }
-            return;
-        }
-        let enabled = self.enabled().is_some();
-        let store_failed = self.store_error.is_some();
         // A binding that left the config is still reported while one of its
         // receipt entries is failing; otherwise its series go.
         let gone: Vec<(String, bool)> = self
@@ -1320,6 +1310,16 @@ impl Controller {
                     .remove_evpn_es_core_isolation_state(&interface);
             }
         }
+        if self.snapshot.settings.is_none() && self.receipt.is_empty() {
+            for interface in self.snapshot.bindings.keys() {
+                self.deps
+                    .metrics
+                    .remove_evpn_es_core_isolation_state(interface);
+            }
+            return;
+        }
+        let enabled = self.enabled().is_some();
+        let store_failed = self.store_error.is_some();
         for interface in interfaces {
             let decision = self.planner.as_ref().map(|p| p.decision(&interface));
             let runtime = self.runtime.entry(interface.clone()).or_default();
