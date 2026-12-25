@@ -1529,9 +1529,9 @@ changed sessions to the RIB, which moves them by one of three paths.
   `prefixes_sent_pending` does not flag it. General RIB reads
   wait for commit. The RIB accounts for changed winners before publishing
   the destination. Each page also compares the rows it built with the old
-  table, and one page of rows that input changed in the old table since. The
-  commit starts only once both are used up, and takes the finished comparison
-  without reading the tables
+  table, and one page of rows that input changed in the old table since, or
+  routes that the old policy denied since. The commit starts only once both
+  are used up, and takes the finished comparison without reading the tables
   ([`tests/pcb_reload/comparison.rs`](../../crates/rib/src/manager/tests/pcb_reload/comparison.rs)).
   If the comparison no longer fits the tables, one turn compares them again
   and counts the cause under `reload_build`. Membership changes and outbound
