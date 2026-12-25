@@ -202,3 +202,50 @@ fn routes_without_an_export_policy_build_no_policy_context() {
         }
     }
 }
+
+/// A replaced VPN route is announced over the one a client holds. What the
+/// client held matters only where its session cannot encode the new route
+/// and it is owed a withdrawal; no other client collects those keys.
+#[test]
+fn only_a_client_with_a_refused_vpn_route_collects_what_it_held() {
+    let (mut manager, mut receivers) = Fleet {
+        source_is_client: true,
+        ..Fleet::clients(vpn_sendable())
+    }
+    .start();
+    let routes = usize::from(ROUTES);
+    let clients = usize::from(CLIENTS);
+    let everything = vec![(0, routes); clients];
+    let held = units("vpn_group_prior_keys", || {
+        receive_vpn_with(&mut manager, 100);
+    });
+    assert_eq!((held, announced(&mut receivers)), (0, everything.clone()));
+    let held = units("vpn_group_prior_keys", || {
+        receive_vpn_with(&mut manager, 110);
+    });
+    assert_eq!((held, announced(&mut receivers)), (0, everything));
+
+    let refused = make_vpn_rib_route(source(), 3, 100, 120).key();
+    let encoder = super::exportability::MockExactExportEncoder::accepting(1);
+    encoder.set_profile(1, [ExactExportKey::Vpn(refused.clone())]);
+    manager.peer_export_encoders.insert(client(2), encoder);
+    let held = units("vpn_group_prior_keys", || {
+        receive_vpn_with(&mut manager, 120);
+    });
+    assert_eq!(held, routes);
+    for (n, outbound) in receivers.iter_mut().enumerate() {
+        let update = outbound.try_recv().map(delivered).unwrap();
+        let (sent, owed) = if n == 2 {
+            (routes - 1, vec![refused.clone()])
+        } else {
+            (routes, vec![])
+        };
+        assert_eq!(update.vpn_announce.len(), sent, "client {n}");
+        assert_eq!(update.vpn_withdraw, owed, "client {n}");
+    }
+    // The client no longer holds the route, so refusing it again owes nothing.
+    receive_vpn_with(&mut manager, 130);
+    let update = receivers[2].try_recv().map(delivered).unwrap();
+    assert_eq!(update.vpn_announce.len(), routes - 1);
+    assert_eq!(update.vpn_withdraw, vec![]);
+}

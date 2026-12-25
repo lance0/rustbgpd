@@ -576,6 +576,10 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     pub(in crate::manager) bgpls_withdraw: Vec<crate::route::BgpLsRouteKey>,
     pub(in crate::manager) vpn_announce: Arc<Vec<crate::route::VpnRibRoute>>,
     pub(in crate::manager) vpn_withdraw: Vec<crate::route::VpnRibRouteKey>,
+    /// The group pass the VPN rows come from. What the member held before it
+    /// is read only if an exact probe fails, so no other member builds a set
+    /// of those keys.
+    pub(in crate::manager) vpn_member_stage: Option<super::update_groups::VpnMemberStage<'a>>,
     pub(in crate::manager) labeled_announce: Vec<crate::route::LabeledRibRoute>,
     pub(in crate::manager) labeled_withdraw: Vec<crate::route::LabeledRibRouteKey>,
     pub(in crate::manager) rtc_announce: Vec<crate::route::RtcRibRoute>,
@@ -6940,6 +6944,7 @@ impl RibManager {
             mut bgpls_withdraw,
             mut vpn_announce,
             mut vpn_withdraw,
+            vpn_member_stage,
             mut labeled_announce,
             mut labeled_withdraw,
             mut rtc_announce,
@@ -7490,6 +7495,17 @@ impl RibManager {
                         .and_then(|precommit| precommit.lazy_group_prior)
                     {
                         previously_advertised.extend(materialize_clean_group_prior(self, lazy));
+                    }
+                    if let Some(member) = vpn_member_stage {
+                        let rejected = self.peer_unexportable.get(&peer);
+                        previously_advertised.extend(
+                            member
+                                .prior_keys(peer, || {
+                                    self.replacement_checkpoint_at("selection_vpn", false);
+                                })
+                                .map(ExactExportKey::Vpn)
+                                .filter(|key| !rejected.is_some_and(|keys| keys.contains(key))),
+                        );
                     }
                     if let Some(rib_out) = self.adj_ribs_out.get(&peer) {
                         previously_advertised.extend(

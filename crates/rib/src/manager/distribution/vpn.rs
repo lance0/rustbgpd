@@ -1503,39 +1503,19 @@ impl RibManager {
         if let Some(group) = self.group_ribs.get_mut(&gid) {
             group.apply_vpn_member_count_delta(peer, count_delta);
         }
-        let rejected = self.peer_unexportable.get(&peer);
-        let group_prior = stage
-            .deltas
-            .iter()
-            .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
-            .filter_map(|delta| {
-                let key = crate::route::VpnRibRouteKey {
-                    nlri_key: delta.key,
-                    path_id: 0,
-                };
-                (delta.old.as_ref().is_some_and(|old| {
-                    old.peer != peer
-                        && crate::manager::update_groups::rt_passes(
-                            member_filter.as_ref(),
-                            delta.old_rt_ecs(),
-                        )
-                }) && !rejected.is_some_and(|keys| {
-                    keys.contains(&crate::update::ExactExportKey::Vpn(key.clone()))
-                }))
-                .then_some(crate::update::ExactExportKey::Vpn(key))
-            })
-            .collect();
         if self
-            .try_send_and_commit_outbound_update_with_group_prior(
+            .try_send_and_commit_outbound_update(
                 peer,
                 OutboundCommitBatch {
                     shared_group_encode,
                     vpn_announce,
                     vpn_withdraw,
+                    vpn_member_stage: Some(crate::manager::update_groups::VpnMemberStage {
+                        stage,
+                        filter: member_filter.as_ref(),
+                    }),
                     ..OutboundCommitBatch::default()
                 },
-                group_prior,
-                None,
             )
             .is_err()
         {

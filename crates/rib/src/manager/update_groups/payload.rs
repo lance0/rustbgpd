@@ -2147,6 +2147,37 @@ impl Drop for VpnGroupStageOutput {
     }
 }
 
+/// The stage a group member's VPN batch was emitted from, for a commit that
+/// has to know what the member held before it.
+#[derive(Clone, Copy)]
+pub(in crate::manager) struct VpnMemberStage<'a> {
+    pub(in crate::manager) stage: &'a VpnGroupStageOutput,
+    pub(in crate::manager) filter: Option<&'a RtcMembership>,
+}
+
+impl VpnMemberStage<'_> {
+    /// The keys of this pass whose previous route `member` was eligible for.
+    pub(in crate::manager) fn prior_keys(
+        self,
+        member: PeerId,
+        mut checkpoint: impl FnMut(),
+    ) -> impl Iterator<Item = VpnRibRouteKey> {
+        self.stage.deltas.iter().filter_map(move |delta| {
+            checkpoint();
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("vpn_group_prior_keys", 1);
+            delta
+                .old
+                .as_ref()
+                .is_some_and(|old| old.peer != member && rt_passes(self.filter, delta.old_rt_ecs()))
+                .then_some(VpnRibRouteKey {
+                    nlri_key: delta.key,
+                    path_id: 0,
+                })
+        })
+    }
+}
+
 impl VpnGroupStageOutput {
     pub(in crate::manager) fn with_capacity(capacity: usize) -> Self {
         #[cfg(test)]
