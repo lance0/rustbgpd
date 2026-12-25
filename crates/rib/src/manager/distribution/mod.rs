@@ -10974,9 +10974,18 @@ impl RibManager {
             if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
-            if let Some((table, compared)) = self.take_authoritative_destination(destination) {
+            if let Some((mut table, compared)) = self.take_authoritative_destination(destination) {
                 paged_build = true;
                 comparison = compared;
+                // The one-turn build below counts straight into the installed
+                // chain, whether or not the cohort can then move. A table that
+                // nobody takes now can also still get members later.
+                if let (Some(staged), Some(installed)) =
+                    (&mut table.export_chain, self.export_policy_for(exemplar))
+                {
+                    let merged = staged.merge_counters_into(Arc::clone(installed.hit_counters()));
+                    debug_assert!(merged, "the table was built with the installed policy");
+                }
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -11076,23 +11085,10 @@ impl RibManager {
             }
         };
         if paged_build {
-            let continued = self
-                .export_policy_for(exemplar)
-                .and_then(|chain| chain.installed_hit_counters().cloned());
-            let group = self
-                .group_ribs
-                .get_mut(&destination)
-                .expect("ensured destination");
-            group.stop_private_denial_counts();
-            // The one-turn build counts here too, before any writer is
-            // checked. A table nobody takes now can still get members later.
-            if let (Some(target), Some(chain)) = (continued, group.export_chain.as_mut()) {
-                let merged = chain.merge_counters_into(target);
-                debug_assert!(
-                    merged,
-                    "paged reload chain labels must match installed target"
-                );
-            }
+            let group = self.group_ribs.get_mut(&destination);
+            group
+                .expect("ensured destination")
+                .stop_private_denial_counts();
         }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
