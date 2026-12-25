@@ -62,15 +62,8 @@ thread_local! {
     static PAGE_TURNS: std::cell::Cell<[usize; 2]> = const { std::cell::Cell::new([0; 2]) };
 }
 
-/// Whether a job has routes of its source left to select, or of a table that
-/// stays, to deliver.
-fn paging_source(manager: &RibManager) -> bool {
-    manager.paging_retention()
-        || (manager.source_departure.as_ref()).is_some_and(|work| work.input_pending())
-}
-
 fn count_page_turn(manager: &RibManager) {
-    if paging_source(manager) {
+    if manager.paging_source_input() {
         let [turns, waiting] = PAGE_TURNS.get();
         let behind = usize::from(manager.primary_backlog() > 0);
         PAGE_TURNS.set([turns + 1, waiting + behind]);

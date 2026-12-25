@@ -256,7 +256,7 @@ impl SourceDeparture {
     }
 
     /// Whether some of the source's prefixes have not been selected yet.
-    pub(super) fn input_pending(&self) -> bool {
+    fn input_pending(&self) -> bool {
         self.detached.is_some() || self.retention.as_ref().is_some_and(|work| !work.done)
     }
 
@@ -543,6 +543,13 @@ impl RibManager {
         self.source_departure
             .as_ref()
             .is_some_and(|work| work.retention.is_some())
+    }
+
+    /// Whether the live job still has routes of its source to mark or remove.
+    /// One that only delivers does not.
+    pub(super) fn paging_source_input(&self) -> bool {
+        self.paging_retention()
+            || (self.source_departure.as_ref()).is_some_and(|work| work.input_pending())
     }
 
     fn departure_unicast_keys(

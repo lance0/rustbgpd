@@ -129,7 +129,7 @@ impl RibManager {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
-            ribs,
+            ref ribs,
             rib_out,
             peer_is_rr_client,
             target_is_ebgp,
@@ -210,7 +210,9 @@ impl RibManager {
                 // that survives SRv6 eligibility, split horizon and RFC 4456 reflection),
                 // rank it, and stage the top N with path IDs 1..=N.
                 let mut candidates: Vec<&VpnRibRoute> = ribs
-                    .values()
+                    .with_vpn()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_vpn_for_nlri(key)
@@ -306,12 +308,8 @@ impl RibManager {
                             &mut || checkpoint.borrow_mut()(),
                         )
                     });
-                    let aspath_len = candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len);
-                    let origin_asn = candidate
-                        .as_path()
-                        .and_then(rustbgpd_wire::AsPath::origin_asn);
                     let (peer_address, peer_asn, peer_group) = target.ctx_peer();
-                    let ctx = RouteContext {
+                    let ctx = || RouteContext {
                         prefix: Some(candidate.inner_prefix()),
                         next_hop: Some(candidate.next_hop),
                         extended_communities: candidate.extended_communities(),
@@ -319,8 +317,10 @@ impl RibManager {
                         large_communities: candidate.large_communities(),
                         as_path_str: aspath_str.as_deref().unwrap_or(""),
                         as_path: candidate.as_path(),
-                        as_path_len: aspath_len,
-                        origin_asn,
+                        as_path_len: candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len),
+                        origin_asn: candidate
+                            .as_path()
+                            .and_then(rustbgpd_wire::AsPath::origin_asn),
                         validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                         aspa_state: rustbgpd_wire::AspaValidation::Unknown,
                         peer_address,
@@ -333,7 +333,7 @@ impl RibManager {
                         med: candidate.med_attr(),
                     };
                     checkpoint.borrow_mut()();
-                    let (result, evaluation) = target.evaluate_export_chain(export_pol, &ctx);
+                    let (result, evaluation) = target.evaluate_export_chain(export_pol, ctx);
                     checkpoint.borrow_mut()();
                     target.record_eval(&evaluation, candidate.peer);
                     if result.action != rustbgpd_policy::PolicyAction::Permit {
@@ -398,7 +398,9 @@ impl RibManager {
             // next-hop. A plain peer keeps the Loc-RIB best, unchanged.
             let best = if let Some((orr_topology, orr_spf)) = orr_ctx {
                 let winner = ribs
-                    .values()
+                    .with_vpn()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_vpn_for_nlri(key)
@@ -662,13 +664,11 @@ impl RibManager {
                     &mut || checkpoint.borrow_mut()(),
                 )
             });
-            let aspath_len = best.as_path().map_or(0, rustbgpd_wire::AsPath::len);
-            let origin_asn = best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn);
             // Group staging passes no peer-context fields: a chain that
             // reads them disqualifies its peers from grouping, so the
             // verdict is target-independent by construction.
             let (peer_address, peer_asn, peer_group) = target.ctx_peer();
-            let ctx = RouteContext {
+            let ctx = || RouteContext {
                 prefix: Some(best.inner_prefix()),
                 next_hop: Some(best.next_hop),
                 extended_communities: best.extended_communities(),
@@ -676,8 +676,8 @@ impl RibManager {
                 large_communities: best.large_communities(),
                 as_path_str: aspath_str.as_deref().unwrap_or(""),
                 as_path: best.as_path(),
-                as_path_len: aspath_len,
-                origin_asn,
+                as_path_len: best.as_path().map_or(0, rustbgpd_wire::AsPath::len),
+                origin_asn: best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn),
                 validation_state: rustbgpd_wire::RpkiValidation::NotFound,
                 aspa_state: rustbgpd_wire::AspaValidation::Unknown,
                 peer_address,
@@ -690,7 +690,7 @@ impl RibManager {
                 med: best.med_attr(),
             };
             checkpoint.borrow_mut()();
-            let (result, evaluation) = target.evaluate_export_chain(export_pol, &ctx);
+            let (result, evaluation) = target.evaluate_export_chain(export_pol, ctx);
             checkpoint.borrow_mut()();
             target.record_eval(&evaluation, best.peer);
             if let Some(trace) = target.trace() {
@@ -1284,7 +1284,7 @@ impl RibManager {
 
             let context = crate::manager::VpnLabeledStagingContext {
                 loc_rib: &self.loc_rib,
-                ribs: &self.ribs,
+                ribs: crate::manager::StagingRibs::new(&self.ribs),
                 rib_out,
                 peer_is_rr_client: &self.peer_is_rr_client,
                 target_is_ebgp,
@@ -1507,40 +1507,20 @@ impl RibManager {
         if let Some(group) = self.group_ribs.get_mut(&gid) {
             group.apply_vpn_member_count_delta(peer, count_delta);
         }
-        let rejected = self.peer_unexportable.get(&peer);
-        let group_prior = stage
-            .deltas
-            .iter()
-            .inspect(|_| self.replacement_checkpoint_at("selection_vpn", false))
-            .filter_map(|delta| {
-                let key = crate::route::VpnRibRouteKey {
-                    nlri_key: delta.key,
-                    path_id: 0,
-                };
-                (delta.old.as_ref().is_some_and(|old| {
-                    old.peer != peer
-                        && crate::manager::update_groups::rt_passes(
-                            member_filter.as_ref(),
-                            delta.old_rt_ecs(),
-                        )
-                }) && !rejected.is_some_and(|keys| {
-                    keys.contains(&crate::update::ExactExportKey::Vpn(key.clone()))
-                }))
-                .then_some(crate::update::ExactExportKey::Vpn(key))
-            })
-            .collect();
         if self
-            .try_send_and_commit_outbound_update_with_group_prior(
+            .try_send_and_commit_outbound_update(
                 peer,
                 OutboundCommitBatch {
                     shared_group_encode,
                     vpn_announce,
                     vpn_withdraw,
                     clean_sibling_delta: !self.resync_pending(peer),
+                    vpn_member_stage: Some(crate::manager::update_groups::VpnMemberStage {
+                        stage,
+                        filter: member_filter.as_ref(),
+                    }),
                     ..OutboundCommitBatch::default()
                 },
-                group_prior,
-                None,
             )
             .is_err()
         {

@@ -72,7 +72,7 @@ thread_local! {
 fn count_release_page_turn(manager: &RibManager) {
     count_page_turn(manager);
     ENTERED.set(manager.gr_peers.contains_key(&peer_v4(SOURCE)));
-    if paging_source(manager) && manager.unicast_release_in_progress(Afi::Ipv4) {
+    if manager.paging_source_input() && manager.unicast_release_in_progress(Afi::Ipv4) {
         PAGES_IN_RELEASE.set(PAGES_IN_RELEASE.get() + 1);
     }
 }

@@ -525,7 +525,7 @@ impl RibManager {
         updates: impl Iterator<Item = &'a OutboundRouteUpdate>,
         view: &BatchedTransitionInventory,
         members: &[PeerId],
-        pools: &mut FastMap<SnapshotHandle, PoolKeys>,
+        pools: &mut FastMap<(SnapshotHandle, usize), PoolKeys>,
         limit: usize,
     ) -> Vec<Key> {
         let proof = self
@@ -542,11 +542,11 @@ impl RibManager {
             let limit = limit - new.len();
             let shared = Arc::ptr_eq(&update.announce, &view.announce)
                 && update.announce_source_exclusion == Some(peer);
-            if shared && let Some(handle) = self.pending_group_admitted.record_pool(peer) {
-                let announced = pools.entry(handle).or_insert_with(|| {
+            if shared && let Some(pool) = self.pending_group_admitted.record_pool(peer) {
+                let announced = pools.entry(pool).or_insert_with(|| {
                     let sources: FastSet<PeerId> = members.iter().copied().collect();
                     self.pending_group_admitted.pool_keys(
-                        handle,
+                        pool,
                         view.announce.iter().map(|row| (key(row), row.peer)),
                         |source| sources.contains(source),
                         &mut |_| {},

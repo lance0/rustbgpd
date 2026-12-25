@@ -2915,6 +2915,7 @@ async fn random_shared_releases_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
     let (mut shared, mut count) = (0, 0);
     let mut causes = BTreeMap::new();
+    live_family::LINKS.set([0; 3]);
     for seed in first..first + setting("HOLD_SEEDS", 60) {
         let limit = [None, None, None, Some(6_000)][usize::try_from(seed % 4).unwrap()];
         let mut world = World::shaped(seed, limit, |shape, pick| {
@@ -2952,6 +2953,9 @@ async fn random_shared_releases_match_a_new_manager() {
         count += 1;
     }
     eprintln!("{shared} of {count} histories shared a list; fallbacks {causes:?}");
+    let [linked, _, left] = live_family::LINKS.get();
+    eprintln!("{linked} turns with two lists, {left} times one outlived the other");
+    assert!(linked > 0 && left > 0, "{linked} {left}");
     assert!(shared * 4 > count * 3, "{shared} of {count}");
 }
 

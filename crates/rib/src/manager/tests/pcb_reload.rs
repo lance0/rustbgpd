@@ -9,6 +9,7 @@ use rustbgpd_wire::LargeCommunity;
 
 mod comparison;
 mod denials;
+mod leaving_routes;
 mod pages;
 mod record_waits;
 

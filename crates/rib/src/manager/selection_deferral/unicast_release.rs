@@ -487,7 +487,13 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        if self.validation_walk.is_none() && self.small_unicast_release() {
+        // The release waits for the pages that mark a source's routes stale or
+        // remove them. A source can have the slots of a large table and few
+        // routes.
+        if self.validation_walk.is_none()
+            && !self.paging_source_input()
+            && self.small_unicast_release()
+        {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -738,9 +744,10 @@ impl RibManager {
         });
     }
 
-    /// Clients with an empty record note what the release sends them as one
-    /// bit each in a common key list. Any other record, and one there is no
-    /// room for, lists its own keys.
+    /// Clients with an empty record, or one with only the common list of the
+    /// other family, note what the release sends them as one bit each in a
+    /// common key list. Any other record, and one there is no room for,
+    /// lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
         let rows = self.indexed_prefixes(afi);
@@ -757,7 +764,7 @@ impl RibManager {
                 && self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) == 0
             {
                 let joined = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
-                    ledger.join_key_list(peer, rows, list, &mut |force| {
+                    ledger.join_key_list(peer, Some(afi), rows, list, &mut |force| {
                         crate::manager::checkpoint_with_summary_reader(ready, None, force, live);
                     })
                 });

@@ -458,21 +458,24 @@ resolved.
   `bgp_rib_paced_fallback_total{job="source_departure",cause="selection_release"}`.
   It ends by itself, so do not restart the daemon.
 
-  In later versions such a source only has its routes marked stale, in pages.
-  While a family still waits or is being released, one step remains, and is
-  counted as above, when:
+  In later versions the RIB works through the source's table in pages in this
+  state too, also when its routes leave: without Graceful Restart, when a
+  restart timer or a long-lived stale time ends, at the End-of-RIB of the
+  source that is back, or when it drops again. One step remains when:
 
-  - BMP Loc-RIB monitoring is on;
-  - the source's routes become long-lived stale at once (restart time zero), or
-    its restart timer or long-lived stale time ends;
-  - the source drops again before its End-of-RIB, and the routes it had not
-    sent again are deleted: neither session end was graceful (RFC 8538) and the
-    family has no long-lived stale time;
-  - the source is back and its End-of-RIB removes the routes it did not send
-    again;
-  - the source drops without Graceful Restart. Only the choice of new best
-    paths is one step then, about 2 s for 1,000,000 routes; the changes go out
-    in pages. The log line has `kind` `peer_down`.
+  - the source has routes of a unicast family that still waits for a neighbor.
+    While a family waits, no paths are selected and nothing is sent for it, so
+    the step doesn't depend on the policy or on the groups. A source with IPv4
+    and IPv6 routes on one session also has the changes of the released family
+    in this step, and those do;
+  - no neighbor that a family waits for has connected yet;
+  - a family other than IPv4 and IPv6 unicast still waits, for example FlowSpec
+    or EVPN;
+  - the source has routes in a unicast family that its Graceful Restart does
+    not keep.
+
+  These steps are counted as above. The last case counts `ineligible_shape` if
+  none of the others applies.
 
   A source with routes of other families, conditional advertisements, or RFC
   9117 FlowSpec validation takes one step with or without a planned restart,

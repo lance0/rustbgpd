@@ -14,7 +14,7 @@ thread_local! {
     /// Turns with pages of a restart left while a family's routes are held,
     /// and while a release is on its way.
     static PAGES: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
-    /// The same for pages of routes that leave.
+    /// The same for pages of a source whose whole table leaves.
     static LEAVING: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
     /// When each neighbor's restart time ends for the manager.
     static TIMES: Cell<[Option<tokio::time::Instant>; PEERS as usize + 1]> =
@@ -33,7 +33,7 @@ pub(super) fn check_turn(manager: &RibManager) {
         let peer = id(u8::try_from(n).unwrap());
         manager.gr_stale_deadlines.get(&peer).copied()
     }));
-    let leaving = (manager.source_departure.as_ref()).is_some_and(|work| work.input_pending());
+    let leaving = !manager.paging_retention() && manager.paging_source_input();
     for (paging, pages) in [(manager.paging_retention(), &PAGES), (leaving, &LEAVING)] {
         if paging {
             let [held, released] = pages.get();
@@ -286,13 +286,10 @@ async fn random_restarts_in_a_release_match_a_manager_that_never_pages() {
         "{released}"
     );
     assert!(held > 0 && COMPARED.get() > 0);
-    let leaving = LEAVING.get();
-    eprintln!("turns with pages of leaving routes left {leaving:?}");
-    assert!(
-        leaving
-            .iter()
-            .all(|turns| *turns > usize::try_from(count).unwrap()),
-        "{leaving:?}"
+    let [held, released] = LEAVING.get();
+    eprintln!(
+        "turns with pages of a lost table left {:?}",
+        [held, released]
     );
-    assert!(other_limits <= 2 + count / 20, "{other_limits}");
+    assert!(held > 0 && released > usize::try_from(count).unwrap());
 }

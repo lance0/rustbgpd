@@ -69,6 +69,9 @@ thread_local! {
     /// Paths that walks of one prefix have read.
     pub(crate) static PREFIX_PATHS_READ: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// Adj-RIB-In tables probed through the per-key VPN/labeled lookup.
+    pub(crate) static FAMILY_TABLE_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// One inline path for ordinary BGP; a sorted vector for ordinary Add-Path
@@ -3030,6 +3033,8 @@ impl AdjRibIn {
         &'a self,
         nlri_key: &'a rustbgpd_wire::VpnRouteKey,
     ) -> impl Iterator<Item = &'a VpnRibRoute> + 'a {
+        #[cfg(test)]
+        FAMILY_TABLE_VISITS.set(FAMILY_TABLE_VISITS.get() + 1);
         self.vpn_routes.iter_key(nlri_key)
     }
 
@@ -3387,6 +3392,8 @@ impl AdjRibIn {
         &'a self,
         prefix: &'a Prefix,
     ) -> impl Iterator<Item = &'a LabeledRibRoute> + 'a {
+        #[cfg(test)]
+        FAMILY_TABLE_VISITS.set(FAMILY_TABLE_VISITS.get() + 1);
         self.labeled_routes.iter_key(prefix)
     }
 

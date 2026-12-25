@@ -981,7 +981,7 @@ jobs:
           -t gobgp:v4.11.0-m83 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 
       - name: Pull digest-pinned FRR 10.7.0 image
-        run: docker pull quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:a0ed0e4f8727631c8303dd9a4e8199b47464a17a5253135a2c622286aeaec46b
 
       - name: Run M83 (deploy + test + destroy with retry)
         uses: ./.github/actions/run-interop-test
@@ -1086,7 +1086,7 @@ jobs:
         uses: ./.github/actions/build-rustbgpd-dev
 
       - name: Pull pinned ExaBGP 5.0.9 source
-        run: docker pull ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
+        run: .github/scripts/retry-docker-image.sh docker pull ghcr.io/exa-networks/exabgp@sha256:5554ac053766e66ca3b99eb6b66e83e32113913729a184dcbaf0cc4abd2f4244
 
       - name: Run M94 (AS4 migration wire oracle)
         # Load-bearing: the two independent OLD-speaker witnesses make this red
@@ -1674,9 +1674,9 @@ jobs:
 
       - name: Pull exact receiver images
         run: |
-          docker pull ghcr.io/lance0/rustbgpd@sha256:cc6207fe950ee15f6793ca0119d531067c7b358b6c6193b0fda929495714c9da
+          .github/scripts/retry-docker-image.sh docker pull ghcr.io/lance0/rustbgpd@sha256:cc6207fe950ee15f6793ca0119d531067c7b358b6c6193b0fda929495714c9da
           .github/scripts/retry-docker-image.sh docker pull openbgpd/openbgpd@sha256:b2e94bd1538102a89cff96867993eabb6dbb27720de4ab7b588860880e3e3bf9
-          docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+          .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
 
       - name: Run M100 offline diagnostic contract
         run: python3 tests/interop/scripts/m100_partial_raw_peer.py --self-test
@@ -1748,7 +1748,7 @@ jobs:
           cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max,scope=bird332-m101,ignore-error=true' || '' }}
 
       - name: Pull digest-pinned FRR 10.3.1 image
-        run: docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
 
       - name: Run M101 (single-attempt real-wire proof)
         uses: ./.github/actions/run-interop-test
@@ -1799,7 +1799,7 @@ jobs:
           .github/scripts/retry-docker-image.sh docker pull "$OPENBGPD_IMAGE"
 
       - name: Pull digest-pinned FRR 10.3.1 image
-        run: docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
+        run: .github/scripts/retry-docker-image.sh docker pull quay.io/frrouting/frr@sha256:f90d26a9fd5c14fc5795a73b4254ac88bc3186c45bbeb220a225fb6182de812c
 
       - name: Run M102 (single-attempt route-server member proof)
         env:

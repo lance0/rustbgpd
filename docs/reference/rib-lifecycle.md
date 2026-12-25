@@ -1705,9 +1705,19 @@ keys into it. The merge uses only the slots already reserved for those
 keys.
 Clients whose record is empty when a family's release starts share one list
 of its keys, and each client's record is one bit per key. The list has room
-for the prefixes known at that time. A client that was sent routes before
-the release records the keys itself. So do an Add-Path client, and any
-client for a key outside the list.
+for the prefixes known at that time. When the other unicast family is
+released later, its keys get a second list, and each client's record grows by
+one bit per key of that list. A client that was sent routes before the first
+release records the keys itself. So do an Add-Path client, and any client for
+a key outside the lists, such as a route injected while its family was held.
+A client that connects, or comes back, while a family is being released does
+not join that family's list. It records the keys that it is still sent.
+The limit for one client (64 MiB) counts the larger of its two lists, not
+both, besides what the client records itself. The limit for the daemon
+(512 MiB) counts each list once, however many clients share it. A list is
+freed when its last client is done with it. The second list also stays while
+the first one does: if only clients without the second family are left, it is
+freed, and stops counting toward the daemon limit, when they are done too.
 
 A client that connects while the release is running gets the rest of the
 release with the other clients. It still owes what went out before it
@@ -1917,25 +1927,46 @@ In particular:
 
 A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
-holds the slot (`slot_busy`), when a selection hold is pending or active for
-any family and the entry does more than set flags (`selection_release`), and as
-`ineligible_shape` in these cases:
-the source has routes that are not unicast (or, for EVPN, VPN and labeled
+holds the slot (`slot_busy`), when a selection hold keeps it from selecting in
+pages (`selection_release`, see below), and as `ineligible_shape` in these
+cases: the source has routes that are not unicast (or, for EVPN, VPN and labeled
 unicast, has had any), or in a unicast family that is not retained; conditional
 advertisement or FlowSpec validation is configured; a new session registers
 before the old one has ended; or the restart timer ends after the source has
 returned.
 
-**Entry during a selection hold or release.** An entry only sets flags if BMP
+**During a selection hold or release.** The pages run beside the release of a
+family. They also run beside a unicast family that waits for a neighbor, if
+neither the source nor the Loc-RIB has a route of that family. This holds for
+every use of the pages: a restart, a restart timer or long-lived stale time
+that ends, the End-of-RIB below, and a source whose routes leave with its
+session. A page reads, for each of its prefixes, the paths of all sources and
+whether the family is held. Neither the release nor a timer runs between two
+pages, and what could end or start a hold, change a policy or a limit, or change
+one of the source's prefixes waits in queue order for the last page. So no page
+sees another hold than the first one did. A prefix that the release was still
+selecting is selected again.
+
+A source takes one step, counted as `selection_release`, when it has routes of a
+family that still waits, also if they came on one session with routes of a
+released family; when no awaited neighbor has connected yet; when a family other
+than IPv4 and IPv6 unicast is held; and when the release of a family is over
+except for a neighbor's refresh after a session collision, or still waits for a
+validation walk. In these states the same turn can release the family, or a
+page would only add prefixes to the hold's record.
+
+A restart that only sets flags needs none of these conditions. It does so if BMP
 Loc-RIB monitoring is off, each unicast family with routes enters the restart
-phase, and no route from an earlier restart is deleted. Its pages then run
-beside a hold or a release of any family. They select, stage and send nothing.
-A release finishes the page it has open and waits for the last page of the
-entry. If the source was the last one that a family waited for, that family's
-release starts after the pages. What arrives between two pages follows *What a
-live departure job holds*: the source's return, another session's end, a
-joining or leaving client, a policy reload and the End-of-RIB that ends another
-family's hold wait in queue order for the last page.
+phase, and no route from an earlier restart is deleted. Its pages select, stage
+and send nothing, and run beside a hold or a release of any family.
+
+In all cases a release finishes the page it has open and waits for the last page
+of the source, also one that is small enough to run in a single turn. If the
+source was the last one that a family waited for, that family's release starts
+after the pages. What arrives between two pages follows *What a live departure
+job holds*: the source's return, another session's end, a joining or leaving
+client, a policy reload and the End-of-RIB that ends another family's hold wait
+in queue order for the last page.
 
 **End-of-RIB after a restart.** The source is back and has announced its
 table again. For a source with more than 1,024 physical unicast slots, its
@@ -1957,8 +1988,8 @@ holds is the same as for the restart, with these differences:
   source waits in queue order.
 
 The End-of-RIB of a larger table still takes one turn, and is counted, for the
-same causes: `slot_busy`, `selection_release` (whenever a hold is pending or
-active for any family), and `ineligible_shape` when the source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
+same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
+source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
 VPN and labeled unicast, has had any) or when conditional advertisement or
 FlowSpec validation is configured. The End-of-RIB of any other address family
 always takes one turn, and so does a family that a new session no longer lists.
@@ -2047,12 +2078,12 @@ is zero and `multiple` reports whether several sources completed in that
 poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
-During startup selection deferral, a teardown can still run in pages if
-the lost source had routes only in the released unicast family, the other
-unicast family has no selected routes and still has a waiter, and no
-other family can enter a hold. Losing the last waiter still needs
-synchronous selection. So do mixed-family sources (including retained VPN,
-labeled or EVPN storage), conditional advertisement and FlowSpec validation.
+In a selection hold after a planned restart, a teardown runs in pages under the
+conditions named under *During a selection hold or release* above. Losing the
+last neighbor that a family waits for still needs synchronous selection if the
+source has routes of that family. So do mixed-family sources (including retained
+VPN, labeled or EVPN storage), conditional advertisement and FlowSpec
+validation.
 During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and

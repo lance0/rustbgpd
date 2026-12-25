@@ -2615,8 +2615,8 @@ Each fallback carries one cause, the `cause` label of
 
 | Cause | Meaning |
 |-------|---------|
-| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap |
-| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap |
+| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap. Of the two key lists that clients share after a restart, one per unicast family, the cap counts only the larger |
+| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap, which counts each shared list once |
 | `allocation_failure` | A proof allocation or checked capacity calculation failed |
 | `missing_proof` | No complete pre-commit proof or valid admitted batch existed for the missed delivery. This is the ordinary outcome of some missed sends, not resource pressure |
 
@@ -2808,7 +2808,9 @@ limit is configured. A client that was at its limit can then hold fewer routes
 than the limit while the pages run. Recovery fills the free slots,
 normally within about one second after the departure. A backlog or a slow
 reader can delay recovery. `slot_busy` means another departure owns the cursor.
-`selection_release` means selection deferral may hold a family.
+`selection_release` means that route selection still waits after a planned
+restart, and that a family of the source is among those that wait, a family
+other than IPv4 and IPv6 unicast waits, or no awaited neighbor has connected.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
@@ -2844,15 +2846,17 @@ and counts once for the same causes when a table of more than 1,024 slots
 cannot use them. The same holds when a long-lived stale time ends while the
 neighbor replays such a table.
 
-A GR entry that only marks routes stale uses its pages during a selection hold
-or release too. The release waits for them. It takes one turn and counts
-`selection_release` only if it also has to select paths: with BMP Loc-RIB
-monitoring, for a family that becomes long-lived stale at once, or when it
-deletes routes that an earlier restart left. That turn grows with the source's
-routes, the export policy statements and the number of update groups. While it
-runs, sessions stay up and `/readyz` stays 200, but updates from other
+All of these pages also run while a selection release is under way, which waits
+for them, and while the other unicast family still waits for a neighbor. A GR
+entry that only marks routes stale uses them during any selection hold. A table
+that cannot use its pages in that state takes one turn and counts
+`selection_release`. If it has changes to send, that turn grows with the
+source's routes, the export policy statements and the number of update groups.
+While it runs, sessions stay up and `/readyz` stays 200, but updates from other
 neighbors wait. A turn over 200 ms logs `slow RIB actor turn` with `kind`
-`peer_lifecycle`; see [known issues](known-issues.md#open-issues).
+`peer_lifecycle`, `peer_down` or `end_of_rib`. A timer that ends logs nothing
+and shows in `bgp_rib_actor_slice_seconds`. See
+[known issues](known-issues.md#open-issues).
 
 After a cache update the RIB checks unicast routes in batches. When a
 full VRP scan overlaps an ASPA update, the scan starts again with both
