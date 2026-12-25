@@ -392,6 +392,24 @@ impl RibManager {
                                 extras.unicast.insert(key);
                             },
                         );
+                        // Nor does one name a row that left while the
+                        // member's first table went out in pages. Its record
+                        // does, but the record may be refused more room
+                        // before a resync from the private table.
+                        if new_gid.is_none()
+                            && let Some(admitted) = self.pending_group_admitted.get(&peer)
+                        {
+                            let sent = admitted
+                                .iter_with_checkpoint(|force| self.replacement_checkpoint(force));
+                            extras.unicast.extend(sent.filter_map(|key| match key {
+                                ExactExportKey::Unicast(prefix, id)
+                                    if !g.member_retains(peer, &prefix, id, rs_control) =>
+                                {
+                                    Some((prefix, id))
+                                }
+                                _ => None,
+                            }));
+                        }
                         if !extras.unicast.is_empty() || !extras.vpn.is_empty() {
                             self.pending_extra_withdraws.insert(peer, extras);
                         }

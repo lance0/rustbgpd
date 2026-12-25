@@ -483,6 +483,35 @@ predicate table below is the contract rustbgpd checks.
 | 6 | `IFLA_MASTER` == `vrf_device` | `set master ${VRF}` |
 | 7 | link-layer addr == `router_mac` | `set address ${RMAC}` |
 
+### Several Type 5 routes for one prefix
+
+Two PEs can advertise the same prefix with different RDs. Both routes are then
+best in the Loc-RIB, because the RD is part of the EVPN route key. In each
+IP-VRF, rustbgpd installs only one of them, so the prefix has one next hop.
+There is no ECMP between two such PEs. A route with a non-zero ESI is the
+exception: it can use all PEs of an all-active Ethernet Segment.
+
+Among the routes that can be installed in the IP-VRF, the EVPN best-path order
+decides:
+
+1. A route that is not long-lived stale, and has no `LLGR_STALE` community
+2. Higher LOCAL_PREF
+3. Shorter AS_PATH
+4. Lower ORIGIN
+5. Lower MED, also between different neighboring ASes
+6. eBGP over iBGP
+7. Lower ORIGINATOR_ID, or the router ID of the peer if there is none
+8. Shorter CLUSTER_LIST
+9. Lower peer address
+10. Lower RD
+
+A route kept by ordinary graceful restart keeps its rank. The IGP cost to the
+next hop is not compared, and an unreachable next hop is not detected.
+
+To choose the PE yourself, set LOCAL_PREF in the import policy. If you use a
+route reflector, it can also be set there or by the PE that advertises the
+prefix.
+
 ## Multi-homing (Ethernet Segments)
 
 When the EVPN reconcile actor is running, `[[ethernet_segments]]`
