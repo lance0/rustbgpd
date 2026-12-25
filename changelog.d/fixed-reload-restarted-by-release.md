@@ -1,6 +1,7 @@
 ### Fixed
 
-- A policy reload that was open while a waiting family was released after a
-  planned restart ran the whole table in one step once the build's repair log
-  overflowed. It now restarts in pages, up to three times, and keeps a
-  whole-table fallback past that bound.
+- An export policy reload that runs in batches no longer finishes in one long
+  step as soon as more than 4,096 routes change behind it, for example when a
+  restart wait ends and its routes are released. It starts over in batches, up
+  to three times, before it uses the single step. See
+  [paced-job fallbacks](../docs/reference/operations.md#paced-job-fallbacks).

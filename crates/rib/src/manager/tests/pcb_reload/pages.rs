@@ -910,6 +910,38 @@ fn a_restarted_build_frees_its_pages_and_repairs_losing_paths() {
     }
 }
 
+/// Input that never stops can overflow the log on every attempt. A refresh
+/// request that waits for the reload waits for one restart, not for them all.
+#[tokio::test]
+async fn a_waiting_refresh_is_answered_after_one_restart() {
+    let installed = full_pages(|| installed(1, 8192));
+    TEST_PAGE_ROWS.set(256);
+    let mut med = 0;
+    let (mut manager, mut model, pending, _) =
+        reload_with(installed, &community_chain(NEW), |model, _, replied| {
+            if replied {
+                return None;
+            }
+            let mut messages = Vec::new();
+            if med == 0 {
+                messages.extend(model.send(Event::Refresh, 0));
+            }
+            med += 1;
+            messages.extend([3, 4].map(|source| model.touch(source, med)));
+            Some(messages)
+        })
+        .await;
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "reload_build",
+        &[("reload_build", "scan_repair_limit", 1.0)],
+    );
+    full_pages(|| {
+        walk_pending(&mut manager, &mut model, pending);
+        model.check(&manager, "waiting refresh");
+    });
+}
+
 /// A path sent again behind the cursor can leave the wire unchanged and still
 /// carry a new router ID; the committed table must hold it.
 #[test]

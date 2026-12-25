@@ -1,4 +1,4 @@
-reviewed: 9a3b2bf75b3f68b3
+reviewed: 2c5c7e69cd5bf96f
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for c93df2f5f37bdd45
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -9,6 +9,7 @@ crates/rib/src/manager/first_group_build.rs RibManager::authoritative_registrati
 crates/rib/src/manager/first_group_build.rs RibManager::first_group_outrun aa1add7a2bb29e01
 crates/rib/src/manager/first_group_build.rs RibManager::pcb_burst_due 93844c2f64b3be02
 crates/rib/src/manager/first_group_build.rs RibManager::commit_authoritative_reload 2e33e7f52753b526
+crates/rib/src/manager/first_group_build.rs RibManager::restart_reload_overflow c5f8480ecc38d4ee
 crates/rib/src/manager/first_group_build.rs RibManager::retire_reload_build b09aa0aef73aab17
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::advance cc23b1b0551274c6
 crates/rib/src/manager/first_group_build/pcb.rs FirstGroupPcb::finish_turn ba54a22bd2a4e96c

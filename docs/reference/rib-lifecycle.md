@@ -1512,7 +1512,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. A per-client-best page also ranks every candidate path of
   each prefix it visits, which the page does not limit; a changed losing
-  path is repaired like a changed winner. Other peers' UPDATEs can install
+  path is repaired like a changed winner. If more than 4,096 changed rows
+  wait for repair, the build frees its table in pages and starts over, at
+  most three times; the next overflow commits in one turn. The queue waits
+  while the table is freed. It then also waits for the new scan if a session
+  end or refresh request is waiting. Other peers' UPDATEs can install
   under the old policy between pages, also while a refresh request or another
   peer's session end waits. A retained session end still precedes later
   UPDATEs from that peer. Retained policy and family changes also keep their

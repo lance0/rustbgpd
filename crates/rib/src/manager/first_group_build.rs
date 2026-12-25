@@ -1944,6 +1944,9 @@ impl RibManager {
             .map(|chain| FirstGroupPolicy::start(chain, &mut self.loc_rib));
         job.phase = FirstGroupPhase::Scanning(None);
         self.first_group_build = Some(job);
+        // Input that overflowed the log once can do so on every attempt. Do
+        // not make a retained session end or resend request wait for them all.
+        self.seal_behind_waiting_input();
     }
 
     fn retire_first_group_page(&mut self, mut job: Box<FirstGroupBuild>) {
