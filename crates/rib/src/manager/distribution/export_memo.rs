@@ -101,7 +101,9 @@ pub(in crate::manager) struct ExportMemo {
 }
 
 /// One target's VPN, labeled, RTC or BGP-LS staging call. Bound the strong
-/// scratch by modified rows, not keys (Add-Path), even on a full dump.
+/// scratch by modified rows, not keys (Add-Path), even on a full dump. A
+/// policy that reads the AS path adds entries for rows it does not modify, so
+/// [`Self::aspath_str`] bounds the entries as well.
 /// Only the actor's weak partition survives across targets and calls.
 pub(in crate::manager) struct TypedExport<'a> {
     partition: Option<&'a mut ExportIntern>,
@@ -133,6 +135,9 @@ impl<'a> TypedExport<'a> {
             return Arc::from(
                 as_path.map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string),
             );
+        }
+        if self.memo.entries.len() >= crate::loc_rib::REGISTRATION_PAGE_SIZE {
+            self.memo.retire_with(&mut || {});
         }
         let entry = ExportMemo::entry(&mut self.memo.entries, attrs);
         if entry.aspath.is_none() {
@@ -839,6 +844,22 @@ mod tests {
             assert!(result.export_policy_med());
         }
         assert!(scans() - before <= 4 * 256);
+        export.retire(&mut || {});
+    }
+
+    #[test]
+    fn typed_export_bounds_paths_of_rows_it_does_not_modify() {
+        let page = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        let mut index = ExportIntern::default();
+        let mut export = TypedExport::new(Some(&mut index), 2);
+        for n in 0..3 * u32::try_from(page).unwrap() {
+            let source = AttrSet::new(attrs(n));
+            let path = AsPath {
+                segments: vec![AsPathSegment::AsSequence(vec![n])],
+            };
+            assert_eq!(&*export.aspath_str(&source, Some(&path)), n.to_string());
+            assert!(export.memo.entries.len() <= page);
+        }
         export.retire(&mut || {});
     }
 
