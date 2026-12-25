@@ -74,6 +74,33 @@ pub(super) async fn crash_primary(mgr: &mut PeerManager, crash: oneshot::Sender<
     mgr.handle_session_notification(notification).await;
 }
 
+/// Report a crash of `peer`'s primary while the RIB has yet to take earlier
+/// cleanup, so the dead session's `PeerDown` follows it as a late end.
+pub(super) async fn crash_behind_deferred_cleanup(mgr: &mut PeerManager, peer: IpAddr) {
+    let crashed = mgr.peers[&key(peer)].session_id();
+    let (reply, _) = oneshot::channel();
+    mgr.deferred_rib.sender = Some(tokio_util::sync::PollSender::new(mgr.rib_tx.clone()));
+    mgr.deferred_rib
+        .queue
+        .push_back((None, RibUpdate::QueryLocRibCount { reply }));
+    mgr.handle_session_notification(SessionNotification::TaskExited {
+        session_id: crashed,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: peer,
+        cause: "test crash".into(),
+    })
+    .await;
+    assert_ne!(mgr.peers[&key(peer)].session_id(), crashed);
+    assert!(matches!(
+        mgr.deferred_rib.queue.back(),
+        Some((_, RibUpdate::LateSessionEnd(end)))
+            if matches!(end.as_ref(), RibUpdate::PeerDown { session_id, .. } if *session_id == crashed)
+    ));
+    mgr.flush_deferred_rib_updates(OperatorReadAdmission::Served)
+        .await
+        .unwrap();
+}
+
 fn crash_count(mgr: &PeerManager) -> Option<f64> {
     crash_count_for(mgr, "127.0.0.1", "")
 }

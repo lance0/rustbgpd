@@ -31,7 +31,7 @@ fn plain_open() -> OpenMessage {
 }
 
 /// Accept a second connection from the source and hand it to the manager.
-async fn accept_reconnect(mgr: &mut PeerManager) -> TcpStream {
+pub(super) async fn accept_reconnect(mgr: &mut PeerManager) -> TcpStream {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let connecting = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
@@ -519,7 +519,8 @@ async fn a_candidate_accepted_before_the_primary_established_keeps_the_collision
 /// too, so the old session's routes are retained as stale.
 /// Red proof: without the crash replacement inheriting the registration, its
 /// `PeerUp` is admitted while the rows are taken, the end is then discarded,
-/// and no route is left.
+/// and no route is left. Without the retained connection, the refused version
+/// at the end leaves the stale route in use.
 #[tokio::test]
 async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
     const BURST: u8 = 17;
@@ -562,7 +563,7 @@ async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
     .await;
     let third = mgr.peers[&key(SOURCE)].session_id();
     assert_ne!(third, second);
-    let _third_connection = dialed_handshake(&listener).await;
+    let mut third_connection = dialed_handshake(&listener).await;
     await_dialed_established(&mgr.peers[&key(SOURCE)].handle().commands_sender()).await;
     let registered = |mgr: &PeerManager| {
         mgr.peers[&key(SOURCE)]
@@ -592,6 +593,12 @@ async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
         (all, all),
         "(installed, stale)"
     );
+    send_bgp_message(
+        &mut third_connection,
+        &super::crashed_replacement::looped_route(),
+    )
+    .await;
+    await_loc_rib_count(&rib, all - 1).await;
     rib_task.abort();
 }
 

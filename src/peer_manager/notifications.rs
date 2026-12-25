@@ -276,6 +276,7 @@ impl PeerManager {
         let (aborted, _) = self
             .peers
             .replace_handle(peer_key, replacement, new_session_id)?;
+        let retained_connection = aborted.retained_connection_state();
         let registration = aborted.rib_registration_state();
         self.transfer_restored_primary(peer_key, old_session_id, new_session_id);
         // Join cancellation before publishing PeerDown, so the old actor
@@ -284,7 +285,13 @@ impl PeerManager {
         // Established; the RIB drops route messages from a session it no
         // longer registers.
         let panic = aborted.join_exited().await;
+        // The dead session can still name routes an earlier connection left
+        // retained. Every session clears that when it is Established, so a
+        // purge by the replacement never reaches routes received since.
         if let Some(managed) = self.peers.get(peer_key) {
+            managed
+                .handle()
+                .inherit_retained_connection(&retained_connection);
             managed
                 .handle()
                 .inherit_rib_registration(&registration, old_session_id);
