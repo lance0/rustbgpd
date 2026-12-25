@@ -3614,6 +3614,13 @@ pub enum RibUpdate {
         /// not after the sessions have written them to the wire.
         reply: oneshot::Sender<()>,
     },
+    /// Daemon shutdown is about to close the sessions. Sent once, on the
+    /// primary lane, after the shutdown drains and before the first session
+    /// ends: the RIB sends no session anything more. The sessions close one
+    /// batch after another, and a neighbor that keeps our routes through the
+    /// restart must not be told to withdraw those of a session closed before
+    /// its own. What is already queued still goes out ahead of each close.
+    CloseOutbound,
     /// Return a deleted neighbor's handle to the peer table, after the
     /// `PeerDeleted` that cleaned up its state. The peer manager sends it
     /// once the neighbor is gone for good (not across a reconfigure), so
@@ -5515,6 +5522,7 @@ impl RibUpdate {
             Self::PeerDeleted { .. }
             | Self::LateSessionEnd(_)
             | Self::BeginClose { .. }
+            | Self::CloseOutbound
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }

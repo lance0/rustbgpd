@@ -17,7 +17,9 @@ use crate::log_writer::{LOG_QUEUE, QueuedLine, STDERR_QUEUE, write_stderr};
 
 /// Configured per-peer levels, keyed by a session span's peer key: its
 /// `peer` field when recorded (an interface-only neighbor's
-/// `interface:<name>`), else its `peer_addr`.
+/// `interface:<name>`), else its `peer_addr`. A session without a level
+/// under that key follows its group's, under [`peer_group_level_key`]:
+/// the configuration does not list the members of a dynamic range.
 #[derive(Debug, Default)]
 struct PeerLevels {
     levels: HashMap<String, LevelFilter>,
@@ -48,13 +50,24 @@ type SharedPeerLevels = Arc<RwLock<PeerLevels>>;
 /// session spans that already exist read it on their next event.
 static PEER_LEVELS: OnceLock<SharedPeerLevels> = OnceLock::new();
 
-/// A `peer` span's key into [`PeerLevels`], kept in its extensions.
-struct PeerKey(String);
+/// The key of a peer group's level among the per-peer levels. It cannot
+/// equal an address or an `interface:<name>` label.
+#[must_use]
+pub fn peer_group_level_key(group: &str) -> String {
+    format!("peer-group:{group}")
+}
+
+/// A `peer` span's keys into [`PeerLevels`], kept in its extensions.
+struct PeerKey {
+    peer: String,
+    group: Option<String>,
+}
 
 #[derive(Default)]
 struct PeerKeyVisitor {
     peer: Option<String>,
     peer_addr: Option<String>,
+    group: Option<String>,
 }
 
 impl PeerKeyVisitor {
@@ -62,6 +75,7 @@ impl PeerKeyVisitor {
         match field.name() {
             "peer" => self.peer = Some(value),
             "peer_addr" => self.peer_addr = Some(value),
+            "peer_group" if !value.is_empty() => self.group = Some(peer_group_level_key(&value)),
             _ => {}
         }
     }
@@ -116,9 +130,11 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Filter<S> for PeerLevelFilter {
         current
             .scope()
             .find_map(|span| {
-                span.extensions()
-                    .get::<PeerKey>()
-                    .map(|PeerKey(key)| peers.levels.get(key).copied())
+                span.extensions().get::<PeerKey>().map(|key| {
+                    let own = peers.levels.get(&key.peer);
+                    own.or_else(|| peers.levels.get(key.group.as_ref()?))
+                        .copied()
+                })
             })
             .flatten()
             .is_some_and(|level| meta.level() <= &level)
@@ -149,8 +165,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Filter<S> for PeerLevelFilter {
         }
         let mut visitor = PeerKeyVisitor::default();
         attrs.record(&mut visitor);
-        if let (Some(key), Some(span)) = (visitor.peer.or(visitor.peer_addr), cx.span(id)) {
-            span.extensions_mut().insert(PeerKey(key));
+        if let (Some(peer), Some(span)) = (visitor.peer.or(visitor.peer_addr), cx.span(id)) {
+            let group = visitor.group;
+            span.extensions_mut().insert(PeerKey { peer, group });
         }
     }
 
@@ -159,8 +176,9 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Filter<S> for PeerLevelFilter {
         values.record(&mut visitor);
         if let (Some(peer), Some(span)) = (visitor.peer, cx.span(id))
             && is_peer_span(span.metadata())
+            && let Some(key) = span.extensions_mut().get_mut::<PeerKey>()
         {
-            span.extensions_mut().replace(PeerKey(peer));
+            key.peer = peer;
         }
     }
 }

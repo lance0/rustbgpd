@@ -29,6 +29,7 @@ fn kernel_has_via(h: &Harness, prefixes: &[EvpnIpPrefixValue], via: Option<IpAdd
             prefix,
             source: RouteSource::Static,
             via,
+            metric: 0,
         })
         .collect();
     h.handle.set_ip_vrf_routes(IpVrfRouteDump {

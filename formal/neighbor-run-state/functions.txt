@@ -1,4 +1,4 @@
-reviewed: 86f8d52bb2f0a75c
+reviewed: 313319c23e9e053a
 src/peer_manager/bfd.rs PeerManager::retry_bfd_commands_of 49abfae2d5fedbf3
 src/peer_manager/bfd.rs PeerManager::bfd_start_admitted 0228fdf671cc6b2a
 src/peer_manager/bfd.rs PeerManager::abort_bfd_reload f8cf8726f797a680
@@ -38,5 +38,5 @@ src/peer_manager/mod.rs PeerManager::restore_transaction_config a7fd051076bd7fa5
 src/peer_manager/mod.rs PeerManager::stage_transaction_config 2601b7d90d8b8534
 src/peer_manager/unnumbered.rs PeerManager::held_latches ccf05066388ebf9a
 src/peer_manager/unnumbered.rs PeerManager::rebind_reconfigured_port 6be52f2b359d8e00
-src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit 9912daca2b7049a6
-src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy 8e916cf4aab89dbe
+src/peer_manager/unnumbered.rs PeerManager::release_held_trial_limit 3a0dbb135634f70a
+src/peer_manager/unnumbered.rs PeerManager::sync_interface_restart_policy c2b8917c6233f525
