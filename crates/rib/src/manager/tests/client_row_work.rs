@@ -332,3 +332,133 @@ fn vpn_clients_with_one_wire_encoding_probe_a_shared_payload_once() {
     assert_eq!(announced(&mut receivers), vec![(0, routes); clients]);
     assert_eq!(probes(&same) + longer.probe_count(), before + routes);
 }
+
+/// The message limits of the clients below, for routes of 64 to 184 bytes:
+/// above all, one short of the longest, between shortest and longest, and
+/// below all.
+const LIMITS: [usize; 4] = [4_096, 183, 120, 63];
+
+/// The third octets of the routes one client was sent, had withdrawn, and
+/// has on record as refused.
+#[derive(Debug, Default, PartialEq)]
+struct Sent {
+    announced: Vec<u8>,
+    withdrawn: Vec<u8>,
+    refused: Vec<u8>,
+}
+
+/// Runs passes with routes of different length and returns what each client
+/// got in each, and how many probes that took. Results are in visiting order
+/// and the client at `at` takes `LIMITS[(at + first) % 4]`. With `held`, all
+/// clients have every route before the limits apply. Unless `share`, no two
+/// clients have the same wire encoding, so each probes alone.
+fn vpn_passes_with_lengths(first: usize, held: bool, share: bool) -> Vec<(Vec<Sent>, usize)> {
+    use super::exportability::ReusableExactExportEncoder;
+    fn octet(key: &crate::route::VpnRibRouteKey) -> u8 {
+        match key.nlri_key.prefix {
+            rustbgpd_wire::VpnPrefix::V4 { addr, .. } => addr.octets()[2],
+            rustbgpd_wire::VpnPrefix::V6 { .. } => unreachable!("the routes are VPNv4"),
+        }
+    }
+    let sorted = |octets: &mut dyn Iterator<Item = u8>| {
+        let mut octets: Vec<_> = octets.collect();
+        octets.sort_unstable();
+        octets
+    };
+    let (mut manager, mut receivers) = Fleet {
+        source_is_client: true,
+        ..Fleet::clients(vpn_sendable())
+    }
+    .start();
+    if held {
+        receive_vpn_with(&mut manager, 90);
+        assert_eq!(
+            announced(&mut receivers),
+            vec![(0, usize::from(ROUTES)); usize::from(CLIENTS)]
+        );
+    }
+    // A pass visits its receivers in the order of this map.
+    let order: Vec<u8> = manager
+        .outbound_peers
+        .keys()
+        .filter_map(|peer| (0..CLIENTS).find(|&n| client(n) == *peer))
+        .collect();
+    assert_eq!(order.len(), usize::from(CLIENTS));
+    let mut encoders = Vec::new();
+    for (at, &n) in order.iter().enumerate() {
+        let id = u64::from(n);
+        let limit = LIMITS[(at + first) % LIMITS.len()];
+        let profile = if share { 1 } else { 1 + id };
+        let encoder = ReusableExactExportEncoder::with_vpn_lengths(id, profile, limit);
+        encoders.push(Arc::clone(&encoder));
+        manager.peer_export_encoders.insert(client(n), encoder);
+    }
+    let mut probed = 0;
+    [100, 110]
+        .into_iter()
+        .map(|local_pref| {
+            receive_vpn_with(&mut manager, local_pref);
+            let sent = order
+                .iter()
+                .map(|&n| {
+                    let mut sent = Sent::default();
+                    while let Ok(update) = receivers[usize::from(n)].try_recv().map(delivered) {
+                        let rows = update.vpn_announce.iter();
+                        sent.announced.extend(rows.map(|route| octet(&route.key())));
+                        sent.withdrawn.extend(update.vpn_withdraw.iter().map(octet));
+                    }
+                    let refused = manager.peer_unexportable.get(&client(n));
+                    Sent {
+                        announced: sorted(&mut sent.announced.into_iter()),
+                        withdrawn: sorted(&mut sent.withdrawn.into_iter()),
+                        refused: sorted(&mut refused.into_iter().flatten().map(|key| match key {
+                            crate::update::ExactExportKey::Vpn(key) => octet(key),
+                            _ => unreachable!("the routes are VPN routes"),
+                        })),
+                    }
+                })
+                .collect();
+            let before = probed;
+            probed = encoders.iter().map(|encoder| encoder.probe_count()).sum();
+            (sent, probed - before)
+        })
+        .collect()
+}
+
+/// A shared probe answers for the longest route only. A client whose limit
+/// lies below it gets exactly what it gets when it probes alone, whether it
+/// comes before or after the client whose probes are shared.
+#[test]
+fn vpn_clients_share_probes_of_routes_with_different_lengths() {
+    let clients = usize::from(CLIENTS);
+    let routes = usize::from(ROUTES);
+    for first in 0..LIMITS.len() {
+        for held in [false, true] {
+            let shared = vpn_passes_with_lengths(first, held, true);
+            let alone = vpn_passes_with_lengths(first, held, false);
+            for (pass, (shared, alone)) in shared.iter().zip(&alone).enumerate() {
+                let context = format!("first {first} held {held} pass {pass}");
+                assert_eq!(shared.0, alone.0, "{context}");
+                // Only the second client with room for every route saves its probes.
+                assert_eq!(alone.1, clients * routes, "{context}");
+                assert_eq!(shared.1, (clients - 1) * routes, "{context}");
+                for (at, sent) in shared.0.iter().enumerate() {
+                    let limit = LIMITS[(at + first) % LIMITS.len()];
+                    let (fits, refused): (Vec<_>, Vec<_>) =
+                        (0..ROUTES).partition(|&n| 64 + 8 * usize::from(n) <= limit);
+                    let withdrawn = if held && pass == 0 {
+                        refused.clone()
+                    } else {
+                        vec![]
+                    };
+                    let expected = Sent {
+                        announced: fits,
+                        withdrawn,
+                        refused,
+                    };
+                    assert_eq!(*sent, expected, "{context} client {at}");
+                }
+            }
+        }
+    }
+}

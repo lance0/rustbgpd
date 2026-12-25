@@ -833,7 +833,7 @@ async fn a_client_marker_waits_for_the_last_page() {
 }
 
 /// End-of-RIB after a restart of `manager`'s source is paged, or `cause`
-/// keeps both the restart and it in one turn and each is counted.
+/// keeps both in one turn and each is counted.
 fn check_end(name: &str, mut manager: RibManager, cause: Option<&str>) {
     let count = manager.ribs[&peer_v4(SOURCE)].unicast_lens()[0];
     let back = every_other(u32::try_from(count).unwrap());
@@ -846,7 +846,13 @@ fn check_end(name: &str, mut manager: RibManager, cause: Option<&str>) {
     assert_eq!(manager.retained_stale_count(peer_v4(SOURCE)), 0, "{name}");
     let held = manager.ribs[&peer_v4(SOURCE)].unicast_lens()[0];
     assert_eq!(held, left, "{name}");
-    let counted: Vec<_> = (cause.map(|cause| (SOURCE_JOB, cause, 2.0)))
+    // A selection hold keeps only the End-of-RIB in one turn.
+    let turns = if cause == Some("selection_release") {
+        1.0
+    } else {
+        2.0
+    };
+    let counted: Vec<_> = (cause.map(|cause| (SOURCE_JOB, cause, turns)))
         .into_iter()
         .collect();
     assert_paced_fallbacks(&manager.metrics, &counted);

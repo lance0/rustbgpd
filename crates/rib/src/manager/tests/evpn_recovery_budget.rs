@@ -117,13 +117,7 @@ fn owned_capture_is_retained_across_stale_membership_changes_and_generic_cleanup
     let sender = manager.outbound_peers[&peer].clone();
     while sender.try_send(OutboundRouteUpdate::default()).is_ok() {}
     manager.mark_outbound_dirty(peer);
-    manager.set_rt_membership(
-        peer,
-        Some(RtcMembership {
-            has_default: true,
-            entries: vec![],
-        }),
-    );
+    manager.set_rt_membership(peer, Some(RtcMembership::from_entries(true, Vec::new())));
     manager.set_rt_membership(peer, Some(RtcMembership::default()));
     assert_eq!(
         manager.evpn_recovery.proof_keys(handle).unwrap(),

@@ -11,6 +11,7 @@ use super::*;
 use crate::manager::slice_timing::group_work;
 use rustbgpd_rpki::{VrpEntry, VrpTable};
 
+mod during_release;
 mod families;
 mod limits;
 mod oracle;
@@ -379,25 +380,33 @@ fn loc_rib_monitoring_keeps_the_full_entry() {
     assert!(rx.try_recv().is_ok());
 }
 
-/// A selection hold freezes the winners it found. The entry records its rows
-/// for the release and leaves the frozen ones as they were.
+/// A selection hold freezes the winners it found, and an entry does not change
+/// which path wins. It selects nothing and copies the flag to the frozen
+/// winners, so a read in the hold shows that their source is away.
 #[tokio::test(start_paused = true)]
-async fn a_selection_hold_keeps_the_full_entry() {
+async fn a_selection_hold_copies_the_flag_to_the_frozen_winners() {
     use super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
 
     let mut manager = manager_with_dormant_waiter();
     announce(&mut manager, SOURCE, rows(SOURCE, 8, 100));
     arm_selection_waiter(&mut manager, peer_v4(WAITER), &[FAMILY]);
     assert!(manager.selection_deferred(FAMILY));
-    let [selected, _] = entry_work(|| {
+    // One row changes inside the hold: its frozen winner is the old path.
+    let better = make_route_with_lp(prefix(0), SOURCE, 200);
+    manager.handle_update(received(SOURCE, 1, vec![better]));
+    drain_route_chunks(&mut manager);
+    let work = entry_work(|| {
         manager.handle_update(restart(SOURCE, 1, 120, 360));
     });
-    assert_eq!(selected, 8);
-    assert!((0..8).all(|row| !best(&manager, row).is_stale), "frozen");
+    assert_eq!(work, [0, 0]);
+    assert!((0..8).all(|row| best(&manager, row).is_stale), "frozen");
+    let preference = |manager: &RibManager| best(manager, 0).local_pref();
+    assert_eq!(preference(&manager), 100);
     tokio::time::advance(Duration::from_secs(61)).await;
     manager.expire_selection_deferral();
     assert!(!manager.selection_deferred(FAMILY));
     assert!((0..8).all(|row| best(&manager, row).is_stale), "released");
+    assert_eq!(preference(&manager), 200);
 }
 
 /// A validation update publishes in pages. An entry between two pages skips

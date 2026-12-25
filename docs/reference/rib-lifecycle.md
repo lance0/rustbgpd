@@ -1877,9 +1877,15 @@ selecting paths or preparing new advertisements. When the neighbor sends
 back the same path, the RIB clears the flag the same way. This applies to
 all families, including when a client receives more than one path.
 
-BMP Loc-RIB monitoring still needs the winner's status, and a pending or
-active selection hold must record which routes to reconsider at release.
-Both keep the full selection pass. During an RPKI or ASPA validation walk,
+BMP Loc-RIB monitoring still needs the winner's status and keeps the full
+selection pass. So does a pending or active selection hold for every family
+except IPv4 and IPv6 unicast, because it must record which routes to
+reconsider at release. For the unicast routes of a source that enters graceful
+restart there is nothing to reconsider: the flag is copied to the frozen
+winner, and the release reads the flags of the live paths when it selects. If
+the release has a selection in progress, which can hold a copy of a path from
+before the entry, that prefix is selected again. A route that the neighbor
+sends back during the hold goes through selection. During an RPKI or ASPA validation walk,
 a returning unicast route also goes through selection. Otherwise, the walk
 updates a retained route's verdict when it reaches that route.
 
@@ -1924,12 +1930,24 @@ In particular:
 A larger table still runs in one turn, and is counted once in
 `bgp_rib_paced_fallback_total{job="source_departure"}`, when another job
 holds the slot (`slot_busy`), when a selection hold is pending or active for
-any family (`selection_release`), and as `ineligible_shape` in these cases:
+any family and the entry does more than set flags (`selection_release`), and as
+`ineligible_shape` in these cases:
 the source has routes that are not unicast (or, for EVPN, VPN and labeled
 unicast, has had any), or in a unicast family that is not retained; conditional
 advertisement or FlowSpec validation is configured; a new session registers
 before the old one has ended; or the restart timer ends after the source has
 returned.
+
+**Entry during a selection hold or release.** An entry only sets flags if BMP
+Loc-RIB monitoring is off, each unicast family with routes enters the restart
+phase, and no route from an earlier restart is deleted. Its pages then run
+beside a hold or a release of any family. They select, stage and send nothing.
+A release finishes the page it has open and waits for the last page of the
+entry. If the source was the last one that a family waited for, that family's
+release starts after the pages. What arrives between two pages follows *What a
+live departure job holds*: the source's return, another session's end, a
+joining or leaving client, a policy reload and the End-of-RIB that ends another
+family's hold wait in queue order for the last page.
 
 **End-of-RIB after a restart.** The source is back and has announced its
 table again. For a source with more than 1,024 physical unicast slots, its
@@ -1951,8 +1969,8 @@ holds is the same as for the restart, with these differences:
   source waits in queue order.
 
 The End-of-RIB of a larger table still takes one turn, and is counted, for the
-same causes: `slot_busy`, `selection_release`, and `ineligible_shape` when the
-source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
+same causes: `slot_busy`, `selection_release` (whenever a hold is pending or
+active for any family), and `ineligible_shape` when the source has routes of a family other than IPv4 and IPv6 unicast (or, for EVPN,
 VPN and labeled unicast, has had any) or when conditional advertisement or
 FlowSpec validation is configured. The End-of-RIB of any other address family
 always takes one turn, and so does a family that a new session no longer lists.
@@ -1960,6 +1978,8 @@ always takes one turn, and so does a family that a new session no longer lists.
 Tests:
 [`restart_entry.rs`](../../crates/rib/src/manager/tests/restart_entry.rs),
 [pages](../../crates/rib/src/manager/tests/restart_entry/pages.rs),
+[during a release](../../crates/rib/src/manager/tests/restart_entry/during_release.rs),
+[random histories of both families](../../crates/rib/src/manager/tests/selection_deferral_two_families/random/restarting_source.rs),
 [End-of-RIB](../../crates/rib/src/manager/tests/restart_entry/pages/end_of_rib.rs) and
 [events between pages](../../crates/rib/src/manager/tests/restart_entry/oracle/events.rs).
 

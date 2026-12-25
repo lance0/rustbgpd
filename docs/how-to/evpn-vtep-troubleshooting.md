@@ -911,6 +911,10 @@ or installs remote prefixes.
    - Two prefixes whose gateways have the same MAC in different L2VNIs, such
      as a firewall with VLAN subinterfaces, are both dropped. Give each
      subinterface its own MAC.
+
+   A prefix whose route with a Gateway Address is refused uses its next route
+   that fits. The refused route is still counted, so a count does not always
+   mean that a prefix has no route.
 6. `L3 op failed permanently` means the kernel refused an L3 route,
    neighbor or Router MAC write; the log line names the error and
    `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes
@@ -932,6 +936,13 @@ or installs remote prefixes.
    count show them (`dropping` in the log line). After a daemon restart this
    also covers routes that were not announced again yet. It does not cover
    routes whose rows the kernel lost: see the `drift:` lines.
+   A neighbor row of another program can still have the old MAC. While a route
+   that is no longer announced uses that row, the MAC stays at the old VTEP, and
+   the routes of its new VTEP wait (`routes wait for a missing or failed L3
+   nexthop`). This ends when the route is gone, or when the row is removed or
+   changed. After a restart it can last as long as the takeover time, 500 s by
+   default. A route that is announced with a new MAC goes to the wrong VTEP until
+   you remove the row.
    Common causes of a refused write are IPv6 turned off on the L3VXLAN
    device (or an MTU below 1280) and a remote VTEP address that is also a
    local address in the VRF. Correct the cause; the daemon tries each refused

@@ -544,6 +544,16 @@ leaves more than 10 GiB of a 15 GiB host for the driver, the management load
 and the page cache. Without swap, a leak of about 1.5 GB still trips the gate;
 the slope gates catch slower growth.
 
+Memory slope rationale (changed 2026-12-25): the 10 MB/h limit applies to
+memory allocated by the daemon, not to RSS. When a client leaves, the runtime
+can start extra threads, which spread memory over more allocator arenas. The
+arenas keep free pages, so RSS rises in one step without any growth in live
+data. In a 6-hour run, four such threads in the last half hour raised the
+late RSS slope from 7 to 35 MB/h, while allocated memory grew by 4 MB/h. The
+RSS slope is still reported, and the RSS ceiling still applies. Runs recorded
+before the change have no `allocated_mb` column and keep the RSS slope gate;
+their verdicts stand. Scenarios 10 and 11 keep the RSS slope gate.
+
 | Gate | Precommitted bound | Evidence | Refreshes under scenario via |
 |------|--------------------|----------|------------------------------|
 | Session floor | `established == SOAK_CLIENTS` on every post-warmup sample, except exactly one client down inside a flap window (`down` − 1 sample interval … `up` + 1 sample interval) | CSV `established` + `cycles.log` `evpn_flap` lines | Every flap takes one session down and back. |
@@ -558,7 +568,7 @@ the slope gates catch slower growth.
 | Aggregate sent counter | `bgp_messages_sent_total` sum never decreases (scenario 10 rule) | CSV `msgs_sent_total` | Churn and keepalives on every session. |
 | Max-prefix flat | `bgp_max_prefix_exceeded_total` == 0 on every sample | CSV `max_prefix_exceeded_total` | No bounds are configured. |
 | Peak RSS | < 4096 MB (rationale above) | CSV `rss_mb` | Full-table dumps at start and after every flap; route identities rotate every epoch. |
-| RSS slope / intern slope | scenario 10 bounds (< 10 MB/h and < 100 entries/h over the final 25 %, evaluated when that window ≥ 1 h) | CSV `rss_mb`, `intern_size` | Route identities rotate every epoch. |
+| Allocated-memory slope / intern slope | < 10 MB/h and < 100 entries/h over the final 25 %, evaluated when that window ≥ 1 h; a missing or zero `allocated_mb` sample makes the run invalid (analyzer exit 2) | `jemalloc_allocated_bytes` → CSV `allocated_mb`; CSV `intern_size` | Route identities rotate every epoch. |
 | readyz availability | scenario 10 rule (fewer than 3 consecutive misses of 200 within 250 ms; no dropped scrape or observation gap) | CSV `readyz_code`, `readyz_ms` | Probed every sample under churn, flaps and reloads. |
 | Outbound registration wait | scenario 10 rule (the run's maximum sampled oldest registration wait is recorded and must not exceed 300 s); client flaps re-register, and a deferred registration clears within seconds once queued imports drain | `bgp_rib_outbound_registration_pending_oldest_seconds` → CSV `registration_pending_oldest_sec` | Sampled every row under churn, flaps and reloads. |
 | Management plane | scenario 10's management gates with the EVPN operation set and identity `evpn_peer == 127.1.0.1`; EVPN view rows must be Type 2 or 5, sourced from client 0 (received) or never from client 0 (advertised) | `management-plane-load.jsonl` | Bounded reads throughout the measured window. |
