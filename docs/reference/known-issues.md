@@ -608,7 +608,7 @@ resolved.
   that the client already had. Either a refreshed dataset made its export policy
   deny the route, or a blackhole was injected for the same prefix, export policy,
   Only to Customer or a control community kept the blackhole from the client, and
-  the learned route was then withdrawn. The client still had the route after the wait. A policy
+  the learned route was then withdrawn or lost to the blackhole. The client still had the route after the wait. A policy
   reload or `rbgp neighbor ADDRESS refresh-out` did not take it away. It left
   when the prefix was announced and withdrawn again, or when the session reset. A
   client with Enhanced Route Refresh can also drop it by asking for its routes
