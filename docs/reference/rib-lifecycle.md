@@ -429,7 +429,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   Replay pages do not keep the record of withheld routes, so those sessions
   are refused.
   It also refuses an iBGP non-client on a route reflector and any family
-  still inside a restart selection hold.
+  still inside a restart selection hold, except one unicast family beside the
+  other. The pages then carry the live family and skip the routes of the
+  waiting one, apart from injected routes that the hold lets pass.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
   then builds the table privately. Each turn visits at most 1,024 Loc-RIB
   hash buckets or repairs at most 1,024 keys that changed behind the walk,

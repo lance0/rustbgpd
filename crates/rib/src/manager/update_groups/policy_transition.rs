@@ -1818,7 +1818,9 @@ impl RibManager {
         if group.policy_filtered.is_empty() {
             self.clear_policy_filtered_routes_for_peer(peer);
         } else {
-            group.denial_counts.extend_counter_rows(peer, &mut rows);
+            group
+                .denial_counts
+                .extend_counter_rows(peer, [false; 2], &mut rows);
             if !inventory.newly_permitted.is_empty() || !inventory.newly_denied.is_empty() {
                 // The verified OLD history contains no newly denied key.
                 // Remove only releases; insertions use the usual event publisher.

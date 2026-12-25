@@ -2994,6 +2994,8 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
             format_mac(router_mac),
             format_mac(gateway_mac),
         );
+        // Replies leave through the device that the requests came in on, so the
+        // reverse path filter of the host does not matter.
         sh(
             &remote,
             &format!(
@@ -3005,11 +3007,12 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
                  ip link add gateway address {gateway_mac} type vxlan id {L2VNI} \
                     local {vtep_text} dstport 4789 nolearning
                  ip link set gateway master host-vrf; ip link set gateway up
-                 for table in {TABLE_ID} {HOST_TABLE}; do
-                    ip route add {client} via {local_vtep} dev l3vxlan-test onlink table $table
-                 done
-                 ip neigh add {local_vtep} lladdr {local_mac} dev l3vxlan-test nud permanent
-                 bridge fdb add {local_mac} dev l3vxlan-test dst {local_vtep} self permanent"
+                 for link in l3vxlan-test:{TABLE_ID} gateway:{HOST_TABLE}; do
+                    dev=${{link%:*}}
+                    ip route add {client} via {local_vtep} dev $dev onlink table ${{link#*:}}
+                    ip neigh add {local_vtep} lladdr {local_mac} dev $dev nud permanent
+                    bridge fdb add {local_mac} dev $dev dst {local_vtep} vni {L3VNI} self permanent
+                 done"
             ),
         );
         sh(
@@ -3040,6 +3043,22 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
             .unwrap()
             .status
             .success()
+    };
+    let assert_answers = |address: &str, when: &str| {
+        if answers(address) {
+            return;
+        }
+        let family = if vtep.is_ipv4() { "-4" } else { "-6" };
+        let table = TABLE_ID.to_string();
+        for (command, args) in [
+            ("ip", &[family, "route", "show", "table", &table][..]),
+            ("ip", &["neigh", "show", "dev", "l3vxlan-test"]),
+            ("bridge", &["fdb", "show", "dev", "l3vxlan-test"]),
+            ("ip", &["-s", "link", "show", "dev", "l3vxlan-test"]),
+        ] {
+            eprintln!("{command} {args:?}:\n{}", shell_capture(command, args));
+        }
+        panic!("no answer from {address} {when}");
     };
     // With the old rows, both prefixes lose their traffic.
     assert!(!answers(ordinary_host) && !answers(gateway_host));
@@ -3096,8 +3115,8 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
     let report = wait_for_report_generation(&mut report_rx, 1).await;
     assert!(report.failed.is_empty(), "{:?}", report.failed);
     assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
-    assert!(answers(ordinary_host), "ordinary prefix after the takeover");
-    assert!(answers(gateway_host), "gateway prefix after the takeover");
+    assert_answers(ordinary_host, "after the takeover");
+    assert_answers(gateway_host, "after the takeover");
 
     // The kernel shows the VNI, and the regular check finds no difference.
     let vrf_id = IpVrfId::new(L3VNI).unwrap();
@@ -3140,7 +3159,7 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
         repaired += report.fdb_nhg_drift_counters.l3_fdb_repaired;
     }
     assert_eq!(repaired, 1);
-    assert!(answers(gateway_host), "gateway prefix after the repair");
+    assert_answers(gateway_host, "after the repair");
 
     let neighbors = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
     assert_neighbor_present(&neighbors, route_via, &mac);
@@ -3150,10 +3169,7 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
         .send(actor_intent(2, ip_vrfs.clone(), project(vec![ordinary])))
         .unwrap();
     wait_for_report_generation(&mut report_rx, 2).await;
-    assert!(
-        answers(ordinary_host),
-        "ordinary prefix after the withdrawal"
-    );
+    assert_answers(ordinary_host, "after the withdrawal");
     let neighbors = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
     assert_neighbor_absent(&neighbors, route_via);
     let fdb = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);

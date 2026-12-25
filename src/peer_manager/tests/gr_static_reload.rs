@@ -10,6 +10,8 @@
 
 mod api_pairing;
 mod candidate_rollback;
+mod command_before_crash_notice;
+mod crashed_replacement;
 mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
@@ -690,7 +692,7 @@ fn insert_dialing_source_with_retry(
                 export_policy: None,
                 pending_inbound: None,
                 is_dynamic: false,
-                rfc8212_external: false,
+                rfc8212_external: true,
                 tcp_ao_protected: false,
                 accepted_dynamic_range: None,
                 next_dynamic_range: None,

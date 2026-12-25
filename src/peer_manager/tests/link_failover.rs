@@ -335,7 +335,7 @@ pub(super) fn loopback_links(primary_up: bool, other_up: bool) -> rustbgpd_trans
     clippy::too_many_lines,
     reason = "one end-to-end scenario orders real route retention, actor replacement, and the owning carrier-loss purge"
 )]
-async fn retained_route_replacement(promote_candidate: bool) {
+async fn retained_route_replacement(promote_candidate: bool, crash: bool) {
     use super::collision::{mock_open, read_bgp_message, send_bgp_message};
     use bytes::Bytes;
 
@@ -504,6 +504,9 @@ async fn retained_route_replacement(promote_candidate: bool) {
             SessionState::OpenSent
         }
     );
+    if crash {
+        super::session_crash::crash_behind_deferred_cleanup(&mut mgr, peer_addr).await;
+    }
     for snapshot in [
         rustbgpd_transport::LinkSnapshot::default(),
         loopback_links(true, false),
@@ -544,12 +547,17 @@ async fn retained_route_replacement(promote_candidate: bool) {
 
 #[tokio::test]
 async fn inbound_replacement_keeps_gr_retained_route_link_provenance() {
-    retained_route_replacement(false).await;
+    retained_route_replacement(false, false).await;
 }
 
 #[tokio::test]
 async fn promoted_inbound_keeps_gr_retained_route_link_provenance() {
-    retained_route_replacement(true).await;
+    retained_route_replacement(true, false).await;
+}
+
+#[tokio::test]
+async fn crashed_replacement_keeps_gr_retained_route_link_provenance() {
+    retained_route_replacement(false, true).await;
 }
 
 async fn establish_inbound_v4_peer(

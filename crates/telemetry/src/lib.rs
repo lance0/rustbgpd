@@ -26,7 +26,7 @@ pub mod reason_labels;
 pub use log_writer::{LOG_FLUSH_LIMIT, flush_logs, write_stderr};
 pub use logging::{
     LOG_THROTTLE_INTERVAL, LogThrottle, LoggingError, PeerLevelHandle, init_logging,
-    peer_level_layer, reload_per_peer_levels,
+    peer_group_level_key, peer_level_layer, reload_per_peer_levels,
 };
 pub use metrics::{
     BgpMetrics, evpn_es_auto_esi_states, evpn_es_core_isolation_states, interface_peer_label,
