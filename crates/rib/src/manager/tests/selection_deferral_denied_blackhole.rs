@@ -273,45 +273,6 @@ impl Bed {
         }
     }
 
-    fn reload_together(&mut self, policy: &PolicyChain) {
-        let replacements: Vec<_> = (self.clients.iter())
-            .map(|(peer, _, _)| crate::update::PeerExportPolicyReplacement {
-                peer: *peer,
-                export_policy: Some(policy.clone()),
-                original_registration: None,
-            })
-            .collect();
-        let (reply, mut outcome) = oneshot::channel();
-        self.manager
-            .handle_update(RibUpdate::ReplacePeerExportPolicies {
-                preparation: None,
-                replacements: replacements.clone(),
-                reply,
-            });
-        super::lifecycle::finish_clean_transition(&mut self.manager);
-        let left = match outcome.try_recv().unwrap().unwrap() {
-            crate::update::ExportPolicyCohortOutcome::Committed => vec![],
-            crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => peers,
-            _ => {
-                let (reply, mut left) = oneshot::channel();
-                let update = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                    replacements,
-                    reply,
-                };
-                self.manager.handle_update(update);
-                while self.manager.first_group_build.is_some() {
-                    self.manager.advance_first_group_build();
-                }
-                left.try_recv().unwrap().unwrap()
-            }
-        };
-        for peer in left {
-            self.manager
-                .replace_peer_export_policy_synchronously(peer, Some(policy.clone()))
-                .unwrap();
-        }
-    }
-
     fn release(&mut self, case: &Case, waiter: Ipv4Addr) {
         if case.timer {
             self.manager.expire_selection_deferral();
@@ -324,6 +285,44 @@ impl Bed {
             end_of_rib(&mut self.manager, waiter, case.family);
         }
         assert!(!self.manager.selection_deferred(case.family));
+    }
+}
+
+/// All `peers` take `policy` as one reload.
+pub(super) fn reload_together(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChain) {
+    let replacements: Vec<_> = (peers.iter())
+        .map(|peer| crate::update::PeerExportPolicyReplacement {
+            peer: *peer,
+            export_policy: Some(policy.clone()),
+            original_registration: None,
+        })
+        .collect();
+    let (reply, mut outcome) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: replacements.clone(),
+        reply,
+    });
+    super::lifecycle::finish_clean_transition(manager);
+    let left = match outcome.try_recv().unwrap().unwrap() {
+        crate::update::ExportPolicyCohortOutcome::Committed => vec![],
+        crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers, .. } => peers,
+        _ => {
+            let (reply, mut left) = oneshot::channel();
+            manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            });
+            while manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            }
+            left.try_recv().unwrap().unwrap()
+        }
+    };
+    for peer in left {
+        manager
+            .replace_peer_export_policy_synchronously(peer, Some(policy.clone()))
+            .unwrap();
     }
 }
 
@@ -408,7 +407,10 @@ fn play(case: &Case) {
             }
         }
         Then::AnotherPolicy => bed.reload(&deny_blackholes(2)),
-        Then::AnotherPolicyTogether => bed.reload_together(&deny_blackholes(2)),
+        Then::AnotherPolicyTogether => {
+            let peers: Vec<_> = bed.clients.iter().map(|client| client.0).collect();
+            reload_together(&mut bed.manager, &peers, &deny_blackholes(2));
+        }
     }
     bed.read();
     bed.release(case, WAITER);

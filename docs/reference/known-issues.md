@@ -572,25 +572,26 @@ resolved.
   these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
   routes again.
 
-- **After a planned restart, a client could keep a withdrawn route for good
-  (affected: v0.90.0; older versions were not tested).** This needs a client
-  with both IPv4 and IPv6 in a shared update group, and a daemon that ran out
-  of space to record what it sent to the client, which happens with about 70
-  clients and 400,000 routes. While one family waited for End-of-RIB, a
-  blackhole was injected for a prefix that the client already had as a learned
-  route, and its export policy or Only to Customer kept the blackhole from the
-  client. If the learned route was withdrawn before the wait ended, the client
-  still had it afterwards. A policy reload or
-  `rbgp neighbor ADDRESS refresh-out` did not take it away. It left when the
-  prefix was announced and withdrawn again, or when the session reset. A client
-  with Enhanced Route Refresh can also drop it by asking for its routes again.
-  On v0.90.0, inject such blackholes only when `bgp_selection_deferral_active`
-  is 0 for their family. If one was injected earlier, look at
-  `bgp_update_group_recovery_fallback_total`. If it rose during the restart with
-  the cause `daemon_limit`, `peer_limit` or `allocation_failure`, look for
-  the blackhole's prefix on the client and in
-  `rbgp rib --prefix PREFIX advertised ADDRESS`. If only the client has it, run
-  `rbgp neighbor ADDRESS reset`.
+- **After a planned restart, a client could keep a route that a dataset change
+  denied, or that was withdrawn behind a blackhole (affected: v0.90.0; older
+  versions were not tested).** This needs a client with both IPv4 and IPv6 in a
+  shared update group, and a daemon that ran out of space to record what it sent
+  to the client, which happens with about 70 clients and 400,000 routes. While
+  one family waited for End-of-RIB, one of two things happened to a learned route
+  that the client already had. Either a refreshed dataset made its export policy
+  deny the route, or a blackhole was injected for the same prefix, export policy
+  or Only to Customer kept the blackhole from the client, and the learned route
+  was then withdrawn. The client still had the route after the wait. A policy
+  reload or `rbgp neighbor ADDRESS refresh-out` did not take it away. It left
+  when the prefix was announced and withdrawn again, or when the session reset. A
+  client with Enhanced Route Refresh can also drop it by asking for its routes
+  again. On v0.90.0, refresh datasets and inject such blackholes only when
+  `bgp_selection_deferral_active` is 0 for both families. If one of these was
+  done earlier, look at `bgp_update_group_recovery_fallback_total`. If it rose
+  during the restart with the cause `daemon_limit`, `peer_limit` or
+  `allocation_failure`, look for the denied or blackholed prefix on the client
+  and in `rbgp rib --prefix PREFIX advertised ADDRESS`. If only the client has
+  it, run `rbgp neighbor ADDRESS reset`.
 
 - **After a planned restart, a deleted blackhole could stay at a client until
   the wait for returning neighbors ended (affected: v0.90.0 and v0.88.0;
