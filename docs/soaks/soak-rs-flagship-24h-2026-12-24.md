@@ -72,7 +72,7 @@ Add-Path, RPKI, BFD or VPN FlowSpec, so those surfaces are not covered here.
 |-----------|---------|----------|-------|
 | SIGHUP reload | 48 | 48 | All barrier-verified complete, 6–9 s issue to completion |
 | Neighbor churn (FlowSpec + dynamic GR neighbor) | 48 | 48 | Every cycle complete with all nine ordered churn lines, 1–3 s after reload completion |
-| Max-prefix trip → timed restart | 6 | 6 | Full evidence chain each cycle; 0 defects; hold-down 118,792–119,475 ms of 120,000; post-recovery `usage=400 limit=450 headroom=50` |
+| Max-prefix trip → timed restart | 6 | 6 | Full evidence chain each cycle; 0 defects; 118,792–119,475 ms of the 120,000 ms hold-down left when it was read, and the session back 120.125–120.143 s after the trip; post-recovery `usage=400 limit=450 headroom=50` |
 | Management operations | 140,577 scheduled | 140,539 completed, all `ok` | metrics 87,730 of 87,768 (38 missed slots); neighbor, policy_stats and rib_prefix 17,554 each; doctor 147 of 147 |
 
 ## Gates — measured vs precommitted
