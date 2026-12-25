@@ -132,10 +132,7 @@ fn setup_topology(
     let mac_str = format_mac(router_mac);
 
     // Local source address for VXLAN encap.
-    ns.exec(
-        "ip",
-        &["addr", "add", &format!("{local_ip}/32"), "dev", "lo"],
-    );
+    ns.exec("ip", &["addr", "add", local_ip, "dev", "lo"]);
 
     // VRF master device.
     ns.exec(
@@ -369,7 +366,7 @@ async fn linux_dataplane_installs_and_withdraws_l3_triple() {
         vrf_id: rustbgpd_evpn::IpVrfId::new(L3VNI).unwrap(),
         l3vxlan_ifindex,
         router_mac,
-        next_hop,
+        dst: next_hop.into(),
     })
     .await
     .expect("AddL3VxlanFdb");
@@ -533,7 +530,7 @@ async fn linux_dataplane_foreign_route_survives_l3_cycle() {
         vrf_id: rustbgpd_evpn::IpVrfId::new(L3VNI).unwrap(),
         l3vxlan_ifindex,
         router_mac,
-        next_hop,
+        dst: next_hop.into(),
     })
     .await
     .expect("AddL3VxlanFdb");
@@ -969,6 +966,8 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
     let group_router_mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xe2]);
     let nh_a = "10.0.0.2";
     let nh_b = "10.0.0.3";
+    // A VTEP of its own: the neighbor entry of a VTEP holds one MAC.
+    let nh_single = "10.0.0.4";
 
     if !is_inner() {
         let ns = NetnsFixture::create("l3-fdb-drift");
@@ -1000,7 +999,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         vrf_id,
         RemoteIpPrefixEntry::single(
             v4_prefix([198, 51, 100, 0], 24),
-            nh_a.parse().unwrap(),
+            nh_single.parse().unwrap(),
             L3VNI,
             single_router_mac,
         ),
@@ -1036,7 +1035,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         &["-j", "-d", "fdb", "show", "dev", "l3vxlan-test"],
     );
     eprintln!("=== kernel L3VXLAN FDB before delete ===\n{fdb_before}\nJSON: {fdb_json_before}");
-    assert_fdb_present(&fdb_before, &format_mac(single_router_mac), nh_a);
+    assert_fdb_present(&fdb_before, &format_mac(single_router_mac), nh_single);
     assert_fdb_nhid_present(&fdb_before, &format_mac(group_router_mac), L3_AA_GROUP_NHID);
 
     // Verify keyed RTM_GETNEIGH lookup against the real kernel for both live
@@ -1056,7 +1055,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
             .expect("keyed lookup live single-dst row"),
         rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
             rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::SingleDst {
-                dst: Some(nh_a.parse().unwrap()),
+                dst: Some(nh_single.parse::<IpAddr>().unwrap().into()),
             }
         )
     );
@@ -1133,7 +1132,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         repaired_total, 2,
         "both deleted Router-MAC FDB rows must be counted in l3_fdb_repaired"
     );
-    assert_fdb_present(&fdb_after, &single_mac_str, nh_a);
+    assert_fdb_present(&fdb_after, &single_mac_str, nh_single);
     assert_fdb_nhid_present(&fdb_after, &group_mac_str, L3_AA_GROUP_NHID);
 
     // Kind-mismatch proof on the real Linux kernel:
@@ -1180,7 +1179,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
         kind_repaired_total, 2,
         "both kind-mismatched rows must be repaired once"
     );
-    assert_fdb_present(&fdb_after_kind, &single_mac_str, nh_a);
+    assert_fdb_present(&fdb_after_kind, &single_mac_str, nh_single);
     assert_fdb_nhid_present(&fdb_after_kind, &group_mac_str, L3_AA_GROUP_NHID);
     assert_eq!(
         probe_dp
@@ -1189,7 +1188,7 @@ async fn linux_reconcile_actor_restores_deleted_l3_router_mac_fdb_rows() {
             .expect("keyed lookup repaired single-dst row"),
         rustbgpd_evpn_linux::L3VxlanFdbLookup::Owned(
             rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::SingleDst {
-                dst: Some(nh_a.parse().unwrap()),
+                dst: Some(nh_single.parse::<IpAddr>().unwrap().into()),
             }
         )
     );
@@ -2881,6 +2880,301 @@ async fn linux_reconcile_actor_withdraws_local_route_behind_filtered_route() {
         eprintln!("{family}: withdrawn after {:?}", deleted.elapsed());
         assert!(kept >= 2, "{family}: withdrawn before the third read");
     }
+    shutdown.cancel();
+    actor_join.await.unwrap();
+}
+
+/// Traffic to an ordinary Type 5 prefix and to one behind a gateway host of
+/// the same VTEP. The remote namespace has the VTEP's L3VXLAN device, and a
+/// VXLAN device on the L2VNI, which stands for the gateway host: it has the MAC
+/// of the host and a VRF of its own. A packet with the wrong inner MAC or VNI
+/// gets no answer. The kernel starts with the rows
+/// that v0.90.0 wrote, and the local VRF has an interface in the subnet of the
+/// gateway host.
+#[tokio::test]
+async fn linux_reconcile_actor_forwards_to_gateway_host_and_vtep() {
+    check_gateway_traffic(&GatewayLab {
+        test: "linux_reconcile_actor_forwards_to_gateway_host_and_vtep",
+        local_vtep: LOCAL_VTEP,
+        vtep: "10.0.0.2",
+        irb: "172.16.10.1/24",
+        gateway: "172.16.10.50",
+        route_via: "172.16.10.50",
+        client: "172.16.1.1",
+        ordinary: (v4_prefix([198, 51, 100, 0], 24), "198.51.100.1"),
+        behind_gateway: (v4_prefix([10, 50, 0, 0], 16), "10.50.0.1"),
+    })
+    .await;
+}
+
+/// The same with IPv6. Linux before 7.0 refuses the Gateway Address as next
+/// hop because of the interface in its subnet.
+#[tokio::test]
+async fn linux_reconcile_actor_forwards_to_ipv6_gateway_host_and_vtep() {
+    let prefix = |text: &str| {
+        rustbgpd_evpn::EvpnIpPrefixValue::V6(rustbgpd_evpn::Ipv6Prefix::new(
+            text.parse().unwrap(),
+            48,
+        ))
+    };
+    check_gateway_traffic(&GatewayLab {
+        test: "linux_reconcile_actor_forwards_to_ipv6_gateway_host_and_vtep",
+        local_vtep: "2001:db8:ffff::1",
+        vtep: "2001:db8:ffff::2",
+        irb: "2001:db8:10::1/64",
+        gateway: "2001:db8:10::50",
+        route_via: "fe80::ff:fe00:50",
+        client: "2001:db8:1::1",
+        ordinary: (prefix("2001:db8:100::"), "2001:db8:100::1"),
+        behind_gateway: (prefix("2001:db8:50::"), "2001:db8:50::1"),
+    })
+    .await;
+}
+
+struct GatewayLab {
+    test: &'static str,
+    local_vtep: &'static str,
+    vtep: &'static str,
+    irb: &'static str,
+    gateway: &'static str,
+    /// Next hop of the kernel route for the gateway.
+    route_via: &'static str,
+    client: &'static str,
+    /// Prefix, and an address in it that answers.
+    ordinary: (rustbgpd_evpn::EvpnIpPrefixValue, &'static str),
+    behind_gateway: (rustbgpd_evpn::EvpnIpPrefixValue, &'static str),
+}
+
+#[expect(clippy::too_many_lines, reason = "one topology and its steps")]
+async fn check_gateway_traffic(lab: &GatewayLab) {
+    use rustbgpd_evpn::ip_vrf::{
+        ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute,
+        project_ip_prefix_routes_with_overlay_index,
+    };
+    use rustbgpd_evpn::{EthernetSegmentIdentifier, EthernetTagId, EvpnInstanceId};
+    use rustbgpd_evpn_linux::{AdoptedL3VxlanFdbTarget, L3FdbDst, L3VxlanFdbLookup};
+
+    const L2VNI: u32 = 200;
+    const HOST_TABLE: u32 = 201;
+    const UPLINK_LOCAL: &str = "02:00:00:00:01:01";
+    const UPLINK_REMOTE: &str = "02:00:00:00:01:02";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run the gateway traffic test");
+        return;
+    }
+    let local_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x01]);
+    let router_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x02]);
+    let gateway_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x50]);
+    let GatewayLab {
+        local_vtep,
+        vtep: vtep_text,
+        irb,
+        route_via,
+        client,
+        ordinary: (ordinary_prefix, ordinary_host),
+        behind_gateway: (gateway_prefix, gateway_host),
+        ..
+    } = *lab;
+    let vtep: IpAddr = vtep_text.parse().unwrap();
+    let gateway: IpAddr = lab.gateway.parse().unwrap();
+
+    if !is_inner() {
+        let local = NetnsFixture::create("gw-local");
+        let remote = NetnsFixture::create("gw-remote");
+        let sh = |ns: &NetnsFixture, script: &str| ns.exec("sh", &["-ec", script]);
+        setup_topology(&local, TABLE_ID, L3VNI, local_vtep, local_mac);
+        setup_topology(&remote, TABLE_ID, L3VNI, vtep_text, router_mac);
+        ip(&format!(
+            "link add uplink netns {} address {UPLINK_LOCAL} type veth \
+             peer name uplink netns {} address {UPLINK_REMOTE}",
+            local.name, remote.name
+        ));
+        let (local_mac, router_mac, gateway_mac) = (
+            format_mac(local_mac),
+            format_mac(router_mac),
+            format_mac(gateway_mac),
+        );
+        // Replies leave through the device that the requests came in on, so the
+        // reverse path filter of the host does not matter.
+        sh(
+            &remote,
+            &format!(
+                "ip link set uplink up; ip route add {local_vtep} dev uplink
+                 ip neigh add {local_vtep} lladdr {UPLINK_LOCAL} dev uplink nud permanent
+                 ip addr add {ordinary_host} dev vrf-test
+                 ip link add host-vrf type vrf table {HOST_TABLE}; ip link set host-vrf up
+                 ip addr add {gateway_host} dev host-vrf
+                 ip link add gateway address {gateway_mac} type vxlan id {L2VNI} \
+                    local {vtep_text} dstport 4789 nolearning
+                 ip link set gateway master host-vrf; ip link set gateway up
+                 for link in l3vxlan-test:{TABLE_ID} gateway:{HOST_TABLE}; do
+                    dev=${{link%:*}}
+                    ip route add {client} via {local_vtep} dev $dev onlink table ${{link#*:}}
+                    ip neigh add {local_vtep} lladdr {local_mac} dev $dev nud permanent
+                    bridge fdb add {local_mac} dev $dev dst {local_vtep} vni {L3VNI} self permanent
+                 done"
+            ),
+        );
+        sh(
+            &local,
+            &format!(
+                "ip link set uplink up; ip route add {vtep_text} dev uplink
+                 ip neigh add {vtep_text} lladdr {UPLINK_REMOTE} dev uplink nud permanent
+                 ip addr add {client} dev vrf-test
+                 ip link add irb type dummy; ip link set irb master vrf-test
+                 ip link set irb up; ip addr add {irb} dev irb
+                 for prefix in {ordinary_prefix} {gateway_prefix}; do
+                    ip route add $prefix via {vtep_text} dev l3vxlan-test onlink proto bgp table {TABLE_ID}
+                 done
+                 ip neigh add {vtep_text} lladdr {gateway_mac} dev l3vxlan-test nud permanent extern_learn protocol bgp
+                 for mac in {gateway_mac} {router_mac}; do
+                    bridge fdb add $mac dev l3vxlan-test dst {vtep_text} self permanent extern_learn
+                 done"
+            ),
+        );
+        run_inner(&local, lab.test);
+        return;
+    }
+
+    let answers = |address: &str| {
+        Command::new("ping")
+            .args(["-c", "2", "-i", "0.2", "-W", "1", "-I", "vrf-test", address])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let assert_answers = |address: &str, when: &str| {
+        if answers(address) {
+            return;
+        }
+        let family = if vtep.is_ipv4() { "-4" } else { "-6" };
+        let table = TABLE_ID.to_string();
+        for (command, args) in [
+            ("ip", &[family, "route", "show", "table", &table][..]),
+            ("ip", &["neigh", "show", "dev", "l3vxlan-test"]),
+            ("bridge", &["fdb", "show", "dev", "l3vxlan-test"]),
+            ("ip", &["-s", "link", "show", "dev", "l3vxlan-test"]),
+        ] {
+            eprintln!("{command} {args:?}:\n{}", shell_capture(command, args));
+        }
+        panic!("no answer from {address} {when}");
+    };
+    // With the old rows, both prefixes lose their traffic.
+    assert!(!answers(ordinary_host) && !answers(gateway_host));
+
+    let l2vni = EvpnInstanceId::new(L2VNI).unwrap();
+    let mut ip_vrfs = actor_ip_vrfs_with(local_vtep.parse().unwrap(), local_mac);
+    ip_vrfs.mark_referenced_by_l2vni("vrf-test".to_string(), l2vni);
+    let ordinary = ProjectedIpPrefixRoute {
+        rd: "65000:100".parse().unwrap(),
+        prefix: ordinary_prefix,
+        next_hop: vtep,
+        gateway: if vtep.is_ipv4() {
+            std::net::Ipv4Addr::UNSPECIFIED.into()
+        } else {
+            std::net::Ipv6Addr::UNSPECIFIED.into()
+        },
+        esi: EthernetSegmentIdentifier::ZERO,
+        ethernet_tag: EthernetTagId(0),
+        l3vni: L3VNI,
+        route_targets: vec!["65000:100".parse().unwrap()],
+        router_mac: Some(router_mac),
+    };
+    let via_gateway = ProjectedIpPrefixRoute {
+        prefix: gateway_prefix,
+        gateway,
+        router_mac: None,
+        ..ordinary.clone()
+    };
+    let project = |routes: Vec<ProjectedIpPrefixRoute>| {
+        project_ip_prefix_routes_with_overlay_index(
+            &ip_vrfs,
+            routes,
+            [ProjectedOverlayIndexRoute {
+                vni: l2vni,
+                host_ip: gateway,
+                mac: gateway_mac,
+                next_hop: vtep,
+                mobility_sequence: None,
+                sticky: false,
+            }],
+        )
+    };
+    let (intent_tx, mut report_rx, shutdown, actor_join) =
+        spawn_reconcile_actor(ReconcileActorConfig {
+            periodic_dump: std::time::Duration::from_millis(500),
+            ..ReconcileActorConfig::for_tests()
+        })
+        .await;
+
+    let both = project(vec![ordinary.clone(), via_gateway]);
+    intent_tx
+        .send(actor_intent(1, ip_vrfs.clone(), both))
+        .unwrap();
+    let report = wait_for_report_generation(&mut report_rx, 1).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+    assert_answers(ordinary_host, "after the takeover");
+    assert_answers(gateway_host, "after the takeover");
+
+    // The kernel shows the VNI, and the regular check finds no difference.
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let mut probe = LinuxDataplane::connect().await.unwrap();
+    assert_eq!(
+        probe
+            .lookup_l3_vxlan_fdb(vrf_id, read_l3vxlan_ifindex(), gateway_mac)
+            .await
+            .unwrap(),
+        L3VxlanFdbLookup::Owned(AdoptedL3VxlanFdbTarget::SingleDst {
+            dst: Some(L3FdbDst {
+                vtep,
+                vni: Some(L2VNI)
+            })
+        })
+    );
+    let healthy = wait_for_report_generation(&mut report_rx, 1).await;
+    assert_eq!(healthy.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
+
+    // A row without the VNI is written again.
+    let mac = format_mac(gateway_mac);
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            &mac,
+            "dev",
+            "l3vxlan-test",
+            "dst",
+            vtep_text,
+            "self",
+            "permanent",
+            "extern_learn",
+        ],
+    );
+    let mut repaired = 0;
+    for _ in 0..10 {
+        let report = wait_for_report_generation(&mut report_rx, 1).await;
+        repaired += report.fdb_nhg_drift_counters.l3_fdb_repaired;
+    }
+    assert_eq!(repaired, 1);
+    assert_answers(gateway_host, "after the repair");
+
+    let neighbors = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_present(&neighbors, route_via, &mac);
+
+    // Without the gateway prefix, only the rows of the ordinary one remain.
+    intent_tx
+        .send(actor_intent(2, ip_vrfs.clone(), project(vec![ordinary])))
+        .unwrap();
+    wait_for_report_generation(&mut report_rx, 2).await;
+    assert_answers(ordinary_host, "after the withdrawal");
+    let neighbors = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_absent(&neighbors, route_via);
+    let fdb = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb, &mac);
+
     shutdown.cancel();
     actor_join.await.unwrap();
 }

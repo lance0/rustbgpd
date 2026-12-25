@@ -586,6 +586,31 @@ fn a_removed_limit_reports_what_an_ungrouped_client_was_sent() {
     }
 }
 
+/// The replay after a raised limit leaves out unchanged Add-Path rows, except
+/// for a client that is behind: the withdrawals such a client is owed are the
+/// rows it was sent that the replay does not name.
+#[test]
+fn a_raised_limit_keeps_the_rows_of_an_add_path_client_that_is_behind() {
+    let mut m = setup(Mode::Add);
+    install(&mut m, 1, config(Some(2)));
+    let mut c = Client::up(&mut m, Mode::Add, 1, 1, 0, false, None);
+    for n in 1..=3 {
+        send(&mut m, FIRST, n, 100);
+    }
+    c.check(&mut m, 2, "full");
+    let held = fill_writer(&m, c.peer);
+    gone(&mut m, FIRST, 2);
+    // An owed list over its cap leaves a client outside a group to a resync.
+    m.drop_peer_owing(c.peer);
+    m.mark_outbound_dirty(c.peer);
+    install(&mut m, 2, config(Some(3)));
+    drop(held);
+    assert!(m.drain_outbound_limit_recovery());
+    c.check(&mut m, 2, "after the recovery");
+    assert_eq!(distinct(&c.wire), BTreeSet::from([v4(1), v4(3)]));
+    c.compare(&mut m, 2, None, None, "after the resync");
+}
+
 #[test]
 fn a_limit_edit_after_a_dirty_group_departure_fills_every_slot() {
     for mode in [Mode::Group, Mode::Pcb] {

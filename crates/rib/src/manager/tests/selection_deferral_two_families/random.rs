@@ -403,6 +403,8 @@ struct World {
     /// Messages sent, and those before the actor last had nothing left to do.
     sent: usize,
     applied: usize,
+    /// A session that `holds` counts already is not up in the actor yet.
+    starting: bool,
     clock: u64,
     sessions: u64,
     txn: u64,
@@ -727,6 +729,7 @@ impl World {
             changed_by: BTreeMap::new(),
             sent: 0,
             applied: 0,
+            starting: false,
             clock: 1,
             sessions: 0,
             txn: 0,
@@ -760,11 +763,13 @@ impl World {
     }
 
     async fn send(&mut self, message: RibUpdate) {
+        let up = matches!(message, RibUpdate::PeerUp { .. });
         let mut message = Some(message);
         for _ in 0..100_000 {
             match self.tx.try_send(message.take().unwrap()) {
                 Ok(()) => {
                     self.sent += 1;
+                    self.starting &= !up;
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(back)) => message = Some(back),
@@ -794,7 +799,11 @@ impl World {
         self.read();
         if idle && self.tx.capacity() == self.tx.max_capacity() {
             self.applied = self.sent;
-            for client in self.clients.iter_mut().filter(|client| !client.parked) {
+            // A hold starts with the session. One that takes over withdraws
+            // what the last one sent, right before the hold starts.
+            let started = !self.starting;
+            let clients = self.clients.iter_mut();
+            for client in clients.filter(|client| started && !client.parked) {
                 for (slot, hold) in self.holds.iter().enumerate() {
                     client.quiet_rows[slot] |= hold.holds_rows();
                     client.quiet_marker[slot] |= hold.holds_marker();
@@ -823,6 +832,7 @@ impl World {
     }
 
     fn session_up(&mut self, n: u8, families: &[Family], failback: bool) {
+        self.starting = !failback;
         if self.deleted.contains(&n) {
             return;
         }
@@ -1219,6 +1229,25 @@ impl World {
         let Some(&survivor) = self.senders.get(&n) else {
             return;
         };
+        let winner = self.take_over(n, 0).await;
+        for _ in 0..self.next(4) {
+            self.poll().await;
+        }
+        self.clock += 1;
+        self.session_up(n, &BOTH, true);
+        self.settle_holds();
+        self.send(RibUpdate::PeerDown {
+            peer: id(n),
+            session_id: winner,
+        })
+        .await;
+        assert_eq!(self.senders[&n], survivor);
+        self.begin_refresh(n).await;
+    }
+
+    /// The actor gets `turns` turns right before the message that starts the
+    /// second session.
+    async fn take_over(&mut self, n: u8, turns: usize) -> u64 {
         self.clock += 1;
         self.sessions += 1;
         let winner = self.sessions;
@@ -1240,21 +1269,14 @@ impl World {
             self.touch(prefix);
         }
         for message in receive_only_waiter(id(n), winner, &BOTH) {
+            if matches!(message, RibUpdate::PeerUp { .. }) {
+                for _ in 0..turns {
+                    self.poll().await;
+                }
+            }
             self.send(message).await;
         }
-        for _ in 0..self.next(4) {
-            self.poll().await;
-        }
-        self.clock += 1;
-        self.session_up(n, &BOTH, true);
-        self.settle_holds();
-        self.send(RibUpdate::PeerDown {
-            peer: id(n),
-            session_id: winner,
-        })
-        .await;
-        assert_eq!(self.senders[&n], survivor);
-        self.begin_refresh(n).await;
+        winner
     }
 
     async fn begin_refresh(&mut self, n: u8) {
@@ -2006,6 +2028,14 @@ impl World {
         false
     }
 
+    /// Turns with time between them, for clients that a timer serves.
+    async fn pass(&mut self, turns: usize) {
+        for _ in 0..turns {
+            self.poll().await;
+            self.advance(Duration::from_millis(20)).await;
+        }
+    }
+
     /// `n` connects as a client that reads everything.
     async fn connect(&mut self, n: u8, families: &[Family], policy: Option<PolicyChain>) {
         self.clock += 1;
@@ -2075,6 +2105,54 @@ async fn a_policy_move_in_a_hold_sends_no_held_route() {
             world.compare();
             assert!(world.seen.rows > 0, "{}", world.context);
         }
+    }
+}
+
+// A second connection that takes over starts the hold again. The routes of the
+// first one are withdrawn before that, also if the actor waited for the message
+// that starts the session. From then on, a client keeps the route that another
+// neighbor withdraws until the release.
+#[tokio::test(start_paused = true)]
+async fn a_takeover_withdraws_before_the_hold_starts_again() {
+    for kind in [Kind::Plain, Kind::PerClientBest, Kind::AddPath] {
+        let mut world = World::new(4, None, false);
+        world.shape.kinds = [kind; 3];
+        world.context = format!("{kind:?}");
+        world.connect(5, &BOTH, None).await;
+        for n in [7, 8] {
+            world.join(n).await;
+        }
+        for family in BOTH {
+            world.end_of_rib(8, family).await;
+        }
+        world.failback(7).await;
+        for n in [7, 8] {
+            world.announce(n, 60).await;
+        }
+        world.pass(200).await;
+        let sent_by = |world: &World, n| {
+            let row = |row: &&String| row.starts_with(&format!("{} ", id(n)));
+            world.clients[0].rows.values().filter(row).count()
+        };
+        for hold in &world.holds {
+            assert!(!hold.holds_rows() && hold.holds_marker(), "{kind:?}");
+        }
+        assert!(sent_by(&world, 7) > 0, "{kind:?}");
+        let session = world.take_over(7, 200).await;
+        world.senders.insert(7, session);
+        world.pass(200).await;
+        assert_eq!(world.clients[0].quiet_rows, [true; 2], "{kind:?}");
+        assert_eq!(sent_by(&world, 7), 0, "{kind:?}");
+        let held = sent_by(&world, 8);
+        world.withdraw(8, 20).await;
+        world.pass(200).await;
+        assert_eq!(sent_by(&world, 8), held, "{kind:?}");
+        for family in BOTH {
+            world.end_of_rib(7, family).await;
+        }
+        world.finish().await;
+        world.compare();
+        assert!(sent_by(&world, 8) < held, "{kind:?}");
     }
 }
 

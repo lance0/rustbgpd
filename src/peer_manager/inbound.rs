@@ -288,8 +288,9 @@ impl PeerManager {
     /// Whether a dynamic member's reconnect may become its session:
     /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
     /// from the member's running settings and policies, a fresh accept must
-    /// resolve to the same ones. Otherwise the old session ends on its own
-    /// and the next accept takes the current ones. Compiles the group's
+    /// resolve to the same ones, and to the same ADR-0112 class, which lasts
+    /// only as long as its session. Otherwise the old session ends on its
+    /// own and the next accept takes the current ones. Compiles the group's
     /// policies, so an accept runs it last, after the accept rate; it runs
     /// again at the reconnect's promotion, for an edit made in between.
     pub(super) fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
@@ -302,6 +303,9 @@ impl PeerManager {
         let Some(resolved) = self.resolve_next_accept(peer_key, managed) else {
             return false;
         };
+        if resolved.rfc8212_external != managed.rfc8212_external {
+            return false;
+        }
         let running = &managed.transport_config;
         let mut resolved = Self::peer_manager_config_from_resolved(resolved, false);
         let mut fresh = self.build_transport_config(&resolved);
@@ -317,7 +321,7 @@ impl PeerManager {
     }
 
     /// What a new connection from the dynamic member `peer_key` resolves to
-    /// under the current configuration.
+    /// under the current configuration, its class included.
     pub(super) fn resolve_next_accept(
         &self,
         peer_key: &PeerKey,
@@ -332,7 +336,7 @@ impl PeerManager {
                 &managed.description,
                 group,
                 &range.peer_group,
-                managed.rfc8212_external,
+                false,
             )
             .ok()
     }

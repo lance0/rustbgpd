@@ -31,7 +31,7 @@ fn plain_open() -> OpenMessage {
 }
 
 /// Accept a second connection from the source and hand it to the manager.
-async fn accept_reconnect(mgr: &mut PeerManager) -> TcpStream {
+pub(super) async fn accept_reconnect(mgr: &mut PeerManager) -> TcpStream {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let connecting = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
@@ -519,9 +519,25 @@ async fn a_candidate_accepted_before_the_primary_established_keeps_the_collision
 /// too, so the old session's routes are retained as stale.
 /// Red proof: without the crash replacement inheriting the registration, its
 /// `PeerUp` is admitted while the rows are taken, the end is then discarded,
-/// and no route is left.
+/// and no route is left. Without the retained connection, the refused version
+/// at the end leaves the stale route in use.
 #[tokio::test]
 async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
+    crash_behind_a_held_restart_end(false, false).await;
+}
+
+/// The replacement is Established, but its `PeerUp` still waits for the held
+/// end when it crashes too. The next session ends the old routes the same way,
+/// for a refused version and for a disable.
+/// Red proof: if the crashed session forgets the routes once Established, the
+/// refused version leaves the stale route in use, and the disable all of them.
+#[tokio::test]
+async fn crash_before_the_peer_up_is_admitted_keeps_the_retained_state() {
+    crash_behind_a_held_restart_end(true, false).await;
+    crash_behind_a_held_restart_end(true, true).await;
+}
+
+async fn crash_behind_a_held_restart_end(crash_established: bool, disable: bool) {
     const BURST: u8 = 17;
     let (mgr, rib, rib_task) = manager_with_rib();
     let fleet = rustbgpd_rib::ingest_budget::FleetIngest::with_rows(32);
@@ -553,36 +569,44 @@ async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
         .unwrap()
         .transport_config
         .remote_addr = listener.local_addr().unwrap();
-    mgr.handle_session_notification(SessionNotification::TaskExited {
-        session_id: second,
-        role: rustbgpd_transport::SessionRole::Primary,
-        peer_addr: SOURCE,
-        cause: "test crash".into(),
-    })
-    .await;
-    let third = mgr.peers[&key(SOURCE)].session_id();
-    assert_ne!(third, second);
-    let _third_connection = dialed_handshake(&listener).await;
+    let mut last = crash(&mut mgr, second).await;
+    let mut connection = dialed_handshake(&listener).await;
     await_dialed_established(&mgr.peers[&key(SOURCE)].handle().commands_sender()).await;
-    let registered = |mgr: &PeerManager| {
+    let owner = |mgr: &PeerManager, session| {
         mgr.peers[&key(SOURCE)]
             .handle()
-            .rib_registration_owner(third)
+            .rib_registration_owner(session)
     };
     assert_eq!(
-        registered(&mgr),
+        owner(&mgr, last),
         Some(first),
         "the Established replacement still waits for the first session's end"
     );
+    if crash_established {
+        last = crash(&mut mgr, last).await;
+        connection = dialed_handshake(&listener).await;
+        if disable {
+            mgr.disable_peer(key(SOURCE), None).await.unwrap();
+            drop(others);
+            await_retention(&rib, peer, 0).await;
+            await_loc_rib_count(&rib, 0).await;
+            rib_task.abort();
+            return;
+        }
+        await_dialed_established(&mgr.peers[&key(SOURCE)].handle().commands_sender()).await;
+        assert_eq!(owner(&mgr, last), Some(first));
+    }
 
     drop(others);
     tokio::time::timeout(Duration::from_secs(5), async {
-        while registered(&mgr) != Some(third) {
+        while owner(&mgr, last) != Some(last) {
             tokio::task::yield_now().await;
         }
     })
     .await
     .expect("the replacement registers once the held end is delivered");
+    let retained = mgr.peers[&key(SOURCE)].handle().retained_connection_state();
+    assert_eq!(retained.take(), None, "nothing is left for a successor");
     let all = 1 + usize::from(BURST);
     assert_eq!(
         (
@@ -592,7 +616,23 @@ async fn crash_replacement_waits_for_an_earlier_sessions_held_restart_end() {
         (all, all),
         "(installed, stale)"
     );
+    send_bgp_message(&mut connection, &super::crashed_replacement::looped_route()).await;
+    await_loc_rib_count(&rib, all - 1).await;
     rib_task.abort();
+}
+
+/// Report a crash of `session`, the primary, and return its replacement.
+async fn crash(mgr: &mut PeerManager, session: u64) -> u64 {
+    mgr.handle_session_notification(SessionNotification::TaskExited {
+        session_id: session,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: SOURCE,
+        cause: "test crash".into(),
+    })
+    .await;
+    let replacement = mgr.peers[&key(SOURCE)].session_id();
+    assert_ne!(replacement, session);
+    replacement
 }
 
 /// A `remote_asn = "external"` neighbor accepts any external AS on each
