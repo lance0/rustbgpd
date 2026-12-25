@@ -1113,3 +1113,54 @@ fn selection_skips_empty_neighbor_tables() {
         );
     }
 }
+
+/// Hashes of neighbor handles in one EVPN selection of 32 keys when all
+/// `neighbors` have an EVPN route, each its own.
+fn evpn_selection_peer_hashes(neighbors: u16) -> usize {
+    let mut manager = manager();
+    let mut affected = HashSet::new();
+    for n in 0..neighbors {
+        let [hi, lo] = (n + 1).to_be_bytes();
+        let from = Ipv4Addr::new(198, 51, hi, lo);
+        let peer = peer_v4(from);
+        register_test_peer(&mut manager, peer, 0);
+        let evpn_announced: Vec<_> = (0..32 / neighbors.min(32))
+            .map(|k| make_evpn_imet(from, (n * 32 + k).into()))
+            .collect();
+        if affected.len() < 32 {
+            affected.extend(evpn_announced.iter().map(EvpnRibRoute::key));
+        }
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced,
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        assert!(manager.ribs[&peer].evpn_len() > 0);
+    }
+    assert_eq!(affected.len(), 32);
+    // Nothing changed, so this is the selection without the sending.
+    crate::peer_id::peer_hashes::take();
+    manager.recompute_and_distribute_evpn(&affected);
+    let hashes = crate::peer_id::peer_hashes::take();
+    assert_eq!(manager.ribs.len(), usize::from(neighbors));
+    hashes
+}
+
+/// With no empty table to skip, EVPN selection reads each table directly. It
+/// does not look its neighbor up again for each key.
+#[test]
+fn evpn_selection_does_not_look_neighbors_up_per_key() {
+    let [at_8, at_128] = [8, 128].map(evpn_selection_peer_hashes);
+    assert_eq!(at_8, at_128, "neighbor lookups grew with EVPN neighbors");
+    assert!(
+        at_128 < 32,
+        "neighbor lookups per key: {at_128} for 32 keys"
+    );
+}
