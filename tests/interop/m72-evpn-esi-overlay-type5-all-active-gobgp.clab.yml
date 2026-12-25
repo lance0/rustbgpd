@@ -1,30 +1,19 @@
-# Containerlab topology: rustbgpd receive-side RFC 9136 §4.3 ESI
-# overlay-index Type 5 ALL-ACTIVE recursion proof (M72).
+# Containerlab topology: rustbgpd VTEP ← two GoBGP PEs (M72). rustbgpd
+# does not install an RFC 9136 §4.3 ESI overlay-index Type 5 route of an
+# all-active segment.
 #
 # rustbgpd is the device under test (receive side / VTEP) with a full
 # L3 VRF datapath (vrf1 + L3VNI 100 + linked L2VNI 10). Two GoBGP PEs
 # are control-plane route sources. pe1 injects the ESI overlay-index
-# Type 5 (non-zero ESI, Router-MAC extcomm, Gateway Address 0.0.0.0)
-# while pe1 + pe2 inject all-active Type 1 EAD-per-ES / EAD-per-EVI
-# rows that resolve it to a multi-VTEP target set.
+# Type 5 (non-zero ESI, Router-MAC extcomm, Gateway Address 0.0.0.0),
+# and pe1 + pe2 inject the all-active Type 1 EAD-per-ES / EAD-per-EVI
+# rows of the segment.
 #
-# GoBGP — not FRR — because the proof needs byte-exact, independent
-# control over the Type 1 EAD route shape injected and withdrawn
-# separately from the Type 5. This directly extends M71: the previous
-# all-active phase that failed closed becomes a route-level ECMP +
-# L3VXLAN FDB-NHG success path.
-#
-# Phased control-plane + RIB/kernel proof:
-#   1. Fail-closed before any EAD: the ESI overlay Type 5 is held
-#      unresolved (`evpn_ip_vrf_remote_prefix_drops{reason=
-#      "unresolved_esi_overlay_index"}` >= 1, no kernel route).
-#   2. All-active resolves: pe1 + pe2 EAD rows import the prefix into
-#      vrf1 as ECMP over l3vxlan100, with per-VTEP L3 neighbors and a
-#      Router-MAC FDB row carrying `nhid`.
-#   3. Member change: withdrawing pe2's EAD rows collapses below the
-#      all-active minimum and cleans the route/NHG state; re-adding
-#      pe2 restores the two-way ECMP route.
-#   4. Withdraw: deleting the Type 5 leaves vrf1 and L3 NHG state clean.
+# With zero, two and one PE in the segment, the route stays in the BGP
+# table, has no route, neighbor, FDB row or nexthop in the kernel, and
+# counts in `evpn_ip_vrf_remote_prefix_drops{reason=
+# "unsupported_esi_overlay_index"}`. Ordinary Type 5 routes of the same
+# PEs are installed.
 #
 # Usage:
 #   docker build --target dev -t rustbgpd:dev .
