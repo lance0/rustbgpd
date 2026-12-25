@@ -65,9 +65,9 @@ pub(in crate::manager) struct FamilyAdmission {
     /// clears it; ordinary updates can free capacity but cannot prove that
     /// no previously withheld prefix is still wanted.
     pub(in crate::manager) blocking: bool,
-    /// An episode is open, and nothing was withheld since a scan of the whole
-    /// table began. Keep the episode visible until the scan ends, unless a
-    /// fresh denial has already proved that the limit still blocks.
+    /// A scan of the whole table began during an episode, and nothing was
+    /// withheld since. The episode stays visible until the scan ends. A denial
+    /// clears this, so an edit of the limit does not have to.
     rechecking: bool,
     /// A first limit installed without the receiver's sent keys. Until a
     /// complete replay, a blocked replacement can hide an old advertisement.
@@ -86,7 +86,6 @@ impl FamilyAdmission {
         self.limit = limit.or(Some(NonZeroU32::MAX));
         self.removed = limit.is_none();
         self.blocking = limit.is_some() && (self.blocking || over_limit);
-        self.rechecking &= self.blocking && !over_limit;
     }
 }
 
@@ -603,11 +602,10 @@ impl FamilyVerdict {
 }
 
 impl OutboundPrefixLimits {
-    /// Whether a grouped member's own set is as large as the group's view for
-    /// it (`counts`), so its limit withholds nothing.
-    fn grouped_whole(&self, counts: &[((Afi, Safi), u64)], afi: Afi) -> bool {
-        let projected = counts.iter().find(|row| row.0 == (afi, Safi::Unicast));
-        projected.map_or(0, |row| row.1) == self.grouped_len(afi) as u64
+    /// Whether a grouped member's own set is as large as the group's exportable
+    /// view for it (`lens`), so its limit withholds nothing.
+    fn grouped_whole(&self, lens: [usize; 2], afi: Afi) -> bool {
+        lens[usize::from(afi == Afi::Ipv6)] == self.grouped_len(afi)
     }
 
     /// Update the admitted prefixes and report each family's block count and episode transition.
@@ -671,19 +669,15 @@ impl RibManager {
         let Some(limits) = self.outbound_prefix_limits.get(&peer) else {
             return true;
         };
-        let Some(group) = self
-            .grouped_member_of(peer)
-            .and_then(|id| self.group_ribs.get(&id))
-        else {
-            return false;
-        };
         if self.pending_group_admitted.contains_record(peer) {
             return false;
         }
-        let counts = group.family_counts_for(peer);
+        let Some(lens) = self.grouped_exportable_unicast_lens(peer) else {
+            return false;
+        };
         LIMITED_FAMILIES.into_iter().all(|afi| {
             limits.family(afi).is_none_or(|family| {
-                family.limit.is_none() || (!family.blocking && limits.grouped_whole(&counts, afi))
+                family.limit.is_none() || (!family.blocking && limits.grouped_whole(lens, afi))
             })
         })
     }
@@ -1353,7 +1347,7 @@ impl RibManager {
 
     /// A private scan or a complete resync covered this family, even if another
     /// family is held. The blocking episode ends if that scan withheld nothing,
-    /// or if a grouped member holds as many prefixes as its group has for it.
+    /// or if a grouped member holds as many prefixes as its group can send it.
     /// Otherwise a full cap keeps the episode open: only a later withdrawal or
     /// limit change can make room.
     pub(super) fn settle_limit_recovery(&mut self, peer: PeerId, afi: Afi) {
@@ -1367,13 +1361,10 @@ impl RibManager {
         {
             return;
         }
-        let group = self
-            .grouped_member_of(peer)
-            .and_then(|gid| self.group_ribs.get(&gid));
-        let limits = self.outbound_prefix_limits.get(&peer);
-        let whole = group.zip(limits).is_some_and(|(group, limits)| {
-            limits.grouped_whole(&group.family_counts_for(peer), afi)
-        });
+        let whole = self
+            .grouped_exportable_unicast_lens(peer)
+            .zip(self.outbound_prefix_limits.get(&peer))
+            .is_some_and(|(lens, limits)| limits.grouped_whole(lens, afi));
         let usage = self.compare_outbound_usage(peer, afi);
         if let Some(family) = self
             .outbound_prefix_limits

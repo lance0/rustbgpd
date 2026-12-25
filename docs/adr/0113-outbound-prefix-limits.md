@@ -554,6 +554,7 @@ nothing ends the blocking episode, also when the table exactly fits the maximum
 and no recovery is owed. An earlier page of a resync may have withheld a prefix
 that a later one sends, or that went away since. A grouped client's episode
 therefore also ends after the last page if the client holds as many prefixes as
-its group has for it. A client on its own has no such count: after the pages of
-its first table, the episode can stay open until the next complete resync or
-until the client has room.
+its group can send it. A route that the export check refuses for the client does
+not count. A client on its own has no such count: after the pages of its first
+table, the episode can stay open until the next complete resync or until the
+client has room.

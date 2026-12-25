@@ -10,6 +10,7 @@ mod owed_withdrawal;
 
 use super::*;
 use crate::manager::initial_member_replay::PacedFallbackCause;
+use crate::manager::tests::exportability::MockExactExportEncoder;
 use crate::manager::tests::lifecycle::test_session_routes_received;
 use crate::manager::tests::update_groups::deny_statement;
 
@@ -1154,18 +1155,17 @@ fn a_raise_to_the_table_size_between_pages_ends_the_episode() {
 }
 
 /// The pages of a resync fill a raised maximum and withhold the rest. Then the
-/// withheld routes go away, except `left` of them. With `refill`, a withdrawal
-/// also makes room and a change sends one withheld route into it. No recovery
-/// stays queued, and the blocking episode ends only if the client holds the
-/// whole table.
+/// withheld routes go away, except `left` of them: their sources withdraw them,
+/// or with `refused` they change and the client's export check refuses them.
+/// With `refill`, one sent route also goes away and a change sends one withheld
+/// route in its place. No recovery stays queued, and the blocking episode ends
+/// only if the client holds every route that it can be sent.
 #[test]
 fn withheld_routes_that_leave_between_pages_end_the_episode() {
     let peer = receiver(1);
-    for (shape, (refill, left)) in [PCB_RS, RS]
-        .into_iter()
-        .flat_map(|shape| [(false, 0), (false, 1), (true, 0), (true, 1)].map(|case| (shape, case)))
-    {
-        let case = format!("{shape:?}, refill {refill}, {left} left");
+    for (case, shape) in (0..16).map(|n| (n, [PCB_RS, RS][n / 8])) {
+        let (refused, refill, left) = (case & 4 != 0, case & 2 != 0, case & 1);
+        let case = format!("{shape:?}, refused {refused}, refill {refill}, {left} left");
         let full = reference(shape, &[]);
         let limit = 1_800;
         let mut paced = raised_between_pages(shape, limit);
@@ -1177,7 +1177,16 @@ fn withheld_routes_that_leave_between_pages_end_the_episode() {
         let sent_now = refill.then(|| *withheld.next().unwrap());
         let sent = refill.then(|| *paced.table.keys().next().unwrap());
         let gone: Vec<Prefix> = withheld.skip(left).copied().chain(sent).collect();
+        if refused {
+            let encoder = MockExactExportEncoder::accepting(1);
+            encoder.set_profile(1, gone.iter().map(|&key| ExactExportKey::Unicast(key, 0)));
+            paced.manager.peer_export_encoders.insert(peer, encoder);
+        }
         for prefix in gone {
+            if refused {
+                change_preferred(&mut paced.manager, prefix);
+                continue;
+            }
             for source in 0..3 {
                 let change = Change {
                     source,

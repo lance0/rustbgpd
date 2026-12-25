@@ -152,12 +152,13 @@ Paths start at `crates/rib/src/manager/`. The mapping is manual.
 ## Limits
 
 A row is a prefix: the model has no attributes, paths or second family. The
-client reads an admitted message at once. A page holds one prefix. A client
-that left its group and caught up stays readable and stays out; the [owed
-withdrawal model](../owed-withdrawals/README.md) covers private tables and
-moves between groups. The paged first table of a client that never joins a
-group is left out: `rewind_blocked_table` starts it over when a limit that
-withheld a prefix is raised or removed. `Marked` speaks about the end of a
+table is what the client can be sent: a route that the export check refuses for
+it is not in it. The client reads an admitted message at once. A page holds one
+prefix. A client that left its group and caught up stays readable and stays
+out; the [owed withdrawal model](../owed-withdrawals/README.md) covers private
+tables and moves between groups. The paged first table of a client that never
+joins a group is left out: `rewind_blocked_table` starts it over when a limit
+that withheld a prefix is raised or removed. `Marked` speaks about the end of a
 resync: if the withheld prefix goes away while the client is at its limit and
 nothing is pending, the mark stays until the next resync or until the client
 has room. Also left out are selection deferral, a pending ORF, sessions that

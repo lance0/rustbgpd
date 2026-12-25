@@ -707,7 +707,8 @@ resolved.
 - **An outbound prefix limit can show as blocking although no route is
   withheld.** If a client is exactly at `max_prefixes_out_*` and the withheld
   route goes away, `bgp_outbound_prefix_blocking` stays 1, `rbgp neighbor
-  ADDRESS` still shows the family as blocking, and the
+  ADDRESS` still shows the family as blocking, `rbgp doctor` fails with "is
+  intentionally withholding routes" (exit code 2), and the
   `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
   when the client loses a route or the limit is raised; in versions after
   v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
