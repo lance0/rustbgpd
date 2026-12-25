@@ -1584,12 +1584,12 @@ pub struct RibManager {
     pending_extra_withdraws: HashMap<PeerId, update_groups::ExtraWithdraws>,
     /// Exempt (RTBH, host or injected `FlowSpec`) keys withdrawn or replaced
     /// while End-of-RIB may be held (a selection gate, replay grace or an
-    /// awaited source): per update group and per receiver. A session that ends
-    /// before the change reaches the peer leaves that row stale at a GR helper.
-    /// The group table or Adj-RIB-Out no longer names it. Bounded per owner by
+    /// awaited source), per receiver. A session that ends before the change
+    /// reaches the peer leaves that row stale at a GR helper. Its Adj-RIB-Out
+    /// no longer names it. Bounded per receiver by
     /// [`HELPER_STALE_EXEMPT_LIMIT`]; retired once nothing can hold that
     /// End-of-RIB.
-    hold_exempt_withdrawn: BTreeMap<HoldWithdrawOwner, BTreeSet<ExemptKey>>,
+    hold_exempt_withdrawn: BTreeMap<PeerId, BTreeSet<ExemptKey>>,
     /// Hold sources (a selection family, a grace window) that went away
     /// since the last retirement pass; nonzero means a carry or ledger may
     /// have become retirable. The wait for route sources starts its own pass.
@@ -2673,13 +2673,6 @@ impl LiveSessionRecord {
 /// remaining keys stay at the helper until our End-of-RIB, as without the
 /// carry.
 const HELPER_STALE_EXEMPT_LIMIT: usize = 1 << 16;
-
-/// Who a hold-scoped exempt withdrawal was sent to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-enum HoldWithdrawOwner {
-    Group(usize),
-    Peer(PeerId),
-}
 
 /// `FlowSpec` families in [`ExemptKey`] order.
 const EXEMPT_FLOWSPEC: [(Afi, Safi); 4] = [

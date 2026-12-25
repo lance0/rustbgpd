@@ -175,10 +175,7 @@ impl RibManager {
             && self
                 .peer_otc_blocked
                 .get(&peer)
-                .is_none_or(std::collections::BTreeMap::is_empty)
-            && !self
-                .hold_exempt_withdrawn
-                .contains_key(&crate::manager::HoldWithdrawOwner::Group(gid)))
+                .is_none_or(std::collections::BTreeMap::is_empty))
         .then_some(gid)
     }
 

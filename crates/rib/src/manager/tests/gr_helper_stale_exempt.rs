@@ -2119,7 +2119,7 @@ fn pre_hold_flap_into_deferred_registration(grouped: bool, deleted: PreHoldDelet
             assert!(
                 manager
                     .hold_exempt_withdrawn
-                    .get(&super::super::HoldWithdrawOwner::Peer(observer))
+                    .get(&observer)
                     .is_some_and(|ledger| ledger.contains(&(Prefix::V4(rtbh), 0).into())),
                 "the queued withdrawal is in the ledger"
             );
@@ -2887,11 +2887,7 @@ fn grace_ledgers(
 }
 
 fn peer_ledgers(manager: &RibManager) -> usize {
-    manager
-        .hold_exempt_withdrawn
-        .keys()
-        .filter(|owner| matches!(owner, super::super::HoldWithdrawOwner::Peer(_)))
-        .count()
+    manager.hold_exempt_withdrawn.len()
 }
 
 /// Releasing many grace windows at one deadline retires carries and

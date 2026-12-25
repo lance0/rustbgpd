@@ -8738,11 +8738,7 @@ impl RibManager {
                 }
             }
             if !queued_exempt_withdrawals.is_empty() {
-                self.record_hold_exempt_withdrawn(
-                    super::HoldWithdrawOwner::Peer(peer),
-                    queued_exempt_withdrawals,
-                    "family_commit",
-                );
+                self.record_hold_exempt_withdrawn(peer, queued_exempt_withdrawals, "family_commit");
             }
         }
         // The table is up to date, so the gauges and the receipt below agree.

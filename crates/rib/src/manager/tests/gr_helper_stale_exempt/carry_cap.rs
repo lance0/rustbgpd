@@ -237,10 +237,9 @@ fn a_second_flap_keeps_a_full_carry_at_the_limit() {
     let peer = peer_v4(OBSERVER);
     for (session_id, keys) in [(82, 0..CAP - 1), (182, CAP - 2..CAP + 1)] {
         let _session = register(&mut manager, session_id, false, true);
-        manager.hold_exempt_withdrawn.insert(
-            super::super::HoldWithdrawOwner::Peer(peer),
-            keys.map(|index| padding(index).into()).collect(),
-        );
+        manager
+            .hold_exempt_withdrawn
+            .insert(peer, keys.map(|index| padding(index).into()).collect());
         clean_end(&mut manager, session_id);
     }
     let carried = &manager.helper_stale_exempt[&peer].keys;
