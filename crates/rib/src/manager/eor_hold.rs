@@ -1328,7 +1328,7 @@ impl RibManager {
     }
 
     /// What an earlier restart still owes
-    /// ([`RibUpdate::QueryRestartRecovery`]): routes that may not be back, or
+    /// ([`crate::RibUpdate::QueryRestartRecovery`]): routes that may not be back, or
     /// a helper that may still hold stale routes until our End-of-RIB. A
     /// helper that loses a session again before it removes those routes.
     /// `FlowSpec` validation counts through the End-of-RIB it holds back: its
