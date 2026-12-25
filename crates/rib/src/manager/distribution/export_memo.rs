@@ -103,14 +103,14 @@ pub(in crate::manager) struct ExportMemo {
 /// One target's VPN, labeled, RTC or BGP-LS staging call. Bound the strong
 /// scratch by modified rows, not keys (Add-Path), even on a full dump.
 /// Only the actor's weak partition survives across targets and calls.
-pub(super) struct TypedExport<'a> {
+pub(in crate::manager) struct TypedExport<'a> {
     partition: Option<&'a mut ExportIntern>,
     memo: ExportMemo,
     remaining: usize,
 }
 
 impl<'a> TypedExport<'a> {
-    pub(super) fn new(partition: Option<&'a mut ExportIntern>, keys: usize) -> Self {
+    pub(in crate::manager) fn new(partition: Option<&'a mut ExportIntern>, keys: usize) -> Self {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("typed_export_starts", 1);
         Self {
@@ -124,7 +124,26 @@ impl<'a> TypedExport<'a> {
         }
     }
 
-    pub(super) fn apply(
+    pub(in crate::manager) fn aspath_str(
+        &mut self,
+        attrs: &Arc<AttrSet>,
+        as_path: Option<&rustbgpd_wire::AsPath>,
+    ) -> Arc<str> {
+        if self.remaining == 0 || self.partition.is_none() {
+            return Arc::from(
+                as_path.map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string),
+            );
+        }
+        let entry = ExportMemo::entry(&mut self.memo.entries, attrs);
+        if entry.aspath.is_none() {
+            let rendered =
+                as_path.map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string);
+            entry.aspath = Some(Arc::from(rendered));
+        }
+        entry.aspath.clone().expect("aspath populated just above")
+    }
+
+    pub(in crate::manager) fn apply(
         &mut self,
         attrs: &mut Arc<AttrSet>,
         mods: &RouteModifications,
@@ -135,7 +154,7 @@ impl<'a> TypedExport<'a> {
             return AttrSet::apply_export_modifications(attrs, mods);
         };
         if self.remaining == 0 {
-            // Single-key staging (including group deltas) needs no memo.
+            // Single-key staging needs no memo.
             let nh = AttrSet::apply_export_modifications(attrs, mods);
             partition.intern(attrs);
             return nh;
@@ -153,7 +172,7 @@ impl<'a> TypedExport<'a> {
         nh
     }
 
-    pub(super) fn retire(mut self, checkpoint: &mut impl FnMut()) {
+    pub(in crate::manager) fn retire(mut self, checkpoint: &mut impl FnMut()) {
         if !self.memo.entries.is_empty() {
             self.memo.retire_with(checkpoint);
         }

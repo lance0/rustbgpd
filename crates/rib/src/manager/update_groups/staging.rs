@@ -1121,21 +1121,23 @@ impl RibManager {
                 export_pol: chain.as_ref(),
                 force: false,
             };
-            // Reused single-key set: the staging body iterates a key set,
-            // but the delta needs per-key `old` capture and eval labels.
-            let mut key_set: HashSet<VpnRouteKey> = HashSet::with_capacity(1);
+            let mut partition = chain
+                .as_ref()
+                .map(|_| std::mem::take(&mut self.export_intern));
+            let mut partition_ref = partition.as_mut();
+            let mut export = None;
+            let mut start_export =
+                || crate::manager::distribution::TypedExport::new(partition_ref.take(), keys.len());
             for key in keys {
                 self.replacement_checkpoint(false);
-                key_set.clear();
-                key_set.insert(*key);
                 let mut target = crate::manager::distribution::ExportTarget::Group {
                     evals: &mut out.evals,
                     local_role: group.local_role,
                     otc_blocked: &mut ignored_otc_blocked,
                 };
-                Self::stage_vpn_routes(
+                Self::stage_vpn_routes_with_export(
                     &context,
-                    &key_set,
+                    std::iter::once(key),
                     &mut target,
                     // RT gate deferred to member emit: Φ is per-member
                     // state, applied by the RT-pass matrix (the delta
@@ -1143,7 +1145,9 @@ impl RibManager {
                     None,
                     &mut announce,
                     &mut withdraw,
-                    Some(&mut self.export_intern),
+                    &mut export,
+                    &mut start_export,
+                    &mut || {},
                 );
                 // Single-best stages at most one eval per key: a Permit
                 // labels the staged entry; a Deny lands in the persistent
@@ -1253,6 +1257,13 @@ impl RibManager {
                         policy_label: None,
                     });
                 }
+            }
+            if let Some(export) = export {
+                export.retire(&mut || self.replacement_checkpoint(false));
+            }
+            drop(start_export);
+            if let Some(partition) = partition {
+                self.export_intern = partition;
             }
             retire_vec(&mut ignored_otc_blocked, &mut || {
                 self.replacement_checkpoint(false);

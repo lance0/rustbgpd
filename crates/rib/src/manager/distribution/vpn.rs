@@ -77,7 +77,6 @@ impl RibManager {
     }
 
     #[expect(
-        clippy::too_many_lines,
         clippy::too_many_arguments,
         reason = "VPN staging mirrors unicast multipath/single-best distribution context for RR/export parity"
     )]
@@ -93,6 +92,40 @@ impl RibManager {
     ) {
         let mut export = None;
         let mut start_export = || TypedExport::new(partition.take(), keys.len());
+        Self::stage_vpn_routes_with_export(
+            context,
+            keys.iter(),
+            target,
+            rtc_filter,
+            vpn_announce,
+            vpn_withdraw,
+            &mut export,
+            &mut start_export,
+            checkpoint,
+        );
+        if let Some(export) = export {
+            export.retire(checkpoint);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        clippy::too_many_arguments,
+        reason = "VPN staging mirrors unicast multipath/single-best distribution context for RR/export parity"
+    )]
+    pub(in crate::manager) fn stage_vpn_routes_with_export<'a, 'e, I>(
+        context: &crate::manager::VpnLabeledStagingContext<'_>,
+        keys: I,
+        target: &mut super::ExportTarget<'_>,
+        rtc_filter: Option<&crate::manager::RtcMembership>,
+        vpn_announce: &mut Vec<VpnRibRoute>,
+        vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        export: &mut Option<TypedExport<'e>>,
+        start_export: &mut impl FnMut() -> TypedExport<'e>,
+        checkpoint: &mut impl FnMut(),
+    ) where
+        I: IntoIterator<Item = &'a VpnRouteKey>,
+    {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
@@ -266,13 +299,11 @@ impl RibManager {
                         continue;
                     }
 
-                    let aspath_str = if needs_as_path_string {
-                        candidate
-                            .as_path()
-                            .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
-                    } else {
-                        String::new()
-                    };
+                    let aspath_str = needs_as_path_string.then(|| {
+                        export
+                            .get_or_insert_with(&mut *start_export)
+                            .aspath_str(&candidate.attributes, candidate.as_path())
+                    });
                     let aspath_len = candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len);
                     let origin_asn = candidate
                         .as_path()
@@ -284,7 +315,7 @@ impl RibManager {
                         extended_communities: candidate.extended_communities(),
                         communities: candidate.communities(),
                         large_communities: candidate.large_communities(),
-                        as_path_str: &aspath_str,
+                        as_path_str: aspath_str.as_deref().unwrap_or(""),
                         as_path: candidate.as_path(),
                         as_path_len: aspath_len,
                         origin_asn,
@@ -311,7 +342,7 @@ impl RibManager {
                     modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
-                        let nh = export.get_or_insert_with(&mut start_export).apply(
+                        let nh = export.get_or_insert_with(&mut *start_export).apply(
                             &mut modified.attributes,
                             &result.modifications,
                             &mut || checkpoint.borrow_mut()(),
@@ -622,12 +653,11 @@ impl RibManager {
                 continue;
             }
 
-            let aspath_str = if needs_as_path_string {
-                best.as_path()
-                    .map_or_else(String::new, rustbgpd_wire::AsPath::to_aspath_string)
-            } else {
-                String::new()
-            };
+            let aspath_str = needs_as_path_string.then(|| {
+                export
+                    .get_or_insert_with(&mut *start_export)
+                    .aspath_str(&best.attributes, best.as_path())
+            });
             let aspath_len = best.as_path().map_or(0, rustbgpd_wire::AsPath::len);
             let origin_asn = best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn);
             // Group staging passes no peer-context fields: a chain that
@@ -640,7 +670,7 @@ impl RibManager {
                 extended_communities: best.extended_communities(),
                 communities: best.communities(),
                 large_communities: best.large_communities(),
-                as_path_str: &aspath_str,
+                as_path_str: aspath_str.as_deref().unwrap_or(""),
                 as_path: best.as_path(),
                 as_path_len: aspath_len,
                 origin_asn,
@@ -707,7 +737,7 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
-                let nh = export.get_or_insert_with(&mut start_export).apply(
+                let nh = export.get_or_insert_with(&mut *start_export).apply(
                     &mut modified.attributes,
                     &result.modifications,
                     &mut || checkpoint.borrow_mut()(),
@@ -785,9 +815,6 @@ impl RibManager {
                     });
                 }
             }
-        }
-        if let Some(export) = export {
-            export.retire(checkpoint.into_inner());
         }
     }
 
