@@ -426,7 +426,8 @@ fn shape_with_rows<'a>(
         for (route, position) in rows {
             let key = crate::update::ExactExportKey::Unicast(route.prefix, route.path_id);
             if source_exclusion != Some(route.peer) && !proof.contains(&key) {
-                shape[usize::from(AdmittedKeyView::outside(fresh_position(route, *position)))] += 1;
+                let outside = proof.outside(route.prefix, fresh_position(route, *position));
+                shape[usize::from(outside)] += 1;
             }
         }
     });

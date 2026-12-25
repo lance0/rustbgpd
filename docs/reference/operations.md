@@ -2615,8 +2615,8 @@ Each fallback carries one cause, the `cause` label of
 
 | Cause | Meaning |
 |-------|---------|
-| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap |
-| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap |
+| `peer_limit` | One peer's proof would exceed the fixed 64 MiB per-peer recovery cap. Of the two key lists that clients share after a restart, one per unicast family, the cap counts only the larger |
+| `daemon_limit` | All retained proofs would exceed the fixed 512 MiB per-daemon recovery cap, which counts each shared list once |
 | `allocation_failure` | A proof allocation or checked capacity calculation failed |
 | `missing_proof` | No complete pre-commit proof or valid admitted batch existed for the missed delivery. This is the ordinary outcome of some missed sends, not resource pressure |
 

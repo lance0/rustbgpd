@@ -1705,9 +1705,14 @@ keys into it. The merge uses only the slots already reserved for those
 keys.
 Clients whose record is empty when a family's release starts share one list
 of its keys, and each client's record is one bit per key. The list has room
-for the prefixes known at that time. A client that was sent routes before
-the release records the keys itself. So do an Add-Path client, and any
-client for a key outside the list.
+for the prefixes known at that time. When the other unicast family is
+released later, its keys get a second list, and each client's record grows by
+one bit per key of that list. A client that was sent routes before the first
+release records the keys itself. So do an Add-Path client, and any client for
+a key outside the lists, such as a route injected while its family was held.
+The limit for one client (64 MiB) counts the larger of its two lists, not
+both, besides what the client records itself. The limit for the daemon
+(512 MiB) counts each list once, however many clients share it.
 
 A client that connects while the release is running gets the rest of the
 release with the other clients. It still owes what went out before it
