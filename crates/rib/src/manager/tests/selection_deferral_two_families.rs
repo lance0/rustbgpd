@@ -408,22 +408,76 @@ enum Stop {
     Lag,
 }
 
+/// What else happens to the clients while IPv6 is held again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Then {
+    Resync,
+    /// They get a table of their own before this resync (0 is the first).
+    Slow(usize),
+    /// No IPv6 route is left, so a reload and the loss of the IPv4 source go
+    /// in pages beside the hold.
+    ReloadAndLoss,
+}
+
+fn reload_and_lose_ipv4(manager: &mut RibManager, clients: &[PeerId]) {
+    assert!(manager.live_family_beside_empty_hold(V6).is_some());
+    manager.first_group_build_min_routes = 1;
+    let export_policy = Some(super::update_groups::community_chain(0x0001_0001));
+    let replacements = clients
+        .iter()
+        .map(|peer| crate::update::PeerExportPolicyReplacement {
+            peer: *peer,
+            export_policy: export_policy.clone(),
+            original_registration: None,
+        })
+        .collect();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements,
+        reply,
+    });
+    assert!(manager.accepted_reload_build());
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    // A client with a resync to run is not moved in pages.
+    let mut left = response.try_recv().unwrap().unwrap();
+    left.sort_unstable();
+    assert_eq!(left, clients);
+    for peer in left {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer,
+            expected_registration: None,
+            export_policy: export_policy.clone(),
+            reply,
+        });
+        response.try_recv().unwrap().unwrap();
+    }
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 1,
+    });
+    assert!(manager.source_departure.is_some());
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+    }
+}
+
 /// Both families of each client go out in pages. One row of IPv4 and
 /// `leaving_v6` rows of IPv6 leave again, then the pages stop. Before the
 /// resync runs, another IPv6 neighbor reconnects, which holds IPv6 again. The
 /// record alone names the rows that left and has no room for the resync, so
 /// it must not go before they are withdrawn. An IPv6 row also changes, whose
-/// key the release had sent. With `slow_at`, the clients get a table of their
-/// own before that resync of the second hold (0 is the first).
+/// key the release had sent.
 #[expect(
     clippy::too_many_lines,
     reason = "one restart in order: two holds, two releases and what each client was sent"
 )]
-fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at: Option<usize>) {
+fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, then: Then) {
     const ROWS: u32 = 5_000;
     const RECONNECTS: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 4);
-    let context =
-        format!("{stop:?}, {leaving_v6} IPv6 rows leave, {clients} clients, slow at {slow_at:?}");
+    let context = format!("{stop:?}, {leaving_v6} IPv6 rows leave, {clients} clients, {then:?}");
     let (_tx, rx) = mpsc::channel(64);
     let mut manager = manager_waiting_for(rx, &[(SOURCE, V4), (V6_WAITER, V6), (RECONNECTS, V6)]);
     manager.initial_member_replays.min_routes = Some(1);
@@ -447,7 +501,12 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
             (peer_v4(address), client, BTreeSet::new())
         })
         .collect();
-    let v6 = v6_rows(1_300);
+    let beside = then == Then::ReloadAndLoss;
+    let v6 = v6_rows(if beside {
+        leaving_v6.try_into().unwrap()
+    } else {
+        1_300
+    });
     let mut changed = v6[v6.len() - 1].clone();
     changed.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Incomplete)]);
     let mut has_change = BTreeSet::new();
@@ -460,7 +519,8 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
                 }
                 rows.extend(update.announce.iter().map(|route| route.prefix));
                 if update.announce.iter().any(|route| {
-                    route.prefix == changed.prefix && route.attributes == changed.attributes
+                    let origin = PathAttribute::Origin(Origin::Incomplete);
+                    route.prefix == changed.prefix && route.attributes.contains(&origin)
                 }) {
                     has_change.insert(*peer);
                 }
@@ -551,15 +611,20 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
         manager.handle_update(update);
     }
     assert!(manager.selection_deferred(V6));
-    manager.handle_update(update(V6_WAITER, vec![changed.clone()]));
-    drain_route_chunks(&mut manager);
+    if beside {
+        let peers: Vec<_> = clients.iter().map(|(peer, ..)| *peer).collect();
+        reload_and_lose_ipv4(&mut manager, &peers);
+    } else {
+        manager.handle_update(update(V6_WAITER, vec![changed.clone()]));
+        drain_route_chunks(&mut manager);
+    }
     let keys_read = || {
         let work = crate::manager::slice_timing::group_work();
         work.get("owed_record_keys").copied().unwrap_or(0)
     };
     let before = keys_read();
     for resync in 0..4 * clients.len() {
-        for (peer, ..) in clients.iter().filter(|_| slow_at == Some(resync)) {
+        for (peer, ..) in clients.iter().filter(|_| then == Then::Slow(resync)) {
             manager.handle_update(RibUpdate::PeerSlowState {
                 peer: *peer,
                 session_id: 1,
@@ -577,7 +642,7 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
     let keys_read = keys_read() - before;
     // The record goes, unless it names more than a page of owed rows. A client
     // that turned slow has noted them all.
-    for (peer, ..) in clients.iter().filter(|_| slow_at.is_none()) {
+    for (peer, ..) in clients.iter().filter(|_| then == Then::Resync) {
         assert_eq!(
             manager.pending_group_admitted.contains_key(peer),
             leaving_v6 > crate::loc_rib::REGISTRATION_PAGE_SIZE,
@@ -586,6 +651,10 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
     }
     let held: Vec<_> = clients.iter().map(|(.., rows)| rows.clone()).collect();
 
+    if beside {
+        manager.handle_update(update(V6_WAITER, vec![changed.clone()]));
+        drain_route_chunks(&mut manager);
+    }
     manager.handle_update(v6_refresh().pop().unwrap());
     let (peer, (afi, safi)) = (peer_v4(RECONNECTS), V6);
     manager.handle_update(RibUpdate::EndOfRib {
@@ -611,10 +680,11 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
         refused.iter().sum::<f64>() > 0.0,
         "{context}: the record had room"
     );
-    let expected: BTreeSet<_> = (0..last)
+    let expected: BTreeSet<_> = (0..if beside { 0 } else { last })
         .map(|n| make_indexed_route(n, SOURCE).prefix)
         .filter(|prefix| *prefix != v4_left)
         .chain(v6[leaving_v6..].iter().map(|route| route.prefix))
+        .chain([changed.prefix])
         .collect();
     for (peer, _, rows) in &clients {
         let stale: Vec<_> = rows.difference(&expected).collect();
@@ -632,7 +702,7 @@ fn stopped_tables_held_again(stop: Stop, leaving_v6: usize, clients: u8, slow_at
         assert!(!rows.contains(&v4_left), "{context}: withdrawn late");
         assert_eq!(in_v6(rows), v6.len(), "{context}: held rows stay");
     }
-    if leaving_v6 == 1 && slow_at.is_none() {
+    if leaving_v6 == 1 && then == Then::Resync {
         // A record that goes is read once, whatever else the hold brings.
         let rows: usize = held.iter().map(BTreeSet::len).sum();
         assert_eq!(keys_read, rows, "{context}");
@@ -647,11 +717,11 @@ fn a_stopped_table_held_again_still_withdraws_its_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 1, 1, None);
+        stopped_tables_held_again(stop, 1, 1, Then::Resync);
     }
     // More than a page of owed withdrawals keeps the record instead.
-    stopped_tables_held_again(Stop::Lag, 1_024, 1, None);
-    stopped_tables_held_again(Stop::Lag, 1_025, 1, None);
+    stopped_tables_held_again(Stop::Lag, 1_024, 1, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, 1_025, 1, Then::Resync);
 }
 
 #[test]
@@ -662,18 +732,33 @@ fn a_client_that_turns_slow_still_withdraws_its_paged_routes() {
         Stop::Allocation,
         Stop::Lag,
     ] {
-        stopped_tables_held_again(stop, 1, 1, Some(0));
+        stopped_tables_held_again(stop, 1, 1, Then::Slow(0));
     }
     // Before the first resync, and after one that kept the record.
     for slow_at in [0, 2] {
-        stopped_tables_held_again(Stop::Lag, 1_100, 1, Some(slow_at));
+        stopped_tables_held_again(Stop::Lag, 1_100, 1, Then::Slow(slow_at));
     }
 }
 
 #[test]
 fn a_full_record_is_read_once_per_client() {
-    stopped_tables_held_again(Stop::Lag, 1, 8, None);
-    stopped_tables_held_again(Stop::Lag, 1, 32, None);
+    stopped_tables_held_again(Stop::Lag, 1, 8, Then::Resync);
+    stopped_tables_held_again(Stop::Lag, 1, 32, Then::Resync);
+}
+
+#[test]
+fn a_reload_and_a_loss_beside_an_empty_hold_still_withdraw_paged_routes() {
+    for stop in [
+        Stop::PeerLimit,
+        Stop::DaemonLimit,
+        Stop::Allocation,
+        Stop::Lag,
+    ] {
+        stopped_tables_held_again(stop, 5, 2, Then::ReloadAndLoss);
+    }
+    for leaving_v6 in [1_024, 1_025] {
+        stopped_tables_held_again(Stop::Lag, leaving_v6, 1, Then::ReloadAndLoss);
+    }
 }
 
 mod live_work;
