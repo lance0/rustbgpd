@@ -937,9 +937,8 @@ or installs remote prefixes.
    the routes of its new VTEP wait (`routes wait for a missing or failed L3
    nexthop`). This ends when the route is gone, or when the row is removed or
    changed. After a restart it can last as long as the takeover time, 500 s by
-   default, but a MAC that then goes to an all-active pair does not wait. A route
-   that is announced with a new MAC goes to the wrong VTEP until you remove the
-   row.
+   default. A route that is announced with a new MAC goes to the wrong VTEP until
+   you remove the row.
    Common causes of a refused write are IPv6 turned off on the L3VXLAN
    device (or an MTU below 1280) and a remote VTEP address that is also a
    local address in the VRF. Correct the cause; the daemon tries each refused
