@@ -605,6 +605,8 @@ async fn crash_behind_a_held_restart_end(crash_established: bool, disable: bool)
     })
     .await
     .expect("the replacement registers once the held end is delivered");
+    let retained = mgr.peers[&key(SOURCE)].handle().retained_connection_state();
+    assert_eq!(retained.take(), None, "nothing is left for a successor");
     let all = 1 + usize::from(BURST);
     assert_eq!(
         (
