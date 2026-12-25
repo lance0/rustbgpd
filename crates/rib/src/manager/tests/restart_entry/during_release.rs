@@ -54,7 +54,7 @@ fn half_released(
 /// clients' policies are, in one turn and in pages.
 #[test]
 fn a_restart_in_a_release_selects_and_stages_nothing() {
-    for page in [2, PAGE] {
+    for page in [PAGE, 2] {
         let mut measured = Vec::new();
         for count in [8, 32] {
             for clients in [8, 32] {
