@@ -2062,30 +2062,28 @@ impl RibManager {
                 units += group.rs_fallback_searched(&prefix, slot.as_ref());
             }
             let current = sent && replay.row_current(&prefix);
-            if slot.as_ref().is_some_and(|entry| entry.held_back(waiting)) {
-                if sent && !current {
-                    // The family waits again, and this row may have changed
-                    // since it was sent. The record names keys only, so the
-                    // release would take the old row for the current one. A
-                    // resync sends the row then.
-                    self.recover_initial_member_replay(peer, PacedFallbackCause::CommitRefused);
-                    return;
-                }
-                replay.held_back = true;
-                continue;
-            }
-            if let Some(entry) = slot {
-                // Still visit gaps and withdraw rows that lost their slot.
-                if current {
+            match slot {
+                Some(entry) if entry.held_back(waiting) => {
+                    if sent && !current {
+                        // The family waits again, and this row may have changed
+                        // since it was sent. The record names keys only, so the
+                        // release would take the old row for the current one. A
+                        // resync sends the row then.
+                        self.recover_initial_member_replay(peer, PacedFallbackCause::CommitRefused);
+                        return;
+                    }
+                    replay.held_back = true;
                     continue;
                 }
-                routes.push(group.rewritten_entry_route(entry, rs_control));
-                positions.push(position);
-                actions.push(entry.nh.cloned());
-            } else if sent {
-                withdraw.push((prefix, 0));
-            } else {
-                continue;
+                Some(_) if current => continue,
+                Some(entry) => {
+                    routes.push(group.rewritten_entry_route(entry, rs_control));
+                    positions.push(position);
+                    actions.push(entry.nh.cloned());
+                }
+                // Still visit gaps and withdraw rows that lost their slot.
+                None if sent => withdraw.push((prefix, 0)),
+                None => continue,
             }
             if sent {
                 prior.insert(ExactExportKey::Unicast(prefix, 0));

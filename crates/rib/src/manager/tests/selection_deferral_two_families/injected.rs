@@ -1462,7 +1462,7 @@ async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
             }
             let mut limits = [ROWS, 1];
             let client = peer_v4(CLIENT);
-            let mut set = |manager: &mut RibManager, txn, [v4, v6]: [u32; 2]| {
+            let set = |manager: &mut RibManager, txn, [v4, v6]: [u32; 2]| {
                 let config = limit_config(&[(client, Some(v4), Some(v6))], &[]);
                 prepare(manager, txn, config).unwrap();
                 apply(manager, txn, true).unwrap();
