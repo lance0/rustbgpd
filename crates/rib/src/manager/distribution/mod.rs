@@ -694,30 +694,73 @@ fn retain_aligned_unicast(
     keep: &[bool],
     checkpoint: &mut impl FnMut(),
 ) {
-    let mut kept_routes = Vec::new();
-    let mut kept_next_hops = Vec::new();
-    let mut kept_sources = Vec::new();
-    for (index, ((route, next_hop), &keep)) in announce
-        .iter()
-        .zip(next_hop_override.iter())
-        .zip(keep)
-        .enumerate()
-    {
+    retain_arc_vec(announce, keep, checkpoint);
+    retain_arc_vec(next_hop_override, keep, checkpoint);
+    let mut keep = keep.iter();
+    received_source_path_ids.retain(|_| keep.next() == Some(&true));
+}
+
+/// Drop the rows that `keep` does not name. Only a vector that another owner
+/// still reads is copied: a whole table never exists twice for one peer.
+fn retain_arc_vec<T: Clone>(
+    values: &mut Arc<Vec<T>>,
+    keep: &[bool],
+    checkpoint: &mut impl FnMut(),
+) {
+    if let Some(values) = Arc::get_mut(values) {
+        let mut keep = keep.iter();
+        values.retain(|_| {
+            checkpoint();
+            keep.next() == Some(&true)
+        });
+        values.shrink_to_fit();
+        return;
+    }
+    let mut kept = Vec::with_capacity(keep.iter().filter(|keep| **keep).count());
+    for (value, _) in values.iter().zip(keep).filter(|(_, keep)| {
         checkpoint();
-        if keep {
-            kept_routes.push(route.clone());
-            kept_next_hops.push(next_hop.clone());
-            if let Some(&source) = received_source_path_ids.get(index) {
-                kept_sources.push(source);
-            }
+        **keep
+    }) {
+        kept.push(value.clone());
+    }
+    retire_arc_vec(std::mem::replace(values, kept.into()), checkpoint);
+}
+
+#[cfg(test)]
+mod retain_tests {
+    use super::*;
+
+    /// 1,000 rows with the same attributes, so that these count the copies.
+    fn payload() -> (AlignedUnicastPayload, usize) {
+        let prefix = Prefix::V4(rustbgpd_wire::Ipv4Prefix::new([192, 0, 2, 0].into(), 24));
+        let route = crate::test_support::make_route_with_path_id(prefix, 0);
+        let rows = 1_000;
+        let payload = AlignedUnicastPayload {
+            announce: Arc::new(vec![route; rows]),
+            next_hop_override: Arc::new(vec![None; rows]),
+            received_source_path_ids: (0..1_000).collect(),
+        };
+        (payload, rows)
+    }
+
+    #[test]
+    fn dropping_rows_copies_only_a_shared_payload() {
+        for shared in [false, true] {
+            let (mut payload, rows) = payload();
+            let attributes = Arc::clone(&payload.announce[0].attributes);
+            let other = shared.then(|| Arc::clone(&payload.announce));
+            let keep: Vec<_> = (0..rows).map(|at| at != 7).collect();
+            let mut most = 0;
+            payload.retain_keep(&keep, &mut || {
+                most = most.max(Arc::strong_count(&attributes) - 1);
+            });
+            assert_eq!(most > rows, shared, "{most} rows at once");
+            assert_eq!(payload.announce.len(), rows - 1);
+            assert_eq!(payload.next_hop_override.len(), rows - 1);
+            assert_eq!(payload.received_source_path_ids[6..8], [6, 8]);
+            assert!(other.is_none_or(|other| other.len() == rows));
         }
     }
-    retire_arc_vec(std::mem::replace(announce, kept_routes.into()), checkpoint);
-    retire_arc_vec(
-        std::mem::replace(next_hop_override, kept_next_hops.into()),
-        checkpoint,
-    );
-    *received_source_path_ids = kept_sources;
 }
 
 /// Consume this owner without racing a concurrent final owner. Only the
@@ -8344,12 +8387,6 @@ impl RibManager {
             }
             self.refresh_group_recovery_gauges();
         }
-        let grouped_unicast_lens = initial_admitted_counts
-            .map(|counts| [counts[0], counts[1]])
-            .or(grouped_unicast_lens);
-        let grouped_vpn_lens = initial_admitted_counts
-            .map(|counts| [counts[2], counts[3]])
-            .or(grouped_vpn_lens);
 
         // Derive metric work from the final post-OTC, post-exact-export
         // vectors: a rejected announce can disappear or synthesize a
@@ -8428,10 +8465,7 @@ impl RibManager {
                 self.adj_rib_out_commit_stats.last_family_gauge_write_mask =
                     family_gauge_write_mask;
             }
-            // One binding lookup per route-bearing commit, which neither
-            // formats the label nor resolves a gauge through its vec.
             // EoR/refresh-only envelopes never enter this block.
-            let peer_series = self.peer_series(peer);
             let loc_rib_len = self.loc_rib.len();
             let hold_active = self.helper_stale_may_hold(peer);
             #[cfg(test)]
@@ -8701,6 +8735,37 @@ impl RibManager {
                     "family_commit",
                 );
             }
+        }
+        // The table is up to date, so the gauges and the receipt below agree.
+        if private_admission_complete
+            && self.pending_group_admitted.get(&peer).is_none()
+            && let Some(rib) = self.adj_ribs_out.get(&peer)
+        {
+            initial_admitted_counts = Some(rib.admitted_counts());
+        } else if let Some(complete) = without_record
+            && self.grouped_member_of(peer).is_none()
+            && let Some(counts) = &mut initial_admitted_counts
+            && let Some(rib) = self.adj_ribs_out.get(&peer)
+        {
+            // Of a family sent whole, the private table is the wire.
+            let own = rib.admitted_counts();
+            for at in (0..2).filter(|&at| complete[at]) {
+                for at in [at, 4 + at, 6 + at] {
+                    counts[at] = own[at];
+                }
+            }
+        }
+
+        let grouped_unicast_lens = initial_admitted_counts
+            .map(|counts| [counts[0], counts[1]])
+            .or(grouped_unicast_lens);
+        let grouped_vpn_lens = initial_admitted_counts
+            .map(|counts| [counts[2], counts[3]])
+            .or(grouped_vpn_lens);
+        if has_committed_route_payload {
+            // One binding lookup per route-bearing commit, which neither
+            // formats the label nor resolves a gauge through its vec.
+            let peer_series = self.peer_series(peer);
             let rib_out = self
                 .adj_ribs_out
                 .get(&peer)
@@ -8766,25 +8831,6 @@ impl RibManager {
         #[cfg(feature = "bench-internals")]
         if let Some(started) = bench_commit_started {
             super::bench_support::bench_record_per_client_best_commit(started.elapsed());
-        }
-
-        if private_admission_complete
-            && self.pending_group_admitted.get(&peer).is_none()
-            && let Some(rib) = self.adj_ribs_out.get(&peer)
-        {
-            initial_admitted_counts = Some(rib.admitted_counts());
-        } else if let Some(complete) = without_record
-            && self.grouped_member_of(peer).is_none()
-            && let Some(counts) = &mut initial_admitted_counts
-            && let Some(rib) = self.adj_ribs_out.get(&peer)
-        {
-            // Of a family sent whole, the private table is the wire.
-            let own = rib.admitted_counts();
-            for at in (0..2).filter(|&at| complete[at]) {
-                for at in [at, 4 + at, 6 + at] {
-                    counts[at] = own[at];
-                }
-            }
         }
 
         let update_baseline = |base: &mut super::update_groups::RegroupBaseline, live| {

@@ -1366,6 +1366,16 @@ fn a_slow_client_without_a_record_follows_the_released_family() {
                 }
                 lab.settle();
                 lab.check(&steps);
+                if lab.clients[0].rejoined.is_none() {
+                    let has = u32::try_from(lab.clients[0].rows.len()).unwrap();
+                    let peer = CLIENTS[0].to_string();
+                    let shown = ["ipv4_unicast", "ipv6_unicast"].map(|family| {
+                        let labels = [("peer", peer.as_str()), ("family", family)];
+                        gauge_metric_value(&lab.m.metrics, "bgp_rib_adj_out_prefixes", &labels)
+                    });
+                    let shown = shown.iter().sum::<f64>() - f64::from(has);
+                    assert!(shown.abs() < 0.5, "{steps:?}: metric {shown} off {has}");
+                }
                 let before = (refusals(&lab.m.metrics), lab.clients[0].received);
                 lab.settle();
                 let after = (refusals(&lab.m.metrics), lab.clients[0].received);
