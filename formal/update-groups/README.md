@@ -115,7 +115,8 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Inject`, `Passes`; `pass` in `Page` | `unicast_deferral_exempt`; `AdvEntry::held_back` |
 | `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
-| `fresh` | `Replay::released`, which names the whole family: `note_replay_release`, `Replay::coalesce_rewind`, `record_initial_replay_changes`, `send_initial_member_page` |
+| `fresh` | `Replay::current`, which names a whole family, without the keys in `ReplayChanges::coalesced`: `note_replay_release`, `Replay::coalesce_rewind`, `Replay::note_changed_rows`, `record_initial_replay_changes`, `send_initial_member_page` |
+| `direct` | `replay_takes_change`; `settle_direct_rows` for its part in `fresh` |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |
 | `InUse` | `shared_policy_transition_member_ready` |
 | `Marker`, `Retire` | `finish_unicast_release_peer`, `complete_initial_selection_replay`, `retain_initial_group_admitted` |

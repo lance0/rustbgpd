@@ -1433,16 +1433,15 @@ async fn constant_changes_end_a_first_table_beside_early_routes() {
     }
 }
 
-/// A client whose pages passed over early IPv6 routes gets limits, also when the
-/// pages stopped because its record had no room for what it was sent. While its
+/// A client whose pages passed over early IPv6 routes gets limits. While its
 /// writer is full, IPv4 routes go and others come, and both limits are raised.
 /// The client is never above a limit, and the release fills the IPv6 one.
 #[tokio::test(start_paused = true)]
 async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
     const NEW: u32 = 50;
-    for (pages, record) in [(0, true), (3, true), (40, true), (1, false), (3, false)] {
+    for pages in [0, 3, 40] {
         for raise in [10, NEW - 20] {
-            let context = format!("{pages} pages, record {record}, raised by {raise}");
+            let context = format!("{pages} pages, raised by {raise}");
             let (tx, rx) = mpsc::channel(64);
             let mut before = neighbor_first(2_500);
             let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
@@ -1463,14 +1462,6 @@ async fn raised_limits_beside_early_routes_wait_for_owed_withdrawals() {
             }
             let mut limits = [ROWS, 1];
             let client = peer_v4(CLIENT);
-            if !record {
-                manager.pending_group_admitted.set_test_peer_limit(1);
-                while manager.is_initial_member_replay(client) {
-                    assert!(manager.service_initial_member_replay(), "{context}");
-                    seen.read(&mut rx);
-                }
-                assert!(manager.dirty_peers.contains(&client), "{context}");
-            }
             let mut set = |manager: &mut RibManager, txn, [v4, v6]: [u32; 2]| {
                 let config = limit_config(&[(client, Some(v4), Some(v6))], &[]);
                 prepare(manager, txn, config).unwrap();

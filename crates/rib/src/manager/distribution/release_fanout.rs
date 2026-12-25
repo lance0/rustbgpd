@@ -756,11 +756,9 @@ impl RibManager {
             .copied()
             .zip(self.peer_asn.get(&peer).copied());
         let mut rows: UnicastDistributionResult = UnicastDistributionResult::default();
-        let mut revisited = false;
         for prefix in prefixes {
             for staged in group.table.iter_prefix(prefix) {
                 if proof.contains(&ExactExportKey::Unicast(*prefix, staged.path_id)) {
-                    revisited = true;
                     continue;
                 }
                 let Some(entry) = group.adv_entry_for(peer, prefix, staged.path_id, rs) else {
@@ -778,9 +776,6 @@ impl RibManager {
             }
         }
         let unicast_otc_prechecked = !group.per_client_best;
-        if revisited {
-            self.note_replay_release(peer, None);
-        }
         if !rows.announce.is_empty() {
             let v6 = usize::from(afi == Afi::Ipv6);
             let previous = self
@@ -811,7 +806,7 @@ impl RibManager {
             {
                 record.release_missing_admitted[v6] = true;
                 if previous == Some(0) {
-                    self.note_replay_release(peer, Some(afi));
+                    self.note_replay_release(peer, afi);
                 }
             }
         }

@@ -9022,6 +9022,10 @@ impl RibManager {
             credit: None,
             latch: None,
         };
+        // Every gate has passed, and the slot is reserved.
+        if group_stage.is_some() {
+            self.settle_direct_rows(peer, &update);
+        }
         #[cfg(feature = "bench-internals")]
         let published = self
             .departure_probe
@@ -15137,7 +15141,8 @@ impl RibManager {
                     let stopped = self.resync_stopped(peer)
                         && !self.dirty_peers.contains(&peer)
                         && !self.force_outbound_peers.contains(&peer);
-                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped {
+                    let direct = change_event && !RELEASING && self.replay_takes_change(peer);
+                    if self.is_initial_member_replay(peer) && !closing_rows && !stopped && !direct {
                         // A source departure stages ordinary group deltas, and its
                         // Loc-RIB writes are already in the member's scan. Other
                         // release passes also admit rows missed during a hold.
@@ -15156,6 +15161,16 @@ impl RibManager {
                             };
                             // A reconcile rescans the member's whole table.
                             if self.recover_initial_member_replay(peer, cause) {
+                                // A release sends the member the rows that it lacks. Name
+                                // the ones that it has and that this page changes.
+                                if RELEASING
+                                    && let Some(stage) =
+                                        member_of.and_then(|gid| group_stage.get(&gid))
+                                    && let Err(cause) =
+                                        self.record_initial_replay_changes(peer, stage)
+                                {
+                                    self.recover_initial_member_replay(peer, cause);
+                                }
                                 break 'member;
                             }
                         } else {

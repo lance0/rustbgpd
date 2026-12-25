@@ -670,10 +670,12 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   It also pages through the member's export-policy denials for routes that
   left the table meanwhile. If one unicast family leaves the startup hold
   while the other is still going out in pages, the release sends the missing
-  routes first. For a family that started empty, the rescan skips those
-  announcements while their routes remain current. A change or a failed
-  delivery can require a resend. The client can still see earlier pages
-  of the other family again. End-of-RIB follows the complete
+  routes first. The rescan then skips every row that the client already has
+  in its current form, in both families. While the client's queue has room,
+  a route change goes out at once and the rescan skips that row too.
+  Otherwise the RIB notes the changed key and the rescan sends the row again.
+  If more than about 5,000 keys are noted, or a delivery fails, the rescan
+  sends every row again. End-of-RIB follows the complete
   table, once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
@@ -1296,7 +1298,13 @@ the deferrals below applies (`handle_route_refresh_request` in
   checks do not split the answer into pages or let another UPDATE run.
   The catch-up and the answer share one operation, not charged against
   the credit. With enhanced refresh, the replay sits between BoRR and
-  EoRR. At EoRR the receiver purges what the answer did not repeat.
+  EoRR. At EoRR the receiver purges what the answer did not repeat. A
+  private receiver's answer evaluates the current export policy, so it
+  can find a route that the policy no longer permits, for example after a
+  dataset change the RIB has not yet applied. The answer withdraws that
+  route, so the receiver's Adj-RIB-Out stays what the receiver holds
+  (`refresh_before_a_dataset_evaluation_leaves_every_record_true` in
+  [`tests/refresh.rs`](../../crates/rib/src/manager/tests/refresh.rs)).
 - Queued IPv4 or IPv6 unicast requests from members of one plain group,
   next to each other in the primary queue, share one replay: up to 64
   answers from one payload (`take_refresh_cohort`). A per-client-best

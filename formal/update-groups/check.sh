@@ -64,7 +64,7 @@ injected="$hold;$(events '"hold", "inject", "sessions", "pages"')"
 prepared="$hold;$(events '"hold", "sessions", "pages", "clean"')"
 
 heap=4g start accept hold "$hold" Hold ChangeHeld Release Sweep Marker JoinInHold JoinInPagesInHold ResyncInHold \
-    PageAfterRelease MoveTogetherInHold MoveAlone GiveUp
+    PageAfterRelease ChangeBesidePages MoveTogetherInHold MoveAlone GiveUp
 heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse Resync JoinInHold Marker
 start accept hold-again "$again" JoinInPages GiveUp Hold ResyncInHold Release
 start accept hold-injected "$injected" Inject JoinInPagesWithInjected JoinInPagesWithHeldRow ChangeHeld Release Sweep ResyncInHold GiveUp

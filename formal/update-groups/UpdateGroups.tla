@@ -164,7 +164,14 @@ ToMember(S, c, t0, t1, lose) ==
         \* Nothing is withdrawn that the record does not have.
         m == IF k.proof.k = "keys" THEN [part EXCEPT !.wd = @ \cap k.proof.keys] ELSE part
         changed == {p \in Prefixes : t0[p] # t1[p]}
-    IN CASE k.replay # "off" ->
+        \* After a release the pages start over and pass over what was sent. Then
+        \* a change need not wait for them, and they pass over that row too.
+        direct == k.replay # "off" /\ k.fresh # {} /\ ~Empty(m) /\ Room(n) /\ ~Refused(k, m.ann, lose)
+                  /\ Seen("ChangeBesidePages")
+    IN CASE direct ->
+              [cl |-> [k EXCEPT !.proof = Sent(k, m), !.fresh = @ \cup (k.todo \cap Keys(m.ann))],
+               net |-> Put(c, n, m, new, TRUE)]
+         [] k.replay # "off" /\ ~direct ->
               [cl |-> [k EXCEPT !.todo = @ \cup changed,
                           !.fresh = IF Rule("change-is-sent") THEN @ \ changed ELSE @], net |-> n]
          [] k.replay = "off" /\ k.dirty ->

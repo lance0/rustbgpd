@@ -479,6 +479,19 @@ resolved.
   be the best one for the prefix. The count was one too high for each such
   prefix until that prefix changed again. The routes sent were right.
 
+- **A client could stay without a route after a route refresh between two
+  policy changes (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this needs a
+  client outside an update group whose export policy reads a dataset. A dataset
+  change denies a route, and the client asks for a route refresh in the moment
+  before rustbgpd applies the change to it. The answer leaves the route out, so
+  a client with Enhanced Route Refresh (RFC 7313) drops it, but rustbgpd still
+  counts it as sent. If a later change permits the route again before the
+  withdrawal has gone out, for example because the client reads slowly, or if
+  the reload is undone, the route is not sent. `rbgp rib advertised ADDRESS`
+  lists it all the same. This affects every address family except FlowSpec. On
+  these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
+  routes again.
+
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
   `[flowspec] validation = "rfc9117"`).** FlowSpec End-of-RIB could reach a
