@@ -198,6 +198,9 @@ remote_asn = 65001
 log_level = "debug"
 ```
 
+A peer group's level applies to each member without a level of its own,
+including the clients of a [dynamic range](configuration.md#dynamic_neighbors).
+
 Or filter via `RUST_LOG` using the per-peer tracing span:
 
 ```bash
