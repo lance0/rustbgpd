@@ -834,17 +834,28 @@ fn a_record_that_leaves_the_list_first_withdraws_what_left() {
             assert!(rig.m.grouped_member_of(late).is_none());
         }
         for _ in 0..4 {
+            // The group remembers the row that left until no resync is owed.
+            rig.clients[1].lost_record = rig.list_of(1).is_none();
             rig.m.resync_dirty_peers_bounded();
             rig.read();
         }
         assert!(!rig.clients[1].table.contains_key(&(left.prefix, 0)));
         assert_eq!(rig.list_of(1), None, "slow {slow}: the record had room");
+        // If it comes back, no late withdrawal takes it away again. Outside a
+        // group, a client without a record gets it at the last release.
+        rig.change(vec![left.clone()], vec![]);
+        for _ in 0..4 {
+            rig.m.resync_dirty_peers_bounded();
+            rig.read();
+        }
+        let sizes = [0, 1].map(|at| rig.clients[at].table.len());
+        let same = rig.clients[1].table == rig.clients[0].table;
+        assert!(slow || same, "{sizes:?} beside the wait");
         assert!(rig.m.selection_deferred(V6));
         for at in [0, 2] {
             assert_eq!(rig.list_of(at), list, "slow {slow}");
             assert!(!rig.m.dirty_peers.contains(&rig.clients[at].id()));
         }
-        rig.clients[1].lost_record = true;
         rig.m.pending_group_admitted.set_test_peer_limit(1 << 20);
         rig.check(&format!("slow {slow}"), &[V4, V6]);
         assert_eq!([rig.repeats()[0], rig.repeats()[2]], [0; 2]);
@@ -924,5 +935,90 @@ fn injected_routes_in_a_stopped_release_stay_out_of_the_list() {
         rig.refreshed();
         rig.check(&format!("{then:?}"), &[V4]);
         assert_eq!(rig.repeats(), [0; 3], "{then:?}");
+    }
+}
+
+/// One client has no record while the others share the list, because there was
+/// no room for its bits, or later for its own keys. It gets IPv4 whole and
+/// then the changes, IPv6 waits, and what is counted for it is what it was
+/// sent. For the others nothing changes.
+#[test]
+fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
+    let families = [V4, V6];
+    let bytes = |rig: &Rig| rig.m.pending_group_admitted.bytes();
+    let held = || {
+        let mut rig = Rig::held(ROWS, 3, &families);
+        rig.m.handle_update(update(V6_WAITER, v6_rows(300)));
+        drain_route_chunks(&mut rig.m);
+        rig
+    };
+    let start = |rig: &mut Rig| {
+        rig.m.handle_update(end_of_rib(SOURCE, V4));
+        rig.advance_past(0);
+        rig.read();
+    };
+    let mut roomy = held();
+    start(&mut roomy);
+    let listed = bytes(&roomy);
+    apply(&mut roomy, Event::NewPrefixes, &families);
+    let own_keys = (bytes(&roomy) - listed) / 3;
+    assert!(own_keys > 0 && roomy.list_of(2).is_some());
+    for joined in [false, true] {
+        for event in [
+            Event::Nothing,
+            Event::Withdraw,
+            Event::Replace,
+            Event::Resend,
+            Event::Refresh,
+            Event::FullWriter,
+        ] {
+            let what = format!("joined {joined}, {event:?}");
+            let mut rig = held();
+            rig.clients.iter_mut().for_each(|c| c.lost_record = true);
+            let records = &mut rig.m.pending_group_admitted;
+            records.set_test_daemon_limit(if joined { usize::MAX } else { listed - 1 });
+            start(&mut rig);
+            if joined {
+                let limit = listed + 2 * own_keys;
+                rig.m.pending_group_admitted.set_test_daemon_limit(limit);
+                apply(&mut rig, Event::NewPrefixes, &families);
+            }
+            let records = &mut rig.m.pending_group_admitted;
+            records.set_test_daemon_limit(usize::MAX);
+            rig.read();
+            let recorded = |rig: &Rig| {
+                let records = &rig.m.pending_group_admitted;
+                [0, 1, 2].map(|at| records.contains_key(&rig.clients[at].id()))
+            };
+            // Any client can be the one that finds no room. Events act on
+            // client 1.
+            let lost = recorded(&rig).iter().position(|with| !with).unwrap();
+            rig.clients.swap(1, lost);
+            rig.clients[0].lost_record = false;
+            rig.clients[2].lost_record = false;
+            assert_eq!(recorded(&rig), [true, false, true], "{what}");
+            let list = rig.list_of(0);
+            assert!(list.is_some(), "{what}");
+            apply(&mut rig, event, &families);
+            rig.settle();
+            assert_eq!(recorded(&rig), [true, false, true], "{what}");
+            let (route, reply) = (v6_blackhole(), oneshot::channel().0);
+            rig.m.handle_update(RibUpdate::InjectRoute { route, reply });
+            let gone = make_indexed_route(7, SOURCE).prefix;
+            rig.change(vec![], vec![(gone, 0)]);
+            rig.settle();
+            assert!(!rig.m.selection_deferred(V4) && rig.m.selection_deferred(V6));
+            for (at, client) in rig.clients.iter().enumerate() {
+                let sizes = (client.table.len(), rig.clients[0].table.len());
+                let same = client.table == rig.clients[0].table;
+                assert!(same, "{what}: {at} {sizes:?}");
+                let count = rig.m.neighbor_rib_snapshot(client.id()).advertised_count;
+                assert_eq!(count, client.table.len(), "{what}: {at} is counted wrong");
+            }
+            let lists = [0, 1, 2].map(|at| rig.list_of(at));
+            assert_eq!(lists, [list, None, list], "{what}");
+            rig.check(&what, &families);
+            assert_eq!([rig.repeats()[0], rig.repeats()[2]], [0; 2], "{what}");
+        }
     }
 }
