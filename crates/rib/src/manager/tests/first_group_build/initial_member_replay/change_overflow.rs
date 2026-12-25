@@ -245,13 +245,14 @@ async fn churn_above_the_log_drain_rate_still_delivers_pages() {
         expected.len()
     );
     let mut settle = 0;
-    while !eor && settle < SETTLE_OPS {
+    while manager.is_initial_member_replay(peer) && settle < SETTLE_OPS {
         operate(&mut manager, &mut state, &mut eor);
         settle += 1;
     }
+    operate(&mut manager, &mut state, &mut eor);
     assert!(
-        eor,
-        "no End-of-RIB within {SETTLE_OPS} operations after churn stopped"
+        eor && !manager.is_initial_member_replay(peer),
+        "not finished within {SETTLE_OPS} operations after churn stopped"
     );
     for key in churned {
         expected.insert(key, (peer_v4(OTHER), pref));
