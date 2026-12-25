@@ -73,6 +73,9 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   catch-up ends that: at a boundary it sends page after page. Its time
   limit can cut the turn to one page, its writer can refuse the borrowed
   slot, and the last page of its unfinished turns takes the one-turn path.
+  A replay's pass over the table gets a page after four pages of repairs in
+  a row, so it ends however many changes wait, and only the turns after it
+  count as unfinished.
   We scale four pages of repairs to two, eight pages in a turn to three and
   64 pages in unfinished turns to six. The first build ends because the replay does.
   An endless supply of new replays beside it is not modeled. This run
@@ -107,8 +110,8 @@ The recipe requires a `Completes` cycle (TLC exit 13) for over-budget
 ranks. It also requires cycles when a temporary edit removes the boost,
 shares one alternator, rotates a stalled head, skips the join or forgets
 log charges. For replays it removes the catch-up, offers it only to the
-front of the queue, stops counting unfinished turns, or stops counting
-turns that did not move the scan. Shortening the
+front of the queue, stops counting unfinished turns, or takes away
+the share of the pass. Shortening the
 normal interval must violate `FairShare` (exit 12).
 
 ## Where the rules come from

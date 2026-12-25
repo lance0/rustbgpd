@@ -440,8 +440,8 @@ fn riders_share_a_page_of_repairs_and_keep_their_own_view() {
     run(&mut manager, &mut riders, &[], |manager, riders| {
         // What a rider is counted to hold is what it was sent.
         for rider in riders {
-            if let Some(counts) = manager.initial_group_admitted_counts(receiver(rider.n)) {
-                assert_eq!(counts[0], rider.table.len(), "rider {}", rider.n);
+            if let Some([v4, ..]) = manager.initial_group_admitted_counts(receiver(rider.n)) {
+                assert_eq!(v4, rider.table.len(), "rider {}", rider.n);
             }
         }
         complete(manager, riders)

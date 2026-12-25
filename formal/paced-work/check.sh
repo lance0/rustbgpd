@@ -83,7 +83,7 @@ cycle_without unlimited-log access 's/IF drain THEN @+1 ELSE @/IF drain THEN 0 E
 cycle_without no-catch-up clients 's/^Owed(c) == .*/Owed(c) == FALSE/'
 cycle_without front-only clients 's/IF owed = {} THEN 1 ELSE.*/1/'
 cycle_without unlimited-catch-up clients 's/\[next EXCEPT !.unfinished = @+sent\]/next/;s/IF c.unfinished+sent >= Unfinished/IF FALSE/'
-cycle_without idle-catch-up clients 's/IF s.left < c.work.left THEN/IF c.work.left > 0 THEN/'
+cycle_without no-pass-share clients 's/^PassDue(c) == .*/PassDue(c) == FALSE/'
 cycle_without no-catch-up-replay replay 's/^Owed(c) == .*/Owed(c) == FALSE/'
 cycle_without no-catch-up-first first 's/^Owed(c) == .*/Owed(c) == FALSE/'
 reject FairShare 's/pcb.burst = 1 -> Burst/pcb.burst = 1 -> 1/' Progress

@@ -1,4 +1,4 @@
-reviewed: ffaccec7c2501483
+reviewed: 5a6513e9fb58ba66
 src/main.rs eor_grace_config 287cb5ce02f7f03d
 crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait 08dc877b1257db8b
 crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources 529c0f1d2c0319c1
@@ -8,7 +8,7 @@ crates/rib/src/manager/eor_sources.rs RibManager::eor_source_down f10ac38a1c2745
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_synced 26d92cc6cd51e423
 crates/rib/src/manager/eor_sources.rs RibManager::eor_source_deleted d7dcea152962e0fe
 crates/rib/src/manager/eor_sources.rs RibManager::expire_eor_sources 47208030c7f6545a
-crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies 310bf9056d62d737
+crates/rib/src/manager/eor_hold.rs RibManager::eor_hold_applies d4ed087641ab995b
 crates/rib/src/manager/eor_hold.rs RibManager::flowspec_validation_unicast_family 044cdc77f9e721cd
 crates/rib/src/manager/eor_hold.rs RibManager::eor_follows 3c95f2900c729706
 crates/rib/src/manager/eor_hold.rs RibManager::eor_followers 8a8921867a0893da

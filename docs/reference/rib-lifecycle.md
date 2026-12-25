@@ -543,13 +543,15 @@ if needed. Any other session keeps its own Adj-RIB-Out.
       more of them join together, the fewer changes per second fill each
       client's turns with repairs: 24 clients took no End-of-RIB at 60,000
       changes/s, and 100 clients none at 30,000. A client that the changes
-      hold back now gets a catch-up turn, which sends up to eight pages
-      before the next change is read (see Initial table, below). This lets
-      clients end while the changes go on, but with many of them the last
-      can still wait long: in two of five runs with 100 clients at 30,000
-      changes/s, some had no End-of-RIB after 110 s. Every catch-up turn
-      delays the other peers' updates by that much. The first build for
-      another group takes its turns between those of the clients.
+      hold back now gets a catch-up turn, which sends up to eight pages before
+      the next change is read, and End-of-RIB does not wait for changes that
+      come after the table (see Initial table, below). This lets clients end
+      while the changes go on. A client that falls 64 pages behind the others
+      leaves their scan and works out its pages alone. With 100 clients at
+      30,000 changes/s on a busy machine, runs without that took a few
+      seconds; in others, up to 77 clients had no End-of-RIB after 90 s. Every
+      catch-up turn delays the other peers' updates by that much. The first
+      build for another group takes its turns between those of the clients.
     - With per-client best, changing a path that loses in the Loc-RIB can
       still force the RIB to rank a prefix again for the client. After
       discovery, a first member with no competing claim on the build slot
@@ -629,24 +631,32 @@ hold delays it (ORF below; selection, RT-Constrain and grace holds under
   A rule arriving during replay uses normal FlowSpec delivery. This
   exception does not apply to building the group or resynchronizing a
   lagging member.
-  End-of-RIB follows the last page, at a route-batch
+  End-of-RIB follows the pass over the table and the changes that were
+  queued when the pass ended. Changes behind those belong to later updates
+  (RFC 4724, section 2), so a client whose writer is slower than the input
+  gets End-of-RIB too. A family that something else held at that moment, such
+  as a selection hold, waits for the changes queued once that hold has ended.
+  The replay itself ends when no change is left, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
   Once it has spent eight writer turns on those changes, new changes
   use the scan's key repairs. The existing queue drains first, then the
   member resumes discovery and receives the current rows for repaired keys.
-  A page that sends the last repair can also send End-of-RIB, so changes that
-  arrive between any two turns do not hold the marker back.
-  Changes that never pause could still fill every page with repairs. A member
+  A page that sends the last repair can also end the replay, so changes that
+  arrive between any two turns do not hold it open.
+  A member's scan takes a page of its pass after at most four pages of
+  repairs, but changes that never pause could still fill every page after the
+  pass. A member
   is owed a catch-up turn when its scan holds more than half of the longest
   repair log, or when only repairs were left for four of its pages. At the next
   boundary between route batches, the first member in the queue that is owed
-  one sends up to eight pages in one turn, and End-of-RIB if nothing is
+  one sends up to eight pages in one turn, and ends if nothing is
   left. The turn starts no page after 25 ms. If the member had only repairs
-  left and still did not end, or its scan did not advance, it keeps its place
+  left and still did not end, it keeps its place
   and the next input slot. After 64 pages in such turns of one scan it takes the
   one-turn resync (counted as `lag`). A turn that the client's full writer
   cuts short does not count. A turn that fills it with the last page it may
-  send does.
+  send does. A client whose writer fills earlier in every turn therefore keeps
+  its replay, one of 64, until the changes slow down.
   A per-client-best member's slot also follows its runner-up, and
   a route-server client's slot follows its own RFC 7947 view of the
   candidates: suppression and the prepend and scrub rewrite. Both can change

@@ -532,7 +532,7 @@ impl RibManager {
                     || self.conditions_unsettled(peer, family)
             }
             EorHold::OrfTable | EorHold::Writer => self.eor.stored(peer, family).contains(hold),
-            EorHold::InitialReplay => self.is_initial_member_replay(peer),
+            EorHold::InitialReplay => self.owes_first_table(peer, family),
             EorHold::EvpnFeed => {
                 family == EVPN
                     && (self.evpn_grouped_member_of(peer).is_some()
@@ -570,6 +570,16 @@ impl RibManager {
     /// applies to `family` toward `peer`.
     pub(super) fn eor_withheld(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         self.eor_held_by(peer, family, HoldSet::WITHHELD)
+    }
+
+    /// The families whose marker only the paged first table of `peer` holds.
+    pub(super) fn eor_waiting_for_first_table(&self, peer: PeerId) -> Vec<(Afi, Safi)> {
+        let replay = HoldSet::EMPTY.with(EorHold::InitialReplay);
+        self.eor
+            .families(peer)
+            .filter(|&family| self.owes_first_table(peer, family))
+            .filter(|&family| self.eor_free_for(peer, family, Offer::Release, replay))
+            .collect()
     }
 
     /// Whether no reason keeps `family`'s marker from this `offer`, not

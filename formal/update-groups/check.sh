@@ -68,7 +68,7 @@ heap=4g start accept hold-late "$late" MayEnd MoveTogether Prepare Commit Refuse
 start accept hold-again "$again" JoinInPages GiveUp Hold ResyncInHold Release
 heap=2g start accept hold-prepared "$prepared" PrepareInHold Commit Refuse ResyncInHold Release Marker
 start accept everything '' Change ChangeWhilePrepared Leave Depart Join JoinInPages Drain Resync ResyncSolo \
-    Repair Page Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
+    Repair Page Complete Finish GiveUp MoveAlone Redirect MoveTogether Prepare Commit Refuse
 start accept three-clients "$three" MoveTogether Commit Refuse
 start accept first-clients "s/Start = .*/Start = {}/;s/Budget = .*/Budget = 4/;$(events '"sessions", "pages"')" JoinInPages
 
@@ -101,7 +101,7 @@ start reject batch-withdrawals HoldsItsView '"batch-withdrawals"' "$together"
 start reject moving-tables HoldsItsView '"freeze-pair"' "$together"
 start reject comparison-of-another HoldsItsView '"own-comparison"' "$together"
 start reject own-route-back NoOwnRoute '"skip-source"' "$together"
-start reject early-marker OneEndOfRib '"marker-last"' "$sessions"
+start reject early-marker OneEndOfRib '"marker-after-pages"' "$sessions"
 start reject no-record-no-resync NothingStuck '"resync-without-record"' "$sessions"
 start reject resync-forever WorkEnds '"sent-is-settled"' "$sessions"
 

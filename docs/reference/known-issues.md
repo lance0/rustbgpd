@@ -427,10 +427,15 @@ resolved.
 - **A joining client can wait long for End-of-RIB while many routes keep
   changing.** The client has its routes. In v0.90.0, End-of-RIB was held back
   until the changes slowed down: with 100 clients that joined together, none
-  got it within 60 s at 30,000 changes per second. A client held back in this
-  way now gets extra turns, but many clients under constant change can still
-  wait. In five runs on a busy machine with those 100 clients, two runs had
-  sent it to only 66 and 45 clients after 110 s. A client that waits for
+  got it within 60 s at 30,000 changes per second. Now End-of-RIB does not wait
+  for changes that come after the table, and a client held back gets extra
+  turns. On a busy machine, tests with those 100 clients then took a few
+  seconds or, in about half of the runs, much longer: in the worst one, 23
+  clients had it after 90 s. This happens when clients fall so far behind that
+  they no longer share the work, and more often with changes in random order. A
+  client whose connection takes changes more slowly than they arrive also gets
+  End-of-RIB now, but until the changes slow down it stays one of at most 64
+  clients that get their first table in pages. A client that waits for
   End-of-RIB, for example after its own restart, waits for its timer instead.
 
 ## Resolved

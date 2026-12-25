@@ -21,7 +21,7 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 | `HoldsItsView` | A client that is owed nothing holds exactly what is exported to it, without its own routes, once it has read its queue. This also holds after a refused move. |
 | `NoOwnRoute` | A client is never sent its own route. |
 | `WithdrawsWhatWasSent` | If the RIB has a record of what a client was sent, it withdraws nothing else. |
-| `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. |
+| `OneEndOfRib` | Each session gets End-of-RIB once, and only when the client holds the whole table. During a table in pages, a route that changed again after its page may still be the older one. |
 | `TableIsCurrent` | A group's table is up to date, except while a move is prepared. |
 | `NothingBeforeRelease` | No route and no End-of-RIB of a held family is sent before its release. |
 | `NothingStuck` | While something is owed or unread, some step can go on. |
@@ -31,12 +31,12 @@ Two prefixes, two policies and two or three clients. The policies agree on one p
 
 | Run | Clients | Events | Distinct states |
 |---|---|---|---|
-| `everything` | 2 | 3 | 875,649 |
+| `everything` | 2 | 3 | 971,008 |
 | `three-clients`: moves together, the record is never refused | 3 | 3 | 603,363 |
-| `first-clients`: no client at the start, joins and leaves | 2 | 4 | 403,175 |
-| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 2,809,022 |
-| `hold-prepared`: route and session changes, pages and prepared moves only | 2 | 4 | 1,479,464 |
-| `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 1,519,845 |
+| `first-clients`: no client at the start, joins and leaves | 2 | 4 | 630,130 |
+| `hold`: one client at the start, no own routes and no prepared moves | 2 | 4 | 3,060,844 |
+| `hold-prepared`: route and session changes, pages and prepared moves only | 2 | 4 | 1,683,769 |
+| `hold-again`: both families are released; a client joins, and then either family is held again | 2 | 4 | 2,090,277 |
 | `hold-late`: End-of-RIB waits after the release; route and session changes and shared moves only | 2 | 4 | 2,270,617 |
 
 An event is a route change, a session change, a move, giving up the pages, or the start of a hold. The release is not an event: it can come at any time. The events are bounded; the work that follows them is not. The recipe fails if any action is never taken.
@@ -67,7 +67,7 @@ The recipe then removes one rule at a time through `Dropped`. TLC must report th
 | The two groups of a prepared move wait for route changes, so the prepared difference still fits | `HoldsItsView` |
 | A client reuses the comparison of another only if both write routes alike and neither owns one of them | `HoldsItsView` |
 | A shared message skips a client's own routes | `NoOwnRoute` |
-| End-of-RIB waits for the last page | `OneEndOfRib` |
+| End-of-RIB waits until the pages have visited every prefix once | `OneEndOfRib` |
 | A client without a record is resynced too | `NothingStuck` |
 | A resync settles what was owed | `WorkEnds` |
 
@@ -98,7 +98,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Leave`, `Depart` | `clear_outbound_peer_state`; `source_departure.rs` |
 | `Join` | `send_initial_table_with_readiness`, `start_initial_member_replay` |
 | `Resync`, `Settle` | `resync_dirty_peers`, `assemble_group_resync`, `clear_grouped_member_synced` |
-| `Repair`, `Page`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `complete_initial_member_replay`; `recover_initial_member_replay` |
+| `Repair`, `Page`, `Complete`, `Finish`, `GiveUp` | `reconcile_grouped_resync`; `send_initial_member_page`, `sweep_initial_member_page`, `record_initial_replay_changes`; `settle_first_table`; `complete_initial_member_replay`; `recover_initial_member_replay` |
 | `Move`, `MoveAlone` | `recompute_update_group_inner`, `regroup_baseline_is_actual`, `seed_dirty_private_join_proof`; `handle_peer_slow_state`; the per-member part of an export policy change |
 | `Redirect` | `move_blocked_policy_member` |
 | `MoveTogether` | `apply_batched_group_transition`, `batched_transition_inventory`; for a reload built in pages `finish_reload_comparison` in `update_groups/reload_comparison.rs`, with `compare`, `forget`, `advance_reload_comparison` and `reload_comparison_settled` |
@@ -111,6 +111,7 @@ TLC checks the model, not the Rust code. This table is a mapping made by hand fr
 | `Release`, `Freed` | `apply_selection_deferral_transitions`; `admit_missing_release_rows`, `recover_missing_initial_proof`; `protect_old` in `try_send_and_commit_outbound_update_with_group_prior_and_otc_scope` |
 | `waits`, `old`, `Sweep` | `enroll_held_policy_move`, `held_policy_needs_old`, `advance_held_policy_page` for a move; `mark_release_resync` for a resync |
 | `fresh` | `Replay::current`, which names a whole family, without the keys in `ReplayChanges::coalesced`: `note_replay_release`, `Replay::coalesce_rewind`, `Replay::note_changed_rows`, `record_initial_replay_changes`, `send_initial_member_page` |
+| `first` | `Replay::first_table`: the pass of the scan and the changes queued when it ended |
 | `direct` | `replay_takes_change`; `settle_direct_rows` for its part in `fresh` |
 | `late`, `MayEnd` | `release_marker_pending`; `selection_convergence_held` |
 | `InUse` | `shared_policy_transition_member_ready` |
