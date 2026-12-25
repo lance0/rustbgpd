@@ -18,7 +18,7 @@ use crate::manager::selection_deferral::retained_route_bytes;
 use crate::manager::update_groups::{GroupDelta, GroupStageOutput};
 use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
-use crate::update::{ExactExportKey, ExactExportSnapshot};
+use crate::update::{ExactExportKey, ExactExportSnapshot, OutboundRouteUpdate};
 
 // After this many writer turns on the ordered log, leave new changes to their
 // scan repairs. A repair page can complete the replay in its own turn. A log
@@ -245,6 +245,31 @@ impl ReplayChanges {
 }
 
 impl RibManager {
+    /// `update` takes changed rows to `peer` beside the pages of its replay.
+    /// The member then has their current form, so drop their names. A row that
+    /// a gate or a comparison took out of the envelope keeps its name.
+    pub(in crate::manager) fn settle_direct_rows(
+        &mut self,
+        peer: PeerId,
+        update: &OutboundRouteUpdate,
+    ) {
+        let Some(replay) = self.initial_member_replays.members.get_mut(&peer) else {
+            return;
+        };
+        let names = &mut replay.changes.coalesced;
+        if names.is_empty() {
+            return;
+        }
+        for (prefix, _) in update.unicast_withdrawals() {
+            names.remove(prefix);
+        }
+        for (index, row) in update.announce.iter().enumerate() {
+            if update.announces(index) {
+                names.remove(&row.prefix);
+            }
+        }
+    }
+
     pub(in crate::manager) fn record_initial_replay_changes(
         &mut self,
         peer: PeerId,

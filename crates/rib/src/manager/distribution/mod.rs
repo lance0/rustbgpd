@@ -8986,6 +8986,10 @@ impl RibManager {
             credit: None,
             latch: None,
         };
+        // Every gate has passed, and the slot is reserved.
+        if group_stage.is_some() {
+            self.settle_direct_rows(peer, &update);
+        }
         #[cfg(feature = "bench-internals")]
         let published = self
             .departure_probe

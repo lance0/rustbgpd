@@ -7,6 +7,7 @@ use crate::manager::helpers::prefix_family;
 use crate::manager::tests::update_groups::{
     batch_replacements, community_chain, finish_paced_replacements,
 };
+use rustbgpd_policy::NextHopAction;
 
 type Family = (Afi, Safi);
 const LIVE: usize = 96;
@@ -339,12 +340,7 @@ async fn a_changed_row_that_goes_before_the_scan_is_withdrawn() {
     let gone = with_pref(t.released.remove(5), 7);
     t.m.handle_update(update(SOURCE, vec![gone.clone()]));
     drain_route_chunks(&mut t.m);
-    let mut message = update(SOURCE, vec![]);
-    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut message else {
-        unreachable!()
-    };
-    withdrawn.push((gone.prefix, 0));
-    t.m.handle_update(message);
+    t.m.handle_update(withdrawal(SOURCE, gone.prefix));
     drain_route_chunks(&mut t.m);
     t.rows.extend(t.released);
     finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
@@ -695,6 +691,164 @@ async fn a_change_named_beside_the_last_sweep_is_sent() {
         turns += 1;
     }
     assert!(turns > 10, "{turns}");
+    TEST_PAGE_ROWS.set(page);
+}
+
+impl Filled {
+    /// `rows` change while the client's writer has only one free slot.
+    fn change_named(&mut self, source: Ipv4Addr, rows: Vec<Route>) {
+        let writer = self.m.outbound_peers[&self.client.peer].clone();
+        let taken = writer.try_reserve_many(writer.capacity() - 1).unwrap();
+        self.m.handle_update(update(source, rows));
+        drain_route_chunks(&mut self.m);
+        drop(taken);
+        assert!(self.client.rx.is_empty());
+    }
+
+    /// `message` goes to the client in this many envelopes beside its pages.
+    fn change_direct(&mut self, message: RibUpdate, envelopes: usize) {
+        self.m.handle_update(message);
+        drain_route_chunks(&mut self.m);
+        assert_eq!(self.client.rx.len(), envelopes);
+        self.client.read(V4);
+    }
+}
+
+fn withdrawal(source: Ipv4Addr, prefix: Prefix) -> RibUpdate {
+    let mut message = update(source, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut message else {
+        unreachable!()
+    };
+    withdrawn.push((prefix, 0));
+    message
+}
+
+/// A row changes while the client's queue is full, and again when it has room.
+/// The second change goes out at once, so the scan need not send the row.
+#[tokio::test(start_paused = true)]
+async fn a_named_row_that_goes_out_directly_is_not_sent_again() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    for turns in 0..6 {
+        let mut t = filled(turns, plain, |_, _| {});
+        t.released[7] = with_pref(t.released[7].clone(), 7);
+        t.change_named(SOURCE, vec![t.released[7].clone()]);
+        t.released[7] = with_pref(t.released[7].clone(), 8);
+        t.change_direct(update(SOURCE, vec![t.released[7].clone()]), 1);
+        t.rows.extend(t.released);
+        finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+        assert_eq!(
+            (t.client.released, t.client.repeats),
+            (HELD + 1, 0),
+            "{turns}"
+        );
+    }
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// As many rows are named as the limit allows. One of them is then withdrawn
+/// directly, which makes room for the name of another.
+#[tokio::test(start_paused = true)]
+async fn a_direct_withdrawal_makes_room_for_another_name() {
+    const PAGE: usize = 16;
+    const LIMIT: usize = crate::loc_rib::REGISTRATION_REPAIR_LIMIT + PAGE;
+    let page = TEST_PAGE_ROWS.replace(PAGE);
+    let mut held = v4_rows(u32::try_from(LIMIT + 100).unwrap());
+    let mut t = filled(0, plain, |m, _| {
+        m.handle_update(update(SOURCE, held.clone()));
+        drain_route_chunks(m);
+    });
+    assert_eq!(t.client.released, held.len());
+    for row in &mut held[..=LIMIT] {
+        *row = with_pref(row.clone(), 7);
+    }
+    t.change_named(SOURCE, held[..LIMIT].to_vec());
+    t.change_direct(withdrawal(SOURCE, held[0].prefix), 1);
+    t.change_named(SOURCE, vec![held[LIMIT].clone()]);
+    let sent = held.len();
+    held.remove(0);
+    t.rows.extend(held);
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    assert_eq!((t.client.released, t.client.repeats), (sent + LIMIT, 0));
+    TEST_PAGE_ROWS.set(page);
+}
+
+/// A session to which all next-hop actions look the same.
+struct AnyNextHop;
+
+impl crate::update::ExactExportSnapshot for AnyNextHop {
+    fn owner_id(&self) -> u64 {
+        0
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn unicast_next_hop_actions_equal(
+        &self,
+        _: &Route,
+        _: Option<&NextHopAction>,
+        _: Option<&NextHopAction>,
+    ) -> bool {
+        true
+    }
+
+    fn probe_announcement(
+        &self,
+        _: crate::update::ExactExportCandidate<'_>,
+    ) -> Result<crate::update::ExactExportResult, crate::update::ExactExportError> {
+        Ok(crate::update::ExactExportResult {
+            encoded_len: 64,
+            max_len: 65_535,
+            generation: 0,
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::update::ExactExportEncoder for AnyNextHop {
+    fn owner_id(&self) -> u64 {
+        0
+    }
+
+    fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
+        Arc::new(Self)
+    }
+}
+
+/// The export policy sends a route with local preference 1000 as one with 100,
+/// with another next-hop action.
+fn hides_preference(up: &mut RibUpdate, _: &mut Option<u32>) {
+    let RibUpdate::PeerUp { export_policy, .. } = up else {
+        unreachable!()
+    };
+    let mut policy = export_policy.as_ref().unwrap().policies[0].policy.clone();
+    let mut high = policy.entries[0].clone();
+    high.match_local_pref_ge = Some(1_000);
+    high.modifications.set_local_pref = Some(100);
+    high.modifications.set_next_hop = Some(NextHopAction::Self_);
+    policy.entries.insert(0, high);
+    *export_policy = Some(rustbgpd_policy::PolicyChain::new(vec![policy]));
+}
+
+/// A second change looks like the first one on the wire, so it is not sent.
+/// But the first one was only named: the scan must still send the row.
+#[tokio::test(start_paused = true)]
+async fn a_named_row_whose_next_change_looks_equal_is_still_sent() {
+    let page = TEST_PAGE_ROWS.replace(16);
+    let mut t = filled(0, hides_preference, |_, _| {});
+    t.m.peer_export_encoders
+        .insert(t.client.peer, Arc::new(AnyNextHop));
+    t.released[7] = with_pref(t.released[7].clone(), 100);
+    t.change_named(SOURCE, vec![t.released[7].clone()]);
+    let equal = with_pref(t.released[7].clone(), 1_000);
+    t.change_direct(update(SOURCE, vec![equal]), 0);
+    t.rows.extend(t.released);
+    finish(t.m, t.tx, std::slice::from_mut(&mut t.client), V4, &t.rows).await;
+    assert_eq!((t.client.released, t.client.repeats), (HELD + 1, 0));
     TEST_PAGE_ROWS.set(page);
 }
 
