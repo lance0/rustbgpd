@@ -4207,8 +4207,28 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 l3vxlan_ifindex,
                                 router_mac,
                                 ..
+                            } => {
+                                // The new row replaced an adopted group
+                                // row: nothing else releases that group.
+                                if let Some(L3ResolutionReceipt {
+                                    vrf_id,
+                                    value: AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id },
+                                }) = self
+                                    .state
+                                    .adopted_l3_fdb
+                                    .remove(&(*l3vxlan_ifindex, *router_mac))
+                                {
+                                    self.release_adopted_l3_fdb_nhg(
+                                        crate::group_state::L3NhgKey::new(
+                                            vrf_id,
+                                            *l3vxlan_ifindex,
+                                            *router_mac,
+                                        ),
+                                        nh_id,
+                                    );
+                                }
                             }
-                            | crate::dataplane::DataplaneOp::InstallL3FdbNhg {
+                            crate::dataplane::DataplaneOp::InstallL3FdbNhg {
                                 l3vxlan_ifindex,
                                 router_mac,
                                 ..

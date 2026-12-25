@@ -1,6 +1,7 @@
 # ADR-0090: All-active ESI overlay-index Type 5 receive
 
-**Status:** Accepted
+**Status:** Accepted — amended 2026-12-25: Type 5 routes with an ESI are no
+longer installed (see "Amendment (2026-12-25)" below)
 **Date:** 2026-06-17
 
 ## Context
@@ -174,3 +175,19 @@ the proof, but it is no longer the roadmap completion gate for this receive arc.
   row against a Linux kernel.
 - M72 is now the required real-peer receipt for the roadmap's all-active ESI
   overlay-index Type 5 receive completion claim.
+
+## Amendment (2026-12-25)
+
+rustbgpd no longer installs a Type 5 route with an ESI, for single-active or
+all-active segments. The design above sent the traffic with the L3VNI and the
+MAC in the route. RFC 9136 §4.3 needs the VNI of the Ethernet A-D per EVI route,
+and a Linux VTEP drops frames on its L3VNI whose inner MAC is not its own. The
+only setup that passed traffic had the Router MAC of the remote VTEP as the MAC
+in the route. No tested or documented receiver forwards the RFC shape, so there
+is nothing to interoperate with.
+
+Such a route stays in the BGP table, is reflected unchanged and counts in
+`evpn_ip_vrf_remote_prefix_drops` as `unsupported_esi_overlay_index`. The
+projection code for ESI resolution is removed. The Linux writer keeps the ECMP
+route and nexthop group code, because a restarted daemon must adopt and remove
+the rows that earlier versions installed.
