@@ -396,6 +396,8 @@ impl RemoteIpPrefixEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RemoteIpPrefixTable {
     entries: BTreeMap<(IpVrfId, EvpnIpPrefixValue), RemoteIpPrefixEntry>,
+    /// Lower-ranked installable routes for the same prefix, best next first.
+    fallbacks: BTreeMap<(IpVrfId, EvpnIpPrefixValue), Vec<RemoteIpPrefixEntry>>,
     drops: Vec<DropReason>,
 }
 
@@ -413,6 +415,21 @@ impl RemoteIpPrefixTable {
         self.entries.iter()
     }
 
+    /// All installable routes for one prefix in preference order: the
+    /// selected entry first, then lower-ranked fallbacks. Empty when the
+    /// prefix is unknown.
+    pub fn candidates_for(
+        &self,
+        vrf_id: IpVrfId,
+        prefix: EvpnIpPrefixValue,
+    ) -> impl Iterator<Item = &RemoteIpPrefixEntry> {
+        let key = (vrf_id, prefix);
+        self.entries
+            .get(&key)
+            .into_iter()
+            .chain(self.fallbacks.get(&key).into_iter().flatten())
+    }
+
     /// Insert an already-resolved entry for one IP-VRF.
     ///
     /// Projection helpers are the normal production entry point. This
@@ -428,7 +445,9 @@ impl RemoteIpPrefixTable {
         mut entry: RemoteIpPrefixEntry,
     ) -> Option<RemoteIpPrefixEntry> {
         entry.next_hop = entry.targets.representative_next_hop();
-        self.entries.insert((vrf_id, entry.prefix), entry)
+        let key = (vrf_id, entry.prefix);
+        self.fallbacks.remove(&key);
+        self.entries.insert(key, entry)
     }
 
     /// Entries scoped to one IP-VRF.
@@ -746,16 +765,9 @@ where
                 kind,
             };
             // PEs use different RDs, so a prefix often arrives more than
-            // once. The first installable route stays.
-            table
-                .entries
-                .entry((vrf.id, route.prefix))
-                .and_modify(|kept| {
-                    if !kept.is_installable() {
-                        *kept = entry.clone();
-                    }
-                })
-                .or_insert(entry);
+            // once. The first installable route stays; later installable
+            // routes remain ordered fallbacks for downstream refusals.
+            insert_project_entry(&mut table, (vrf.id, route.prefix), entry);
         }
         if !matched_any_rt {
             table.drops.push(DropReason::NoMatchingIpVrf {
@@ -766,6 +778,39 @@ where
     }
 
     table
+}
+
+/// Stores one resolved route, keeping later installable routes as ordered
+/// fallbacks without changing the primary entry.
+fn insert_project_entry(
+    table: &mut RemoteIpPrefixTable,
+    key: (IpVrfId, EvpnIpPrefixValue),
+    entry: RemoteIpPrefixEntry,
+) {
+    if entry.is_installable() {
+        match table.entries.entry(key) {
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+            }
+            std::collections::btree_map::Entry::Occupied(mut slot) => {
+                if slot.get().is_installable() {
+                    table.fallbacks.entry(key).or_default().push(entry);
+                } else {
+                    slot.insert(entry);
+                    table.fallbacks.remove(&key);
+                }
+            }
+        }
+    } else {
+        match table.entries.get_mut(&key) {
+            Some(kept) if kept.is_installable() => {}
+            Some(kept) => *kept = entry,
+            None => {
+                table.entries.insert(key, entry);
+                table.fallbacks.remove(&key);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
