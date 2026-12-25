@@ -2862,7 +2862,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `missing_proof` | The member's admitted-key proof was missing |
 | `peer_limit`, `daemon_limit`, `allocation_failure` | The member's admitted-key proof did not fit, as for `bgp_update_group_recovery_fallback_total`. A joiner whose replay reservation is refused as it starts reports the cap it hit |
 | `writer_unavailable` | The member's writer was full, closed or not registered |
-| `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason |
+| `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason. For `initial_replay`, a page can also stop at a route that the client may have in an older form, because its address family waits again after a planned restart. A resync then sends the route; that counter does not count this stop |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
 | `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member or of a client with Add-Path send amid its initial table |
 | `selection_release` | A family selection release, or a partial one, was pending |
