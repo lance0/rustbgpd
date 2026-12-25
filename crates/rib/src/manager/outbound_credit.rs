@@ -259,8 +259,10 @@ impl RibManager {
     /// give every session a closed channel, as if it had already ended. The
     /// routes of a session that ends now leave the RIB as always, and every
     /// lane that would tell the others finds their channel gone. Updates
-    /// already queued stay with their session.
+    /// already queued stay with their session. A session that comes up later
+    /// gets a closed channel in `handle_peer_up`, the only way in for one.
     pub(super) fn close_outbound(&mut self) {
+        self.outbound_closed = true;
         let closed = tokio::sync::mpsc::channel(1).0;
         for sender in self.outbound_peers.values_mut() {
             *sender = closed.clone();

@@ -851,6 +851,9 @@ pub struct RibManager {
     /// Daemon shutdown has begun (`RibUpdate::BeginClose`): an ordinary
     /// envelope that withdraws needs channel capacity only.
     outbound_closing: bool,
+    /// The daemon is closing its sessions (`RibUpdate::CloseOutbound`): no
+    /// session is sent anything more, nor is one that registers from here on.
+    outbound_closed: bool,
     /// Entries into a private-family staging producer, so a test can prove
     /// a peer without credit stages nothing.
     #[cfg(test)]
@@ -3702,6 +3705,7 @@ impl RibManager {
                 rows
             },
             outbound_closing: false,
+            outbound_closed: false,
             outbound_latch_released: Arc::default(),
             #[cfg(test)]
             outbound_stagings: HashMap::new(),
