@@ -398,6 +398,33 @@ impl RibManager {
         comparison.old_finished = end == slots;
     }
 
+    /// The table of `gid` is about to deny a path of every one of `prefixes`.
+    /// That can leave the row as it is, and then nothing else tells an open
+    /// comparison. It knows a prefix that is denied already, from its list or
+    /// from the log.
+    pub(in crate::manager) fn log_new_denials(
+        &mut self,
+        gid: usize,
+        prefixes: impl Iterator<Item = Prefix>,
+    ) {
+        let job = self.first_group_build.as_ref();
+        let open = job.and_then(|job| job.comparison.as_ref());
+        if !open.is_some_and(|open| open.source == gid && open.is_current()) {
+            return;
+        }
+        let readiness = &self.replacement_readiness;
+        if let Some(group) = self.group_ribs.get_mut(&gid)
+            && let Some(log) = &mut group.inventory_log
+        {
+            for prefix in prefixes {
+                crate::manager::replacement_readiness_checkpoint(readiness, false);
+                if group.policy_filtered.get(&prefix).is_none() {
+                    log.get_or_insert_with((prefix, 0), || group.table.handle(&prefix, 0));
+                }
+            }
+        }
+    }
+
     /// Whether the comparison describes both tables as they are now.
     pub(in crate::manager) fn reload_comparison_settled(
         &self,
