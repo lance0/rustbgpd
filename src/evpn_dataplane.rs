@@ -4836,7 +4836,7 @@ mod tests {
         assert_eq!(
             entries[0].1.kind,
             rustbgpd_evpn::ip_vrf::RemoteIpPrefixKind::Gateway {
-                ip: ipa("192.0.2.10"),
+                route_via: ipa("192.0.2.10"),
                 l2vni: vni(100),
             }
         );

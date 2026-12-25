@@ -910,9 +910,13 @@ or installs remote prefixes.
    - A prefix with a Gateway Address or an ESI gives way to the ordinary
      prefix and is counted; the ordinary one keeps working. Give the gateway
      host a MAC that is not a Router MAC, and an address that is not a VTEP
-     address. For an ESI prefix, the sender must use the Router MAC of its
-     VTEP as `overlay_index_mac`. Or set
-     `overlay_index_mode = "interface_less"` on the sender.
+     address. A prefix with an ESI gives way to any ordinary prefix of the same
+     VTEP, because its `overlay_index_mac` is the MAC of the appliance and not
+     the Router MAC of the VTEP. Set `overlay_index_mode = "interface_less"`
+     on its sender.
+   - Two prefixes whose gateways have the same MAC in different L2VNIs, such
+     as a firewall with VLAN subinterfaces, are both dropped. Give each
+     subinterface its own MAC.
 6. `L3 op failed permanently` means the kernel refused an L3 route,
    neighbor or Router MAC write; the log line names the error and
    `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes

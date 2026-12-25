@@ -314,12 +314,16 @@ carried the L3VNI, while its MAC belongs to the L2VNI.
 As in RFC 9136 §4.1, the packet to the gateway now has the VNI, VTEP and MAC of
 the Type 2 route:
 
-- The kernel route goes to the Gateway Address (`onlink` on the L3VXLAN
-  device), which has its own neighbor row.
+- The kernel route has a next hop of its own, `onlink` on the L3VXLAN device,
+  with its own neighbor row. For IPv4 it is the Gateway Address. For IPv6 it is
+  a link-local address made from the gateway's MAC, because Linux before 7.0
+  refuses a global next hop that the VRF also reaches through another device,
+  such as the local IRB.
 - The FDB row of the gateway MAC carries the L2VNI of the Type 2 route.
 - If the gateway still needs a row that an ordinary route needs with another
   value, the ordinary route stays. The other one is refused and counted as
   `router_mac_conflict`.
 
 An IPv6 prefix whose gateway is behind an IPv4 VTEP is still refused as
-`family_mismatch`.
+`family_mismatch`. One gateway MAC in two L2VNIs of an IP-VRF is a
+`router_mac_conflict` too: the L3VXLAN device has one FDB row for each MAC.

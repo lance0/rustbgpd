@@ -450,8 +450,11 @@ pub enum RemoteIpPrefixKind {
     /// Gateway Address (RFC 9136 §4.1): the frame goes to the MAC of the
     /// gateway host on the VNI of its Type 2 route.
     Gateway {
-        /// Gateway Address of the Type 5 route.
-        ip: IpAddr,
+        /// Next hop of the kernel route. IPv4: the Gateway Address. IPv6: a
+        /// link-local address made from the gateway's MAC, because Linux
+        /// before 7.0 refuses a global one that the VRF also reaches through
+        /// another device, such as the local IRB.
+        route_via: IpAddr,
         /// VNI of the Type 2 route that resolved the gateway.
         l2vni: EvpnInstanceId,
     },
@@ -488,11 +491,11 @@ pub struct RemoteIpPrefixEntry {
 }
 
 impl RemoteIpPrefixEntry {
-    /// Next hops of the kernel route: the Gateway Address, else the VTEPs.
+    /// Next hops of the kernel route: the one for the gateway, else the VTEPs.
     #[must_use]
     pub fn route_next_hops(&self) -> &[IpAddr] {
         match &self.kind {
-            RemoteIpPrefixKind::Gateway { ip, .. } => std::slice::from_ref(ip),
+            RemoteIpPrefixKind::Gateway { route_via, .. } => std::slice::from_ref(route_via),
             RemoteIpPrefixKind::InterfaceLess | RemoteIpPrefixKind::Esi => self.targets.next_hops(),
         }
     }
@@ -1092,6 +1095,19 @@ fn classify_prefix_resolution(
         })
 }
 
+/// The link-local address of `mac` with a modified EUI-64 interface identifier
+/// (RFC 4291 appendix A).
+fn link_local(mac: MacAddress) -> std::net::Ipv6Addr {
+    let mac = mac.octets();
+    let mut address = [0; 16];
+    address[..2].copy_from_slice(&[0xfe, 0x80]);
+    address[8..11].copy_from_slice(&mac[..3]);
+    address[8] ^= 2;
+    address[11..13].copy_from_slice(&[0xff, 0xfe]);
+    address[13..].copy_from_slice(&mac[3..]);
+    address.into()
+}
+
 fn resolve_prefix_for_vrf(
     vrfs: &crate::ip_vrf::IpVrfTable,
     vrf: &crate::ip_vrf::IpVrf,
@@ -1115,7 +1131,10 @@ fn resolve_prefix_for_vrf(
                     RemoteIpPrefixTargets::single(resolved.next_hop),
                     resolved.mac,
                     RemoteIpPrefixKind::Gateway {
-                        ip: route.gateway,
+                        route_via: match route.gateway {
+                            IpAddr::V4(_) => route.gateway,
+                            IpAddr::V6(_) => link_local(resolved.mac).into(),
+                        },
                         l2vni: resolved.vni,
                     },
                 )
@@ -2093,6 +2112,31 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.next_hop, "10.0.0.2".parse::<IpAddr>().unwrap());
         assert_eq!(entries[0].1.router_mac, mac_with_tail(0xaa));
+    }
+
+    /// Linux before 7.0 refuses the Gateway Address itself for IPv6.
+    #[test]
+    fn ipv6_gateway_route_uses_a_link_local_next_hop() {
+        let mut vrfs = one_vrf("blue", 5000, "2001:db8::1", &["65000:5000"]);
+        vrfs.mark_referenced_by_l2vni("blue".to_string(), l2vni(100));
+        let mut r = route(
+            v6([0x20, 1, 0xd, 0xb8, 0, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 48),
+            "2001:db8::9",
+            &["65000:5000"],
+        );
+        r.gateway = "2001:db8:10::10".parse().unwrap();
+        r.router_mac = None;
+        let mut host = overlay(100, "2001:db8:10::10", 0xaa, "2001:db8::2");
+        host.mac = MacAddress::new([0x02, 0xaa, 0x01, 0x02, 0x03, 0x50]);
+
+        let table = project_ip_prefix_routes_with_overlay_index(&vrfs, vec![r], vec![host]);
+
+        let (_, entry) = table.iter().next().unwrap();
+        assert_eq!(entry.next_hop, "2001:db8::2".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            entry.route_next_hops(),
+            ["fe80::aa:1ff:fe02:350".parse::<IpAddr>().unwrap()]
+        );
     }
 
     #[test]

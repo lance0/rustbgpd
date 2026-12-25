@@ -801,7 +801,10 @@ fn build_want(
     let mut neighbors: BTreeMap<(u32, IpAddr), MacAddress> = BTreeMap::new();
     for target in want.values() {
         for next_hop in target.next_hops() {
-            neighbors.insert((target.l3vxlan_ifindex, *next_hop), target.router_mac);
+            // The first MAC wins, as in `compute_l3_diff`.
+            neighbors
+                .entry((target.l3vxlan_ifindex, *next_hop))
+                .or_insert(target.router_mac);
         }
     }
     for candidate in overlay {
@@ -848,8 +851,10 @@ fn build_candidate(
         return None;
     }
     let (targets, gateway_dst) = match entry.kind {
-        RemoteIpPrefixKind::Gateway { ip, l2vni } => (
-            L3RouteTargetSet::Single { next_hop: ip },
+        RemoteIpPrefixKind::Gateway { route_via, l2vni } => (
+            L3RouteTargetSet::Single {
+                next_hop: route_via,
+            },
             Some(L3FdbDst {
                 vtep: entry.next_hop,
                 vni: Some(l2vni.as_u32()),
@@ -1592,6 +1597,41 @@ mod tests {
         }
         // The same MAC and VTEP is no conflict.
         assert_eq!(plan(Some(esi(low, &[vtep2], mac(0xaa)))).drops, vec![]);
+
+        // While the VTEP changes its Router MAC, its ordinary routes have two
+        // of them. An ESI route must not change which one the neighbor has.
+        let neighbor = |esi_entry: Option<RemoteIpPrefixEntry>| {
+            let mut intent = intent_with(
+                &ip_vrfs,
+                vec![
+                    t5(ordinary, vtep2, 101, mac(0xa1)),
+                    t5(high, vtep2, 101, mac(0xa2)),
+                ],
+            );
+            if let Some(entry) = esi_entry {
+                intent.insert_resolved(vrf_id, entry);
+            }
+            let owned = L3OwnedState::default();
+            let plan = compute_l3_diff(&intent, &owned, &L3FdbNhgOwnedMap::new(), &ready, &ip_vrfs);
+            let macs: Vec<_> = plan
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    DataplaneOp::AddL3Neighbor { router_mac, .. } => Some(*router_mac),
+                    _ => None,
+                })
+                .collect();
+            (macs, plan.drops.len())
+        };
+        assert_eq!(neighbor(None), (vec![mac(0xa1)], 0));
+        assert_eq!(
+            neighbor(Some(esi(low, &[vtep2], mac(0xa1)))),
+            (vec![mac(0xa1)], 0)
+        );
+        assert_eq!(
+            neighbor(Some(esi(low, &[vtep2], mac(0xa2)))),
+            (vec![mac(0xa1)], 1)
+        );
     }
 
     /// Withdrawing one of two shared prefixes keeps the resolution
