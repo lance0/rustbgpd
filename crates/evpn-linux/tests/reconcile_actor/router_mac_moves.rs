@@ -60,6 +60,11 @@ fn sent_to(h: &Harness, i: usize) -> Option<IpAddr> {
     Some(dst.vtep)
 }
 
+fn has_mac(h: &Harness, at: usize, router_mac: u8) -> bool {
+    let row = h.handle.l3_neighbors().get(&(IFINDEX, vtep(at))).copied();
+    row.is_some_and(|row| row.router_mac == mac(router_mac))
+}
+
 fn has_route(h: &Harness, i: usize) -> bool {
     h.handle.l3_routes().contains_key(&(TABLE, prefix(i)))
 }
@@ -270,4 +275,81 @@ async fn a_mac_stays_while_an_old_route_still_uses_it() {
         assert_eq!(sent_to(&h, 1), Some(vtep(1)), "{restarted}");
         h.shutdown().await;
     }
+}
+
+/// The old prefix is never announced again, and the neighbor of its VTEP cannot
+/// be removed. After the takeover time its route goes, so the MAC can move.
+/// Other left-over routes wait for a pass without failures, as always.
+#[tokio::test(start_paused = true)]
+async fn the_cleanup_removes_a_left_over_route_that_holds_back_a_mac() {
+    type Fail = fn(&InMemoryHandle, DataplaneOp);
+    let failures: [Fail; 2] = [
+        |h, op| h.inject_failure_permission_denied(Some(op)),
+        |h, op| h.inject_failure_io(Some(op)),
+    ];
+    for fail in failures {
+        let mut old = before();
+        old.insert((0, 2), hop(2, 0x52));
+        let mut h = restart(start(&old).await);
+        for _ in 0..500 {
+            fail(&h.handle, remove_neighbor());
+        }
+        let since = tokio::time::Instant::now();
+        change(&mut h, &after(false)).await;
+        while !has_route(&h, 1) {
+            assert!(since.elapsed() < Duration::from_secs(150 + 65));
+            if has_route(&h, 0) {
+                assert_eq!(sent_to(&h, 0), Some(vtep(0)));
+            }
+            h.report_rx.recv().await.unwrap();
+        }
+        assert!(since.elapsed() > Duration::from_secs(150));
+        assert_eq!((has_route(&h, 0), sent_to(&h, 1)), (false, Some(vtep(1))));
+        assert_eq!(sent_to(&h, 2), Some(vtep(2)));
+        h.shutdown().await;
+    }
+}
+
+/// Two VTEPs swap their MACs, and one neighbor cannot be removed. Its new MAC
+/// takes it off the old one all the same.
+#[tokio::test(start_paused = true)]
+async fn a_swap_does_not_need_the_removal_of_a_neighbor() {
+    let swap = |a: u8, b: u8| Want::from([((0, 0), hop(0, a)), ((0, 1), hop(1, b))]);
+    for restarted in [false, true] {
+        let mut h = start(&swap(MOVED, NEW)).await;
+        if restarted {
+            h = restart(h);
+        }
+        for _ in 0..500 {
+            h.handle.inject_failure_io(Some(remove_neighbor()));
+        }
+        let since = tokio::time::Instant::now();
+        change(&mut h, &swap(NEW, MOVED)).await;
+        while !(has_mac(&h, 0, NEW) && has_mac(&h, 1, MOVED)) {
+            assert!(since.elapsed() < Duration::from_secs(1), "{restarted}");
+            h.report_rx.recv().await.unwrap();
+        }
+        let sent = (sent_to(&h, 0), sent_to(&h, 1));
+        assert_eq!(sent, (Some(vtep(0)), Some(vtep(1))));
+        h.shutdown().await;
+    }
+}
+
+/// Another program has the FDB row of the MAC, so ours cannot be written. The
+/// left-over neighbor stays, and its route still works.
+#[tokio::test(start_paused = true)]
+async fn after_a_restart_a_foreign_fdb_row_leaves_the_neighbor_alone() {
+    let mut h = restart(start(&before()).await);
+    h.handle
+        .pre_load_l3_vxlan_fdb(IFINDEX, mac(MOVED), vtep(0), false);
+    let report = change(&mut h, &after(false)).await;
+    assert_eq!((sent_to(&h, 0), has_route(&h, 1)), (Some(vtep(0)), false));
+    assert_eq!(counted(&report), 0);
+    let removed = |op: &DataplaneOp| matches!(op, DataplaneOp::RemoveL3Neighbor { .. });
+    assert!(!h.handle.l3_op_log().iter().any(removed));
+    let foreign = h.handle.force_remove_l3_vxlan_fdb(IFINDEX, mac(MOVED));
+    assert!(foreign.is_some());
+    next_periodic_report(&mut h).await;
+    assert_eq!((sent_to(&h, 0), sent_to(&h, 1)), (None, Some(vtep(1))));
+    h.shutdown().await;
 }
