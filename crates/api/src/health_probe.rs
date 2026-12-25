@@ -131,6 +131,17 @@ impl DaemonGate {
         self.end_prepared_restart().1
     }
 
+    /// Whether no later request, cancel or stop has begun since this request.
+    #[must_use]
+    pub fn is_latest_prepare_request(&self, request: u64) -> bool {
+        self.inner
+            .prepared_restart
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .latest_request
+            == request
+    }
+
     /// Prepare the next SIGTERM or SIGINT within `window` as a planned
     /// restart. `false`, and nothing prepared, once a later request, a cancel
     /// or the shutdown has begun: a caller told `true` is one the stop has

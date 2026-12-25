@@ -332,7 +332,10 @@ is never dropped. The common path follows
    Writer-owned KEEPALIVEs keep sessions live during the bounded attempts
    independently of a session task blocked on RIB delivery
    ([ADR-0078](../adr/0078-inbound-rib-backpressure.md)).
-5. Send the sole PeerManager shutdown command, which initiates
+5. Write the restart marker again, because its time counts from the write and
+   the neighbors count from the close of their session. The first marker stays
+   if this fails, and covers a daemon that is killed before this step. Then send
+   the sole PeerManager shutdown command, which initiates
    Cease/Administrative Shutdown (subcode 2), and await peer teardown. After
    [`rbgp prepare-restart`](../reference/operations.md#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors),
    neighbors with plain Graceful Restart are closed without the Cease.

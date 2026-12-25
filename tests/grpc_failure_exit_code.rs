@@ -3791,7 +3791,11 @@ fn start_sources_and_keepers(dir: &Path, sources: u8, keepers: u8) -> (Daemon, u
         );
     }
     for host in 1..=keepers {
-        config += &format!("\n[[neighbors]]\naddress = \"127.0.2.{host}\"\nremote_asn = 65003\n");
+        // The keepers don't negotiate long-lived graceful restart.
+        config += &format!(
+            "\n[[neighbors]]\naddress = \"127.0.2.{host}\"\nremote_asn = 65003\n\
+             llgr_stale_time = 600\n"
+        );
     }
     std::fs::write(&path, config).unwrap();
     let mut daemon = spawn_daemon(dir, &path);
@@ -3956,9 +3960,18 @@ async fn prepare_restart_changes_only_the_next_signal_stop() {
         if stop.cease {
             continue;
         }
+        // The time left is the neighbor's own, without the long-lived stale
+        // time that is only configured.
+        let seconds: Vec<_> = std::fs::read_to_string(&daemon.stdout_path)
+            .unwrap()
+            .lines()
+            .filter(|line| line.contains("start the daemon again now"))
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|event| event["fields"]["seconds"].as_u64())
+            .collect();
         assert!(
-            daemon.logs().contains("start the daemon again now"),
-            "{name}\n{}",
+            matches!(seconds[..], [Some(90..=120)]),
+            "{name}: {seconds:?}\n{}",
             daemon.logs()
         );
 

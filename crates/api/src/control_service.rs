@@ -164,6 +164,32 @@ fn prepared_restart_neighbor(peer: &PeerInfo) -> proto::PreparedRestartNeighbor 
     }
 }
 
+impl ControlService {
+    /// The checks of `PrepareRestart`: what a prepared stop does with each
+    /// neighbor, or why no restart can be prepared now.
+    async fn check_prepare_restart(&self) -> Result<Vec<proto::PreparedRestartNeighbor>, Status> {
+        let recovery = tokio::time::timeout(
+            RIB_SNAPSHOT_TIMEOUT,
+            rib_manager_read(&self.rib_query_tx, |reply| {
+                RibUpdate::QueryRestartRecovery { reply }
+            }),
+        )
+        .await
+        .map_err(|_| Status::deadline_exceeded("RIB read timed out; no restart is prepared"))??;
+        if let Some(waiting) = recovery {
+            return Err(Status::failed_precondition(format!(
+                "the last start is not finished: {waiting}; a restart now would lose routes, so no restart is prepared"
+            )));
+        }
+        let mut peers = peer_manager_read(&self.peer_mgr_tx, |reply| {
+            PeerManagerCommand::ListPeers { reply }
+        })
+        .await?;
+        peers.sort_by(|a, b| (a.address, &a.interface).cmp(&(b.address, &b.interface)));
+        Ok(peers.iter().map(prepared_restart_neighbor).collect())
+    }
+}
+
 #[tonic::async_trait]
 impl proto::control_service_server::ControlService for ControlService {
     async fn check_liveness(
@@ -237,32 +263,21 @@ impl proto::control_service_server::ControlService for ControlService {
             return Ok(Response::new(proto::PrepareRestartResponse::default()));
         }
         let request = gate.begin_prepare_restart();
-        let recovery = tokio::time::timeout(
-            RIB_SNAPSHOT_TIMEOUT,
-            rib_manager_read(&self.rib_query_tx, |reply| {
-                RibUpdate::QueryRestartRecovery { reply }
-            }),
-        )
-        .await
-        .map_err(|_| Status::deadline_exceeded("RIB read timed out; no restart is prepared"))??;
-        if let Some(waiting) = recovery {
-            return Err(Status::failed_precondition(format!(
-                "the last start is not finished: {waiting}; a restart now would lose routes, so no restart is prepared"
-            )));
-        }
-        let mut peers = peer_manager_read(&self.peer_mgr_tx, |reply| {
-            PeerManagerCommand::ListPeers { reply }
-        })
-        .await?;
-        peers.sort_by(|a, b| (a.address, &a.interface).cmp(&(b.address, &b.interface)));
-        let neighbors: Vec<_> = peers.iter().map(prepared_restart_neighbor).collect();
-        if !gate.prepare_restart(request, PREPARED_RESTART_WINDOW) {
+        let neighbors = self.check_prepare_restart().await;
+        // A request that failed its checks must not speak for a later one.
+        let current = if neighbors.is_ok() {
+            gate.prepare_restart(request, PREPARED_RESTART_WINDOW)
+        } else {
+            gate.is_latest_prepare_request(request)
+        };
+        if !current {
             return Err(if gate.is_shutting_down() {
                 Status::failed_precondition("the daemon is shutting down")
             } else {
                 Status::aborted("a later prepare-restart or cancel replaced this request")
             });
         }
+        let neighbors = neighbors?;
         warn!(
             valid_seconds = PREPARED_RESTART_WINDOW.as_secs(),
             without_notification = neighbors.iter().filter(|n| n.without_notification).count(),
@@ -577,11 +592,21 @@ mod tests {
         assert!(!gate.take_prepared_restart());
     }
 
-    /// A request still waiting for the RIB must not undo a later cancel, or
-    /// a later request that was refused.
+    /// A request still waiting for the RIB must not undo a later cancel or a
+    /// later request, and must not say that no restart is prepared when a
+    /// later one prepared it.
     #[tokio::test]
     async fn a_slow_prepare_restart_does_not_undo_a_later_request() {
-        for cancel in [true, false] {
+        let waiting = Some("still waiting");
+        // The later request (cancel, RIB answer, whether it prepares), and the
+        // RIB answer to the slow one.
+        for (cancel, later_answer, prepares, slow_answer) in [
+            (true, None, false, None),
+            (false, waiting, false, None),
+            (false, None, true, None),
+            (false, None, true, waiting),
+        ] {
+            let case = format!("{cancel} {later_answer:?} {slow_answer:?}");
             let gate = DaemonGate::new();
             let (peer_tx, mut peer_rx) = mpsc::channel(1);
             let (rib_tx, mut rib_rx) = mpsc::channel(1);
@@ -602,19 +627,21 @@ mod tests {
                 let Some(RibUpdate::QueryRestartRecovery { reply }) = rib_rx.recv().await else {
                     panic!("the slow request asks the RIB");
                 };
-                let waiting = Some("still waiting");
-                let later =
-                    prepare_restart(&gate, AuthTier::OperatorOnly, cancel, waiting, Vec::new());
-                assert_eq!(later.await.is_ok(), cancel);
-                reply.send(None).unwrap();
+                let operator = AuthTier::OperatorOnly;
+                let later = prepare_restart(&gate, operator, cancel, later_answer, Vec::new());
+                assert_eq!(later.await.is_ok(), cancel || prepares, "{case}");
+                reply.send(slow_answer.map(str::to_owned)).unwrap();
+                if slow_answer.is_some() {
+                    return;
+                }
                 let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await else {
                     panic!("the slow request asks for the neighbors");
                 };
                 assert!(reply.send(Vec::new()).is_ok());
             };
             let (slow, ()) = tokio::join!(slow, later);
-            assert_eq!(slow.unwrap_err().code(), tonic::Code::Aborted, "{cancel}");
-            assert!(!gate.take_prepared_restart(), "{cancel}");
+            assert_eq!(slow.unwrap_err().code(), tonic::Code::Aborted, "{case}");
+            assert_eq!(gate.take_prepared_restart(), prepares, "{case}");
         }
     }
 

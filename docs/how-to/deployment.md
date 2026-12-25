@@ -1546,11 +1546,11 @@ The snippet therefore sets a
 [probe-level `terminationGracePeriodSeconds`](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/#probe-level-terminationgraceperiodseconds)
 of 90 seconds on the liveness probe. The Kubernetes documentation supports
 the field from 1.25 and marks it stable since 1.28. The shutdown stages that
-have deadlines add up to about 70 seconds: a five-second runtime-config
+have deadlines add up to about 75 seconds: a five-second runtime-config
 drain, then the
 [pre-Cease ceilings](settlement-watchdog.md) of 30 seconds for the warm
-checkpoint, 5 seconds for the restart marker, 10 seconds for the EVPN
-runtime-apply fence and 5 seconds for each of four EVPN actor drains. 90
+checkpoint, 5 seconds for each of two restart-marker writes, 10 seconds for the
+EVPN runtime-apply fence and 5 seconds for each of four EVPN actor drains. 90
 seconds covers them with headroom if the actors recover.
 
 The 90 seconds is an intentional cap, not an estimate of a clean stop. A
