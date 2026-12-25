@@ -310,6 +310,29 @@ overlay_index_mac = "02:aa:bb:cc:dd:ee"
         [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee]
     );
     assert_eq!(vrf.overlay_index_l2vni, None);
+
+    // The mode is accepted with one warning. A reload logs only advisories
+    // that the previous configuration did not raise, so equal text is not
+    // logged again.
+    let advisories = |toml: &str| -> Vec<_> {
+        parse(toml)
+            .unwrap()
+            .advisories()
+            .into_iter()
+            .filter(|advisory| advisory.headline.contains("overlay_index_mode"))
+            .collect()
+    };
+    let warned = advisories(&toml);
+    assert_eq!(warned.len(), 1, "{warned:?}");
+    assert!(warned[0].detail.contains("IP-VRFs: tenant-blue."));
+    assert_eq!(advisories(&toml), warned);
+    for mode in ["interface_less", "gateway_ip"] {
+        let other = toml
+            .replace("\"esi\"", &format!("{mode:?}"))
+            .replace("overlay_index_esi =", "# overlay_index_esi =")
+            .replace("overlay_index_mac =", "# overlay_index_mac =");
+        assert_eq!(advisories(&other), [], "{mode}");
+    }
 }
 
 #[test]

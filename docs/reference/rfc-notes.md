@@ -3004,10 +3004,10 @@ or finite.
   kernel-dataplane CI gates M36–M43 incl. M39b.
 - **Shipped after Gate 9:** receive-side overlay-index recursion for imported
   Type 5 routes, native GW-IP + ESI overlay-index Type 5 origination
-  (ADR-0087), single-active ESI overlay-index Type 5 receive, and
-  all-active ESI overlay-index Type 5 receive with route-level ECMP plus
-  L3VXLAN FDB-NHG programming. Remaining EVPN work is outside the core
-  overlay-index shape: Linux softswitch local-bias
+  (ADR-0087). A Type 5 route with an ESI overlay index (RFC 9136 §4.3) is
+  reflected but not installed: §4.3 needs the VNI of the Ethernet A-D per EVI
+  route, which the receive path does not use. Remaining EVPN work is outside
+  the core overlay-index shape: Linux softswitch local-bias
   limits, multihomed VLAN-aware bundle members, locally assigned VNIs, Type 5
   routes with a non-zero Ethernet Tag, and service-provider route families.
 
@@ -3092,9 +3092,8 @@ or finite.
   M39 hosted smoke against FRR 10.7.1.
 - **Shipped after Gate 9:** receive-side overlay-index recursion,
   auto-derived Route Targets per RFC 8365 §5.1.2.1, native GW-IP +
-  ESI overlay-index Type 5 origination (ADR-0087), single-active ESI
-  overlay-index Type 5 receive, and all-active ESI overlay-index Type 5
-  receive with route-level ECMP plus L3VXLAN FDB-NHG programming. Remaining
+  ESI overlay-index Type 5 origination (ADR-0087). Type 5 routes with an ESI
+  overlay index are reflected but not installed. Remaining
   EVPN work is outside the core overlay-index shape: runtime mixed-edit
   tails, Linux softswitch local-bias limits, multihomed VLAN-aware bundle
   members, locally assigned VNIs, Type 5 routes with a non-zero Ethernet Tag,

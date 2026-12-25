@@ -78,7 +78,7 @@ mod unicast;
 mod vpn;
 
 pub(in crate::manager) use export_memo::{
-    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers,
+    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers, TypedExport,
 };
 pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,
@@ -14134,6 +14134,23 @@ impl RibManager {
         Some([0, 1].map(|at| complete[at] && !held[at]))
     }
 
+    /// Add keys that every member of `gid` still has to the group's list.
+    fn note_withdrawals(&mut self, gid: usize, owed: Vec<(Prefix, u32)>) {
+        self.with_staged_group(gid, |group, readiness, live| {
+            group.tombstones.reserve(owed.len());
+            for key in owed {
+                super::checkpoint_with_summary_reader(
+                    readiness,
+                    Some("noted_withdrawal"),
+                    false,
+                    live,
+                );
+                group.tombstones.insert(key);
+            }
+        });
+        self.refresh_group_residue_gauge();
+    }
+
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
     fn filter_deferred_unicast_recovery(
         &mut self,
@@ -14181,12 +14198,16 @@ impl RibManager {
         let unrecorded = self.grouped_member_of(peer).filter(|_| {
             !self.dirty_peers.contains(&peer) && !self.pending_group_admitted.contains_key(&peer)
         });
+        let noted = unrecorded
+            .and_then(|gid| self.group_ribs.get(&gid))
+            .map(|group| &group.tombstones);
         let mut owed = Vec::new();
         let mut retain_withdrawal = |(prefix, path_id): &(Prefix, u32)| {
             super::gate_row_checkpoint(self);
             let frozen = self.frozen_unicast_withdraw(peer, prefix, *path_id);
             partial |= frozen;
-            if frozen && unrecorded.is_some() {
+            // The other members of a pass bring the same keys.
+            if frozen && noted.is_some_and(|noted| !noted.contains(&(*prefix, *path_id))) {
                 owed.push((*prefix, *path_id));
             }
             !frozen
@@ -14207,15 +14228,8 @@ impl RibManager {
         } else {
             batch.withdraw.retain(retain_withdrawal);
         }
-        if !owed.is_empty()
-            && let Some(group) = unrecorded.and_then(|gid| self.group_ribs.get_mut(&gid))
-        {
-            let noted = group.tombstones.len();
-            group.tombstones.extend(owed);
-            // The other members of a pass bring the same keys.
-            if group.tombstones.len() != noted {
-                self.refresh_group_residue_gauge();
-            }
+        if let Some(gid) = unrecorded.filter(|_| !owed.is_empty()) {
+            self.note_withdrawals(gid, owed);
         }
         if batch.vpn_announce.iter().any(|route| {
             super::gate_row_checkpoint(self);
