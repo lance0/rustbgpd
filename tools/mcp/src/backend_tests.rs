@@ -161,6 +161,12 @@ impl proto::control_service_server::ControlService for Health {
     ) -> Result<Response<proto::ShutdownResponse>, Status> {
         panic!("read-only adapter must never invoke shutdown")
     }
+    async fn prepare_restart(
+        &self,
+        _: Request<proto::PrepareRestartRequest>,
+    ) -> Result<Response<proto::PrepareRestartResponse>, Status> {
+        panic!("read-only adapter must never prepare a restart")
+    }
     async fn trigger_mrt_dump(
         &self,
         _: Request<proto::TriggerMrtDumpRequest>,
@@ -404,6 +410,13 @@ impl proto::control_service_server::ControlService for HandshakeHealth {
         &self,
         _: Request<proto::ShutdownRequest>,
     ) -> Result<Response<proto::ShutdownResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn prepare_restart(
+        &self,
+        _: Request<proto::PrepareRestartRequest>,
+    ) -> Result<Response<proto::PrepareRestartResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

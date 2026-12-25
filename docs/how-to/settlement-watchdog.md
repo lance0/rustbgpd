@@ -169,7 +169,8 @@ ceilings:
 - local-MAC, SVI-MAC, L3, and segment actor-drain waits: 5 seconds each.
 
 Those caps can account for 65 seconds of main-task waiting before IMET
-withdrawal begins. This is a timing decomposition, not a completion guarantee
+withdrawal begins. After it, right before the sessions close, writing the
+restart marker again can take 5 more seconds. This is a timing decomposition, not a completion guarantee
 or a minimum session hold time: stages may be skipped or finish early, and an
 actor that exceeds its wait is detached and can finish after Cease begins. The
 subsequent IMET controller mutex, sequential per-VNI RIB channel handoffs and

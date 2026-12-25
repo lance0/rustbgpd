@@ -21,7 +21,7 @@ Seen == ToString(Cardinality(c.wire \cap table)) \o "+"
 
 Say(words) == line' = line \o " " \o words /\ busy' = TRUE /\ UNCHANGED count
 Refuse(n) == /\ n # limit /\ (c.cap = None \/ n < c.cap) /\ Usage(c) > n
-             /\ UNCHANGED <<table, c, limit, counted, grew, edit>>
+             /\ UNCHANGED <<table, c, limit, counted, grew, marked, edit>>
 Event ==
     \/ /\ Change
        /\ LET k == CHOOSE k \in Keys : (k \in table) # (k \in table')
@@ -31,7 +31,7 @@ Event ==
     \/ Stall /\ Say("stall")
     \/ Read /\ Say("read")
     \/ Split /\ Say("split")
-Done == /\ UNCHANGED <<table, c, limit, counted, grew, edit>>
+Done == /\ UNCHANGED <<table, c, limit, counted, grew, marked, edit>>
         /\ busy' = FALSE /\ count' = count + 1 /\ line' = line \o "=" \o Seen
 
 CasesInit == /\ Init /\ line = ToString(Cardinality(table)) /\ count = 0 /\ busy = FALSE

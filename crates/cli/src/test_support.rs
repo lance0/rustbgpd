@@ -1334,6 +1334,20 @@ evpn_duplicate_mac_moves_total{vni="100",mac="02:aa:bb:cc:dd:01"} 2
         Ok(Response::new(server_proto::ShutdownResponse {}))
     }
 
+    async fn prepare_restart(
+        &self,
+        request: Request<server_proto::PrepareRestartRequest>,
+    ) -> Result<Response<server_proto::PrepareRestartResponse>, Status> {
+        if request.into_inner().cancel {
+            return Ok(Response::new(
+                server_proto::PrepareRestartResponse::default(),
+            ));
+        }
+        Err(Status::failed_precondition(
+            "the last start is not finished",
+        ))
+    }
+
     async fn trigger_mrt_dump(
         &self,
         _request: Request<server_proto::TriggerMrtDumpRequest>,

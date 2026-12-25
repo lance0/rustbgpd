@@ -704,6 +704,15 @@ resolved.
   `rbgp neighbor ADDRESS` no longer shows `usage=unknown` before you raise the
   limit.
 
+- **An outbound prefix limit can show as blocking although no route is
+  withheld.** If a client is exactly at `max_prefixes_out_*` and the withheld
+  route goes away, `bgp_outbound_prefix_blocking` stays 1, `rbgp neighbor
+  ADDRESS` still shows the family as blocking, `rbgp doctor` fails with "is
+  intentionally withholding routes" (exit code 2), and the
+  `BgpOutboundPrefixBlocking` alert stays on. The client has every route. It ends
+  when the client loses a route or the limit is raised; in versions after
+  v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
+
 - **With EVPN Type 5 routes from two PEs for one prefix, the kernel route could
   point to the wrong PE (fixed after v0.90.0).** This affects a VTEP with
   `[[evpn_ip_vrfs]]` when both PEs use their own RD, in v0.90.0, v0.89.1 and

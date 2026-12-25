@@ -2141,13 +2141,17 @@ impl RibManager {
     /// [`Self::helper_stale_may_hold`] for any peer of a shared group. Peers
     /// with conditions are never in one.
     pub(super) fn helper_stale_may_hold_any(&self) -> bool {
+        self.restart_work_open() || self.flowspec_validation_window_open()
+    }
+
+    /// Whether a planned restart is still at work, whoever is connected.
+    pub(super) fn restart_work_open(&self) -> bool {
         self.selection_deferral
             .as_ref()
             .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
             || self.release_markers_active()
             || self.eor_grace_open()
             || self.eor_sources_awaited(None)
-            || self.flowspec_validation_window_open()
     }
 
     /// [`Self::helper_stale_may_hold`] for one family.
