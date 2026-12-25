@@ -150,6 +150,8 @@ struct Client {
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     families: Vec<Family>,
     rows: BTreeMap<(Prefix, u32), String>,
+    /// Rows from before the last resend that did not come again.
+    owed: BTreeSet<(Prefix, u32)>,
     ends: Vec<Family>,
     policy: Option<PolicyChain>,
     parked: bool,
@@ -165,6 +167,10 @@ struct Client {
     waited: [bool; 2],
     /// Refreshes it asked for and may still be answered.
     asked: [usize; 2],
+    /// How many messages the actor had applied before the poll that queued each
+    /// unread update, and before the last marker of each family.
+    queued_at: VecDeque<usize>,
+    marker_at: [usize; 2],
     messages: usize,
     received: usize,
 }
@@ -182,6 +188,7 @@ impl Client {
             rx,
             families: families.to_vec(),
             rows: BTreeMap::new(),
+            owed: BTreeSet::new(),
             ends: Vec::new(),
             policy: None,
             parked: false,
@@ -192,6 +199,8 @@ impl Client {
             quiet_marker: [false; 2],
             waited: [false; 2],
             asked: [0; 2],
+            queued_at: VecDeque::new(),
+            marker_at: [0; 2],
             messages: 0,
             received: 0,
         }
@@ -213,6 +222,10 @@ impl Client {
         let mut ends = Vec::new();
         while let Ok(update) = self.rx.try_recv() {
             self.messages += 1;
+            let queued_at = self.queued_at.pop_front().unwrap_or(0);
+            for end in &update.end_of_rib {
+                self.marker_at[slot(*end)] = queued_at;
+            }
             if setting("HOLD_TRACE", 0) != 0 && context != "reference" {
                 let announced: Vec<_> = update.announce.iter().map(|row| row.prefix).collect();
                 eprintln!(
@@ -224,6 +237,7 @@ impl Client {
             }
             for key in update.unicast_withdrawals() {
                 let old = self.rows.remove(key);
+                self.owed.remove(key);
                 // A held route stays until the release, unless we injected it.
                 // A client that was away may get a withdrawal of an injected
                 // route that it no longer has, and so may, outside a hold, a
@@ -248,6 +262,7 @@ impl Client {
                     row.prefix
                 );
                 self.received += 1;
+                self.owed.remove(&(row.prefix, row.path_id));
                 self.rows.insert(
                     (row.prefix, row.path_id),
                     format!(
@@ -306,6 +321,8 @@ struct Shape {
     otc: bool,
     reject: bool,
     deny: bool,
+    /// The neighbor whose session ended and left its routes long-lived stale.
+    stale: Option<u8>,
 }
 
 /// An export policy that tags with `tag` and denies what `bits` choose.
@@ -361,6 +378,11 @@ struct World {
     deleted: BTreeSet<u8>,
     /// When each key last changed, in steps.
     touched: BTreeMap<Prefix, u64>,
+    /// Which message last changed each key, if a plain UPDATE did.
+    changed_by: BTreeMap<Prefix, usize>,
+    /// Messages sent, and those before the actor last had nothing left to do.
+    sent: usize,
+    applied: usize,
     clock: u64,
     sessions: u64,
     txn: u64,
@@ -528,6 +550,15 @@ fn inject(route: Route) -> RibUpdate {
 type Wanted = (u8, Vec<Family>, Option<PolicyChain>);
 
 /// The tables of `clients` in a new manager that never held anything.
+/// The session of `n` ends, and its routes stay as long-lived stale ones.
+fn long_lived_stale(n: u8, session: u64) -> RibUpdate {
+    let mut down = gr_with_llgr(id(n), 0, BOTH.to_vec(), BOTH.to_vec(), 1_000_000);
+    if let RibUpdate::PeerGracefulRestart { session_id, .. } = &mut down {
+        *session_id = session;
+    }
+    down
+}
+
 fn reference(input: &Input, shape: Shape, clients: &[Wanted]) -> Vec<Table> {
     let (_, clients) = reference_manager(input, shape, clients);
     clients.iter().map(Client::table).collect()
@@ -568,6 +599,10 @@ fn reference_manager(input: &Input, shape: Shape, clients: &[Wanted]) -> (RibMan
             manager.handle_update(routes(n, 1, chunk.to_vec(), vec![]));
             drain_route_chunks(&mut manager);
         }
+    }
+    if let Some(n) = shape.stale {
+        manager.handle_update(long_lived_stale(n, 1));
+        drain_source_departure(&mut manager);
     }
     TEST_PAGE_ROWS.set(page);
     for client in &mut out {
@@ -625,6 +660,7 @@ impl World {
             otc: false,
             reject: false,
             deny: false,
+            stale: None,
         };
         adjust(&mut shape, &mut pick);
         let (tx, rx) = mpsc::channel(8);
@@ -664,6 +700,9 @@ impl World {
             holds: Default::default(),
             deleted: BTreeSet::new(),
             touched: BTreeMap::new(),
+            changed_by: BTreeMap::new(),
+            sent: 0,
+            applied: 0,
             clock: 1,
             sessions: 0,
             txn: 0,
@@ -698,7 +737,10 @@ impl World {
         let mut message = Some(message);
         for _ in 0..100_000 {
             match self.tx.try_send(message.take().unwrap()) {
-                Ok(()) => return,
+                Ok(()) => {
+                    self.sent += 1;
+                    return;
+                }
                 Err(mpsc::error::TrySendError::Full(back)) => message = Some(back),
                 Err(error) => panic!("{}: {error}", self.context),
             }
@@ -719,9 +761,13 @@ impl World {
         .await;
         assert!(!ended, "{}: the actor ended", self.context);
         tokio::task::yield_now().await;
+        for client in &mut self.clients {
+            client.queued_at.resize(client.rx.len(), self.applied);
+        }
         let idle = !flag.0.load(Ordering::Relaxed);
         self.read();
         if idle && self.tx.capacity() == self.tx.max_capacity() {
+            self.applied = self.sent;
             for client in self.clients.iter_mut().filter(|client| !client.parked) {
                 for (slot, hold) in self.holds.iter().enumerate() {
                     client.quiet_rows[slot] |= hold.holds_rows();
@@ -785,7 +831,8 @@ impl World {
                 continue;
             }
             // A key that nothing changed since the client joined, or since its
-            // family's release was asked for, must be right at the marker.
+            // family's release was asked for, must be right at the marker. So
+            // must one whose last change was applied before the marker was queued.
             let expected = reference(
                 &self.input,
                 self.shape,
@@ -804,7 +851,11 @@ impl World {
                 ends.iter().any(|end| slot(*end) == slot_of(prefix))
                     && !hold.holds_rows()
                     && !refreshing
-                    && self.touched.get(prefix).is_none_or(|at| *at < since)
+                    && (self.touched.get(prefix).is_none_or(|at| *at < since)
+                        || self
+                            .changed_by
+                            .get(prefix)
+                            .is_some_and(|at| *at <= client.marker_at[slot_of(prefix)]))
             };
             for prefix in expected.keys().chain(got.keys()).filter(stable) {
                 assert_eq!(
@@ -819,6 +870,19 @@ impl World {
             }
             self.seen.ends += 1;
         }
+    }
+
+    /// `prefix` changes with a message that is not sent yet.
+    fn touch(&mut self, prefix: Prefix) {
+        self.touched.insert(prefix, self.clock);
+        self.changed_by.remove(&prefix);
+    }
+
+    /// The UPDATE just sent changed `prefixes`.
+    fn sent_changes(&mut self, prefixes: impl IntoIterator<Item = Prefix>) {
+        let at = self.sent;
+        self.changed_by
+            .extend(prefixes.into_iter().map(|prefix| (prefix, at)));
     }
 
     fn session(&self, n: u8) -> Option<u64> {
@@ -911,7 +975,7 @@ impl World {
             if announced.iter().any(known) || !families.contains(&BOTH[slot_of(&prefix)]) {
                 continue;
             }
-            self.touched.insert(prefix, self.clock);
+            self.touch(prefix);
             self.input
                 .entry(n)
                 .or_default()
@@ -919,7 +983,9 @@ impl World {
             announced.push(row);
         }
         self.log(|| format!("{n} announces {}", announced.len()));
+        let changed: Vec<_> = announced.iter().map(|row| row.prefix).collect();
         self.send(routes(n, session, announced, vec![])).await;
+        self.sent_changes(changed);
     }
 
     fn take_rows(&mut self, n: u8, count: usize) -> Vec<(Prefix, u32)> {
@@ -933,7 +999,7 @@ impl World {
             let rows = self.input.get_mut(&n).unwrap();
             let key = *rows.keys().nth(at).unwrap();
             rows.remove(&key);
-            self.touched.insert(key.0, self.clock);
+            self.touch(key.0);
             gone.push(key);
         }
         gone
@@ -946,7 +1012,9 @@ impl World {
         self.clock += 1;
         let gone = self.take_rows(n, count);
         self.log(|| format!("{n} withdraws {}", gone.len()));
+        let changed: Vec<_> = gone.iter().map(|key| key.0).collect();
         self.send(routes(n, session, vec![], gone)).await;
+        self.sent_changes(changed);
     }
 
     async fn local(&mut self) {
@@ -968,7 +1036,7 @@ impl World {
         }
         let prefix = key(self.next(KEYS));
         let row = self.row(LOCAL, prefix);
-        self.touched.insert(prefix, self.clock);
+        self.touch(prefix);
         let rows = self.input.entry(LOCAL).or_default();
         rows.insert((prefix, 0), row.clone());
         self.log(|| format!("local {prefix:?}"));
@@ -1032,7 +1100,7 @@ impl World {
             self.refreshing.remove(&(n, slot));
         }
         for (prefix, _) in self.input.remove(&n).unwrap_or_default().into_keys() {
-            self.touched.insert(prefix, self.clock);
+            self.touch(prefix);
         }
         self.clock += 1;
         for hold in &mut self.holds {
@@ -1100,7 +1168,7 @@ impl World {
             self.refreshing.entry((n, slot)).or_default().extend(keys);
         }
         for (prefix, _) in gone {
-            self.touched.insert(prefix, self.clock);
+            self.touch(prefix);
         }
         for message in receive_only_waiter(id(n), winner, &BOTH) {
             self.send(message).await;
@@ -1138,7 +1206,7 @@ impl World {
         };
         self.clock += 1;
         for prefix in gone {
-            self.touched.insert(prefix, self.clock);
+            self.touch(prefix);
         }
         self.clock += 1;
         let hold = &mut self.holds[slot(family)];
@@ -1435,13 +1503,7 @@ impl World {
             19 => {
                 if n <= CLIENTS && self.session(n).is_some() {
                     self.log(|| format!("resend to {n}"));
-                    let (reply, _) = oneshot::channel();
-                    self.send(RibUpdate::RefreshPeerOutbound {
-                        peer: id(n),
-                        reply,
-                        done: None,
-                    })
-                    .await;
+                    self.resend(n).await;
                 }
             }
             20 => {
@@ -1487,6 +1549,20 @@ impl World {
 
 impl World {
     /// Every neighbor finishes, then the clients read until nothing moves.
+    /// The operator asks for `n`'s whole table again.
+    async fn resend(&mut self, n: u8) {
+        if let Some(client) = self.clients.iter_mut().find(|client| client.n == n) {
+            client.owed = client.rows.keys().copied().collect();
+        }
+        let (reply, _) = oneshot::channel();
+        self.send(RibUpdate::RefreshPeerOutbound {
+            peer: id(n),
+            reply,
+            done: None,
+        })
+        .await;
+    }
+
     async fn finish(&mut self) {
         for n in 1..=PEERS {
             for family in BOTH {
@@ -1571,6 +1647,13 @@ impl World {
                 self.context,
                 client.n,
                 client.families
+            );
+            assert!(
+                client.owed.is_empty(),
+                "{}: a resend to client {} left out {:?}",
+                self.context,
+                client.n,
+                client.owed
             );
             self.seen.tables += 1;
             self.seen.rows += expected.len();
@@ -1951,6 +2034,14 @@ impl World {
         for _ in 0..self.next(20) {
             self.poll().await;
         }
+        // Whatever a release does, it does not end a resend.
+        if self.shape.blackholes && self.next(3) == 0 {
+            let client = 1 + u8::try_from(self.next(CLIENTS.into())).unwrap();
+            self.resend(client).await;
+            for _ in 0..self.next(6) {
+                self.poll().await;
+            }
+        }
         // Without a failback the hold ends here. With one its rows go out, a
         // second one stops the release, and later its rows go out again.
         let again = self.next(3) == 0;
@@ -1997,24 +2088,102 @@ impl World {
                     }
                 }
                 13 if self.next(2) == 0 => {
-                    let (reply, _) = oneshot::channel();
-                    self.send(RibUpdate::RefreshPeerOutbound {
-                        peer: id(client),
-                        reply,
-                        done: None,
-                    })
-                    .await;
+                    self.resend(client).await;
                 }
                 14 if self.next(3) == 0 && !self.shape.kinds.contains(&Kind::PerClientBest) => {
                     self.reload(Some(client)).await;
                 }
-                15 if !again && self.next(3) == 0 => {
+                15 if !again && self.shape.stale != Some(n) && self.next(3) == 0 => {
                     self.leave(n, false).await;
                     self.join(n).await;
                 }
                 _ => {}
             }
+            if self.shape.blackholes {
+                self.control(client).await;
+            }
         }
+    }
+
+    /// Something other than a neighbor's route, in half of the steps.
+    async fn control(&mut self, client: u8) {
+        match self.next(16) {
+            0..=3 => self.local().await,
+            4 if self.shape.limits => {
+                let limit = [None, Some(20), Some(200)][self.next(3)];
+                self.limit(BTreeMap::from([(client, [limit; 2])])).await;
+            }
+            5 | 6 => {
+                let family = BOTH[self.next(2)];
+                let asking = self.clients.iter_mut().find(|c| c.n == client);
+                let Some(session_id) = asking.map(|asking| {
+                    asking.asked[slot(family)] += 1;
+                    asking.session
+                }) else {
+                    return;
+                };
+                self.send(RibUpdate::RouteRefreshRequest {
+                    queued: Arc::default(),
+                    peer: id(client),
+                    session_id,
+                    afi: family.0,
+                    safi: family.1,
+                })
+                .await;
+            }
+            7 if self.shape.kind(client) == Kind::Plain && self.next(2) == 0 => {
+                self.reload(Some(client)).await;
+            }
+            8 if self.shape.stale.is_none()
+                && self.refreshing.is_empty()
+                && self.holds.iter().all(|hold| hold.released) =>
+            {
+                let n = 7 + u8::try_from(self.next(2)).unwrap();
+                let Some(session) = self.senders.remove(&n) else {
+                    return;
+                };
+                self.log(|| format!("{n} leaves long-lived stale routes"));
+                self.clock += 1;
+                for (prefix, _) in self.input.get(&n).cloned().unwrap_or_default().into_keys() {
+                    self.touch(prefix);
+                }
+                self.clock += 1;
+                self.shape.stale = Some(n);
+                self.send(long_lived_stale(n, session)).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The same with denied, withheld and rejected routes, injected blackholes,
+/// limits, refreshes and policy changes.
+#[tokio::test(start_paused = true)]
+async fn random_releases_beside_a_first_table_with_route_controls() {
+    let first = setting("HOLD_FIRST", 0);
+    for seed in first..first + setting("HOLD_SEEDS", 60) {
+        let limit = [None, None, None, Some(4_000)][usize::try_from(seed % 4).unwrap()];
+        let mut world = World::shaped(seed, limit, |shape, pick| {
+            shape.kinds = match pick(3) {
+                0 => [Kind::Plain; 3],
+                1 => [Kind::PerClientBest; 3],
+                _ => [Kind::Plain, Kind::PerClientBest, Kind::Plain],
+            };
+            shape.reflector = false;
+            shape.threshold = 1;
+            shape.build = [1, usize::MAX][pick(2)];
+            shape.page = 2 + pick(6);
+            shape.blackholes = true;
+            shape.rs = pick(3) == 0;
+            shape.otc = pick(4) == 0;
+            shape.reject = pick(3) == 0;
+            shape.deny = pick(2) == 0;
+            shape.limits = pick(3) == 0;
+        });
+        world.release_beside_first_tables().await;
+        world.finish().await;
+        world.compare();
+        world.compare_denials().await;
     }
 }
 
@@ -2076,7 +2245,7 @@ impl World {
         let gone: Vec<_> = held.into_iter().skip(at).take(count).collect();
         for key in &gone {
             self.input.get_mut(&n).unwrap().remove(key);
-            self.touched.insert(key.0, self.clock);
+            self.touch(key.0);
         }
         let session = self.session(n).unwrap();
         self.send(routes(n, session, vec![], gone)).await;
@@ -2152,13 +2321,7 @@ impl World {
                     self.limit(BTreeMap::from([(client, [limit; 2])])).await;
                 }
                 _ => {
-                    let (reply, _) = oneshot::channel();
-                    self.send(RibUpdate::RefreshPeerOutbound {
-                        peer: id(client),
-                        reply,
-                        done: None,
-                    })
-                    .await;
+                    self.resend(client).await;
                 }
             }
         }
