@@ -19,13 +19,13 @@ use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::update::{CohortPreparation, DestinationPreparation};
 use rustbgpd_rib::{
     ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyReplacement,
-    PeerExportPolicyRestoreReceipt, RibCommandError, RibUpdate,
+    PeerExportPolicyRestoreReceipt, RetainedRows, RibCommandError, RibUpdate,
 };
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::StateQueryOutcome;
 use rustbgpd_transport::handle::ImportLimits;
 use tokio::sync::oneshot;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{
     Config, RFC8212_MISSING_IMPORT_POLICY, is_reserved_rfc8212_deny,
@@ -3666,6 +3666,35 @@ impl PeerManager {
         Ok(applied)
     }
 
+    /// Grouped batches follow first-member order; ungrouped members go last.
+    pub(super) fn planned_update_group_batches(
+        planned_len: usize,
+        labels: Option<&[String]>,
+    ) -> Vec<Vec<usize>> {
+        let Some(labels) = labels.filter(|labels| labels.len() == planned_len) else {
+            return vec![(0..planned_len).collect()];
+        };
+        let mut batches: Vec<Vec<usize>> = Vec::new();
+        let mut group_labels: Vec<&str> = Vec::new();
+        let mut ungrouped: Vec<usize> = Vec::new();
+        for (index, label) in labels.iter().enumerate() {
+            if label.starts_with("group:") {
+                if let Some(position) = group_labels.iter().position(|known| *known == label) {
+                    batches[position].push(index);
+                } else {
+                    group_labels.push(label);
+                    batches.push(vec![index]);
+                }
+            } else {
+                ungrouped.push(index);
+            }
+        }
+        if !ungrouped.is_empty() {
+            batches.push(ungrouped);
+        }
+        batches
+    }
+
     /// A singleton or the members not promoted. Each batch completes its
     /// refreshes before the next batch starts, under the same walk budget.
     #[expect(
@@ -3793,50 +3822,41 @@ impl PeerManager {
                 self.serve_walk_events(&mut context.forward).await;
             }
             if !planned.is_empty() {
-                // The group's deferred RIB steps as one batch: a later group of
-                // the pair joins the destination group the first one built. A
-                // failure leaves it unknown which of the batch's members the RIB
-                // moved; the rollback restores every captured prior either way,
-                // since a member can also register with the RIB mid-walk and
-                // that registration installs the chain its session already
-                // holds.
+                let peer_keys: Vec<PeerKey> = planned
+                    .iter()
+                    .map(|(_, plan)| plan.peer_key.clone())
+                    .collect();
+                let replacements: Vec<PeerExportPolicyReplacement> = planned
+                    .iter()
+                    .map(|(target, plan)| PeerExportPolicyReplacement {
+                        original_registration: None,
+                        peer: self.rib_peer_of(&plan.peer_key),
+                        export_policy: target.export_policy.clone(),
+                    })
+                    .collect();
+                if let Err(message) = self
+                    .apply_authoritative_batches_by_group(
+                        &peer_keys,
+                        &replacements,
+                        &mut context.forward,
+                        context.operator_reads,
+                    )
+                    .await
                 {
-                    let peer_keys: Vec<PeerKey> = planned
-                        .iter()
-                        .map(|(_, plan)| plan.peer_key.clone())
-                        .collect();
-                    let replacements: Vec<PeerExportPolicyReplacement> = planned
-                        .iter()
-                        .map(|(target, plan)| PeerExportPolicyReplacement {
-                            original_registration: None,
-                            peer: self.rib_peer_of(&plan.peer_key),
-                            export_policy: target.export_policy.clone(),
-                        })
-                        .collect();
-                    let batch = self
-                        .apply_export_policy_replacements_authoritatively(
-                            &peer_keys,
-                            &replacements,
-                            &mut context.forward,
-                            context.operator_reads,
+                    let apply_error = PolicyApplyFailure {
+                        code: RuntimeConfigPolicyFailureCode::RibApplyRejected,
+                        message,
+                        refresh_delivery_began: false,
+                    };
+                    return Err(self
+                        .fail_authoritative_walk(
+                            applied,
+                            context,
+                            require_clean_convergence,
+                            peer_keys[0].address,
+                            &apply_error,
                         )
-                        .await;
-                    if let Err(message) = batch {
-                        let apply_error = PolicyApplyFailure {
-                            code: RuntimeConfigPolicyFailureCode::RibApplyRejected,
-                            message,
-                            refresh_delivery_began: false,
-                        };
-                        return Err(self
-                            .fail_authoritative_walk(
-                                applied,
-                                context,
-                                require_clean_convergence,
-                                peer_keys[0].address,
-                                &apply_error,
-                            )
-                            .await);
-                    }
+                        .await);
                 }
                 // The group's Route Refreshes follow its own commit, not the
                 // pair's or the walk's: until a member's refresh, its `AdjRibIn`
@@ -4635,7 +4655,7 @@ impl PeerManager {
                 let mut result = Ok(());
                 for (keys, batch) in batch_keys.chunks(width).zip(replacements.chunks(width)) {
                     result = self
-                        .apply_export_policy_replacements_authoritatively(
+                        .apply_authoritative_batches_by_group(
                             keys,
                             batch,
                             &mut budget,
@@ -5136,11 +5156,104 @@ impl PeerManager {
         self.await_with_readiness(transition, operator_reads).await
     }
 
+    /// The update-group label of each member, in order. `None` when the query
+    /// fails: a dropped reply leaves the budget to one unsplit command, but a
+    /// query that times out has spent it, and that command then fails the walk.
+    async fn peer_policy_update_groups(
+        &mut self,
+        peer_keys: &[PeerKey],
+        budget: &mut LazyRibBudget,
+        operator_reads: OperatorReadAdmission,
+    ) -> Option<Vec<String>> {
+        let deadline = budget.deadline();
+        let rib_tx = self.rib_tx.clone();
+        let peers: Vec<PeerId> = peer_keys
+            .iter()
+            .map(|peer_key| self.rib_peer_of(peer_key))
+            .collect();
+        let request = async move {
+            let (reply, response) = oneshot::channel();
+            admit_rib_command_before(
+                &rib_tx,
+                deadline,
+                RibUpdate::QueryNeighborRibSnapshots {
+                    peers,
+                    comparison: None,
+                    include_retained: RetainedRows::None,
+                    reply,
+                },
+            )
+            .await?;
+            match response.await {
+                Err(_) => Err("RIB manager dropped the update-group query reply".to_string()),
+                Ok(snapshot) => Ok(snapshot
+                    .snapshots
+                    .into_iter()
+                    .map(|row| row.outbound.update_group)
+                    .collect()),
+            }
+        };
+        let outcome = self
+            .await_with_readiness(tokio::time::timeout_at(deadline, request), operator_reads)
+            .await;
+        self.drain_readiness_queries().await;
+        if let Ok(Ok(labels)) = outcome {
+            budget.progressed();
+            self.serve_walk_events(budget).await;
+            Some(labels)
+        } else {
+            debug!("update-group query failed; not splitting the batch");
+            None
+        }
+    }
+
+    /// Send one authoritative batch per current update group, so the RIB can
+    /// build each destination in pages. A later chunk of the pair joins the
+    /// destinations an earlier one built.
+    ///
+    /// A failure leaves it unknown which members of its batch the RIB moved,
+    /// and the groups before it may already be committed. The rollback
+    /// restores every captured prior either way, since a member can also
+    /// register with the RIB mid-walk and that registration installs the
+    /// chain its session already holds.
+    async fn apply_authoritative_batches_by_group(
+        &mut self,
+        peer_keys: &[PeerKey],
+        replacements: &[PeerExportPolicyReplacement],
+        budget: &mut LazyRibBudget,
+        operator_reads: OperatorReadAdmission,
+    ) -> Result<(), String> {
+        let labels = if replacements.len() > 1 {
+            self.peer_policy_update_groups(peer_keys, budget, operator_reads)
+                .await
+        } else {
+            None
+        };
+        for group in Self::planned_update_group_batches(replacements.len(), labels.as_deref()) {
+            let keys: Vec<PeerKey> = group
+                .iter()
+                .map(|&index| peer_keys[index].clone())
+                .collect();
+            let batch: Vec<PeerExportPolicyReplacement> = group
+                .iter()
+                .map(|&index| replacements[index].clone())
+                .collect();
+            self.apply_export_policy_replacements_authoritatively(
+                &keys,
+                &batch,
+                budget,
+                operator_reads,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// Complete a cohort handoff through the batched authoritative RIB seam.
     ///
     /// Session chains were already applied during cohort setup. One RIB
-    /// command carries every replacement of the cohort: the RIB recomputes
-    /// the memberships together, shares the destination-group build and the
+    /// command carries every replacement of this batch, normally the members
+    /// of one update group: the RIB recomputes the memberships together, shares the destination-group build and the
     /// old→new wire delta across the cohort, and runs ONE distribution pass
     /// — instead of one full-table resync per member. Peers no longer
     /// registered in the RIB are skipped inside the batch (a reconnect

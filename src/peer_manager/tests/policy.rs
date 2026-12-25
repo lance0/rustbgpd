@@ -3379,3 +3379,29 @@ remote_asn = 65002
         "the sibling is not re-evaluated"
     );
 }
+
+#[test]
+fn split_policy_batch_groups_follow_first_member_and_ungrouped_last() {
+    use crate::peer_manager::PeerManager;
+
+    let labels = vec![
+        "group:2".to_string(),
+        "group:1".to_string(),
+        "group:2".to_string(),
+        "policy_peer_context".to_string(),
+        "group:1".to_string(),
+        String::new(),
+    ];
+    assert_eq!(
+        PeerManager::planned_update_group_batches(6, Some(&labels)),
+        vec![vec![0, 2], vec![1, 4], vec![3, 5]]
+    );
+    assert_eq!(
+        PeerManager::planned_update_group_batches(3, None),
+        vec![vec![0, 1, 2]]
+    );
+    assert_eq!(
+        PeerManager::planned_update_group_batches(3, Some(&labels[..2])),
+        vec![vec![0, 1, 2]]
+    );
+}

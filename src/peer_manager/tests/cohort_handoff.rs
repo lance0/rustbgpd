@@ -4540,7 +4540,7 @@ async fn cohort_rollback_restore_commands(
             ))
             .unwrap();
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } =
-            rib_commands.recv().await.unwrap()
+            recv_after_clean_restore(&mut rib_commands).await.unwrap()
         else {
             panic!("expected batched authoritative RIB command");
         };

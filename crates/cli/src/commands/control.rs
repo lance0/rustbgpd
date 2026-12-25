@@ -391,6 +391,14 @@ fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
             neighbor.address, neighbor.reason
         ));
     }
+    let keeps = prepared.neighbors.iter().map(|n| n.keeps_routes_seconds);
+    if let Some(shortest) = keeps.filter(|seconds| *seconds > 0).min() {
+        lines.push(String::new());
+        lines.push(format!(
+            "After the stop, the daemon must be back within {}, or the first neighbor removes its routes.",
+            output::format_duration(shortest)
+        ));
+    }
     lines
 }
 
@@ -514,11 +522,12 @@ mod tests {
             keeps_routes_seconds: seconds,
             reason: reason.to_owned(),
         };
-        let prepared = PrepareRestartResponse {
+        let mut prepared = PrepareRestartResponse {
             valid_seconds: 300,
             neighbors: vec![
                 neighbor("192.0.2.1", true, 120, "graceful restart"),
                 neighbor("192.0.2.2", false, 0, "no graceful restart"),
+                neighbor("192.0.2.3", false, 40, "notification graceful restart"),
             ],
         };
         assert_eq!(
@@ -530,6 +539,9 @@ mod tests {
                 "--------------------------------------------------------------------------------",
                 "192.0.2.1                                00:02:00      graceful restart",
                 "192.0.2.2                                no            no graceful restart",
+                "192.0.2.3                                00:00:40      notification graceful restart",
+                "",
+                "After the stop, the daemon must be back within 00:00:40, or the first neighbor removes its routes.",
             ]
         );
         assert_eq!(
@@ -542,8 +554,18 @@ mod tests {
                      "keeps_routes_seconds": 120, "reason": "graceful restart"},
                     {"address": "192.0.2.2", "without_notification": false,
                      "keeps_routes_seconds": 0, "reason": "no graceful restart"},
+                    {"address": "192.0.2.3", "without_notification": false,
+                     "keeps_routes_seconds": 40, "reason": "notification graceful restart"},
                 ],
             })
+        );
+        // No neighbor keeps routes, so there is no time to be back in.
+        prepared
+            .neighbors
+            .retain(|neighbor| neighbor.keeps_routes_seconds == 0);
+        assert_eq!(
+            prepared_restart_lines(&prepared).last().unwrap(),
+            "192.0.2.2                                no            no graceful restart"
         );
         let canceled = PrepareRestartResponse::default();
         assert_eq!(
