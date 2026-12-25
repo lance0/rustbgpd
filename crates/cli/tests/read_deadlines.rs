@@ -55,7 +55,19 @@ fn assert_read_timeout(output: &Output, rpc: &str) {
     assert!(error.contains("response timed out"), "{error}");
 }
 
+/// Each case waits for the CLI's 30-second deadline, so they wait together.
 #[tokio::test]
+async fn stalled_reads_stop_at_the_response_deadline() {
+    tokio::join!(
+        evpn_explain_stops_at_response_deadline(),
+        config_status_and_history_have_lightweight_read_deadlines(),
+        established_tcp_and_unix_requests_stop_at_response_deadline(),
+        response_headers_do_not_end_tcp_or_unix_deadline(),
+        later_rib_page_timeout_never_prints_a_partial_listing(),
+        json_lines_emits_route_before_stalled_page_and_omits_end_on_timeout(),
+    );
+}
+
 async fn evpn_explain_stops_at_response_deadline() {
     let server = test_support::spawn_mock_server(None).await;
     server
@@ -79,7 +91,6 @@ async fn evpn_explain_stops_at_response_deadline() {
     assert!(server.state.last_explain_evpn.lock().await.is_some());
 }
 
-#[tokio::test]
 async fn config_status_and_history_have_lightweight_read_deadlines() {
     let server = test_support::spawn_mock_server(None).await;
     server
@@ -97,7 +108,6 @@ async fn config_status_and_history_have_lightweight_read_deadlines() {
     assert_eq!(server.state.config_apply_calls.load(Ordering::SeqCst), 0);
 }
 
-#[tokio::test]
 async fn established_tcp_and_unix_requests_stop_at_response_deadline() {
     let tcp = test_support::spawn_mock_server(None).await;
     let directory = tempfile::tempdir().unwrap();
@@ -169,7 +179,6 @@ async fn stall_response_body<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S) {
     }
 }
 
-#[tokio::test]
 async fn response_headers_do_not_end_tcp_or_unix_deadline() {
     let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = format!("http://{}", tcp.local_addr().unwrap());
@@ -229,7 +238,6 @@ async fn later_page_stalls(json: bool) {
     assert_eq!(requests[1].page_token, "second-page");
 }
 
-#[tokio::test]
 async fn later_rib_page_timeout_never_prints_a_partial_listing() {
     tokio::join!(later_page_stalls(false), later_page_stalls(true));
 }
@@ -289,7 +297,6 @@ async fn only_large_unbounded_human_walks_offer_the_streaming_hint_once() {
     }
 }
 
-#[tokio::test]
 async fn json_lines_emits_route_before_stalled_page_and_omits_end_on_timeout() {
     let server = test_support::spawn_mock_server(None).await;
     seed_first_route_page(&server).await;

@@ -139,11 +139,17 @@ disconnect and return. A can also open and close a refresh window.
 |---|---|
 | `Decision` | `first_group_order.rs`: `primary_intake_for`, `intake_for`, `reload_route_intake`, `marker_passes_retained_end`, `holds_earlier_input_of`, `first_group_writer_affects_peer` |
 | `Dispatch` with `shared` | `route_refresh.rs`: `take_refresh_cohort`; `first_group_order.rs`: `parked_head_applies` |
+| `Waiting`, `writer` | `first_group_build.rs`: `first_group_pending_writer`, `held_for_denial_records`, `clients_lacking_denials` |
 | `Commit` | `first_group_order.rs`: `take_first_group_deferred_intent` |
 
 TLC explores four arrivals with a build of two pages. In half of the runs
 the reload builds its own table, which admits only routes. In half, a second
 change for another client keeps the window waiting after the first commit.
+A reload can also wait first until its clients' records of denied paths are
+complete. It then holds the window under the general rules, and under the
+stricter ones from the page at which its own build starts. The model does
+not drop a reload whose caller gave up. Rust stops that wait and skips the
+command, and the window goes on as after a commit.
 The table is one visible prefix for A and two for B. The window holds two
 messages where Rust holds eight. The model leaves out a full window that
 also holds policy commands, an armed timer (which runs the window in

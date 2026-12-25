@@ -126,6 +126,7 @@ impl RustbgpdTcpStream {
         }
         Ok(())
     }
+
     #[cfg(test)]
     pub(crate) fn nodelay(&self) -> io::Result<bool> {
         match &self.inner {

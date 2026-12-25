@@ -676,5 +676,6 @@ fn a_full_record_is_read_once_per_client() {
     stopped_tables_held_again(Stop::Lag, 1, 32, None);
 }
 
+mod live_work;
 mod one_sender;
 mod random;

@@ -68,9 +68,20 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
 * **First and replay:** in a second run there is no pending distribution
   at admission. Both jobs can scan then, but only a boundary can finish.
   A one-chunk message adds zero or one page of distinct repairs per job.
-  At one page per message, each job can spend every turn replacing a
-  drained page without overflowing the four-page log. This run isolates
-  coalesced repairs, not ordered-log drains or new joins.
+  At one page per message, each job could spend every turn replacing a
+  drained page without overflowing the four-page log. The replay's
+  catch-up ends that: at a boundary it sends page after page. Its time
+  limit can cut the turn to one page, its writer can refuse the borrowed
+  slot, and the last page of its unfinished turns takes the one-turn path.
+  We scale four pages of repairs to two, eight pages in a turn to three and
+  64 pages in unfinished turns to six. The first build ends because the replay does.
+  An endless supply of new replays beside it is not modeled. This run
+  isolates coalesced repairs, not ordered-log drains.
+* **Clients:** two replays take turns in step with one-chunk messages, so
+  that one meets only open batches and the other only boundaries. Whenever
+  `b` ends, a new client takes its place. The changed keys fit the log, so
+  no restart can end a replay. `a` still ends, because a boundary serves
+  the first replay in the queue that is owed a catch-up.
 * **Per-client best:** after discovery, two crowded keys need repeated
   ranking. A losing-path change can invalidate a partial rank or queue a
   completed key again. The lone founder borrows up to four turns after
@@ -80,14 +91,24 @@ not perpetual replacement, closed writers or starvation by other actor lanes.
   that many normal turns before borrowing again after exhaustion.
 * **Reload:** the same four-page suffix with one input page per poll at most.
   Closing discovery seals intake (empty residual frontier here); 64 behind
-  turns cause counted retirement and fallback. Both paths finish.
+  turns cause counted retirement and fallback. Both paths finish. The build
+  pages also compare the new table with the old one, which the model leaves
+  out: the old table is read once, and behind the sealed intake nothing adds
+  to its change log.
+* **Records of denied paths** follow a shared move in pages of their own.
+  They are not modeled either. Their list is fixed when the clients move,
+  input adds nothing to it, and every page finishes at least one entry. A
+  reload of the same clients waits for them, and then the pages get as much
+  time as the input.
 * **Departure:** four detached pages. Independent input cannot grow that
   inventory and conflicting input waits. All pages finish.
 
-The recipe requires a `Completes` cycle (TLC exit 13) for dense first
-build, coalescing replay and over-budget ranks. It also requires cycles
-when a temporary edit removes the boost, shares one alternator, rotates
-a stalled head, skips the join or forgets log charges. Shortening the
+The recipe requires a `Completes` cycle (TLC exit 13) for over-budget
+ranks. It also requires cycles when a temporary edit removes the boost,
+shares one alternator, rotates a stalled head, skips the join or forgets
+log charges. For replays it removes the catch-up, offers it only to the
+front of the queue, stops counting unfinished turns, or stops counting
+turns that did not move the scan. Shortening the
 normal interval must violate `FairShare` (exit 12).
 
 ## Where the rules come from
@@ -116,7 +137,7 @@ if it hadn't already, with one End-of-RIB per negotiated family.
   ended at 3,205. At 1,023 changes per UPDATE the replay ended at poll 210
   and the founder sent at 474, but its own End-of-RIB still followed input.
   Spacing 1,024-row messages 8 ms apart (128,000 changes/s) let both finish
-  during a 384-message feed.
+  during a 384-message feed. This was before the catch-up turn.
 * **Per-client best.** On a 12,000-prefix table the producer alternated one
   losing-path change between two keys. Each cell ran three times with fixed
   gaps and three with random gaps from zero to twice the nominal gap. The
@@ -149,7 +170,8 @@ and bounds when the corresponding owner changes.
 | `Changes`, `Write`, `Page`, `Repair` | `../loc_rib.rs`: `RegistrationScan::record`, `behind`, `repair_turn`, `take_scan_page`; `take_ordered_replay_page` for a shared first table or a private reconcile, which reads the group's table in prefix order before any required buckets |
 | `Recover`, `Reconcile`, `Redirect` | `initial_member_replay.rs`: `recover_initial_member_replay`, `coalesce_rewind`, `move_blocked_policy_member`, `enroll_grouped_reconcile`, `replay_writer_current` |
 | `Retry`, `Overflow`, `Note`, `Whole` | `first_group_build.rs`: `advance_first_group_build_inner`, `count_founder_overflow`, `authoritative_registration_due`, `retire_reload_build`; `initial_member_replay.rs`: `note_paced_fallback`, `recover_initial_member_replay` |
+| `Owed`, `CatchUpTurn`, `Borrows`, `Clients` | `initial_member_replay.rs`: `catch_up_owed`, `catch_up_initial_member`, `catch_up_unfinished`, `service_initial_member_replay` |
 | `Input`, `Serve`, `Shared`, `Access` | `mod.rs`: `run_actor`, `drain_ready_updates`; `initial_member_replay.rs`: `service_initial_member_replay`, `advance_initial_member_replay`; `initial_member_replay/changes.rs`: `take_ordered_turn`, `push`; `first_group_build.rs`: `advance_busy_first_group` |
 | `RankInput`, `RankPoll` | `first_group_build/pcb.rs`: `FirstGroupPcb::advance`, `discard`, `finish_turn`; `first_group_build.rs`: `pcb_burst_due`; `../loc_rib.rs`: `registration_candidate_queued` |
-| `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload` |
+| `ReloadInput`, `ReloadPoll` | `first_group_build.rs`: `first_group_outrun`, `advance_first_group_page`, `commit_authoritative_reload`; `update_groups/reload_comparison.rs`: `walked`, `reload_comparison_settled` |
 | Departure `Poll`, `Finish` | `source_departure.rs`: `classify`, `poll_source_departure_unit`, `advance_departure_retirement_page` |

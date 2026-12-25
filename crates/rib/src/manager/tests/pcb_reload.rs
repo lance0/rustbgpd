@@ -1,14 +1,16 @@
 //! Count full walks, including the paced handback, and check every receiver's winner.
 use super::lifecycle::{test_peer_up, test_routes_received};
 use super::update_groups::{
-    batch_replacements, community_chain, deny_statement, finish_paced_replacements,
+    batch_replacements, community_chain, deny_statement, finish_paced_replacements, run_held_reload,
 };
 use super::*;
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::LargeCommunity;
 
+mod comparison;
 mod denials;
 mod pages;
+mod record_waits;
 
 const RS: u32 = 64512;
 const OLD: u32 = 0xfde8_000b;
@@ -458,6 +460,78 @@ fn a_reload_of_tagged_paths_matches_fresh_clients() {
     }
     eprintln!("shared moves by policy: {shared:?}");
     assert!(shared[..3].iter().all(|&n| n > 0), "{shared:?}");
+}
+
+/// A reload moves the client without control communities and hands the other
+/// one back. Until that one follows, only the path behind a winner gains or
+/// loses the tag that names it. The control index of the new group must
+/// follow: the client counts the rows it was sent.
+#[test]
+fn a_changed_alternate_before_the_first_control_client_reaches_the_index() {
+    for (tagged_first, paged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut exchange = Exchange::with_clients(&community_chain(OLD), &[1, 5], PER_CLIENT_BEST);
+        let announce =
+            |exchange: &mut Exchange, source, pref, rows: std::ops::Range<u16>, tags: &[u32]| {
+                let routes = rows
+                    .map(|i| {
+                        let mut route = make_route_with_lp(prefix(i), source_address(source), pref);
+                        if !tags.is_empty() {
+                            AttrSet::edit(&mut route.attributes, |attrs| {
+                                attrs.push(PathAttribute::Communities(tags.to_vec()));
+                            });
+                        }
+                        route
+                    })
+                    .collect();
+                let update = test_routes_received(peer_v4(source_address(source)), routes);
+                exchange.manager.handle_update(update);
+                drain_route_chunks(&mut exchange.manager);
+                exchange.read();
+            };
+        let tags = |tagged: bool| if tagged { &[64601][..] } else { &[] };
+        // These winners name the client twice, which costs it the shared move.
+        announce(&mut exchange, 3, 300, 0..8, &[RS, 64601]);
+        announce(&mut exchange, 4, 100, 0..8, &[]);
+        // The client's own route wins row 8, so it receives the path behind.
+        announce(&mut exchange, 1, 300, 8..9, &[]);
+        announce(&mut exchange, 4, 100, 8..9, tags(tagged_first));
+
+        let (client, policy) = (exchange.members[0], community_chain(NEW));
+        let (command, mut response) = pages::reload_command(&exchange.members, &policy);
+        if paged {
+            exchange.manager.first_group_build_min_routes = 1;
+            exchange.manager.accept_authoritative_replacement(command);
+            assert!(exchange.manager.first_group_build.is_some());
+            while exchange.manager.first_group_build.is_some() {
+                exchange.manager.advance_first_group_build();
+            }
+        } else {
+            exchange.manager.handle_update(command);
+        }
+        let pending = response.try_recv().unwrap().unwrap();
+        assert_eq!(pending, [client]);
+        while exchange.manager.optional_destination_retirement_active() {
+            exchange.manager.advance_optional_destination_retirement();
+        }
+        exchange.read();
+        let gid = exchange
+            .manager
+            .grouped_member_of(exchange.members[1])
+            .unwrap();
+        assert!(exchange.manager.group_ribs[&gid].prestaged_rs_index_current());
+        announce(&mut exchange, 4, 100, 8..9, tags(!tagged_first));
+
+        finish_paced_replacements(&mut exchange.manager, pending, &policy);
+        exchange.read();
+        assert_eq!(exchange.manager.grouped_member_of(client), Some(gid));
+        let received = exchange.wire[0].contains_key(&(Prefix::V4(prefix(8)), 0));
+        assert_eq!(received, tagged_first);
+        assert_eq!(exchange.wire[0].len(), 8 + usize::from(tagged_first));
+        assert_eq!(
+            exchange.manager.grouped_advertised_count(client),
+            Some(exchange.wire[0].len())
+        );
+    }
 }
 
 /// Repro for the shared per-client-best lane equality suppression:

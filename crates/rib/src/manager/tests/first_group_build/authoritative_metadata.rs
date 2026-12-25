@@ -171,13 +171,11 @@ async fn check_reload_readiness(change_snapshot: bool) {
     let terminal = Arc::new(std::sync::Mutex::new(None));
     let captured = Arc::clone(&terminal);
     let terminal_tx = tx.clone();
-    manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
-        if stage == "shared_inventory" {
-            captured
-                .lock()
-                .unwrap()
-                .get_or_insert_with(|| queue_replacement_readiness(&terminal_tx));
-        }
+    manager.replacement_readiness_test_hook = Some(Arc::new(move |_| {
+        captured
+            .lock()
+            .unwrap()
+            .get_or_insert_with(|| queue_replacement_readiness(&terminal_tx));
     }));
     finish(&mut manager);
     assert_eq!(ack.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
@@ -185,7 +183,7 @@ async fn check_reload_readiness(change_snapshot: bool) {
         .lock()
         .unwrap()
         .take()
-        .expect("terminal inventory checkpoint");
+        .expect("terminal checkpoint");
     assert_eq!(at_commit.try_recv().unwrap(), Err(PolicyTransitionStalled));
     let mut after = queue_replacement_readiness(&tx);
     manager.drain_readiness_queries(None);

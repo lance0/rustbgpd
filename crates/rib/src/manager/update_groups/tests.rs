@@ -6749,13 +6749,9 @@ fn singleton_denials_need_no_inner_table_after_replacement() {
                 assert_eq!(paths.get(&(OTHER1, 0)).unwrap().as_deref(), Some("screen"));
             }
             let mut rows = Vec::new();
-            group
-                .single_best_denials
-                .extend_counter_rows(OTHER1, &mut rows);
+            group.denial_counts.extend_counter_rows(OTHER1, &mut rows);
             assert!(rows.is_empty(), "the source sees none of its own denials");
-            group
-                .single_best_denials
-                .extend_counter_rows(MEMBER, &mut rows);
+            group.denial_counts.extend_counter_rows(MEMBER, &mut rows);
             assert_eq!(
                 rows,
                 [
@@ -8189,7 +8185,7 @@ fn initial_replay_snapshots_source_and_label_counts_before_page_diagnostics() {
         2
     );
     let group = &manager.group_ribs[&PCB_GID];
-    for (label, (total, sources)) in &group.single_best_denials.labels {
+    for (label, (total, sources)) in &group.denial_counts.labels {
         assert!(matches!(label.as_deref(), Some("a" | "b")));
         assert_eq!((*total, sources.get(&MEMBER)), (1, Some(&1)));
     }

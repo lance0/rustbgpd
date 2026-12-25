@@ -1559,6 +1559,7 @@ impl PeerSession {
                     }
                 });
                 Some(crate::NegotiatedSessionState {
+                    restart_negotiated: self.restart_negotiated(negotiated),
                     bmp_peer_up_pending: self.bmp_peer_up_pending(),
                     local_address: self.export_encoder.snapshot().local_addr(),
                     import_next_hop_self: self.pre_policy_next_hop_self(),
@@ -2667,18 +2668,35 @@ impl PeerSession {
         }
     }
 
-    /// The session is Established and the peer negotiated Graceful Restart
-    /// for at least one family (RFC 4724 §5), so a transport failure now
-    /// retains its routes. The `SessionDown` check stays the authority.
+    /// The peer negotiated ordinary or long-lived Graceful Restart for at
+    /// least one family, and the local helper is on. A new connection from the
+    /// peer then ends an Established session (RFC 4724 §5). RFC 9494 §4.1 lets
+    /// a peer skip the ordinary phase by listing no family for it, and §4.2
+    /// still retains its routes. Whether it does here is the RIB's own rule.
+    pub(super) fn restart_negotiated(&self, negotiated: &rustbgpd_fsm::NegotiatedSession) -> bool {
+        self.config.peer.graceful_restart
+            && (negotiated.peer_gr_capable
+                || !rustbgpd_rib::update::retention_phases(
+                    0,
+                    Vec::new(),
+                    &negotiated.peer_llgr_families,
+                    self.config.llgr_stale_time,
+                )
+                .1
+                .is_empty())
+    }
+
+    /// The session is Established and its [`Self::restart_negotiated`] holds,
+    /// so a transport failure now retains its routes. The `SessionDown` check
+    /// stays the authority.
     pub(super) fn graceful_restart_close_applies(&self) -> bool {
         self.fsm.state() == SessionState::Established
-            && self.config.peer.graceful_restart
             && !self.received_hard_reset
             && !self.sent_hard_reset
             && self
                 .negotiated
                 .as_ref()
-                .is_some_and(|neg| neg.peer_gr_capable)
+                .is_some_and(|negotiated| self.restart_negotiated(negotiated))
     }
 
     /// Send Cease/7 (Connection Collision Resolution) if a BGP connection is

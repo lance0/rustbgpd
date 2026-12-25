@@ -18,7 +18,7 @@ use rustbgpd_api::server::ConfigTransactionApplyError;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::PeerConfig;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::RibUpdate;
+use rustbgpd_rib::{OutboundPrefixLimitOwner, RibUpdate};
 use rustbgpd_telemetry::{BgpMetrics, LogThrottle};
 use rustbgpd_transport::SessionNotification;
 use rustbgpd_transport::{
@@ -269,10 +269,10 @@ const RIB_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Every later update the actor sends through the ordered path
 /// (`send_rib_update`, or a flush before a direct send) goes behind them. No
-/// session starts under a label one of them reaps until it is admitted, and
-/// inbound connections are refused meanwhile (see
-/// `refuse_inbound_behind_deferred_cleanup`). An interface-only bind that
-/// would wait for mailbox room (a cleanup queued under its interface's
+/// session starts under a label one of them reaps until it is admitted, nor
+/// any session while one of them has no label. Inbound connections are refused
+/// meanwhile (see `refuse_inbound_behind_deferred_cleanup`). An
+/// interface-only bind that would wait for mailbox room (a cleanup queued under its interface's
 /// label, or no room for its `RebindPeer`) is retried on the reconcile timer
 /// or, from an inbound connection, refused.
 ///
@@ -295,12 +295,15 @@ const RIB_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
 /// after an eviction are refused; a retained neighbor's reconnect from its
 /// own AS resumes the identity it kept. Static adds wait for the cleanup
 /// under their label. The entries are then:
-/// - at most two per identity (its `PeerDeleted` and `ReleasePeer`) that
-///   existed when the mailbox filled or that an operator or reconcile change
-///   has created since;
-/// - at most four for an interface-only neighbor being removed: a retired
-///   endpoint's deletion, the removal's final deletion, its `ReleasePeer` and
-///   its End-of-RIB grace retirement;
+/// - at most three per identity (its `PeerDeleted`, its `ReleasePeer` and the
+///   removal of its outbound limit) that existed when the mailbox filled or
+///   that an operator or reconcile change has created since;
+/// - at most five for an interface-only neighbor being removed: a retired
+///   endpoint's deletion, the removal's final deletion, its `ReleasePeer`,
+///   its End-of-RIB grace retirement and the removal of its outbound limit;
+/// - one removal of an outbound limit per peer group deleted over the API that
+///   had one from the configuration file or a config transaction (the API adds
+///   groups and neighbors without one);
 /// - one `ReleasePeer` per refused operator or reconcile add, or per
 ///   interface-only bind that fails to start;
 /// - one late `PeerDown` per crash replacement made while the mailbox is
@@ -406,11 +409,13 @@ impl DeferredRibUpdates {
         })
     }
 
-    /// Whether a queued update reaps `label`.
+    /// Whether a queued update must reach the RIB before a session starts
+    /// under `label`: it reaps that label, or it has none, so that nothing
+    /// tells which sessions depend on it.
     fn reaps(&self, label: &str) -> bool {
         self.queue
             .iter()
-            .any(|(reaps, _)| reaps.as_deref() == Some(label))
+            .any(|(reaps, _)| reaps.as_deref().is_none_or(|reaped| reaped == label))
     }
 }
 
@@ -2121,6 +2126,22 @@ impl PeerManager {
         Ok(())
     }
 
+    /// The removal of the outbound maximum of a neighbor or peer group that
+    /// the API is about to delete, `None` when it has none. Only a reload and
+    /// a config transaction bring a maximum, and they install the whole table,
+    /// so deletes and adds over the API cannot repeat one. Queued under a
+    /// neighbor's label, it keeps the same neighbor added again behind it; a
+    /// peer group has no label, and every new session stays behind it.
+    fn outbound_prefix_limit_removal(&self, owner: OutboundPrefixLimitOwner) -> Option<RibUpdate> {
+        self.current_config
+            .outbound_prefix_limits()
+            .remove(&owner)
+            .then(|| RibUpdate::ForgetOutboundPrefixLimit {
+                txn: crate::reload::next_outbound_prefix_limit_txn(),
+                owner,
+            })
+    }
+
     /// Send every deferred update, oldest first, serving readiness while the
     /// mailbox is full. Fails once the RIB has exited, which discards them.
     async fn flush_deferred_rib_updates(
@@ -2961,16 +2982,35 @@ impl PeerManager {
                         boxed(|| self.owned_runtime_create_peer(spec)).await
                     }
                     OwnedNeighborMutation::Delete(peer) => {
+                        let limit = self.outbound_prefix_limit_removal(
+                            OutboundPrefixLimitOwner::Neighbor(peer.rib_endpoint()),
+                        );
+                        let label = self.peer_metric_label(&peer);
                         match boxed(|| self.delete_peer_runtime(peer, true)).await {
-                            Ok(_) => OwnedNeighborMutationOutcome::Success,
+                            Ok(_) => {
+                                if let Some(limit) = limit {
+                                    let _ = self.defer_rib_update(Some(label), limit);
+                                }
+                                OwnedNeighborMutationOutcome::Success
+                            }
                             Err(error) => OwnedNeighborMutationOutcome::RejectedNoEffect(
                                 OwnedNeighborMutationError::Peer(error),
                             ),
                         }
                     }
                     OwnedNeighborMutation::DeleteInterfaceOnly(interface) => {
+                        let limit = self.outbound_prefix_limit_removal(
+                            OutboundPrefixLimitOwner::Interface(interface.clone()),
+                        );
                         match self.delete_interface_only_neighbor(&interface) {
-                            Ok(()) => OwnedNeighborMutationOutcome::Success,
+                            Ok(()) => {
+                                if let Some(limit) = limit {
+                                    let label =
+                                        rustbgpd_telemetry::interface_peer_label(&interface);
+                                    let _ = self.defer_rib_update(Some(label), limit);
+                                }
+                                OwnedNeighborMutationOutcome::Success
+                            }
                             Err(error) => OwnedNeighborMutationOutcome::RejectedNoEffect(
                                 OwnedNeighborMutationError::Peer(error),
                             ),
@@ -3065,11 +3105,21 @@ impl PeerManager {
                         boxed(|| self.sync_rpol_policies_owned(snapshot)).await
                     }
                     OwnedCatalogMutation::DeletePeerGroup { name } => {
-                        self.apply_peer_group_change_owned(
-                            ConfigEvent::DeletePeerGroup { name, ack: None },
-                            Vec::new(),
-                        )
-                        .await
+                        let limit = self.outbound_prefix_limit_removal(
+                            OutboundPrefixLimitOwner::Group(name.clone()),
+                        );
+                        let outcome = self
+                            .apply_peer_group_change_owned(
+                                ConfigEvent::DeletePeerGroup { name, ack: None },
+                                Vec::new(),
+                            )
+                            .await;
+                        if matches!(&outcome, OwnedCatalogMutationOutcome::Success)
+                            && let Some(limit) = limit
+                        {
+                            let _ = self.defer_rib_update(None, limit);
+                        }
+                        outcome
                     }
                     OwnedCatalogMutation::SetNeighborPeerGroup {
                         address,

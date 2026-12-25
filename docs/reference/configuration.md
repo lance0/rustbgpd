@@ -3014,11 +3014,20 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   A session that drops before its End-of-RIB counts as missing again; the 30
   seconds do not start over, and past them the neighbor is no longer waited
   for.
-- **Per family.** The wait is separate for each family, with one exception.
+- **Per family.** The wait is separate for each family, with two exceptions.
   With `[flowspec] validation = "rfc9117"`, received FlowSpec rules are
   checked against the unicast routes. End-of-RIB for IPv4 FlowSpec therefore
   also waits for the IPv4 unicast routes and that check, and IPv6 FlowSpec for
-  the IPv6 ones, at the latest until the restart-marker window ends.
+  the IPv6 ones, at the latest until the restart-marker window ends. The
+  second exception is
+  [conditional advertisements](#conditional-advertisements).
+- **Conditional advertisements.** Toward a helper with
+  `conditional_advertisements`, IPv4 and IPv6 unicast End-of-RIB also waits
+  for the neighbors of each condition's family and until the condition has
+  applied, normally `settle_time` later. The helper therefore gets the routes
+  that the condition allows before End-of-RIB. The restart-marker window
+  bounds this wait too: with a `settle_time` that runs past its end, the
+  helper still deletes the routes and gets them again later.
 - **Cost.** A route that a neighbor withdrew while rustbgpd was down, or that
   export policy now denies, stays at the helpers until End-of-RIB. **When one
   configured Graceful Restart neighbor of the family does not return, that is
@@ -3043,7 +3052,9 @@ family has returned and sent its own End-of-RIB. This needs no setting.
   End-of-RIB. After a collision, the older session may have sent it already
   and rustbgpd has dropped the routes it sent, so rustbgpd waits only for a
   family it can refresh with Enhanced Route Refresh (RFC 7313), until that
-  refresh ends.
+  refresh ends. A neighbor that is deleted and added again counts as new, also
+  when the undo of a failed reload or of a config transaction adds it: not
+  waited for, no grace window, Restart State 0.
 - **RPKI and ASPA are not waited for.** Until the first table from a cache is
   loaded, every route is `not_found` (ASPA: `unknown`). A policy that rejects
   only `invalid` loses no routes, but lets invalid ones through until then. A
@@ -4344,7 +4355,7 @@ Drops are counted in
 drop sites and are recorded even while the limiter is disabled, and
 `notification_backoff` counts the NOTIFICATION reconnect-backoff hold, and
 `rib_cleanup_pending` counts connections refused while a deleted neighbor's
-RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
+or peer group's RIB cleanup waits for RIB mailbox room, `bfd_unavailable` counts
 dynamic-range connections refused because their BFD session could not be
 registered without waiting, and `session_state_unknown` counts connections
 dropped because the neighbor's existing session did not answer a state query
@@ -4868,6 +4879,8 @@ is pending, which suppresses its routes, until its first observation has
 settled (and RFC 4724 selection deferral, when active, has released). With
 `advertise_if = "absent"`, backup routes are therefore announced
 `settle_time` after startup if the primary condition has not arrived.
+After a planned restart, End-of-RIB toward an attached Graceful Restart helper
+[waits for this](#planned-restart-wait-for-returning-neighbors).
 
 **The gate.** For an attached neighbor, each candidate route that reaches
 the export chain is first checked against every attached definition that is
@@ -4900,6 +4913,10 @@ condition (`present`, `absent`, or `unknown`) and how long it has held, the
 applied state (`pending`, `advertise`, or `suppress`), the settle timer
 (pending with the time left, held by selection deferral, or settled), and
 the attached neighbors. `--json` prints the same fields.
+The applied state is the gate's: a neighbor is sent the routes it allows
+shortly after it changes, and later while the first table after a planned
+restart is still being sent. `rbgp rib advertised PEER` lists what the
+neighbor has been sent.
 
 **Explain.** `rbgp rib --prefix P advertised PEER --explain` reports a
 `conditional_advertisement` step just before the export policy, with code

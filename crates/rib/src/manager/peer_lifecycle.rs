@@ -786,10 +786,6 @@ impl RibManager {
             pace_departure,
         );
         if pace_departure {
-            // Reselection may have evaluated this target again before deregistration.
-            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
-                private.add_denials(history);
-            }
             self.attach_private_departure(peer, private, had_input);
             if had_input
                 && self
@@ -885,12 +881,23 @@ impl RibManager {
     }
 
     pub(super) fn detached_input_refusal(&self, rib: &AdjRibIn) -> Option<PacedFallbackCause> {
+        self.input_retirement_refusal(rib, false)
+    }
+
+    fn input_retirement_refusal(
+        &self,
+        rib: &AdjRibIn,
+        teardown: bool,
+    ) -> Option<PacedFallbackCause> {
         if self.source_departure.is_some() {
             Some(PacedFallbackCause::SlotBusy)
-        } else if self
-            .selection_deferral
-            .as_ref()
-            .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
+        } else if let Some(state) = &self.selection_deferral
+            && state.may_hold()
+            && !(teardown
+                && state.sole_waiting_family().is_some_and(|family| {
+                    self.live_family_beside_empty_hold(family).is_some()
+                        && rib.unicast_lens()[usize::from(family.0 == Afi::Ipv6)] == 0
+                }))
         {
             Some(PacedFallbackCause::SelectionRelease)
         } else if !rib.only_unicast_retirement()
@@ -954,14 +961,15 @@ impl RibManager {
             crate::manager::helpers::FLOWSPEC_FAMILIES,
             flowspec,
         );
-        // A selection hold or a non-unicast table needs the atomic teardown.
+        // A teardown confined to the released family can leave a sibling
+        // waiting. Reset and retention still need the atomic selection view.
         // So do conditional advertisement and FlowSpec validation: they read
         // several prefixes together, and a page-by-page view can show them a
         // state that never existed as a whole.
         let input_refused = if pace_departure
             && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
         {
-            let cause = self.detached_input_refusal(&rib);
+            let cause = self.input_retirement_refusal(&rib, true);
             if let Some(cause) = cause {
                 self.note_paced_fallback(PacedJob::SourceDeparture, cause, peer);
                 true
@@ -2114,8 +2122,9 @@ impl RibManager {
 
     /// Whether our End-of-RIB toward `peer` may still be held for some
     /// family: a selection gate is unreleased, a replay grace window covers
-    /// the peer, a route source is awaited, or `FlowSpec` validation can hold
-    /// it. None of them, and no carry or ledger is kept for it.
+    /// the peer, a route source is awaited, or `FlowSpec` validation or a
+    /// condition can hold it. None of them, and no carry or ledger is kept
+    /// for it.
     pub(super) fn helper_stale_may_hold(&self, peer: PeerId) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2126,9 +2135,11 @@ impl RibManager {
             || self.eor_grace_covers(peer, None)
             || self.eor_sources_awaited(None)
             || self.flowspec_validation_window_open()
+            || self.conditions_may_hold(peer, super::eor_hold::UNICAST[0])
     }
 
-    /// [`Self::helper_stale_may_hold`] for any peer.
+    /// [`Self::helper_stale_may_hold`] for any peer of a shared group. Peers
+    /// with conditions are never in one.
     pub(super) fn helper_stale_may_hold_any(&self) -> bool {
         self.selection_deferral
             .as_ref()
@@ -2147,6 +2158,7 @@ impl RibManager {
             || self.release_marker_pending(peer, family)
             || self.eor_grace_covers(peer, Some(family))
             || self.eor_sources_awaited(Some(family))
+            || self.conditions_may_hold(peer, family)
             || self
                 .flowspec_validation_unicast_family(family)
                 .is_some_and(|unicast| {
@@ -2580,6 +2592,17 @@ impl RibManager {
                     crate::adj_rib_out::release_hash_map(&mut pending, &mut checkpoint);
                 }
             });
+        }
+        // A route denied to the ended session can leave before the next one.
+        // Its denial would then stay for good, hide the next one, and refuse
+        // every clean policy move of the peer's group. The record can also still
+        // lack what the last reload changed.
+        if let Some(tables) = private.as_deref_mut() {
+            if let Some(history) = self.policy_filtered_routes.remove(&peer) {
+                tables.add_denials(history);
+            }
+        } else {
+            self.clear_policy_filtered_routes_for_peer(peer);
         }
         self.unbind_orr_vantage(peer);
         self.peer_add_path_send_limits.remove(&peer);

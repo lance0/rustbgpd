@@ -418,7 +418,9 @@ fn inventory_writer_uses_candidate_bounds(writer: Writer) {
     let (inputs, rebuilds, allocations, retired) = match writer {
         Writer::Initial | Writer::Refresh => (16, 8, 12, 19),
         Writer::Distribution => (24, 12, 24, 30),
-        Writer::Transition => (32, 0, 12, 38),
+        // The records of moved clients follow in pages of at most 1,024
+        // paths, which collect without stages of their own.
+        Writer::Transition => (0, 0, 0, 0),
     };
     assert_eq!(
         visits.get(INPUT).copied().unwrap_or_default(),
