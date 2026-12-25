@@ -1,5 +1,5 @@
-reviewed: 709dba73e4fc6fbc
-crates/rib/src/manager/first_group_order.rs RibManager::intake_for c93df2f5f37bdd45
+reviewed: 088b3f4c65b3f564
+crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
 crates/rib/src/manager/first_group_build.rs RibManager::first_group_writer_claim 402661ac0df5ae9d

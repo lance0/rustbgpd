@@ -115,6 +115,8 @@ struct SharedRows {
     positions: Arc<Vec<u32>>,
     actions: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     private: Vec<Prefix>,
+    // A selection hold kept a row of the page back.
+    held_back: bool,
     encode: Arc<crate::update::SharedGroupEncode>,
     probes: SharedUnicastProbeCache,
 }
@@ -217,6 +219,10 @@ struct Replay {
     current: [bool; 2],
     // Rewinds this replay took after its scan had started.
     rearms: u16,
+    // A page skipped a row of a held family. The group already has that row,
+    // so its release changes nothing there: the member must keep its record
+    // of sent routes until then, which alone names the rows it lacks.
+    held_back: bool,
     // Turns that found only repairs left, up to the count that owes a
     // catch-up, and pages of catch-up turns that did not finish. Both are the
     // scan's.
@@ -794,6 +800,7 @@ impl RibManager {
                 rewind: false,
                 current: [false; 2],
                 rearms: 0,
+                held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
                 forced: false,
@@ -1638,6 +1645,7 @@ impl RibManager {
                 rewind: family.is_none(),
                 current: [false; 2],
                 rearms,
+                held_back: false,
                 repair_pages: 0,
                 unfinished: 0,
                 forced,
@@ -1874,6 +1882,7 @@ impl RibManager {
         debug_assert!(!job.changes.unsent(), "a coalesced key outlived its repair");
         let job_gid = job.gid;
         let universe = job.universe;
+        let held_back = job.held_back;
         // End-of-RIB waits for the rest of an UPDATE whose first chunks applied,
         // and goes out on this side's first turn after it.
         if !self.pending_route_batches.is_empty() {
@@ -1894,6 +1903,12 @@ impl RibManager {
         self.abort_initial_member_replay(peer);
         #[cfg(feature = "bench-internals")]
         self.observe_initial_replay(peer, BenchReplayEvent::Completed);
+        if held_back
+            && let Some(session) = self.outbound_session_ids.get(&peer).copied()
+            && let Some(record) = self.newest_live_session_mut(peer, session)
+        {
+            record.selection_initial_pending = true;
+        }
         self.complete_initial_selection_replay(peer);
         // A reconcile that took over a dirty member's resync also retires
         // the residue the group kept for it, as a completed resync does.
@@ -2008,6 +2023,7 @@ impl RibManager {
             return;
         }
         let rs_control = self.rs_control_context(peer);
+        let waiting = self.held_unicast();
         let replay = self
             .initial_member_replays
             .members
@@ -2046,27 +2062,29 @@ impl RibManager {
             if rs_control.is_some() {
                 units += group.rs_fallback_searched(&prefix, slot.as_ref());
             }
-            if let Some(entry) = slot {
-                // Still visit gaps and withdraw rows that lost their slot.
-                if sent && replay.row_current(&prefix) {
+            let current = sent && replay.row_current(&prefix);
+            match slot {
+                Some(entry) if entry.held_back(waiting) => {
+                    if sent && !current {
+                        // The family waits again, and this row may have changed
+                        // since it was sent. The record names keys only, so the
+                        // release would take the old row for the current one. A
+                        // resync sends the row then.
+                        self.recover_initial_member_replay(peer, PacedFallbackCause::CommitRefused);
+                        return;
+                    }
+                    replay.held_back = true;
                     continue;
                 }
-                // RFC 7947: prepend from the source tags, scrub the post-policy route.
-                let (_, source_large) =
-                    group.source_control_for_route(entry.route, entry.source_attrs);
-                let mut route = entry.route.clone();
-                super::distribution::rs_control::rs_control_route_rewrite(
-                    &mut route,
-                    source_large,
-                    rs_control,
-                );
-                routes.push(route);
-                positions.push(position);
-                actions.push(entry.nh.cloned());
-            } else if sent {
-                withdraw.push((prefix, 0));
-            } else {
-                continue;
+                Some(_) if current => continue,
+                Some(entry) => {
+                    routes.push(group.rewritten_entry_route(entry, rs_control));
+                    positions.push(position);
+                    actions.push(entry.nh.cloned());
+                }
+                // Still visit gaps and withdraw rows that lost their slot.
+                None if sent => withdraw.push((prefix, 0)),
+                None => continue,
             }
             if sent {
                 prior.insert(ExactExportKey::Unicast(prefix, 0));
@@ -2168,7 +2186,7 @@ impl RibManager {
                     continue;
                 };
                 if let Some(rs) = rs_control {
-                    rewritten.push((group.rewritten_entry_route(entry, rs), entry.nh));
+                    rewritten.push((group.rewritten_entry_route(entry, Some(rs)), entry.nh));
                 } else {
                     candidates.push(ExactExportCandidate::Unicast {
                         route: entry.route,
@@ -2827,6 +2845,13 @@ impl RibManager {
         let encode = Arc::clone(&rows.encode);
         let mut probes = std::mem::take(&mut rows.probes);
         let mut carry = rows.private.clone();
+        if rows.held_back {
+            self.initial_member_replays
+                .members
+                .get_mut(&peer)
+                .expect("live replay")
+                .held_back = true;
+        }
         // Where the member sourced the winner, a per-client-best group
         // serves it the runner-up, which only the member's own slot names.
         if self.group_ribs[&gid].per_client_best {
@@ -2942,10 +2967,16 @@ impl RibManager {
         let mut positions = Vec::with_capacity(keys.len());
         let mut actions = Vec::with_capacity(keys.len());
         let mut private = Vec::new();
+        let held = self.held_unicast();
+        let mut held_back = false;
         for (prefix, position) in keys.iter().zip(resolved) {
             let Some(entry) = group.replay_winner(prefix) else {
                 continue;
             };
+            if entry.held_back(held) {
+                held_back = true;
+                continue;
+            }
             // RFC 7947 decides on the source's control communities and
             // scrubs the post-policy route's. A winner that carries neither
             // for the view's RS ASN is the same row toward every member.
@@ -2974,6 +3005,7 @@ impl RibManager {
             positions: positions.into(),
             actions: actions.into(),
             private,
+            held_back,
             encode: Arc::default(),
             probes: SharedUnicastProbeCache::default(),
         }

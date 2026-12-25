@@ -7462,7 +7462,7 @@ mod tests {
                 rustbgpd_transport::RibPeerSlot::assigned(PeerId::from_addr(other)),
             )];
             if connected {
-                let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(peer, 65002);
+                let slot = rustbgpd_transport::RibPeerSlot::resume_after_open(peer, 65002, false);
                 rows.insert(0, row(addr, slot));
             }
             publisher.publish(rows, std::sync::Arc::new([]));

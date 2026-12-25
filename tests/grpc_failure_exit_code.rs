@@ -3717,3 +3717,108 @@ async fn a_stop_into_the_llgr_phase_still_waits_for_returning_neighbors() {
     helper.read_exact(&mut message).unwrap();
     assert_eq!(message, ipv4_end_of_rib(), "{}", daemon.logs());
 }
+
+/// An IPv4 UPDATE from AS 65002 for `prefix`/24 with its own MED.
+fn ipv4_route(prefix: [u8; 3], med: u16) -> Vec<u8> {
+    let [high, low] = med.to_be_bytes();
+    let mut update = vec![0xff; 16];
+    update.extend([0, 52, 2, 0, 0, 0, 25, 0x40, 1, 1, 0]);
+    update.extend([0x40, 2, 4, 2, 1, 0xfd, 0xea]);
+    update.extend([0x40, 3, 4, 192, 0, 2, 1]);
+    update.extend([0x80, 4, 4, 0, 0, high, low, 24]);
+    update.extend(prefix);
+    update
+}
+
+/// Read until `routes` routes are announced.
+fn read_routes(stream: &mut TcpStream, routes: usize) {
+    let mut announced = 0;
+    while announced < routes {
+        if let Message::Update(update) = read_bgp_message(stream) {
+            announced += update.parse(false, false, &[]).unwrap().announced.len();
+        }
+    }
+}
+
+/// Read to the Cease and count the routes withdrawn before it.
+fn withdrawals_before_cease(stream: &mut TcpStream) -> usize {
+    let mut withdrawn = 0;
+    loop {
+        match read_bgp_message(stream) {
+            Message::Update(update) => {
+                withdrawn += update.parse(false, false, &[]).unwrap().withdrawn.len();
+            }
+            Message::Notification(notification) => {
+                assert_eq!(notification.code, NotificationCode::Cease);
+                return withdrawn;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A daemon with sources at 127.0.1.x (no graceful restart) and neighbors at
+/// 127.0.2.x that keep our routes through a stop (RFC 8538).
+fn start_sources_and_keepers(dir: &Path, sources: u8, keepers: u8) -> (Daemon, u16) {
+    let path = write_config(dir, 0, 0);
+    let mut config = std::fs::read_to_string(&path).unwrap().replace(
+        "listen_port = 0",
+        "listen_port = 0\nlisten_addresses = [\"127.0.0.1\"]",
+    );
+    for host in 1..=sources {
+        config += &format!(
+            "\n[[neighbors]]\naddress = \"127.0.1.{host}\"\nremote_asn = 65002\n\
+             graceful_restart = false\n"
+        );
+    }
+    for host in 1..=keepers {
+        config += &format!("\n[[neighbors]]\naddress = \"127.0.2.{host}\"\nremote_asn = 65003\n");
+    }
+    std::fs::write(&path, config).unwrap();
+    let mut daemon = spawn_daemon(dir, &path);
+    let port = wait_for_bound_bgp_port(&mut daemon);
+    daemon.wait_for_log_line("rustbgpd ready:");
+    (daemon, port)
+}
+
+fn send_sigterm(daemon: &Daemon) {
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.child.id().cast_signed()),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+}
+
+/// Sessions close in batches, so with more neighbors than one batch some are
+/// still up while the first ones end. A neighbor that keeps our routes
+/// through the stop must not be told to withdraw the routes of neighbors that
+/// the same stop just closed.
+#[tokio::test]
+async fn a_stop_does_not_withdraw_the_routes_of_neighbors_it_closes() {
+    const SOURCES: u8 = 100;
+    const KEEPERS: u8 = 20;
+    let temp = private_tempdir();
+    let (mut daemon, port) = start_sources_and_keepers(temp.path(), SOURCES, KEEPERS);
+    let mut sources = Vec::new();
+    for host in 1..=SOURCES {
+        let (mut stream, _) = establish_gr_bgp(port, [127, 0, 1, host], 65002).await;
+        stream.write_all(&ipv4_route([198, 18, host], 0)).unwrap();
+        sources.push(stream);
+    }
+    let mut keepers = Vec::new();
+    for host in 1..=KEEPERS {
+        let (mut stream, _) = establish_gr_bgp(port, [127, 0, 2, host], 65003).await;
+        read_routes(&mut stream, usize::from(SOURCES));
+        keepers.push(stream);
+    }
+
+    send_sigterm(&daemon);
+    let withdrawn: Vec<_> = keepers.iter_mut().map(withdrawals_before_cease).collect();
+    let status = daemon.wait_within(Duration::from_secs(30));
+    assert_eq!(status.code(), Some(0), "{}", daemon.logs());
+    assert_eq!(
+        withdrawn.iter().sum::<usize>(),
+        0,
+        "withdrawals before the Cease: {withdrawn:?}"
+    );
+}

@@ -651,6 +651,21 @@ impl LocRib {
         }
     }
 
+    /// A selection release opened these prefixes. The build staged them without
+    /// the rows that the hold kept back, and a winner from before the hold
+    /// changes nothing here, so the release has to name it.
+    pub(crate) fn record_released_registration(&mut self, prefixes: &HashSet<Prefix>) {
+        if let Some(build) = self
+            .registration_scans
+            .as_mut()
+            .and_then(|scans| scans.build.as_mut())
+        {
+            for prefix in prefixes {
+                build.record(*prefix, self.routes.get(prefix).map(|(route, _)| route));
+            }
+        }
+    }
+
     /// Bulk recompute can receive a sparse set reserved from the entire
     /// Adj-RIB-In. Record keys during its existing traversal, avoiding a
     /// second scan of all the empty buckets.
@@ -2157,7 +2172,11 @@ pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
 /// advertising peer's BGP Identifier (RFC 4456 §9), and ranks a locally
 /// originated VTEP route ahead of every received route: its
 /// `peer_router_id` is an injection placeholder, not a BGP Identifier.
-fn evpn_tiebreak_simple(a: &EvpnRibRoute, b: &EvpnRibRoute) -> Ordering {
+///
+/// Two routes with different RDs both stay in the Loc-RIB. The dataplane
+/// uses this order too when only one of them can go into the kernel.
+#[must_use]
+pub fn evpn_tiebreak_simple(a: &EvpnRibRoute, b: &EvpnRibRoute) -> Ordering {
     evpn_cmp_with_reason(a, b).0
 }
 
