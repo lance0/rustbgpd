@@ -441,6 +441,24 @@ impl ProjectedIpPrefixRoute {
     }
 }
 
+/// How the next hop of a [`RemoteIpPrefixEntry`] was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteIpPrefixKind {
+    /// No overlay index (RFC 9136 §4.4.1): the frame goes to the Router
+    /// MAC of the VTEP on the L3VNI.
+    InterfaceLess,
+    /// Gateway Address (RFC 9136 §4.1): the frame goes to the MAC of the
+    /// gateway host on the VNI of its Type 2 route.
+    Gateway {
+        /// Gateway Address of the Type 5 route.
+        ip: IpAddr,
+        /// VNI of the Type 2 route that resolved the gateway.
+        l2vni: EvpnInstanceId,
+    },
+    /// ESI overlay index (RFC 9136 §4.3).
+    Esi,
+}
+
 /// One imported remote-prefix entry — the daemon-facing shape that
 /// the dataplane reconciler turns into `RTM_NEWROUTE` + bridge FDB
 /// for the inner-MAC resolution.
@@ -465,10 +483,21 @@ pub struct RemoteIpPrefixEntry {
     /// MAC extcomm; for overlay-index Type 5 it is the MAC of the
     /// resolved Type 2 MAC/IP route.
     pub router_mac: MacAddress,
+    /// How the next hop was resolved.
+    pub kind: RemoteIpPrefixKind,
 }
 
 impl RemoteIpPrefixEntry {
-    /// Build a legacy single-target entry.
+    /// Next hops of the kernel route: the Gateway Address, else the VTEPs.
+    #[must_use]
+    pub fn route_next_hops(&self) -> &[IpAddr] {
+        match &self.kind {
+            RemoteIpPrefixKind::Gateway { ip, .. } => std::slice::from_ref(ip),
+            RemoteIpPrefixKind::InterfaceLess | RemoteIpPrefixKind::Esi => self.targets.next_hops(),
+        }
+    }
+
+    /// Build an interface-less single-target entry.
     #[must_use]
     pub const fn single(
         prefix: EvpnIpPrefixValue,
@@ -482,10 +511,11 @@ impl RemoteIpPrefixEntry {
             targets: RemoteIpPrefixTargets::single(next_hop),
             l3vni,
             router_mac,
+            kind: RemoteIpPrefixKind::InterfaceLess,
         }
     }
 
-    /// Build an all-active target-set entry.
+    /// Build an all-active target-set entry for an ESI overlay index.
     ///
     /// Returns `None` when the supplied target set is empty.
     #[must_use]
@@ -506,6 +536,7 @@ impl RemoteIpPrefixEntry {
             targets,
             l3vni,
             router_mac,
+            kind: RemoteIpPrefixKind::Esi,
         })
     }
 
@@ -991,7 +1022,7 @@ where
             let Some(resolution) = resolution else {
                 continue;
             };
-            let (targets, router_mac) = match resolve_prefix_for_vrf(
+            let (targets, router_mac, kind) = match resolve_prefix_for_vrf(
                 vrfs,
                 vrf,
                 &route,
@@ -1013,6 +1044,7 @@ where
                 targets,
                 l3vni: vrf.id.as_u32(),
                 router_mac,
+                kind,
             };
             // PEs use different RDs, so a prefix often arrives more than
             // once. The first installable route stays.
@@ -1068,7 +1100,7 @@ fn resolve_prefix_for_vrf(
     overlay_gateway: bool,
     overlay_index: &OverlayIndexMap,
     esi_overlay_mode: EsiOverlayIndexMode<'_>,
-) -> Result<(RemoteIpPrefixTargets, MacAddress), DropReason> {
+) -> Result<(RemoteIpPrefixTargets, MacAddress, RemoteIpPrefixKind), DropReason> {
     match resolution {
         PrefixResolution::UnsupportedEsiOverlayIndex => {
             Err(DropReason::UnsupportedEsiOverlayIndex {
@@ -1082,6 +1114,10 @@ fn resolve_prefix_for_vrf(
                 (
                     RemoteIpPrefixTargets::single(resolved.next_hop),
                     resolved.mac,
+                    RemoteIpPrefixKind::Gateway {
+                        ip: route.gateway,
+                        l2vni: resolved.vni,
+                    },
                 )
             })
         }
@@ -1105,24 +1141,28 @@ fn resolve_prefix_for_vrf(
                 unreachable!("ESI overlay resolution only selected in enabled mode");
             };
             resolve_esi_overlay_index_targets(vrfs, vrf, route, esi_overlay_index).map(|resolved| {
-                match resolved {
+                let targets = match resolved {
                     EsiOverlayResolvedTargets::SingleActive { next_hop } => {
-                        (RemoteIpPrefixTargets::single(next_hop), router_mac)
+                        RemoteIpPrefixTargets::single(next_hop)
                     }
                     EsiOverlayResolvedTargets::AllActive(targets) => {
-                        (RemoteIpPrefixTargets::AllActive(targets), router_mac)
+                        RemoteIpPrefixTargets::AllActive(targets)
                     }
-                }
+                };
+                (targets, router_mac, RemoteIpPrefixKind::Esi)
             })
         }
-        PrefixResolution::InterfaceLess(router_mac) => {
-            Ok((RemoteIpPrefixTargets::single(route.next_hop), router_mac))
-        }
+        PrefixResolution::InterfaceLess(router_mac) => Ok((
+            RemoteIpPrefixTargets::single(route.next_hop),
+            router_mac,
+            RemoteIpPrefixKind::InterfaceLess,
+        )),
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OverlayIndexTarget {
+    vni: EvpnInstanceId,
     mac: MacAddress,
     next_hop: IpAddr,
     mobility_sequence: Option<u32>,
@@ -1141,6 +1181,7 @@ where
             .entry((route.vni, route.host_ip))
             .or_default()
             .push(OverlayIndexTarget {
+                vni: route.vni,
                 mac: route.mac,
                 next_hop: route.next_hop,
                 mobility_sequence: route.mobility_sequence,
@@ -1610,6 +1651,7 @@ mod tests {
                 targets,
                 l3vni: 5000,
                 router_mac: mac(),
+                kind: RemoteIpPrefixKind::Esi,
             },
         );
 

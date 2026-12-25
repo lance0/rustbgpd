@@ -301,3 +301,25 @@ FDB-NHG ownership, and an all-active real-peer proof.
 - The label deviation from §3.1's SHOULD is pinned here; if a future
   peer rejects non-zero labels on overlay-index routes, this ADR is
   the decision to revisit.
+
+## Update (2026-12-24)
+
+This changes how a receiver programs these routes, not how they are
+originated. The receiver used the VTEP of the gateway's Type 2 route as the
+kernel next hop. The neighbor row of the VTEP can hold one MAC only, so the
+gateway MAC could replace the Router MAC of the VTEP, and the ordinary Type 5
+routes from that VTEP lost their traffic. The packets to the gateway also
+carried the L3VNI, while its MAC belongs to the L2VNI.
+
+As in RFC 9136 §4.1, the packet to the gateway now has the VNI, VTEP and MAC of
+the Type 2 route:
+
+- The kernel route goes to the Gateway Address (`onlink` on the L3VXLAN
+  device), which has its own neighbor row.
+- The FDB row of the gateway MAC carries the L2VNI of the Type 2 route.
+- If the gateway still needs a row that an ordinary route needs with another
+  value, the ordinary route stays. The other one is refused and counted as
+  `router_mac_conflict`.
+
+An IPv6 prefix whose gateway is behind an IPv4 VTEP is still refused as
+`family_mismatch`.

@@ -4833,6 +4833,51 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].1.next_hop, ipa("10.0.0.2"));
         assert_eq!(entries[0].1.router_mac, MacAddress::new([0xaa; 6]));
+        assert_eq!(
+            entries[0].1.kind,
+            rustbgpd_evpn::ip_vrf::RemoteIpPrefixKind::Gateway {
+                ip: ipa("192.0.2.10"),
+                l2vni: vni(100),
+            }
+        );
+    }
+
+    /// A Type 2 route whose label is not an L2VNI of the IP-VRF gives no VNI
+    /// to send to, so the prefix is refused and counted.
+    #[tokio::test]
+    async fn gateway_without_a_usable_type2_vni_is_refused() {
+        let instances = local_instance_table(100, Some("br100"));
+        let mut ip_vrfs = ip_vrf_table_one("blue", 5000, 5000);
+        ip_vrfs.mark_referenced_by_l2vni("blue".to_string(), vni(100));
+        for label in [0, 101, 5000] {
+            let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(1);
+            let _responder = tokio::spawn(async move {
+                if let Some(RibUpdate::QueryEvpnRoutes { reply, .. }) = rib_rx.recv().await {
+                    let _ = reply.send(vec![
+                        evpn_macip_route_with_host_ip(
+                            label,
+                            0xaa,
+                            Some("192.0.2.10"),
+                            "10.0.0.2",
+                            Some(7),
+                        ),
+                        evpn_ip_prefix_route("10.1.0.0/24", "192.0.2.10", "10.0.0.9", 5000),
+                    ]);
+                }
+            });
+            let tables =
+                build_intent_tables(&rib_tx, &instances, &ip_vrfs, &BTreeSet::new(), &no_bias())
+                    .await
+                    .unwrap();
+            assert!(tables.remote_ip_prefixes.is_empty(), "label {label}");
+            let drops = tables.remote_ip_prefixes.drops();
+            assert_eq!(drops.len(), 1, "label {label}");
+            assert_eq!(
+                drops[0].reason_label(),
+                "unresolved_overlay_index_gateway",
+                "label {label}"
+            );
+        }
     }
 
     // RFC 9136 §3.1: a sender SHOULD zero the label of an overlay-index

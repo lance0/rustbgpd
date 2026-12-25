@@ -450,6 +450,19 @@ resolved.
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
 
+- **An EVPN Type 5 route with a Gateway Address could break ordinary Type 5
+  routes from the same VTEP (fixed after v0.90.0).** In v0.90.0, v0.89.1 and
+  older versions this affects a VTEP that receives both kinds for one IP-VRF
+  from one VTEP. A sender with `overlay_index_mode = "gateway_ip"` sends both:
+  the Gateway Address for routes with a next hop, and ordinary routes for its
+  connected subnets. The MAC of the gateway host could replace the Router MAC
+  of that VTEP, and the ordinary prefixes then lost their traffic. The prefix
+  with the Gateway Address lost its traffic too, because it went out with the
+  L3VNI and not with the VNI of the gateway's Type 2 route. On these versions,
+  advertise all prefixes without a Gateway Address
+  (`overlay_index_mode = "interface_less"`, the default). An upgrade replaces
+  the kernel entries at the start.
+
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is

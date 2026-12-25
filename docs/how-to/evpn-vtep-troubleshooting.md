@@ -876,7 +876,11 @@ or installs remote prefixes.
    Prometheus. `overlay_index_no_linked_l2vni` means the non-zero
    Gateway Address route matched the IP-VRF but no L2VNI is linked
    through `[[evpn_instances]].ip_vrf`; `unresolved_overlay_index_gateway`
-   means no eligible Type 2 MAC/IP route resolved the Gateway Address;
+   means no eligible Type 2 MAC/IP route resolved the Gateway Address.
+   An eligible route comes from another VTEP and has the VNI of an L2VNI
+   linked to this IP-VRF as its label, because traffic to the gateway goes
+   out with that VNI. Check the sender's Type 2 route, or link its L2VNI
+   here;
    `ambiguous_overlay_index_gateway` means the Gateway Address resolved
    to multiple distinct MACs at the winning sticky/mobility rank.
    `l3vni_mismatch` means the route's label differs from the IP-VRF's
@@ -897,9 +901,18 @@ or installs remote prefixes.
    `unsupported_all_active_target_set`. Confirm the IP-VRF is `Ready`
    (step 1; an unready VRF counts `ip_vrf_not_ready`), then read the
    daemon's `L3 install drop` debug logs for the exact prefix:
-   `RouterMacConflict` (two prefixes mapping `(L3VXLAN ifindex,
-   router_mac)` to different next-hops drop *both*) or `FamilyMismatch`
+   `RouterMacConflict` (below) or `FamilyMismatch`
    (`L3Drop` in `crates/evpn-linux/src/l3_diff.rs`).
+   `router_mac_conflict` means that two prefixes need different contents in
+   one FDB row (MAC to VTEP and VNI) or neighbor row (next hop to MAC):
+   - Two ordinary prefixes with one Router MAC at different VTEPs are both
+     dropped. Give each VTEP its own Router MAC.
+   - A prefix with a Gateway Address or an ESI gives way to the ordinary
+     prefix and is counted; the ordinary one keeps working. Give the gateway
+     host a MAC that is not a Router MAC, and an address that is not a VTEP
+     address. For an ESI prefix, the sender must use the Router MAC of its
+     VTEP as `overlay_index_mac`. Or set
+     `overlay_index_mode = "interface_less"` on the sender.
 6. `L3 op failed permanently` means the kernel refused an L3 route,
    neighbor or Router MAC write; the log line names the error and
    `evpn_current_apply_failures{vni="<l3vni>",kind="l3"}` counts the writes
