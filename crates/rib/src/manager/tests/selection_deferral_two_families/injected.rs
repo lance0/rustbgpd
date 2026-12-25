@@ -1184,24 +1184,27 @@ async fn a_hold_that_begins_again_refuses_no_page() {
 /// Routes that a client already has change while its pages run, and their family
 /// waits again before a page has sent the change. The pages pass over them, and
 /// the next release still sends the client each new route. The client has the
-/// change already if its writer had room for it beside the pages.
+/// change already if its writer had room for it beside the pages. Then its pages
+/// go on, else they stop once. A resend that is asked for in the wait makes the
+/// pages forget which routes changed.
 #[tokio::test(start_paused = true)]
 async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
     for (changed, full) in [1, 2_499]
         .into_iter()
         .flat_map(|changed| [false, true].map(|full| (changed, full)))
     {
-        for (turns, after) in [0, 2, 8]
-            .into_iter()
-            .flat_map(|turns| [0, 2].map(|after| (turns, after)))
-        {
-            let context =
-                format!("{changed} change, writer full {full}, {turns} turns, then {after}");
+        for (turns, after, resend) in [0, 2, 8].into_iter().flat_map(|turns| {
+            [(0, false), (2, false), (2, true)].map(|(after, resend)| (turns, after, resend))
+        }) {
+            let context = format!(
+                "{changed} change, writer full {full}, {turns} turns, then {after}, resend {resend}"
+            );
             let (tx, rx) = mpsc::channel(64);
             let mut before = neighbor_first(2_500);
             let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
             before.push(up);
             let mut manager = live_beside_injected(rx, before, 2_500);
+            let metrics = manager.metrics.clone();
             let (up, mut rx) = client_up(CLIENT, &[V4, V6]);
             manager.handle_update(up);
             for update in v6_collision() {
@@ -1239,6 +1242,13 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
                 manager.handle_update(update);
             }
             assert!(manager.selection_deferred(V6), "{context}");
+            if resend {
+                manager.handle_update(RibUpdate::RefreshPeerOutbound {
+                    peer: peer_v4(CLIENT),
+                    reply: oneshot::channel().0,
+                    done: None,
+                });
+            }
             let actor = tokio::spawn(manager.run_actor());
             let mut seen = Seen::default();
             for released in [false, true] {
@@ -1257,6 +1267,13 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
             assert_eq!(seen.markers, [V4, V6], "{context}");
             let missed = changed.difference(&seen.with_med).count();
             assert_eq!(missed, 0, "{context}: {} rows", seen.rows.len());
+            if !resend {
+                let mut fallbacks = vec![("initial_replay", "release_fanout", 1.0)];
+                if full {
+                    fallbacks.insert(0, ("initial_replay", "commit_refused", 1.0));
+                }
+                assert_paced_fallbacks(&metrics, &fallbacks);
+            }
             drop(tx);
             actor.await.unwrap();
         }
