@@ -562,12 +562,14 @@ fn mixed_peer_owes_private_evpn_and_keeps_its_group() {
 /// of every update group.
 fn ungroupable_deny(prefix: Prefix) -> rustbgpd_policy::PolicyChain {
     let mut policy = deny_prefixes_chain(&[prefix]);
-    policy.policies[0].policy.entries[0].match_neighbor_set =
-        Some(rustbgpd_policy::NeighborSetMatch {
+    policy.policies[0].policy.entries[0].match_neighbor_set = Some(
+        rustbgpd_policy::NeighborSetMatch {
             addresses: vec![],
             remote_asns: vec![65000],
             peer_groups: vec![],
-        });
+        }
+        .into(),
+    );
     rustbgpd_policy::PolicyChain::from_named(policy.policies)
 }
 

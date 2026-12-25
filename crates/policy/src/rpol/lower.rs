@@ -67,7 +67,9 @@ use crate::ir::{
     ForEachNode, LoopSource, MatchExpr, PolicySource, RegexId, SetId, Term, TermAction,
     ValueCmpNode, ValueCmpOp, ValueExpr,
 };
-use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet, PrefixSetEntry, SetStore};
+use crate::sets::{
+    AsPathSet, AsnSet, CommunitySet, NeighborSet, PrefixSet, PrefixSetEntry, SetStore,
+};
 
 use super::ast::{
     ActionStmt, CallArg, CmpOp, CommunityArg, CommunityLit, Expr, FnDef, ForSource, IfStmt,
@@ -1843,7 +1845,7 @@ fn lower_cmp(
             let Rhs::Ip(addr, _) = rhs else {
                 unreachable!("typechecked: peer.address compares an IP")
             };
-            let set = Box::new(NeighborSetMatch {
+            let set = Arc::<NeighborSet>::from(NeighborSetMatch {
                 addresses: vec![*addr],
                 ..NeighborSetMatch::default()
             });
@@ -1854,7 +1856,7 @@ fn lower_cmp(
             }
         }
         Field::PeerAsn => {
-            let set = Box::new(NeighborSetMatch {
+            let set = Arc::<NeighborSet>::from(NeighborSetMatch {
                 remote_asns: vec![rhs_u32(rhs, env)],
                 ..NeighborSetMatch::default()
             });
@@ -1868,7 +1870,7 @@ fn lower_cmp(
             let Rhs::Str(group) = rhs else {
                 unreachable!("typechecked: peer.group compares a string")
             };
-            let set = Box::new(NeighborSetMatch {
+            let set = Arc::<NeighborSet>::from(NeighborSetMatch {
                 peer_groups: vec![group.node.clone()],
                 ..NeighborSetMatch::default()
             });

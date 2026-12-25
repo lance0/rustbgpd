@@ -721,9 +721,10 @@ impl RibManager {
         });
     }
 
-    /// Clients with an empty record note what the release sends them as one
-    /// bit each in a common key list. Any other record, and one there is no
-    /// room for, lists its own keys.
+    /// Clients with an empty record, or one with only the common list of the
+    /// other family, note what the release sends them as one bit each in a
+    /// common key list. Any other record, and one there is no room for,
+    /// lists its own keys.
     fn join_release_key_list(&mut self, peers: &[PeerId], afi: Afi) {
         let index = usize::from(afi == Afi::Ipv6);
         let rows = self.indexed_prefixes(afi);
@@ -740,7 +741,7 @@ impl RibManager {
                 && self.add_path_send_max_for_family(peer, (afi, Safi::Unicast)) == 0
             {
                 let joined = self.with_summary_recovery_ledger(None, |ledger, _, ready, live| {
-                    ledger.join_key_list(peer, rows, list, &mut |force| {
+                    ledger.join_key_list(peer, Some(afi), rows, list, &mut |force| {
                         crate::manager::checkpoint_with_summary_reader(ready, None, force, live);
                     })
                 });

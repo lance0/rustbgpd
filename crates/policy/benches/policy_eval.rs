@@ -33,6 +33,8 @@
 //!   all three community kinds: the exact-member hit and miss that pin
 //!   the hash-probe path, and the same set with 40 patterns added. See
 //!   `bench_community_set`.
+//! - `neighbor_set` — one statement whose neighbor set does not hold the
+//!   peer, by kind and number of members. See `bench_neighbor_set`.
 //!
 //! Run: `cargo bench -p rustbgpd-policy --bench policy_eval`
 //! Compare across refs: `bench/compare-criterion.sh --package
@@ -47,8 +49,8 @@ use rustbgpd_policy::ir::{
 };
 use rustbgpd_policy::sets::{PrefixSetEntry, SetStore};
 use rustbgpd_policy::{
-    AsPathRegex, CommunityMatch, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteContext,
-    RouteModifications, evaluate_chain_with_attribution,
+    AsPathRegex, CommunityMatch, NeighborSetMatch, Policy, PolicyAction, PolicyChain,
+    PolicyStatement, RouteContext, RouteModifications, evaluate_chain_with_attribution,
 };
 use rustbgpd_wire::{AspaValidation, Ipv4Prefix, Prefix, RpkiValidation};
 
@@ -997,6 +999,46 @@ fn bench_as_path_set(c: &mut Criterion) {
     group.finish();
 }
 
+/// A miss has to rule out every member, so it is the most that a set costs.
+fn bench_neighbor_set(c: &mut Criterion) {
+    let mut group = c.benchmark_group("neighbor_set");
+    for n in [1u32, 2, 4, 8, 16, 100, 1_000] {
+        let addresses = NeighborSetMatch {
+            addresses: (0..n)
+                .map(|i| IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)))
+                .collect(),
+            ..NeighborSetMatch::default()
+        };
+        let asns = NeighborSetMatch {
+            remote_asns: (0..n).map(|i| 64_512 + i).collect(),
+            ..NeighborSetMatch::default()
+        };
+        let groups = NeighborSetMatch {
+            peer_groups: (0..n).map(|i| format!("customer-{i:04}")).collect(),
+            ..NeighborSetMatch::default()
+        };
+        for (kind, set) in [("address", addresses), ("asn", asns), ("group", groups)] {
+            let mut statement = blank_permit();
+            statement.action = PolicyAction::Deny;
+            statement.match_neighbor_set = Some(set.into());
+            let chain = single(statement);
+            let mut ctx = predicate_ctx(
+                matching_prefix(),
+                &[],
+                "",
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            );
+            ctx.peer_asn = Some(64_496);
+            ctx.peer_group = Some("customer-none");
+            assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+            group.bench_function(BenchmarkId::new(kind, n), |b| {
+                b.iter(|| chain.evaluate(std::hint::black_box(&ctx)));
+            });
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_policy_eval,
@@ -1004,6 +1046,7 @@ criterion_group!(
     bench_set_heavy,
     bench_as_path_set,
     bench_community_set,
+    bench_neighbor_set,
     bench_value_expr,
     bench_loop_eval,
     bench_fn_eval,

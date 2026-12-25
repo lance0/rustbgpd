@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::adj_rib_out::LocalExportSource;
+use crate::adj_rib_out::{LocalExportSource, SharedLocalSources};
 
 const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
 const CAP: usize = super::super::HELPER_STALE_EXEMPT_LIMIT;
@@ -38,6 +38,37 @@ fn add_padding(manager: &mut RibManager, gid: usize, indices: std::ops::Range<us
     }
 }
 
+/// Where a client's own record lists the two sentinels among the padding.
+#[derive(Clone, Copy, Debug)]
+enum Listed {
+    AsHashed,
+    First,
+    Last,
+}
+
+/// Rebuild the client's record so that it lists the sentinels as asked: a
+/// record lists its own rows before those it shares after a policy move.
+fn list_sentinels(manager: &mut RibManager, peer: PeerId, sentinels: [Key; 2], listed: Listed) {
+    let own_sentinels = match listed {
+        Listed::AsHashed => return,
+        Listed::First => true,
+        Listed::Last => false,
+    };
+    let record = manager.adj_ribs_out.get_mut(&peer).unwrap();
+    let (own, rest): (Vec<_>, Vec<_>) = record
+        .local_export_sources()
+        .map(|(&key, &source)| (key, source))
+        .partition(|(key, _)| sentinels.contains(key) == own_sentinels);
+    let mut shared = SharedLocalSources::default();
+    for (key, source) in rest {
+        shared.insert(key, source);
+    }
+    record.share_local_export_sources(Some(Arc::new(shared)));
+    for (key, source) in own {
+        record.set_local_export_source(key, Some(source));
+    }
+}
+
 fn flap_and_check(
     manager: &mut RibManager,
     address: Ipv4Addr,
@@ -56,7 +87,7 @@ fn flap_and_check(
         peer_llgr_families: vec![],
         llgr_stale_time: 0,
     });
-    let keys = &manager.helper_stale_exempt[&peer].keys;
+    let keys = &mut manager.helper_stale_exempt.get_mut(&peer).unwrap().keys;
     let expected: BTreeSet<_> = (0..padding_rows)
         .map(padding)
         .chain(sentinels)
@@ -69,6 +100,8 @@ fn flap_and_check(
         // The per-client record is unordered; at the cap any full subset of
         // the client's own keys is equally safe.
         assert!(keys.is_subset(&expected), "only seeded keys for {peer}");
+        // The restart below needs the subset without the sentinels.
+        *keys = (0..CAP).map(padding).map(Into::into).collect();
     }
 }
 
@@ -132,8 +165,46 @@ fn advance_to_markers(
     panic!("both helpers must receive {expected} family markers");
 }
 
+/// Withdraw every carried key of the two helpers while the holds last. A
+/// sentinel among them would be withdrawn here. The cleanup of the ended
+/// sessions' tables comes first, because withdrawals wait for it.
+fn finish_carries(
+    manager: &mut RibManager,
+    peers: &[Ipv4Addr],
+    restarts: &mut [Restart; 2],
+    sentinels: [Key; 2],
+) {
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+    }
+    let pages = CAP / crate::outbound_credit::CHUNK_ROWS;
+    for _ in 0..pages * peers.len() + 2 {
+        if peers
+            .iter()
+            .all(|&address| !manager.helper_stale_exempt.contains_key(&peer_v4(address)))
+        {
+            return;
+        }
+        manager.resync_dirty_peers_bounded();
+        for (receiver, stale, markers) in restarts.iter_mut() {
+            observe_restart(receiver, sentinels, stale, markers);
+        }
+    }
+    panic!("both helpers must finish their carried keys inside the hold");
+}
+
+/// The cap can leave out any two keys, whatever order the client's record
+/// lists them in. Rows it left out stay stale until their family's
+/// End-of-RIB.
 #[test]
 fn paced_group_helper_carry_cap_and_per_family_end_of_rib() {
+    for listed in [Listed::AsHashed, Listed::First, Listed::Last] {
+        println!("sentinels listed {listed:?}");
+        carry_cap_and_per_family_end_of_rib(listed);
+    }
+}
+
+fn carry_cap_and_per_family_end_of_rib(listed: Listed) {
     let peers = [91, 92, 93, 94].map(|n| Ipv4Addr::new(192, 0, 2, n));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let config = crate::EorGraceConfig {
@@ -193,6 +264,7 @@ fn paced_group_helper_carry_cap_and_per_family_end_of_rib() {
     flap_and_check(&mut manager, peers[1], CAP - 2, sentinels);
     add_padding(&mut manager, gid, CAP - 2..CAP);
     for &address in &peers[2..] {
+        list_sentinels(&mut manager, peer_v4(address), sentinels, listed);
         flap_and_check(&mut manager, address, CAP, sentinels);
     }
     drop(old_receivers);
@@ -215,6 +287,7 @@ fn paced_group_helper_carry_cap_and_per_family_end_of_rib() {
         )
     });
     advance_to_markers(&mut manager, &mut restarts, sentinels, 1);
+    finish_carries(&mut manager, &peers[2..], &mut restarts, sentinels);
     for ((_, stale, markers), (first, remaining)) in restarts
         .iter()
         .zip([(FAMILY, sentinels[1]), (V6, sentinels[0])])
