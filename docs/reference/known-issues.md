@@ -459,20 +459,33 @@ resolved.
   It ends by itself, so do not restart the daemon.
 
   In later versions such a source only has its routes marked stale, in pages.
-  While a family still waits or is being released, one step remains, and is
-  counted as above, when:
+  While a family still waits or is being released, one step remains when:
 
   - BMP Loc-RIB monitoring is on;
-  - the source's routes become long-lived stale at once (restart time zero), or
-    its restart timer or long-lived stale time ends;
+  - the source's routes become long-lived stale, at once (restart time zero) or
+    when its restart timer ends;
+  - its restart timer or long-lived stale time ends and deletes routes;
   - the source drops again before its End-of-RIB, and the routes it had not
-    sent again are deleted: neither session end was graceful (RFC 8538) and the
-    family has no long-lived stale time;
+    sent again are deleted: Notification Graceful Restart (RFC 8538) was not
+    negotiated on the session that ends, and the family has no long-lived stale
+    time;
+  - the source has routes in a unicast family that its Graceful Restart does
+    not keep;
   - the source is back and its End-of-RIB removes the routes it did not send
     again;
-  - the source drops without Graceful Restart. Only the choice of new best
-    paths is one step then, about 2 s for 1,000,000 routes; the changes go out
-    in pages. The log line has `kind` `peer_down`.
+  - the source drops without Graceful Restart while the family of its routes
+    waits or is being released. Only the choice of new best paths is one step
+    then, about 2 s for 1,000,000 routes; the changes go out in pages. The log
+    line has `kind` `peer_down`.
+
+  These steps are counted as above, with two exceptions that count
+  `ineligible_shape`: a restart timer that deletes routes, and a long-lived
+  stale time that ends while the source is away. Except in the last case, a
+  step also grows with the number of update groups. With 400,000 routes, 100
+  policy statements and 10 groups, the longest one took about 12 s while the
+  family was being released, and about 21 s when only the other family still
+  waited. Both were restart timers that deleted routes for which another source
+  had a path. With one group they took 2 to 3 s.
 
   A source with routes of other families, conditional advertisements, or RFC
   9117 FlowSpec validation takes one step with or without a planned restart,

@@ -1,5 +1,6 @@
 //! A source restarts in the middle of a selection release.
 
+use super::pages::Driven;
 use super::selection_deferral_dirty_rtbh::{WAITER, manager_with_dormant_waiter};
 use super::*;
 use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE as PAGE;
@@ -89,6 +90,128 @@ fn a_restart_in_a_release_selects_and_stages_nothing() {
         assert!(
             measured.iter().all(|(.., work)| *work == [0, 0]),
             "page {page} (rows, clients, [selected, staged]): {measured:?}"
+        );
+    }
+}
+
+/// The source is the last neighbor that the family waits for. The release
+/// starts after the pages, with no timer and no other message.
+#[tokio::test(start_paused = true)]
+async fn the_last_awaited_source_restarts_and_its_family_is_released() {
+    const ROWS: u32 = 4096;
+    let mut manager = manager_with_dormant_waiter();
+    super::super::distribution_window::untimed_window(&mut manager);
+    manager.outbound_row_credit_override = None;
+    let source = peer_v4(WAITER);
+    for message in receive_only_waiter(source, 1, &[FAMILY]) {
+        manager.handle_update(message);
+    }
+    let mut out = join(&mut manager, 0, Receives::Winner);
+    manager.handle_update(received(WAITER, 1, rows(WAITER, ROWS, 100)));
+    drain_route_chunks(&mut manager);
+    assert!(manager.selection_deferred(FAMILY));
+
+    let (tx, mut driven) = Driven::new(manager);
+    tx.try_send(restart(WAITER, 1, 120, 360)).unwrap();
+    let (mut sent, mut paged) = (0, 0);
+    loop {
+        let paging = driven.poll().await.paging;
+        paged += usize::from(paging);
+        let Ok(update) = out.try_recv().map(delivered) else {
+            continue;
+        };
+        assert!(!paging, "sent beside a page");
+        sent += update.announce.len();
+        if update.end_of_rib.contains(&FAMILY) {
+            break;
+        }
+    }
+    assert_eq!(sent, ROWS as usize, "End-of-RIB before the last route");
+    assert!(paged >= 3, "{paged}");
+}
+
+/// What still takes one step while a family waits, with its counted cause.
+#[tokio::test(start_paused = true)]
+async fn one_step_retirements_in_a_hold_are_counted() {
+    #[derive(Debug, PartialEq)]
+    enum Step {
+        TimerEnds,
+        Promotion,
+        LongLivedEnds,
+        Down,
+        EndOfRib,
+        FamilyNotKept,
+    }
+    let source = peer_v4(SOURCE);
+    for (step, cause) in [
+        (Step::TimerEnds, "ineligible_shape"),
+        (Step::Promotion, "selection_release"),
+        (Step::LongLivedEnds, "ineligible_shape"),
+        (Step::Down, "selection_release"),
+        (Step::EndOfRib, "selection_release"),
+        (Step::FamilyNotKept, "selection_release"),
+    ] {
+        let mut manager = manager_with_dormant_waiter();
+        manager.outbound_row_credit_override = None;
+        announce(&mut manager, SOURCE, rows(SOURCE, 2048, 100));
+        if step == Step::FamilyNotKept {
+            let prefix = Ipv6Prefix::new("2001:db8::".parse().unwrap(), 48);
+            let mut row = make_v6_route(prefix, SOURCE.to_ipv6_mapped());
+            set_peer(&mut row, source);
+            manager.handle_update(received(SOURCE, 1, vec![row]));
+            drain_route_chunks(&mut manager);
+        }
+        let mut end = if matches!(step, Step::Promotion | Step::LongLivedEnds) {
+            llgr_end(SOURCE)
+        } else {
+            restart(SOURCE, 1, 120, 360)
+        };
+        if let RibUpdate::PeerGracefulRestart {
+            gr_families,
+            restart_time,
+            ..
+        } = &mut end
+        {
+            *gr_families = ipv4_sendable();
+            *restart_time = 120;
+        }
+        if step == Step::Down {
+            end = RibUpdate::PeerDown {
+                peer: source,
+                session_id: 1,
+            };
+        }
+        manager.handle_update(end);
+        drain_source_departure(&mut manager);
+        let count = |manager: &RibManager, cause| {
+            let labels = [("job", "source_departure"), ("cause", cause)];
+            counter_metric_value(&manager.metrics, "bgp_rib_paced_fallback_total", &labels)
+        };
+        let mut before = 0.0;
+        match step {
+            Step::TimerEnds | Step::Promotion => manager.sweep_gr_stale(source),
+            Step::LongLivedEnds => {
+                manager.sweep_gr_stale(source);
+                before = count(&manager, cause);
+                tokio::time::advance(Duration::from_mins(60)).await;
+                manager.sweep_expired_llgr_stale(tokio::time::Instant::now());
+                assert!(!manager.ribs.contains_key(&source));
+            }
+            Step::EndOfRib => {
+                manager.handle_update(registering_peer_up(source, 2));
+                manager.handle_update(RibUpdate::EndOfRib {
+                    peer: source,
+                    session_id: 2,
+                    afi: FAMILY.0,
+                    safi: FAMILY.1,
+                });
+            }
+            Step::Down | Step::FamilyNotKept => {}
+        }
+        assert!(manager.source_departure.is_none(), "{step:?}");
+        assert!(
+            (count(&manager, cause) - before - 1.0).abs() < f64::EPSILON,
+            "{step:?}"
         );
     }
 }
