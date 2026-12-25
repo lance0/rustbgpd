@@ -1727,6 +1727,7 @@ impl RibManager {
             .expect("live replay");
         replay.rewind = false;
         self.loc_rib.start_member_replay_scan(peer, None);
+        self.begin_limit_recheck(peer);
     }
 
     fn replay_writer_current(&self, peer: PeerId, job: &Replay) -> bool {

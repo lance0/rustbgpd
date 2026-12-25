@@ -3178,3 +3178,92 @@ async fn check_gateway_traffic(lab: &GatewayLab) {
     shutdown.cancel();
     actor_join.await.unwrap();
 }
+
+/// A prefix with an ESI and an ordinary one share a VTEP, and the kernel holds
+/// the rows that v0.90.0 wrote for both. The new version refuses the ESI
+/// prefix, so its route and its FDB row must go, and the ordinary rows stay.
+#[tokio::test]
+async fn linux_reconcile_actor_removes_old_rows_of_a_refused_prefix() {
+    const VTEP: &str = "10.0.0.2";
+    const REFUSED: &str = "10.50.0.0/16";
+    const ORDINARY: &str = "198.51.100.0/24";
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run the refused prefix test");
+        return;
+    }
+    let local_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x01]);
+    let router_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x02]);
+    let appliance_mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x50]);
+    let (router, appliance) = (format_mac(router_mac), format_mac(appliance_mac));
+    if !is_inner() {
+        let ns = NetnsFixture::create("actor-refused");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, local_mac);
+        let script = format!(
+            "for prefix in {REFUSED} {ORDINARY}; do
+                ip route add $prefix via {VTEP} dev l3vxlan-test onlink proto bgp table {TABLE_ID}
+             done
+             ip neigh add {VTEP} lladdr {appliance} dev l3vxlan-test nud permanent extern_learn protocol bgp
+             for mac in {appliance} {router}; do
+                bridge fdb add $mac dev l3vxlan-test dst {VTEP} self permanent extern_learn
+             done"
+        );
+        ns.exec("sh", &["-ec", &script]);
+        run_inner(
+            &ns,
+            "linux_reconcile_actor_removes_old_rows_of_a_refused_prefix",
+        );
+        return;
+    }
+
+    let vrf_id = IpVrfId::new(L3VNI).unwrap();
+    let ordinary = RemoteIpPrefixEntry::single(
+        v4_prefix([198, 51, 100, 0], 24),
+        VTEP.parse().unwrap(),
+        L3VNI,
+        router_mac,
+    );
+    let mut refused = RemoteIpPrefixEntry::single(
+        v4_prefix([10, 50, 0, 0], 16),
+        VTEP.parse().unwrap(),
+        L3VNI,
+        appliance_mac,
+    );
+    refused.kind = rustbgpd_evpn::ip_vrf::RemoteIpPrefixKind::Esi;
+    let mut prefixes = RemoteIpPrefixTable::new();
+    prefixes.insert_resolved(vrf_id, ordinary);
+    prefixes.insert_resolved(vrf_id, refused);
+
+    let (intent_tx, mut report_rx, shutdown, actor_join) =
+        spawn_reconcile_actor(ReconcileActorConfig {
+            periodic_dump: std::time::Duration::from_millis(500),
+            l3_adoption_reap_deferral: std::time::Duration::from_secs(2),
+            ..ReconcileActorConfig::for_tests()
+        })
+        .await;
+    intent_tx
+        .send(actor_intent(1, actor_ip_vrfs(local_mac), prefixes))
+        .unwrap();
+    let report = wait_for_report_generation(&mut report_rx, 1).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    let table = TABLE_ID.to_string();
+    let routes = || shell_capture("ip", &["route", "show", "table", &table]);
+    // The other prefix may still arrive or go until the cleanup is due.
+    assert_owned_route_present(&routes(), REFUSED, VTEP, "l3vxlan-test");
+
+    for _ in 0..12 {
+        wait_for_report_generation(&mut report_rx, 1).await;
+        if !routes().contains(REFUSED) {
+            break;
+        }
+    }
+    assert_route_absent(&routes(), REFUSED);
+    assert_owned_route_present(&routes(), ORDINARY, VTEP, "l3vxlan-test");
+    let neighbors = shell_capture("ip", &["neigh", "show", "dev", "l3vxlan-test"]);
+    assert_neighbor_present(&neighbors, VTEP, &router);
+    let fdb = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&fdb, &appliance);
+    assert_fdb_present(&fdb, &router, VTEP);
+
+    shutdown.cancel();
+    actor_join.await.unwrap();
+}

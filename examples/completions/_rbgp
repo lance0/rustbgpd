@@ -3573,6 +3573,23 @@ _arguments "${_arguments_options[@]}" : \
 '--help[Print help (see more with '\''--help'\'')]' \
 && ret=0
 ;;
+(prepare-restart)
+_arguments "${_arguments_options[@]}" : \
+'-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
+'--token-file=[Bearer token file for authenticated gRPC endpoints]:TOKEN_FILE:_default' \
+'--tls-ca=[PEM CA bundle used to verify an HTTPS server (required for HTTPS)]:FILE:_files' \
+'--tls-cert=[PEM client certificate chain for mTLS (requires --tls-key)]:FILE:_files' \
+'--tls-key=[PEM client private key for mTLS (requires --tls-cert)]:FILE:_files' \
+'--tls-server-name=[Server certificate name to verify instead of the HTTPS address host]:NAME:_default' \
+'--cancel[End the preparation; the next stop is an ordinary one]' \
+'-j[Output in JSON format]' \
+'--json[Output in JSON format]' \
+'--no-color[Disable colored output]' \
+'-h[Print help (see more with '\''--help'\'')]' \
+'--help[Print help (see more with '\''--help'\'')]' \
+&& ret=0
+;;
 (mrt-dump)
 _arguments "${_arguments_options[@]}" : \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
@@ -5409,6 +5426,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(prepare-restart)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (mrt-dump)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -5688,6 +5709,7 @@ _rbgp_commands() {
 'doctor:Run red/green triage checks and write a redacted support bundle' \
 'metrics:Show Prometheus metrics' \
 'shutdown:Request daemon shutdown' \
+'prepare-restart:Prepare the daemon for a planned restart' \
 'mrt-dump:Trigger an on-demand MRT dump' \
 'gshut:Toggle the RFC 8326 GRACEFUL_SHUTDOWN community on outbound updates' \
 'top:Live TUI dashboard' \
@@ -6737,6 +6759,7 @@ _rbgp__subcmd__help_commands() {
 'doctor:Run red/green triage checks and write a redacted support bundle' \
 'metrics:Show Prometheus metrics' \
 'shutdown:Request daemon shutdown' \
+'prepare-restart:Prepare the daemon for a planned restart' \
 'mrt-dump:Trigger an on-demand MRT dump' \
 'gshut:Toggle the RFC 8326 GRACEFUL_SHUTDOWN community on outbound updates' \
 'top:Live TUI dashboard' \
@@ -7452,6 +7475,11 @@ _rbgp__subcmd__help__subcmd__policy__subcmd__stats_commands() {
 _rbgp__subcmd__help__subcmd__policy__subcmd__test_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp help policy test commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__help__subcmd__prepare-restart_commands] )) ||
+_rbgp__subcmd__help__subcmd__prepare-restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp help prepare-restart commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__help__subcmd__reload_commands] )) ||
 _rbgp__subcmd__help__subcmd__reload_commands() {
@@ -8206,6 +8234,11 @@ _rbgp__subcmd__policy__subcmd__stats_commands() {
 _rbgp__subcmd__policy__subcmd__test_commands() {
     local commands; commands=()
     _describe -t commands 'rbgp policy test commands' commands "$@"
+}
+(( $+functions[_rbgp__subcmd__prepare-restart_commands] )) ||
+_rbgp__subcmd__prepare-restart_commands() {
+    local commands; commands=()
+    _describe -t commands 'rbgp prepare-restart commands' commands "$@"
 }
 (( $+functions[_rbgp__subcmd__reload_commands] )) ||
 _rbgp__subcmd__reload_commands() {

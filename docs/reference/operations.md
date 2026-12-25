@@ -3317,7 +3317,7 @@ one beside it, so `group_left` joins never match two identities for one peer.
 | `bgp_session_established_total` | Cumulative sessions that reached Established (per-process counter; resets on restart) |
 | `bgp_session_flaps_total` | Cumulative session flaps |
 | `bgp_send_hold_expirations_total{peer}` | Sessions torn down because the RFC 9687 send-hold timer expired: the peer stopped draining its TCP socket, so the session closed locally without a NOTIFICATION. The shipped `BgpSendHoldExpired` alert is critical on any increase |
-| `bgp_session_down_total{peer,interface,reason}` | Established active-primary sessions that ended. `local_notification` means a locally initiated NOTIFICATION teardown even if best-effort delivery failed; `remote_notification` means a received NOTIFICATION; `local_no_notification` includes forced local close such as send-hold expiry and fast external failover; `remote_no_notification` means remote TCP close without a NOTIFICATION; the remaining bounded values are `transport_error` and defensive `unknown`. |
+| `bgp_session_down_total{peer,interface,reason}` | Established active-primary sessions that ended. `local_notification` means a locally initiated NOTIFICATION teardown even if best-effort delivery failed; `remote_notification` means a received NOTIFICATION; `local_no_notification` includes forced local close such as send-hold expiry and fast external failover, and the close for a [prepared restart](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors); `remote_no_notification` means remote TCP close without a NOTIFICATION; the remaining bounded values are `transport_error` and defensive `unknown`. |
 | `bgp_session_state_transitions_total` | FSM state transitions |
 
 The shipped `BgpSessionNotEstablished` alert requires effective administrative
@@ -4191,7 +4191,7 @@ The RPCs that deserve the most attention are:
 | Live streams | `EventService.WatchEvents` | Keep clients draining, reconnect after `stream_lagged`, and alert on subscriber count or lag spikes |
 | History queries | `ListRouteEvents`, `ListSessionEvents`, `ListPolicyEvents` | Histories are bounded and process-local; use explicit limits for dashboards |
 | Mutating calls | Neighbor, policy, peer-group, injection RPCs | Use listener `max_tier`, role enforcement, and audit alerts on `mutating` volume |
-| Operator-only calls | `Shutdown`, `TriggerMrtDump`, `SetGracefulShutdown`, selected policy/global changes | Restrict to operator principals/listeners and page on unexpected `operator_only` activity |
+| Operator-only calls | `Shutdown`, `PrepareRestart`, `TriggerMrtDump`, `SetGracefulShutdown`, selected policy/global changes | Restrict to operator principals/listeners and page on unexpected `operator_only` activity |
 
 Clients should set realistic deadlines on unary inventory queries and avoid
 opening idle streams that do not continuously read responses. For long-lived
@@ -4711,6 +4711,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 | `config reload stopped at this step; settling the acknowledged partial runtime authority before another reload may begin` | ERROR | A reload step failed after the coordinator established the resulting authority; inspect the structured `bucket`, `target`, and `error` fields |
 | `GR restart marker` | INFO | Restart marker written or read |
 | `neither publication attempt made a new GR restart marker visible` | WARN | An otherwise orderly stop still exits 0. The next start may not advertise the Graceful Restart state bit. Check the marker path and the preceding write errors. |
+| `the GR restart marker could not be written again before the sessions close` | WARN | The marker from the start of the stop is still there, but its time began before the sessions closed. Start the daemon again soon, and check the `error` field and the marker path. After `rbgp prepare-restart`, every neighbor is sent a Cease. |
 | `published GR restart marker with wall-clock fallback because boottime protection was unavailable` | WARN | Clock-domain sampling or representation failed; a complete bounded v1/v2 marker was selected. Check `publication_durability` on the final publication log for directory-sync status. |
 | `max prefix exceeded` | WARN | Peer exceeded its aggregate max-prefix bound and the session closes with Cease. Per-family variants: `per-family max prefix exceeded`, `pre-policy received max prefix exceeded` and `per-prefix Add-Path receive limit exceeded`, each with `afi`/`safi` |
 | `peer latched disabled after max-prefix breach; one automatic restart scheduled` | INFO | The breach latched the peer down; the `error` field carries `max-prefix limit exceeded: …`. The `explicit enable required` variant means no automatic restart is configured |
@@ -6332,9 +6333,79 @@ again and removes the rest at End-of-RIB, or when its own stale-route timer
 ends. Every other neighbor removes them at once, even if it supports plain
 graceful restart (RFC 4724), and `R=1` on the next start can't bring them
 back. `rbgp neighbor <addr>` shows `Notification GR: true` for the neighbors
-that keep the routes. Before the restart, move traffic away from the neighbors
-that show `Notification GR: false`, with [`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
+that keep the routes.
+
+For a restart, [`rbgp prepare-restart`](#planned-restart-keeping-routes-at-plain-graceful-restart-neighbors)
+lets neighbors with plain graceful restart keep the routes too. Move traffic
+away from the neighbors that it lists as not keeping them, with
+[`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
 drained route-server pair.
+
+### Planned restart: keeping routes at plain graceful restart neighbors
+
+```bash
+rbgp prepare-restart && systemctl restart rustbgpd
+```
+
+A neighbor with plain graceful restart (RFC 4724) keeps rustbgpd's routes only
+if the connection ends without a NOTIFICATION. `rbgp prepare-restart` prepares
+the running daemon for that. For 5 minutes, the next SIGTERM or SIGINT sends
+these neighbors every update that is already queued and then closes the
+connection without the Cease. The command lists each neighbor, how long it
+keeps the routes, and why:
+
+| Reason | Keeps the routes | How the session closes |
+|--------|------------------|------------------------|
+| `graceful restart` | yes | without a NOTIFICATION |
+| `notification graceful restart` | yes (RFC 8538) | Cease, as on every stop |
+| `no graceful restart` | no | Cease |
+| `routes installed in the kernel` | no | Cease: the kernel routes go away with the daemon |
+| `EVPN neighbor` | no | Cease, for the same reason |
+| `dynamic neighbor`, `interface-only neighbor` | no | Cease |
+| `not established`, `the session did not answer` | no | Cease if the session is up at the stop |
+
+The time shown is rustbgpd's own `gr_restart_time`, plus `llgr_stale_time` when
+both sides negotiated long-lived graceful restart. It starts when the sessions
+close. If the daemon isn't back by then, the neighbors remove the routes. Until
+then they forward on routes that nobody updates, so don't prepare a stop that
+isn't a restart: `systemctl stop` is a SIGTERM too. One of the daemon's last log
+lines gives the time left for the neighbor with the shortest time in the list.
+The neighbor's own limits can be shorter.
+
+- Neighbors also keep FlowSpec rules. A rule that is withdrawn while the daemon
+  is down stays active at the neighbor until the daemon's End-of-RIB, or until
+  the restart time is over.
+- Routes and rules injected over the API are gone after the restart until their
+  controller adds them again. The neighbors keep them only until the daemon's
+  End-of-RIB. To hold that back for the controller, set
+  [`gr_eor_grace_time` and `gr_eor_replay_owners`](configuration.md#planned-restart-end-of-rib-grace-window).
+- Run it again to start a new 5 minutes. If that is refused or fails, the
+  earlier preparation has ended too. `rbgp prepare-restart --cancel` ends it.
+  It is kept in memory only, so the next start doesn't know it.
+- It is refused (`FAILED_PRECONDITION`) while the last start isn't finished:
+  neighbors would remove the routes that aren't back yet.
+- `rbgp shutdown` always sends the Cease, prepared or not. So does a stop after
+  a failed component.
+- The restart marker is written early in the stop and again right before the
+  sessions close, so that its time starts there. If either write fails, every
+  neighbor gets the Cease and the log has a WARN.
+- The daemon decides again at the stop, for the sessions that are up then.
+- A neighbor that doesn't take the queued updates or close its side within the
+  usual closing time (half a second) is closed anyway, with a WARN. It may keep
+  routes that changed last until the daemon is back. Without the WARN, all
+  updates were handed to the kernel and the neighbor closed its side; the
+  daemon can't see whether the neighbor processed them.
+- A neighbor that restarted shortly before, so that its OPEN still has the
+  Restart State bit, isn't held until every source is back. It can lose the
+  routes of a source that returns later.
+- With BFD, the daemon sends AdminDown after the BGP sessions are closed, three
+  times, so that the neighbor doesn't take the silence for a failed path.
+- Finish a pending confirmed commit first. The next start goes back to the
+  configuration before it.
+- To make neighbors drop the kept routes early, start the daemon, wait until
+  the sessions are established, and stop it without preparing.
+- The running daemon needs this command, so the first upgrade from a version
+  without it is an ordinary restart.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)
 

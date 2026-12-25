@@ -61,6 +61,7 @@ pub(in crate::manager) use evpn::PendingEvpnFanout;
 mod export_memo;
 mod flowspec;
 mod labeled;
+mod moved_sources;
 mod pcb_rank;
 pub(super) mod release_denials;
 mod release_fanout;
@@ -1879,6 +1880,8 @@ enum CleanPolicyTransitionPhase {
         /// session task encodes the shared inventory and the rest reuse the
         /// bytes (transport proves wire-equivalence before reusing).
         shared_encode: Arc<crate::update::SharedGroupEncode>,
+        /// Read from the pair by the first batch.
+        moved: Option<moved_sources::MovedSources>,
     },
 }
 
@@ -5236,6 +5239,7 @@ impl RibManager {
                     full_probe_count,
                     cursor: 0,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
+                    moved: None,
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
@@ -5247,6 +5251,7 @@ impl RibManager {
                 full_probe_count,
                 cursor,
                 shared_encode,
+                moved,
             } => {
                 // Validation happened once, in `Validate`; between these
                 // batches the actor fence admits the read-only readiness lane
@@ -5269,21 +5274,33 @@ impl RibManager {
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
-                while !prepared.as_slice().is_empty() {
+                // Reading the injected rows can take the whole poll.
+                let first = moved.is_none();
+                let moved =
+                    moved.unwrap_or_else(|| manager.moved_sources(source, destination));
+                let ledger_rows = manager.moved_ledger_rows(source, &moved);
+                let mut spent =
+                    first && !moved.is_empty() && manager.poll_budget_spent(poll_start);
+                while !spent && !prepared.as_slice().is_empty() {
                     checkpoint();
-                    // Whole members, charged for changed denials and keys
-                    // their rs-control install visits, until one route slice or
-                    // COMMIT_MEMBERS_PER_POLL members, so one stride stays
-                    // bounded when every member installs a large control
-                    // index. A member with no install work costs nothing.
+                    // Whole members, charged for changed denials, withdrawn
+                    // blackholes and keys their rs-control install visits,
+                    // until one route slice or COMMIT_MEMBERS_PER_POLL
+                    // members, so one stride stays bounded when every member
+                    // installs a large control index. A member with no install
+                    // work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
                     for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
+                        charged += ledger_rows + moved.behind_own_rows(member.peer);
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
+                        });
+                        charged += manager.displacing_controls(member.peer).map_or(0, |controls| {
+                            manager.group_ribs[&source].rs_posting_count(controls)
                         });
                         if charged >= super::POLICY_TRANSITION_ROUTE_SLICE {
                             break;
@@ -5291,12 +5308,13 @@ impl RibManager {
                     }
                     for member in prepared.by_ref().take(batch) {
                         checkpoint();
-                        manager.commit_clean_policy_transition_member(
+                        manager.commit_moved_member(
                             member.peer,
-                            source,
-                            destination,
+                            (source, destination),
                             page_source,
                             pending.source_batch,
+                            &moved,
+                            true,
                         );
                         manager.record_session_export_policy(
                             member.peer,
@@ -5371,9 +5389,7 @@ impl RibManager {
                         manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
-                    if manager.poll_budget_spent(poll_start) {
-                        break;
-                    }
+                    spent = manager.poll_budget_spent(poll_start);
                 }
                 if !prepared.as_slice().is_empty() {
                     pending.phase = Some(CleanPolicyTransitionPhase::CommitMembers {
@@ -5384,6 +5400,7 @@ impl RibManager {
                         full_probe_count,
                         cursor: cursor + flushed,
                         shared_encode,
+                        moved: Some(moved),
                     });
                     return CleanPolicyTransitionAdvance::Continue(pending);
                 }
@@ -10957,9 +10974,18 @@ impl RibManager {
             if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
-            if let Some((table, compared)) = self.take_authoritative_destination(destination) {
+            if let Some((mut table, compared)) = self.take_authoritative_destination(destination) {
                 paged_build = true;
                 comparison = compared;
+                // The one-turn build below counts straight into the installed
+                // chain, whether or not the cohort can then move. A table that
+                // nobody takes now can also still get members later.
+                if let (Some(staged), Some(installed)) =
+                    (&mut table.export_chain, self.export_policy_for(exemplar))
+                {
+                    let merged = staged.merge_counters_into(Arc::clone(installed.hit_counters()));
+                    debug_assert!(merged, "the table was built with the installed policy");
+                }
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
@@ -11059,21 +11085,10 @@ impl RibManager {
             }
         };
         if paged_build {
-            let continued = self
-                .export_policy_for(exemplar)
-                .and_then(|chain| chain.installed_hit_counters().cloned());
-            let group = self
-                .group_ribs
-                .get_mut(&destination)
-                .expect("ensured destination");
-            group.stop_private_denial_counts();
-            if let (Some(target), Some(chain)) = (continued, group.export_chain.as_mut()) {
-                let merged = chain.merge_counters_into(target);
-                debug_assert!(
-                    merged,
-                    "paged reload chain labels must match installed target"
-                );
-            }
+            let group = self.group_ribs.get_mut(&destination);
+            group
+                .expect("ensured destination")
+                .stop_private_denial_counts();
         }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
@@ -11158,6 +11173,10 @@ impl RibManager {
             self.group_ribs[&source].table.len() + self.group_ribs[&destination].table.len();
         // The same for the routes that records of sent routes gain.
         let mut record_growth = correction_visits;
+        // And for the withdrawn blackholes looked up for each member, which
+        // a small table does not limit.
+        let mut withdrawn_lookups = correction_visits.max(self.initial_member_replay_min_routes());
+        let moved = self.moved_sources(source, destination);
         // Probe and reserve while the SOURCE projection is still authoritative.
         // Refusal leaves the wire untouched, so only failed members need keys.
         let source_batch = self
@@ -11258,6 +11277,17 @@ impl RibManager {
                     &mut probe_cache,
                 )
             };
+            if handback.is_some() && result.is_ok() {
+                let rows = self.withdrawn_rows(peer, &moved);
+                if let Some(left) = withdrawn_lookups.checked_sub(rows) {
+                    withdrawn_lookups = left;
+                } else {
+                    result = Err((
+                        PacedFallbackCause::IneligibleShape,
+                        "the turn looks up no further member's withdrawn blackholes",
+                    ));
+                }
+            }
             let mut new_keys = Vec::new();
             if held && let Ok(envelopes) = &result {
                 // A member is handed back once its list is too long, and that
@@ -11445,15 +11475,17 @@ impl RibManager {
                     self.clear_reserved_batch_refusals(peer, &inventory, &mut shared_sources);
                 }
             }
-            self.commit_clean_policy_transition_member(
+            let lags = lagging.contains(&peer);
+            self.commit_moved_member(
                 peer,
-                source,
-                destination,
+                (source, destination),
                 page_source,
                 source_batch,
+                &moved,
+                !lags && !held_peers.contains_key(&peer),
             );
             receipt.membership_moves += 1;
-            if lagging.contains(&peer) {
+            if lags {
                 // Re-flag into the destination's dirty set (the leave
                 // above dropped the source-side flag).
                 self.mark_outbound_dirty(peer);
@@ -15223,6 +15255,22 @@ impl RibManager {
                         && self.selection_local_source_changed(peer, all_affected)
                     {
                         self.set_selection_partial_caught_up(peer, false);
+                        if member_of.is_some()
+                            && self.force_outbound_peers.contains(&peer)
+                            && !self.dirty_peers.contains(&peer)
+                            && !self.pending_group_admitted.contains_key(&peer)
+                        {
+                            // Its record was refused, so a force-only resync
+                            // cannot name what this pass withdraws. The dirty
+                            // resync reads the tombstones.
+                            self.defer_unsent_outbound_pass(
+                                peer,
+                                member_of,
+                                group_stage,
+                                &mut deferred_groups,
+                            );
+                            break 'member;
+                        }
                     }
                     // A drain never runs a peer's resync, even when the
                     // close flush checks a dirty receiver's sent rows.
@@ -15414,6 +15462,9 @@ impl RibManager {
                     // finished, unless it leaves the rows to them.
                     let is_force =
                         is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    if resync && !first_table_paged {
+                        self.begin_limit_recheck(peer);
+                    }
                     // A drain can send unicast rows again without a resync.
                     let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {

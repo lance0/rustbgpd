@@ -421,3 +421,96 @@ fn a_removed_limit_recovers_behind_the_hold_of_the_other_family() {
         );
     }
 }
+
+/// Two clients behind their writers wait for a resync when their maximum is
+/// raised. A tick runs one recovery and then both resyncs, so the resync also
+/// ends the second client's recovery. The blocking episode ends with it when the
+/// resync withheld nothing, also if the table exactly fits the new maximum.
+#[test]
+fn a_resync_that_withholds_nothing_ends_the_blocking_episode() {
+    for (private, table, cap) in [false, true]
+        .into_iter()
+        .flat_map(|private| [(2, 2), (2, 3), (3, 2)].map(|(table, cap)| (private, table, cap)))
+    {
+        let case = format!("private {private}, {table} routes, maximum {cap}");
+        let metrics = BgpMetrics::new();
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+        manager.test_force_ungrouped = private;
+        let peers = [1, 2].map(|host| peer_v4(Ipv4Addr::new(10, 113, 0, host)));
+        let mut outbound = peers.map(|peer| register_peer(&mut manager, peer));
+        let both = |cap| limit_config(&peers.map(|peer| (peer, Some(cap), None)), &[]);
+        install(&mut manager, 1, both(1));
+        let octets = &[11, 12, 13][..table];
+        announce(
+            &mut manager,
+            peer_v4(FIRST_SOURCE),
+            source_routes(FIRST_SOURCE, octets),
+        );
+        let mut wire = [HashSet::new(), HashSet::new()];
+        for (receiver, wire) in outbound.iter_mut().zip(&mut wire) {
+            apply_to_wire(receiver, wire);
+            assert_eq!(wire.len(), 1, "{case}");
+        }
+
+        let full = peers.map(|peer| fill_writer(&manager, peer));
+        for &octet in octets {
+            send_route(&mut manager, FIRST_SOURCE, octet, 200);
+        }
+        install(&mut manager, 2, both(cap));
+        for peer in peers {
+            assert_eq!(manager.grouped_member_of(peer).is_none(), private, "{case}");
+            if private {
+                // On its own, a client behind its writer owes single routes.
+                manager.mark_outbound_dirty(peer);
+            }
+            assert!(manager.dirty_peers.contains(&peer), "{case}");
+            assert!(ipv4_row(&manager, peer).blocking, "{case}");
+        }
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let _subscriber = CaptureSubscriber {
+            level: tracing::Level::INFO,
+            events: captured.clone(),
+        }
+        .scoped();
+        drop(full);
+        let mut sent = [0, 0];
+        for _ in 0..8 {
+            manager.resync_dirty_peers_bounded();
+            for ((receiver, wire), sent) in outbound.iter_mut().zip(&mut wire).zip(&mut sent) {
+                while let Ok(update) = receiver.try_recv().map(delivered) {
+                    assert_eq!(update.unicast_withdrawals().count(), 0, "{case}");
+                    *sent += update.announce.len();
+                    wire.extend(update.announce.iter().map(|route| route.prefix));
+                }
+            }
+        }
+        assert!(!manager.resync_tick_pending(), "{case}");
+
+        let usage = table.min(cap as usize);
+        let blocking = table > usage;
+        assert_eq!(sent[1], usage, "{case}: the resync sends the table once");
+        assert_eq!(
+            notices(&captured, "outbound prefix limit recovered"),
+            if blocking { 0 } else { 2 },
+            "{case}"
+        );
+        for (peer, wire) in peers.into_iter().zip(&wire) {
+            assert_eq!(wire.len(), usage, "{case}");
+            assert!(!manager.peer_has_outbound_limit_recovery(peer), "{case}");
+            let row = ipv4_row(&manager, peer);
+            assert_eq!(row.usage, usage as u64, "{case}");
+            assert_eq!(row.blocking, blocking, "{case}, client {peer}");
+            assert_eq!(
+                capacity_gauge(
+                    &metrics,
+                    "bgp_outbound_prefix_blocking",
+                    peer,
+                    "ipv4_unicast"
+                ),
+                Some(f64::from(u8::from(blocking))),
+                "{case}, client {peer}"
+            );
+        }
+    }
+}

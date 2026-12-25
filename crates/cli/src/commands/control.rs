@@ -6,7 +6,8 @@ use crate::error::CliError;
 use crate::output::{self, JsonHealth, outln};
 use crate::proto::control_service_client::ControlServiceClient;
 use crate::proto::{
-    CheckLivenessRequest, HealthRequest, MetricsRequest, ShutdownRequest, TriggerMrtDumpRequest,
+    CheckLivenessRequest, HealthRequest, MetricsRequest, PrepareRestartRequest,
+    PrepareRestartResponse, ShutdownRequest, TriggerMrtDumpRequest,
 };
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -320,6 +321,79 @@ pub async fn shutdown(
     output::print_result(json, "shutdown", "", "Shutdown requested")
 }
 
+pub async fn prepare_restart(
+    connection: Connection,
+    cancel: bool,
+    json: bool,
+) -> Result<(), CliError> {
+    let mut client =
+        ControlServiceClient::with_interceptor(connection.channel(), connection.interceptor());
+    let mut prepared = mutation_rpc(
+        "PrepareRestart",
+        MUTATION_RPC_TIMEOUT,
+        "the daemon log",
+        client.prepare_restart(PrepareRestartRequest { cancel }),
+    )
+    .await?
+    .into_inner();
+    for neighbor in &mut prepared.neighbors {
+        crate::commands::neighbor::scope_address(&mut neighbor.address, &neighbor.interface);
+    }
+    if json {
+        return output::print_json_pretty(&prepared_restart_json(&prepared));
+    }
+    for line in prepared_restart_lines(&prepared) {
+        outln!("{line}")?;
+    }
+    Ok(())
+}
+
+fn prepared_restart_json(prepared: &PrepareRestartResponse) -> serde_json::Value {
+    let neighbors: Vec<_> = prepared
+        .neighbors
+        .iter()
+        .map(|neighbor| {
+            serde_json::json!({
+                "address": neighbor.address,
+                "without_notification": neighbor.without_notification,
+                "keeps_routes_seconds": neighbor.keeps_routes_seconds,
+                "reason": neighbor.reason,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "prepared": prepared.valid_seconds != 0,
+        "valid_seconds": prepared.valid_seconds,
+        "neighbors": neighbors,
+    })
+}
+
+fn prepared_restart_lines(prepared: &PrepareRestartResponse) -> Vec<String> {
+    if prepared.valid_seconds == 0 {
+        return vec!["No restart is prepared. The next stop is an ordinary one.".to_owned()];
+    }
+    let mut lines = vec![
+        format!(
+            "Restart prepared for {}. Restart the daemon in that time.",
+            output::format_duration(prepared.valid_seconds.into())
+        ),
+        String::new(),
+        format!("{:<40} {:<13} Reason", "Neighbor", "Keeps routes"),
+        "-".repeat(80),
+    ];
+    for neighbor in &prepared.neighbors {
+        let keeps = match neighbor.keeps_routes_seconds {
+            0 => "no".to_owned(),
+            seconds => output::format_duration(seconds),
+        };
+        lines.push(format!(
+            "{:<40} {keeps:<13} {}",
+            neighbor.address, neighbor.reason
+        ));
+    }
+    lines
+}
+
 /// Caller disconnection cancels a dump before publication; a file that has
 /// already been published remains available for the operator to verify.
 fn mrt_dump_no_outcome(status: tonic::Status) -> tonic::Status {
@@ -428,6 +502,68 @@ mod tests {
             health_gate_reason(&tonic::Status::unavailable("RIB manager probe timed out")),
             None
         );
+    }
+
+    #[test]
+    fn prepared_restart_output_names_each_neighbor() {
+        use crate::proto::PreparedRestartNeighbor;
+        let neighbor = |address: &str, silent, seconds, reason: &str| PreparedRestartNeighbor {
+            address: address.to_owned(),
+            interface: String::new(),
+            without_notification: silent,
+            keeps_routes_seconds: seconds,
+            reason: reason.to_owned(),
+        };
+        let prepared = PrepareRestartResponse {
+            valid_seconds: 300,
+            neighbors: vec![
+                neighbor("192.0.2.1", true, 120, "graceful restart"),
+                neighbor("192.0.2.2", false, 0, "no graceful restart"),
+            ],
+        };
+        assert_eq!(
+            prepared_restart_lines(&prepared),
+            [
+                "Restart prepared for 00:05:00. Restart the daemon in that time.",
+                "",
+                "Neighbor                                 Keeps routes  Reason",
+                "--------------------------------------------------------------------------------",
+                "192.0.2.1                                00:02:00      graceful restart",
+                "192.0.2.2                                no            no graceful restart",
+            ]
+        );
+        assert_eq!(
+            prepared_restart_json(&prepared),
+            serde_json::json!({
+                "prepared": true,
+                "valid_seconds": 300,
+                "neighbors": [
+                    {"address": "192.0.2.1", "without_notification": true,
+                     "keeps_routes_seconds": 120, "reason": "graceful restart"},
+                    {"address": "192.0.2.2", "without_notification": false,
+                     "keeps_routes_seconds": 0, "reason": "no graceful restart"},
+                ],
+            })
+        );
+        let canceled = PrepareRestartResponse::default();
+        assert_eq!(
+            prepared_restart_lines(&canceled),
+            ["No restart is prepared. The next stop is an ordinary one."]
+        );
+        assert_eq!(prepared_restart_json(&canceled)["prepared"], false);
+    }
+
+    #[tokio::test]
+    async fn prepare_restart_fails_when_the_daemon_refuses() {
+        let server = spawn_mock_server(None).await;
+        let connection = connect(&server.addr, None).await.unwrap();
+        let error = prepare_restart(connection, false, false).await.unwrap_err();
+        assert!(
+            error.to_string().contains("the last start is not finished"),
+            "{error}"
+        );
+        let connection = connect(&server.addr, None).await.unwrap();
+        prepare_restart(connection, true, true).await.unwrap();
     }
 
     #[tokio::test]

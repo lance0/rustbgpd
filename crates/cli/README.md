@@ -860,6 +860,7 @@ rbgp orr                # RFC 9107 ORR per-vantage status
 rbgp gshut (--all | --neighbor <addr>) [--clear] [--yes]   # RFC 8326 graceful-shutdown toggle
 rbgp mrt-dump
 rbgp shutdown [--reason <text>] [--yes]
+rbgp prepare-restart [--cancel]   # before a planned restart: neighbors with graceful restart keep the routes
 rbgp completions bash
 rbgp man                # man page (roff) on stdout: rbgp man | man -l -
 ```

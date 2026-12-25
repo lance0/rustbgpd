@@ -2555,7 +2555,10 @@ async fn link_local_next_hop_peer_up_and_reconnect_update_sendable_families() {
 }
 
 /// Counts WARN events whose message contains the given text.
-struct SuppressionWarnCapture(Arc<std::sync::atomic::AtomicUsize>, &'static str);
+pub(super) struct SuppressionWarnCapture(
+    pub(super) Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) &'static str,
+);
 
 const V6_SUPPRESSION_WARN: &str = "IPv6 unicast negotiated but withheld from export";
 

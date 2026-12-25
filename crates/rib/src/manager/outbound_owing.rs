@@ -1627,6 +1627,7 @@ impl RibManager {
         if read {
             self.note_paced_fallback(PacedJob::InitialReplay, cause, peer);
         }
+        self.begin_limit_recheck(peer);
         true
     }
 

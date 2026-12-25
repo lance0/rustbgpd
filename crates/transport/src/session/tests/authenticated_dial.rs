@@ -14,11 +14,11 @@ use crate::{
 use socket2::{Domain, Protocol, Socket, Type};
 use std::net::SocketAddr;
 
-fn loopback_listener() -> Socket {
+pub(super) fn loopback_listener() -> Socket {
     Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap()
 }
 
-fn bind_listen(socket: &Socket) -> SocketAddr {
+pub(super) fn bind_listen(socket: &Socket) -> SocketAddr {
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
     socket.bind(&any.into()).unwrap();
     socket.listen(4).unwrap();
@@ -44,7 +44,7 @@ async fn wait_accepted(listener: &Socket) -> bool {
     false
 }
 
-const HANDSHAKE: Duration = Duration::from_secs(5);
+pub(super) const HANDSHAKE: Duration = Duration::from_secs(5);
 const SHORT: Duration = Duration::from_millis(500);
 
 /// The listener drops a mis-signed or unsigned SYN silently, so the dial can
@@ -106,7 +106,7 @@ fn preflight_reports_refused_md5_material_without_connecting() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }
 
-fn ao_key(secret: &str, send_id: u8, recv_id: u8) -> TcpAoConfig {
+pub(super) fn ao_key(secret: &str, send_id: u8, recv_id: u8) -> TcpAoConfig {
     TcpAoConfig {
         key: TransportAuthSecret::from(secret),
         send_id,

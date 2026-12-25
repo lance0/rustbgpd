@@ -219,7 +219,7 @@ impl RetiringAdjRibOut {
     pub(crate) fn new(rib: AdjRibOut) -> Self {
         Self {
             routes: Some(rib.routes),
-            local_export_sources: Some(rib.local_export_sources),
+            local_export_sources: Some(rib.local_export_sources.own),
             next_hop_overrides: Some(rib.next_hop_overrides),
             self_next_hop: Some(rib.self_next_hop),
             received_source_path_ids: Some(rib.received_source_path_ids),
