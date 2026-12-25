@@ -30,6 +30,10 @@ enum Shape {
     /// later change while IPv6 is held: only the record made for that
     /// change names the RTBH.
     HeldPolicyChange,
+    /// The client's own route is the best one, so its group's table does not
+    /// name the RTBH it gets instead. A policy change denies both: only the
+    /// record made for this client names the RTBH.
+    BehindOwnRoute,
 }
 
 /// Move the client and its group mate to one policy.
@@ -93,11 +97,12 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
                 .to_vec(),
         });
     let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
-    let _mate = connect_waiter_for(&mut manager, MATE, &[FAMILY, V6]);
+    let behind_own = shape == Shape::BehindOwnRoute;
+    let _mate = connect_client(&mut manager, MATE, &[FAMILY, V6], behind_own);
     let mut old = if shape == Shape::Private {
         register(&mut manager, 82, false, false).1
     } else {
-        connect_waiter_for(&mut manager, OBSERVER, &[FAMILY, V6])
+        connect_client(&mut manager, OBSERVER, &[FAMILY, V6], behind_own)
     };
     let rtbh = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let kept = host(1, 1);
@@ -107,6 +112,9 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
     }
     if let Replacement::Learned = replacement {
         announce(&mut manager, [rtbh]);
+    }
+    if behind_own {
+        announce_from(&mut manager, OBSERVER, 200, [rtbh]);
     }
     inject_rtbh(&mut manager, rtbh);
     inject_rtbh(&mut manager, kept);
@@ -118,7 +126,7 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
     assert!(rib.contains_key(&key), "{case}: the client reads the RTBH");
 
     // Nothing from here to the end of the session reaches the client.
-    if shape == Shape::HeldPolicyChange {
+    if matches!(shape, Shape::HeldPolicyChange | Shape::BehindOwnRoute) {
         set_policy(&mut manager, &[key.0]);
     }
     match replacement {
@@ -152,7 +160,7 @@ fn displaced_rtbh_leaves(shape: Shape, replacement: Replacement) {
     }
     let _v4 = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
     assert!(manager.selection_deferred(FAMILY));
-    let mut new = connect_waiter_for(&mut manager, OBSERVER, &[FAMILY, V6]);
+    let mut new = connect_client(&mut manager, OBSERVER, &[FAMILY, V6], behind_own);
     for _ in 0..4 {
         manager.resync_dirty_peers_bounded();
         assert_eq!(apply(&mut new, &mut rib, Some(kept_key)), 0, "{case}");
@@ -186,6 +194,11 @@ fn client_drops_an_rtbh_displaced_by_an_injected_route_in_a_held_policy_change()
     displaced_rtbh_leaves(Shape::HeldPolicyChange, Replacement::Injected);
 }
 
+#[test]
+fn client_drops_an_rtbh_that_a_policy_change_took_from_behind_its_own_route() {
+    displaced_rtbh_leaves(Shape::BehindOwnRoute, Replacement::Nothing);
+}
+
 /// What a policy change sends the client before the hold, and what changes
 /// about that route in the hold.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,6 +209,9 @@ enum Sent {
     LearnedThenDenied,
     /// An RTBH, which is then deleted.
     RtbhThenDeleted,
+    /// The same, at a client whose own route is the best one. Only this
+    /// client gets the RTBH.
+    RtbhBehindOwnRouteThenDeleted,
 }
 
 /// A hold keeps the learned route at the client until the release, and lets
@@ -207,13 +223,18 @@ fn hold_after_a_shared_policy_change(sent: Sent, clean: bool) {
     };
     let mut manager = manager_with_dormant_waiter();
     let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
-    let _mate = connect_waiter_for(&mut manager, MATE, &[FAMILY]);
-    let mut client = connect_waiter_for(&mut manager, OBSERVER, &[FAMILY]);
+    let behind_own = sent == Sent::RtbhBehindOwnRouteThenDeleted;
+    let rtbh = behind_own || sent == Sent::RtbhThenDeleted;
+    let _mate = connect_client(&mut manager, MATE, &[FAMILY], behind_own);
+    let mut client = connect_client(&mut manager, OBSERVER, &[FAMILY], behind_own);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
     let key = (Prefix::V4(prefix), 0);
     let mut rib = PeerRib::new();
     announce(&mut manager, [prefix]);
-    if sent == Sent::RtbhThenDeleted {
+    if behind_own {
+        announce_from(&mut manager, OBSERVER, 200, [prefix]);
+    }
+    if rtbh {
         policy(&mut manager, &[key.0]);
         inject_rtbh(&mut manager, prefix);
     } else {
@@ -232,12 +253,12 @@ fn hold_after_a_shared_policy_change(sent: Sent, clean: bool) {
     match sent {
         Sent::LearnedThenWithdrawn => withdraw_received(&mut manager, prefix),
         Sent::LearnedThenDenied => set_policy(&mut manager, &[key.0]),
-        Sent::RtbhThenDeleted => {
+        Sent::RtbhThenDeleted | Sent::RtbhBehindOwnRouteThenDeleted => {
             withdraw_received(&mut manager, prefix);
             delete(&mut manager, prefix);
         }
     }
-    let keep = (sent != Sent::RtbhThenDeleted).then_some(key);
+    let keep = (!rtbh).then_some(key);
     for _ in 0..4 {
         manager.resync_dirty_peers_bounded();
         apply(&mut client, &mut rib, keep);
@@ -268,6 +289,7 @@ fn an_rtbh_sent_by_a_policy_change_leaves_in_a_hold() {
     for clean in [false, true] {
         hold_after_a_shared_policy_change(Sent::RtbhThenDeleted, clean);
     }
+    hold_after_a_shared_policy_change(Sent::RtbhBehindOwnRouteThenDeleted, false);
 }
 
 /// Reading which routes a policy change injected into its clients' tables
@@ -706,4 +728,30 @@ fn a_policy_change_bounds_the_withdrawn_rtbhs_it_looks_up() {
             "clients={clients}"
         );
     }
+}
+
+/// In a hold, a policy change leaves a client with the ordinary routes of its
+/// old policy. Its record still names them, not those of the new policy.
+#[test]
+fn a_policy_change_in_a_hold_keeps_the_record_of_the_routes_that_stay() {
+    let mut manager = manager_with_dormant_waiter();
+    let _mate = connect_waiter_for(&mut manager, MATE, &[FAMILY]);
+    let mut client = connect_waiter_for(&mut manager, OBSERVER, &[FAMILY]);
+    let [stays, waits] =
+        [0, 1].map(|index| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 128 * index), 25));
+    let (stays_key, waits_key) = ((Prefix::V4(stays), 0), (Prefix::V4(waits), 0));
+    set_policy(&mut manager, &[waits_key.0]);
+    inject_with_communities(&mut manager, stays, vec![]);
+    inject_with_communities(&mut manager, waits, vec![]);
+    let _waiter = connect_waiter_for(&mut manager, WAITER, &[FAMILY]);
+    assert!(manager.selection_deferred(FAMILY));
+    set_policy(&mut manager, &[stays_key.0]);
+    let mut rib = PeerRib::new();
+    apply(&mut client, &mut rib, None);
+    assert_eq!(rib.keys().copied().collect::<Vec<_>>(), [stays_key]);
+    let recorded: Vec<_> = manager.adj_ribs_out[&peer_v4(OBSERVER)]
+        .local_export_sources()
+        .map(|(key, _)| *key)
+        .collect();
+    assert_eq!(recorded, [stays_key]);
 }
