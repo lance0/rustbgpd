@@ -1,7 +1,8 @@
-reviewed: 86f8d52bb2f0a75c
+reviewed: 512726b486ae9cc8
 src/peer_manager/bfd.rs PeerManager::retry_bfd_commands_of 49abfae2d5fedbf3
 src/peer_manager/bfd.rs PeerManager::bfd_start_admitted 0228fdf671cc6b2a
 src/peer_manager/bfd.rs PeerManager::abort_bfd_reload f8cf8726f797a680
+src/peer_manager/bfd.rs PeerManager::repeat_bfd_down 6410171bbac53e05
 src/peer_manager/bfd.rs PeerManager::keep_bfd_hold_across_replacement 4ebd0390666e6570
 src/peer_manager/bfd.rs PeerManager::bfd_should_withhold 6e60ddbc183557ac
 src/peer_manager/bfd.rs PeerManager::bfd_failure_holds_replacement db2fcb85176b4b95
@@ -30,7 +31,7 @@ src/peer_manager/lifecycle/transaction_limits.rs PeerManager::restored_trial_pee
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_restored_timers 132f6b5229f37d25
 src/peer_manager/lifecycle/transaction_limits.rs PeerManager::settle_trial_limits 804fd271e07851ce
 src/peer_manager/notifications.rs PeerManager::latch_crashed_peer ac5ff28ff00030a7
-src/peer_manager/notifications.rs PeerManager::handle_session_task_exit e6874bbadde4afae
+src/peer_manager/notifications.rs PeerManager::handle_session_task_exit bbc50a8e5936468f
 src/peer_manager/policy.rs ChangedImport::still_owns d37342e880b4d156
 src/peer_manager/policy.rs PeerManager::adopt_policies_of_held_task_exit b4c34631b1e4f4f0
 src/peer_manager/mod.rs PeerManager::rolling_back_import_of 475875d45e210019

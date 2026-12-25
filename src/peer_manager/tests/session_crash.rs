@@ -729,6 +729,33 @@ async fn a_crashed_disabled_dynamic_peer_keeps_a_live_session() {
     assert!(!managed.handle().commands_sender().is_closed());
 }
 
+/// The replacement of a disabled peer's crashed session gets a stop, for the
+/// retained routes it can inherit. It does not dial, counts no flap, reports
+/// nothing to the manager and leaves the crash as the last error.
+#[tokio::test]
+async fn a_crashed_disabled_peer_stays_silent() {
+    let mut mgr = manager_with_peer();
+    let trigger = install_crashing_primary(&mut mgr, &key(PEER));
+    let notification = next_task_exit(&mut mgr, trigger).await;
+    assert!(mgr.disable_peer(key(PEER), None).await.is_err());
+    mgr.handle_session_notification(notification).await;
+
+    let managed = &mgr.peers[&key(PEER)];
+    assert!(!managed.enabled);
+    let commands = managed.handle().commands_sender();
+    assert_eq!(commands.capacity(), commands.max_capacity() - 1, "the stop");
+    let state = managed.handle().query_state().await.unwrap();
+    assert_eq!(state.fsm_state, SessionState::Idle);
+    assert_eq!((state.reconnect_in_secs, state.flap_count), (0, 0));
+    assert!(mgr.session_notify_rx.try_recv().is_err());
+    let info = mgr.get_peer_info(&key(PEER)).await.unwrap();
+    assert!(
+        info.last_error.contains("injected session panic"),
+        "{}",
+        info.last_error
+    );
+}
+
 /// A max-prefix hold-down armed after the crash latch, for example by the
 /// breach notice of the primary the latch is stopping, expires into
 /// nothing: the crash latch holds until explicit enable.

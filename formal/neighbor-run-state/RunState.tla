@@ -223,12 +223,15 @@ CrashNotice ==   \* handle_session_task_exit
     /\ ~(RollingBackImport(St) /\ Rule("hold-owned-exit"))
     /\ LET retried == b.retry = "Start"
            x == [Renew(St) EXCEPT !.n.crashes = @ + 1]
-           again == SetBfd(x, FALSE)
+           \* The new session inherits the retained routes, so it gets the
+           \* command that ends them again.
+           stop == Push(x, "Stop")
+           again == SetBfd(IF b.hold = "failure" THEN Push(x, "Down") ELSE x, FALSE)
        IN Set(IF CrashLatched(x)
-              THEN SetBfd([Forfeit(IF Rule("crash-latch-ends-countdown") THEN Disarm(x) ELSE x)
+              THEN SetBfd([Forfeit(IF Rule("crash-latch-ends-countdown") THEN Disarm(stop) ELSE stop)
                            EXCEPT !.n.enabled = FALSE], TRUE)
-              ELSE IF ~n.enabled THEN x
-              ELSE IF Withhold(St) THEN Mark(again, "initial")
+              ELSE IF ~n.enabled THEN stop
+              ELSE IF Withhold(St) THEN Mark(again, "recheck")
               ELSE IF b.hold = "none" THEN Push(x, "Start")
               ELSE IF Reloading(St) THEN [again EXCEPT !.b.retry = IF retried THEN "Start" ELSE "none"]
               ELSE IF b.hold # "failure" THEN Release(again)

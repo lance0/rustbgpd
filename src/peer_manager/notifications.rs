@@ -600,6 +600,21 @@ impl PeerManager {
         let cause = panic.map_or(cause, |message| scrub(&format!("panicked: {message}")));
         let (count, latch, error) = self.record_session_crash(&peer_key, &cause);
 
+        // The dead session may have lost the command that ends the retained
+        // routes its replacement inherits, so repeat what still holds. The
+        // replacement is Idle: a stop sends the neighbor nothing.
+        if !latch && enabled {
+            self.repeat_bfd_down(peer_addr);
+        } else if let Some(managed) = self.peers.get(&peer_key) {
+            let _ = managed
+                .handle()
+                .commands_sender()
+                .try_send(rustbgpd_transport::PeerCommand::Stop { reason: None });
+        }
+        self.owe_link_check(&peer_key);
+        // At once: an owed check holds back the next link change.
+        self.retry_link_checks();
+
         if latch {
             self.latch_crashed_peer(&peer_key, error, false, retirements);
             warn!(peer = %peer_addr, session_id, %cause, count, "session task crashed repeatedly; peer latched disabled until an explicit enable");
@@ -619,7 +634,8 @@ impl PeerManager {
             // desired state asks the BFD actor for the acknowledgement that
             // releases the hold, as enable does.
             self.set_bfd_peer_disabled(peer_addr, false);
-            self.mark_bfd_withheld(peer_addr);
+            // Not an initial hold: the next BFD Down still ends retained routes.
+            self.recheck_bfd_permission(peer_addr);
             warn!(peer = %peer_addr, session_id, %cause, "session task crashed; replaced, strict BFD withholds the restart until BFD Up");
             return;
         }
