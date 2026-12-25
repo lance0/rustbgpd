@@ -598,6 +598,12 @@ fn enabled_at_next_bind(held: Option<&HeldState>, admin_down: bool) -> bool {
     }
 }
 
+/// Whether a neighbor without an endpoint is listed, and exported in
+/// `bgp_peer_admin_enabled`, as enabled.
+fn enabled_without_endpoint(held: Option<&HeldState>, admin_down: bool) -> bool {
+    enabled_at_next_bind(held, admin_down) && !held.is_some_and(HeldState::latched)
+}
+
 impl Unnumbered {
     /// Set the graceful-shutdown intent every unbound neighbor, bound
     /// before or not, holds for its next peer. A port kept only for a
@@ -1194,7 +1200,21 @@ impl PeerManager {
             name,
             false,
         );
+        self.publish_held_admin_enabled(name);
         true
+    }
+
+    /// The gauge outlives the endpoint, so it follows what is held there. A
+    /// neighbor that never had an endpoint has no series.
+    fn publish_held_admin_enabled(&self, name: &str) {
+        let port = self.unnumbered.as_ref().and_then(|u| u.ports.get(name));
+        if let Some(held) = port.and_then(|port| port.held.as_ref()) {
+            self.metrics.set_peer_admin_enabled(
+                &rustbgpd_telemetry::interface_peer_label(name),
+                name,
+                enabled_without_endpoint(Some(held), held.adopted_admin_down),
+            );
+        }
     }
 
     /// The peer bound for the interface-only neighbor on `interface`.
@@ -1240,8 +1260,7 @@ impl PeerManager {
                     }
                 };
                 let held = port.held.as_ref();
-                let enabled = enabled_at_next_bind(held, resolved.admin_down.is_some())
-                    && !held.is_some_and(HeldState::latched);
+                let enabled = enabled_without_endpoint(held, resolved.admin_down.is_some());
                 let mut info = super::snapshot::unbound_interface_only_info(
                     name,
                     &resolved,
@@ -1925,6 +1944,7 @@ impl PeerManager {
         } else if let Some(mut held) = self.port_mut(name).held.take() {
             self.follow_restart_policy(name, &mut held, admin_down, restart_seconds);
             self.port_mut(name).held = Some(held);
+            self.publish_held_admin_enabled(name);
         }
     }
 
