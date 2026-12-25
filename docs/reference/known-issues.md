@@ -435,6 +435,21 @@ resolved.
 
 ## Resolved
 
+- **A client could keep a withdrawn route when its first table stopped early
+  (affected: v0.90.0).** After a planned restart, this can happen to a client
+  with both IPv4 and IPv6 that connects while one family still waits for
+  End-of-RIB. The daemon must run out of space to record what it sent to the
+  client while the client's first table is still going out, and a neighbor of
+  the waiting family must connect again at that moment. The daemon-wide limit
+  of 512 MiB is reached with about 70 such clients and 400,000 routes. A route
+  withdrawn while the table was going out can then stay at the client until its
+  session resets.
+  On v0.90.0, if
+  `bgp_update_group_recovery_fallback_total{cause="daemon_limit"}` or
+  `{cause="peer_limit"}` rose during the restart, compare a client's table with
+  `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
+  client that has more routes. Versions before v0.90.0 are not affected.
+
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is
@@ -592,7 +607,7 @@ resolved.
   [Remote MACs left in an old bridge VLAN](../how-to/evpn-vtep-troubleshooting.md#remote-macs-left-in-an-old-bridge-vlan).
 
 - **A client could keep a route withdrawn during the End-of-RIB window
-  after a planned restart.** Fixed in v0.90.0. In v0.89.1, this could happen
+  after a planned restart (affected: v0.89.1).** Fixed in v0.90.0. In v0.89.1, this could happen
   when many clients share one update group, a reload allows more routes, and
   one of those routes is withdrawn in the short window while End-of-RIB is
   still going out to the clients. If a client kept such a route, reset its
