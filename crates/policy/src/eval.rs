@@ -838,9 +838,6 @@ impl PolicyHitCounters {
             return false;
         }
         target.evals.fetch_add(self.evals(), Ordering::Relaxed);
-        target
-            .eval_errors
-            .fetch_add(self.eval_errors(), Ordering::Relaxed);
         for (dst, src) in target
             .policies
             .iter()
@@ -849,10 +846,19 @@ impl PolicyHitCounters {
         {
             dst.fetch_add(src.load(Ordering::Relaxed), Ordering::Relaxed);
         }
-        if let Some(err) = self.last_error()
-            && let Ok(mut slot) = target.last_error.lock()
-        {
-            *slot = Some(err);
+        let errors = self.eval_errors();
+        if errors != 0 {
+            // As in `record_eval_error`: the count and its detail change
+            // together, and a poisoned lock loses no errors.
+            let last = self.last_error();
+            let mut slot = target
+                .last_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            target.eval_errors.fetch_add(errors, Ordering::Relaxed);
+            if last.is_some() {
+                *slot = last;
+            }
         }
         true
     }
@@ -3096,6 +3102,67 @@ mod tests {
         let (count, detail) = counters.try_snapshot_error().unwrap();
         assert_eq!(count, 10_000);
         assert_eq!(detail.unwrap().policy.as_deref(), Some("10000"));
+    }
+
+    #[test]
+    fn merged_errors_change_count_and_detail_together() {
+        use std::sync::{TryLockError, mpsc};
+        use std::time::Duration;
+
+        let counters = || super::PolicyHitCounters::for_chain(&CompiledChain::empty());
+        let error = |policy: &str| super::EvalError {
+            kind: super::EvalErrorKind::DivideByZero,
+            policy: Some(policy.to_string()),
+            term: None,
+        };
+        let target = Arc::new(counters());
+        target.record_eval_error(&error("installed"));
+
+        // Counts without an error do not wait for an error writer.
+        let clean = counters();
+        clean.evals.store(5, std::sync::atomic::Ordering::Relaxed);
+        let staged = counters();
+        staged.record_eval_error(&error("first"));
+        staged.record_eval_error(&error("staged"));
+        let held = target.last_error.lock().unwrap();
+        let into = Arc::clone(&target);
+        let (merged, clean_merged) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            merged.send(clean.merge_into(&into)).unwrap();
+            assert!(staged.merge_into(&into));
+        });
+        assert_eq!(clean_merged.recv_timeout(Duration::from_secs(5)), Ok(true));
+        assert_eq!(target.evals(), 5);
+        // The second merge has errors, so it keeps its count back and waits.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(target.eval_errors(), 1, "count published without detail");
+        assert_eq!(held.as_ref(), Some(&error("installed")));
+        drop(held);
+        writer.join().unwrap();
+        assert_eq!(
+            target.try_snapshot_error().unwrap(),
+            (3, Some(error("staged")))
+        );
+
+        // A poisoned lock loses neither the count nor the detail.
+        let poisoned = Arc::clone(&target);
+        let writer = std::thread::spawn(move || {
+            let _held = poisoned.last_error.lock().unwrap();
+            panic!("test: interrupted cold error writer");
+        });
+        assert!(writer.join().is_err());
+        let late = counters();
+        late.record_eval_error(&error("late"));
+        assert!(late.merge_into(&target));
+        assert_eq!(target.eval_errors(), 4);
+        assert!(matches!(
+            target.try_snapshot_error(),
+            Err(TryLockError::Poisoned(_))
+        ));
+        assert_eq!(
+            *target.last_error.lock().unwrap_err().into_inner(),
+            Some(error("late"))
+        );
     }
 
     fn ctx(prefix: Option<Prefix>) -> RouteContext<'static> {

@@ -11067,6 +11067,8 @@ impl RibManager {
                 .get_mut(&destination)
                 .expect("ensured destination");
             group.stop_private_denial_counts();
+            // The one-turn build counts here too, before any writer is
+            // checked. A table nobody takes now can still get members later.
             if let (Some(target), Some(chain)) = (continued, group.export_chain.as_mut()) {
                 let merged = chain.merge_counters_into(target);
                 debug_assert!(

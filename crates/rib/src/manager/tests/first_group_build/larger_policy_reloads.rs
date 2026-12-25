@@ -2075,3 +2075,173 @@ fn check8_paged_dataset_rebind_and_rollback_continue_hit_counters() {
         "aborted paged build must not leak page-1 evals into continued counters"
     );
 }
+
+#[derive(Debug, PartialEq)]
+struct RefusedRebind {
+    returned: usize,
+    /// Evaluations and term hits that the rebind added: after the batch, and
+    /// after the returned clients' own commands.
+    counted: [(u64, Vec<Vec<u64>>); 2],
+    /// `PolicyFiltered` events for each client.
+    denied: Vec<usize>,
+}
+
+/// Bind two clients to the next contents of a dataset, which denies one more
+/// route, while the first `full` of them have full writers. Those are handed
+/// back and move on their own afterwards. A `founder` joins with the new
+/// policy during the paged build.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one batch, its refusal and the returned clients' own commands"
+)]
+fn refused_rebind(paced: bool, per_client_best: bool, full: usize, founder: bool) -> RefusedRebind {
+    let case = format!("paced={paced} pcb={per_client_best} full={full} founder={founder}");
+    let bound = crate::manager::tests::cursor_presize::dataset_chain;
+    let allowed = |from| ds_prefixes((from..1_500).map(|i| prefixes(i)[0]));
+    let (mut m, _tx, _) = fixture(1_500);
+    m.first_group_build_min_routes = usize::MAX;
+    let live = Arc::new(DatasetHandle::new(
+        "allowed",
+        DatasetKind::Prefix,
+        allowed(1),
+    ));
+    let next = bound(&Arc::new(live.successor(allowed(2))));
+    let up = |peer, chain: &PolicyChain, out| {
+        let mut up = test_peer_up(peer, 1, out);
+        let RibUpdate::PeerUp {
+            export_policy,
+            per_client_best: pcb,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *export_policy = Some(chain.share());
+        *pcb = per_client_best;
+        up
+    };
+    let peers = [receiver(1), receiver(2)];
+    let mut feeds = Vec::new();
+    let mut writers = Vec::new();
+    for peer in peers {
+        let (out, rx) = mpsc::channel(512);
+        m.handle_update(up(peer, &bound(&live), out.clone()));
+        finish(&mut m);
+        feeds.push(rx);
+        writers.push(out);
+    }
+    let settle = |m: &mut RibManager| {
+        let mut pages = 0;
+        for _ in 0..512 {
+            if m.first_group_build.is_some() {
+                pages += 1;
+                m.advance_first_group_build();
+            } else if !m.pending_initial_registrations.is_empty() {
+                m.advance_pending_initial_registration();
+            } else if m.optional_destination_retirement_active() {
+                m.advance_optional_destination_retirement();
+            } else {
+                break;
+            }
+        }
+        while m.advance_denial_records() {}
+        pages
+    };
+    let past = m.route_event_history.len();
+    // A rebind goes on counting in the installed instance.
+    let hits = Arc::clone(m.export_policy_for(peers[0]).unwrap().hit_counters());
+    let before = (hits.evals(), hits.snapshot());
+    let gained = || {
+        let after = hits.snapshot();
+        let terms = after.iter().zip(&before.1);
+        let terms = terms.map(|(a, b)| a.iter().zip(b).map(|(a, b)| a - b).collect());
+        (hits.evals() - before.0, terms.collect())
+    };
+    // At this size a client that cannot take the batch is handed back.
+    m.initial_member_replays.min_routes = Some(1);
+    m.first_group_build_min_routes = if paced { 1 } else { usize::MAX };
+    let replacement = |peer| PeerExportPolicyReplacement {
+        original_registration: None,
+        peer,
+        export_policy: Some(next.share()),
+    };
+    let held: Vec<_> = writers[..full]
+        .iter()
+        .flat_map(|writer| std::iter::from_fn(|| writer.clone().try_reserve_owned().ok()))
+        .collect();
+    let (reply, mut ack) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: peers.map(replacement).to_vec(),
+        reply,
+    });
+    if founder {
+        assert!(m.first_group_build.is_some(), "{case}");
+        let (out, rx) = mpsc::channel(512);
+        m.handle_update(up(receiver(3), &next, out));
+        assert_eq!(m.pending_initial_registrations.len(), 1, "{case}");
+        feeds.push(rx);
+    }
+    assert_eq!(settle(&mut m) >= 2, paced, "{case}");
+    let returned = ack.try_recv().unwrap().unwrap();
+    drop(held);
+    let first = gained();
+    for &peer in &returned {
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::ApplyPacedExportPolicies {
+            replacements: vec![replacement(peer)],
+            cost: None,
+            reply,
+        });
+        settle(&mut m);
+        drain_resync_ticks(&mut m);
+        let _ = ack.try_recv().unwrap().unwrap();
+    }
+    let group = &m.group_ribs[&m.grouped_member_of(peers[0]).unwrap()];
+    assert_eq!(group.members.len(), 2 + usize::from(founder), "{case}");
+    let table = group.export_chain.as_ref().unwrap();
+    for chain in [
+        table,
+        m.export_policy_for(peers[0]).unwrap(),
+        m.export_policy_for(peers[1]).unwrap(),
+    ] {
+        assert_eq!(chain.hit_counters().id(), hits.id(), "{case}");
+    }
+    let denied = |peer: &PeerId| {
+        let events = m.route_event_history.iter().skip(past);
+        events
+            .filter(|e| {
+                e.event_type == RouteEventType::PolicyFiltered && e.target_peer == Some(peer.addr())
+            })
+            .count()
+    };
+    RefusedRebind {
+        returned: returned.len(),
+        counted: [first, gained()],
+        denied: peers.iter().map(denied).collect(),
+    }
+}
+
+/// A build counts its table once, before the clients' writers are checked. If
+/// nobody can take the table, the one that the retry builds counts again, in
+/// pages as in one turn.
+#[test]
+fn check9_refused_clients_count_like_the_one_turn_build() {
+    for per_client_best in [false, true] {
+        for (full, tables, denied) in [(0, 1, [1, 1]), (1, 1, [0, 1]), (2, 2, [0, 0])] {
+            let counted = |tables: u64| (1_500 * tables, vec![vec![1_498 * tables, 2 * tables]]);
+            let want = |tables| RefusedRebind {
+                returned: full,
+                counted: [counted(1), counted(tables)],
+                denied: denied.to_vec(),
+            };
+            for paced in [false, true] {
+                let got = refused_rebind(paced, per_client_best, full, false);
+                assert_eq!(got, want(tables), "paced={paced} pcb={per_client_best}");
+            }
+            // A waiting founder keeps the table that the batch could not use.
+            // The returned clients join it, and nothing counts it again.
+            let got = refused_rebind(true, per_client_best, full, true);
+            assert_eq!(got, want(1), "founder, pcb={per_client_best}");
+        }
+    }
+}
