@@ -352,7 +352,7 @@ pub(super) const CLOSE_FLUSH_BUDGET: Duration = Duration::from_millis(250);
 /// Give the in-flight write and final NOTIFICATION until 450 ms from the
 /// same close, below the manager's 500 ms shutdown abort. A writable
 /// NOTIFICATION still follows the last whole frame after the bulk cutoff.
-const CLOSE_WRITE_LIMIT: Duration = Duration::from_millis(450);
+pub(super) const CLOSE_WRITE_LIMIT: Duration = Duration::from_millis(450);
 
 /// Whether a queued frame is a BGP NOTIFICATION (type 3).
 fn is_notification(frame: &[u8]) -> bool {
