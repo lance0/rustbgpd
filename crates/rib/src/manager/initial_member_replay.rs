@@ -1959,7 +1959,7 @@ impl RibManager {
             return;
         }
         let rs_control = self.rs_control_context(peer);
-        let held = self.held_unicast();
+        let waiting = self.held_unicast();
         let replay = self
             .initial_member_replays
             .members
@@ -2000,7 +2000,7 @@ impl RibManager {
             }
             // The release has sent the current row.
             let current = sent && replay.released == Some(super::helpers::prefix_family(&prefix).0);
-            if slot.as_ref().is_some_and(|entry| entry.held_back(held)) {
+            if slot.as_ref().is_some_and(|entry| entry.held_back(waiting)) {
                 if sent && !current {
                     // The family waits again, and this row may have changed
                     // since it was sent. The record names keys only, so the
