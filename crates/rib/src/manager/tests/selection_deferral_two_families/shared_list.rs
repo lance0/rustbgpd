@@ -992,8 +992,8 @@ fn a_client_without_a_record_beside_the_list_follows_the_released_family() {
             };
             // Any client can be the one that finds no room. Events act on
             // client 1.
-            let lost = recorded(&rig).iter().position(|with| !with).unwrap();
-            rig.clients.swap(1, lost);
+            let without = recorded(&rig).iter().position(|with| !with).unwrap();
+            rig.clients.swap(1, without);
             rig.clients[0].lost_record = false;
             rig.clients[2].lost_record = false;
             assert_eq!(recorded(&rig), [true, false, true], "{what}");
