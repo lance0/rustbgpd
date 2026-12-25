@@ -5,5 +5,6 @@
   Refresh, and no longer loses its `honor_graceful_shutdown` and
   `honor_blackhole` rules in a reload when it has it. It keeps the rules it was
   accepted with for its whole session, and a change of either setting now
-  reaches it. For iBGP treatment, set `remote_asn` of the range to the local AS.
+  reaches it. For iBGP treatment, set `remote_asn` of the range to the local AS;
+  the client's next session then follows it, also after a graceful restart.
   See [known issues](../docs/reference/known-issues.md).

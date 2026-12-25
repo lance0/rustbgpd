@@ -592,7 +592,11 @@ sessions of static iBGP neighbors and of ranges whose `remote_asn` is the
 local ASN. For retained routes,
 rustbgpd compares the new rules with the policy the session actually
 used. Changing the range for future connections does not by itself
-install those rules on a live session.
+install those rules on a live session. If the change makes the client internal
+or external, a reconnect under Graceful Restart is refused until the old
+session ends, and the next one gets the new rules. Routes kept in between keep
+their attributes until the client announces them again or End-of-RIB removes
+them.
 
 If the neighbor reconnects during the change, routes it announces under
 the new policy survive the withdrawal, even if it disconnects again before

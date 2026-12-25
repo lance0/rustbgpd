@@ -447,6 +447,12 @@ at export. Deliberately propagating a blackhole request to selected peers
 requires leaving `honor_blackhole` off (its default) and scoping the
 community in operator policy instead.
 
+As for `honor_graceful_shutdown`, a client of an accept-any
+[dynamic range](#dynamic_neighbors) counts as EBGP here even when it is in the
+local AS. A `BLACKHOLE` route from such a client gets `NO_ADVERTISE`, but is
+not installed as a discard route (`not_ebgp`): that step follows the AS in the
+client's OPEN.
+
 By default this does **not** install a kernel discard/null route. To turn
 local RTBH enforcement on, set both:
 

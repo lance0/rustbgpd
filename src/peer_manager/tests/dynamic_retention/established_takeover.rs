@@ -167,7 +167,7 @@ fn gr_open(asn: u32, router_id: Ipv4Addr, hold_time: u16, restart_time: u16) -> 
     }
 }
 
-fn end_of_rib() -> Message {
+pub(super) fn end_of_rib() -> Message {
     Message::Update(UpdateMessage::build(
         &[],
         &[],
