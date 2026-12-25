@@ -262,7 +262,6 @@ impl RibManager {
     /// already queued stay with their session. A session that comes up later
     /// gets a closed channel in `handle_peer_up`, the only way in for one.
     pub(super) fn close_outbound(&mut self) {
-        self.outbound_closed = true;
         let closed = tokio::sync::mpsc::channel(1).0;
         for sender in self.outbound_peers.values_mut() {
             *sender = closed.clone();
@@ -270,6 +269,7 @@ impl RibManager {
         for record in self.live_sessions.values_mut().flatten() {
             record.outbound_tx = closed.clone();
         }
+        self.outbound_closed = Some(closed);
     }
 
     /// Forget idle credit of peers no longer registered (a deleted
