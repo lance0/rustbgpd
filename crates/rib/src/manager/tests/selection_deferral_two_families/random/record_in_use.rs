@@ -55,11 +55,7 @@ async fn client_joins(world: &mut World, n: u8, families: &[Family], policy: Pol
     client.joined = world.clock;
     world.session_up(n, families, false);
     world.settle_holds();
-    for (slot, hold) in world.holds.iter().enumerate() {
-        client.quiet_rows[slot] = hold.holds_rows();
-        client.quiet_marker[slot] = hold.holds_marker();
-        client.waited[slot] = hold.holds_marker();
-    }
+    client.joins_in(&world.holds);
     world.clients.push(client);
     let session = world.sessions;
     for message in registration(n, session, out, world.shape, families, Some(policy), true) {

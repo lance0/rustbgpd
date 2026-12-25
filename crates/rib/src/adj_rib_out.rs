@@ -2,11 +2,13 @@
 //! family, keyed by `(Prefix, path_id)` for unicast so Add-Path and
 //! single-best export share one table.
 
+mod local_sources;
 mod retirement;
 pub(crate) use retirement::{BucketCursor, RetiringAdjRibOut, retire_owned_iter};
 
 use crate::PeerId;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi};
@@ -14,6 +16,9 @@ use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi};
 // rationale (internal keys, faster hasher on the convergence hot path).
 // Aliased to the std name so the storage types read unchanged.
 use smallvec::SmallVec;
+
+use local_sources::LocalSources;
+pub(crate) use local_sources::SharedLocalSources;
 
 use crate::fast_hash::evpn::EvpnIndex;
 use crate::fast_hash::{FastMap as HashMap, FastState, ShardedMap};
@@ -715,7 +720,7 @@ pub struct AdjRibOut {
     /// was the largest heap component in docs/perf/rebaseline-2026-07.md.
     routes: RouteSlab<Route>,
     /// Only local rows need pre-policy identity; received route bodies grow no field.
-    local_export_sources: RouteRows<LocalExportSource>,
+    local_export_sources: LocalSources,
     /// Explicit `Specific` unicast actions admitted alongside route bodies.
     /// None uses the immutable session profile's default and needs no entry;
     /// `Self_` lives in `self_next_hop`. A hashed entry is 44 B plus one
@@ -987,7 +992,7 @@ impl AdjRibOut {
             peer,
             handoff: None,
             routes: RouteSlab::with_capacity(capacity),
-            local_export_sources: RouteRows::default(),
+            local_export_sources: LocalSources::default(),
             next_hop_overrides: RouteRows::default(),
             self_next_hop: Vec::new(),
             self_next_hop_count: 0,
@@ -1213,10 +1218,7 @@ impl AdjRibOut {
     pub(crate) fn local_export_sources(
         &self,
     ) -> impl ExactSizeIterator<Item = (&(Prefix, u32), &LocalExportSource)> {
-        match &self.local_export_sources {
-            RouteRows::Hashed(table) => LocalSourceIter::Hashed(table.iter()),
-            RouteRows::Ordered(table) => LocalSourceIter::Ordered(table.iter()),
-        }
+        self.local_export_sources.iter()
     }
 
     pub(crate) fn local_export_source(
@@ -1311,18 +1313,18 @@ impl AdjRibOut {
     /// Called only when a private first-group page is about to commit local
     /// injection provenance. Network-only groups keep the inline empty map.
     pub(crate) fn prepare_first_group_local_sources(&mut self) {
-        if let RouteRows::Hashed(table) = &self.local_export_sources {
+        if let RouteRows::Hashed(table) = &self.local_export_sources.own {
             assert!(
                 table.is_empty(),
                 "select the index before the first local row"
             );
-            self.local_export_sources = RouteRows::Ordered(BTreeMap::new());
+            self.local_export_sources.own = RouteRows::Ordered(BTreeMap::new());
         }
     }
 
     #[cfg(test)]
     pub(crate) fn uses_ordered_local_sources(&self) -> bool {
-        matches!(self.local_export_sources, RouteRows::Ordered(_))
+        matches!(self.local_export_sources.own, RouteRows::Ordered(_))
     }
 
     /// Adjust the admitted host-key count of one unicast key that entered or
@@ -1359,13 +1361,19 @@ impl AdjRibOut {
         key: (Prefix, u32),
         source: Option<LocalExportSource>,
     ) {
-        let changed = match source {
-            Some(source) => self.local_export_sources.insert(key, source),
-            None => self.local_export_sources.remove(&key),
-        };
-        if changed {
+        if self.local_export_sources.set(key, source) {
             self.track_local_key(&key.0, source.is_some());
         }
+    }
+
+    /// Give a grouped client the local provenance its whole cohort has after
+    /// a shared policy move, in place of the one it had.
+    pub(crate) fn share_local_export_sources(&mut self, shared: Option<Arc<SharedLocalSources>>) {
+        [
+            self.unicast_key_counts.local,
+            self.unicast_key_counts.local_hosts,
+        ] = shared.as_ref().map_or([[0; 2]; 2], |shared| shared.counts);
+        self.local_export_sources.share(shared);
     }
 
     fn set_self_next_hop(&mut self, handle: u32, is_self: bool) {
@@ -1884,7 +1892,7 @@ impl AdjRibOut {
         self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes = RouteSlab::default();
         self.next_hop_overrides = RouteRows::default();
-        self.local_export_sources = RouteRows::default();
+        self.local_export_sources = LocalSources::default();
         self.self_next_hop = Vec::new();
         self.self_next_hop_count = 0;
         self.received_source_path_ids = Vec::new();
