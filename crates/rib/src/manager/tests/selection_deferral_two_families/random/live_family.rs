@@ -74,7 +74,7 @@ impl World {
         let mut rows = Vec::new();
         for prefix in prefixes {
             let row = self.row(n, prefix);
-            self.touched.insert(prefix, self.clock);
+            self.touch(prefix);
             let table = self.input.entry(n).or_default();
             table.insert((prefix, row.path_id), row.clone());
             rows.push(row);
@@ -114,9 +114,9 @@ impl World {
             Prefix::V6(prefix) => prefix.addr.segments()[2] == 0xffff,
         };
         let gone: Vec<_> = table.keys().copied().filter(bulk).skip(keep).collect();
+        table.retain(|key, _| !gone.contains(key));
         for key in &gone {
-            table.remove(key);
-            self.touched.insert(key.0, self.clock);
+            self.touch(key.0);
         }
         self.send(routes(n, session, vec![], gone)).await;
     }
@@ -154,15 +154,7 @@ impl World {
                 let left = Duration::from_mins(2).saturating_sub(self.started.elapsed());
                 self.advance(left).await;
             }
-            13 => {
-                let (reply, _) = oneshot::channel();
-                self.send(RibUpdate::RefreshPeerOutbound {
-                    peer: id(client),
-                    reply,
-                    done: None,
-                })
-                .await;
-            }
+            13 => self.resend(client).await,
             _ => {}
         }
     }
