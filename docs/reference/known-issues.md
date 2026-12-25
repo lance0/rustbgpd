@@ -435,6 +435,21 @@ resolved.
 
 ## Resolved
 
+- **A client could keep a withdrawn route when its first table stopped early
+  (affected: v0.90.0).** After a planned restart, this can happen to a client
+  with both IPv4 and IPv6 that connects while one family still waits for
+  End-of-RIB. The daemon must run out of space to record what it sent to the
+  client while the client's first table is still going out, and a neighbor of
+  the waiting family must connect again at that moment. The daemon-wide limit
+  of 512 MiB is reached with about 70 such clients and 400,000 routes. A route
+  withdrawn while the table was going out can then stay at the client until its
+  session resets.
+  On v0.90.0, if
+  `bgp_update_group_recovery_fallback_total{cause="daemon_limit"}` or
+  `{cause="peer_limit"}` rose during the restart, compare a client's table with
+  `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
+  client that has more routes. Versions before v0.90.0 are not affected.
+
 - **A stop could withdraw routes from neighbors that keep them through a
   restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   neighbors with notification graceful restart (RFC 8538), shown as
@@ -467,6 +482,19 @@ resolved.
   later could be counted as having that route. For this, its own route had to
   be the best one for the prefix. The count was one too high for each such
   prefix until that prefix changed again. The routes sent were right.
+
+- **A client could stay without a route after a route refresh between two
+  policy changes (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this needs a
+  client outside an update group whose export policy reads a dataset. A dataset
+  change denies a route, and the client asks for a route refresh in the moment
+  before rustbgpd applies the change to it. The answer leaves the route out, so
+  a client with Enhanced Route Refresh (RFC 7313) drops it, but rustbgpd still
+  counts it as sent. If a later change permits the route again before the
+  withdrawal has gone out, for example because the client reads slowly, or if
+  the reload is undone, the route is not sent. `rbgp rib advertised ADDRESS`
+  lists it all the same. This affects every address family except FlowSpec. On
+  these versions, `rbgp neighbor ADDRESS refresh-out` sends the client its
+  routes again.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with
@@ -592,7 +620,7 @@ resolved.
   [Remote MACs left in an old bridge VLAN](../how-to/evpn-vtep-troubleshooting.md#remote-macs-left-in-an-old-bridge-vlan).
 
 - **A client could keep a route withdrawn during the End-of-RIB window
-  after a planned restart.** Fixed in v0.90.0. In v0.89.1, this could happen
+  after a planned restart (affected: v0.89.1).** Fixed in v0.90.0. In v0.89.1, this could happen
   when many clients share one update group, a reload allows more routes, and
   one of those routes is withdrawn in the short window while End-of-RIB is
   still going out to the clients. If a client kept such a route, reset its
