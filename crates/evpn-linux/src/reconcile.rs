@@ -3585,6 +3585,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             for drop in &l3_plan.drops {
                 tracing::debug!(?drop, "L3 install drop");
             }
+            let refused_l3: BTreeSet<_> = l3_plan
+                .drops
+                .iter()
+                .filter_map(crate::l3_diff::L3Drop::refused_prefix)
+                .collect();
             self.state.last_l3_drop_counts =
                 crate::l3_diff::drop_counts_by_vrf_reason(&l3_plan.drops, intent.ip_vrfs.as_ref());
             // Prune retry entries whose op left the plan (withdrawn or
@@ -4360,6 +4365,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             // adopted sets by their successful apply above.
             self.reap_adopted_l3(
                 intent.remote_ip_prefixes.as_ref(),
+                &refused_l3,
                 intent.ip_vrfs.as_ref(),
                 &scope,
                 &ready_l3vxlan_ifindex,
@@ -7882,6 +7888,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     async fn reap_adopted_l3(
         &mut self,
         desired: &rustbgpd_evpn::ip_vrf::RemoteIpPrefixTable,
+        refused: &BTreeSet<(IpVrfId, EvpnIpPrefixValue)>,
         ip_vrfs: &rustbgpd_evpn::ip_vrf::IpVrfTable,
         scope: &IpVrfTable,
         ready_l3vxlan_ifindex: &BTreeMap<IpVrfId, u32>,
@@ -7940,6 +7947,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut desired_neighbor_keys: BTreeSet<(u32, IpAddr)> = BTreeSet::new();
         let mut desired_fdb_keys: BTreeSet<(u32, MacAddress)> = BTreeSet::new();
         for ((vrf_id, prefix), entry) in desired.iter() {
+            // The plan refused it, so no claim will arrive.
+            if refused.contains(&(*vrf_id, *prefix)) {
+                continue;
+            }
             if let Some(vrf) = ip_vrfs.get_by_id(*vrf_id) {
                 desired_route_keys.insert((vrf.table_id, *prefix));
             }

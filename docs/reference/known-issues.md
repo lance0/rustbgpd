@@ -11,6 +11,20 @@ resolved.
 
 ## Open issues
 
+- **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
+  This affects a rustbgpd VTEP that receives such prefixes, for example from a
+  sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
+  shown as installed and no drop counter rises. Its packets go out with the
+  L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
+  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
+  route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
+  that A-D route, so receivers refuse their prefixes and count them as
+  `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
+  `overlay_index_mode = "interface_less"` on the sender. `"gateway_ip"` works
+  too if the receiver is newer than v0.90.0. Such a receiver refuses an ESI
+  prefix (`router_mac_conflict`) when its VTEP also has ordinary prefixes with
+  another Router MAC.
+
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -490,8 +504,9 @@ resolved.
   the kernel entries of all prefixes that it installs. Newer versions refuse a
   prefix with a Gateway Address or an ESI that needs an entry of an ordinary
   prefix with another value (`router_mac_conflict` in
-  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix can
-  stay after the upgrade until the prefix is withdrawn.
+  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix
+  is removed about 8 minutes after the start, with other unused kernel entries,
+  or later if other IP-VRF kernel writes keep failing.
 
 - **A stop could withdraw routes from neighbors that keep them through a
   restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
