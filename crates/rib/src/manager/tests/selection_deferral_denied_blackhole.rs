@@ -552,10 +552,15 @@ fn a_group_notes_a_frozen_withdrawal_once_for_all_its_members() {
     assert_eq!(bed.noted(), (0, 0));
 }
 
-/// The gauge reads every group, so one pass must not refresh it per member.
+/// The members of a pass bring the same key. Only the first of them notes it
+/// and refreshes the gauge, which reads every group.
 #[test]
-fn a_noted_withdrawal_refreshes_the_residue_gauge_once_for_any_group_size() {
-    for clients in [32, 128] {
+fn a_withdrawal_is_noted_once_for_any_group_size() {
+    let noted = || {
+        let counts = crate::manager::slice_timing::checkpoints();
+        counts.get("noted_withdrawal").copied().unwrap_or(0)
+    };
+    for clients in [8, 32, 128] {
         let case = Case {
             family: FAMILIES[0],
             room: Room::Entry,
@@ -564,8 +569,10 @@ fn a_noted_withdrawal_refreshes_the_residue_gauge_once_for_any_group_size() {
             timer: false,
         };
         let mut bed = Bed::new(&case, 10, clients);
+        let before = noted();
         let ((), work) = super::grouped_move_work::measured(|| bed.inject(&case, 0));
         assert_eq!(bed.noted(), (1, 0));
+        assert_eq!(noted() - before, 1, "{clients} clients");
         assert_eq!(work.at("residue gauge", "calls"), 1, "{clients} clients");
     }
 }
