@@ -499,9 +499,9 @@ pub(crate) fn ingest_route_message(
                     source,
                     via: extract_gateway(msg),
                     metric: if all_traffic {
-                        route_metric(msg)
+                        route_metric(msg).into()
                     } else {
-                        u32::MAX
+                        u64::MAX
                     },
                 },
             );
@@ -1014,9 +1014,11 @@ mod tests {
         for ((family, dest), priority, tos, source_len, metric) in [
             (v4(), None, 0, 0, 0),
             (v4(), Some(200), 0, 0, 200),
-            (v4(), Some(5), 0x10, 0, u32::MAX),
+            // The highest real metric still ranks before a restricted route.
+            (v4(), Some(u32::MAX), 0, 0, u64::from(u32::MAX)),
+            (v4(), Some(5), 0x10, 0, u64::MAX),
             (v6(), Some(1024), 0, 0, 1024),
-            (v6(), Some(5), 0, 64, u32::MAX),
+            (v6(), Some(5), 0, 64, u64::MAX),
         ] {
             let mut msg = route_msg(
                 family,
