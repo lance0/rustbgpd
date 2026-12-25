@@ -1232,15 +1232,19 @@ fn rtc_export_filter_strict_empty_and_argument_driven() {
     );
 
     // A recorded membership is returned verbatim.
-    let membership = RtcMembership {
-        has_default: true,
-        entries: vec![],
-    };
+    let membership = RtcMembership::from_entries(true, Vec::new());
     manager.peer_rt_membership.insert(peer, membership.clone());
-    assert_eq!(
-        manager.rtc_export_filter(peer, Some(&sendable_rtc)),
-        Some(membership)
+    let first = manager
+        .rtc_export_filter(peer, Some(&sendable_rtc))
+        .unwrap();
+    let second = manager
+        .rtc_export_filter(peer, Some(&sendable_rtc))
+        .unwrap();
+    assert!(
+        first.shares_storage(&second),
+        "filter clones must share indexed membership"
     );
+    assert_eq!(first, membership);
 
     // (2) Argument-driven: a sendable set lacking RTC (or absent) resolves
     // to None even though a membership is still recorded for the peer.
@@ -2251,10 +2255,7 @@ async fn evpn_routes_received_from(
 #[test]
 fn es_import_rt_matches_membership_on_rt_bits() {
     let es_import = ExtendedCommunity::es_import_rt(EVPN_ES_MAC);
-    let membership = |nlri| RtcMembership {
-        has_default: false,
-        entries: vec![nlri],
-    };
+    let membership = |nlri| RtcMembership::from_entries(false, vec![nlri]);
     let exact = rustbgpd_wire::RtcNlri::new(64999, es_import.as_u64(), 96).unwrap();
     let other_mac = rustbgpd_wire::RtcNlri::new(
         64999,
