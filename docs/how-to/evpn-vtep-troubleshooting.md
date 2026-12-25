@@ -935,8 +935,9 @@ or installs remote prefixes.
    A neighbor row of another program can still have the old MAC. While a route
    that is no longer announced uses that row, the MAC stays at the old VTEP, and
    the routes of its new VTEP wait (`routes wait for a missing or failed L3
-   nexthop`). This ends when the route is gone, after a restart with the
-   takeover time at the latest, or when the row is removed or changed. A route
+   nexthop`). This ends when the route is gone, or when the row is removed or
+   changed. After a restart it can last as long as the takeover time, 500 s by
+   default, but a MAC that then goes to an all-active pair does not wait. A route
    that is announced with a new MAC goes to the wrong VTEP until you remove the
    row.
    Common causes of a refused write are IPv6 turned off on the L3VXLAN

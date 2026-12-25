@@ -52,7 +52,8 @@ use tokio_util::sync::CancellationToken;
 mod l3_census;
 mod l3_write;
 use l3_census::{
-    L3Confirm, ReceiptKey, ReceiptSource, RestoredL3, resolves_standing_route, withdrawn_l3_rows,
+    L3Confirm, ReceiptKey, ReceiptSource, RestoredL3, is_l3_withdrawal, resolves_standing_route,
+    withdrawn_l3_rows,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -14928,9 +14929,9 @@ fn foreign_neighbors_naming(
 /// that would name a MAC whose FDB row this pass could not write, and for the
 /// removal of the FDB row that such a neighbor, or one that this pass could
 /// not write, still uses, also if that is now the row of another program. True
-/// too if `op` sends an FDB row to another VTEP while a route uses it like this,
-/// but not if `ops` want its next hop: that has this MAC and follows it, or has
-/// another one, and then the route is broken anyway.
+/// too if `op` sends an FDB row to another single destination while a route uses
+/// it like this, but not if `ops` want its next hop: that has this MAC and
+/// follows it, or has another one, and then the route is broken anyway.
 fn l3_mac_change_held(
     op: &DataplaneOp,
     ops: &[DataplaneOp],
@@ -14944,11 +14945,12 @@ fn l3_mac_change_held(
         |ifindex, mac| neighbors_naming(owned, failed_neighbor_keys, ifindex, mac);
     let route_over = |&(ifindex, next_hop): &(u32, IpAddr), left_over: &dyn Fn(_) -> bool| {
         let uses = |device, hops: &[IpAddr]| device == ifindex && hops.contains(&next_hop);
-        let mut written = owned.installs.values().filter(|it| it.route_installed);
+        let mut written = owned.installs.iter().filter(|(_, it)| it.route_installed);
         let mut adopted = state.adopted_l3_routes.iter();
-        written.any(|it| uses(it.l3vxlan_ifindex, it.targets.next_hops()))
-            || adopted
-                .any(|(route, it)| uses(it.l3vxlan_ifindex, &it.next_hops) && left_over(*route))
+        written.any(|(route, it)| {
+            uses(it.l3vxlan_ifindex, it.targets.next_hops()) && left_over(*route)
+        }) || adopted
+            .any(|(route, it)| uses(it.l3vxlan_ifindex, &it.next_hops) && left_over(*route))
     };
     let has_route = |row: &(u32, IpAddr)| route_over(row, &|_| true);
     match op {
@@ -14980,13 +14982,23 @@ fn l3_mac_change_held(
             let same = AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(*dst) };
             let adopted = state.adopted_l3_fdb.get(&fdb);
             let moves = written.or_else(|| adopted.map(|row| row.value != same));
-            let wanted = std::cell::LazyCell::new(|| {
-                let keys = ops.iter().filter_map(l3_op_key);
-                keys.map(L3RowKey::of_op).collect::<BTreeSet<_>>()
+            let removed = std::cell::LazyCell::new(|| {
+                withdrawn_l3_rows(ops).into_iter().collect::<BTreeSet<_>>()
             });
-            // The cleanup keeps a wanted route, so the takeover time ends the wait.
+            let wanted = std::cell::LazyCell::new(|| {
+                let writes = ops.iter().filter(|op| !is_l3_withdrawal(op));
+                let keys = writes.filter_map(l3_op_key).map(L3RowKey::of_op);
+                keys.collect::<BTreeSet<_>>()
+            });
+            // The cleanup keeps a wanted route, and its replacement can wait for
+            // this row. So the takeover time ends the wait.
             let open = state.l3_adoption_open();
-            let left_over = |route| open || !wanted.contains(&L3RowKey::Route(route));
+            // A route that `ops` remove and write again is still the old one if
+            // it is on record here.
+            let left_over = |route| {
+                let route = L3RowKey::Route(route);
+                open || !wanted.contains(&route) || removed.contains(&route)
+            };
             named_by_failed(fdb.0, fdb.1).any(has_route)
                 || moves == Some(true)
                     && foreign_neighbors_naming(live, fdb.0, fdb.1)

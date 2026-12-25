@@ -179,6 +179,60 @@ async fn after_a_restart_a_foreign_neighbor_stays() {
     h.shutdown().await;
 }
 
+/// A new daemon that has adopted the neighbor before the other program took it.
+async fn taken_after_adoption() -> Harness {
+    let mut h = restart(start(&before()).await);
+    h.intent_tx.send(intent(1, &Want::new())).unwrap();
+    wait_for_generation(&mut h, 1).await;
+    take_neighbor(&h);
+    h
+}
+
+/// The removal of the row on record does not make its next hop a wanted one.
+#[tokio::test(start_paused = true)]
+async fn a_neighbor_that_is_taken_after_its_adoption_holds_back_the_mac() {
+    let mut h = taken_after_adoption().await;
+    change(&mut h, &after(false)).await;
+    assert!(neighbor_stays(&h));
+    assert_eq!((sent_to(&h, 0), has_route(&h, 1)), (Some(vtep(0)), false));
+    for _ in 0..4 {
+        next_periodic_report(&mut h).await;
+    }
+    assert_eq!((has_route(&h, 0), sent_to(&h, 1)), (false, Some(vtep(1))));
+    h.shutdown().await;
+}
+
+/// The row on record is removed and written again with the new MAC of the old
+/// VTEP. That next hop is wanted, so the new VTEP does not wait.
+#[tokio::test(start_paused = true)]
+async fn a_neighbor_that_is_taken_after_its_adoption_and_wanted_holds_back_nothing() {
+    let mut h = taken_after_adoption().await;
+    change(&mut h, &after(true)).await;
+    assert!(neighbor_stays(&h));
+    assert_eq!(sent_to(&h, 1), Some(vtep(1)));
+    h.shutdown().await;
+}
+
+/// The prefix itself goes to the new VTEP, but its old route is not removed yet.
+/// The MAC stays at the old VTEP as long as that route does.
+#[tokio::test(start_paused = true)]
+async fn a_route_that_is_not_removed_yet_holds_back_the_mac() {
+    let since = tokio::time::Instant::now();
+    let mut h = start(&before()).await;
+    // The takeover time, in which every route holds back its MAC, is over.
+    while since.elapsed() < Duration::from_secs(150 + 65) {
+        next_periodic_report(&mut h).await;
+    }
+    take_neighbor(&h);
+    h.handle.inject_failure_io(Some(remove_route()));
+    change(&mut h, &[((0, 0), hop(1, MOVED))].into()).await;
+    assert!(has_route(&h, 0));
+    assert_eq!(sent_to(&h, 0), Some(vtep(0)));
+    next_periodic_report(&mut h).await;
+    assert_eq!(sent_to(&h, 0), Some(vtep(1)));
+    h.shutdown().await;
+}
+
 /// The wait also ends when the other program removes its neighbor or gives it
 /// another MAC.
 #[tokio::test(start_paused = true)]

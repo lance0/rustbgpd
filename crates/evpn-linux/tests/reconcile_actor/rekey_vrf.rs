@@ -358,3 +358,45 @@ async fn adopted_route_replaced_before_reap_is_spared() {
     );
     h.shutdown().await;
 }
+
+/// The VNI changes, and the prefix goes to the VTEP that got the Router MAC.
+/// Another program has the neighbor of the old VTEP. The successor replaces the
+/// old route, so that route must not hold back the MAC for ever.
+#[tokio::test(start_paused = true)]
+async fn rekey_with_a_foreign_neighbor_does_not_hold_back_a_moved_router_mac() {
+    let vrf101 = l3_vrf_id();
+    let vrf202 = IpVrfId::new(202).unwrap();
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::from_secs(150),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_ip_vrf_status(vrf101, l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(vrf101, L3_IFINDEX);
+    let prefixes = l3_desired_prefixes(&l3_ip_vrfs());
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    let old_hop = ipa("10.0.0.2");
+    h.handle
+        .pre_load_l3_neighbor(L3_IFINDEX, old_hop, l3_router_mac(), false);
+    next_periodic_report(&mut h).await;
+
+    let new_hop = ipa("10.0.0.3");
+    let mut moved = RemoteIpPrefixTable::new();
+    moved.insert_resolved(
+        vrf202,
+        RemoteIpPrefixEntry::single(l3_prefix(), new_hop, 202, l3_router_mac()),
+    );
+    h.handle.set_ip_vrf_status(vrf202, l3_ready_on(L3_TABLE_ID));
+    h.handle.set_l3vxlan_ifindex(vrf202, L3_IFINDEX);
+    let vrfs = l3_vrf_with_vni(202, "vrf101", L3_TABLE_ID, "l3vxlan101");
+    h.intent_tx.send(l3_intent(2, vrfs, moved)).unwrap();
+    wait_for_generation(&mut h, 2).await;
+    for _ in 0..4 {
+        next_periodic_report(&mut h).await;
+    }
+    let route = h.handle.l3_routes()[&(L3_TABLE_ID, l3_prefix())].clone();
+    assert_eq!(route.next_hop, new_hop);
+    h.shutdown().await;
+}
