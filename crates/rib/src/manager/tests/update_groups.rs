@@ -23087,3 +23087,89 @@ fn rtc_membership_changes_keep_refused_vpn_counts_exact_after_resync() {
         drain(&mut receiver);
     }
 }
+
+#[test]
+fn vpn_distribution_holds_at_most_one_staged_group_at_once() {
+    for groups in [2usize, 17] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut receivers = Vec::with_capacity(groups);
+        let mut seen_gids = HashSet::new();
+        for i in 0..groups {
+            let peer = peer_v4(Ipv4Addr::new(
+                10,
+                253,
+                0,
+                u8::try_from(i + 1).expect("group index fits in u8"),
+            ));
+            let mut stmt = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+            stmt.prefix = None;
+            stmt.action = PolicyAction::Permit;
+            stmt.modifications.set_med =
+                Some(100 + u32::try_from(i).expect("group index fits in u32"));
+            let chain = PolicyChain::new(vec![Policy {
+                entries: vec![stmt],
+                default_action: PolicyAction::Permit,
+            }]);
+            let (tx_out, mut rx_out) = mpsc::channel(8);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65001,
+                peer_router_id: Ipv4Addr::new(10, 253, 0, u8::try_from(i + 1).unwrap()),
+                outbound_tx: tx_out,
+                export_policy: Some(chain),
+                sendable_families: vpn_sendable(),
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: Vec::new(),
+                negotiated_orf_recv: Vec::new(),
+                negotiated_llgr_families: Vec::new(),
+            });
+            while rx_out.try_recv().map(delivered).is_ok() {}
+            seen_gids.insert(manager.vpn_grouped_member_of(peer).expect("grouped VPN"));
+            receivers.push((peer, rx_out));
+        }
+        assert_eq!(seen_gids.len(), groups);
+
+        let source = Ipv4Addr::new(192, 0, 2, 253);
+        let routes: Vec<_> = (0..16u8)
+            .map(|k| {
+                let mut route = make_vpn_rib_route(source, k, 100 + u32::from(k), 100);
+                route.origin_type = crate::route::RouteOrigin::Ebgp;
+                route
+            })
+            .collect();
+        register_test_peer(&mut manager, peer_v4(source), 0);
+
+        crate::manager::update_groups::vpn_stage_peak::reset();
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(source),
+            session_id: 0,
+            announced: routes,
+            withdrawn: vec![],
+        });
+        while manager.process_next_route_chunk() {}
+
+        assert_eq!(
+            crate::manager::update_groups::vpn_stage_peak::peak(),
+            1,
+            "peak concurrently staged VPN groups must stay 1 for {groups} groups"
+        );
+        for (i, (_, rx_out)) in receivers.iter_mut().enumerate() {
+            let update = rx_out.try_recv().map(delivered).unwrap();
+            assert_eq!(update.vpn_announce.len(), 16);
+            let expected_med = 100 + u32::try_from(i).unwrap();
+            assert!(
+                update
+                    .vpn_announce
+                    .iter()
+                    .all(|r| r.med_attr() == Some(expected_med))
+            );
+        }
+    }
+}
