@@ -154,7 +154,7 @@ async fn lost_replacement_replans_from_the_actual_value() {
                 assert_eq!((route.next_hop, neighbor.router_mac), (hop, router));
                 assert_eq!(
                     fdb.target,
-                    InMemoryL3VxlanFdbTarget::SingleDst { next_hop: hop }
+                    InMemoryL3VxlanFdbTarget::SingleDst { dst: hop.into() }
                 );
                 assert_eq!(h.handle.l3_op_log().iter().filter(|o| **o == op).count(), 1);
             }

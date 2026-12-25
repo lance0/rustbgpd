@@ -63,6 +63,7 @@ use super::fdb::{classify_apply_error, classify_remove_apply_error, is_errno};
 use super::request::{FdbRequest, FdbWrite};
 use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
+use crate::l3_adoption::L3FdbDst;
 
 const L3_ADD_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
 const L3_REPLACE_FLAGS: u16 = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_REPLACE;
@@ -512,7 +513,7 @@ pub(crate) async fn apply_remove_l3_neighbor(
 }
 
 /// Build the `RTM_NEWNEIGH` message for the L3VXLAN FDB row
-/// (`router_mac → next_hop`), the `bridge fdb add ... dev l3vxlanX
+/// (`router_mac → dst`), the `bridge fdb add ... dev l3vxlanX
 /// self` shape with `NTF_SELF | NTF_EXT_LEARNED` and the combined
 /// `NUD_NOARP | NUD_PERMANENT` state.
 ///
@@ -522,10 +523,10 @@ pub(crate) async fn apply_remove_l3_neighbor(
 /// dropped — it can never cause an `EINVAL` (no fallback needed) and
 /// becomes effective automatically once kernel FDB support for the
 /// attribute lands.
-fn build_l3vxlan_fdb_message(
+pub(super) fn build_l3vxlan_fdb_message(
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
-    next_hop: IpAddr,
+    dst: L3FdbDst,
 ) -> NeighbourMessage {
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
@@ -537,10 +538,11 @@ fn build_l3vxlan_fdb_message(
         router_mac.octets().to_vec(),
     ));
     msg.attributes
-        .push(NeighbourAttribute::Destination(match next_hop {
+        .push(NeighbourAttribute::Destination(match dst.vtep {
             IpAddr::V4(a) => NeighbourAddress::Inet(a),
             IpAddr::V6(a) => NeighbourAddress::Inet6(a),
         }));
+    msg.attributes.extend(dst.vni.map(NeighbourAttribute::Vni));
     msg.attributes
         .push(NeighbourAttribute::Protocol(RouteProtocol::Bgp));
     msg
@@ -564,9 +566,9 @@ pub(crate) async fn apply_add_l3vxlan_fdb(
     request: &mut FdbRequest,
     l3vxlan_ifindex: u32,
     router_mac: MacAddress,
-    next_hop: IpAddr,
+    dst: L3FdbDst,
 ) -> Result<(), DataplaneError> {
-    let msg = build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, next_hop);
+    let msg = build_l3vxlan_fdb_message(l3vxlan_ifindex, router_mac, dst);
     request.write_neighbour(FdbWrite::Replace, msg).await
 }
 
@@ -802,7 +804,7 @@ mod tests {
     fn build_l3vxlan_fdb_message_carries_bridge_shape_and_stamp() {
         let nh = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         let mac = MacAddress::new([0x02, 0, 0, 0, 1, 1]);
-        let msg = build_l3vxlan_fdb_message(42, mac, nh);
+        let msg = build_l3vxlan_fdb_message(42, mac, nh.into());
         assert_eq!(msg.header.family, AddressFamily::Bridge);
         assert_eq!(msg.header.ifindex, 42);
         assert_eq!(msg.header.state, NeighbourState::Other(NUD_NOARP_PERMANENT));

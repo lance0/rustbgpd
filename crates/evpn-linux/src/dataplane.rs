@@ -392,7 +392,7 @@ pub enum DataplaneOp {
         next_hop: IpAddr,
     },
     /// Add (or replace) the FDB row on the L3 VXLAN device that
-    /// maps `router_mac` → `next_hop`. Sets only `NTF_SELF`
+    /// maps `router_mac` → `dst`. Sets only `NTF_SELF`
     /// (L3VXLANs aren't bridge ports). Refcounted by the reconcile
     /// actor across all owned prefixes sharing the
     /// `(l3vxlan_ifindex, router_mac)` pair.
@@ -401,10 +401,10 @@ pub enum DataplaneOp {
         vrf_id: IpVrfId,
         /// L3 VXLAN ifindex.
         l3vxlan_ifindex: u32,
-        /// Remote PE's router MAC.
+        /// Inner destination MAC: remote PE's router MAC or a gateway host.
         router_mac: MacAddress,
-        /// Remote VTEP IP (the VXLAN tunnel endpoint).
-        next_hop: IpAddr,
+        /// Remote VTEP and, for a gateway host, its L2VNI.
+        dst: crate::l3_adoption::L3FdbDst,
     },
     /// Remove an L3VXLAN FDB row.
     RemoveL3VxlanFdb {

@@ -57,7 +57,7 @@ use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 use crate::error::DataplaneError;
 use crate::l3_adoption::{
     AdoptedL3Neighbor, AdoptedL3Route, AdoptedL3VxlanFdb, AdoptedL3VxlanFdbTarget, L3AdoptionDump,
-    L3RowKey, PriorTableRoute,
+    L3FdbDst, L3RowKey, PriorTableRoute,
 };
 
 use super::ip_vrf;
@@ -380,10 +380,16 @@ pub(crate) fn classify_adoption_l3vxlan_fdb(
         {
             return None;
         }
-        let dst = msg.attributes.iter().find_map(|attr| match attr {
+        let vtep = msg.attributes.iter().find_map(|attr| match attr {
             NeighbourAttribute::Destination(addr) => super::fdb::neighbour_address_ip(addr),
             _ => None,
         });
+        // The kernel leaves NDA_VNI out if it is the VNI of the device.
+        let vni = msg.attributes.iter().find_map(|attr| match attr {
+            NeighbourAttribute::Vni(vni) => Some(*vni),
+            _ => None,
+        });
+        let dst = vtep.map(|vtep| L3FdbDst { vtep, vni });
         AdoptedL3VxlanFdbTarget::SingleDst { dst }
     };
     Some(((ifindex, router_mac), AdoptedL3VxlanFdb { vrf_id, target }))
@@ -1358,13 +1364,32 @@ mod tests {
             };
             assert_eq!(
                 row.1.target,
-                AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(ip) }
+                AdoptedL3VxlanFdbTarget::SingleDst {
+                    dst: Some(ip.into())
+                }
             );
         }
         assert_eq!(
             observed(&[0; 5]).1.target,
             AdoptedL3VxlanFdbTarget::SingleDst { dst: None }
         );
+    }
+
+    /// The reader finds the destination that the writer put into the row.
+    #[test]
+    fn observation_reads_back_the_written_fdb_vni() {
+        let vtep = IpAddr::from([192, 0, 2, 1]);
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        for vni in [None, Some(100)] {
+            let dst = L3FdbDst { vtep, vni };
+            let mut msg = super::super::l3::build_l3vxlan_fdb_message(42, mac, dst);
+            msg.header.state = NeighbourState::Permanent;
+            let (_, row) = classify_adoption_l3vxlan_fdb(&msg, &managed(&[(42, 101)])).unwrap();
+            assert_eq!(
+                row.target,
+                AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) }
+            );
+        }
     }
 
     // ── neighbor classifier ──

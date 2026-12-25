@@ -145,7 +145,9 @@ async fn preserved_router_mac_is_retired_but_not_counted_as_reaped() {
             dump.l3vxlan_fdb
                 .get_mut(&(L3_IFINDEX, router_mac(0)))
                 .unwrap()
-                .target = SingleDst { dst: Some(hop(0)) };
+                .target = SingleDst {
+                dst: Some(hop(0).into()),
+            };
         });
     }
     let reads = h.handle.l3_fdb_lookup_calls();
