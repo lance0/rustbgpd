@@ -3195,6 +3195,16 @@ impl RibManager {
     ) {
         #[cfg(feature = "bench-internals")]
         super::bench_support::record_group_capture_refusal(error);
+        // A refused capture runs before the group table changes, so the counts
+        // are still exact. A member that joined clean inside a hold has none
+        // yet, and without them a new blackhole can wait for the release.
+        if mark_dirty_on_refusal
+            && self.selection_deferred_any()
+            && self.stored_admitted_counts(peer).is_none()
+            && let Some(counts) = self.clean_admitted_counts(peer)
+        {
+            self.set_initial_group_admitted_counts(peer, counts);
+        }
         if self.start_group_recovery_fallback(peer, error.cause) {
             warn!(%peer, limiting_peer = ?error.limiting_peer,
                 cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
@@ -4030,9 +4040,13 @@ impl RibManager {
     }
 
     pub(super) fn initial_group_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
-        if !self.retain_initial_group_admitted(peer) {
-            return None;
-        }
+        self.retain_initial_group_admitted(peer)
+            .then(|| self.stored_admitted_counts(peer))
+            .flatten()
+    }
+
+    /// This session's valid counts, also while nothing retains them.
+    fn stored_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
         let session = self.outbound_session_ids.get(&peer)?;
         self.live_sessions
             .get(&peer)?
@@ -4489,31 +4503,9 @@ impl RibManager {
             }
             // Freeze known clean counts before a bounded capture can refuse;
             // desired group state may advance after this activation hook.
-            let previous = self.initial_group_admitted_counts(peer).or_else(|| {
-                (!self.dirty_peers.contains(&peer)
-                    && !self.pending_regroup_baseline.contains_key(&peer))
-                .then(|| {
-                    if self.grouped_member_of(peer).is_none() {
-                        self.adj_ribs_out.get(&peer).map(AdjRibOut::admitted_counts)
-                    } else {
-                        let uc = self.grouped_advertised_unicast_lens(peer)?;
-                        let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
-                        // A successful capture seeds hosts from the proof.
-                        // Leave both unknown until we know we need a recount.
-                        Some([
-                            uc[0],
-                            uc[1],
-                            vpn[0],
-                            vpn[1],
-                            uc[0],
-                            uc[1],
-                            usize::MAX,
-                            usize::MAX,
-                        ])
-                    }
-                })
-                .flatten()
-            });
+            let previous = self
+                .initial_group_admitted_counts(peer)
+                .or_else(|| self.clean_admitted_counts(peer));
             // Taking a snapshot does not miss a send. Keep a clean dual-stack
             // writer on the delta path for its live family. A real refusal to
             // enqueue still marks it dirty and retains its recovery duties.
@@ -4552,6 +4544,31 @@ impl RibManager {
             }
         }
         self.refresh_group_residue_gauge();
+    }
+
+    /// The counts of what a clean writer was sent, or `None` for a writer
+    /// that missed a send or a move. A grouped member's host counts stay
+    /// unknown: a successful capture seeds them from the proof, and a recount
+    /// walks the table.
+    fn clean_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
+        if self.dirty_peers.contains(&peer) || self.pending_regroup_baseline.contains_key(&peer) {
+            return None;
+        }
+        if self.grouped_member_of(peer).is_none() {
+            return self.adj_ribs_out.get(&peer).map(AdjRibOut::admitted_counts);
+        }
+        let uc = self.grouped_advertised_unicast_lens(peer)?;
+        let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
+        Some([
+            uc[0],
+            uc[1],
+            vpn[0],
+            vpn[1],
+            uc[0],
+            uc[1],
+            usize::MAX,
+            usize::MAX,
+        ])
     }
 
     pub(super) fn complete_initial_selection_replay(&mut self, peer: PeerId) {
