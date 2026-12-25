@@ -1172,6 +1172,9 @@ async fn joining_clients_records_and_a_waiting_reload_all_end_under_steady_input
             response
         });
         let (mut primary, mut sent, mut polls) = (Some(primary), 0_u16, 0);
+        // A joining client sends pages between distribution windows. How many
+        // messages one window takes would depend on the speed of the build.
+        manager.distribution_window_limits.messages = 1;
         let mut actor = Box::pin(manager.run_actor());
         let manager = std::future::poll_fn(|cx| {
             cx.waker().wake_by_ref();
