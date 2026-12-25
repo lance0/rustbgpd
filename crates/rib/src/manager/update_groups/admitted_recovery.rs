@@ -5399,7 +5399,7 @@ mod tests {
                 families.reverse();
             }
             let mut listed = 0;
-            for &afi in &families[..1 + dice(2) as usize] {
+            for &afi in &families[..=dice(2) as usize] {
                 let room = 1 + dice(700);
                 listed += room as usize;
                 let list = ledger
