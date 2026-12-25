@@ -1,5 +1,5 @@
-reviewed: cf41a461564ff11c
-crates/rib/src/manager/mod.rs RibManager::set_rt_membership a61a19c23905847e
+reviewed: 99c3c9b7d80075f3
+crates/rib/src/manager/mod.rs RibManager::set_rt_membership 023822c8f8cbd831
 crates/rib/src/manager/mod.rs RibManager::rtc_membership_complete fb490f6548987d21
 crates/rib/src/manager/mod.rs RibManager::expire_eor_holds 92c6b14db7206dfd
 crates/rib/src/manager/mod.rs RibManager::release_orf_eor_hold 230c728af3d60023
