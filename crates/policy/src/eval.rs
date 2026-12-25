@@ -831,6 +831,32 @@ impl PolicyHitCounters {
         Some(fresh)
     }
 
+    /// Fold counts from a private staged build into an already-installed
+    /// counter instance with identical labels, preserving `target`'s identity.
+    pub(crate) fn merge_into(&self, target: &Self) -> bool {
+        if self.labels != target.labels {
+            return false;
+        }
+        target.evals.fetch_add(self.evals(), Ordering::Relaxed);
+        target
+            .eval_errors
+            .fetch_add(self.eval_errors(), Ordering::Relaxed);
+        for (dst, src) in target
+            .policies
+            .iter()
+            .flatten()
+            .zip(self.policies.iter().flatten())
+        {
+            dst.fetch_add(src.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
+        if let Some(err) = self.last_error()
+            && let Ok(mut slot) = target.last_error.lock()
+        {
+            *slot = Some(err);
+        }
+        true
+    }
+
     /// Process-wide identity of this counter instance, unique and increasing
     /// in creation order. Equal ids name the same monotonic counters.
     #[must_use]

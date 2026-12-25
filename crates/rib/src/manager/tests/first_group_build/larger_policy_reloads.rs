@@ -558,13 +558,29 @@ fn check2_dataset_change_during_paged_reload() {
             rows as usize - expected_len,
             "{mode:?}: stale policy_filtered_routes"
         );
-        assert_eq!(pages, 1, "{mode:?}: must stop before staging page 2");
-        assert!(
-            fb_delta
-                .iter()
-                .any(|(j, c, _)| j == "reload_build" && c == "policy_evaluation"),
-            "{mode:?}: expected reload_build/policy_evaluation, got {fb_delta:?}"
-        );
+        if matches!(mode, Mode::NewOnly | Mode::Both | Mode::NewUndone) {
+            assert_eq!(pages, 1, "{mode:?}: must stop before staging page 2");
+            assert!(
+                fb_delta
+                    .iter()
+                    .any(|(j, c, _)| j == "reload_build" && c == "policy_evaluation"),
+                "{mode:?}: expected reload_build/policy_evaluation, got {fb_delta:?}"
+            );
+        } else {
+            // Refreshing a dataset referenced only by the old policy does not
+            // invalidate the new table; ReloadComparison tracks the live old
+            // rows, so the build stays paged without a fallback.
+            assert!(
+                pages >= 2,
+                "{mode:?}: expected paged completion, got {pages}"
+            );
+            assert!(
+                !fb_delta
+                    .iter()
+                    .any(|(j, c, _)| j == "reload_build" && c == "policy_evaluation"),
+                "{mode:?}: unexpected reload_build/policy_evaluation: {fb_delta:?}"
+            );
+        }
     }
 }
 
@@ -1509,6 +1525,8 @@ async fn run_history(
         if let Some(tx) = tx_opt.as_ref()
             && event_idx < events.len()
             && can_send
+            && !(matches!(events[event_idx], HistEvent::LimitSet { .. })
+                && !(pending_prep.is_empty() && pending_apply.is_empty()))
         {
             match &events[event_idx] {
                 HistEvent::NewRoute { src, idx, lp } => {
@@ -1821,4 +1839,239 @@ async fn check4_random_reload_histories_with_larger_policies() {
             );
         }
     }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies dataset-rebind, rollback, and aborted-build hit counter continuation across paged and one-step reloads"
+)]
+fn check8_paged_dataset_rebind_and_rollback_continue_hit_counters() {
+    use rustbgpd_policy::datasets::{DatasetHandle, DatasetKind};
+
+    let drive = |m: &mut RibManager| -> usize {
+        let mut pages = 0;
+        for _ in 0..512 {
+            if m.first_group_build.is_some() {
+                pages += 1;
+                m.advance_first_group_build();
+            } else if m.optional_destination_retirement_active() {
+                m.advance_optional_destination_retirement();
+            } else {
+                break;
+            }
+        }
+        while m.advance_denial_records() {}
+        pages
+    };
+    let counters = |m: &RibManager, peer: PeerId| -> (u64, u64) {
+        let h = m.export_policy_for(peer).unwrap().hit_counters();
+        (h.id(), h.evals())
+    };
+    let v4 = |i: u16| prefixes(i)[0];
+
+    // 1) Dataset rebind with unchanged policy continues counter id and evals
+    //    (1,500 -> 3,000) for both single-best and per-client-best.
+    for pcb in [false, true] {
+        let mut results = Vec::new();
+        for paced in [false, true] {
+            let (mut m, _tx, _) = fixture(1_500);
+            m.first_group_build_min_routes = usize::MAX;
+            let live = Arc::new(DatasetHandle::new(
+                "allowed",
+                DatasetKind::Prefix,
+                crate::manager::tests::cursor_presize::prefix_dataset((1..1_500).map(v4)),
+            ));
+            let old = crate::manager::tests::cursor_presize::dataset_chain(&live);
+            let peers = [receiver(1), receiver(2)];
+            let mut feeds = Vec::new();
+            for peer in peers {
+                let (out, rx) = mpsc::channel(512);
+                let mut up = test_peer_up(peer, 1, out);
+                let RibUpdate::PeerUp {
+                    export_policy,
+                    per_client_best,
+                    ..
+                } = &mut up
+                else {
+                    unreachable!()
+                };
+                *export_policy = Some(old.share());
+                *per_client_best = pcb;
+                m.handle_update(up);
+                finish(&mut m);
+                feeds.push(rx);
+            }
+            m.first_group_build_min_routes = if paced { 1 } else { usize::MAX };
+            let before = counters(&m, peers[0]);
+            let next =
+                crate::manager::tests::cursor_presize::dataset_chain(&Arc::new(live.successor(
+                    crate::manager::tests::cursor_presize::prefix_dataset((2..1_500).map(v4)),
+                )));
+            let (reply, mut ack) = oneshot::channel();
+            m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: peers
+                    .iter()
+                    .map(|&peer| PeerExportPolicyReplacement {
+                        original_registration: None,
+                        peer,
+                        export_policy: Some(next.share()),
+                    })
+                    .collect(),
+                reply,
+            });
+            let pages = drive(&mut m);
+            assert_eq!(ack.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
+            if paced {
+                assert!(pages >= 2, "pcb={pcb}: expected paged rebind");
+            }
+            let after = counters(&m, peers[0]);
+            assert_eq!(
+                after.0, before.0,
+                "pcb={pcb} paced={paced}: counter id reset"
+            );
+            assert!(
+                after.1 > before.1,
+                "pcb={pcb} paced={paced}: evals did not grow ({before:?} -> {after:?})"
+            );
+            assert_eq!(
+                counters(&m, peers[1]),
+                after,
+                "pcb={pcb} paced={paced}: cohort members must share continued counters"
+            );
+            results.push((after.0 == before.0, after.1 - before.1));
+        }
+        assert_eq!(
+            results[0], results[1],
+            "pcb={pcb}: paged dataset rebind counters diverged from one-step"
+        );
+    }
+
+    // 2) Rollback (`RestorePeerExportPoliciesAuthoritatively`) matches one-step
+    //    counter behavior (both id-continuity and evaluation count).
+    let mut rollback_results = Vec::new();
+    for paced in [false, true] {
+        let (mut m, _tx, _) = fixture(1_500);
+        m.first_group_build_min_routes = usize::MAX;
+        let a = twenty_term_policy(1, false);
+        let b = twenty_term_policy(2, true);
+        let peers = [receiver(1), receiver(2)];
+        let mut feeds = Vec::new();
+        for peer in peers {
+            let (out, rx) = mpsc::channel(512);
+            let mut up = test_peer_up(peer, 1, out);
+            let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+                unreachable!()
+            };
+            *export_policy = Some(a.share());
+            m.handle_update(up);
+            finish(&mut m);
+            feeds.push(rx);
+        }
+        m.first_group_build_min_routes = if paced { 1 } else { usize::MAX };
+        let installed_a = m.export_policy_for(peers[0]).unwrap().share();
+        let before_a = counters(&m, peers[0]);
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: peers
+                .iter()
+                .map(|&peer| PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: Some(b.share()),
+                })
+                .collect(),
+            reply,
+        });
+        let fwd_pages = drive(&mut m);
+        if paced {
+            assert!(fwd_pages >= 2);
+        }
+        assert_eq!(ack.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
+
+        let (reply, mut ack) = oneshot::channel();
+        m.handle_update(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+            replacements: peers
+                .iter()
+                .map(|&peer| PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: Some(installed_a.share()),
+                })
+                .collect(),
+            reply,
+        });
+        let rb_pages = drive(&mut m);
+        if paced {
+            assert!(rb_pages >= 2);
+        }
+        ack.try_recv().unwrap().unwrap();
+        let after_a = counters(&m, peers[0]);
+        assert_eq!(counters(&m, peers[1]), after_a);
+        rollback_results.push((after_a.0 == before_a.0, after_a.1));
+    }
+    assert_eq!(
+        rollback_results[0], rollback_results[1],
+        "paged rollback counters diverged from one-step: {rollback_results:?}"
+    );
+    let peers = [receiver(1), receiver(2)];
+
+    // 3) An aborted paged rebind (e.g., new dataset refreshed after page 1)
+    //    must leave the old counters untouched during the abort and not double
+    //    count when the synchronous fallback runs.
+    let (mut m, _tx, _) = fixture(1_500);
+    m.first_group_build_min_routes = usize::MAX;
+    let live = Arc::new(DatasetHandle::new(
+        "allowed",
+        DatasetKind::Prefix,
+        crate::manager::tests::cursor_presize::prefix_dataset((1..1_500).map(v4)),
+    ));
+    let old = crate::manager::tests::cursor_presize::dataset_chain(&live);
+    let mut feeds = Vec::new();
+    for peer in peers {
+        let (out, rx) = mpsc::channel(512);
+        let mut up = test_peer_up(peer, 1, out);
+        let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+            unreachable!()
+        };
+        *export_policy = Some(old.share());
+        m.handle_update(up);
+        finish(&mut m);
+        feeds.push(rx);
+    }
+    m.first_group_build_min_routes = 1;
+    let before = counters(&m, peers[0]);
+    let next_handle = Arc::new(live.successor(
+        crate::manager::tests::cursor_presize::prefix_dataset((2..1_500).map(v4)),
+    ));
+    let next = crate::manager::tests::cursor_presize::dataset_chain(&next_handle);
+    let (reply, mut ack) = oneshot::channel();
+    m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: peers
+            .iter()
+            .map(|&peer| PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(next.share()),
+            })
+            .collect(),
+        reply,
+    });
+    assert!(m.first_group_build.is_some());
+    m.advance_first_group_build();
+    // After page 1, old counters must still be completely untouched.
+    assert_eq!(counters(&m, peers[0]), before);
+    // Refresh the new dataset mid-build to force abort + synchronous fallback.
+    next_handle.refresh(crate::manager::tests::cursor_presize::prefix_dataset(
+        (3..1_500).map(v4),
+    ));
+    drive(&mut m);
+    assert_eq!(ack.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
+    let after = counters(&m, peers[0]);
+    assert_eq!(after.0, before.0);
+    assert_eq!(
+        after.1,
+        before.1 + 1_500,
+        "aborted paged build must not leak page-1 evals into continued counters"
+    );
 }

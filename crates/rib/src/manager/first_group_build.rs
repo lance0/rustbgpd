@@ -114,25 +114,6 @@ struct ReloadSource {
     gid: usize,
     vrp: Option<std::sync::Weak<rustbgpd_rpki::VrpTable>>,
     aspa: Option<std::sync::Weak<rustbgpd_rpki::AspaTable>>,
-    datasets: Vec<u64>,
-}
-
-impl ReloadSource {
-    fn datasets_current(&self, group_ribs: &std::collections::HashMap<usize, GroupRibOut>) -> bool {
-        if self.datasets.is_empty() {
-            return true;
-        }
-        group_ribs
-            .get(&self.gid)
-            .and_then(|group| group.export_chain.as_ref())
-            .is_some_and(|chain| {
-                chain
-                    .compiled()
-                    .referenced_datasets()
-                    .map(|slot| slot.handle.pin().generation)
-                    .eq(self.datasets.iter().copied())
-            })
-    }
 }
 
 pub(super) fn page_memo(memo: &mut ExportMemo) -> &mut ExportMemo {
@@ -433,23 +414,10 @@ impl RibManager {
             let table = self.reload_group_table(source, first.export_policy.as_ref());
             let comparison =
                 self.begin_reload_comparison(source, replacements.iter().map(|r| r.peer));
-            let source_datasets = self
-                .group_ribs
-                .get(&source)
-                .and_then(|group| group.export_chain.as_ref())
-                .map(|chain| {
-                    chain
-                        .compiled()
-                        .referenced_datasets()
-                        .map(|slot| slot.handle.pin().generation)
-                        .collect()
-                })
-                .unwrap_or_default();
             let source = Box::new(ReloadSource {
                 gid: source,
                 vrp: self.vrp_table.as_ref().map(std::sync::Arc::downgrade),
                 aspa: self.aspa_table.as_ref().map(std::sync::Arc::downgrade),
-                datasets: source_datasets,
             });
             let job = self.open_first_group_scan(first.peer, gid, table);
             job.writer = Some(Box::new(command));
@@ -1557,25 +1525,22 @@ impl RibManager {
                     >= BEHIND_TURNS_BEFORE_SEAL)
     }
 
-    fn job_datasets_current(&self, job: &FirstGroupBuild) -> bool {
-        job.reload
-            .as_ref()
-            .is_none_or(|source| source.datasets_current(&self.group_ribs))
-            && job.policy.as_ref().is_none_or(|policy| {
-                policy.datasets_current(
-                    job.table
-                        .export_chain
-                        .as_ref()
-                        .expect("private policy build"),
-                )
-            })
+    fn job_datasets_current(job: &FirstGroupBuild) -> bool {
+        job.policy.as_ref().is_none_or(|policy| {
+            policy.datasets_current(
+                job.table
+                    .export_chain
+                    .as_ref()
+                    .expect("private policy build"),
+            )
+        })
     }
 
     fn stage_first_group_non_pcb_page(
         &mut self,
         mut job: Box<FirstGroupBuild>,
     ) -> Result<Box<FirstGroupBuild>, Box<FirstGroupBuild>> {
-        if job.reload.is_some() && !self.job_datasets_current(&job) {
+        if job.reload.is_some() && !Self::job_datasets_current(&job) {
             return Err(job);
         }
         let mut page = self.take_first_group_page();
@@ -1806,7 +1771,7 @@ impl RibManager {
     fn finish_first_group_build(&mut self, mut job: Box<FirstGroupBuild>) {
         #[cfg(test)]
         let work = super::slice_timing::GroupBuildWork::start();
-        if !self.job_datasets_current(&job)
+        if !Self::job_datasets_current(&job)
             || job.policy.as_ref().is_some_and(|policy| {
                 !policy.finish(
                     job.table

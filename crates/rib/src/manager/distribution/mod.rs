@@ -11019,10 +11019,21 @@ impl RibManager {
             }
         };
         if paged_build {
-            let group = self.group_ribs.get_mut(&destination);
-            group
-                .expect("ensured destination")
-                .stop_private_denial_counts();
+            let continued = self
+                .export_policy_for(exemplar)
+                .and_then(|chain| chain.installed_hit_counters().cloned());
+            let group = self
+                .group_ribs
+                .get_mut(&destination)
+                .expect("ensured destination");
+            group.stop_private_denial_counts();
+            if let (Some(target), Some(chain)) = (continued, group.export_chain.as_mut()) {
+                let merged = chain.merge_counters_into(target);
+                debug_assert!(
+                    merged,
+                    "paged reload chain labels must match installed target"
+                );
+            }
         }
         // Controlled movers find their own corrections through the index.
         if inventory.fallback_changed {
