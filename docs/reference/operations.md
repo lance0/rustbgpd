@@ -2712,11 +2712,12 @@ negotiated coincide.
 A third exception applies if you change export policy during the hold and
 the client's sent-route record cannot grow. The RIB keeps that record to
 withdraw routes the new policy denies. A new RTBH host route that needs
-space in the record, or an RTBH withdrawal in the same update as an
-announcement that needs space, can wait until the hold ends and the RIB
-finishes sweeping the old routes. A standalone withdrawal needs no extra
-space. The same wait can apply if a paged first table stopped for lack of space
-and more than 1,024 routes of the held family still have to be withdrawn. Check
+space in the record, or the withdrawal of another route in the same update as
+an announcement that needs space, can wait until the hold ends and the RIB
+finishes sweeping the old routes. The same wait can apply if a paged first
+table stopped for lack of space and more than 1,024 routes of the held family
+still have to be withdrawn. A deleted RTBH route does not wait for that. If the
+other address family is being released, it waits at most for that release. Check
 `bgp_update_group_recovery_fallback_total` and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 

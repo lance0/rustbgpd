@@ -1,4 +1,4 @@
-reviewed: 269adefc1309b2bb
+reviewed: 10c23270336fd85e
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
@@ -42,18 +42,19 @@ crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_expos
 crates/rib/src/manager/distribution/held_policy.rs RibManager::record_before_held_move b64775bece80fc73
 crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_held_withdrawals da38828b1dd073ae
 crates/rib/src/manager/distribution/held_policy.rs RibManager::recorded_withdrawals 0f55a80152c8add9
+crates/rib/src/manager/distribution/held_policy.rs RibManager::held_policy_retry_parked 7ffac25fe898d3bc
 crates/rib/src/manager/distribution/held_policy.rs RibManager::owe_recorded_withdrawals 7e580355a45a69c8
 crates/rib/src/manager/distribution/held_policy.rs RibManager::enroll_held_policy_move b33ac075362fee00
-crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release e9b5bee590013f1c
+crates/rib/src/manager/distribution/held_policy.rs RibManager::filter_held_policy_release c57cf2d59a61a034
 crates/rib/src/manager/distribution/held_policy.rs RibManager::advance_held_policy_page 5995d1d574e09619
-crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope c19c4d03e5e9969b
+crates/rib/src/manager/distribution/mod.rs RibManager::try_send_and_commit_outbound_update_with_group_prior_and_otc_scope a457b92080ae3212
 crates/rib/src/manager/distribution/mod.rs RibManager::clean_policy_member_refusal 82ffba747c778f03
 crates/rib/src/manager/distribution/mod.rs RibManager::complete_held_admission a54ea5e9ff9c3da5
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::clean_policy_transition_destination 8bb1b9e5859c975b
 crates/rib/src/manager/distribution/mod.rs RibManager::apply_batched_group_transition ccc878086b98df55
 crates/rib/src/manager/update_groups/policy_transition.rs RibManager::shared_policy_transition_member_ready 4b05b8a7c0f3355f
 crates/rib/src/manager/distribution/mod.rs RibManager::frozen_unicast_withdraw 77e69e778c8e4313
-crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 61cd94ef88649e76
+crates/rib/src/manager/distribution/mod.rs RibManager::filter_deferred_unicast_recovery 978a49e148e021e7
 crates/rib/src/manager/distribution/mod.rs RibManager::released_without_record 65babe62005ce3f2
 crates/rib/src/manager/selection_deferral.rs RibManager::finish_unicast_release_peer 8cbd65da43a0f370
 crates/rib/src/manager/update_groups/reload_comparison.rs ReloadComparison::compare ff680dfd753ad4f3
