@@ -1125,7 +1125,6 @@ impl RibManager {
             let mut start_export =
                 || crate::manager::distribution::TypedExport::new(partition_ref.take(), keys.len());
             for key in keys {
-                self.replacement_checkpoint(false);
                 let mut target = crate::manager::distribution::ExportTarget::Group {
                     evals: &mut out.evals,
                     local_role: group.local_role,
@@ -1143,7 +1142,7 @@ impl RibManager {
                     &mut withdraw,
                     &mut export,
                     &mut start_export,
-                    &mut || {},
+                    &mut || self.replacement_checkpoint(false),
                 );
                 // Single-best stages at most one eval per key: a Permit
                 // labels the staged entry; a Deny lands in the persistent

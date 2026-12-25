@@ -300,9 +300,11 @@ impl RibManager {
                     }
 
                     let aspath_str = needs_as_path_string.then(|| {
-                        export
-                            .get_or_insert_with(&mut *start_export)
-                            .aspath_str(&candidate.attributes, candidate.as_path())
+                        export.get_or_insert_with(&mut *start_export).aspath_str(
+                            &candidate.attributes,
+                            candidate.as_path(),
+                            &mut || checkpoint.borrow_mut()(),
+                        )
                     });
                     let aspath_len = candidate.as_path().map_or(0, rustbgpd_wire::AsPath::len);
                     let origin_asn = candidate
@@ -654,9 +656,11 @@ impl RibManager {
             }
 
             let aspath_str = needs_as_path_string.then(|| {
-                export
-                    .get_or_insert_with(&mut *start_export)
-                    .aspath_str(&best.attributes, best.as_path())
+                export.get_or_insert_with(&mut *start_export).aspath_str(
+                    &best.attributes,
+                    best.as_path(),
+                    &mut || checkpoint.borrow_mut()(),
+                )
             });
             let aspath_len = best.as_path().map_or(0, rustbgpd_wire::AsPath::len);
             let origin_asn = best.as_path().and_then(rustbgpd_wire::AsPath::origin_asn);
