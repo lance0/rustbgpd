@@ -1121,17 +1121,23 @@ impl RibManager {
         visit: &mut impl FnMut(),
     ) -> HashSet<Prefix> {
         let rows = self.retention_page_rows();
-        let mut taken = 0;
+        let candidate_budget = crate::loc_rib::page_candidate_budget();
+        let multi_path = self.has_unicast_multi_path();
+        let (mut taken, mut candidates) = (0usize, 0usize);
         // Selection reads a prefix whole, so the first one is taken at any
         // size.
-        let mut fits = |paths: usize| {
-            let fits = taken == 0 || taken + paths <= rows;
-            taken += if fits { paths } else { 0 };
+        let mut fits = |paths: usize, cands: usize| {
+            let fits = taken == 0
+                || (taken + paths <= rows && candidates.saturating_add(cands) <= candidate_budget);
+            if fits {
+                taken += paths;
+                candidates = candidates.saturating_add(cands);
+            }
             fits
         };
         let metadata_only = self.gr_metadata_only();
         let mut affected = HashSet::new();
-        let Some(rib) = self.ribs.get_mut(&peer) else {
+        let Some(rib) = self.ribs.get(&peer) else {
             work.done = true;
             return affected;
         };
@@ -1139,18 +1145,34 @@ impl RibManager {
         work.done = true;
         for (prefix, paths, _) in rib.iter_prefix_groups_after(work.after) {
             visit();
-            if work
-                .end_of_rib
-                .is_some_and(|sweep| sweep.family != prefix_family(&prefix))
-            {
+            let family = prefix_family(&prefix);
+            if work.end_of_rib.is_some_and(|sweep| sweep.family != family) {
                 break;
             }
-            if !fits(paths) {
+            let selects = !metadata_only
+                || work.end_of_rib.is_some()
+                || work.promote.contains(&family)
+                || work
+                    .mark
+                    .as_ref()
+                    .is_some_and(|m| !m.keep_gr_stale.contains(&family));
+            let cands = if selects {
+                Self::unicast_candidate_count_in(
+                    &self.ribs,
+                    &self.unicast_prefix_peers,
+                    &prefix,
+                    multi_path,
+                )
+            } else {
+                0
+            };
+            if !fits(paths, cands) {
                 work.done = false;
                 break;
             }
             page.push(prefix);
         }
+        let rib = self.ribs.get_mut(&peer).expect("peer rib");
         work.after = page.last().copied().or(work.after);
         let mut skipped = false;
         for prefix in page {

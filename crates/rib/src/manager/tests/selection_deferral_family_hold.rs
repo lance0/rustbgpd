@@ -193,14 +193,18 @@ fn selection_deferral_clean_unheld_family_commits_during_a_refused_proof_hold() 
     assert!(!wire.contains_key(&(live_v6, 0)));
 }
 
+/// The wait this test once pinned protected two things. A body for a key that
+/// the refused record cannot name could not be counted, and a withdrawal could
+/// not be proved. A resync names every row of a family that is not held, so
+/// its own rows are the count, and it withdraws whatever the client may have.
+/// That is what the release sends too, so nothing is gained by waiting for it.
 #[test]
-fn selection_deferral_dirty_unheld_family_waits_for_a_refused_proof_hold_release() {
+fn selection_deferral_dirty_unheld_family_does_not_wait_for_a_refused_proof_hold_release() {
     let (mut manager, mut writer, mut wire, received_v6, _waiter) = fixture(None);
     apply_wire(&mut writer, &mut wire);
     assert_eq!(wire[&(received_v6, 0)].local_pref(), 100);
 
-    // IPv6's own best path changes while the receiver's writer is full. The
-    // refused proof cannot name the changed key, so the body stays owed.
+    // IPv6's own best path changes while the receiver's writer is full.
     let full = manager.outbound_peers[&observer()].clone();
     let occupied: Vec<_> = std::iter::from_fn(|| full.clone().try_reserve_owned().ok()).collect();
     assert!(!occupied.is_empty(), "the receiver writer is full");
@@ -210,16 +214,20 @@ fn selection_deferral_dirty_unheld_family_waits_for_a_refused_proof_hold_release
     apply_wire(&mut writer, &mut wire);
     assert_eq!(
         wire[&(received_v6, 0)].local_pref(),
-        100,
-        "the missed IPv6 body must wait for the refused peer-wide proof"
+        200,
+        "the missed IPv6 body must not wait for the IPv4 release"
     );
+    assert!(manager.selection_deferred(FAMILY) && manager.dirty_peers.contains(&observer()));
+    assert_eq!(manager.actual_unicast_advertised_count(observer()), 2);
+    // It is sent once. The next ticks have nothing to do.
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        assert!(apply_wire(&mut writer, &mut wire).is_empty());
+    }
 
     release(&mut manager, &mut writer, &mut wire);
-    assert_eq!(
-        wire[&(received_v6, 0)].local_pref(),
-        200,
-        "release delivers the IPv6 body that waited"
-    );
+    assert_eq!(wire.len(), 2);
+    assert_eq!(wire[&(received_v6, 0)].local_pref(), 200);
 }
 
 #[test]
@@ -251,11 +259,10 @@ fn removed_ipv6_limit_does_not_lend_its_blocked_route_to_the_live_prior() {
     }
 }
 
-/// A hold of the other family keeps the client's resync open. The recovery of
-/// the removed limit then waits behind the withdrawal that the resync owes,
-/// and the release ends both.
+/// The recovery of the removed limit waits behind the withdrawal that the
+/// resync owes. The resync sends both while the other family is still held.
 #[test]
-fn removed_ipv6_limit_recovers_when_the_other_family_is_released() {
+fn removed_ipv6_limit_recovers_while_the_other_family_is_held() {
     let blocked = v6(Ipv6Addr::new(0x2001, 0xdb8, 3, 0, 0, 0, 0, 0), 64);
     let (mut manager, mut writer, mut wire, sent, _waiter) = fixture(Some(blocked));
     let full = super::outbound_prefix_limits::fill_writer(&manager, observer());
@@ -276,11 +283,22 @@ fn removed_ipv6_limit_recovers_when_the_other_family_is_released() {
         let keys = wire.keys().filter(|(p, _)| matches!(p, Prefix::V6(_)));
         keys.count() as u64
     };
+    let mut times = 0;
     for _ in 0..8 {
         manager.resync_dirty_peers_bounded();
-        apply_wire(&mut writer, &mut wire);
+        for update in apply_wire(&mut writer, &mut wire) {
+            let rows = update.announce.iter();
+            times += rows.filter(|row| row.prefix == blocked).count();
+        }
         assert!(usage(&manager) >= held(&wire));
     }
+    assert_eq!(times, 1, "the resync sent the recovery's routes too");
+    assert!(manager.selection_deferred(FAMILY));
+    assert!(wire.contains_key(&(blocked, 0)) && !wire.contains_key(&(sent, 0)));
+    assert_eq!((usage(&manager), held(&wire)), (1, 1));
+    // The release withdraws the route again: the group keeps the withdrawals
+    // that a member may have missed until the member is clean.
+    wire.insert((sent, 0), received(sent, 100));
     release(&mut manager, &mut writer, &mut wire);
     drain_resync_ticks(&mut manager);
     apply_wire(&mut writer, &mut wire);

@@ -47,6 +47,7 @@ for run in flowspec deleted-rule mutual-flowspec; do
 done
 control flowspec fs-unicast RoutesFirst
 control flowspec fs-val RoutesFirst
+control flowspec fs-grace RoutesFirst
 control flowspec wake-sel Eventually
 control flowspec wake-src Eventually
 control flowspec wake-val Eventually

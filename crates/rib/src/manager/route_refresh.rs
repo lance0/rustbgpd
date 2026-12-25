@@ -1231,7 +1231,8 @@ impl RibManager {
     /// and the per-peer arm from the extras a dirty leaver carried out of its
     /// group. Keyed lookups only; a clean peer leaves at the first.
     pub(super) fn refresh_waits_for_group_withdrawals(&self, peer: PeerId, safi: Safi) -> bool {
-        if !self.dirty_peers.contains(&peer) || self.pending_group_admitted.contains_key(&peer) {
+        // A resync that has caught up sent them, but for a held family.
+        if !self.refresh_rides_resync(peer) || self.pending_group_admitted.contains_key(&peer) {
             return false;
         }
         let group = self
@@ -2785,6 +2786,9 @@ impl RibManager {
                 peer,
                 OutboundCommitBatch {
                     local_sources: unicast.local_sources,
+                    complete: Some(
+                        [Afi::Ipv4, Afi::Ipv6].map(|afi| family == (afi, Safi::Unicast)),
+                    ),
                     otc_blocked: unicast.pcb_otc_blocked,
                     force_unicast_replay: !matches!(
                         replay_kind,
@@ -2996,7 +3000,7 @@ impl RibManager {
     /// Whether a resync of `peer` still has to run and will answer its deferred
     /// refreshes. One that has caught up is dirty only for a family its
     /// selection gate holds, whose own refreshes wait for that gate apart.
-    fn refresh_rides_resync(&self, peer: PeerId) -> bool {
+    pub(super) fn refresh_rides_resync(&self, peer: PeerId) -> bool {
         self.dirty_peers.contains(&peer) && !self.selection_partial_caught_up(peer)
     }
 

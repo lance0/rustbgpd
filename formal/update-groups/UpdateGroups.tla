@@ -110,7 +110,9 @@ Fresh(policy) == [
     first |-> {},           \* of these, not visited before
     fresh |-> {},           \* of these, sent by a release and unchanged since
     waits |-> {},           \* held families that a move or a resync passed over
-    old |-> FALSE]          \* a shared move did, so the record must stay
+    old |-> FALSE,          \* a shared move did, so the record must stay
+    ahead |-> {}]           \* families that a client without a record has whole,
+                            \* although it is behind on a held one
 Down(policy) == [Fresh(policy) EXCEPT !.on = FALSE]
 
 Members(S, g) == {c \in Clients : S.cl[c].on /\ S.cl[c].home = g}
@@ -149,6 +151,10 @@ Record(k, sent, lose) ==
 Refused(k, ann, lose) == lose /\ k.proof.k = "keys" /\ ~(Keys(ann) \subseteq k.proof.keys)
 Sent(k, m) == IF k.proof.k = "keys" THEN Proof((k.proof.keys \ m.wd) \cup Keys(m.ann)) ELSE k.proof
 
+\* What a client was sent moves on for these families.
+Moved(base, rows, now) ==
+    IF base.on THEN [base EXCEPT !.rows = Over(Only(rows, now), Only(@, Prefixes \ now))] ELSE base
+
 \* `t0` and `t1` are the group's table before and after. The result is the
 \* client's record and its queue.
 ToMember(S, c, t0, t1, lose) ==
@@ -175,8 +181,15 @@ ToMember(S, c, t0, t1, lose) ==
          [] k.replay # "off" /\ ~direct ->
               [cl |-> [k EXCEPT !.todo = @ \cup changed,
                           !.fresh = IF Rule("change-is-sent") THEN @ \ changed ELSE @], net |-> n]
+         \* A change of a family that it has whole reaches it as if it were in step.
          [] k.replay = "off" /\ k.dirty ->
-              [cl |-> [k EXCEPT !.extras = @ \cup flips], net |-> n]
+              LET now == Part(part, k.ahead)
+                  \* An injected route of a held family asks for all of it again.
+                  behind == [k EXCEPT !.extras = @ \cup flips,
+                                      !.ahead = IF changed \cap S.held = {} THEN @ ELSE {}]
+              IN IF Empty(now) THEN [cl |-> behind, net |-> n]
+                 ELSE IF ~Room(n) THEN [cl |-> [behind EXCEPT !.ahead = {}], net |-> n]
+                 ELSE [cl |-> [behind EXCEPT !.base = Moved(@, new, k.ahead)], net |-> Put(c, n, now, new, TRUE)]
          [] k.replay = "off" /\ ~k.dirty /\ Empty(m) -> [cl |-> k, net |-> n]
          [] k.replay = "off" /\ ~k.dirty /\ ~Empty(m) /\ Room(n) /\ ~Refused(k, m.ann, lose) ->
               [cl |-> [k EXCEPT !.proof = Sent(k, m)], net |-> Put(c, n, m, new, TRUE)]
@@ -240,7 +253,8 @@ Hold(p) ==
     /\ \E lose \in Losses :
         s' = [s EXCEPT !.held = @ \cup {p}, !.cl = [c \in Clients |->
                 IF @[c].on /\ ~@[c].dirty
-                THEN [@[c] EXCEPT !.proof = Record(s.cl[c], Keys(Want(s, c)), lose)] ELSE @[c]]]
+                THEN [@[c] EXCEPT !.proof = Record(s.cl[c], Keys(Want(s, c)), lose)]
+                ELSE [@[c] EXCEPT !.ahead = @ \ {p}]]]
     /\ Seen("Hold")
 
 \* A route changes meanwhile. Nothing is selected.
@@ -386,13 +400,13 @@ Drain(c) ==
 
 \* Nothing is missing any more.
 Settle(k) == [k EXCEPT !.dirty = ~Rule("sent-is-settled"), !.proof = NoProof, !.base = NoBase, !.extras = {},
-                 !.eor = {}, !.replay = "off", !.todo = {}, !.first = {}, !.waits = {}, !.old = FALSE]
+                 !.eor = {}, !.replay = "off", !.todo = {}, !.first = {}, !.waits = {}, !.old = FALSE, !.ahead = {}]
 
 \* Everything that the client may lack, in one message. During a hold only the
 \* other family goes out, and the record stays. Without a record, or without room
-\* in it, the resync waits for the release. A record that is given up may be all
-\* that names a route which has left the table. So its withdrawals go first, and
-\* those of the held family are noted.
+\* in it, the client gets the other family whole, once, and stays behind until the
+\* release. A record that is given up may be all that names a route which has left
+\* the table. So its withdrawals go first, and those of the held family are noted.
 Resync(c) ==
     LET k == s.cl[c]
         n == s.net[c]
@@ -434,6 +448,14 @@ Resync(c) ==
                           !.extras = (@ \cup Keys(k.base.rows)) \cap s.held, !.eor = @ \ part.eor,
                           !.waits = (Keys(m.ann) \cup m.wd) \ Open(s)]])
              /\ Seen("ResyncInHold")
+          \/ /\ s.held # {} /\ k.proof.k = "lost" /\ ~(Live(s) \subseteq k.ahead)
+             /\ Rule("unrecorded-goes-on")
+             /\ Empty(part) \/ Room(n)
+             /\ LET all == IF Rule("unrecorded-withdraws") THEN part ELSE [part EXCEPT !.wd = {}]
+                IN s' = [s EXCEPT !.net[c] = Put(c, n, all, want, FALSE),
+                      !.cl[c] = [k EXCEPT !.ahead = Live(s), !.eor = @ \ part.eor,
+                          !.base = Moved(@, want, Open(s))]]
+             /\ Seen("ResyncUnrecorded")
 
 \* The same in pages, for a group member with a record of what it was sent.
 Repair(c) ==
@@ -519,11 +541,11 @@ Move(c, policy, home, lose) ==
                     \cup (IF actual THEN {} ELSE Keys(base))
         next == [k EXCEPT
             !.policy = policy, !.home = home, !.dirty = TRUE, !.replay = "off", !.todo = {}, !.first = {}, !.fresh = {},
-            !.waits = {}, !.extras = extras,
+            !.waits = {}, !.ahead = {}, !.extras = extras,
             !.proof = IF home = "solo" /\ ~late THEN NoProof ELSE proof,
             !.base = IF actual /\ home # "solo" THEN [on |-> TRUE, rows |-> base] ELSE NoBase,
             !.own = IF actual /\ home = "solo" THEN base ELSE Blank]
-        S == IF home = k.home THEN [s EXCEPT !.cl[c].policy = policy, !.cl[c].dirty = TRUE]
+        S == IF home = k.home THEN [s EXCEPT !.cl[c].policy = policy, !.cl[c].dirty = TRUE, !.cl[c].ahead = {}]
              ELSE [s EXCEPT !.cl[c] = next]
     IN Tidy(IF home = "solo" THEN S ELSE [S EXCEPT !.tab[home] = Table(s, home)])
 
@@ -594,7 +616,7 @@ MoveTogether(who, from, to) ==
                 ELSE IF ~lag(c)
                 THEN [k EXCEPT !.policy = to, !.home = to, !.waits = later(c), !.old = TRUE,
                         !.proof = Sent(k, part(c))]
-                ELSE [k EXCEPT !.policy = to, !.home = to, !.dirty = TRUE, !.waits = {},
+                ELSE [k EXCEPT !.policy = to, !.home = to, !.dirty = TRUE, !.waits = {}, !.ahead = {},
                         !.extras = @ \cup (IF Rule("batch-withdrawals") THEN s.tomb[from] ELSE {}),
                         !.proof = Record(k, Keys(View(c, old)), lose)]
        IN /\ \A c \in who : shares(c)
@@ -682,13 +704,15 @@ Init == left = Budget /\ \E best \in [Prefixes -> {No, "x1"}] :
             s = Steady(best, policy, may)
     ELSE s = Steady(best, "g", {})
 
-\* What always goes on until nothing is left to do.
-Protocol ==
+\* What always goes on until nothing is left to do, also during a hold.
+Sending ==
     \/ \E c \in Clients : Drain(c)
-    \/ \E p \in Prefixes : Depart(p)
     \/ \E c \in Clients : Resync(c) \/ Repair(c) \/ Finish(c) \/ Complete(c) \/ \E p \in Prefixes : Page(c, p)
-    \/ \E p \in Prefixes : Release(p) \/ MayEnd(p) \/ \E c \in Clients : Sweep(c, p)
+    \/ \E p \in Prefixes, c \in Clients : Sweep(c, p)
     \/ \E c \in Clients : Marker(c)
+Protocol ==
+    \/ Sending
+    \/ \E p \in Prefixes : Depart(p) \/ Release(p) \/ MayEnd(p)
     \/ \E who \in SUBSET Clients : Commit(who)
     \/ Refuse
 Event ==
@@ -747,6 +771,12 @@ Settled ==
     /\ \A c \in Clients : s.cl[c].on =>
         Quiet(c) /\ s.cl[c].waits = {} /\ s.cl[c].eor = {} /\ s.net[c].q = <<>>
 NothingStuck == Settled \/ ENABLED Protocol
+\* A family that is not held does not wait for the release of the other one. A
+\* client whose record a shared move still needs may wait.
+ReleasedArrives == \/ s.move.on
+    \/ \A c \in Clients : s.cl[c].on /\ ~s.cl[c].old =>
+        Only(Held(s.net[c]).has, Live(s)) = Only(Want(s, c), Live(s))
+    \/ ENABLED Sending
 
 \* Without new events the work always becomes less, so it ends.
 \* The step that gives up a record can send one message.
@@ -756,8 +786,8 @@ Work(S) ==
     LET k(c) == S.cl[c]
         one == [c \in Clients |-> Len(S.net[c].q) + 3 * Cardinality(k(c).todo)
                     + 2 * Cardinality(k(c).waits) + 2 * Cardinality(k(c).eor)
-                    + (IF k(c).dirty THEN 10 ELSE 0) + (IF k(c).replay # "off" THEN 2 ELSE 0)
-                    + (IF k(c).proof.k = "lost" THEN 0 ELSE 2)]
+                    + (IF k(c).dirty THEN 10 + 2 * Cardinality(Prefixes \ k(c).ahead) ELSE 0)
+                    + (IF k(c).replay # "off" THEN 2 ELSE 0) + (IF k(c).proof.k = "lost" THEN 0 ELSE 2)]
     IN Sum(one, Clients) + (IF S.move.on THEN 100 ELSE 0) + 100 * Cardinality(S.held) + 50 * Cardinality(S.held \cup S.late)
         + 100 * Cardinality({p \in Prefixes : Src(S.best[p]) \in Clients /\ ~S.cl[S.best[p]].on})
 WorkEnds == [][left' = left => Work(s') < Work(s)]_vars

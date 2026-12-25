@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use super::{
     FastSet, Ipv4Addr, LocRib, Prefix, REGISTRATION_PAGE_SIZE, REGISTRATION_VISITS,
     RegistrationPage, RegistrationScanStatus, Route, ScanBoundary, ScanPosition,
@@ -1070,4 +1072,152 @@ fn random_changes_between_private_pages_reach_the_client() {
     TEST_PAGE_ROWS.set(page_rows);
     eprintln!("[buckets, list] behind the table: {ends:?}");
     assert!(ends.iter().all(|&n| n > 20), "{ends:?}");
+}
+
+struct PageLimits(usize, usize);
+
+impl PageLimits {
+    fn set(rows: usize, candidates: usize) -> Self {
+        Self(
+            crate::loc_rib::TEST_PAGE_ROWS.replace(rows),
+            crate::loc_rib::TEST_PAGE_CANDIDATES.replace(candidates),
+        )
+    }
+}
+
+impl Drop for PageLimits {
+    fn drop(&mut self) {
+        crate::loc_rib::TEST_PAGE_ROWS.set(self.0);
+        crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.1);
+    }
+}
+
+/// A job gives up after so many rewound pages. The same discarded progress
+/// counts the same, however many pages the candidate limit made of it.
+#[test]
+fn candidate_limit_does_not_change_the_rewound_page_count() {
+    const ROWS: usize = 32;
+    let rewound = |candidates| {
+        let _limits = PageLimits::set(ROWS, candidates);
+        // One shard: it splits at 2,048 rows.
+        let mut loc = LocRib::with_capacity(300);
+        let add = |loc: &mut LocRib, i| {
+            let route = registration_route(i);
+            assert!(loc.recompute(route.prefix, [&route].into_iter()));
+        };
+        (0..300).for_each(|i| add(&mut loc, i));
+        loc.start_registration_scan();
+        let (mut buckets, mut pages) = (0, 0);
+        while buckets <= ROWS {
+            buckets += loc.take_registration_page_bounded(|_| 16).bucket_visits;
+            pages += 1;
+        }
+        assert!(buckets <= 2 * ROWS);
+        let grown = (300..2_048).find(|&i| {
+            add(&mut loc, i);
+            loc.registration_scan_rewinds() == 1
+        });
+        assert!(grown.is_some());
+        (pages, loc.registration_rewound_pages())
+    };
+    assert_eq!(rewound(usize::MAX), (2, 2));
+    let (pages, counted) = rewound(64);
+    assert!(pages > 4, "{pages}");
+    assert_eq!(counted, 2);
+}
+
+/// Every served key takes the live row. When the scan is ready, what was
+/// served equals the live table, wherever the pages ended.
+#[test]
+fn candidate_limited_scan_serves_every_live_row() {
+    const KEEPS_CHANGING: u32 = 60;
+    // Pages that the limit ended, and rewinds.
+    let (mut limited, mut rewinds) = (0_usize, 0_usize);
+    for seed in 1..=400_u64 {
+        let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut random = |n: u32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            u32::try_from(state % u64::from(n)).unwrap()
+        };
+        let limit = [1, 7, 64, 300, 4_096][random(5) as usize];
+        let _limits = PageLimits::set(REGISTRATION_PAGE_SIZE, limit);
+        let mut next = [50, 400, 1_700, 5_000][random(4) as usize];
+        let mut live = HashMap::<Prefix, u32>::new();
+        let mut loc = LocRib::with_capacity(0);
+        for i in 0..next {
+            let route = registration_route(i);
+            loc.recompute(route.prefix, [&route].into_iter());
+            live.insert(route.prefix, 0);
+        }
+        loc.start_registration_scan();
+        loc.track_registration_candidates();
+        let paths = |prefix: &Prefix| match prefix {
+            Prefix::V4(prefix) => usize::from(prefix.addr.octets()[3] % 40) + 1,
+            Prefix::V6(_) => 1,
+        };
+        let mut served = HashMap::<Prefix, u32>::new();
+        let mut turns = 0;
+        while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+            turns += 1;
+            assert!(turns < 40_000, "seed {seed} never ends");
+            let scan = loc
+                .registration_scans
+                .as_ref()
+                .and_then(|s| s.build.as_ref());
+            let outstanding = scan.unwrap().repairs.len();
+            let page = loc.take_registration_page_bounded(paths);
+            assert!(page.bucket_visits + page.repairs > 0, "seed {seed}");
+            if page.repairs == 0 {
+                let candidates: usize = page.keys.iter().map(paths).sum();
+                assert!(
+                    page.keys.len() == 1 || candidates <= limit,
+                    "seed {seed}: {candidates} > {limit}"
+                );
+                limited += usize::from(page.bucket_visits < REGISTRATION_PAGE_SIZE);
+            } else {
+                // One chunk of input adds no more than one page serves.
+                assert_eq!(page.repairs, outstanding.min(REGISTRATION_PAGE_SIZE));
+            }
+            for key in page.keys {
+                match live.get(&key) {
+                    Some(&version) => served.insert(key, version),
+                    None => served.remove(&key),
+                };
+            }
+            for _ in 0..if turns < KEEPS_CHANGING {
+                random(60)
+            } else {
+                0
+            } {
+                let i = if random(2) == 0 {
+                    next += 1;
+                    next
+                } else {
+                    random(next)
+                };
+                let route = registration_route(i);
+                let known = live.contains_key(&route.prefix);
+                if known && random(3) == 0 {
+                    loc.recompute(route.prefix, std::iter::empty());
+                    live.remove(&route.prefix);
+                } else if known {
+                    // A losing path changed.
+                    loc.record_registration_candidate_changes(&HashSet::from([route.prefix]));
+                    *live.get_mut(&route.prefix).unwrap() += 1;
+                } else {
+                    loc.recompute(route.prefix, [&route].into_iter());
+                    live.insert(route.prefix, 0);
+                }
+            }
+        }
+        rewinds += usize::from(loc.registration_scan_rewinds());
+        assert_eq!(
+            loc.registration_scan_status(),
+            RegistrationScanStatus::Ready
+        );
+        assert_eq!(served, live, "seed {seed}, limit {limit}");
+    }
+    assert!(limited > 100 && rewinds > 20, "{limited} {rewinds}");
 }

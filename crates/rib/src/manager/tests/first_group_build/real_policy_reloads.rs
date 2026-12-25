@@ -1064,3 +1064,882 @@ async fn part3_mixed_update_groups_sharing_one_policy_refuse_stepped_paths() {
     assert!(nonpcb_split.max_build_rows_turn <= PAGE, "{nonpcb_split:?}");
     assert!(pcb_split.max_build_rows_turn <= PAGE, "{pcb_split:?}");
 }
+
+struct CandidateBudgetGuard(usize);
+impl Drop for CandidateBudgetGuard {
+    fn drop(&mut self) {
+        crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+    }
+}
+
+type GroupTableSnap = (
+    BTreeMap<Prefix, (PeerId, u32, Option<Arc<AttrSet>>)>,
+    BTreeSet<Prefix>,
+    usize,
+);
+
+fn snapshot_group_table(manager: &RibManager, peer: PeerId, rows: u32) -> GroupTableSnap {
+    let gid = manager.grouped_member_of(peer).expect("grouped member");
+    let group = manager.group_ribs.get(&gid).expect("group table");
+    let routes = group
+        .table
+        .iter()
+        .map(|r| {
+            (
+                r.prefix,
+                (r.peer, r.path_id, Some(Arc::clone(&r.attributes))),
+            )
+        })
+        .collect();
+    let all_keys: HashSet<_> = (0..rows).map(|i| Prefix::V4(v4_prefix(i))).collect();
+    let denied = group
+        .policy_filtered_for_member(peer, &all_keys)
+        .into_iter()
+        .map(|k| k.prefix)
+        .collect();
+    (routes, denied, group.runner_up_count())
+}
+
+/// `rows` prefixes with `paths` paths each, and a per-client-best client that
+/// has its first table under `initial`.
+fn multi_path_pcb_client(
+    rows: u32,
+    paths: u32,
+    threshold: usize,
+    initial: &PolicyChain,
+) -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    PeerId,
+) {
+    let (tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::super::distribution_window::untimed_window(&mut manager);
+    manager.first_group_build_min_routes = threshold;
+    manager.initial_member_replays.min_routes = Some(usize::MAX);
+    manager.outbound_row_credit_override = None;
+
+    for s_idx in 0..paths {
+        let sip = Ipv4Addr::new(
+            192,
+            0,
+            2 + u8::try_from(s_idx / 200).unwrap(),
+            1 + u8::try_from(s_idx % 200).unwrap(),
+        );
+        register_test_peer(&mut manager, peer_v4(sip), 0);
+        let lp = 200 - s_idx;
+        let asn = 65101 + s_idx;
+        let batch: Vec<_> = (0..rows)
+            .map(|i| make_rs_route(i, sip, asn, lp, (asn << 16) + 100))
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(sip), batch));
+        drain_route_chunks(&mut manager);
+    }
+
+    let anchor = receiver(1);
+    let (out, mut feed) = mpsc::channel(256);
+    let mut up = test_peer_up(anchor, 1, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        export_policy,
+        per_client_best,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = 65201;
+    *export_policy = Some(initial.share());
+    *per_client_best = true;
+    manager.handle_update(up);
+    while manager.first_group_build.is_some() || manager.registration_runnable() {
+        if manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        } else {
+            manager.advance_pending_initial_registration();
+        }
+    }
+    while feed.try_recv().map(delivered).is_ok() {}
+    (manager, tx, feed, anchor)
+}
+
+/// One reload: most evaluations, staged keys and peer lookups in a turn, its
+/// pages, its fallbacks and the final table.
+async fn run_multi_path_pcb_reload(
+    rows: u32,
+    paths_per_prefix: u32,
+    threshold: usize,
+    initial: &PolicyChain,
+    candidate: &PolicyChain,
+) -> (
+    usize,
+    usize,
+    usize,
+    usize,
+    Vec<(String, String, u64)>,
+    GroupTableSnap,
+) {
+    let (manager, tx, mut feed, anchor) =
+        multi_path_pcb_client(rows, paths_per_prefix, threshold, initial);
+    let fb_before = fallback_snapshot(&manager.metrics);
+    let pages_before = authoritative_reload_build_pages();
+
+    let mut actor = Box::pin(manager.run_actor());
+    let mut tx_opt = Some(tx);
+    let mut reply_rx: Option<
+        oneshot::Receiver<Result<Vec<PeerId>, crate::update::RibCommandError>>,
+    > = None;
+    let mut max_evals_turn = 0usize;
+    let mut max_staged_keys_turn = 0usize;
+    let mut max_lookups_turn = 0usize;
+
+    let manager = poll_fn(|cx| {
+        if reply_rx.is_none()
+            && let Some(tx) = tx_opt.as_ref()
+        {
+            let (reply, rx) = oneshot::channel();
+            tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: vec![PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer: anchor,
+                    export_policy: Some(candidate.share()),
+                }],
+                reply,
+            })
+            .unwrap();
+            reply_rx = Some(rx);
+        }
+        let b_gw = group_work();
+        let res = actor.as_mut().poll(cx);
+        let a_gw = group_work();
+        while feed.try_recv().map(delivered).is_ok() {}
+
+        let evals = a_gw.get("group_policy_evals").copied().unwrap_or(0)
+            - b_gw.get("group_policy_evals").copied().unwrap_or(0);
+        let staged = a_gw.get("group_staged_key").copied().unwrap_or(0)
+            - b_gw.get("group_staged_key").copied().unwrap_or(0);
+        let lookups = a_gw
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0)
+            - b_gw
+                .get("unicast_candidate_peer_lookups")
+                .copied()
+                .unwrap_or(0);
+        max_evals_turn = max_evals_turn.max(evals);
+        max_staged_keys_turn = max_staged_keys_turn.max(staged);
+        max_lookups_turn = max_lookups_turn.max(lookups);
+
+        if let Some(rx) = &mut reply_rx
+            && let Ok(out) = rx.try_recv()
+        {
+            assert_eq!(out.unwrap(), Vec::<PeerId>::new());
+            tx_opt.take();
+            reply_rx = None;
+            cx.waker().wake_by_ref();
+        }
+        res
+    })
+    .await;
+
+    let fb = fallback_delta(&fb_before, &fallback_snapshot(&manager.metrics));
+    let pages = authoritative_reload_build_pages() - pages_before;
+    let snap = snapshot_group_table(&manager, anchor, rows);
+    (
+        max_evals_turn,
+        max_staged_keys_turn,
+        max_lookups_turn,
+        pages,
+        fb,
+        snap,
+    )
+}
+
+#[tokio::test]
+async fn pcb_reload_pages_bound_candidates_and_match_one_step() {
+    // Bar: across 1, 8, 32, and 64 paths per prefix and permit, half-deny, and
+    // deny-all policies, each paged reload turn evaluates at most
+    // PAGE_CANDIDATE_BUDGET + paths candidates and produces the exact same
+    // final table as a one-step reload.
+    const BUDGET: usize = crate::loc_rib::PAGE_CANDIDATE_BUDGET;
+    const ROWS: u32 = 1_536;
+    const THRESHOLD: usize = 1_000;
+
+    let initial = compile_chain(
+        "policy p { term ok { add community 65500:1; accept } }",
+        &["p"],
+    );
+    let permit = compile_chain(
+        "policy p { term ok { add community 65500:2; accept } }",
+        &["p"],
+    );
+    let deny_all = compile_chain(
+        "policy p { term d { if route.local-pref >= 10 { reject } } term ok { accept } }",
+        &["p"],
+    );
+
+    for paths in [1u32, 8, 32, 64] {
+        // Half-deny rejects the top half of ranked LPs so the walk scans half
+        // the paths before accepting.
+        let cutoff = 201 - (paths / 2);
+        let half_deny = compile_chain(
+            &format!(
+                "policy p {{ term d {{ if route.local-pref >= {cutoff} {{ reject }} }} term ok {{ add community 65500:3; accept }} }}"
+            ),
+            &["p"],
+        );
+
+        for (label, pol) in [
+            ("permit", &permit),
+            ("half_deny", &half_deny),
+            ("deny_all", &deny_all),
+        ] {
+            let (max_evals, max_staged, _max_lookups, pages, fb, paged_snap) =
+                run_multi_path_pcb_reload(ROWS, paths, THRESHOLD, &initial, pol).await;
+            let expected_cap = BUDGET + usize::try_from(paths).unwrap();
+            assert!(
+                max_evals <= expected_cap,
+                "paths={paths} {label}: max_evals={max_evals} exceeded {expected_cap} (pages={pages})"
+            );
+            assert!(
+                max_staged <= PAGE,
+                "paths={paths} {label}: max_staged={max_staged} > {PAGE}"
+            );
+            assert_eq!(fb, [], "paths={paths} {label}: unexpected fallback {fb:?}");
+            let min_pages = (usize::try_from(ROWS).unwrap() * usize::try_from(paths).unwrap())
+                .div_ceil(BUDGET)
+                .max(usize::try_from(ROWS).unwrap().div_ceil(PAGE));
+            assert!(
+                pages >= min_pages,
+                "paths={paths} {label}: expected at least {min_pages} pages, got {pages}"
+            );
+
+            // Compare final table against one-step reload (threshold above ROWS).
+            if paths == 1 || paths == 64 {
+                let (_, _, _, one_pages, _, one_snap) =
+                    run_multi_path_pcb_reload(ROWS, paths, usize::MAX, &initial, pol).await;
+                assert_eq!(one_pages, 0);
+                assert_eq!(
+                    paged_snap, one_snap,
+                    "paths={paths} {label}: paged reload table diverged from one-step"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn pcb_reload_single_prefix_exceeding_candidate_budget_still_makes_progress() {
+    // A prefix with more candidates than N (64 paths with budget = 16) must
+    // still advance one prefix per page and match one-step exactly.
+    const ROWS: u32 = 8;
+    let _guard = CandidateBudgetGuard(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(16));
+    let initial = compile_chain(
+        "policy p { term ok { add community 65500:1; accept } }",
+        &["p"],
+    );
+    let deny_all = compile_chain(
+        "policy p { term d { if route.local-pref >= 10 { reject } } term ok { accept } }",
+        &["p"],
+    );
+    let (max_evals, max_staged, _, pages, fb, paged_snap) =
+        run_multi_path_pcb_reload(ROWS, 64, 4, &initial, &deny_all).await;
+    assert_eq!(max_staged, 1, "oversized prefix must advance one per page");
+    assert_eq!(max_evals, 64);
+    assert_eq!(pages, usize::try_from(ROWS).unwrap());
+    assert_eq!(fb, []);
+
+    let (_, _, _, one_pages, _, one_snap) =
+        run_multi_path_pcb_reload(ROWS, 64, usize::MAX, &initial, &deny_all).await;
+    assert_eq!(one_pages, 0);
+    assert_eq!(paged_snap, one_snap);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "measures per-page peer lookups at 8 and 32 peers across a full actor reload"
+)]
+async fn pcb_reload_one_path_per_prefix_peer_lookups_stay_flat_with_peer_count() {
+    // Condition 1: with 8 and 32 peers and 1 path per prefix, a reload page
+    // must do no more per-peer Adj-RIB-In lookups than on the parent (1 per
+    // prefix, flat from 8 to 32 peers).
+    const ROWS: u32 = 2_048;
+    const THRESHOLD: usize = 1_500;
+    let initial = compile_chain(
+        "policy p { term ok { add community 65500:1; accept } }",
+        &["p"],
+    );
+    let candidate = compile_chain(
+        "policy p { term ok { add community 65500:2; accept } }",
+        &["p"],
+    );
+
+    let mut per_peer_counts = Vec::new();
+    for num_peers in [8u32, 32] {
+        let (tx, rx) = mpsc::channel(64);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        super::super::distribution_window::untimed_window(&mut manager);
+        manager.first_group_build_min_routes = THRESHOLD;
+        manager.initial_member_replays.min_routes = Some(usize::MAX);
+        manager.outbound_row_credit_override = None;
+
+        // Partition ROWS disjointly across `num_peers` so every prefix has
+        // exactly 1 path while `self.ribs` has 8 or 32 peers.
+        for p_idx in 0..num_peers {
+            let sip = Ipv4Addr::new(192, 0, 2, 1 + u8::try_from(p_idx).unwrap());
+            register_test_peer(&mut manager, peer_v4(sip), 0);
+            let batch: Vec<_> = (0..ROWS)
+                .filter(|i| i % num_peers == p_idx)
+                .map(|i| make_rs_route(i, sip, 65101 + p_idx, 100, (65101 << 16) + 100))
+                .collect();
+            manager.handle_update(test_routes_received(peer_v4(sip), batch));
+            drain_route_chunks(&mut manager);
+        }
+
+        let anchor = receiver(1);
+        let (out, mut feed) = mpsc::channel(256);
+        let mut up = test_peer_up(anchor, 1, out);
+        let RibUpdate::PeerUp {
+            peer_asn,
+            export_policy,
+            per_client_best,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *peer_asn = 65201;
+        *export_policy = Some(initial.share());
+        *per_client_best = true;
+        manager.handle_update(up);
+        while manager.first_group_build.is_some() || manager.registration_runnable() {
+            if manager.first_group_build.is_some() {
+                manager.advance_first_group_build();
+            } else {
+                manager.advance_pending_initial_registration();
+            }
+        }
+        while feed.try_recv().map(delivered).is_ok() {}
+
+        let pages_before = authoritative_reload_build_pages();
+        let mut actor = Box::pin(manager.run_actor());
+        let mut tx_opt = Some(tx);
+        let mut reply_rx = None;
+        let mut max_lookups_turn = 0usize;
+        let mut total_lookups = 0usize;
+
+        let _manager = poll_fn(|cx| {
+            if reply_rx.is_none()
+                && let Some(tx) = tx_opt.as_ref()
+            {
+                let (reply, rx) = oneshot::channel();
+                tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: vec![PeerExportPolicyReplacement {
+                        original_registration: None,
+                        peer: anchor,
+                        export_policy: Some(candidate.share()),
+                    }],
+                    reply,
+                })
+                .unwrap();
+                reply_rx = Some(rx);
+            }
+            let b = group_work()
+                .get("unicast_candidate_peer_lookups")
+                .copied()
+                .unwrap_or(0);
+            let res = actor.as_mut().poll(cx);
+            let a = group_work()
+                .get("unicast_candidate_peer_lookups")
+                .copied()
+                .unwrap_or(0);
+            while feed.try_recv().map(delivered).is_ok() {}
+            let d = a - b;
+            max_lookups_turn = max_lookups_turn.max(d);
+            total_lookups += d;
+            if let Some(rx) = &mut reply_rx
+                && let Ok(out) = rx.try_recv()
+            {
+                assert_eq!(out.unwrap(), Vec::<PeerId>::new());
+                tx_opt.take();
+                reply_rx = None;
+                cx.waker().wake_by_ref();
+            }
+            res
+        })
+        .await;
+
+        let pages = authoritative_reload_build_pages() - pages_before;
+        assert!(pages >= 2, "peers={num_peers}: expected paged reload");
+        assert!(
+            max_lookups_turn <= PAGE,
+            "peers={num_peers}: max peer lookups per page {max_lookups_turn} exceeded {PAGE}"
+        );
+        assert_eq!(
+            total_lookups,
+            usize::try_from(ROWS).unwrap(),
+            "peers={num_peers}: expected exactly 1 peer lookup per prefix across the reload"
+        );
+        per_peer_counts.push((num_peers, max_lookups_turn, total_lookups));
+    }
+    assert_eq!(
+        per_peer_counts[0].2, per_peer_counts[1].2,
+        "peer lookups must stay flat from 8 to 32 peers: {per_peer_counts:?}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 64-path reload termination under both hot-prefix and high-rate distinct churn"
+)]
+async fn pcb_reload_under_constant_change_at_64_paths_terminates() {
+    // Neither a few prefixes that change all the time nor many that change
+    // once keep the paged reload from its commit.
+    const ROWS: u32 = 1_536;
+    const PATHS: u32 = 64;
+    let initial = compile_chain(
+        "policy p { term ok { add community 65500:1; accept } }",
+        &["p"],
+    );
+    let deny_all = compile_chain(
+        "policy p { term d { if route.local-pref >= 10 { reject } } term ok { accept } }",
+        &["p"],
+    );
+
+    for (name, high_rate_distinct) in [("hot_churn", false), ("high_rate_distinct", true)] {
+        let (manager, tx, mut feed, anchor) = multi_path_pcb_client(ROWS, PATHS, 1_000, &initial);
+        let churn_peer = Ipv4Addr::new(192, 0, 2, 1);
+        let mut actor = Box::pin(manager.run_actor());
+        let mut tx_opt = Some(tx);
+        let mut reply_rx = None;
+        let mut polls = 0usize;
+        let mut round = 0u32;
+
+        let manager = poll_fn(|cx| {
+            if reply_rx.is_none()
+                && let Some(tx) = tx_opt.as_ref()
+            {
+                let (reply, rx) = oneshot::channel();
+                tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements: vec![PeerExportPolicyReplacement {
+                        original_registration: None,
+                        peer: anchor,
+                        export_policy: Some(deny_all.share()),
+                    }],
+                    reply,
+                })
+                .unwrap();
+                reply_rx = Some(rx);
+            } else if let Some(tx) = &tx_opt
+                && round < 80
+            {
+                round += 1;
+                let batch: Vec<_> = if high_rate_distinct {
+                    let start = (round * 600) % ROWS;
+                    (0..600)
+                        .map(|off| {
+                            make_rs_route(
+                                (start + off) % ROWS,
+                                churn_peer,
+                                65101,
+                                200 + (round % 2),
+                                (65101 << 16) + 100,
+                            )
+                        })
+                        .collect()
+                } else {
+                    // Constant churn on 8 hot prefixes every turn.
+                    (0..8)
+                        .map(|i| {
+                            make_rs_route(
+                                i,
+                                churn_peer,
+                                65101,
+                                200 + (round % 2),
+                                (65101 << 16) + 100,
+                            )
+                        })
+                        .collect()
+                };
+                let _ = tx.try_send(test_routes_received(peer_v4(churn_peer), batch));
+            }
+            polls += 1;
+            assert!(polls < 5_000, "{name}: reload did not terminate");
+            let res = actor.as_mut().poll(cx);
+            while feed.try_recv().map(delivered).is_ok() {}
+            if let Some(rx) = &mut reply_rx
+                && let Ok(out) = rx.try_recv()
+            {
+                assert_eq!(out.unwrap(), Vec::<PeerId>::new());
+                tx_opt.take();
+                reply_rx = None;
+                cx.waker().wake_by_ref();
+            }
+            res
+        })
+        .await;
+
+        assert_eq!(
+            fallback_snapshot(&manager.metrics),
+            BTreeMap::new(),
+            "{name}"
+        );
+        let gid = manager.grouped_member_of(anchor).expect("grouped anchor");
+        let group = manager.group_ribs.get(&gid).expect("group");
+        assert!(
+            group.table.is_empty(),
+            "{name}: deny-all policy must leave group table empty"
+        );
+        let all_keys: HashSet<_> = (0..ROWS).map(|i| Prefix::V4(v4_prefix(i))).collect();
+        let filtered: BTreeSet<_> = group
+            .policy_filtered_for_member(anchor, &all_keys)
+            .into_iter()
+            .map(|k| k.prefix)
+            .collect();
+        assert_eq!(
+            filtered.len(),
+            usize::try_from(ROWS).unwrap(),
+            "{name}: all prefixes must be recorded as policy-filtered"
+        );
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies single-peer 64-path Add-Path receive reload bounds and one-step table parity"
+)]
+async fn pcb_reload_bounds_add_path_receive_candidates_from_single_peer() {
+    // One peer announcing 64 Add-Path paths per prefix must still trigger the
+    // candidate cap via `unicast_multi_path_seen()` and match one-step.
+    const BUDGET: usize = crate::loc_rib::PAGE_CANDIDATE_BUDGET;
+    const ROWS: u32 = 512;
+    const PATHS: u32 = 64;
+    let initial = compile_chain(
+        "policy p { term ok { add community 65500:1; accept } }",
+        &["p"],
+    );
+    let deny_all = compile_chain(
+        "policy p { term d { if route.local-pref >= 10 { reject } } term ok { accept } }",
+        &["p"],
+    );
+
+    let run = |threshold: usize| {
+        let initial = initial.share();
+        let deny_all = deny_all.share();
+        async move {
+            let (tx, rx) = mpsc::channel(64);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            super::super::distribution_window::untimed_window(&mut manager);
+            manager.first_group_build_min_routes = threshold;
+            manager.initial_member_replays.min_routes = Some(usize::MAX);
+            manager.outbound_row_credit_override = None;
+
+            let sip = Ipv4Addr::new(192, 0, 2, 1);
+            register_test_peer(&mut manager, peer_v4(sip), 0);
+            for path_id in 1..=PATHS {
+                let batch: Vec<_> = (0..ROWS)
+                    .map(|i| {
+                        let mut r = make_rs_route(i, sip, 65101, 200 - path_id, (65101 << 16) + 1);
+                        r.path_id = path_id;
+                        r
+                    })
+                    .collect();
+                manager.handle_update(test_routes_received(peer_v4(sip), batch));
+                drain_route_chunks(&mut manager);
+            }
+
+            let anchor = receiver(1);
+            let (out, mut feed) = mpsc::channel(256);
+            let mut up = test_peer_up(anchor, 1, out);
+            let RibUpdate::PeerUp {
+                peer_asn,
+                export_policy,
+                per_client_best,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *peer_asn = 65201;
+            *export_policy = Some(initial);
+            *per_client_best = true;
+            manager.handle_update(up);
+            while manager.first_group_build.is_some() || manager.registration_runnable() {
+                if manager.first_group_build.is_some() {
+                    manager.advance_first_group_build();
+                } else {
+                    manager.advance_pending_initial_registration();
+                }
+            }
+            while feed.try_recv().map(delivered).is_ok() {}
+
+            let pages_before = authoritative_reload_build_pages();
+            let mut actor = Box::pin(manager.run_actor());
+            let mut tx_opt = Some(tx);
+            let mut reply_rx = None;
+            let mut max_evals = 0usize;
+
+            let manager = poll_fn(|cx| {
+                if reply_rx.is_none()
+                    && let Some(tx) = tx_opt.as_ref()
+                {
+                    let (reply, rx) = oneshot::channel();
+                    tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                        replacements: vec![PeerExportPolicyReplacement {
+                            original_registration: None,
+                            peer: anchor,
+                            export_policy: Some(deny_all.share()),
+                        }],
+                        reply,
+                    })
+                    .unwrap();
+                    reply_rx = Some(rx);
+                }
+                let b = group_work().get("group_policy_evals").copied().unwrap_or(0);
+                let res = actor.as_mut().poll(cx);
+                let a = group_work().get("group_policy_evals").copied().unwrap_or(0);
+                while feed.try_recv().map(delivered).is_ok() {}
+                max_evals = max_evals.max(a - b);
+                if let Some(rx) = &mut reply_rx
+                    && let Ok(out) = rx.try_recv()
+                {
+                    assert_eq!(out.unwrap(), Vec::<PeerId>::new());
+                    tx_opt.take();
+                    reply_rx = None;
+                    cx.waker().wake_by_ref();
+                }
+                res
+            })
+            .await;
+
+            let pages = authoritative_reload_build_pages() - pages_before;
+            (
+                max_evals,
+                pages,
+                snapshot_group_table(&manager, anchor, ROWS),
+            )
+        }
+    };
+
+    let (max_evals, pages, paged_snap) = run(256).await;
+    assert!(
+        max_evals <= BUDGET + usize::try_from(PATHS).unwrap(),
+        "Add-Path receive evals {max_evals} exceeded cap"
+    );
+    assert!(
+        pages >= 2,
+        "expected at least 2 pages for 512x64=32,768 paths, got {pages}"
+    );
+    let (_, one_pages, one_snap) = run(usize::MAX).await;
+    assert_eq!(one_pages, 0);
+    assert_eq!(paged_snap, one_snap);
+}
+
+#[test]
+fn pcb_reload_flag_path_charges_one_per_single_path_prefix_and_fills_full_page() {
+    // Point 2: when `unicast_multi_path_seen` is set (flag path), a prefix with
+    // one candidate still costs 1 (not 0), and 1,024 single-path prefixes still
+    // fill one whole page at the real 16,384 budget.
+    const SINGLE_ROWS: u32 = 1_024;
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+
+    let sip = Ipv4Addr::new(192, 0, 2, 1);
+    register_test_peer(&mut manager, peer_v4(sip), 0);
+    let mut batch: Vec<_> = (0..SINGLE_ROWS)
+        .map(|i| make_rs_route(i, sip, 65101, 100, (65101 << 16) + 1))
+        .collect();
+    // Flip `unicast_multi_path_seen` on an extra prefix (2 Add-Path paths).
+    let extra = SINGLE_ROWS + 10;
+    for path_id in [1u32, 2] {
+        let mut r = make_rs_route(extra, sip, 65101, 100 - path_id, (65101 << 16) + 1);
+        r.path_id = path_id;
+        batch.push(r);
+    }
+    manager.handle_update(test_routes_received(peer_v4(sip), batch));
+    drain_route_chunks(&mut manager);
+    assert!(
+        manager.has_unicast_multi_path(),
+        "flag path must be active after storing two Add-Path paths"
+    );
+
+    // Every single-path prefix must cost 1 (not 0) on the flag path.
+    for i in 0..SINGLE_ROWS {
+        let p = Prefix::V4(v4_prefix(i));
+        assert_eq!(
+            RibManager::unicast_candidate_count_in(
+                &manager.ribs,
+                &manager.unicast_prefix_peers,
+                &p,
+                true,
+            ),
+            1
+        );
+    }
+
+    // With a 256-candidate cap, 1,024 single-path prefixes must stop at <= 256
+    // per page (proving each single-path prefix costs 1, not 0).
+    {
+        let _guard = CandidateBudgetGuard(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(256));
+        manager.loc_rib.start_registration_scan();
+        let ribs = &manager.ribs;
+        let prefix_peers = &manager.unicast_prefix_peers;
+        let mut pages = 0usize;
+        let mut seen = 0usize;
+        while manager.loc_rib.registration_scan_status()
+            == crate::loc_rib::RegistrationScanStatus::Scanning
+        {
+            let page = manager.loc_rib.take_registration_page_bounded(|p| {
+                RibManager::unicast_candidate_count_in(ribs, prefix_peers, p, true)
+            });
+            assert!(
+                page.keys.len() <= 256,
+                "single-path prefix under 256 cap yielded {} keys",
+                page.keys.len()
+            );
+            seen += page.keys.len();
+            pages += 1;
+        }
+        manager.loc_rib.stop_registration_scan();
+        assert_eq!(seen, usize::try_from(SINGLE_ROWS).unwrap() + 1);
+        assert!(pages >= 4, "expected >= 4 pages under 256 cap, got {pages}");
+    }
+
+    // At the real 16,384 budget, 1,024 single-path prefixes fill one full
+    // 1,024-bucket page without ending early on candidates.
+    manager.loc_rib.start_registration_scan();
+    let ribs = &manager.ribs;
+    let prefix_peers = &manager.unicast_prefix_peers;
+    let first = manager.loc_rib.take_registration_page_bounded(|p| {
+        RibManager::unicast_candidate_count_in(ribs, prefix_peers, p, true)
+    });
+    manager.loc_rib.stop_registration_scan();
+    assert_eq!(
+        first.bucket_visits, PAGE,
+        "1,024 single-path prefixes must fill one full bucket-page"
+    );
+}
+
+/// Reload pages and fallbacks while `burst` prefixes change at once, or
+/// `every` more after each poll until the reload ends.
+async fn reload_pages_under_input(
+    paths: u32,
+    burst: u32,
+    every: u32,
+    candidate_limit: usize,
+) -> (usize, Vec<(String, String, u64)>) {
+    const ROWS: u32 = 8_192;
+    const NEW: u32 = (65500 << 16) + 2;
+    let _guard =
+        CandidateBudgetGuard(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(candidate_limit));
+    let policy = |community| {
+        let source =
+            format!("policy p {{ term ok {{ add community 65500:{community}; accept }} }}");
+        compile_chain(&source, &["p"])
+    };
+    let (manager, tx, mut feed, anchor) = multi_path_pcb_client(ROWS, paths, 1_000, &policy(1));
+    let fallbacks = fallback_snapshot(&manager.metrics);
+    let pages = authoritative_reload_build_pages();
+    let (reply, mut answer) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: vec![PeerExportPolicyReplacement {
+            original_registration: None,
+            peer: anchor,
+            export_policy: Some(policy(2).share()),
+        }],
+        reply,
+    })
+    .unwrap();
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let mut actor = Box::pin(manager.run_actor());
+    let (mut tx, mut polls, mut changed) = (Some(tx), 0, 0);
+    let manager = poll_fn(|cx| {
+        cx.waker().wake_by_ref();
+        let count = if polls == 1 { burst.max(every) } else { every };
+        if let Some(tx) = &tx
+            && polls > 0
+            && count > 0
+        {
+            let routes = (changed..changed + count).map(|i| {
+                let preference = 201 + i / ROWS % 2;
+                make_rs_route(i % ROWS, source, 65101, preference, (65101 << 16) + 100)
+            });
+            let update = test_routes_received(peer_v4(source), routes.collect());
+            changed += if tx.try_send(update).is_ok() {
+                count
+            } else {
+                0
+            };
+        }
+        polls += 1;
+        assert!(polls < 20_000, "the reload never ends");
+        let polled = actor.as_mut().poll(cx);
+        while feed.try_recv().map(delivered).is_ok() {}
+        if tx.is_some()
+            && let Ok(refused) = answer.try_recv()
+        {
+            assert_eq!(refused.unwrap(), Vec::<PeerId>::new());
+            tx.take();
+        }
+        polled
+    })
+    .await;
+    let (routes, ..) = snapshot_group_table(&manager, anchor, ROWS);
+    assert_eq!(routes.len(), usize::try_from(ROWS).unwrap());
+    for (prefix, (peer, _, attributes)) in &routes {
+        let best = manager.loc_rib.get(prefix).unwrap();
+        let attributes = attributes.as_ref().unwrap();
+        let has = |wanted: &dyn Fn(&PathAttribute) -> bool| attributes.iter().any(wanted);
+        assert_eq!(best.peer, *peer, "{prefix}");
+        assert!(
+            has(&|a| matches!(a, PathAttribute::Communities(list) if list.contains(&NEW))),
+            "{prefix}: old policy"
+        );
+        assert!(
+            has(&|a| matches!(a, PathAttribute::LocalPref(lp) if *lp == best.local_pref())),
+            "{prefix}: old path"
+        );
+    }
+    (
+        authoritative_reload_build_pages() - pages,
+        fallback_delta(&fallbacks, &fallback_snapshot(&manager.metrics)),
+    )
+}
+
+/// The candidate limit adds pages of discovery, never a restart or a fallback.
+/// Repair pages keep up with input as if there were no limit.
+#[tokio::test]
+async fn pcb_reload_ends_in_pages_under_input_with_many_paths() {
+    // Paths and candidate limit are a sixteenth of 16, 32 and 64 paths and
+    // 16,384 candidates. The pages hold the same prefixes.
+    const SCALE: u32 = 16;
+    const LIMIT: usize = crate::loc_rib::PAGE_CANDIDATE_BUDGET / SCALE as usize;
+    // Changes at once, changes per poll, and the pages without the limit, then
+    // with it at 16, 32 and 64 paths.
+    let table = [
+        (2_048, 0, 18, [18, 19, 34]),
+        (4_096, 0, 20, [20, 21, 36]),
+        (6_144, 0, 22, [22, 23, 38]),
+        (8_192, 0, 11, [11, 11, 11]),
+        (0, 128, 65, [65, 69, 129]),
+        (0, 256, 68, [68, 72, 115]),
+        (0, 512, 68, [68, 72, 107]),
+        (0, 1_024, 70, [70, 74, 104]),
+    ];
+    for (burst, every, before, after) in table {
+        let limited = [16, 32, 64].into_iter().zip(after);
+        let cells = limited.map(|(paths, pages)| (paths, LIMIT, pages));
+        for (paths, limit, pages) in std::iter::once((64, usize::MAX, before)).chain(cells) {
+            let result = reload_pages_under_input(paths / SCALE, burst, every, limit).await;
+            assert_eq!(
+                result,
+                (pages, vec![]),
+                "{paths} paths, burst {burst}, {every} per poll, limit {limit}"
+            );
+        }
+    }
+}

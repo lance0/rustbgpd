@@ -1,8 +1,8 @@
-reviewed: 8de2ce17ac6cc3c1
+reviewed: 873e20e4d3216cf8
 crates/rib/src/manager/outbound_prefix_limits.rs admit_batch_into e774d755a5ae9827
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::enforce_outbound_prefix_limits 92ddb5486f13ca21
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::outbound_family_usage 0c88554fd4b51ae3
-crates/rib/src/manager/outbound_prefix_limits.rs RibManager::settle_limit_inventory f073e0946221bd33
+crates/rib/src/manager/outbound_prefix_limits.rs RibManager::settle_limit_inventory 7b72a1fdacb7c1c7
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::begin_limit_recheck 837a4fdd106240f2
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::settle_limit_recovery 6d7a44285c8bdf50
 crates/rib/src/manager/outbound_prefix_limits.rs RibManager::recover_outbound_limit_headroom a24912660acf5551
