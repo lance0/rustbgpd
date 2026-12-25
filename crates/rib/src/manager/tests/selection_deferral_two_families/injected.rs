@@ -1098,7 +1098,7 @@ fn gate_refusals(metrics: &BgpMetrics) -> f64 {
     let refusals = families
         .iter()
         .filter(|family| family.name() == "bgp_outbound_commit_refusals_total")
-        .flat_map(|family| family.get_metric());
+        .flat_map(|family| family.get_metric().iter());
     let gate = OutboundCommitRefusal::SelectionGate.as_str();
     refusals
         .filter(|metric| metric.get_label().iter().any(|label| label.value() == gate))
@@ -1296,6 +1296,10 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
 /// follow the hold: they send none of its rows, and the release sends each
 /// client the changed ones.
 #[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history keeps the release, the changes, the second hold and their checks in order"
+)]
 async fn shared_pages_follow_a_hold_that_begins_again() {
     let (mut behind, mut owed) = (0, 0);
     let cases = (10..22)
