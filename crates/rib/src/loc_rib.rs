@@ -1574,11 +1574,15 @@ impl LocRib {
         self.routes.len()
     }
 
-    /// Make room for `prefixes` in an empty table. Without it the parts of the
-    /// table, which fill alike, all grow within a few pages.
+    /// Make room for `prefixes` in a table that never had a row. Without it
+    /// the parts of the table, which fill alike, all grow within a few pages.
+    /// An empty table that had rows still has buckets, and an open scan can be
+    /// at one of them. Without buckets every scan is at the start of a part.
     pub(crate) fn reserve_prefixes(&mut self, prefixes: usize, checkpoint: &mut impl FnMut()) {
-        debug_assert_eq!(self.routes.len(), 0, "rows move away from scans");
-        self.routes.reserve_count_with(prefixes, checkpoint);
+        let mut parts = self.routes.shards().iter();
+        if parts.all(|part| part.allocation_size() == 0) {
+            self.routes.reserve_count_with(prefixes, checkpoint);
+        }
     }
 
     /// Best routes per family pair, `[first, second]`: unicast, `FlowSpec`,
@@ -3311,6 +3315,37 @@ mod tests {
                 .repairs,
             []
         );
+    }
+
+    /// A scan that opened before the first row reads all rows after room was
+    /// made. A table that had rows keeps its buckets.
+    #[test]
+    fn room_is_made_only_before_the_first_row() {
+        let rows = u32::try_from(REGISTRATION_REPAIR_LIMIT).unwrap();
+        for read in [false, true] {
+            let mut loc = LocRib::new();
+            loc.start_registration_scan();
+            if read {
+                assert_eq!(loc.take_registration_page().keys, []);
+            }
+            loc.reserve_prefixes(40_000, &mut || {});
+            let buckets = loc.physical_buckets();
+            assert!(buckets > 40_000);
+            for n in 0..rows {
+                let route = registration_route(n);
+                loc.recompute(route.prefix, [&route].into_iter());
+            }
+            let mut seen = HashSet::new();
+            while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
+                seen.extend(loc.take_registration_page().keys);
+            }
+            assert_eq!(seen, loc.prefixes().collect());
+            for prefix in seen {
+                loc.recompute(prefix, std::iter::empty());
+            }
+            loc.reserve_prefixes(400_000, &mut || {});
+            assert!(loc.is_empty() && loc.physical_buckets() == buckets);
+        }
     }
 
     /// The per-family gauges read these counts instead of walking a table:

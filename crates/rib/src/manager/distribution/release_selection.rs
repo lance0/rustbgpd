@@ -71,7 +71,7 @@ impl UnicastPrefixPeers {
                 peers.truncate(live);
                 match peers.as_slice() {
                     [] => {
-                        self.prefixes.remove(&prefix);
+                        self.remove(&prefix);
                         self.release_spill(handle);
                     }
                     [last] => {
@@ -83,7 +83,7 @@ impl UnicastPrefixPeers {
                 }
             }
             Some(PrefixAnnouncers::Inline(_)) if live == 0 => {
-                self.prefixes.remove(&prefix);
+                self.remove(&prefix);
             }
             _ => {}
         }

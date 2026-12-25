@@ -17,6 +17,27 @@ fn prefix(n: u8) -> Prefix {
     Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, n), 32))
 }
 
+/// The counts per family are those of the index. No held prefix is missing.
+/// Returns whether nothing else is counted.
+pub(super) fn check_counts(manager: &RibManager) -> bool {
+    let count = |prefixes: &mut dyn Iterator<Item = Prefix>| {
+        prefixes.fold([0, 0], |mut lens: [usize; 2], prefix| {
+            lens[usize::from(matches!(prefix, Prefix::V6(_)))] += 1;
+            lens
+        })
+    };
+    let index = &manager.unicast_prefix_peers;
+    assert_eq!(
+        index.family_lens,
+        count(&mut index.prefixes.keys().copied())
+    );
+    let routes = manager.ribs.values().flat_map(AdjRibIn::iter);
+    let held: std::collections::BTreeSet<_> = routes.map(|route| route.prefix).collect();
+    let held = count(&mut held.into_iter());
+    assert!(held[0] <= index.family_lens[0] && held[1] <= index.family_lens[1]);
+    held == index.family_lens
+}
+
 fn manager() -> RibManager {
     let (_tx, rx) = mpsc::channel(8);
     RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())

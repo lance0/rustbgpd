@@ -168,6 +168,7 @@ impl Rig {
             }
         }
         assert_eq!(records.keys_noted_twice(), 0);
+        crate::manager::tests::unicast_prefix_peers::check_counts(&self.m);
     }
 
     fn settle(&mut self) {
@@ -211,6 +212,8 @@ impl Rig {
                 client.n
             );
         }
+        let exact = crate::manager::tests::unicast_prefix_peers::check_counts(&self.m);
+        assert!(exact, "{what}: a prefix that nobody holds is counted");
         assert_eq!(self.lists(), 0, "{what}: the list outlives its clients");
         assert_eq!(
             self.m.pending_group_admitted.bytes(),
@@ -757,20 +760,110 @@ fn a_release_moves_no_best_path_of_an_empty_table() {
 }
 
 /// Room for a family: neither the other one nor a second neighbor with the
-/// same prefixes counts.
+/// same prefixes counts, nor one that left. The index keeps that one until the
+/// release.
 #[test]
 fn a_release_counts_the_prefixes_of_its_family() {
     let mut rig = Rig::held(300, 1, &[V4, V6]);
-    for (source, rows) in [
-        (SOURCE, v6_rows(200)),
-        (FEED, v6_rows(200)),
-        (FEED, v4_rows(300)),
-    ] {
+    let mut v6 = v6_rows(500);
+    let own = v6.split_off(200);
+    for (source, rows) in [(SOURCE, v6), (FEED, own), (FEED, v4_rows(300))] {
         rig.m.handle_update(update(source, rows));
     }
     rig.settle();
-    let most = [Afi::Ipv4, Afi::Ipv6].map(|afi| rig.m.most_held_prefixes(afi));
-    assert_eq!(most, [300, 200]);
+    let most = |rig: &Rig| [Afi::Ipv4, Afi::Ipv6].map(|afi| rig.m.most_held_prefixes(afi));
+    assert_eq!(most(&rig), [300, 500]);
+    rig.m.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(FEED),
+        session_id: 1,
+    });
+    drain_source_departure(&mut rig.m);
+    assert_eq!(most(&rig), [300, 200]);
+    assert_eq!(rig.m.unicast_prefix_peers.family_lens, [300, 500]);
+    rig.check("the counts", &[V4, V6]);
+    assert_eq!(rig.m.unicast_prefix_peers.family_lens, [300, 200]);
+}
+
+/// The pages of a release have the keys that were withdrawn in the hold too, so
+/// the list has room for them. No client notes a key itself.
+#[test]
+fn keys_withdrawn_in_a_hold_leave_the_list_long_enough() {
+    let mut rig = Rig::held(ROWS, 3, &[V4]);
+    let mut second = v4_rows(ROWS);
+    for row in &mut second {
+        row.path_id = 1;
+    }
+    let gone = second[..1_000].iter();
+    let gone = gone.flat_map(|row| [(row.prefix, 0), (row.prefix, 1)]);
+    let gone = gone.collect();
+    rig.change(second, vec![]);
+    rig.change(vec![], gone);
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    let mut most = 0;
+    while rig.m.unicast_release_runnable() {
+        rig.m.advance_unicast_release();
+        rig.read();
+        for client in &rig.clients {
+            if let Some(record) = rig.m.pending_group_admitted.get(&client.id()) {
+                let [shared, own] = record.shape();
+                most = most.max(shared);
+                assert_eq!(own, 0);
+            }
+        }
+    }
+    assert_eq!(most, ROWS as usize - 1_000);
+    rig.check("withdrawn in the hold", &[V4]);
+}
+
+/// The first table of a slow Add-Path client is half read when all rows of its
+/// family leave. The next release gets no room then: the scan would be behind
+/// the end of a smaller part.
+#[test]
+fn an_emptied_table_with_an_open_scan_gets_no_room() {
+    const V6_ROWS: u16 = 10_000;
+    let mut rig = Rig::held(2 * u32::from(V6_ROWS), 0, &[]);
+    rig.m.handle_update(update(V6_WAITER, v6_rows(V6_ROWS)));
+    drain_route_chunks(&mut rig.m);
+    rig.m.handle_update(end_of_rib(V6_WAITER, V6));
+    rig.settle();
+    let (tx, rx) = mpsc::channel(8);
+    let mut client = Client {
+        n: 0,
+        session: 1,
+        rx,
+        table: Table::new(),
+        repeats: 0,
+        lost_record: false,
+    };
+    let who = client.id();
+    let mut up = registration_with_sender(who, 1, tx);
+    let RibUpdate::PeerUp {
+        sendable_families,
+        add_path_send_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![V6];
+    *add_path_send_families = vec![(V6, 2)];
+    rig.m.handle_update(up);
+    drain_resync_ticks(&mut rig.m);
+    assert!(rig.m.loc_rib.first_table_open(who) && !rig.m.loc_rib.first_table_unread(who));
+    let mut gone = update(V6_WAITER, vec![]);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut gone else {
+        unreachable!()
+    };
+    withdrawn.extend(v6_rows(V6_ROWS).iter().map(|row| (row.prefix, 0)));
+    rig.m.handle_update(gone);
+    drain_route_chunks(&mut rig.m);
+    assert!(rig.m.loc_rib.is_empty() && !rig.m.loc_rib.first_table_unread(who));
+    rig.m.handle_update(end_of_rib(SOURCE, V4));
+    client.read();
+    rig.clients.push(client);
+    rig.check("an open scan", &[V6]);
+    assert!(!rig.m.loc_rib.first_table_open(who));
+    assert_eq!(rig.m.loc_rib.len(), 2 * usize::from(V6_ROWS));
 }
 
 /// Each key is noted once however many clients it goes to.
