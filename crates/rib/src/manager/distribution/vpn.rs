@@ -875,6 +875,7 @@ impl RibManager {
             });
         #[cfg(test)]
         let reserved = changed_keys.capacity();
+        let mut vpn_ribs = None;
         for key in &affected_nlri {
             checkpoint();
             // RFC 9069 Loc-RIB tap: keep the previous best's NLRI so a
@@ -927,11 +928,17 @@ impl RibManager {
                     .inspect(|_| checkpoint());
                 self.loc_rib.challenge_vpn(*key, challengers)
             } else {
+                let vpn_ribs = vpn_ribs.get_or_insert_with(|| {
+                    self.ribs
+                        .values()
+                        .filter(|rib| rib.vpn_len() > 0)
+                        .collect::<Vec<_>>()
+                });
                 // Collected first: selecting straight from the nested
                 // iterator measured slower for a key with one stored path.
-                let candidates: Vec<&VpnRibRoute> = self
-                    .ribs
-                    .values()
+                let candidates: Vec<&VpnRibRoute> = vpn_ribs
+                    .iter()
+                    .copied()
                     .inspect(|_| checkpoint())
                     .flat_map(|rib| rib.iter_vpn_for_nlri(key))
                     .inspect(|_| checkpoint())
