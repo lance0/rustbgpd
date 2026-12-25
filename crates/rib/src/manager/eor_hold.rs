@@ -1331,8 +1331,10 @@ impl RibManager {
     /// ([`RibUpdate::QueryRestartRecovery`]): routes that may not be back, or
     /// a helper that may still hold stale routes until our End-of-RIB. A
     /// helper that loses a session again before it removes those routes.
+    /// `FlowSpec` validation counts through the End-of-RIB it holds back: its
+    /// window stays open to the marker deadline, with or without work.
     pub(super) fn restart_recovery(&self) -> Option<String> {
-        if self.helper_stale_may_hold_any() {
+        if self.restart_work_open() {
             return Some("still waiting for the routes of returning neighbors".to_owned());
         }
         let owed = self.eor.owed.keys().copied();

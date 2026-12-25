@@ -1954,6 +1954,7 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
             .collect::<Vec<_>>(),
         vec![EorHold::RestartInputs]
     );
+    assert!(manager.restart_recovery().is_some(), "the helper waits");
 
     // Withdrawing the rule cancels its pending validation immediately inside
     // `sync_flowspec_validation` and wakes FlowSpec EoR without another step.
@@ -1961,6 +1962,9 @@ async fn flowspec_rfc9117_eor_wakes_when_pending_rule_is_withdrawn() {
     drain_route_chunks(&mut manager);
     assert!(!manager.flowspec_validation_pending_for(Afi::Ipv4));
     assert_eq!(eors(&mut manager, &mut helper), [V4_FS]);
+    // Nothing is left to do, though the restart window is still open.
+    assert!(manager.flowspec_validation_window_open());
+    assert_eq!(manager.restart_recovery(), None);
 }
 
 #[tokio::test(start_paused = true)]

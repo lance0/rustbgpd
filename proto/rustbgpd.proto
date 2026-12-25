@@ -5948,8 +5948,9 @@ service ControlService {
   // next SIGTERM or SIGINT then closes static neighbors that keep our routes
   // only after a plain connection loss (RFC 4724) without a NOTIFICATION.
   // Shutdown does not use the preparation. Fails FAILED_PRECONDITION while an
-  // earlier restart is still recovering or the daemon is shutting down. A
-  // call that fails after it was authorized ends an earlier preparation too.
+  // earlier restart is still recovering or the daemon is shutting down, and
+  // ABORTED when a later call replaced this one. A call that fails after it
+  // was authorized ends an earlier preparation too.
   rpc PrepareRestart(PrepareRestartRequest) returns (PrepareRestartResponse);
   // Answers only that the authenticated gRPC handler is serving, and which
   // process answered; no actor readiness or topology.

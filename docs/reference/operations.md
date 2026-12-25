@@ -6380,9 +6380,11 @@ daemon's log give the time left. The neighbor's own limits can be shorter.
 - If the restart marker can't be written, every neighbor gets the Cease and the
   log has a WARN.
 - The daemon decides again at the stop, for the sessions that are up then.
-- A neighbor that doesn't read the queued updates and close its side within the
-  usual closing time (half a second) is closed anyway, with a WARN. It may keep routes that
-  changed last until the daemon is back.
+- A neighbor that doesn't take the queued updates or close its side within the
+  usual closing time (half a second) is closed anyway, with a WARN. It may keep
+  routes that changed last until the daemon is back. Without the WARN, all
+  updates were handed to the kernel and the neighbor closed its side; the
+  daemon can't see whether the neighbor processed them.
 - A neighbor that restarted shortly before, so that its OPEN still has the
   Restart State bit, isn't held until every source is back. It can lose the
   routes of a source that returns later.

@@ -456,8 +456,8 @@ impl PeerSession {
             }
         };
         // Whether the peer ended its side in time. A finished flush only says
-        // that our kernel took the data; a peer that answers with a FIN, not a
-        // reset, has read it.
+        // that our kernel took the data. The peer's FIN does not prove that it
+        // read all of it either, so the log says what was seen, no more.
         let discard_input = async {
             let Some(mut read_half) = read_half else {
                 return false;
@@ -482,9 +482,9 @@ impl PeerSession {
         // Both at once: a peer blocked on its own writes may not read ours.
         let (flushed, peer_closed) = tokio::join!(flush, discard_input);
         if drained && flushed && peer_closed {
-            info!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart");
+            info!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart: all queued updates were handed to the kernel, and the neighbor closed its side");
         } else {
-            warn!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart, but the neighbor did not read every queued update and close its side in time; it may keep changed routes until it has this daemon's routes again");
+            warn!(peer = %self.peer_label, "closed without a NOTIFICATION for the prepared restart, but not all queued updates were handed to the kernel, or the neighbor did not close its side in time; it may keep changed routes until it has this daemon's routes again");
         }
         self.latch_local_no_notification();
         self.record_transport_cause("closed for a prepared restart".to_owned());

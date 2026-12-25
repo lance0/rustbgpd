@@ -8436,6 +8436,10 @@ async fn run<T>(
         );
     }
 
+    // The neighbors count the restart time from the close of their session,
+    // and the first batch closes right after this.
+    let sessions_close_from = std::time::Instant::now();
+
     // 2. Tell PeerManager to shut down and wait for it to finish draining all
     // peers (unless the supervision arm already observed its exit and consumed
     // the handle).
@@ -8457,7 +8461,6 @@ async fn run<T>(
             "stopped waiting for the peer manager; peers may not receive a Cease"
         );
     }
-    let sessions_closed = std::time::Instant::now();
 
     // 2.3 ADR-0140 clean-shutdown release: with the EVPN sessions closed,
     // raise every link the core-isolation hold took down, through the
@@ -8562,7 +8565,9 @@ async fn run<T>(
     }
     if restart_prepared && let Some(restart_time_secs) = restart_time_secs {
         info!(
-            seconds = restart_time_secs.saturating_sub(sessions_closed.elapsed().as_secs()),
+            seconds = Duration::from_secs(restart_time_secs)
+                .saturating_sub(sessions_close_from.elapsed())
+                .as_secs(),
             "prepared restart: start the daemon again now; the neighbors with the longest restart time remove the kept routes in this many seconds"
         );
     }
