@@ -7446,8 +7446,8 @@ GW-IP protected recursion is unchanged.
 
 > **Traffic to these prefixes is lost.** A rustbgpd receiver installs an ESI
 > prefix with the L3VNI and `overlay_index_mac` as the inner MAC. A Linux VTEP
-> does not accept that MAC on its L3VNI. See the
-> [known issues](known-issues.md#open-issues). Use `"interface_less"`, or
+> does not accept that MAC on its L3VNI, unless it is the Router MAC of the
+> VTEP. See the [known issues](known-issues.md#open-issues). Use `"interface_less"`, or
 > `"gateway_ip"` with a receiver newer than v0.90.0.
 
 See [ADR-0058](../adr/0058-evpn-gate-9-irb-l3vni.md) and

@@ -16,7 +16,7 @@ resolved.
   sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
   shown as installed and no drop counter rises. Its packets go out with the
   L3VNI and the MAC of the appliance (`overlay_index_mac`), and a Linux VTEP
-  drops them; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
+  drops them unless that MAC is its own Router MAC; RFC 9136 section 4.3 asks for the VNI of the Ethernet A-D per EVI
   route. Other VTEPs were not tested. Two single-active rustbgpd PEs both send
   that A-D route, so receivers refuse their prefixes and count them as
   `ambiguous_esi_overlay_index` in `evpn_ip_vrf_remote_prefix_drops`. Use
@@ -479,7 +479,8 @@ resolved.
   prefix with a Gateway Address or an ESI that needs an entry of an ordinary
   prefix with another value (`router_mac_conflict` in
   `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix
-  is removed about 8 minutes after the start, with other unused kernel entries.
+  is removed about 8 minutes after the start, with other unused kernel entries,
+  or later if other IP-VRF kernel writes keep failing.
 
 - **Clients that connected early after a planned restart could wait minutes for
   a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
