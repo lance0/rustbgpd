@@ -1,0 +1,152 @@
+//! Work that EVPN and L3VPN distribution repeats for every client and route.
+//!
+//! Each contract runs a fleet of reflection clients and counts one kind of
+//! repeated work, and pins what every client receives.
+
+use crate::manager::slice_timing::group_work;
+
+use super::*;
+
+const CLIENTS: u8 = 8;
+const ROUTES: u8 = 16;
+
+fn source() -> Ipv4Addr {
+    Ipv4Addr::new(192, 0, 2, 1)
+}
+
+fn client(n: u8) -> PeerId {
+    peer_v4(Ipv4Addr::new(10, 90, 0, n + 1))
+}
+
+/// How the receivers and the source of a fleet are configured.
+#[derive(Clone)]
+struct Fleet {
+    families: Vec<(Afi, Safi)>,
+    receivers_are_clients: bool,
+    source_is_client: bool,
+    policy: Option<PolicyChain>,
+}
+
+impl Fleet {
+    fn clients(families: Vec<(Afi, Safi)>) -> Self {
+        Self {
+            families,
+            receivers_are_clients: true,
+            source_is_client: false,
+            policy: None,
+        }
+    }
+
+    fn start(&self) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
+        let (_tx, rx) = mpsc::channel(1);
+        let cluster_id = Some(Ipv4Addr::new(192, 0, 2, 254));
+        let mut manager =
+            RibManager::new(rx, dummy_query_rx(), None, cluster_id, BgpMetrics::new());
+        let mut join = |peer, is_client, export_policy| {
+            let (outbound_tx, mut outbound) = mpsc::channel(8);
+            let mut up = super::lifecycle::test_peer_up(peer, 0, outbound_tx);
+            if let RibUpdate::PeerUp {
+                sendable_families,
+                is_ebgp,
+                route_reflector_client,
+                export_policy: policy,
+                ..
+            } = &mut up
+            {
+                sendable_families.clone_from(&self.families);
+                *is_ebgp = false;
+                *route_reflector_client = is_client;
+                *policy = export_policy;
+            }
+            manager.handle_update(up);
+            while outbound.try_recv().map(delivered).is_ok() {}
+            outbound
+        };
+        drop(join(peer_v4(source()), self.source_is_client, None));
+        let receivers = (0..CLIENTS)
+            .map(|n| join(client(n), self.receivers_are_clients, self.policy.clone()))
+            .collect();
+        (manager, receivers)
+    }
+}
+
+/// The units of `stage` that `work` records on this thread.
+fn units(stage: &str, work: impl FnOnce()) -> usize {
+    let count = || group_work().get(stage).copied().unwrap_or(0);
+    let before = count();
+    work();
+    count() - before
+}
+
+fn receive_evpn(manager: &mut RibManager) {
+    let mut update = super::lifecycle::test_routes_received(peer_v4(source()), vec![]);
+    if let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update {
+        evpn_announced.extend((0..ROUTES).map(|tag| make_evpn_imet(source(), u32::from(tag))));
+    }
+    manager.handle_update(update);
+    while manager.process_next_route_chunk() {}
+}
+
+fn receive_vpn(manager: &mut RibManager) {
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: peer_v4(source()),
+        session_id: 0,
+        announced: (0..ROUTES)
+            .map(|n| make_vpn_rib_route(source(), n, 100, 100))
+            .collect(),
+        withdrawn: vec![],
+    });
+    while manager.process_next_route_chunk() {}
+}
+
+/// How many EVPN and VPN routes each receiver was sent.
+fn announced(receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>]) -> Vec<(usize, usize)> {
+    receivers
+        .iter_mut()
+        .map(|outbound| {
+            let mut sent = (0, 0);
+            while let Ok(update) = outbound.try_recv().map(delivered) {
+                sent.0 += update.evpn_announce.len();
+                sent.1 += update.vpn_announce.len();
+            }
+            sent
+        })
+        .collect()
+}
+
+/// A reflection client gets every iBGP route, so nothing depends on whether
+/// the route's source is a client too. Only another receiver has to ask: once
+/// per EVPN route and receiver, and once per VPN route and update group.
+#[test]
+fn a_client_receives_routes_without_a_lookup_of_their_source() {
+    let routes = usize::from(ROUTES);
+    let families = [evpn_sendable(), vpn_sendable()].concat();
+    let clients = Fleet::clients(families);
+    let ordinary = routes * usize::from(CLIENTS) + routes;
+    for (receivers_are_clients, source_is_client, reflected, expected) in [
+        // The source is an ordinary receiver, in a VPN group of its own.
+        (true, false, true, routes),
+        (true, true, true, 0),
+        (false, true, true, ordinary),
+        (false, false, false, ordinary),
+    ] {
+        let (mut manager, mut receivers) = Fleet {
+            receivers_are_clients,
+            source_is_client,
+            ..clients.clone()
+        }
+        .start();
+        let lookups = units("rr_source_lookup", || {
+            receive_evpn(&mut manager);
+            receive_vpn(&mut manager);
+        });
+        let case = format!("client={receivers_are_clients} source={source_is_client}");
+        assert_eq!(lookups, expected, "{case}");
+        let each = if reflected { (routes, routes) } else { (0, 0) };
+        assert_eq!(
+            announced(&mut receivers),
+            vec![each; usize::from(CLIENTS)],
+            "{case}"
+        );
+    }
+}
