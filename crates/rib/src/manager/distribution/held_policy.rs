@@ -687,11 +687,7 @@ impl RibManager {
             _ => Vec::new(),
         };
         if !displaced.is_empty() {
-            self.record_hold_exempt_withdrawn(
-                crate::manager::HoldWithdrawOwner::Peer(peer),
-                displaced,
-                "family_commit",
-            );
+            self.record_hold_exempt_withdrawn(peer, displaced, "family_commit");
         }
         if let Some(rib) = self.adj_ribs_out.get_mut(&peer) {
             for key in withdrawn {

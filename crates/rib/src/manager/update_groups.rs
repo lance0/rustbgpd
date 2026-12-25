@@ -5846,28 +5846,6 @@ impl RibManager {
     ) -> bool {
         self.forget_peer_frozen_group_locals(peer);
         self.settle_denial_record(peer);
-        // A withdrawal the group queued to this member may not have
-        // reached it; the member's own hold ledger keeps it for a flap after
-        // the move. A session teardown has already deregistered the peer and
-        // carried what it needs, so it skips the copy.
-        if self.outbound_peers.contains_key(&peer)
-            && let Some(group_ledger) = self
-                .hold_exempt_withdrawn
-                .get(&super::HoldWithdrawOwner::Group(gid))
-            // A released group's ledger can still be awaiting its page.
-            && self.helper_stale_may_hold(peer)
-        {
-            let keys: Vec<_> = group_ledger
-                .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .cloned()
-                .collect();
-            self.record_hold_exempt_withdrawn(
-                super::HoldWithdrawOwner::Peer(peer),
-                keys,
-                "group_leave",
-            );
-        }
         if !self.group_ribs.contains_key(&gid) {
             return false;
         }
@@ -5888,12 +5866,6 @@ impl RibManager {
     }
 
     fn remove_group_with_readiness(&mut self, gid: usize) {
-        if let Some(ledger) = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Group(gid))
-        {
-            self.retire_helper_set(ledger);
-        }
         if let Some(mut group) = self.group_ribs.remove(&gid) {
             group.retire_with(&mut || self.replacement_checkpoint_at("retirement", false));
             self.replacement_checkpoint_at("retirement", true);
@@ -5928,10 +5900,7 @@ impl RibManager {
                     && !self.group_ribs[&gid].owns_evpn_routes()
                 {
                     let group = self.group_ribs.remove(&gid).expect("memberless group");
-                    let ledger = self
-                        .hold_exempt_withdrawn
-                        .remove(&super::HoldWithdrawOwner::Group(gid));
-                    tables.add_group(group, ledger.unwrap_or_default());
+                    tables.add_group(group);
                 } else {
                     if last {
                         self.note_paced_fallback(

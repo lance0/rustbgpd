@@ -190,7 +190,7 @@ pub(super) fn group_replay_rs_inert(
 #[derive(Clone, Copy)]
 pub(super) enum ReleaseHelperRetirement {
     Carries(Option<PeerId>),
-    Ledgers(Option<super::HoldWithdrawOwner>),
+    Ledgers(Option<PeerId>),
 }
 
 fn retire_helper_keys(
@@ -1419,10 +1419,7 @@ impl RibManager {
     /// selection hold defers that End-of-RIB. The RIB does not see how the
     /// session ended, so a NOTIFICATION end counts too.
     fn carry_helper_stale_exempt(&mut self, peer: PeerId, session_id: u64) {
-        let queued = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer))
-            .unwrap_or_default();
+        let queued = self.hold_exempt_withdrawn.remove(&peer).unwrap_or_default();
         let helper = self
             .live_sessions
             .get(&peer)
@@ -1463,35 +1460,22 @@ impl RibManager {
         mut keys: std::collections::BTreeSet<ExemptKey>,
     ) {
         let readiness = self.replacement_readiness.clone();
-        let mut checkpoint = || {
+        let checkpoint = || {
             super::replacement_readiness_checkpoint_at(&readiness, "helper_stale_carry", false);
         };
-        let gid = self.grouped_member_of(peer);
-        if let Some(group) = gid.and_then(|gid| {
-            self.hold_exempt_withdrawn
-                .get(&super::HoldWithdrawOwner::Group(gid))
-        }) {
-            insert_bounded(&mut keys, group.iter().cloned(), &mut checkpoint);
-        }
-        // A grouped member's wire also records its own admitted provenance:
-        // an rs-control member may hold a local exempt route below a winner
-        // suppressed toward it, which the shared table does not name.
-        let tables = [
-            gid.and_then(|gid| self.group_ribs.get(&gid))
-                .map(|group| &group.table),
-            self.adj_ribs_out.get(&peer),
-        ];
-        for table in tables.into_iter().flatten() {
-            // Every provenance entry is visited, ordinary ones included.
-            let exempt = table
-                .local_export_sources()
-                .inspect(|_| checkpoint())
-                .filter(|(_, source)| source.deferral_exempt)
-                .map(|(key, _)| *key);
-            insert_bounded(&mut keys, exempt, &mut || {});
-        }
-        let rules = self.adj_ribs_out.get(&peer);
-        for route in rules
+        // Every client with a session has its own record, a grouped one too. It
+        // names the exempt rows that this client was sent. The group's table
+        // also names those that a control community hides from it.
+        let own_record = self.adj_ribs_out.get(&peer);
+        // Every provenance entry is visited, ordinary ones included.
+        let exempt = own_record
+            .into_iter()
+            .flat_map(crate::adj_rib_out::AdjRibOut::local_export_sources)
+            .inspect(|_| checkpoint())
+            .filter(|(_, source)| source.deferral_exempt)
+            .map(|(key, _)| *key);
+        insert_bounded(&mut keys, exempt, &mut || {});
+        for route in own_record
             .into_iter()
             .flat_map(crate::adj_rib_out::AdjRibOut::iter_flowspec)
         {
@@ -1555,30 +1539,27 @@ impl RibManager {
     /// checkpointing under the caller's `stage`.
     pub(super) fn record_hold_exempt_withdrawn(
         &mut self,
-        owner: super::HoldWithdrawOwner,
+        peer: PeerId,
         keys: impl IntoIterator<Item = impl Into<ExemptKey>>,
         stage: &'static str,
     ) {
         if self.replacement_summary_groups.is_none() {
             let readiness = &self.replacement_readiness;
-            let ledger = self.hold_exempt_withdrawn.entry(owner).or_default();
+            let ledger = self.hold_exempt_withdrawn.entry(peer).or_default();
             insert_bounded(ledger, keys, &mut || {
                 super::replacement_readiness_checkpoint_at(readiness, stage, false);
             });
             if ledger.is_empty() {
-                self.hold_exempt_withdrawn.remove(&owner);
+                self.hold_exempt_withdrawn.remove(&peer);
             }
             return;
         }
-        let mut ledger = self
-            .hold_exempt_withdrawn
-            .remove(&owner)
-            .unwrap_or_default();
+        let mut ledger = self.hold_exempt_withdrawn.remove(&peer).unwrap_or_default();
         insert_bounded(&mut ledger, keys, &mut || {
             self.replacement_checkpoint_at(stage, false);
         });
         if !ledger.is_empty() {
-            self.hold_exempt_withdrawn.insert(owner, ledger);
+            self.hold_exempt_withdrawn.insert(peer, ledger);
         }
     }
 
@@ -1606,10 +1587,7 @@ impl RibManager {
     }
 
     fn retire_peer_hold_ledger(&mut self, peer: PeerId) {
-        if let Some(ledger) = self
-            .hold_exempt_withdrawn
-            .remove(&super::HoldWithdrawOwner::Peer(peer))
-        {
+        if let Some(ledger) = self.hold_exempt_withdrawn.remove(&peer) {
             self.retire_helper_set(ledger);
         }
     }
@@ -1808,7 +1786,7 @@ impl RibManager {
         let start = done.len();
         done.extend(rows.into_values().flatten());
         self.record_hold_exempt_withdrawn(
-            super::HoldWithdrawOwner::Peer(peer),
+            peer,
             done[start..]
                 .iter()
                 .cloned()
@@ -2063,11 +2041,7 @@ impl RibManager {
             }
         }
         if !refreshed.is_empty() {
-            self.record_hold_exempt_withdrawn(
-                super::HoldWithdrawOwner::Peer(peer),
-                refreshed,
-                "helper_stale_ledger",
-            );
+            self.record_hold_exempt_withdrawn(peer, refreshed, "helper_stale_ledger");
         }
         let refused = !self.send_helper_stale_page(peer, &snapshot, withdraw, &mut done);
         let carried = self
@@ -2276,28 +2250,24 @@ impl RibManager {
                         .hold_exempt_withdrawn
                         .range((after.map_or(Unbounded, Excluded), Unbounded))
                         .next()
-                        .map(|(&owner, _)| owner);
-                    let Some(owner) = next else {
+                        .map(|(&peer, _)| peer);
+                    let Some(peer) = next else {
                         self.release_helper_retirement = None;
                         break;
                     };
-                    let keep = match owner {
-                        super::HoldWithdrawOwner::Peer(peer) => self.helper_stale_may_hold(peer),
-                        super::HoldWithdrawOwner::Group(_) => self.helper_stale_may_hold_any(),
-                    };
-                    if !keep {
+                    if !self.helper_stale_may_hold(peer) {
                         let ledger = self
                             .hold_exempt_withdrawn
-                            .get_mut(&owner)
+                            .get_mut(&peer)
                             .expect("owner found above");
                         if !retire_helper_keys(ledger, &mut budget) {
                             break;
                         }
-                        self.hold_exempt_withdrawn.remove(&owner);
+                        self.hold_exempt_withdrawn.remove(&peer);
                         self.replacement_checkpoint_at("helper_stale_retire", false);
                     }
                     self.release_helper_retirement =
-                        Some(ReleaseHelperRetirement::Ledgers(Some(owner)));
+                        Some(ReleaseHelperRetirement::Ledgers(Some(peer)));
                 }
                 None => break,
             }
@@ -2710,8 +2680,6 @@ impl RibManager {
         if keeps_label {
             self.metrics.remove_peer_update_group(&peer_label);
         }
-        // After leaving the group, which hands the group's hold ledger to
-        // the peer's.
         self.retire_peer_hold_ledger(peer);
         // The extra-withdraw drop above mutates residue even for a peer
         // whose membership removal doesn't touch a group.

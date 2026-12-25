@@ -7,7 +7,6 @@ use std::sync::Arc;
 use super::{ExactExportKey, LOCAL_PEER, PeerId, Prefix, RibManager};
 use crate::adj_rib_out::{AdjRibOut, SharedLocalSources};
 use crate::fast_hash::FastMap;
-use crate::manager::HoldWithdrawOwner;
 use crate::manager::update_groups::GroupRibOut;
 
 /// What one cohort shares: a table of injected routes with thousands of
@@ -100,13 +99,6 @@ impl RibManager {
         }
     }
 
-    /// The most ledger rows that a move reads for one client.
-    pub(super) fn moved_ledger_rows(&self, source: usize, moved: &MovedSources) -> usize {
-        let ledger = HoldWithdrawOwner::Group(source);
-        let ledger = self.hold_exempt_withdrawn.get(&ledger);
-        moved.withdrawn.len() + ledger.map_or(0, std::collections::BTreeSet::len)
-    }
-
     /// The control communities that can have given `peer` an injected route
     /// instead of its group's. A client without injected routes has none.
     pub(super) fn displacing_controls(&self, peer: PeerId) -> Option<(u32, u32)> {
@@ -139,7 +131,7 @@ impl RibManager {
                     .is_some_and(|local| local.deferral_exempt)
             });
             let had: Vec<_> = had.copied().collect();
-            self.record_hold_exempt_withdrawn(HoldWithdrawOwner::Peer(peer), had, "group_leave");
+            self.record_hold_exempt_withdrawn(peer, had, "group_leave");
         }
         // A control community can hide the old group's route from the client,
         // which then has an injected one. The new group may have neither.
@@ -234,11 +226,7 @@ impl RibManager {
             own.push((key, local));
         }
         if !withdrawn.is_empty() && self.helper_stale_may_hold(peer) {
-            self.record_hold_exempt_withdrawn(
-                HoldWithdrawOwner::Peer(peer),
-                withdrawn,
-                "family_commit",
-            );
+            self.record_hold_exempt_withdrawn(peer, withdrawn, "family_commit");
         }
         let rib = self
             .adj_ribs_out

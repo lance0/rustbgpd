@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::manager::tests::selection_deferral_dirty_rtbh::connect as unicast;
 use crate::manager::tests::work_scaling::{Work, checkpoints_in};
-use crate::manager::{ExemptKey, HELPER_STALE_EXEMPT_LIMIT, HelperStaleExempt, HoldWithdrawOwner};
+use crate::manager::{ExemptKey, HELPER_STALE_EXEMPT_LIMIT, HelperStaleExempt};
 use crate::outbound_credit::CHUNK_ROWS;
 
 const HELPERS: [Ipv4Addr; 2] = [OBSERVER, Ipv4Addr::new(192, 0, 2, 90)];
@@ -95,7 +95,7 @@ fn retirement(count: u8, rows: usize, grace: bool) -> usize {
         manager.helper_stale_exempt.insert(peer, carry(&keys));
     }
     // A disconnected client and an unread withdrawal ledger use the same page.
-    let ledger = HoldWithdrawOwner::Peer(peer_v4(OBSERVER));
+    let ledger = peer_v4(OBSERVER);
     manager.hold_exempt_withdrawn.insert(ledger, keys);
     let before = remaining(&manager);
     if grace {
@@ -332,8 +332,7 @@ async fn actor_processes_an_update_between_retirement_pages() {
     let _source = unicast(&mut m, SOURCE, 64, false, false);
     let (_, mut output, _) = register(&mut m, SESSION, false, false);
     let peer = peer_v4(OBSERVER);
-    m.hold_exempt_withdrawn
-        .insert(HoldWithdrawOwner::Peer(peer), gone(16 * CHUNK_ROWS));
+    m.hold_exempt_withdrawn.insert(peer, gone(16 * CHUNK_ROWS));
     m.expire_selection_deferral();
     assert!(m.release_helper_retirement_pending());
     m.actor_turn_check = Some(|m| {
@@ -445,7 +444,7 @@ fn owner_lookups_spend_the_retirement_page() {
 }
 
 #[test]
-fn group_ledger_outlives_another_members_window() {
+fn a_refused_withdrawal_outlives_another_members_window() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     let later = deadline + Duration::from_secs(10);
     let mut m = grace_manager([(HELPERS[0], later), (HELPERS[1], deadline)]);
@@ -459,14 +458,8 @@ fn group_ledger_outlives_another_members_window() {
     // A full writer refuses this member's withdrawal.
     let full = occupy(&tx);
     delete(&mut m, host(1, 0));
-    let ledger = HoldWithdrawOwner::Group(m.grouped_member_of(peer_v4(OBSERVER)).unwrap());
-    assert!(m.hold_exempt_withdrawn.contains_key(&ledger));
     m.expire_eor_grace(deadline);
     drain_unicast_release(&mut m);
-    assert!(
-        m.hold_exempt_withdrawn.contains_key(&ledger),
-        "the group's record was freed inside the later window"
-    );
     clean_end(&mut m, SESSION);
     drop((full, rx));
     let (_, mut rx, _) = register(&mut m, SESSION + 1, true, false);
@@ -525,42 +518,25 @@ fn a_departing_owner_leaves_its_record_to_the_pages() {
     #[derive(Debug, PartialEq)]
     enum Leaves {
         Flaps,
-        Regroups,
         Deleted,
     }
     let peer = peer_v4(OBSERVER);
     let mut over = Vec::new();
-    for leaves in [Leaves::Flaps, Leaves::Regroups, Leaves::Deleted] {
+    for leaves in [Leaves::Flaps, Leaves::Deleted] {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         let mut m = grace_manager([OBSERVER, WAITER].map(|ip| (ip, deadline)));
-        let grouped = leaves == Leaves::Regroups;
-        let (_, _output, _) = register(&mut m, SESSION, grouped, false);
+        let (_, _output, _) = register(&mut m, SESSION, false, false);
         drain_resync_ticks(&mut m);
-        let owner = m
-            .grouped_member_of(peer)
-            .map_or(HoldWithdrawOwner::Peer(peer), HoldWithdrawOwner::Group);
         // Another helper's record keeps the first pages busy.
         m.helper_stale_exempt
             .insert(peer_v4(WAITER), carry(&gone(3 * CHUNK_ROWS)));
-        m.hold_exempt_withdrawn.insert(owner, gone(3 * CHUNK_ROWS));
+        m.hold_exempt_withdrawn.insert(peer, gone(3 * CHUNK_ROWS));
         m.expire_eor_grace(deadline);
-        assert_eq!(m.hold_exempt_withdrawn[&owner].len(), 3 * CHUNK_ROWS);
+        assert_eq!(m.hold_exempt_withdrawn[&peer].len(), 3 * CHUNK_ROWS);
         let before = remaining(&m);
         m.helper_rows_left = Some(CHUNK_ROWS);
         match leaves {
             Leaves::Flaps => clean_end(&mut m, SESSION),
-            Leaves::Regroups => {
-                let (reply, mut response) = oneshot::channel();
-                m.handle_update(RibUpdate::ReplacePeerExportPolicy {
-                    expected_registration: None,
-                    peer,
-                    export_policy: Some(crate::manager::tests::update_groups::community_chain(
-                        0xFC00_0001,
-                    )),
-                    reply,
-                });
-                response.try_recv().unwrap().unwrap();
-            }
             Leaves::Deleted => {
                 m.handle_update(RibUpdate::PeerDeleted {
                     peer,
@@ -570,7 +546,7 @@ fn a_departing_owner_leaves_its_record_to_the_pages() {
                 drain_source_departure(&mut m);
             }
         }
-        assert!(!m.hold_exempt_withdrawn.contains_key(&owner), "{leaves:?}");
+        assert!(!m.hold_exempt_withdrawn.contains_key(&peer), "{leaves:?}");
         let freed = before - remaining(&m);
         if freed > CHUNK_ROWS {
             over.push(format!("{leaves:?} freed {freed}"));
