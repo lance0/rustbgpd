@@ -1963,7 +1963,8 @@ phase, and no route from an earlier restart is deleted. Its pages select, stage
 and send nothing, and run beside a hold or a release of any family.
 
 In all cases a release finishes the page it has open and waits for the last page
-of the source, also one that is small enough to run in a single turn. If the
+of the source. If the source's routes stay, so does a release that is small
+enough to run in a single turn. If the
 source was the last one that a family waited for, that family's release starts
 after the pages. What arrives between two pages follows *What a live departure
 job holds*: the source's return, another session's end, a joining or leaving

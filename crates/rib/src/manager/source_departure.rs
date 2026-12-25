@@ -547,6 +547,7 @@ impl RibManager {
 
     /// Whether the live job still has routes of its source to mark or remove.
     /// One that only delivers does not.
+    #[cfg(test)]
     pub(super) fn paging_source_input(&self) -> bool {
         self.paging_retention()
             || (self.source_departure.as_ref()).is_some_and(|work| work.input_pending())

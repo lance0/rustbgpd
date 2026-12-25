@@ -487,11 +487,10 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        // The release waits for the pages that mark a source's routes stale or
-        // remove them. A source can have the slots of a large table and few
-        // routes.
+        // The release waits for the pages that mark a source's routes stale. A
+        // source can have the slots of a large table and few routes.
         if self.validation_walk.is_none()
-            && !self.paging_source_input()
+            && !self.paging_retention()
             && self.small_unicast_release()
         {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
