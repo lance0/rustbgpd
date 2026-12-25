@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{PreparedDatasetGeneration, plan_reload_peer_actions};
 use crate::peer_manager::generation::ReloadGenerationOutcome;
+use crate::peer_manager::tests::collision::send_bgp_message;
 use rustbgpd_api::peer_types::{ConfigEvent, OwnedCatalogMutationOutcome};
 
 const CONFIG: &str = r#"
@@ -1520,6 +1521,160 @@ async fn wildcard_accept_installs_the_external_honor_tail_before_learning_the_lo
     mgr.set_honor_blackhole(false, None).await.unwrap();
     assert_eq!(loc_rib_count(&real).await, 0);
     rib.abort();
+}
+
+/// A live client of the accept-any range that turned out to be in our AS.
+async fn internal_wildcard_member(
+    mgr: &mut PeerManager,
+    config: Config,
+    route_refresh: bool,
+) -> tokio::net::TcpStream {
+    let local = config.global.asn;
+    mgr.replace_current_config(config);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(mgr).await;
+    let mut open = restarting_open(local);
+    if route_refresh {
+        open.capabilities.push(Capability::RouteRefresh);
+    }
+    establish_with_open(mgr, &mut client, MEMBER, open).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].remote_asn, local);
+    client
+}
+
+/// ADR-0112: a client of an accept-any range stays external for as long as
+/// its session lives. A reload of something else therefore changes none of
+/// its rules, is not refused when the client has no Route Refresh, and
+/// leaves a reconnect admitted, which gets the same rules.
+#[tokio::test]
+async fn an_unrelated_reload_keeps_the_rules_of_an_internal_wildcard_member() {
+    for route_refresh in [true, false] {
+        let (mut mgr, _, rib) = manager_with_rib();
+        let honoring = |text: &str| {
+            let mut config = load_test_config(text);
+            config.global.honor_graceful_shutdown = true;
+            config.global.honor_blackhole = true;
+            config
+        };
+        let client = internal_wildcard_member(&mut mgr, honoring(CONFIG), route_refresh).await;
+        let member = key(MEMBER);
+        let accepted = mgr.peers[&member].import_policy.clone();
+        assert_eq!(accepted.as_ref().unwrap().policies.len(), 3);
+        let unrelated = "[policy.definitions.unrelated]\ndefault_action = ";
+        let edited = CONFIG.replace(
+            &format!("{unrelated}\"permit\""),
+            &format!("{unrelated}\"deny\""),
+        );
+        reload(&mut mgr, honoring(&edited)).await;
+        assert_eq!(mgr.peers[&member].import_policy, accepted);
+        assert!(mgr.dynamic_takeover_admitted(&member));
+        drop(client);
+        wait_until_member_leaves(&mut mgr).await;
+        let _client = accept(&mut mgr).await;
+        assert_eq!(mgr.peers[&member].import_policy, accepted);
+        rib.abort();
+    }
+}
+
+/// Two routes of an internal client, `10.1.0.0/24` and up, that ask for
+/// graceful-shutdown treatment.
+async fn announce_shutting_down(client: &mut tokio::net::TcpStream, count: u8) {
+    use rustbgpd_wire::{
+        AsPath, Ipv4NlriEntry, Ipv4Prefix, Ipv4UnicastMode, Origin, PathAttribute, UpdateMessage,
+    };
+    let nlri: Vec<_> = (0..count)
+        .map(|index| Ipv4NlriEntry {
+            path_id: 0,
+            prefix: Ipv4Prefix::new(Ipv4Addr::new(10, 1, index, 0), 24),
+        })
+        .collect();
+    let attributes = [
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+        PathAttribute::LocalPref(200),
+        PathAttribute::Communities(vec![rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN]),
+    ];
+    let update = UpdateMessage::build(&nlri, &[], &attributes, true, false, Ipv4UnicastMode::Body);
+    send_bgp_message(client, &Message::Update(update)).await;
+}
+
+/// Wait until the best routes carry these `LOCAL_PREF` values, by prefix.
+async fn until_local_prefs(rib: &mpsc::Sender<RibUpdate>, expected: &[u32]) {
+    let mut last = Vec::new();
+    for _ in 0..1000 {
+        let (reply, routes) = oneshot::channel();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        rib.send(RibUpdate::QueryBestRoutes { deadline, reply })
+            .await
+            .unwrap();
+        let mut routes = routes.await.unwrap();
+        routes.sort_by_key(|route| route.prefix);
+        last = routes.iter().map(rustbgpd_rib::Route::local_pref).collect();
+        if last == expected {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("LOCAL_PREF {last:?}, expected {expected:?}");
+}
+
+/// The class of a client lasts as long as its session. Once its range names
+/// our AS, a Graceful Restart reconnect cannot take the old session over: it
+/// would stay external. The next accept is internal. Routes kept from the
+/// old session keep the attributes its policy gave them until the client
+/// announces them again under the new one, or End-of-RIB removes them.
+#[tokio::test]
+async fn a_reconnect_after_the_range_became_internal_is_a_new_internal_client() {
+    let edited = CONFIG.replacen("remote_asn = 0", "remote_asn = 65001", 1);
+    let member = key(MEMBER);
+    for (honor, routes) in [(true, 2), (true, 0), (false, 2), (false, 0)] {
+        let (mut mgr, real, rib) = manager_with_rib();
+        let load = |text: &str| {
+            let mut config = load_test_config(text);
+            config.global.honor_graceful_shutdown = honor;
+            config.global.honor_blackhole = honor;
+            config
+        };
+        let mut old = internal_wildcard_member(&mut mgr, load(CONFIG), true).await;
+        let peer = mgr.rib_peer_of(&member);
+        let kept = if honor { 0 } else { 200 };
+        announce_shutting_down(&mut old, routes).await;
+        until_local_prefs(&real, &vec![kept; routes.into()]).await;
+
+        assert!(mgr.dynamic_takeover_admitted(&member));
+        // The snapshot step of the sequential reload a range edit takes.
+        mgr.adopt_sighup_catalog(load(&edited), vec![]);
+        mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+        mgr.settle_snapshot_imports().await.unwrap();
+        let managed = &mgr.peers[&member];
+        assert!(managed.rfc8212_external, "until its session ends");
+        assert!(!mgr.dynamic_takeover_admitted(&member), "honor {honor}");
+        let _refused = accept_at(&mut mgr, MEMBER).await;
+        assert!(mgr.peers[&member].pending_inbound.is_none());
+        assert!(mgr.peers[&member].handle().is_established());
+
+        drop(old);
+        wait_until_member_leaves(&mut mgr).await;
+        let stale = usize::from(routes);
+        until_retention(&real, peer, |n, r| (n, r.stale_routes) == (stale, stale)).await;
+        let mut new = accept(&mut mgr).await;
+        let local = mgr.current_config.global.asn;
+        establish_with_open(&mut mgr, &mut new, MEMBER, restarting_open(local)).await;
+        let managed = &mgr.peers[&member];
+        assert!(!managed.rfc8212_external);
+        assert_eq!(managed.import_policy.as_ref().unwrap().policies.len(), 1);
+
+        until_local_prefs(&real, &vec![kept; routes.into()]).await;
+        announce_shutting_down(&mut new, 1).await;
+        let mut expected = vec![kept; routes.into()];
+        expected.resize(expected.len().max(1), 200);
+        expected[0] = 200;
+        until_local_prefs(&real, &expected).await;
+        send_bgp_message(&mut new, &established_takeover::end_of_rib()).await;
+        until_local_prefs(&real, &[200]).await;
+        rib.abort();
+    }
 }
 
 #[tokio::test]

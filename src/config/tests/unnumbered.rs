@@ -940,3 +940,57 @@ fn interface_only_log_level_reaches_the_running_bound_session() {
     levels.replace(&[]).unwrap();
     assert_eq!(debug_events(&static_session), 0, "removed");
 }
+
+/// A group's log level reaches the members of its dynamic range, at accept
+/// and on a reload, although the configuration does not list them. A static
+/// neighbor's own level still wins over its group's.
+#[test]
+fn a_group_log_level_reaches_a_dynamic_member() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let config = |level: &str| {
+        parse(&with(&format!(
+            "[[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65002\n\
+             peer_group = \"ix\"\nlog_level = \"info\"\n\
+             [[neighbors]]\naddress = \"192.0.2.2\"\nremote_asn = 65002\n\
+             peer_group = \"ix\"\n\
+             [peer_groups.ix]\n{level}\n[peer_groups.other]\n\
+             [[dynamic_neighbors]]\nprefix = \"198.51.100.0/24\"\n\
+             peer_group = \"ix\"\nremote_asn = 65002\n"
+        )))
+        .unwrap()
+    };
+    let quiet = config("");
+    let debug = config("log_level = \"debug\"");
+    let count = std::sync::Arc::new(AtomicUsize::new(0));
+    let (layer, levels) = rustbgpd_telemetry::peer_level_layer(
+        EventCount(count.clone()),
+        tracing_subscriber::EnvFilter::new("info"),
+    );
+    let _guard = crate::test_support::capture_logs(tracing_subscriber::registry().with(layer));
+    let member = |group: &str| {
+        let address = "198.51.100.7".parse().unwrap();
+        let transport = debug.dynamic_member_transport(address, 65002, group);
+        rustbgpd_transport::handle::peer_session_span(&transport.unwrap())
+    };
+    let fixed = |index: usize| {
+        let resolved = debug.resolve_neighbor(&debug.neighbors[index]).unwrap();
+        rustbgpd_transport::handle::peer_session_span(&resolved.transport_config)
+    };
+    let running = member("ix");
+    for (config, shown) in [(&quiet, 0), (&debug, 1), (&quiet, 0)] {
+        levels.replace(&config.per_peer_log_levels()).unwrap();
+        for (name, span, expected) in [
+            ("running member", running.clone(), shown),
+            ("accepted later", member("ix"), shown),
+            ("inheriting neighbor", fixed(1), shown),
+            ("neighbor with its own level", fixed(0), 0),
+            ("member of another group", member("other"), 0),
+        ] {
+            let before = count.load(Ordering::SeqCst);
+            span.in_scope(|| tracing::debug!("probe"));
+            assert_eq!(count.load(Ordering::SeqCst) - before, expected, "{name}");
+        }
+    }
+}

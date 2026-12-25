@@ -562,11 +562,7 @@ impl RibManager {
             let Some(adv) = group.adv_entry(peer, &route.prefix, route.path_id) else {
                 continue;
             };
-            if !held[usize::from(matches!(route.prefix, Prefix::V6(_)))]
-                || adv
-                    .local_source
-                    .is_some_and(|source| source.deferral_exempt)
-            {
+            if !adv.held_back(held) {
                 bump_counter_row(rows, adv.policy_label, PolicyAction::Permit);
             }
         }
@@ -623,10 +619,11 @@ impl RibManager {
     /// subsequent evaluations even when the receiver is waiting for a page.
     pub(in crate::manager) fn start_initial_replay_policy(&mut self, peer: PeerId, gid: usize) {
         let group = &self.group_ribs[&gid];
+        let held = self.held_unicast();
         // Paced per-client-best groups have no export policy, so every
         // substituted lane slot carries the group's one permit label.
         debug_assert!(!group.per_client_best || group.export_chain.is_none());
-        let permits = group.unicast_permit_count(peer, None);
+        let permits = self.plain_replay_permits(group, peer, None, held);
         let mut rows = Vec::with_capacity(1 + group.denial_counts.labels.len());
         if permits != 0 {
             rows.push((
@@ -638,13 +635,15 @@ impl RibManager {
         #[cfg(test)]
         {
             let mut walked = Vec::new();
-            self.walk_replay_permits(group, peer, None, [false; 2], &mut walked);
+            self.walk_replay_permits(group, peer, None, held, &mut walked);
             assert_eq!(
                 rows, walked,
                 "replay permit synthesis diverged from the adv(m) walk"
             );
         }
-        group.denial_counts.extend_counter_rows(peer, &mut rows);
+        group
+            .denial_counts
+            .extend_counter_rows(peer, held, &mut rows);
         self.bump_export_counters(peer, &rows);
     }
 
@@ -666,11 +665,20 @@ impl RibManager {
             return;
         }
         let group = &self.group_ribs[&gid];
+        let held = self.held_unicast();
         let mut current = group
             .policy_filtered_for_member_with_checkpoint(peer, prefixes, &mut || {
                 self.replacement_checkpoint(false);
             })
             .into_iter()
+            .filter(|key| {
+                self.initial_unicast_denial_evaluated(
+                    held,
+                    key.prefix,
+                    key.source_peer,
+                    key.path_id,
+                )
+            })
             .collect();
         self.update_policy_filtered_routes_for_prefixes(peer, prefixes, &current);
         if self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer) {
