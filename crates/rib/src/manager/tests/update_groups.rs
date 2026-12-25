@@ -23357,13 +23357,13 @@ fn vpn_diff_policies() -> [PolicyChain; 3] {
     comm_stmt.prefix = None;
     comm_stmt.action = PolicyAction::Permit;
     comm_stmt.match_community = vec![rustbgpd_policy::CommunityMatch::Standard {
-        value: (65001u32 << 16) | 1,
+        value: (65001u32 << 16) | 0x0001,
     }];
     comm_stmt.modifications.set_med = Some(77);
     comm_stmt
         .modifications
         .communities_add
-        .push((65000u32 << 16) | 99);
+        .push((65000u32 << 16) | 0x0063);
     let comm_chain = PolicyChain::new(vec![Policy {
         entries: vec![comm_stmt],
         default_action: PolicyAction::Permit,
@@ -23458,6 +23458,34 @@ fn register_vpn_diff_client(
     rx_out
 }
 
+fn make_random_vpn_route(source: Ipv4Addr, next_u64: &mut impl FnMut() -> u64) -> VpnRibRoute {
+    let octet = u8::try_from(next_u64() % 5).unwrap();
+    let rd_lo = u8::try_from(1 + (next_u64() % 2)).unwrap();
+    let lp = 100 + u32::try_from((next_u64() % 3) * 50).unwrap();
+    let label = 100 + u32::try_from(next_u64() % 4).unwrap();
+    let rt_id = if next_u64().is_multiple_of(2) {
+        100
+    } else {
+        200
+    };
+    let mut route = make_vpn_rib_route_with_rts(source, octet, vec![rt(rt_id)]);
+    route.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, rd_lo]);
+    route.nlri.labels = vec![MplsLabelEntry::try_new(label, 0, true).unwrap()];
+    route.origin_type = crate::route::RouteOrigin::Ebgp;
+    let add_comm = next_u64().is_multiple_of(2);
+    AttrSet::edit(&mut route.attributes, |attrs| {
+        for attr in attrs.iter_mut() {
+            if let PathAttribute::LocalPref(v) = attr {
+                *v = lp;
+            }
+        }
+        if add_comm {
+            attrs.push(PathAttribute::Communities(vec![(65001u32 << 16) | 0x0001]));
+        }
+    });
+    route
+}
+
 fn run_vpn_diff_step(
     next_u64: &mut impl FnMut() -> u64,
     grouped: &mut RibManager,
@@ -23480,30 +23508,7 @@ fn run_vpn_diff_step(
         let batch = usize::try_from(1 + (next_u64() % 4)).unwrap();
         let mut announced = Vec::with_capacity(batch);
         for _ in 0..batch {
-            let octet = u8::try_from(next_u64() % 5).unwrap();
-            let rd_lo = u8::try_from(1 + (next_u64() % 2)).unwrap();
-            let lp = 100 + u32::try_from((next_u64() % 3) * 50).unwrap();
-            let label = 100 + u32::try_from(next_u64() % 4).unwrap();
-            let rt_id = if next_u64().is_multiple_of(2) {
-                100
-            } else {
-                200
-            };
-            let mut route = make_vpn_rib_route_with_rts(sources[s], octet, vec![rt(rt_id)]);
-            route.nlri.route_distinguisher = RouteDistinguisher([0, 0, 0xFD, 0xE8, 0, 0, 0, rd_lo]);
-            route.nlri.labels = vec![MplsLabelEntry::try_new(label, 0, true).unwrap()];
-            route.origin_type = crate::route::RouteOrigin::Ebgp;
-            let add_comm = next_u64().is_multiple_of(2);
-            AttrSet::edit(&mut route.attributes, |attrs| {
-                for attr in attrs.iter_mut() {
-                    if let PathAttribute::LocalPref(v) = attr {
-                        *v = lp;
-                    }
-                }
-                if add_comm {
-                    attrs.push(PathAttribute::Communities(vec![(65001u32 << 16) | 1]));
-                }
-            });
+            let route = make_random_vpn_route(sources[s], next_u64);
             if !source_live[s].contains(&route.key()) {
                 source_live[s].push(route.key());
             }
@@ -23571,6 +23576,63 @@ fn run_vpn_diff_step(
     }
 }
 
+fn init_vpn_diff_clients(
+    grouped: &mut RibManager,
+    private: &mut RibManager,
+    policies: &[PolicyChain; 3],
+) -> Vec<VpnDiffClient> {
+    let specs = [
+        (1u8, false, 0usize),
+        (2, false, 0),
+        (3, false, 1),
+        (4, true, 2),
+        (5, true, 2),
+        (6, false, 0),
+    ];
+    let mut clients: Vec<VpnDiffClient> = specs
+        .iter()
+        .map(|&(octet, rtc, chain_idx)| {
+            let ip = Ipv4Addr::new(10, 254, 0, octet);
+            VpnDiffClient {
+                peer: peer_v4(ip),
+                ip,
+                rtc,
+                chain_idx,
+                rx_grouped: None,
+                rx_private: None,
+                wire_grouped: HashMap::new(),
+                wire_private: HashMap::new(),
+            }
+        })
+        .collect();
+    for c in &mut clients[..5] {
+        c.rx_grouped = Some(register_vpn_diff_client(
+            grouped,
+            c.peer,
+            c.ip,
+            policies[c.chain_idx].share(),
+            c.rtc,
+            false,
+        ));
+        c.rx_private = Some(register_vpn_diff_client(
+            private,
+            c.peer,
+            c.ip,
+            policies[c.chain_idx].share(),
+            c.rtc,
+            true,
+        ));
+        if c.rtc {
+            let r100 = make_rtc_rib_route(c.ip, 100, 100);
+            grouped.handle_rtc_routes_received(c.peer, vec![r100.clone()], vec![]);
+            private.handle_rtc_routes_received(c.peer, vec![r100], vec![]);
+        }
+        drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
+        drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
+    }
+    clients
+}
+
 #[test]
 fn vpn_grouped_stage_matches_private_reference_over_random_histories() {
     let policies = vpn_diff_policies();
@@ -23591,55 +23653,7 @@ fn vpn_grouped_stage_matches_private_reference_over_random_histories() {
             register_test_peer(&mut grouped, peer_v4(src), 0);
             register_test_peer(&mut private, peer_v4(src), 0);
         }
-        let specs = [
-            (1u8, false, 0usize),
-            (2, false, 0),
-            (3, false, 1),
-            (4, true, 2),
-            (5, true, 2),
-            (6, false, 0),
-        ];
-        let mut clients: Vec<VpnDiffClient> = specs
-            .iter()
-            .map(|&(octet, rtc, chain_idx)| {
-                let ip = Ipv4Addr::new(10, 254, 0, octet);
-                VpnDiffClient {
-                    peer: peer_v4(ip),
-                    ip,
-                    rtc,
-                    chain_idx,
-                    rx_grouped: None,
-                    rx_private: None,
-                    wire_grouped: HashMap::new(),
-                    wire_private: HashMap::new(),
-                }
-            })
-            .collect();
-        for c in &mut clients[..5] {
-            c.rx_grouped = Some(register_vpn_diff_client(
-                &mut grouped,
-                c.peer,
-                c.ip,
-                policies[c.chain_idx].share(),
-                c.rtc,
-                false,
-            ));
-            c.rx_private = Some(register_vpn_diff_client(
-                &mut private,
-                c.peer,
-                c.ip,
-                policies[c.chain_idx].share(),
-                c.rtc,
-                true,
-            ));
-            if c.rtc {
-                let r100 = make_rtc_rib_route(c.ip, 100, 100);
-                grouped.handle_rtc_routes_received(c.peer, vec![r100.clone()], vec![]);
-                private.handle_rtc_routes_received(c.peer, vec![r100], vec![]);
-            }
-            drain_vpn_wire(&mut c.rx_grouped, &mut c.wire_grouped);
-            drain_vpn_wire(&mut c.rx_private, &mut c.wire_private);
-        }
+        let mut clients = init_vpn_diff_clients(&mut grouped, &mut private, &policies);
 
         let mut source_live: [Vec<crate::route::VpnRibRouteKey>; 2] = [Vec::new(), Vec::new()];
         for step in 0..36 {
