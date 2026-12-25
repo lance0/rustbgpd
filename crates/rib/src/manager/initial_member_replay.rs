@@ -970,8 +970,12 @@ impl RibManager {
         if replay.forced && self.outbound_session_ids.get(&peer) == Some(&replay.session) {
             self.force_outbound_peers.insert(peer);
         }
-        // A released slot or proof budget may admit a waiting registration.
+        // A released slot or proof budget may admit a waiting registration, or
+        // a client that waits for the resync tick after a release.
         self.initial_member_replays.slot_wait = None;
+        if self.held_policy_queue_active() {
+            self.outbound_latch_released.notify_one();
+        }
         self.initial_member_replays.ready.retain(|p| *p != peer);
         self.initial_member_replays.blocked.retain(|p| *p != peer);
         self.stop_replay_scan(peer, replay.lap.is_some(), replay.universe);
@@ -1495,15 +1499,25 @@ impl RibManager {
         true
     }
 
+    /// Whether the end of a replay has to free a slot before a client that
+    /// connected during a release can go on.
+    pub(super) fn late_join_waits_for_slot(&self, peer: PeerId) -> bool {
+        self.resync_reconcile_refusal(peer, ReconcileEntry::Late, None)
+            == Err(Some(PacedFallbackCause::ReplayCap))
+    }
+
     /// Send a client that connected while a release ran the rows it lacks, in
     /// pages. With every replay slot taken it goes on waiting. `false` leaves
     /// it to the one-turn release replay, with a cause counted if its table is
     /// large.
     pub(super) fn reconcile_late_join(&mut self, peer: PeerId, index: usize) -> bool {
         if let Some(replay) = self.initial_member_replays.members.get(&peer) {
-            // The pages for the client's other family cover this one too,
-            // unless they had to skip some of it.
-            return !replay.held_back;
+            // A replay for the client's other family covers this one too. Any
+            // other live replay must start over: it does not know that the
+            // routes already sent are current, or it had to skip some.
+            return replay.mode == Mode::Reconcile
+                && replay.current == [true; 2]
+                && !replay.held_back;
         }
         let refusal = match self.resync_reconcile_refusal(peer, ReconcileEntry::Late, None) {
             Ok(gid) if self.pending_group_admitted.begin_paged_reconcile(peer) => {

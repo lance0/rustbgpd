@@ -208,9 +208,66 @@ async fn late_clients_follow_the_release_without_a_pause() {
     }
 }
 
+/// A second release ends while a replay of the client is live. The replay that
+/// the first release started knows that the routes already sent are current and
+/// goes on. An ordinary first table starts over, and that is counted.
+#[tokio::test(start_paused = true)]
+async fn only_the_replay_of_a_late_client_goes_on_through_a_release() {
+    for own in [true, false] {
+        let (mut m, _tx, _early) = mid_release(false, true);
+        let peer = peer_v4(client(1));
+        let (message, mut late) = up(1, 1, None, 4_096);
+        let mut message = Some(message);
+        if own {
+            m.handle_update(message.take().unwrap());
+        }
+        while m.unicast_release_runnable() {
+            m.advance_unicast_release();
+        }
+        if let Some(message) = message {
+            m.handle_update(message);
+        }
+        let _ = m.resync_dirty_peers_bounded();
+        while late.sent == 0 {
+            m.service_initial_member_replay();
+            late.read(tokio::time::Instant::now());
+        }
+        assert!(m.is_initial_member_replay(peer), "own {own}");
+
+        m.set_owed_release_open(V4, true);
+        assert!(m.track_late_release_join(peer), "own {own}");
+        m.set_owed_release_open(V4, false);
+        let _ = m.resync_dirty_peers_bounded();
+        assert!(m.next_late_release_join().is_none(), "own {own}");
+        for _ in 0..100 {
+            late.read(tokio::time::Instant::now());
+            let _ = m.resync_dirty_peers_bounded();
+            m.service_initial_member_replay();
+        }
+        late.complete(ROWS, &format!("own {own}"));
+        assert_eq!(late.sent == ROWS as usize, own, "sent {}", late.sent);
+        let counted = [("initial_replay", "selection_release", 1.0)];
+        assert_paced_fallbacks(&m.metrics, if own { &[] } else { &counted });
+    }
+}
+
+fn resync_ticks(metrics: &BgpMetrics) -> f64 {
+    ["still_dirty", "owing", "cleared"]
+        .map(|outcome| {
+            counter_metric_value(
+                metrics,
+                "bgp_rib_dirty_resync_total",
+                &[("outcome", outcome)],
+            )
+        })
+        .iter()
+        .sum()
+}
+
 /// Clients whose writers have room for one more message take every replay slot
 /// and keep it. The others wait for a slot: they do not get their table in one
-/// turn, and no fallback is counted.
+/// turn, no fallback is counted, and the tick runs once per second. Free slots
+/// wake it.
 #[tokio::test(start_paused = true)]
 async fn late_clients_wait_for_a_replay_slot() {
     let (mut m, tx, early) = mid_release(false, true);
@@ -239,9 +296,26 @@ async fn late_clients_wait_for_a_replay_slot() {
     read_until(&mut clients[..1], since, Duration::from_secs(2)).await;
     let limit = crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
     assert_eq!(paged_late_joins() - before, limit);
+    let ticks = resync_ticks(&metrics);
+    read_until(&mut clients[..1], since, Duration::from_secs(7)).await;
+    let ticks = resync_ticks(&metrics) - ticks;
+    assert!(
+        (1.0..=6.0).contains(&ticks),
+        "{ticks} ticks in five seconds"
+    );
+    // One client leaves. The next one takes its slot at once.
+    tx.try_send(RibUpdate::PeerDown {
+        peer: peer_v4(client(1)),
+        session_id: 1,
+    })
+    .unwrap();
+    read_until(&mut clients[..1], since, Duration::from_millis(7_015)).await;
+    assert_eq!(paged_late_joins() - before, limit + 1);
+    clients.remove(1);
+    // The next tick sees the room in the writers, at most one second later.
     drop(room);
     drop(writers);
-    read_until(&mut clients, since, Duration::from_secs(3)).await;
+    read_until(&mut clients, since, Duration::from_millis(8_100)).await;
     assert_eq!(paged_late_joins() - before, 66);
     for (n, client) in clients.iter().enumerate() {
         client.complete(ROWS, &format!("client {n}"));
@@ -391,18 +465,7 @@ async fn event_in_between(event: Event, paged: bool) {
     let end = since.elapsed() + wait;
     read_until(&mut clients, since, end).await;
     if let Some(mut blocked) = blocked {
-        let ticks = || {
-            ["still_dirty", "owing", "cleared"]
-                .map(|outcome| {
-                    counter_metric_value(
-                        &metrics,
-                        "bgp_rib_dirty_resync_total",
-                        &[("outcome", outcome)],
-                    )
-                })
-                .iter()
-                .sum::<f64>()
-        };
+        let ticks = || resync_ticks(&metrics);
         let before = ticks();
         read_until(&mut clients, since, end + Duration::from_secs(5)).await;
         let spent = ticks() - before;

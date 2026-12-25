@@ -236,8 +236,8 @@ impl RibManager {
         self.late_release_join_runnable()
     }
 
-    /// Whether a waiting client's writer can take its rows now. One that
-    /// waits for its writer must not keep the resync tick at its short
+    /// Whether a waiting client can take its rows now. One that waits for its
+    /// writer or for a replay slot must not keep the resync tick at its short
     /// interval, where every other failed resync would be tried again too.
     fn late_release_join_runnable(&self) -> bool {
         [Afi::Ipv4, Afi::Ipv6]
@@ -252,7 +252,9 @@ impl RibManager {
                             _ => None,
                         })
                         .any(|peer| {
-                            !self.outbound_channel_full(peer) && !self.outbound_operation_live(peer)
+                            !self.outbound_channel_full(peer)
+                                && !self.outbound_operation_live(peer)
+                                && !self.late_join_waits_for_slot(peer)
                         })
             })
     }
