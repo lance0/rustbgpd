@@ -2675,6 +2675,37 @@ async fn a_session_that_comes_up_after_the_outbound_close_is_sent_nothing() {
     assert_eq!(sent, [(0, 0); 4], "(announced, withdrawn)");
 }
 
+/// A `PeerUp` parked before `CloseOutbound` may queue its first table; a collision
+/// `PeerUp` after it sends nothing. `PeerDown` ends both without a panic.
+#[tokio::test(start_paused = true)]
+async fn peer_up_around_the_outbound_close_stays_harmless() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for parked_before in [false, true] {
+        let (_tx, mut manager, _receivers, _no_exports) = fixture(Shape::Grouped, 2, 16);
+        let address = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(address);
+        let (out, mut fresh) = mpsc::channel(64);
+        let up = test_peer_up(peer, 2, out);
+        let mut prelude = vec![RibUpdate::CloseOutbound];
+        if parked_before {
+            manager.parked.put(up);
+        } else {
+            prelude.push(up);
+        }
+        let route = make_route(prefix(900), address);
+        prelude.push(test_session_routes_received(peer, 2, vec![route]));
+        prelude.push(down(SOURCE));
+        for session_id in [1, 2] {
+            prelude.push(RibUpdate::PeerDown { peer, session_id });
+        }
+        let end = run_shutdown(manager, ShutdownSignal::ChannelClose, prelude);
+        assert!(!end.manager.outbound_peers.contains_key(&peer));
+        assert_eq!(end.manager.loc_rib.len(), 0);
+        // A parked registration may queue its first table before the close.
+        assert_eq!(fresh.try_recv().is_ok(), parked_before);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DepartureInputExpected {
     Held,

@@ -1599,9 +1599,13 @@ changed sessions to the RIB, which moves them by one of three paths.
   table, the batch reuses that table and builds only the missing destinations.
   The peer manager splits a policy-reload batch by update-group membership
   before sending the authoritative command, so each command carries one
-  group's members; ungrouped members go last in one batch. A rollback, or a
-  member whose group changed after the peer manager asked, can still give a
-  batch that spans groups. For such a batch, and below 10,000 winners, one turn
+  group's members; ungrouped members go last in one batch. A rollback
+  reuses those answers, without asking again, to restore one old group per
+  command in the same order, so a group that had already moved goes back
+  before the refused one. Members whose group the reload never learned go back
+  together after the others. Such a command, or a member whose group changed
+  after the peer manager asked, can still give a batch that spans groups. For
+  such a batch, and below 10,000 winners, one turn
   builds any missing destination table, compares the tables and commits the
   members (`apply_batched_group_transition` in
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)).

@@ -10,6 +10,7 @@ use std::task::{Context, Waker};
 
 mod conditions;
 mod loss;
+mod prepared_reload;
 mod reload_release;
 
 const TAG: u32 = 0xfde8_0001;
