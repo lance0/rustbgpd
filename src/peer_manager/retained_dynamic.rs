@@ -398,10 +398,9 @@ impl PeerManager {
     /// validates.
     pub(super) fn retained_dynamic_reconnect_slot(&self, peer: &PeerKey) -> Option<RibPeerSlot> {
         let retained = self.retained_dynamic.get(peer)?;
-        retained
-            .slot
-            .get()
-            .map(|handle| RibPeerSlot::resume_after_open(handle, retained.remote_asn))
+        retained.slot.get().map(|handle| {
+            RibPeerSlot::resume_after_open(handle, retained.remote_asn, retained.theirs)
+        })
     }
 
     /// The reconnect's OPEN came from `peer_asn`. From another AS it is

@@ -75,7 +75,7 @@ pub use best_path::{
 pub use event::{EvpnRouteEvent, EvpnRouteEventHistoryPage, RouteEvent, RouteEventType};
 /// Shared with transport's address-keyed outbound maps.
 pub use fast_hash::AddrHasher;
-pub use loc_rib::{LocRib, evpn_stale_rank};
+pub use loc_rib::{LocRib, evpn_stale_rank, evpn_tiebreak_simple};
 pub use manager::RibManager;
 pub use manager::{
     ConditionEntryStatus, ConditionalAdvertiseIf, ConditionalAdvertisement,

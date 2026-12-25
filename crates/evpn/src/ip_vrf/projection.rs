@@ -508,6 +508,16 @@ impl RemoteIpPrefixEntry {
             router_mac,
         })
     }
+
+    /// Whether the kernel writer accepts this shape: next hops in the
+    /// prefix's address family, and no all-active set with a single member.
+    #[must_use]
+    pub fn is_installable(&self) -> bool {
+        let next_hops = self.targets.next_hops();
+        let v4 = matches!(self.prefix, EvpnIpPrefixValue::V4(_));
+        next_hops.iter().all(|next_hop| next_hop.is_ipv4() == v4)
+            && (!self.targets.is_all_active() || next_hops.len() > 1)
+    }
 }
 
 /// Per-IP-VRF imported prefix table. Keyed by `(IpVrfId, prefix)` so
@@ -806,6 +816,12 @@ impl DropReason {
 /// This mirrors the receiving PE's behavior in RFC 9136 §4.4.2 —
 /// the wire route doesn't know which tenant it's "really" for, so
 /// every matching FIB gets the install.
+///
+/// ## Several routes for one prefix
+///
+/// An IP-VRF gets one entry per prefix: the first route in `routes` that
+/// can be installed there. Pass the preferred route first. The attributes
+/// that decide are not part of [`ProjectedIpPrefixRoute`].
 pub fn project_ip_prefix_routes<I>(
     vrfs: &crate::ip_vrf::IpVrfTable,
     routes: I,
@@ -998,12 +1014,17 @@ where
                 l3vni: vrf.id.as_u32(),
                 router_mac,
             };
-            // Last-write-wins on (IpVrfId, prefix) collisions.
-            // Equal-best routes only land here after the RIB has
-            // picked one, so this branch is operationally
-            // unreachable, but the projection stays deterministic
-            // by inserting last.
-            table.entries.insert((vrf.id, route.prefix), entry);
+            // PEs use different RDs, so a prefix often arrives more than
+            // once. The first installable route stays.
+            table
+                .entries
+                .entry((vrf.id, route.prefix))
+                .and_modify(|kept| {
+                    if !kept.is_installable() {
+                        *kept = entry.clone();
+                    }
+                })
+                .or_insert(entry);
         }
         if !matched_any_rt {
             table.drops.push(DropReason::NoMatchingIpVrf {
