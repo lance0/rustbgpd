@@ -189,7 +189,7 @@ fn rtc_membership_change() {
                 withdrawn: vec![],
             });
             drain_route_chunks(m);
-            assert_eq!(m.peer_rt_membership[&target()].entries.len(), 1);
+            assert_eq!(m.peer_rt_membership[&target()].entry_count(), 1);
         })
     });
 }

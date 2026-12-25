@@ -178,6 +178,8 @@ pub(super) struct ReusableExactExportEncoder {
     owner_id: u64,
     wire_profile: u64,
     encoded_len: usize,
+    /// Bytes added per unit of the third octet of an IPv4 VPN prefix.
+    vpn_step: usize,
     max_len: usize,
     wrong_reuse_cardinality: bool,
     probed: Arc<AtomicUsize>,
@@ -189,6 +191,7 @@ impl ReusableExactExportEncoder {
             owner_id,
             wire_profile,
             encoded_len: 64,
+            vpn_step: 0,
             max_len: 4_096,
             wrong_reuse_cardinality: false,
             probed: Arc::new(AtomicUsize::new(0)),
@@ -200,6 +203,7 @@ impl ReusableExactExportEncoder {
             owner_id,
             wire_profile,
             encoded_len: 64,
+            vpn_step: 0,
             max_len: 4_096,
             wrong_reuse_cardinality: true,
             probed: Arc::new(AtomicUsize::new(0)),
@@ -216,6 +220,20 @@ impl ReusableExactExportEncoder {
             owner_id,
             wire_profile,
             encoded_len,
+            vpn_step: 0,
+            max_len,
+            wrong_reuse_cardinality: false,
+            probed: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// VPN routes of different length: `10.0.N.0/24` takes `64 + 8 * N` bytes.
+    pub(super) fn with_vpn_lengths(owner_id: u64, wire_profile: u64, max_len: usize) -> Arc<Self> {
+        Arc::new(Self {
+            owner_id,
+            wire_profile,
+            encoded_len: 64,
+            vpn_step: 8,
             max_len,
             wrong_reuse_cardinality: false,
             probed: Arc::new(AtomicUsize::new(0)),
@@ -231,6 +249,8 @@ struct ReusableExactExportSnapshot {
     owner_id: u64,
     wire_profile: u64,
     encoded_len: usize,
+    /// Bytes added per unit of the third octet of an IPv4 VPN prefix.
+    vpn_step: usize,
     max_len: usize,
     wrong_reuse_cardinality: bool,
     probed: Arc<AtomicUsize>,
@@ -266,10 +286,17 @@ impl ExactExportSnapshot for ReusableExactExportSnapshot {
 
     fn probe_announcement(
         &self,
-        _candidate: ExactExportCandidate<'_>,
+        candidate: ExactExportCandidate<'_>,
     ) -> Result<ExactExportResult, ExactExportError> {
         self.probed.fetch_add(1, Ordering::Relaxed);
-        self.result_for_len(self.encoded_len)
+        let units = match candidate {
+            ExactExportCandidate::Vpn(route) => match route.nlri.prefix {
+                rustbgpd_wire::VpnPrefix::V4 { addr, .. } => usize::from(addr.octets()[2]),
+                rustbgpd_wire::VpnPrefix::V6 { .. } => 0,
+            },
+            _ => 0,
+        };
+        self.result_for_len(self.encoded_len + self.vpn_step * units)
     }
 
     fn reuse_successful_probes(
@@ -304,6 +331,7 @@ impl ExactExportEncoder for ReusableExactExportEncoder {
             owner_id: self.owner_id,
             wire_profile: self.wire_profile,
             encoded_len: self.encoded_len,
+            vpn_step: self.vpn_step,
             max_len: self.max_len,
             wrong_reuse_cardinality: self.wrong_reuse_cardinality,
             probed: Arc::clone(&self.probed),

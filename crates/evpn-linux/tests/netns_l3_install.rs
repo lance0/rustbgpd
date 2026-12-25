@@ -3297,7 +3297,8 @@ async fn router_mac_moves(test: &str, v6: bool) {
     /// (prefix, VTEP, Router MAC) of each route.
     type Routes = &'static [(u8, u8, u8)];
     // The last part of a case is what follows 300 ms later.
-    const CASES: [(&str, Routes, Routes, Option<Routes>); 4] = [
+    const TAKEN: &str = "another program has taken the neighbor of the old VTEP";
+    const CASES: [(&str, Routes, Routes, Option<Routes>); 5] = [
         (
             "the old VTEP gets a new MAC",
             &[(0, 0, 0), (1, 1, 1)],
@@ -3321,6 +3322,12 @@ async fn router_mac_moves(test: &str, v6: bool) {
             &[(0, 0, 0), (1, 1, 1)],
             &[(1, 1, 0)],
             Some(&[(0, 0, 2), (1, 1, 0)]),
+        ),
+        (
+            TAKEN,
+            &[(0, 0, 0), (1, 1, 1)],
+            &[(1, 1, 1)],
+            Some(&[(1, 1, 0)]),
         ),
     ];
 
@@ -3405,6 +3412,11 @@ async fn router_mac_moves(test: &str, v6: bool) {
                 let Some(routes) = routes else { continue };
                 if generation == 3 {
                     tokio::time::sleep(Duration::from_millis(300)).await;
+                    if name == TAKEN {
+                        let (old, mac) = (vtep(0), "02:00:00:00:00:50");
+                        let args = ["neigh", "replace", &old, "lladdr", mac];
+                        run("ip", &[&args[..], &["dev", "l3vxlan-test"]].concat());
+                    }
                 }
                 actor.0.send(intent(generation, routes)).unwrap();
                 wait_for_report_generation(&mut actor.1, generation).await;
@@ -3421,6 +3433,9 @@ async fn router_mac_moves(test: &str, v6: bool) {
             assert!(traffic.wait().unwrap().success());
             actor.2.cancel();
             actor.3.await.unwrap();
+            if name == TAKEN {
+                run("ip", &["neigh", "del", &vtep(0), "dev", "l3vxlan-test"]);
+            }
         }
     }
 }

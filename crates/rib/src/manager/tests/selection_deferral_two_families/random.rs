@@ -10,6 +10,7 @@
 mod late_clients;
 mod live_family;
 mod record_in_use;
+mod restarting_source;
 mod returning_client;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -381,6 +382,9 @@ struct Shape {
     stale: Option<u8>,
     /// Only neighbor 8 is awaited.
     late_hold: bool,
+    /// Rows per page of a restart, or `None` to take each table in one turn
+    /// and select all of it again.
+    restart_page: Option<usize>,
     /// Rows from which a client's first table waits for a quiet turn. With a
     /// large value a client connects in the middle of a release.
     defer: usize,
@@ -413,6 +417,18 @@ fn denying(tag: u32, bits: usize) -> PolicyChain {
 }
 
 impl Shape {
+    fn set_page_sizes(&self, manager: &mut RibManager) {
+        manager.initial_dump_defer_min_routes = self.defer;
+        manager.first_group_build_min_routes = self.build;
+        manager.initial_member_replays.min_routes = Some(self.threshold);
+        TEST_PAGE_ROWS.set(self.page);
+        if let Some(rows) = self.restart_page {
+            manager.retention_page_rows = rows;
+        } else {
+            manager.full_restart_entry = true;
+        }
+    }
+
     fn roster(&self, n: u8) -> &'static [Family] {
         match (self.late_hold, n) {
             (false, _) => roster(n),
@@ -450,6 +466,10 @@ struct World {
     metrics: BgpMetrics,
     shape: Shape,
     clients: Vec<Client>,
+    /// What a neighbor sent before its last restart and not again since.
+    stale: BTreeMap<u8, BTreeSet<(Prefix, u32)>>,
+    /// The families of the neighbors that are restarting.
+    restarting: BTreeMap<u8, Vec<Family>>,
     /// What the clients that are away still have.
     away: BTreeMap<u8, returning_client::Kept>,
     /// How many of the keys are in use.
@@ -471,6 +491,8 @@ struct World {
     clock: u64,
     sessions: u64,
     txn: u64,
+    /// Whether each change of `limits` was accepted.
+    limits_accepted: Vec<bool>,
     limits: BTreeMap<u8, [Option<u32>; 2]>,
     /// Rows of group tables that resyncs read.
     resync_rows: usize,
@@ -753,6 +775,7 @@ impl World {
             deny: false,
             stale: None,
             late_hold: false,
+            restart_page: Some(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE),
             defer: 0,
         };
         adjust(&mut shape, &mut pick);
@@ -773,14 +796,11 @@ impl World {
             let start = tokio::time::Instant::now();
             manager = manager.with_eor_source_wait(waiters, start, start + limit);
         }
-        manager.initial_dump_defer_min_routes = shape.defer;
-        manager.first_group_build_min_routes = shape.build;
-        manager.initial_member_replays.min_routes = Some(shape.threshold);
-        TEST_PAGE_ROWS.set(shape.page);
+        shape.set_page_sizes(&mut manager);
         if let Some(bytes) = record_limit {
             manager.pending_group_admitted.set_test_peer_limit(bytes);
         }
-        manager.actor_turn_check = Some(live_family::records_are_complete);
+        manager.actor_turn_check = Some(restarting_source::check_turn);
         let metrics = manager.metrics.clone();
         Self {
             actor: Box::pin(manager.run_actor()),
@@ -788,6 +808,8 @@ impl World {
             metrics,
             shape,
             clients: Vec::new(),
+            stale: BTreeMap::new(),
+            restarting: BTreeMap::new(),
             away: BTreeMap::new(),
             keys: KEYS,
             senders: BTreeMap::new(),
@@ -803,6 +825,7 @@ impl World {
             sessions: 0,
             txn: 0,
             limits: BTreeMap::new(),
+            limits_accepted: Vec::new(),
             resync_rows: 0,
             started: tokio::time::Instant::now(),
             expired: false,
@@ -1131,6 +1154,7 @@ impl World {
                 .entry(n)
                 .or_default()
                 .insert((prefix, row.path_id), row.clone());
+            self.fresh(n, (prefix, row.path_id));
             announced.push(row);
         }
         self.log(|| format!("{n} announces {}", announced.len()));
@@ -1150,6 +1174,7 @@ impl World {
             let rows = self.input.get_mut(&n).unwrap();
             let key = *rows.keys().nth(at).unwrap();
             rows.remove(&key);
+            self.fresh(n, key);
             self.touch(key.0);
             gone.push(key);
         }
@@ -1206,6 +1231,7 @@ impl World {
         if n > CLIENTS {
             self.log(|| format!("{n} up"));
             self.senders.insert(n, session);
+            self.restarting.remove(&n);
             self.session_up(n, &BOTH, false);
             self.settle_holds();
             for message in receive_only_waiter(id(n), session, &BOTH) {
@@ -1218,6 +1244,8 @@ impl World {
             1 => &BOTH[1..],
             _ => &BOTH[..],
         };
+        let back = self.restarting.remove(&n);
+        let families = back.as_deref().unwrap_or(families);
         let policy = (self.next(3) == 0).then(|| community_chain(0x0002_0000));
         let (out, rx) = mpsc::channel([1, 2, 64][self.next(3)]);
         let mut client = Client::new(n, session, rx, families);
@@ -1247,12 +1275,7 @@ impl World {
         }
     }
 
-    async fn leave(&mut self, n: u8, delete: bool) {
-        let Some(session_id) = self.session(n) else {
-            return;
-        };
-        self.clock += 1;
-        self.log(|| format!("{n} leaves, deleted {delete}"));
+    fn end_client(&mut self, n: u8, delete: bool) {
         if let Some(at) = self.clients.iter().position(|client| client.n == n) {
             let client = self.clients.remove(at);
             self.seen.received += client.received;
@@ -1264,6 +1287,16 @@ impl World {
             self.kept.insert(n, self.ours.clone());
         }
         self.senders.remove(&n);
+    }
+
+    async fn leave(&mut self, n: u8, delete: bool) {
+        let Some(session_id) = self.session(n) else {
+            return;
+        };
+        self.clock += 1;
+        self.log(|| format!("{n} leaves, deleted {delete}"));
+        self.end_client(n, delete);
+        self.stale.remove(&n);
         for slot in 0..2 {
             self.refreshing.remove(&(n, slot));
         }
@@ -1297,6 +1330,7 @@ impl World {
         };
         self.clock += 1;
         self.log(|| format!("{n} sends End-of-RIB {family:?}"));
+        self.sweep_stale(n, family);
         let hold = &mut self.holds[slot(family)];
         if hold.waiters.get(&n) == Some(&Wait::EndOfRib) {
             hold.waiters.insert(n, Wait::Done);
@@ -1318,6 +1352,9 @@ impl World {
         let Some(&survivor) = self.senders.get(&n) else {
             return;
         };
+        if self.stale.contains_key(&n) {
+            return;
+        }
         let winner = self.take_over(n, 0).await;
         for _ in 0..self.next(4) {
             self.poll().await;
@@ -1600,7 +1637,9 @@ impl World {
             reply,
         })
         .await;
-        let activate = self.answer(response).await.is_ok();
+        let prepared = self.answer(response).await;
+        self.log(|| format!("   refused: {:?}", prepared.as_ref().err()));
+        let activate = prepared.is_ok();
         for client in &mut self.clients {
             client.changed |= limits.contains_key(&client.n) || self.limits.contains_key(&client.n);
         }
@@ -1611,7 +1650,9 @@ impl World {
             reply,
         })
         .await;
-        if self.answer(response).await.is_ok() && activate {
+        let accepted = self.answer(response).await.is_ok() && activate;
+        self.limits_accepted.push(accepted);
+        if accepted {
             self.seen.limits += 1;
             self.limits = limits;
         }

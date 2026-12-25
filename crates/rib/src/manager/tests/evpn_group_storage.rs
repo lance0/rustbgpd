@@ -171,10 +171,10 @@ fn private_events(
 }
 
 fn membership(value: u16) -> RtcMembership {
-    RtcMembership {
-        has_default: false,
-        entries: vec![make_rtc_rib_route(Ipv4Addr::new(192, 0, 2, 40), value, 100).nlri],
-    }
+    RtcMembership::from_entries(
+        false,
+        vec![make_rtc_rib_route(Ipv4Addr::new(192, 0, 2, 40), value, 100).nlri],
+    )
 }
 
 pub(super) fn received(value: u16) -> EvpnRibRoute {
@@ -474,10 +474,7 @@ fn negotiated_rtc_excludes_shared_ownership_and_keeps_private_missing_membership
     assert_eq!(manager.group_ribs[&gid].table.evpn_len(), 0);
     assert!(!manager.peer_rt_membership.contains_key(&member));
     assert!(!manager.capture_shared_evpn_admitted(member));
-    assert_eq!(
-        manager.member_rt_filter(member).unwrap().entries,
-        Vec::<rustbgpd_wire::RtcNlri>::new()
-    );
+    assert!(manager.member_rt_filter(member).unwrap().is_empty());
     let keys = HashSet::from([old.key()]);
     manager.distribute_evpn_keys_to_peer(member, &keys, &mut || {});
     assert!(
@@ -792,10 +789,10 @@ fn es_import_and_captured_source_rr_role_use_received_projection_input() {
     route.attributes = AttrSet::new(vec![PathAttribute::ExtendedCommunities(vec![es_import])]);
     manager.peer_is_rr_client.insert(route.peer, true);
     stage(&mut manager, gid, &route);
-    let filter = RtcMembership {
-        has_default: false,
-        entries: vec![rustbgpd_wire::RtcNlri::new(65000, es_import.as_u64(), 96).unwrap()],
-    };
+    let filter = RtcMembership::from_entries(
+        false,
+        vec![rustbgpd_wire::RtcNlri::new(65000, es_import.as_u64(), 96).unwrap()],
+    );
     let group = manager.group_ribs.get_mut(&gid).unwrap();
     group.is_rr_client = false;
     assert_eq!(

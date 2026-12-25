@@ -9,8 +9,12 @@ in docs/soaks/soak-acceptance-gates.md (scenario 12).
 Reused unchanged from the route-server flagship analyzer: minimum sample
 count, aggregate sent-counter monotonicity, readyz availability, the
 outbound registration wait bound (max sampled oldest wait <= 300 s),
-late-window RSS/intern slopes, no ABORT record, the daemon-log gate and every
+late-window intern slope, no ABORT record, the daemon-log gate and every
 management-plane gate (with the EVPN operation set). Scenario-specific:
+
+  - late-window slope of jemalloc-allocated memory (samples.csv allocated_mb)
+    under the shared 10 MB/h limit; the RSS slope is reported, not gated. A
+    run recorded without the allocated_mb column keeps the RSS slope gate.
 
   - RSS peak below this scenario's own ceiling (EVPN_RSS_PEAK_LIMIT_MB)
 
@@ -345,6 +349,25 @@ def iso(stamp: float) -> str:
         "%Y-%m-%dT%H:%M:%SZ")
 
 
+def allocated_slope_gate(rows: list[dict], min_slope_seconds: float) -> dict:
+    """The shared late-window slope limit, on allocated memory instead of RSS.
+
+    A client flap can start threads that keep free pages in more allocator
+    arenas, so one late burst moves RSS without any growth in live data.
+    """
+    points = [(float(r["elapsed_sec"]), float(r["allocated_mb"])) for r in rows]
+    late = [p for p in points if p[0] >= 0.75 * points[-1][0]]
+    span = late[-1][0] - late[0][0]
+    evaluated = len(late) >= 2 and span >= min_slope_seconds
+    slope = rs.linreg([t / 3600 for t, _ in late], [mb for _, mb in late]) if evaluated else None
+    return {
+        "value": slope, "limit": rs.RSS_LATE_SLOPE_LIMIT,
+        "pass": slope is None or slope < rs.RSS_LATE_SLOPE_LIMIT,
+        "note": None if evaluated else
+        f"late window {span:.0f}s < {min_slope_seconds:.0f}s: not evaluated",
+    }
+
+
 def evpn_identity(meta: dict) -> tuple[dict, list[str]]:
     peer = meta.get("management_evpn_peer")
     errors = [] if peer == EVPN_PEER else [
@@ -360,6 +383,9 @@ def analyze(run_dir: str, rows: list[dict], cycle_lines: list[str], meta: dict,
     cycles["sighup_settled"] = daemon_log["value"]["sighup_settlements_unix"]
     base = rs.analyze(rows, cycles, {**meta, "planned_trips": 0}, min_slope_seconds)
     gates = {name: base["gates"][name] for name in REUSED_GATES}
+    if "allocated_mb" in rows[0]:
+        del gates["rss_late_slope_per_hour"]
+        gates["allocated_late_slope_per_hour"] = allocated_slope_gate(rows, min_slope_seconds)
     peak = base["peak_rss_mb"]
     gates["rss_peak_mb"] = {
         "value": peak, "limit": EVPN_RSS_PEAK_LIMIT_MB,
@@ -454,6 +480,9 @@ def main() -> int:
                     column in rs.COUNTERS and not value.is_integer()):
                 print(f"error: row {line}: invalid {column}", file=sys.stderr)
                 return 2
+        if "allocated_mb" in row and not (rs.safe_float(row["allocated_mb"]) or 0) > 0:
+            print(f"error: row {line}: invalid allocated_mb", file=sys.stderr)
+            return 2
         try:
             rs.parse_ts(row["timestamp"])
         except ValueError:
