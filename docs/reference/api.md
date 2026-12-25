@@ -5815,7 +5815,8 @@ rbgp evpn es list 00:11:22:33:44:55:66:77:88:99 --json
 Gate 9 / ADR-0058 surface. Returns one row per `[[evpn_ip_vrfs]]`
 entry with the readiness verdict the EVPN reconcile actor most
 recently published, plus the Type 5 origination / install counters and
-current scoped remote Type 5 projection-drop counts. The drop counts
+current scoped remote Type 5 drop counts, of the projection and of the
+kernel install. The drop counts
 reuse the bounded reason labels from
 `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` and omit per-route
 prefixes, gateways, next-hops, MACs, RDs, and RTs.
@@ -5873,7 +5874,8 @@ ADR-0058 §3 predicate, such as
 `l3vxlan device down`. These are human-readable lines, not machine tokens;
 structured consumers should use `readiness_state` and the row's field values.
 `remote_prefix_drop_counts` reports the
-current bounded receive-side Type 5 projection drops for this IP-VRF.
+current bounded receive-side Type 5 drops for this IP-VRF, of the projection and
+of the kernel install.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

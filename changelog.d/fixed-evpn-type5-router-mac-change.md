@@ -7,3 +7,6 @@
   writes fails, the old MAC stays in use until a retry works. A log line names
   both MACs, and `rbgp evpn vrfs` and `evpn_ip_vrf_remote_prefix_drops` count
   the routes with the new reason `router_mac_not_updated`.
+- `rbgp evpn vrfs` and the `remote_prefix_drop_counts` field of the API now also
+  show EVPN Type 5 routes that are dropped at kernel install, such as
+  `router_mac_conflict`. Before, only the metric did.

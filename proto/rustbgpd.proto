@@ -6563,8 +6563,8 @@ message IpVrfState {
   // during that pass (or while retrying a rejected withdraw) the
   // value can be non-zero alongside NOT_READY.
   uint32 installed_routes_count = 15;
-  // Current bounded receive-side projection drops for remote EVPN
-  // Type 5 routes scoped to this IP-VRF. Reasons reuse the stable
+  // Current bounded receive-side projection and kernel-install drops for
+  // remote EVPN Type 5 routes scoped to this IP-VRF. Reasons reuse the stable
   // labels exported by the Prometheus
   // `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` gauge; per-route
   // values such as prefixes, gateways, next-hops, MACs, RDs, and RTs
