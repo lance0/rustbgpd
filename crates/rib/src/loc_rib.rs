@@ -29,8 +29,8 @@ const ORDERED_JOURNAL_MIN_CAP: usize = 64;
 
 /// One registration turn discovers buckets or services previously changed keys.
 pub(crate) const REGISTRATION_PAGE_SIZE: usize = 1024;
-/// Candidate paths one paged scan or departure input turn may gather before
-/// ending at the next prefix boundary.
+/// Candidate paths one page of discovery or departure input may gather before
+/// it ends at the next prefix boundary. Repair pages have no such limit.
 pub(crate) const PAGE_CANDIDATE_BUDGET: usize = 16_384;
 pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
@@ -178,7 +178,6 @@ pub(crate) struct RegistrationScan {
     // the keys behind it.
     cut: Option<Prefix>,
     rewinds: u16,
-    discovery_pages: usize,
     // Growth is geometric: a few rewinds can discard many pages of work.
     rewound_pages: usize,
     repair_due: bool,
@@ -228,12 +227,12 @@ impl RegistrationScan {
             && routes.insert_may_move_buckets(&prefix, self.shard)
         {
             // A split of the original single table rewinds its only cursor, shard 0.
-            let pages = self
-                .discovery_pages
-                .max(self.bucket.div_ceil(registration_page_rows()));
-            self.rewound_pages = self.rewound_pages.saturating_add(pages);
+            // Full pages, also if the candidate limit ended them early: how
+            // many paths the prefixes have doesn't change when a job gives up.
+            self.rewound_pages = self
+                .rewound_pages
+                .saturating_add(self.bucket.div_ceil(registration_page_rows()));
             self.bucket = 0;
-            self.discovery_pages = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
     }
@@ -1162,7 +1161,7 @@ impl LocRib {
         if !buckets && scan.cut.is_none() {
             // The last member that needed the buckets has left.
             cursor.next_pass();
-            (scan.shard, scan.bucket, scan.discovery_pages) = (0, 0, 0);
+            (scan.shard, scan.bucket) = (0, 0);
             return page;
         }
         page = Self::take_scan_page(routes, scan, true, true, None);
@@ -1315,22 +1314,9 @@ impl LocRib {
         // on which the log is at most half full, at least one per message.
         if !discover || scan.repair_turn() {
             scan.repair_due = false;
-            let max_repairs = scan.repairs.len().min(registration_page_rows());
-            let count = match candidate_limit {
-                Some((limit, count_for)) => {
-                    let mut candidates = 0usize;
-                    scan.repairs
-                        .iter()
-                        .take(max_repairs)
-                        .enumerate()
-                        .take_while(|&(i, key)| {
-                            candidates = candidates.saturating_add(count_for(key));
-                            i == 0 || candidates <= limit
-                        })
-                        .count()
-                }
-                None => max_repairs,
-            };
+            // No candidate limit here: input adds keys, however many paths they
+            // have, and a page that serves fewer of them loses ground to it.
+            let count = scan.repairs.len().min(registration_page_rows());
             page.keys.reserve_exact(count);
             // Changes to just-serviced keys rejoin behind older outstanding repairs.
             for key in scan.take_repairs(count) {
@@ -1378,14 +1364,10 @@ impl LocRib {
             if scan.bucket == end {
                 scan.shard += 1;
                 scan.bucket = 0;
-                scan.discovery_pages = 0;
             }
             if stopped || page.bucket_visits == registration_page_rows() {
                 break;
             }
-        }
-        if scan.bucket != 0 {
-            scan.discovery_pages = scan.discovery_pages.saturating_add(1);
         }
         if let Some(cursor) = &mut scan.circle {
             if scan.shard == shards.len() {

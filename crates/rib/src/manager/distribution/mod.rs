@@ -13391,7 +13391,7 @@ impl RibManager {
                 .map(|rib| rib.prefix_path_count(prefix))
                 .sum()
         } else {
-            prefix_peers.peers(prefix).count()
+            prefix_peers.epochs(prefix).count()
         }
     }
 
