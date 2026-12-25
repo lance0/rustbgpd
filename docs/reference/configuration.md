@@ -1287,6 +1287,9 @@ a withdrawal for each replacement the limit blocks. Otherwise the peer
 could keep the old route even after the source withdraws it. In that state a
 new maximum below what the peer holds can also be accepted instead of
 refused; the peer then ends at the new maximum.
+If the first maximum for a peer is set in that state while an address family
+waits after a daemon restart, injected host routes can still take the peer over
+it, by at most as many routes as the maximum, until the wait is over.
 
 When a source disconnects or restarts, the daemon can process a new route
 before it finishes sending the withdrawals and backup routes. A client at
