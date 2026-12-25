@@ -1092,6 +1092,20 @@ async fn release_in_turn(first: (Afi, Safi), joiner: Joiner, during: bool) {
     actor.await.unwrap();
 }
 
+/// The pages and updates that a selection hold refused, for all clients.
+fn gate_refusals(metrics: &BgpMetrics) -> f64 {
+    let families = metrics.registry().gather();
+    let refusals = families
+        .iter()
+        .filter(|family| family.name() == "bgp_outbound_commit_refusals_total")
+        .flat_map(|family| family.get_metric().iter());
+    let gate = OutboundCommitRefusal::SelectionGate.as_str();
+    refusals
+        .filter(|metric| metric.get_label().iter().any(|label| label.value() == gate))
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
+}
+
 /// The held family's routes go out for a time, because its second session went
 /// away, and then a third session makes them wait again. Two clients have
 /// pages through all of it, and one of them is behind. The hold refuses none
@@ -1169,11 +1183,7 @@ async fn a_hold_that_begins_again_refuses_no_page() {
                 // Each of the two releases can start a client's pages again.
                 assert!(seen.sent.values().all(|sent| *sent <= 3), "{context}");
             }
-            let refused = crate::manager::tests::counter_metric_value(
-                &metrics,
-                "bgp_outbound_commit_refusals_total",
-                &[("reason", OutboundCommitRefusal::SelectionGate.as_str())],
-            );
+            let refused = gate_refusals(&metrics);
             assert!(refused.abs() < f64::EPSILON, "{context}: {refused} refused");
             drop(tx);
             actor.await.unwrap();
@@ -1288,6 +1298,142 @@ async fn a_change_before_a_second_hold_reaches_the_client_at_the_release() {
             actor.await.unwrap();
         }
     }
+}
+
+/// The held family's release has begun, but has not reached two clients that
+/// share their pages, one of them behind. So the pages send them rows of that
+/// family. Some of these rows change, and the family waits again. The pages
+/// follow the hold: they send none of its rows, and the release sends each
+/// client the changed ones.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one history keeps the release, the changes, the second hold and their checks in order"
+)]
+async fn shared_pages_follow_a_hold_that_begins_again() {
+    let (mut behind, mut owed) = (0, 0);
+    let cases = (10..22)
+        .step_by(2)
+        .flat_map(|early| [2, 8].map(|turns| (early, turns)));
+    for ((early, turns), (messages, after)) in
+        cases.flat_map(|case| [(0, 0), (12, 0), (12, 2)].map(|changes| (case, changes)))
+    {
+        let context = format!("{early} and {turns} turns, {messages} messages, then {after}");
+        let (tx, rx) = mpsc::channel(64);
+        let mut before = neighbor_first(2_500);
+        let (up, _early) = client_up(EARLY_CLIENT, &[V4, V6]);
+        before.push(up);
+        let mut manager = live_beside_injected(rx, before, 2_500);
+        let metrics = manager.metrics.clone();
+        let mut readers = Vec::new();
+        for (n, room) in [(20, 64), (21, 6)] {
+            let address = Ipv4Addr::new(192, 0, 2, n);
+            let (mut up, _) = client_up(address, &[V4, V6]);
+            let RibUpdate::PeerUp { outbound_tx, .. } = &mut up else {
+                unreachable!()
+            };
+            let rx;
+            (*outbound_tx, rx) = mpsc::channel(room);
+            manager.handle_update(up);
+            readers.push((peer_v4(address), rx, Seen::default()));
+        }
+        // A client's next page waits until it has read the last one.
+        let serve = |manager: &mut RibManager, readers: &mut [_], turns| {
+            for turn in 0..turns {
+                manager.wake_initial_member_replay();
+                manager.service_initial_member_replay();
+                if turn % 2 == 0 {
+                    for (_, rx, seen) in &mut *readers {
+                        Seen::read(seen, rx);
+                    }
+                }
+            }
+        };
+        serve(&mut manager, &mut readers, early);
+        for update in v6_collision() {
+            manager.handle_update(update);
+        }
+        assert!(!manager.selection_deferred(V6), "{context}");
+        serve(&mut manager, &mut readers[..1], turns);
+        let mut rows = neighbor_rows(2_500).split_off(1);
+        for row in &mut rows {
+            let med = PathAttribute::Med(7);
+            row.attributes = AttrSet::new([row.attributes.to_vec(), vec![med]].concat());
+        }
+        rows.truncate(messages * 200);
+        let changed: BTreeSet<_> = rows.iter().map(|row| row.prefix).collect();
+        for rows in rows.chunks(200) {
+            manager.handle_update(update(NEIGHBOR, rows.to_vec()));
+            drain_route_chunks(&mut manager);
+        }
+        serve(&mut manager, &mut readers, after);
+        for update in receive_only_waiter(peer_v4(V6_WAITER), 3, &[V6]) {
+            manager.handle_update(update);
+        }
+        assert!(manager.selection_deferred(V6), "{context}");
+        let of_family = |seen: &Seen| -> usize {
+            let early = |prefix: &&Prefix| {
+                matches!(prefix, Prefix::V6(_)) && **prefix != blackhole(0).prefix
+            };
+            seen.sent
+                .keys()
+                .filter(early)
+                .map(|prefix| seen.sent[prefix])
+                .sum()
+        };
+        let mut before_hold = Vec::new();
+        for (_, rx, seen) in &mut readers {
+            seen.read(rx);
+            before_hold.push(of_family(seen));
+        }
+        let rides = readers
+            .iter()
+            .all(|(peer, ..)| manager.rides_cohort_scan(*peer));
+        behind += usize::from(rides && messages == 0);
+        owed += usize::from(rides && messages != 0);
+        serve(&mut manager, &mut readers, 6);
+        let actor = tokio::spawn(manager.run_actor());
+        for released in [false, true] {
+            if released {
+                let mut marker = end_of_rib(V6_WAITER, V6);
+                if let RibUpdate::EndOfRib { session_id, .. } = &mut marker {
+                    *session_id = 3;
+                }
+                tx.send(marker).await.unwrap();
+            }
+            for _ in 0..200 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                for (_, rx, seen) in &mut readers {
+                    seen.read(rx);
+                }
+            }
+            if !released {
+                let sent: Vec<_> = readers.iter().map(|(.., seen)| of_family(seen)).collect();
+                assert_eq!(sent, before_hold, "{context}: sent in the hold");
+                // Without a change, the hold stops no client's pages.
+                let stopped = crate::manager::tests::counter_metric_value(
+                    &metrics,
+                    "bgp_rib_paced_fallback_total",
+                    &[("job", "initial_replay"), ("cause", "already_dirty")],
+                );
+                assert!(messages > 0 || stopped.abs() < f64::EPSILON, "{context}");
+            }
+        }
+        for (peer, _, seen) in &readers {
+            assert_eq!(seen.ipv6().len(), 2_501, "{context}, {peer}");
+            assert_eq!(seen.markers, [V4, V6], "{context}, {peer}");
+            let missed = changed.difference(&seen.with_med).count();
+            assert_eq!(missed, 0, "{context}, {peer}");
+        }
+        let refused = gate_refusals(&metrics);
+        assert!(refused.abs() < f64::EPSILON, "{context}: {refused} refused");
+        drop(tx);
+        actor.await.unwrap();
+    }
+    assert!(
+        behind > 0 && owed > 0,
+        "{behind} and {owed} holds met the pages"
+    );
 }
 
 /// The record of what a client was sent runs out of room while its pages skip

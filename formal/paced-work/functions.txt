@@ -1,4 +1,4 @@
-reviewed: fc8c304e4171a0f9
+reviewed: 8835f82f8815c2df
 crates/rib/src/manager/first_group_order.rs RibManager::intake_for addae8aa4b8ba163
 crates/rib/src/manager/first_group_order.rs RibManager::reload_route_intake a3536b31686a9f77
 crates/rib/src/manager/first_group_order.rs RibManager::retain_first_group_intent 2ca911e42a7c19ee
@@ -17,17 +17,17 @@ crates/rib/src/manager/outbound_prefix_limits.rs RibManager::install_outbound_li
 crates/rib/src/manager/service_opportunity.rs RibManager::departure_read_allowed b01edcf88fa734b4
 crates/rib/src/manager/route_refresh.rs RibManager::refresh_waits_for_registration 1a2a77580644aa17
 crates/rib/src/loc_rib.rs RegistrationScan::record 523acd405bc0fb2d
-crates/rib/src/loc_rib.rs RegistrationScan::repair_turn 73a786ae21885352
-crates/rib/src/loc_rib.rs LocRib::take_scan_page 97c850c857fce8d8
+crates/rib/src/loc_rib.rs RegistrationScan::repair_turn a4e825a648d72bd3
+crates/rib/src/loc_rib.rs LocRib::take_scan_page 76ac542425f0d973
 crates/rib/src/manager/initial_member_replay.rs RibManager::recover_initial_member_replay eae09726022727eb
-crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind 1d2642cb9ac05a26
+crates/rib/src/manager/initial_member_replay.rs Replay::coalesce_rewind e08c02c41a68ef72
 crates/rib/src/manager/initial_member_replay.rs RibManager::move_blocked_policy_member 734d83ef5e472a34
 crates/rib/src/manager/initial_member_replay.rs RibManager::replay_writer_current c3d94b1d853433c8
 crates/rib/src/manager/initial_member_replay.rs RibManager::service_initial_member_replay b68a391d91c58d17
 crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_owed 4fc13408e8f4f5f0
 crates/rib/src/manager/initial_member_replay.rs RibManager::count_repair_page 7566cceaab0e3957
 crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_unfinished c7a76972a573fe4a
-crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_initial_member d2e5800348d275c2
+crates/rib/src/manager/initial_member_replay.rs RibManager::catch_up_initial_member 5a05aee0d5d9a577
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::take_ordered_turn a946279cc5cf2378
 crates/rib/src/manager/initial_member_replay/changes.rs ReplayChanges::push c0c2126ee7aebe03
 crates/rib/src/manager/source_departure.rs SourceDeparture::classify 625ac45338000ce4

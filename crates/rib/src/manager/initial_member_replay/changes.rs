@@ -92,7 +92,7 @@ pub(super) struct ReplayChanges {
     // Changed keys the ordered log could not hold. Each still has its queued
     // scan repair, which sends the current group row once the log drains, or
     // is ahead of a scan that has yet to start.
-    coalesced: BTreeSet<Prefix>,
+    coalesced: FastSet<Prefix>,
     // Set by the first coalesced change for the rest of the replay.
     coalesce_new: bool,
     // Writer turns this replay has spent on the ordered log.
@@ -138,15 +138,6 @@ impl ReplayChanges {
         self.coalesced.contains(prefix)
     }
 
-    /// Whether any of `prefixes` has a change this member has not settled:
-    /// a coalesced repair, or a withdrawal it owns.
-    pub(super) fn touches(&self, prefixes: &[Prefix]) -> bool {
-        (!self.coalesced.is_empty() || !self.absent.is_empty())
-            && prefixes
-                .iter()
-                .any(|prefix| self.coalesced.contains(prefix) || self.absent.contains(prefix))
-    }
-
     /// Name a changed key that a reconcile will visit: ahead of its first
     /// page, or for a repair. `false` once the keys of a full repair log and
     /// of the page taken from it are named.
@@ -170,7 +161,7 @@ impl ReplayChanges {
         pending.chain(self.coalesced)
     }
 
-    pub(super) fn settle_coalesced(&mut self, prefixes: &[Prefix]) {
+    pub(super) fn settle_coalesced<'a>(&mut self, prefixes: impl IntoIterator<Item = &'a Prefix>) {
         for prefix in prefixes {
             self.coalesced.remove(prefix);
         }

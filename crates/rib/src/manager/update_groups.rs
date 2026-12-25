@@ -33,7 +33,7 @@
 //! of that key; dataset swaps explicitly re-evaluate affected staged output.
 
 use crate::PeerId;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -902,26 +902,40 @@ pub(in crate::manager) struct GroupRibOut {
     pub(in crate::manager) cohort_writes: Option<CohortWrites>,
 }
 
-/// The keys [`GroupRibOut::cohort_writes`] holds, up to [`Self::LIMIT`].
-/// Past that it records only that more changed: a reader then treats every
-/// key as changed.
+/// The last [`Self::LIMIT`] keys written, oldest first, and how many were
+/// written before them. A page remembers the count it was resolved at.
 #[derive(Default)]
 pub(in crate::manager) struct CohortWrites {
-    pub(in crate::manager) keys: Vec<Prefix>,
-    pub(in crate::manager) overflow: bool,
+    keys: VecDeque<Prefix>,
+    dropped: u64,
 }
 
 impl CohortWrites {
-    /// One lookup per key against each page of a cohort's log (at most 64)
-    /// stays within one page of work.
-    const LIMIT: usize = 16;
+    /// A page looks up at most this many keys when it is sent.
+    const LIMIT: usize = 1024;
 
     fn note(&mut self, prefix: Prefix) {
-        if self.keys.len() < Self::LIMIT {
-            self.keys.push(prefix);
-        } else {
-            self.overflow = true;
+        if self.keys.len() == Self::LIMIT {
+            self.keys.pop_front();
+            self.dropped += 1;
         }
+        self.keys.push_back(prefix);
+    }
+
+    pub(in crate::manager) fn count(&self) -> u64 {
+        self.dropped + self.keys.len() as u64
+    }
+
+    /// Whether one of `prefixes` may have been written since the count was
+    /// `seen`.
+    pub(in crate::manager) fn touched(&self, seen: u64, prefixes: &HashSet<Prefix>) -> bool {
+        let new = self.count().checked_sub(seen);
+        new.and_then(|new| usize::try_from(new).ok())
+            .filter(|new| *new <= self.keys.len())
+            .is_none_or(|new| {
+                let mut keys = self.keys.iter().rev().take(new);
+                keys.any(|prefix| prefixes.contains(prefix))
+            })
     }
 }
 
