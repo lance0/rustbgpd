@@ -2492,6 +2492,7 @@ mod outbound_credit;
 mod outbound_encode;
 mod outbound_pacing;
 mod pre_established;
+mod prepared_restart;
 mod refresh;
 mod refresh_protocol;
 mod reject_retention;

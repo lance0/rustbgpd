@@ -15456,6 +15456,9 @@ impl RibManager {
                     // finished, unless it leaves the rows to them.
                     let is_force =
                         is_force || (is_dirty && !first_table_paged && self.owes_resend(peer));
+                    if resync && !first_table_paged {
+                        self.begin_limit_recheck(peer);
+                    }
                     // A drain can send unicast rows again without a resync.
                     let resend = is_force || drain.as_deref().is_some_and(|drain| drain.resend);
                     if is_dirty && pass_kind == DistributionPass::EvictionRecovery(peer) {

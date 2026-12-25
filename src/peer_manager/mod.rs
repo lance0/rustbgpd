@@ -3769,7 +3769,8 @@ impl PeerManager {
                 });
                 let _ = reply.send(result);
             }
-            PeerManagerCommand::Shutdown => {
+            stop @ (PeerManagerCommand::Shutdown | PeerManagerCommand::ShutdownForRestart) => {
+                let for_restart = matches!(stop, PeerManagerCommand::ShutdownForRestart);
                 info!("peer manager shutting down {} peers", self.peers.len());
                 // Sessions send their final PeerDown while they stop.
                 self.deferred_rib.release_reservation();
@@ -3781,7 +3782,7 @@ impl PeerManager {
                     {
                         error!(%error, "peer shutdown worker failed");
                     }
-                    shutdowns.spawn(Self::shutdown_managed_peer(addr, managed));
+                    shutdowns.spawn(Self::shutdown_managed_peer(addr, managed, for_restart));
                 }
                 while let Some(result) = shutdowns.join_next().await {
                     if let Err(error) = result {
@@ -3809,7 +3810,7 @@ impl PeerManager {
         ControlFlow::Continue(())
     }
 
-    async fn shutdown_managed_peer(addr: PeerKey, mut managed: ManagedPeer) {
+    async fn shutdown_managed_peer(addr: PeerKey, mut managed: ManagedPeer, for_restart: bool) {
         debug!(peer = %addr, "shutting down peer");
         let late_stop = managed.take_late_stop();
         let (primary, _, mut managed) = managed.into_parts();
@@ -3821,16 +3822,28 @@ impl PeerManager {
             )
             .await;
         }
-        let (outcome, _) = Self::stop_and_shutdown_handle_until(
-            addr.address,
-            "PeerManager shutdown primary",
-            primary,
-            late_stop,
-            None,
-            false,
-            tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT,
-        )
-        .await;
+        let deadline_at = tokio::time::Instant::now() + PEER_LIFECYCLE_COMMAND_TIMEOUT;
+        let context = "PeerManager shutdown primary";
+        let outcome = if for_restart {
+            // An operator's own Stop goes first; the session is then down.
+            if let Some(late) = late_stop {
+                let _ = tokio::time::timeout_at(deadline_at, late).await;
+            }
+            let outcome = primary.shutdown_for_restart_until(deadline_at).await;
+            Self::peer_shutdown_outcome(addr.address, context, outcome)
+        } else {
+            Self::stop_and_shutdown_handle_until(
+                addr.address,
+                context,
+                primary,
+                late_stop,
+                None,
+                false,
+                deadline_at,
+            )
+            .await
+            .0
+        };
         if outcome.joined() {
             debug!(peer = %addr, "peer shut down");
         }

@@ -4409,6 +4409,12 @@ pub enum RibUpdate {
         /// Response channel.
         reply: oneshot::Sender<OutboundConvergence>,
     },
+    /// What a neighbor still waits for since the last start, in words for the
+    /// operator; `None` once a new restart costs no neighbor its kept routes.
+    QueryRestartRecovery {
+        /// Response channel.
+        reply: oneshot::Sender<Option<String>>,
+    },
     /// Side-effect-free snapshot used by config impact planning.
     QueryUpdateGroupSnapshot {
         reply: oneshot::Sender<UpdateGroupSnapshot>,
@@ -5617,6 +5623,7 @@ impl RibUpdate {
             | Self::QueryPeerOutboundState { .. }
             | Self::QueryNeighborRibSnapshots { .. }
             | Self::QueryOutboundConvergence { .. }
+            | Self::QueryRestartRecovery { .. }
             | Self::QueryUpdateGroupSnapshot { .. }
             | Self::QueryFlowSpecRoutes { .. }
             | Self::QueryAdvertisedFlowSpecRoutes { .. }
