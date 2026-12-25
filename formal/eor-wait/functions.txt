@@ -1,4 +1,4 @@
-reviewed: ef8ebd0492ae80c8
+reviewed: 1a5d808c695135e4
 src/main.rs eor_grace_config 287cb5ce02f7f03d
 crates/rib/src/manager/eor_sources.rs RibManager::with_eor_source_wait 08dc877b1257db8b
 crates/rib/src/manager/eor_sources.rs RibManager::change_eor_sources 529c0f1d2c0319c1
@@ -29,6 +29,6 @@ crates/rib/src/manager/selection_deferral.rs SelectionDeferral::end_of_rib 76c92
 crates/rib/src/manager/selection_deferral.rs SelectionDeferral::expire 8d34b52ca64fb94e
 crates/rib/src/manager/route_refresh.rs RibManager::refresh_rides_resync 5a296300e325ec1b
 crates/rib/src/manager/peer_lifecycle.rs RibManager::helper_stale_family_may_hold f303afa63cd6d0b0
-crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned 7cea3766df497a5c
+crates/rib/src/manager/peer_lifecycle.rs RibManager::carry_helper_stale_exempt_owned 7fbc2ea6d17ce91f
 crates/rib/src/manager/peer_lifecycle.rs RibManager::desires_exempt_row ab035f05e08532fc
 crates/rib/src/manager/peer_lifecycle.rs RibManager::flush_ready_helper_stale_exempt 1c6049437b9c204c

@@ -5331,7 +5331,6 @@ impl RibManager {
                 let first = moved.is_none();
                 let moved =
                     moved.unwrap_or_else(|| manager.moved_sources(source, destination));
-                let ledger_rows = manager.moved_ledger_rows(source, &moved);
                 let mut spent =
                     first && !moved.is_empty() && manager.poll_budget_spent(poll_start);
                 while !spent && !prepared.as_slice().is_empty() {
@@ -5348,7 +5347,8 @@ impl RibManager {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len() + inventory.withdraw.len();
-                        charged += ledger_rows + moved.behind_own_rows(member.peer);
+                        charged += manager.withdrawn_rows(member.peer, &moved);
+                        charged += moved.behind_own_rows(member.peer);
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
                         });

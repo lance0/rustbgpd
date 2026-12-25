@@ -781,6 +781,38 @@ fn a_client_that_joins_after_an_rtbh_left_keeps_the_learned_route() {
     assert!(has, "the client never had the RTBH");
 }
 
+/// An RTBH came and went before two clients connected. They then leave for
+/// another group, which must not give them the old group's withdrawal.
+#[test]
+fn clients_that_change_groups_in_a_hold_keep_the_learned_route() {
+    const THIRD: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 87);
+    let other = [Prefix::V4(host(7, 1))];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let key = (Prefix::V4(prefix), 0);
+    for clean in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect_waiter_for(&mut manager, SOURCE, &[FAMILY]);
+        let _mate = connect_under(&mut manager, MATE, &[], 65002, false);
+        inject_rtbh(&mut manager, prefix);
+        delete(&mut manager, prefix);
+        let _client = connect_under(&mut manager, OBSERVER, &[], 65002, false);
+        let _third = connect_under(&mut manager, THIRD, &[], 65002, false);
+        let group = |manager: &RibManager, peer| manager.grouped_member_of(peer_v4(peer)).unwrap();
+        assert_eq!(group(&manager, OBSERVER), group(&manager, MATE));
+        announce(&mut manager, [prefix]);
+        set_policy_of(&mut manager, &[OBSERVER, THIRD].map(peer_v4), &other, clean);
+        assert_ne!(group(&manager, OBSERVER), group(&manager, MATE));
+        let has = has_key_in_the_next_hold(
+            &mut manager,
+            OBSERVER,
+            key,
+            |manager| withdraw_received(manager, prefix),
+            |manager| connect_under(manager, OBSERVER, &other, 65002, false),
+        );
+        assert!(has, "clean={clean}: the client never had the RTBH");
+    }
+}
+
 /// A control community hides the RTBH from one client, which gets the learned
 /// route behind it.
 #[test]

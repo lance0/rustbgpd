@@ -1,10 +1,10 @@
-reviewed: 5ea88c1084168638
+reviewed: d705ec6f08a2dd50
 crates/rib/src/manager/update_groups.rs RibManager::group_recovery_fallback 9bcd600ed1c59c48
 crates/rib/src/manager/update_groups.rs RibManager::seed_dirty_private_join_proof c601708888ab6c0f
 crates/rib/src/manager/update_groups.rs RibManager::private_table_is_actual_old df735765bc70c266
 crates/rib/src/manager/update_groups.rs RibManager::defer_unsent_outbound_pass ef186e4a6a702804
 crates/rib/src/manager/update_groups.rs RibManager::clear_grouped_member_synced 02331575f06db0e0
-crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table 77ea4e915b0a0dbf
+crates/rib/src/manager/update_groups.rs RibManager::leave_group_keeping_table 62723b5956892ee7
 crates/rib/src/manager/update_groups/membership.rs RibManager::regroup_baseline_is_actual cd5657f975988a3f
 crates/rib/src/manager/update_groups/membership.rs RibManager::recompute_update_group_inner 74c054af7973c9d6
 crates/rib/src/manager/update_groups/views.rs RibManager::assemble_group_resync 77bb0b1336b8c542
