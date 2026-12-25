@@ -778,10 +778,13 @@ pub(in crate::manager) struct GroupRibOut {
     /// O(1) instead of walking every source. Maintained at the only two
     /// sites that move a slot.
     family_totals: [usize; 4],
-    /// Keys withdrawn from the table since the first member went dirty;
-    /// empty (and unmaintained) while no member is dirty. A dirty
-    /// member's resync intersects candidates with its actually admitted keys
-    /// and withdraws only those no longer retained.
+    /// Keys withdrawn from the table since the first member went dirty, and
+    /// keys whose withdrawal a selection hold keeps from a member without a
+    /// record of what it was sent. One of the latter can still be in the
+    /// table if route-server control hides its row from that member. Empty
+    /// (and unmaintained) while no member is dirty. A dirty member's resync
+    /// intersects candidates with its actually admitted keys and withdraws
+    /// only those that this member no longer retains.
     pub(in crate::manager) tombstones: HashSet<(Prefix, u32)>,
     /// VPN sibling of `tombstones` (`path_id` fixed at 0).
     pub(in crate::manager) vpn_tombstones: HashSet<VpnRouteKey>,
