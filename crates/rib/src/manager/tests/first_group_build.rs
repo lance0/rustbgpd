@@ -3906,12 +3906,14 @@ mod held_input;
 mod initial_member_replay;
 mod join_wait;
 mod large_events;
+mod larger_policy_reloads;
 mod member_replay_work;
 mod pcb_work;
 mod per_client_best_oracle;
 mod policy_fallback;
 mod policy_oracle;
 mod policy_work;
+mod real_policy_reloads;
 mod rs_cohort_work;
 mod sustained_feed;
 

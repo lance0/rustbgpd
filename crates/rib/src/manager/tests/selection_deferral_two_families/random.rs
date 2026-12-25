@@ -1413,6 +1413,11 @@ impl World {
             if let Ok(answer) = reply.try_recv() {
                 return answer;
             }
+            // Routes that the old or the new policy denies, between two pages.
+            if self.extra == Extra::Denials && self.next(8) == 0 {
+                let n = 1 + u8::try_from(self.next(PEERS.into())).unwrap();
+                self.announce(n, 40).await;
+            }
             self.poll().await;
             self.advance(Duration::from_millis(5)).await;
         }
@@ -1976,13 +1981,18 @@ async fn random_holds_with_little_record_room() {
     run(seeds.chain(LITTLE_ROOM), Some(limit), false, Extra::Nothing).await;
 }
 
+/// Histories in which the old policy of a reload denies a route right after a
+/// page compared it.
+const DENIED_BETWEEN_PAGES: [u64; 3] = [288, 795, 3836];
+
 /// The same with policies that deny routes. A client can still owe records of
 /// denied paths when a hold starts or ends, and when it moves again.
 #[tokio::test(start_paused = true)]
 async fn random_holds_and_denials_match_a_new_manager() {
     let first = setting("HOLD_FIRST", 0);
+    let seeds = first..first + setting("HOLD_SEEDS", 40);
     run(
-        first..first + setting("HOLD_SEEDS", 40),
+        seeds.chain(DENIED_BETWEEN_PAGES),
         None,
         false,
         Extra::Denials,

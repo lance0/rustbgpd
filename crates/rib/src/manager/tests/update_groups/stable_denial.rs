@@ -82,7 +82,16 @@ fn authoritative(manager: &mut RibManager, peers: &[PeerId], policy: &PolicyChai
         replacements: batch_replacements(peers, policy),
         reply,
     });
-    run_held_reload(manager);
+    for _ in 0..256 {
+        run_held_reload(manager);
+        if manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        } else if manager.optional_destination_retirement_active() {
+            manager.advance_optional_destination_retirement();
+        } else {
+            break;
+        }
+    }
     assert_eq!(result.try_recv().unwrap(), Ok(vec![]));
 }
 
@@ -899,6 +908,7 @@ fn stable_denial_over_the_limit_hands_off_before_any_writer_changes() {
         assert_eq!(envelopes(writer), []);
     }
     authoritative(&mut manager, &peers, &new);
+    while manager.advance_denial_records() {}
     for (&peer, writer) in peers.iter().zip(&mut writers) {
         assert_eq!(rejected_identities(&manager, peer).len(), 16_385);
         let sent = envelopes(writer);
