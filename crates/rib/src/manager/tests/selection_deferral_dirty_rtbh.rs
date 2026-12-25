@@ -4036,7 +4036,7 @@ fn held_join_counts_only_eligible_policy_evaluations_and_denials() {
     clippy::too_many_lines,
     reason = "one transcript holds VPN selection across a unicast refresh and its release"
 )]
-fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
+fn refresh_behind_group_withdrawals_is_answered_in_another_familys_selection_hold() {
     use rustbgpd_wire::RouteRefreshSubtype::{BoRR, EoRR};
     let vpn_family = (Afi::Ipv4, Safi::MplsVpn);
     let (_tx, rx) = mpsc::channel(16);
@@ -4096,8 +4096,10 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
                 }
             }
             for key in update.unicast_withdrawals() {
-                assert!(held.remove(key).is_some(), "withdrawal of a purged route");
-                order.push("W");
+                // The release repeats a withdrawal that the hold has sent.
+                if held.remove(key).is_some() {
+                    order.push("W");
+                }
             }
             for route in update.announce.iter() {
                 held.insert((route.prefix, route.path_id), false);
@@ -4164,18 +4166,22 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
     apply(&mut rx, &mut order);
     assert_eq!(order, [""; 0]);
 
-    // The VPN hold owns the member's resync, so the answer waits with it.
+    // The VPN hold keeps the member's resync open, but not the IPv4 part. The
+    // answer follows once the client has read the withdrawal.
     drain_resync_ticks(&mut manager);
     apply(&mut rx, &mut order);
-    assert_eq!(order, [""; 0], "answered inside the selection hold");
+    drain_resync_ticks(&mut manager);
+    assert_eq!(apply(&mut rx, &mut order), [(Prefix::V4(kept), 0)]);
+    assert_eq!(order, ["W", "BoRR", "EoRR"]);
     assert!(manager.dirty_peers.contains(&observer));
     assert!(manager.selection_resync_held(observer));
-    assert!(manager.pending_refresh[&observer].contains(&FAMILY));
-    // A request during the hold joins the one pending answer.
+    assert!(!manager.pending_refresh.contains_key(&observer));
+    // So is a second request, once.
     refresh(&mut manager);
     drain_resync_ticks(&mut manager);
     apply(&mut rx, &mut order);
-    assert_eq!(order, [""; 0], "answered inside the selection hold");
+    let answered = ["W", "BoRR", "EoRR", "BoRR", "EoRR"];
+    assert_eq!(order, answered);
 
     manager.handle_update(RibUpdate::EndOfRib {
         peer: peer_v4(WAITER),
@@ -4186,12 +4192,11 @@ fn refresh_behind_group_withdrawals_waits_for_another_familys_selection_hold() {
     assert!(!manager.selection_deferred(vpn_family));
     drain_resync_ticks(&mut manager);
     assert_eq!(apply(&mut rx, &mut order), [(Prefix::V4(kept), 0)]);
-    assert_eq!(order, ["W", "BoRR", "EoRR"]);
     assert!(!manager.dirty_peers.contains(&observer));
     assert!(!manager.pending_refresh.contains_key(&observer));
     drain_resync_ticks(&mut manager);
     apply(&mut rx, &mut order);
-    assert_eq!(order, ["W", "BoRR", "EoRR"], "answered twice");
+    assert_eq!(order, answered, "answered again");
 }
 
 /// A refused proof re-announces a proven row only while this writer's

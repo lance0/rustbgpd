@@ -674,8 +674,9 @@ impl RibManager {
             || !state.changes[family_idx].is_empty()
     }
 
-    /// The IPv4 and IPv6 answers, for the planned-restart window only: outside
-    /// it validation holds no End-of-RIB, and steady changes skip the check.
+    /// The IPv4 and IPv6 answers, for the planned-restart window and its grace
+    /// only: outside them validation holds no End-of-RIB, and steady changes
+    /// skip the check.
     fn flowspec_validation_pending(&self) -> [bool; 2] {
         [Afi::Ipv4, Afi::Ipv6].map(|afi| {
             self.flowspec_validation_window_open() && self.flowspec_validation_pending_for(afi)
@@ -683,13 +684,16 @@ impl RibManager {
     }
 
     /// Whether the planned-restart window in which validation, or the unicast
-    /// table behind it, can hold `FlowSpec` End-of-RIB is still open.
+    /// table behind it, can hold `FlowSpec` End-of-RIB is still open, or the
+    /// grace after it. The grace runs to its limit also with nothing pending:
+    /// the next page of the unicast release can bring the cover of more rules.
     pub(super) fn flowspec_validation_window_open(&self) -> bool {
-        self.flowspec_validation_enabled() && self.planned_restart_deadline.is_some()
+        self.flowspec_validation_enabled()
+            && (self.planned_restart_deadline.is_some() || self.flowspec_validation_grace.is_some())
     }
 
     /// Whether pending RFC 9117 validation holds `family`'s End-of-RIB toward
-    /// a Graceful Restart helper during our planned restart window.
+    /// a Graceful Restart helper during our planned restart window or its grace.
     pub(super) fn flowspec_validation_eor_held(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
         let Some((afi, _)) = self.flowspec_validation_unicast_family(family) else {
             return false;

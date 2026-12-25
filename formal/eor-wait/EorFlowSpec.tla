@@ -44,7 +44,8 @@ Armed(f) == ArmedIn(selecting, f)
 
 \* RibManager::eor_hold_applies for FlowSpec with validation = "rfc9117":
 \* waits for FlowSpec selection/sources, same-AFI unicast selection/sources,
-\* and pending validation of received rules inside the planned restart window.
+\* and pending validation of received rules, inside the planned restart window
+\* and in the grace after it.
 Held(f) ==
     \/ Armed(f)
     \/ (UnicastCouple /\ f = "flow" /\ Armed("ip"))
@@ -52,7 +53,8 @@ Held(f) ==
     \/ (UnicastCouple /\ f = "flow" /\
         SourceHold(mode[Receiver], Awaited \cap Keys("ip") # {}))
     \/ (f = "flow" /\
-        ValHold(mode[Receiver], val.pending /\ (clock # "over" \/ Omit = "timeout")))
+        ValHold(mode[Receiver], val.pending /\ (clock # "over" \/ Omit = "timeout")
+                                /\ ~(Omit = "fs-grace" /\ clock = "grace")))
 
 \* Explicit marker wakeup for FlowSpec when any hold transitions held -> clear.
 WakeFlow(s1, w1, m1, v1, c1) ==
@@ -187,14 +189,21 @@ Limit ==
           /\ val' = [val EXCEPT !.awake = WakeFlow(selecting, w1, mode, val, "limit")]
     /\ UNCHANGED <<mode, rows, selecting, client, pair>>
 
+\* The restart window ends for sources and selection. Validation that is
+\* pending can hold FlowSpec until `GraceEnd`.
 Deadline ==
-    /\ clock # "over" /\ clock' = "over"
+    /\ clock \in {"running", "limit"} /\ clock' = "grace"
     /\ LET w1 == IF Omit = "timeout" THEN waiting ELSE {}
            s1 == [f \in {} |-> {}]
        IN /\ waiting' = w1
           /\ selecting' = s1
-          /\ val' = [val EXCEPT !.awake = WakeFlow(s1, w1, mode, val, "over")]
+          /\ val' = [val EXCEPT !.awake = WakeFlow(s1, w1, mode, val, "grace")]
     /\ UNCHANGED <<mode, rows, client, pair>>
+
+GraceEnd ==
+    /\ clock = "grace" /\ clock' = "over"
+    /\ val' = [val EXCEPT !.awake = WakeFlow(selecting, waiting, mode, val, "over")]
+    /\ UNCHANGED <<mode, waiting, rows, selecting, client, pair>>
 
 Wanted(f) == IF f = "flow" /\ val.feasible THEN {<<"b", "flow">>} ELSE {}
 
@@ -273,7 +282,7 @@ WaitStep ==
          \/ \E why \in {"deleted", "down"} : Close(p, why)
     \/ \E p \in Sources, f \in Families : Announce(p, f) \/ End(p, f)
     \/ WithdrawFlow \/ ValidateDone
-    \/ Limit \/ Deadline
+    \/ Limit \/ Deadline \/ GraceEnd
 
 Next == IF Run = "mutual-flowspec" THEN MutualFlowSpec /\ UNCHANGED injected ELSE
     \/ WaitStep /\ RuleStep(FALSE)

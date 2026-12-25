@@ -458,6 +458,23 @@ resolved.
   Newer versions send these tables in pages. Clients with Add-Path are still
   affected (above).
 
+- **After a planned restart, some clients could get no updates for one address
+  family while the other still waited (affected: v0.90.0 and v0.89.1).** This
+  concerns clients with both IPv4 and IPv6 in a shared update group. The daemon
+  must run out of space to record what it sent to them, which happens with
+  about 70 clients and 400,000 routes. When the wait for one family ends first,
+  these clients got none of its new routes, changes or withdrawals until the
+  wait for the other family ended too, by End-of-RIB or after
+  `gr_restart_time` (120 seconds by default). Meanwhile the daemon built the
+  whole table for each of them again and again, which also slowed down the
+  other clients. The tables were right once both waits had ended.
+  To see it, look during the restart for a rise of
+  `bgp_update_group_recovery_fallback_total{cause="daemon_limit"}` or
+  `{cause="peer_limit"}`, together with a steady rise of
+  `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for a client.
+  On these versions, a neighbor that is down for long and still expected makes
+  the wait last for the whole time.
+
 - **A client could keep a withdrawn route when its first table stopped early
   (affected: v0.90.0).** After a planned restart, this can happen to a client
   with both IPv4 and IPv6 that connects while one family still waits for
@@ -597,7 +614,7 @@ resolved.
   checked against the unicast routes and these were not back yet. The helper
   then deleted the rules it had kept and filtered nothing for them until
   rustbgpd sent them again. FlowSpec End-of-RIB now waits for the unicast
-  routes and the check, at most until the
+  routes and the check, at most until 10 seconds after the
   [restart window](configuration.md#planned-restart-wait-for-returning-neighbors)
   ends. Rules added through the API were not affected: on these versions, have a
   controller add the rules you cannot do without through the API right after the
@@ -1036,6 +1053,21 @@ resolved.
   through the remaining selection window and the sweep of old routes.
   A standalone withdrawal needs no extra space. See
   [update-group recovery fallback](operations.md#update-group-recovery-fallback).
+
+- **A client without a sent-route record can get the same routes many times
+  while an address family waits after a restart.** The daemon had no space left
+  for the record, as above, and one family is already released. Then the client
+  gets all routes of its released families again after each change of a VPN
+  route while IPv4 or IPv6 unicast waits, of an IPv4 or IPv6 route while a VPN
+  family waits, or of a local blackhole route of the waiting family that is not
+  a host route. Changes that come together cost one such pass. The routes are
+  right, but this costs CPU time and bandwidth until the last family is
+  released.
+
+  The advertised route count of such a client can be wrong during the wait. The
+  routes that it gets do not depend on this count, but a new or lower
+  `max_prefixes_out_ipv4_unicast` or `max_prefixes_out_ipv6_unicast` is checked
+  against it.
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric

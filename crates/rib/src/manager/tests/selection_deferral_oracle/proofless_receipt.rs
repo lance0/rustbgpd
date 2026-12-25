@@ -361,9 +361,14 @@ fn proofless_receipt_needs_local_provenance() {
     assert_eq!(receipt, [1, 0, 0, 0, 1, 0, 1, 0]);
     assert!(harness.stale.contains(&(prefix(1), 0)));
     let plan = |withdraw: &[(Prefix, u32)]| {
-        harness
-            .manager
-            .proofless_admitted_counts(observer, receipt, &[], withdraw, None, true)
+        harness.manager.proofless_admitted_counts(
+            observer,
+            receipt,
+            [false; 2],
+            &[],
+            withdraw,
+            None,
+        )
     };
     let local = (prefix(0), 0);
     let stale = (prefix(1), 0);
@@ -382,9 +387,14 @@ fn proofless_receipt_needs_local_provenance() {
     };
     let announce = [make_route_with_lp(target, SOURCE, 100)];
     let announced = |receipt| {
-        harness
-            .manager
-            .proofless_admitted_counts(observer, receipt, &announce, &[], None, true)
+        harness.manager.proofless_admitted_counts(
+            observer,
+            receipt,
+            [false; 2],
+            &announce,
+            &[],
+            None,
+        )
     };
     assert_eq!(announced(receipt), Some(unproven), "provably new");
     assert_eq!(announced(unproven), None, "an unproven announcement");

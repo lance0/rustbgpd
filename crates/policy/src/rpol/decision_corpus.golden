@@ -1,4 +1,4 @@
-# rpol decision corpus: 312 programs, 2283 cases. Regenerate with
+# rpol decision corpus: 315 programs, 2283 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
@@ -385,6 +385,9 @@ docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-a.rpol = docs
 docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-20261224T092737Z/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-20261224T092737Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-b.rpol
+docs/artifacts/soak/soak-rs-flagship-20261224T092737Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20261222T071318Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol

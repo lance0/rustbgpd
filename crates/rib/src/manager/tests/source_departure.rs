@@ -3022,3 +3022,837 @@ async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_comm
         case_failures.join("\n")
     );
 }
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "checks both 64-path departure candidate cap and 8-vs-32 peer lookup flatness"
+)]
+fn departure_input_page_bounds_candidates_at_64_paths_and_keeps_peer_lookups_flat() {
+    use crate::loc_rib::PAGE_CANDIDATE_BUDGET;
+    use crate::manager::slice_timing::group_work;
+
+    // 1) 64 peers sharing 1,536 prefixes: peer 0 leaves; each departure input
+    //    page must select at most PAGE_CANDIDATE_BUDGET + 64 surviving
+    //    candidates (on parent, 1,024 * 63 = 64,512).
+    const ROWS: u32 = 1_536;
+    const PATHS: u32 = 64;
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::distribution_window::untimed_window(&mut manager);
+    manager.outbound_row_credit_override = None;
+
+    for s_idx in 0..PATHS {
+        let sip = Ipv4Addr::new(198, 51, 100, 1 + u8::try_from(s_idx).unwrap());
+        register_test_peer(&mut manager, peer_v4(sip), 1);
+        let batch: Vec<_> = (0..ROWS)
+            .map(|i| make_route_with_lp(prefix(i), sip, 200 - s_idx))
+            .collect();
+        manager.handle_update(super::lifecycle::test_session_routes_received(
+            peer_v4(sip),
+            1,
+            batch,
+        ));
+        drain_route_chunks(&mut manager);
+    }
+    let departing = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+    let runner_up = peer_v4(Ipv4Addr::new(198, 51, 100, 2));
+
+    let _receiver = join(&mut manager, 1, Shape::Grouped);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: departing,
+        session_id: 1,
+    });
+    assert!(manager.source_departure.is_some());
+
+    let mut input_pages = 0usize;
+    let mut max_lookups_page = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        let before = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        manager.advance_source_departure();
+        let after = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        if was_input {
+            input_pages += 1;
+            max_lookups_page = max_lookups_page.max(after - before);
+        }
+    }
+    assert!(
+        max_lookups_page <= PAGE_CANDIDATE_BUDGET + usize::try_from(PATHS).unwrap(),
+        "64-path departure input page did {max_lookups_page} candidate lookups (> {})",
+        PAGE_CANDIDATE_BUDGET + usize::try_from(PATHS).unwrap()
+    );
+    assert!(
+        input_pages >= 6,
+        "expected >= 6 candidate-bounded pages, got {input_pages}"
+    );
+    assert_eq!(manager.loc_rib.len(), usize::try_from(ROWS).unwrap());
+    for i in 0..ROWS {
+        let best = manager
+            .loc_rib
+            .get(&Prefix::V4(prefix(i)))
+            .expect("backup winner must survive");
+        assert_eq!(best.peer, runner_up);
+    }
+    assert!(!manager.ribs.contains_key(&departing));
+
+    // 2) Condition 1: with 8 and 32 peers and 1 path per prefix, a departure
+    //    input page must do no more per-peer lookups than on the parent (0
+    //    surviving peers -> 0 lookups, or 1 surviving peer -> <= 1,024, flat
+    //    across 8 and 32 peers).
+    let mut totals = Vec::new();
+    for num_peers in [8u32, 32] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        super::distribution_window::untimed_window(&mut manager);
+        manager.outbound_row_credit_override = None;
+
+        let dep = Ipv4Addr::new(198, 51, 100, 1);
+        let bak = Ipv4Addr::new(198, 51, 100, 2);
+        for p_idx in 0..num_peers {
+            let sip = Ipv4Addr::new(198, 51, 100, 1 + u8::try_from(p_idx).unwrap());
+            register_test_peer(&mut manager, peer_v4(sip), 1);
+            let batch: Vec<_> = if p_idx == 0 {
+                (0..ROWS)
+                    .map(|i| make_route_with_lp(prefix(i), sip, 200))
+                    .collect()
+            } else if p_idx == 1 {
+                (0..ROWS)
+                    .map(|i| make_route_with_lp(prefix(i), sip, 100))
+                    .collect()
+            } else {
+                vec![make_route(prefix(ROWS + p_idx), sip)]
+            };
+            manager.handle_update(super::lifecycle::test_session_routes_received(
+                peer_v4(sip),
+                1,
+                batch,
+            ));
+            drain_route_chunks(&mut manager);
+        }
+        let _receiver = join(&mut manager, 1, Shape::Grouped);
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(dep),
+            session_id: 1,
+        });
+        let mut max_page = 0usize;
+        let mut total = 0usize;
+        while manager.source_departure.is_some() {
+            let was_input = manager.departure_input_page_due();
+            let before = group_work()
+                .get("unicast_candidate_peer_lookups")
+                .copied()
+                .unwrap_or(0);
+            manager.advance_source_departure();
+            let after = group_work()
+                .get("unicast_candidate_peer_lookups")
+                .copied()
+                .unwrap_or(0);
+            if was_input {
+                let d = after - before;
+                max_page = max_page.max(d);
+                total += d;
+            }
+        }
+        assert!(max_page <= crate::loc_rib::REGISTRATION_PAGE_SIZE);
+        assert_eq!(total, usize::try_from(ROWS).unwrap());
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().peer,
+            peer_v4(bak)
+        );
+        totals.push(total);
+    }
+    assert_eq!(
+        totals[0], totals[1],
+        "peer lookups must stay flat from 8 to 32 peers"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "drives mid-departure reconnect, second departure, and BeginClose waiting marker through the actor"
+)]
+async fn departure_early_page_end_survives_source_reconnect_and_second_departure_with_marker() {
+    // Condition 2: a source leaves, its departure ends pages early on the
+    // candidate budget, the source reconnects mid-way with fresh routes, leaves
+    // again, and a waiting query/marker completes only with exact final state.
+    const ROWS: u32 = 1_200;
+    const SURVIVORS: u32 = 8;
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+    let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(256));
+    let (tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::distribution_window::untimed_window(&mut manager);
+    manager.outbound_row_credit_override = None;
+
+    let source_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let source = peer_v4(source_ip);
+    register_test_peer(&mut manager, source, 1);
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        source,
+        1,
+        (0..ROWS)
+            .map(|i| make_route_with_lp(prefix(i), source_ip, 250))
+            .collect(),
+    ));
+    drain_route_chunks(&mut manager);
+
+    for s_idx in 0..SURVIVORS {
+        let sip = Ipv4Addr::new(198, 51, 100, 10 + u8::try_from(s_idx).unwrap());
+        register_test_peer(&mut manager, peer_v4(sip), 1);
+        manager.handle_update(super::lifecycle::test_session_routes_received(
+            peer_v4(sip),
+            1,
+            (0..ROWS)
+                .map(|i| make_route_with_lp(prefix(i), sip, 150 - s_idx))
+                .collect(),
+        ));
+        drain_route_chunks(&mut manager);
+    }
+    let best_backup = peer_v4(Ipv4Addr::new(198, 51, 100, 10));
+    let mut receiver = join(&mut manager, 1, Shape::Grouped);
+    while receiver.try_recv().map(delivered).is_ok() {}
+
+    // First departure: stops early on candidate budget (256 / 8 = 32 prefixes per page).
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: source,
+        session_id: 1,
+    });
+    assert!(manager.source_departure.is_some());
+
+    // Advance 2 candidate-bounded input pages (mid-way through the departure).
+    let mut input_pages = 0usize;
+    while input_pages < 2 && manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        manager.advance_source_departure();
+        while receiver.try_recv().map(delivered).is_ok() {}
+        if was_input {
+            input_pages += 1;
+        }
+    }
+    assert!(
+        manager.source_departure.is_some(),
+        "departure must still be mid-way after 2 candidate-bounded pages"
+    );
+
+    // Enqueue: source comes back (session 2) with a subset of routes, leaves
+    // again (session 2), and a waiting EndOfRib / query marker follows.
+    let (out_s2, _rx_s2) = mpsc::channel(64);
+    let reconnected_routes: Vec<_> = (0..128u32)
+        .map(|i| make_route_with_lp(prefix(i), source_ip, 300))
+        .collect();
+    let (marker_tx, mut marker_rx) = oneshot::channel();
+    let mut marker_tx = Some(marker_tx);
+
+    let mut actor = Box::pin(manager.run_actor());
+    let mut tx_opt = Some(tx);
+    let mut sent = false;
+    let mut marker_replied = false;
+    let mut polls = 0usize;
+
+    let manager = std::future::poll_fn(|cx| {
+        if !sent {
+            sent = true;
+            let tx = tx_opt.as_ref().unwrap();
+            tx.try_send(super::lifecycle::test_peer_up(source, 2, out_s2.clone()))
+                .unwrap();
+            tx.try_send(super::lifecycle::test_session_routes_received(
+                source,
+                2,
+                reconnected_routes.clone(),
+            ))
+            .unwrap();
+            tx.try_send(RibUpdate::PeerDown {
+                peer: source,
+                session_id: 2,
+            })
+            .unwrap();
+            tx.try_send(RibUpdate::BeginClose {
+                reply: marker_tx.take().unwrap(),
+            })
+            .unwrap();
+        }
+        polls += 1;
+        assert!(
+            polls < 10_000,
+            "actor did not settle reconnect + second departure"
+        );
+        let res = actor.as_mut().poll(cx);
+        while receiver.try_recv().map(delivered).is_ok() {}
+        if !marker_replied && marker_rx.try_recv().is_ok() {
+            marker_replied = true;
+            tx_opt.take();
+            cx.waker().wake_by_ref();
+        }
+        res
+    })
+    .await;
+
+    assert!(marker_replied);
+    assert!(manager.source_departure.is_none());
+    assert!(!manager.ribs.contains_key(&source));
+    assert_eq!(manager.loc_rib.len(), usize::try_from(ROWS).unwrap());
+    for i in 0..ROWS {
+        let best = manager
+            .loc_rib
+            .get(&Prefix::V4(prefix(i)))
+            .expect("backup route must win after both departures");
+        assert_eq!(best.peer, best_backup);
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies 64-path GR retention mark and End-of-RIB sweep bounds and exact final state"
+)]
+fn gr_retention_page_bounds_candidates_without_losing_or_repeating_prefixes() {
+    use crate::loc_rib::PAGE_CANDIDATE_BUDGET;
+    use crate::manager::slice_timing::group_work;
+
+    const ROWS: u32 = 1_536;
+    const PATHS: u32 = 64;
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::distribution_window::untimed_window(&mut manager);
+    manager.outbound_row_credit_override = None;
+
+    for s_idx in 0..PATHS {
+        let sip = Ipv4Addr::new(198, 51, 100, 1 + u8::try_from(s_idx).unwrap());
+        register_test_peer(&mut manager, peer_v4(sip), 1);
+        let batch: Vec<_> = (0..ROWS)
+            .map(|i| make_route_with_lp(prefix(i), sip, 200 - s_idx))
+            .collect();
+        manager.handle_update(super::lifecycle::test_session_routes_received(
+            peer_v4(sip),
+            1,
+            batch,
+        ));
+        drain_route_chunks(&mut manager);
+    }
+    let restarting = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+    let backup = peer_v4(Ipv4Addr::new(198, 51, 100, 2));
+    let _receiver = join(&mut manager, 1, Shape::Grouped);
+
+    // Enter GR (non-metadata-only default -> marks stale and re-selects).
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        session_id: 1,
+        peer: restarting,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    assert!(manager.source_departure.is_some());
+
+    let mut mark_pages = 0usize;
+    let mut max_mark_lookups = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        let before = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        manager.advance_source_departure();
+        let after = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        if was_input {
+            mark_pages += 1;
+            max_mark_lookups = max_mark_lookups.max(after - before);
+        }
+    }
+    assert!(
+        max_mark_lookups <= PAGE_CANDIDATE_BUDGET + usize::try_from(PATHS).unwrap(),
+        "GR retention mark page did {max_mark_lookups} candidate lookups"
+    );
+    assert!(
+        mark_pages >= 6,
+        "expected >= 6 retention mark pages, got {mark_pages}"
+    );
+    let rib = manager.ribs.get(&restarting).expect("retained rib");
+    assert_eq!(rib.len(), usize::try_from(ROWS).unwrap());
+    assert_eq!(rib.retained_stale_count(), u64::from(ROWS));
+    for i in 0..ROWS {
+        let best = manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap();
+        assert_eq!(best.peer, restarting);
+        assert!(best.is_stale);
+    }
+
+    // Reconnect, refresh 512 prefixes, and sweep the remaining 1,024 via End-of-RIB.
+    let (out, _rx) = mpsc::channel(64);
+    manager.handle_update(super::lifecycle::test_peer_up(restarting, 2, out));
+    let refreshed: Vec<_> = (0..512u32)
+        .map(|i| make_route_with_lp(prefix(i), Ipv4Addr::new(198, 51, 100, 1), 200))
+        .collect();
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        restarting, 2, refreshed,
+    ));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: restarting,
+        session_id: 2,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    assert!(manager.source_departure.is_some());
+
+    let mut sweep_pages = 0usize;
+    let mut max_sweep_lookups = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        let before = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        manager.advance_source_departure();
+        let after = group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        if was_input {
+            sweep_pages += 1;
+            max_sweep_lookups = max_sweep_lookups.max(after - before);
+        }
+    }
+    assert!(
+        max_sweep_lookups > 0
+            && max_sweep_lookups <= PAGE_CANDIDATE_BUDGET + usize::try_from(PATHS).unwrap(),
+        "GR End-of-RIB sweep page did {max_sweep_lookups} candidate lookups"
+    );
+    assert!(
+        sweep_pages >= 4,
+        "expected >= 4 sweep pages, got {sweep_pages}"
+    );
+    let rib = manager.ribs.get(&restarting).expect("reconnected rib");
+    assert_eq!(rib.len(), 512);
+    assert_eq!(rib.retained_stale_count(), 0);
+    for i in 0..512u32 {
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap().peer,
+            restarting
+        );
+    }
+    for i in 512..ROWS {
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap().peer,
+            backup
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "verifies oversized single-prefix progress for detached departure, GR mark, and GR End-of-RIB sweep"
+)]
+fn departure_and_retention_single_prefix_exceeding_budget_still_makes_progress() {
+    // Point 3: when every prefix has more candidates (63-64) than the page
+    // candidate budget (16), both detached departure and GR retention still
+    // advance one prefix per page and reach the exact final state.
+    const ROWS: u32 = 8;
+    const PATHS: u32 = 64;
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+    let _reset = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(16));
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::distribution_window::untimed_window(&mut manager);
+    manager.outbound_row_credit_override = None;
+    manager.retention_page_rows = 4;
+
+    for s_idx in 0..PATHS {
+        let sip = Ipv4Addr::new(198, 51, 100, 1 + u8::try_from(s_idx).unwrap());
+        register_test_peer(&mut manager, peer_v4(sip), 1);
+        let batch: Vec<_> = (0..ROWS)
+            .map(|i| make_route_with_lp(prefix(i), sip, 200 - s_idx))
+            .collect();
+        manager.handle_update(super::lifecycle::test_session_routes_received(
+            peer_v4(sip),
+            1,
+            batch,
+        ));
+        drain_route_chunks(&mut manager);
+    }
+    let dep_peer = peer_v4(Ipv4Addr::new(198, 51, 100, 1));
+    let gr_peer = peer_v4(Ipv4Addr::new(198, 51, 100, 2));
+    let survivor = peer_v4(Ipv4Addr::new(198, 51, 100, 3));
+    let mut receiver = join(&mut manager, 1, Shape::Grouped);
+    while receiver.try_recv().map(delivered).is_ok() {}
+
+    // 1) Detached departure: 8 prefixes x 63 surviving candidates each under cap 16.
+    // Force paged departure by lowering the single-turn threshold via 1,025 slots
+    // OR use GR retention + start_source_departure. Verify detached path directly:
+    let detached = manager.ribs.remove(&dep_peer).expect("dep rib");
+    manager.unicast_prefix_peers.retire_peer(dep_peer);
+    manager.start_detached_source_departure(dep_peer, detached);
+    let mut slot_pages = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        let before = crate::manager::slice_timing::group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        manager.advance_source_departure();
+        let after = crate::manager::slice_timing::group_work()
+            .get("unicast_candidate_peer_lookups")
+            .copied()
+            .unwrap_or(0);
+        while receiver.try_recv().map(delivered).is_ok() {}
+        if was_input && after > before {
+            slot_pages += 1;
+        }
+    }
+    assert_eq!(
+        slot_pages,
+        usize::try_from(ROWS).unwrap(),
+        "oversized-prefix departure must advance one prefix per slot page"
+    );
+    for i in 0..ROWS {
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap().peer,
+            gr_peer
+        );
+    }
+
+    // 2) GR retention mark + End-of-RIB sweep: 8 prefixes x 63 candidates under cap 16.
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        session_id: 1,
+        peer: gr_peer,
+        restart_time: 120,
+        stale_routes_time: 360,
+        gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut mark_pages = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        manager.advance_source_departure();
+        while receiver.try_recv().map(delivered).is_ok() {}
+        if was_input {
+            mark_pages += 1;
+        }
+    }
+    assert_eq!(
+        mark_pages,
+        usize::try_from(ROWS).unwrap(),
+        "oversized-prefix GR mark must advance one prefix per page"
+    );
+    assert_eq!(
+        manager.ribs.get(&gr_peer).unwrap().retained_stale_count(),
+        u64::from(ROWS)
+    );
+    for i in 0..ROWS {
+        let best = manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap();
+        assert_eq!(best.peer, gr_peer);
+        assert!(best.is_stale);
+    }
+
+    let (out, _rx) = mpsc::channel(64);
+    manager.handle_update(super::lifecycle::test_peer_up(gr_peer, 2, out));
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: gr_peer,
+        session_id: 2,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut sweep_pages = 0usize;
+    while manager.source_departure.is_some() {
+        let was_input = manager.departure_input_page_due();
+        manager.advance_source_departure();
+        while receiver.try_recv().map(delivered).is_ok() {}
+        if was_input {
+            sweep_pages += 1;
+        }
+    }
+    assert_eq!(
+        sweep_pages,
+        usize::try_from(ROWS).unwrap(),
+        "oversized-prefix GR sweep must advance one prefix per page"
+    );
+    assert_eq!(manager.ribs.get(&gr_peer).unwrap().len(), 0);
+    for i in 0..ROWS {
+        assert_eq!(
+            manager.loc_rib.get(&Prefix::V4(prefix(i))).unwrap().peer,
+            survivor
+        );
+    }
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "500-history differential harness compares bounded vs unbounded departure and retention tables and counters"
+)]
+fn randomized_departure_and_retention_match_unbounded_across_500_histories() {
+    // Point 5: compare final tables and counters of candidate-bounded vs
+    // unbounded departure and retention across 500 randomized histories.
+    struct Reset(usize);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::loc_rib::TEST_PAGE_CANDIDATES.set(self.0);
+        }
+    }
+
+    type RibSnap = (
+        BTreeMap<Prefix, (PeerId, u32, IpAddr, bool, bool)>,
+        BTreeMap<PeerId, (usize, [usize; 2], u64, Vec<(Prefix, u32, bool)>)>,
+        BTreeMap<Prefix, (PeerId, u32, IpAddr)>,
+    );
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn run_history(seed: u64, candidate_budget: usize) -> RibSnap {
+        let _guard = Reset(crate::loc_rib::TEST_PAGE_CANDIDATES.replace(candidate_budget));
+        let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let num_peers = 2 + u32::try_from(next_u64(&mut rng) % 5).unwrap(); // 2..=6
+        let rows = 8 + u32::try_from(next_u64(&mut rng) % 21).unwrap(); // 8..=28
+        let ret_rows = [2usize, 3, 4, 6][usize::try_from(next_u64(&mut rng) % 4).unwrap()];
+        let scenario = next_u64(&mut rng) % 3; // 0=detached, 1=GR mark+sweep, 2=detached+reconnect+down
+
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        super::distribution_window::untimed_window(&mut manager);
+        manager.outbound_row_credit_override = None;
+        manager.retention_page_rows = ret_rows;
+
+        let peers: Vec<(Ipv4Addr, PeerId)> = (0..num_peers)
+            .map(|p| {
+                let ip = Ipv4Addr::new(198, 51, 100, 1 + u8::try_from(p).unwrap());
+                (ip, peer_v4(ip))
+            })
+            .collect();
+        for &(_, peer) in &peers {
+            register_test_peer(&mut manager, peer, 1);
+        }
+
+        // Seed random routes with optional Add-Path siblings and random holes.
+        for &(ip, peer) in &peers {
+            let mut batch = Vec::new();
+            let mut withdraw = Vec::new();
+            for i in 0..rows {
+                let paths = if peer == peers[0].1 {
+                    1 + u32::try_from(next_u64(&mut rng) % 3).unwrap() // 1..=3 paths on primary
+                } else if !next_u64(&mut rng).is_multiple_of(3) {
+                    1 + u32::try_from(next_u64(&mut rng) % 2).unwrap()
+                } else {
+                    0
+                };
+                for path_id in 0..paths {
+                    let lp = 100 + u32::try_from(next_u64(&mut rng) % 150).unwrap();
+                    let mut r = make_route_with_lp(prefix(i), ip, lp);
+                    r.path_id = path_id;
+                    batch.push(r);
+                    if path_id > 0 && next_u64(&mut rng).is_multiple_of(5) {
+                        withdraw.push((Prefix::V4(prefix(i)), path_id));
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                manager.handle_update(super::lifecycle::test_session_routes_received(
+                    peer, 1, batch,
+                ));
+                drain_route_chunks(&mut manager);
+            }
+            if !withdraw.is_empty() {
+                manager.handle_update(RibUpdate::RoutesReceived {
+                    peer,
+                    session_id: 1,
+                    announced: Vec::new(),
+                    withdrawn: withdraw,
+                    flowspec_announced: Vec::new(),
+                    flowspec_withdrawn: Vec::new(),
+                    evpn_announced: Vec::new(),
+                    evpn_withdrawn: Vec::new(),
+                    validated_with: None,
+                });
+                drain_route_chunks(&mut manager);
+            }
+        }
+
+        let mut receiver = join(&mut manager, 1, Shape::Grouped);
+        let mut wire: BTreeMap<Prefix, (PeerId, u32, IpAddr)> = BTreeMap::new();
+        let drain_wire =
+            |rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+             wire: &mut BTreeMap<Prefix, (PeerId, u32, IpAddr)>| {
+                while let Ok(upd) = rx.try_recv().map(delivered) {
+                    for r in upd.announce.iter() {
+                        wire.insert(r.prefix, (r.peer, r.path_id, r.next_hop));
+                    }
+                    for (p, _) in &upd.withdraw {
+                        wire.remove(p);
+                    }
+                }
+            };
+        drain_wire(&mut receiver, &mut wire);
+
+        let (src_ip, src_peer) = peers[0];
+        match scenario {
+            0 => {
+                let detached = manager.ribs.remove(&src_peer).expect("src rib");
+                manager.unicast_prefix_peers.retire_peer(src_peer);
+                manager.start_detached_source_departure(src_peer, detached);
+                while manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                    drain_wire(&mut receiver, &mut wire);
+                }
+            }
+            1 => {
+                manager.handle_update(RibUpdate::PeerGracefulRestart {
+                    session_id: 1,
+                    peer: src_peer,
+                    restart_time: 120,
+                    stale_routes_time: 360,
+                    gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+                    peer_notification_gr: false,
+                    peer_llgr_capable: false,
+                    peer_llgr_families: vec![],
+                    llgr_stale_time: 0,
+                });
+                while manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                    drain_wire(&mut receiver, &mut wire);
+                }
+                let (out, _rx) = mpsc::channel(64);
+                manager.handle_update(super::lifecycle::test_peer_up(src_peer, 2, out));
+                let mut refreshed = Vec::new();
+                for i in 0..rows {
+                    if next_u64(&mut rng).is_multiple_of(3) {
+                        let lp = 120 + u32::try_from(next_u64(&mut rng) % 100).unwrap();
+                        refreshed.push(make_route_with_lp(prefix(i), src_ip, lp));
+                    }
+                }
+                if !refreshed.is_empty() {
+                    manager.handle_update(super::lifecycle::test_session_routes_received(
+                        src_peer, 2, refreshed,
+                    ));
+                    drain_route_chunks(&mut manager);
+                    drain_wire(&mut receiver, &mut wire);
+                }
+                manager.handle_update(RibUpdate::EndOfRib {
+                    peer: src_peer,
+                    session_id: 2,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                });
+                while manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                    drain_wire(&mut receiver, &mut wire);
+                }
+            }
+            _ => {
+                let detached = manager.ribs.remove(&src_peer).expect("src rib");
+                manager.unicast_prefix_peers.retire_peer(src_peer);
+                manager.start_detached_source_departure(src_peer, detached);
+                // Advance 1 input page, then drain before reconnecting and departing again.
+                if manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                    drain_wire(&mut receiver, &mut wire);
+                }
+                while manager.source_departure.is_some() {
+                    manager.advance_source_departure();
+                    drain_wire(&mut receiver, &mut wire);
+                }
+                let (out, _rx) = mpsc::channel(64);
+                manager.handle_update(super::lifecycle::test_peer_up(src_peer, 2, out));
+                let mut r2 = Vec::new();
+                for i in 0..rows {
+                    if next_u64(&mut rng).is_multiple_of(2) {
+                        r2.push(make_route_with_lp(prefix(i), src_ip, 260));
+                    }
+                }
+                if !r2.is_empty() {
+                    manager.handle_update(super::lifecycle::test_session_routes_received(
+                        src_peer, 2, r2,
+                    ));
+                    drain_route_chunks(&mut manager);
+                    drain_wire(&mut receiver, &mut wire);
+                }
+                if let Some(detached2) = manager.ribs.remove(&src_peer) {
+                    manager.unicast_prefix_peers.retire_peer(src_peer);
+                    manager.start_detached_source_departure(src_peer, detached2);
+                    while manager.source_departure.is_some() {
+                        manager.advance_source_departure();
+                        drain_wire(&mut receiver, &mut wire);
+                    }
+                }
+            }
+        }
+        assert!(manager.source_departure.is_none());
+
+        let loc: BTreeMap<_, _> = manager
+            .loc_rib
+            .iter()
+            .map(|r| {
+                (
+                    r.prefix,
+                    (r.peer, r.path_id, r.next_hop, r.is_stale, r.is_llgr_stale),
+                )
+            })
+            .collect();
+        let ribs: BTreeMap<_, _> = manager
+            .ribs
+            .iter()
+            .map(|(&p, rib)| {
+                let mut entries: Vec<_> = rib
+                    .iter()
+                    .map(|r| (r.prefix, r.path_id, r.is_stale))
+                    .collect();
+                entries.sort();
+                (
+                    p,
+                    (
+                        rib.len(),
+                        rib.unicast_lens(),
+                        rib.retained_stale_count(),
+                        entries,
+                    ),
+                )
+            })
+            .collect();
+        (loc, ribs, wire)
+    }
+
+    const BUDGETS: [usize; 6] = [1, 2, 4, 8, 16, 32];
+    for seed in 0..500u64 {
+        let budget = BUDGETS[usize::try_from(seed).unwrap() % BUDGETS.len()];
+        let bounded = run_history(seed, budget);
+        let unbounded = run_history(seed, usize::MAX);
+        assert_eq!(
+            bounded, unbounded,
+            "seed {seed} (budget {budget}) diverged from unbounded"
+        );
+    }
+}

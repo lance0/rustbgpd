@@ -1515,10 +1515,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   and its `direct` module).
   Each construction page visits at most 1,024 Loc-RIB buckets and repair
   keys combined. A per-client-best page also ranks every candidate path of
-  each prefix it visits, which the page does not limit; a changed losing
-  path is repaired like a changed winner. A per-client-best page can take
-  longer than 25 ms when most prefixes have 32 paths or more and the policy
-  denies most of them. If more than 4,096 changed rows
+  each prefix it visits. When it reads new prefixes, it therefore ends before
+  the one that would take it past 16,384 candidate paths, but reads at least
+  one. A page that repairs changed prefixes has no such limit, so that it
+  keeps up with the input. It can take longer than 25 ms when most of these
+  prefixes have 32 paths or more and the policy denies most of them. A changed
+  losing path is repaired like a changed winner. If more than 4,096 changed rows
   wait for repair, the build frees its table in pages and starts over, at
   most three times; the next overflow commits in one turn. The queue waits
   while the table is freed. It then also waits for the new scan if a session
@@ -1832,14 +1834,15 @@ EVPN route events and the EVPN dataplane snapshot still follow the flag.
 For a source with at most 1,024 physical unicast slots, all of this happens
 in one turn. For a larger table, that turn only starts the departure job
 described below. The job goes through the source's table in prefix order, in
-pages of at most 1,024 paths. Each page marks its routes stale, deletes the
-ones an earlier restart left, selects the prefixes whose result changes and
-is delivered before the next begins. A page takes whole prefixes, so one with
-more paths than that has a page of its own. No read sees a half-marked table,
-because reads of the family and of the neighbor's state wait for the last
-page, which also sets `bgp_gr_stale_routes`. Routes that go straight to
-long-lived staleness take that state, and leave if tagged `NO_LLGR`, in
-their page. The same pages
+pages of at most 1,024 paths. A page that selects prefixes again also reads at
+most 16,384 candidate paths of all peers for them. Each page marks its routes
+stale, deletes the ones an earlier restart left, selects the prefixes whose
+result changes and is delivered before the next begins. A page takes whole
+prefixes, so one with more paths than that has a page of its own. No read sees
+a half-marked table, because reads of the family and of the neighbor's state
+wait for the last page, which also sets `bgp_gr_stale_routes`. Routes that go
+straight to long-lived staleness take that state, and leave if tagged
+`NO_LLGR`, in their page. The same pages
 promote a table whose restart timer ends while the source is still away. What
 may run between two pages is listed under *What a live departure job holds*.
 In particular:
@@ -2144,7 +2147,7 @@ A large source departure or an accepted export-policy reload build splits its wo
 | Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
 | Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Up to eight session ends and resend requests wait beside the queue and let UPDATEs pass; the others hold it. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
 
-Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A departure retirement page may also include one private single-best first-group discovery or repair page, which never registers, publishes or starts a replay; per-client-best builds wait for the departure and can be restarted by a large one. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys and end after about 16,384 candidate paths; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A departure retirement page may also include one private single-best first-group discovery or repair page, which never registers, publishes or starts a replay; per-client-best builds wait for the departure and can be restarted by a large one. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 
 ## Invariants
 
