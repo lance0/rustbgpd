@@ -1,5 +1,6 @@
 //! A startup hold on one unicast family beside the other family's sessions.
 
+mod behind_client;
 mod early_clients;
 mod late_joiners;
 
@@ -534,6 +535,8 @@ enum Then {
     /// No IPv6 route is left, so a reload and the loss of the IPv4 source go
     /// in pages beside the hold.
     ReloadAndLoss,
+    /// They reach an outbound limit after the resync, and it is lifted.
+    LiftedLimit,
 }
 
 fn reload_and_lose_ipv4(manager: &mut RibManager, clients: &[PeerId]) {
@@ -708,6 +711,8 @@ fn stopped_tables_held_again(stop: Stop, kept: Kept, leaving_v6: usize, clients:
         change(&mut manager, withdrawal);
     }
     match stop {
+        // The resync still has room, but not the lifted limit.
+        Stop::Lag if then == Then::LiftedLimit => {}
         Stop::PeerLimit | Stop::Lag => manager.pending_group_admitted.set_test_peer_limit(1),
         Stop::DaemonLimit => manager.pending_group_admitted.set_test_daemon_limit(1),
         Stop::Allocation => {}
@@ -779,6 +784,42 @@ fn stopped_tables_held_again(stop: Stop, kept: Kept, leaving_v6: usize, clients:
         read(&mut clients);
     }
     let keys_read = keys_read() - before;
+    if then == Then::LiftedLimit {
+        use super::outbound_prefix_limits::{apply, limit_config, prepare};
+        for (txn, (peer, _, rows)) in (1..).zip(&clients) {
+            let limit = u32::try_from(sent_v4(rows).len()).unwrap();
+            let limit = limit_config(&[(*peer, Some(limit), None)], &[]);
+            prepare(&mut manager, 2 * txn, limit).unwrap();
+            apply(&mut manager, 2 * txn, true).unwrap();
+            // The record makes room for each of these, but not for all.
+            for _ in 0..3 {
+                let more = (last..last + ROWS).map(|n| make_indexed_route(n, SOURCE));
+                manager.handle_update(update(SOURCE, more.collect()));
+                drain_route_chunks(&mut manager);
+                last += ROWS;
+            }
+            assert!(manager.selection_partial_caught_up(*peer), "{context}");
+            let records = &mut manager.pending_group_admitted;
+            assert!(records.initial_replay_sparse_len(*peer).is_some());
+            records.set_test_peer_limit(1);
+            prepare(&mut manager, 2 * txn + 1, limit_config(&[], &[])).unwrap();
+            apply(&mut manager, 2 * txn + 1, true).unwrap();
+        }
+        for _ in 0..4 {
+            manager.resync_dirty_peers_bounded();
+            read(&mut clients);
+        }
+        for (peer, _, rows) in &clients {
+            let kept = manager.pending_group_admitted.contains_key(peer);
+            assert_eq!(kept, leaving_v6 > crate::loc_rib::REGISTRATION_PAGE_SIZE);
+            let missing = last as usize - 1 - sent_v4(rows).len();
+            assert_eq!(
+                missing,
+                if kept { 3 * ROWS as usize } else { 0 },
+                "{context}"
+            );
+        }
+    }
     // The record goes, unless it names more than a page of owed rows. A client
     // that turned slow has noted them all.
     for (peer, ..) in clients.iter().filter(|_| then == Then::Resync) {
@@ -893,6 +934,17 @@ fn a_client_that_turns_slow_still_withdraws_its_paged_routes() {
     // Before the first resync, and after one that kept the record.
     for slow_at in [0, 2] {
         stopped_tables_held_again(Stop::Lag, Kept::FullWriter, 1_100, 1, Then::Slow(slow_at));
+    }
+}
+
+/// The client has caught up on IPv4, and only its record still names the IPv6
+/// rows that left. More IPv4 routes then find no room in that record.
+#[test]
+fn a_lifted_limit_beside_a_hold_still_withdraws_paged_routes() {
+    for leaving_v6 in [1, 1_024, 1_025] {
+        for kept in [Kept::FullWriter, Kept::Rescan] {
+            stopped_tables_held_again(Stop::Lag, kept, leaving_v6, 1, Then::LiftedLimit);
+        }
     }
 }
 
