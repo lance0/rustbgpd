@@ -5875,7 +5875,9 @@ ADR-0058 §3 predicate, such as
 structured consumers should use `readiness_state` and the row's field values.
 `remote_prefix_drop_counts` reports the
 current bounded receive-side Type 5 drops for this IP-VRF, of the projection and
-of the kernel install.
+of the kernel install. Routes with the reason `router_mac_not_updated` are
+installed and also count in `installed_routes_count`; they still use the old
+Router MAC.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \

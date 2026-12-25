@@ -196,3 +196,53 @@ async fn a_foreign_route_is_not_replaced() {
     }
     h.shutdown().await;
 }
+
+/// Another program holds the FDB rows of the new MACs, and another prefix comes
+/// and goes, as in a busy table. The log warns once for each MAC, and again
+/// after no route was affected. Without routes from before, they wait.
+#[tokio::test(start_paused = true)]
+async fn a_busy_table_does_not_repeat_the_warning() {
+    for (start, message) in [
+        (
+            prefixes(l3_router_mac()),
+            "routes still use the old Router MAC",
+        ),
+        (
+            RemoteIpPrefixTable::new(),
+            "routes wait for a missing or failed",
+        ),
+    ] {
+        let (log, _guards) = capture_logs("routes");
+        let logged = |wanted: tracing::Level| {
+            let lines = log.lines.lock().unwrap();
+            let same = |(level, line): &&(_, String)| *level == wanted && line.contains(message);
+            lines.iter().filter(same).count()
+        };
+        let (mut h, _) = spawn_l3_ready(start.clone()).await;
+        for new in [mac(8), mac(9)] {
+            h.handle
+                .pre_load_l3_vxlan_fdb(L3_IFINDEX, new, ipa("10.9.9.9"), false);
+        }
+        let mut generation = 1;
+        for (warnings, new) in [(1, mac(8)), (2, mac(9)), (3, mac(8))] {
+            for busy in 0..20 {
+                let mut table = prefixes(new);
+                if busy % 2 == 1 {
+                    let other = EvpnIpPrefixValue::V4(Ipv4Prefix::new([10, 7, 0, 0].into(), 16));
+                    let vni = l3_vrf_id().as_u32();
+                    let entry = RemoteIpPrefixEntry::single(other, ipa("10.0.0.3"), vni, mac(7));
+                    table.insert_resolved(l3_vrf_id(), entry);
+                }
+                generation += 1;
+                publish_l3(&mut h, generation, &l3_ip_vrfs(), table).await;
+                assert_eq!(logged(tracing::Level::WARN), warnings, "{message} {busy}");
+            }
+            if warnings == 2 {
+                generation += 1;
+                publish_l3(&mut h, generation, &l3_ip_vrfs(), start.clone()).await;
+            }
+        }
+        assert!(logged(tracing::Level::DEBUG) >= 57);
+        h.shutdown().await;
+    }
+}

@@ -435,17 +435,20 @@ pub struct L3Plan {
     pub restores: BTreeSet<L3RowKey>,
 }
 
+/// L3VXLAN ifindex, next hop and Router MAC of a route.
+pub(crate) type L3Hop = (u32, IpAddr, MacAddress);
+
 /// Drop reason of [`L3Plan::routes_with_old_mac`]. The routes are installed.
 pub(crate) const ROUTER_MAC_NOT_UPDATED: &str = "router_mac_not_updated";
 
 impl L3Plan {
     /// After the ops of this plan ran: the adds of routes that stay although
-    /// the FDB or neighbor row of their new Router MAC was not written, with
-    /// the Router MAC on record.
+    /// the FDB or neighbor row of their new Router MAC was not written. Each
+    /// with its new hop, its IP-VRF, and the Router MAC on record.
     pub(crate) fn routes_with_old_mac<'a>(
         &'a self,
         owned: &'a L3OwnedState,
-    ) -> impl Iterator<Item = (&'a DataplaneOp, IpVrfId, MacAddress)> {
+    ) -> impl Iterator<Item = (&'a DataplaneOp, L3Hop, IpVrfId, MacAddress)> {
         self.ops.iter().filter_map(|op| {
             let DataplaneOp::AddRemoteIpRoute {
                 vrf_id,
@@ -466,7 +469,12 @@ impl L3Plan {
                 && !owned.missing.contains(&row)
                 && old_mac != *router_mac
                 && neighbor.is_none_or(|row| row.value != *router_mac))
-            .then_some((op, *vrf_id, old_mac))
+            .then_some((
+                op,
+                (*l3vxlan_ifindex, *next_hop, *router_mac),
+                *vrf_id,
+                old_mac,
+            ))
         })
     }
 }

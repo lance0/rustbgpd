@@ -6568,7 +6568,9 @@ message IpVrfState {
   // labels exported by the Prometheus
   // `evpn_ip_vrf_remote_prefix_drops{vrf,reason}` gauge; per-route
   // values such as prefixes, gateways, next-hops, MACs, RDs, and RTs
-  // are intentionally omitted.
+  // are intentionally omitted. Routes with the reason
+  // `router_mac_not_updated` are installed and also count in
+  // `installed_routes_count`; they still use the old Router MAC.
   repeated IpVrfRemotePrefixDropCount remote_prefix_drop_counts = 16;
 }
 

@@ -10,3 +10,5 @@
 - `rbgp evpn vrfs` and the `remote_prefix_drop_counts` field of the API now also
   show EVPN Type 5 routes that are dropped at kernel install, such as
   `router_mac_conflict`. Before, only the metric did.
+- The log line `routes wait for a missing or failed L3 nexthop` is now a warning
+  once for each next hop and Router MAC. Repeats are logged at `debug`.
