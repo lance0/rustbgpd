@@ -3663,7 +3663,7 @@ fn main() -> ExitCode {
         runtime_state_directory,
         profiler,
     ));
-    shutdown_daemon_runtime(rt);
+    leave_daemon_runtime(rt);
     if component_failed {
         // The coordinated teardown already ran (NOTIFICATIONs, GR marker,
         // checkpoints); the non-zero code tells supervisors (e.g. systemd
@@ -3673,8 +3673,11 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn shutdown_daemon_runtime(runtime: tokio::runtime::Runtime) {
-    runtime.shutdown_background();
+/// Leave the runtime as it is: the process exits right after this. A shutdown
+/// closes the timers at once, but a task in `block_in_place` runs on; the RIB
+/// actor, which nothing waits for, then panics when it polls its timers.
+fn leave_daemon_runtime(runtime: tokio::runtime::Runtime) {
+    std::mem::forget(runtime);
 }
 
 /// How one coordinated-shutdown wait ended.
@@ -12143,26 +12146,40 @@ mod tests {
     }
 
     #[test]
-    fn daemon_runtime_shutdown_does_not_wait_for_blocking_tasks() {
-        // Load-bearing break: replacing shutdown_background with Runtime drop
-        // blocks the helper until released, so recv_timeout turns red safely.
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        runtime.spawn_blocking(move || {
-            started_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
+    fn leaving_the_runtime_neither_waits_for_nor_breaks_a_blocked_task() {
+        // Dropping the runtime instead waits for the task, so `left` is not
+        // sent. `shutdown_background` closes the timers under the task, so
+        // `finished` is not sent.
+        let guard = Duration::from_secs(5);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            tokio::task::block_in_place(|| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            });
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            finished_tx.send(()).unwrap();
         });
-        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let helper = std::thread::spawn(move || {
-            shutdown_daemon_runtime(runtime);
-            done_tx.send(())
+        started.recv_timeout(guard).unwrap();
+        let (left_tx, left) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            leave_daemon_runtime(runtime);
+            left_tx.send(())
         });
-        let result = done_rx.recv_timeout(Duration::from_secs(1));
-        release_tx.send(()).unwrap();
-        helper.join().unwrap().unwrap();
-        assert!(result.is_ok(), "runtime teardown blocked");
+        let left = left.recv_timeout(guard);
+        release.send(()).unwrap();
+        assert!(left.is_ok(), "leaving the runtime waited for a task");
+        assert!(
+            finished.recv_timeout(guard).is_ok(),
+            "the task could not use its timers"
+        );
     }
 
     #[derive(Default)]

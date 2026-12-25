@@ -234,7 +234,7 @@ async fn skip_destination_prestage(rib_rx: &mut mpsc::Receiver<RibUpdate>) {
 
 /// A neighbor snapshot that names no update group, so the walk sends its
 /// members as one batch.
-fn ungrouped_snapshot_response(
+pub(super) fn ungrouped_snapshot_response(
     peers: Vec<rustbgpd_rib::PeerId>,
 ) -> rustbgpd_rib::NeighborRibSnapshotResponse {
     let snapshots = peers

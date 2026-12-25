@@ -673,6 +673,15 @@ resolved.
   expected stop, up to 4095 seconds. The neighbor then prefers the stale
   routes for longer too.
 
+- **An ordinary stop could leave a panic report (fixed after v0.90.0).** In
+  v0.90.0 and older, the last log lines of a stop, after `rustbgpd exiting`,
+  can be a panic with the text
+  `A Tokio 1.x context was found, but it is being shutdown`. A report with the
+  same text can be in `<runtime_state_dir>/crash/`, even if the log does not
+  show the panic, and `rbgp doctor` reports `crashes.recent` FAIL. Nothing is
+  lost: the sessions are closed, the restart state is saved, and the exit code
+  is 0. You can delete a report with this text.
+
 - **A restarting neighbor's routes lost to every other route (fixed after
   v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
   all fresh routes, before LOCAL_PREF and AS_PATH are compared. If another

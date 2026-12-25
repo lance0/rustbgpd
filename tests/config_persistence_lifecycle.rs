@@ -2128,6 +2128,14 @@ fn log_gates(checks: &mut Checks, all_logs: &str) {
             .count(),
         0,
     );
+    // The run directory is removed after the test, so print each panic here.
+    let lines: Vec<&str> = all_logs.lines().collect();
+    for (at, line) in lines.iter().enumerate() {
+        if line.contains("panicked at") {
+            let end = lines.len().min(at + 11);
+            println!("PANIC {}", lines[at..end].join("\n"));
+        }
+    }
     checks.eq("log.no_panics", all_logs.matches("panicked at").count(), 0);
 }
 

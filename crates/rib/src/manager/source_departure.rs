@@ -876,6 +876,7 @@ impl RibManager {
             #[cfg(test)]
             if page.is_some() {
                 DEPARTURE_PAGES.set(DEPARTURE_PAGES.get() + 1);
+                PAGE_IN_PROGRESS.set(true);
             }
             page
         });
@@ -998,6 +999,8 @@ impl RibManager {
     /// page's prefixes that have no route left. Until its delivery a refusal
     /// is what suppresses a withdrawal the client must not get.
     fn forget_page_refusals(&mut self, page: &Page) {
+        #[cfg(test)]
+        PAGE_IN_PROGRESS.set(false);
         let Page::Unicast(delivered) = page else {
             return;
         };
@@ -1249,6 +1252,7 @@ impl RibManager {
 thread_local! {
     static RECEIVER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DEPARTURE_PAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PAGE_IN_PROGRESS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FLOWSPEC_WITHDRAWAL_WORK: std::cell::Cell<(usize, usize, usize)> =
         const { std::cell::Cell::new((0, 0, 0)) };
 }
@@ -1278,4 +1282,11 @@ pub(super) fn take_receiver_rows() -> usize {
 #[cfg(test)]
 pub(super) fn take_departure_pages() -> usize {
     DEPARTURE_PAGES.replace(0)
+}
+
+/// Whether a departure on this thread has begun a key page and not ended it,
+/// also in the middle of a turn.
+#[cfg(test)]
+pub(super) fn departure_page_in_progress() -> bool {
+    PAGE_IN_PROGRESS.get()
 }
