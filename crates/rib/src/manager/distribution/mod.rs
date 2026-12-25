@@ -539,6 +539,10 @@ pub(in crate::manager) struct OutboundCommitBatch<'a> {
     /// This live grouped delta has exact pre-stage admission for unheld
     /// families. Initial dumps, resyncs and release pages never set it.
     pub(in crate::manager) clean_sibling_delta: bool,
+    /// A resync, or the replay of one family. For which unicast families, if
+    /// they are not held, it names every row that the peer should have. Every
+    /// row that the peer may have to lose is in it too, or already withdrawn.
+    pub(in crate::manager) complete: Option<[bool; 2]>,
     /// A refused replay page hands its exact prior to dirty recovery before enqueue.
     pub(in crate::manager) on_proof_refusal: OnReservationRefusal,
     /// Exact precommit and overlays may consult only this release page's identities.
@@ -6298,8 +6302,19 @@ impl RibManager {
         let resync_owes = !protect_old
             && batch.on_proof_refusal == OnReservationRefusal::ContinueWithFallback
             && (self.dirty_peers.contains(&peer) || self.force_outbound_peers.contains(&peer));
+        // Without a record, a resync or a replay still settles the families
+        // that are not held, as it does after the release.
+        let staged_change = group_stage.is_some_and(|stage| {
+            !stage.deltas.is_empty()
+                || !stage.lane_deltas.is_empty()
+                || !stage.rs_transitions.is_empty()
+        });
+        let without_record = (!protect_old)
+            .then(|| self.released_without_record(peer, &mut batch, staged_change))
+            .flatten();
         if (protect_old
             || (self.selection_resync_held(peer)
+                && without_record.is_none()
                 && !batch.held_policy_release_page
                 && (self.grouped_member_of(peer).is_some()
                     || self.private_common_admission_incomplete(peer))))
@@ -6551,11 +6566,6 @@ impl RibManager {
                 let mut admitted_expected = crate::fast_hash::FastSet::default();
                 let mut candidate_refused = false;
                 if held_families[0] || held_families[1] || live_families.contains(&true) {
-                    let staged_change = group_stage.is_some_and(|stage| {
-                        !stage.deltas.is_empty()
-                            || !stage.lane_deltas.is_empty()
-                            || !stage.rs_transitions.is_empty()
-                    });
                     for (index, (route, action)) in batch
                         .unicast
                         .announce
@@ -6825,6 +6835,7 @@ impl RibManager {
             defer_grouped_refresh_prior,
             force_unicast_replay: _,
             clean_sibling_delta: _,
+            complete: _,
             on_proof_refusal,
             held_policy_release_page,
             staged_departure_group,
@@ -8265,11 +8276,12 @@ impl RibManager {
                 self.proofless_admitted_counts(
                     peer,
                     receipt,
+                    without_record.unwrap_or_default(),
                     &announce,
                     &withdraw,
                     announce_source_exclusion,
-                    vpn_announce.is_empty() && vpn_withdraw.is_empty(),
                 )
+                .filter(|_| vpn_announce.is_empty() && vpn_withdraw.is_empty())
             } else {
                 self.planned_initial_group_admitted_counts(
                     peer,
@@ -8792,7 +8804,7 @@ impl RibManager {
                 held_admission_partial || !announce.is_empty() || !vpn_announce.is_empty(),
             );
         }
-        if held_admission_partial || held_proof_reserved {
+        if held_admission_partial || held_proof_reserved || without_record.is_some() {
             // A held writer can catch up with or without its original proof.
             // Retire only the changes this envelope actually admitted.
             if let Some(mut extras) = self.pending_extra_withdraws.remove(&peer) {
@@ -8802,6 +8814,10 @@ impl RibManager {
                     if announce_source_exclusion != Some(route.peer) {
                         changed |= extras.unicast.remove(&(route.prefix, route.path_id));
                     }
+                }
+                for key in withdraw.iter().filter(|_| without_record.is_some()) {
+                    self.replacement_checkpoint(false);
+                    changed |= extras.unicast.remove(key);
                 }
                 if !extras.unicast.is_empty() || !extras.vpn.is_empty() {
                     self.pending_extra_withdraws.insert(peer, extras);
@@ -13723,21 +13739,27 @@ impl RibManager {
     /// writer whose proof was refused. It moves only when every changed key
     /// is settled: each withdrawal carries this writer's local provenance,
     /// and the receipt's own witness places each announced key on the wire or
-    /// off it. An unsettled key or a VPN change makes it `None`, so the
-    /// witness fails closed until the release. Markers, or withdrawals from
-    /// an exact zero, keep it.
+    /// off it. An unsettled key makes it `None`, so the witness fails closed
+    /// until the release. The caller does the same for a VPN change. Markers,
+    /// or withdrawals from an exact zero, keep it.
+    ///
+    /// Of a `complete` family the send names every row that the peer should
+    /// have, so its announcements are the count. A resync behind a regroup
+    /// baseline leaves out the rows that the peer already has.
     pub(in crate::manager) fn proofless_admitted_counts(
         &self,
         peer: PeerId,
         receipt: [usize; 8],
+        complete: [bool; 2],
         announce: &[crate::route::Route],
         withdraw: &[(Prefix, u32)],
         source_exclusion: Option<PeerId>,
-        vpn_unchanged: bool,
     ) -> Option<[usize; 8]> {
-        if !vpn_unchanged {
+        if complete.contains(&true) && self.pending_regroup_baseline.contains_key(&peer) {
             return None;
         }
+        let slot = |prefix: &Prefix| usize::from(matches!(prefix, Prefix::V6(_)));
+        let mut rows = [[0; 2]; 2];
         let mut final_keys = FastSet::default();
         let mut new_keys = FastSet::default();
         for route in announce {
@@ -13746,22 +13768,41 @@ impl RibManager {
                 continue;
             }
             let key = (route.prefix, route.path_id);
+            if complete[slot(&key.0)] {
+                // A grouped member gets one path per prefix.
+                let [all, hosts] = &mut rows[slot(&key.0)];
+                *all += 1;
+                *hosts += usize::from(is_unicast_host(&key.0));
+                continue;
+            }
             if !self.receipt_unicast_key_admitted(peer, receipt, key.0, key.1)? {
                 new_keys.insert(key);
             }
             final_keys.insert(key);
         }
-        if final_keys.is_empty() && (withdraw.is_empty() || receipt == [0; 8]) {
-            return Some(receipt);
-        }
-        let rib = self.adj_ribs_out.get(&peer);
-        if !withdraw.iter().all(|key| {
+        let mut withdraw = withdraw.to_vec();
+        withdraw.retain(|(prefix, _)| {
             self.replacement_checkpoint(false);
-            rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
-        }) {
-            return None;
+            !complete[slot(prefix)]
+        });
+        let mut counts = receipt;
+        if !final_keys.is_empty() || (!withdraw.is_empty() && receipt != [0; 8]) {
+            let rib = self.adj_ribs_out.get(&peer);
+            if !withdraw.iter().all(|key| {
+                self.replacement_checkpoint(false);
+                rib.is_some_and(|rib| rib.local_export_source(&key.0, key.1).is_some())
+            }) {
+                return None;
+            }
+            let new = Some(&new_keys);
+            counts =
+                self.held_admission_final_counts(peer, &final_keys, &withdraw, new, [false; 2])?;
         }
-        self.held_admission_final_counts(peer, &final_keys, withdraw, Some(&new_keys), [false; 2])
+        for slot in (0..2).filter(|&slot| complete[slot]) {
+            let [all, hosts] = rows[slot];
+            (counts[slot], counts[4 + slot], counts[6 + slot]) = (all, all, hosts);
+        }
+        Some(counts)
     }
 
     /// The receipt after a proofless partial admission, computed once from
@@ -13887,6 +13928,53 @@ impl RibManager {
                     .is_some_and(|source| source.deferral_exempt)
             })
             .collect()
+    }
+
+    /// The unicast families that a resync or a replay to a member without a
+    /// record settles, or `None` if it has nothing but held rows. Of those it
+    /// keeps the local RTBH rows that it can place on the wire or off it, and
+    /// that changed. The others wait for the release.
+    /// [`Self::filter_deferred_unicast_recovery`] has dropped the frozen rows.
+    fn released_without_record(
+        &self,
+        peer: PeerId,
+        batch: &mut OutboundCommitBatch<'_>,
+        staged: bool,
+    ) -> Option<[bool; 2]> {
+        let complete = batch.complete?;
+        if self.grouped_member_of(peer).is_none()
+            || !self.selection_resync_held(peer)
+            || self.pending_group_admitted.contains_key(&peer)
+        {
+            return None;
+        }
+        let held = |prefix: &Prefix| {
+            super::gate_row_checkpoint(self);
+            self.selection_deferred(prefix_family(prefix))
+        };
+        let mut released = !batch.vpn_announce.is_empty()
+            || !batch.vpn_withdraw.is_empty()
+            || (batch.unicast_withdrawals().iter()).any(|(prefix, _)| !held(prefix));
+        let rows = batch.unicast.announce.iter();
+        let rows = rows.zip(batch.unicast.next_hop_override.iter()).enumerate();
+        let keep: Vec<_> = rows
+            .map(|(at, (route, action))| {
+                if !held(&route.prefix) {
+                    released = true;
+                    return true;
+                }
+                let action = action.as_ref();
+                let changed =
+                    || self.refusal_present_update_needed(peer, route, action, batch, at, staged);
+                self.refusal_unicast_key_admitted(peer, route.prefix, route.path_id)
+                    .is_some_and(|sent| !sent || changed())
+            })
+            .collect();
+        if released && keep.contains(&false) {
+            (batch.unicast).retain_keep(&keep, &mut || self.replacement_checkpoint(false));
+        }
+        let held = [Afi::Ipv4, Afi::Ipv6].map(|afi| self.selection_deferred((afi, Safi::Unicast)));
+        released.then(|| [0, 1].map(|at| complete[at] && !held[at]))
     }
 
     /// Partial recovery exports local RTBH while ordinary admitted rows stay frozen.
@@ -17685,6 +17773,7 @@ impl RibManager {
                                 OutboundCommitBatch {
                                     local_sources: unicast.local_sources,
                                     clean_sibling_delta,
+                                    complete: resync.then_some([true; 2]),
                                     otc_blocked: unicast.pcb_otc_blocked,
                                     force_unicast_replay: resend,
                                     staged_departure_group: member_of.filter(|gid| {

@@ -89,6 +89,9 @@ fn late_join(loss: Loss, refuse: bool) -> Wire {
         } else if m.next_late_release_join().is_some() {
             m.recover_late_release_join();
         } else if m.resync_tick_pending() {
+            // The writer drains: a client without a record got the family that
+            // is not held in the hold, and that table is still queued.
+            read(&mut wire);
             m.resync_dirty_peers(true);
         } else {
             break;

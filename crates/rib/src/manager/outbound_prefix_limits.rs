@@ -2217,8 +2217,9 @@ impl RibManager {
     /// retain their keys so missing or blocked paths still get withdrawn.
     fn begin_grouped_limit_recovery(&mut self, peer: PeerId) {
         // A held join can be clean yet have sent none of the group
-        // table. Arrange a covering pass even without a missed send.
-        if !self.dirty_peers.contains(&peer) {
+        // table. Arrange a covering pass even without a missed send, and
+        // after one that has caught up beside a held family.
+        if !self.refresh_rides_resync(peer) {
             self.mark_outbound_dirty_inner(peer, false);
         }
         let Some(mut base) = self.pending_regroup_baseline.remove(&peer) else {

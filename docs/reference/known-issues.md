@@ -444,6 +444,23 @@ resolved.
   Newer versions send these tables in pages. Clients with Add-Path are still
   affected (above).
 
+- **After a planned restart, some clients could get no updates for one address
+  family while the other still waited (affected: v0.90.0 and v0.89.1).** This
+  concerns clients with both IPv4 and IPv6 in a shared update group. The daemon
+  must run out of space to record what it sent to them, which happens with
+  about 70 clients and 400,000 routes. When the wait for one family ends first,
+  these clients got none of its new routes, changes or withdrawals until the
+  wait for the other family ended too, by End-of-RIB or after
+  `gr_restart_time` (120 seconds by default). Meanwhile the daemon built the
+  whole table for each of them again and again, which also slowed down the
+  other clients. The tables were right once both waits had ended.
+  To see it, look during the restart for a rise of
+  `bgp_update_group_recovery_fallback_total{cause="daemon_limit"}` or
+  `{cause="peer_limit"}`, together with a steady rise of
+  `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for a client.
+  On these versions, a neighbor that is down for long and still expected makes
+  the wait last for the whole time.
+
 - **A client could keep a withdrawn route when its first table stopped early
   (affected: v0.90.0).** After a planned restart, this can happen to a client
   with both IPv4 and IPv6 that connects while one family still waits for
