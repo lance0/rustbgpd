@@ -334,11 +334,14 @@ impl SourceDepartureProbe {
         PolicyChain::new(vec![Policy {
             entries: vec![PolicyStatement {
                 action: PolicyAction::Deny,
-                match_neighbor_set: Some(NeighborSetMatch {
-                    addresses: vec![],
-                    remote_asns: vec![65099],
-                    peer_groups: vec![],
-                }),
+                match_neighbor_set: Some(
+                    NeighborSetMatch {
+                        addresses: vec![],
+                        remote_asns: vec![65099],
+                        peer_groups: vec![],
+                    }
+                    .into(),
+                ),
                 prefix: None,
                 ge: None,
                 le: None,

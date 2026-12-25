@@ -26,10 +26,9 @@ use rustbgpd_wire::{AspaValidation, Prefix, RpkiValidation};
 
 use crate::datasets::{DatasetHandle, DatasetKind};
 use crate::engine::{
-    AsPathRegex, CommunityMatch, NeighborSetMatch, PolicyAction, RouteFamily, RouteModifications,
-    RouteType,
+    AsPathRegex, CommunityMatch, PolicyAction, RouteFamily, RouteModifications, RouteType,
 };
-use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet};
+use crate::sets::{AsPathSet, AsnSet, CommunitySet, NeighborSet, PrefixSet};
 
 /// Index of a match set within its owning [`CompiledChain`]'s table
 /// (`prefix_sets` or `community_sets`, per the referencing node).
@@ -682,11 +681,12 @@ pub enum MatchExpr {
     /// it counts toward [`CompiledChain::requires_peer_context`].
     NextHopNePeer,
     /// The evaluation peer matches a neighbor set (address, ASN, or
-    /// peer-group membership — OR within the set). Boxed: the set is
-    /// three `Vec`s (72 bytes) and would otherwise dominate every
+    /// peer-group membership — OR within the set). Behind a pointer: the
+    /// set holds three `Vec`s and would otherwise dominate every
     /// `MatchExpr`'s size — And-children are walked as a contiguous
-    /// `Vec`, so small nodes are cache locality.
-    NeighborIn(Box<NeighborSetMatch>),
+    /// `Vec`, so small nodes are cache locality. All chains that use the
+    /// set share it.
+    NeighborIn(Arc<NeighborSet>),
     /// The evaluation peer is known and matches **no** set member.
     /// Unlike `Not(NeighborIn(_))`, this never matches when the
     /// compared peer field is absent (an ungrouped peer has no
@@ -695,7 +695,7 @@ pub enum MatchExpr {
     /// (LAN-895). Reads peer identity, so like
     /// [`NeighborIn`](Self::NeighborIn) it counts toward
     /// [`CompiledChain::requires_peer_context`].
-    NeighborNe(Box<NeighborSetMatch>),
+    NeighborNe(Arc<NeighborSet>),
     /// The route's source class equals this type.
     RouteTypeIs(RouteType),
     /// The route's source class differs from this type. Unlike
@@ -1316,6 +1316,36 @@ pub struct CompiledChain {
     /// deterministic from config, so unchanged reloads still diff as
     /// no-ops.
     pub local_asn: Option<u32>,
+    /// What the statements read, worked out when a chain is composed
+    /// ([`crate::compile::compile_chain`], [`crate::compile::splice_compiled`])
+    /// so that the per-route questions don't walk every statement. It depends
+    /// on `policies` alone, never on the sets, dataset contents or `local_asn`,
+    /// so equal policies have equal answers. `None` for a chain that is not
+    /// composed (one lowered `.rpol` file, hand-built IR), which is walked on
+    /// each question. Code that edits `policies` afterwards must clear it.
+    pub reads: Option<ChainReads>,
+}
+
+/// The answers behind the `requires_*` questions that are asked per route or
+/// per peer event ([`field@CompiledChain::reads`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent yes/no answers, none of which implies another"
+)]
+pub struct ChainReads {
+    pub(crate) as_path_string: bool,
+    pub(crate) rpki_validation: bool,
+    pub(crate) aspa_validation: bool,
+    pub(crate) peer_context: bool,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// Walks over all statements of a chain on this thread to answer the
+    /// [`ChainReads`] questions, so tests can bound that work.
+    #[doc(hidden)]
+    pub static CHAIN_READ_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl CompiledChain {
@@ -1335,6 +1365,43 @@ impl CompiledChain {
             asn_set_names: Vec::new(),
             datasets: Vec::new(),
             local_asn: None,
+            reads: None,
+        }
+    }
+
+    fn reads(&self) -> ChainReads {
+        self.reads.unwrap_or_else(|| self.walk_reads())
+    }
+
+    /// Answer the [`ChainReads`] questions from the statements.
+    pub(crate) fn walk_reads(&self) -> ChainReads {
+        #[cfg(any(test, feature = "test-support"))]
+        CHAIN_READ_WALKS.set(CHAIN_READ_WALKS.get() + 1);
+        ChainReads {
+            as_path_string: self.any_guard_node(&|expr| {
+                matches!(
+                    expr,
+                    MatchExpr::AsPathMatches(_) | MatchExpr::AsPathMatchesSet(_)
+                )
+            }),
+            rpki_validation: self.any_guard_node(&|expr| matches!(expr, MatchExpr::RpkiIs(_))),
+            aspa_validation: self.any_guard_node(&|expr| matches!(expr, MatchExpr::AspaIs(_))),
+            peer_context: self.any_guard_node(&|expr| match expr {
+                MatchExpr::NeighborIn(_)
+                | MatchExpr::NeighborNe(_)
+                | MatchExpr::NextHopEqPeer
+                | MatchExpr::NextHopNePeer
+                | MatchExpr::PeerAsInSet(_)
+                | MatchExpr::Exists(OptionalField::PeerAsn)
+                | MatchExpr::AddressInSet(AddressField::Peer, _)
+                | MatchExpr::InDataset {
+                    probe: DatasetProbe::PeerAs | DatasetProbe::Address(AddressField::Peer),
+                    ..
+                } => true,
+                MatchExpr::ValueCmp(node) => node.lhs.reads_peer() || node.rhs.reads_peer(),
+                _ => false,
+            }) || self.peer_prepend_action().is_some()
+                || self.any_action_value(&ValueExpr::reads_peer),
         }
     }
 
@@ -1439,26 +1506,21 @@ impl CompiledChain {
     /// the cheap ASN count instead and does not count here).
     #[must_use]
     pub fn requires_as_path_string(&self) -> bool {
-        self.any_guard_node(&|expr| {
-            matches!(
-                expr,
-                MatchExpr::AsPathMatches(_) | MatchExpr::AsPathMatchesSet(_)
-            )
-        })
+        self.reads().as_path_string
     }
 
     /// Whether evaluating this chain depends on RPKI origin-validation
     /// state (any [`MatchExpr::RpkiIs`] node).
     #[must_use]
     pub fn requires_rpki_validation(&self) -> bool {
-        self.any_guard_node(&|expr| matches!(expr, MatchExpr::RpkiIs(_)))
+        self.reads().rpki_validation
     }
 
     /// Whether evaluating this chain depends on ASPA path-validation
     /// state (any [`MatchExpr::AspaIs`] node).
     #[must_use]
     pub fn requires_aspa_validation(&self) -> bool {
-        self.any_guard_node(&|expr| matches!(expr, MatchExpr::AspaIs(_)))
+        self.reads().aspa_validation
     }
 
     /// Whether evaluating this chain depends on any external validation
@@ -1488,22 +1550,7 @@ impl CompiledChain {
     /// flag.
     #[must_use]
     pub fn requires_peer_context(&self) -> bool {
-        self.any_guard_node(&|expr| match expr {
-            MatchExpr::NeighborIn(_)
-            | MatchExpr::NeighborNe(_)
-            | MatchExpr::NextHopEqPeer
-            | MatchExpr::NextHopNePeer
-            | MatchExpr::PeerAsInSet(_)
-            | MatchExpr::Exists(OptionalField::PeerAsn)
-            | MatchExpr::AddressInSet(AddressField::Peer, _)
-            | MatchExpr::InDataset {
-                probe: DatasetProbe::PeerAs | DatasetProbe::Address(AddressField::Peer),
-                ..
-            } => true,
-            MatchExpr::ValueCmp(node) => node.lhs.reads_peer() || node.rhs.reads_peer(),
-            _ => false,
-        }) || self.peer_prepend_action().is_some()
-            || self.any_action_value(&ValueExpr::reads_peer)
+        self.reads().peer_context
     }
 
     // Include eager `let` initializers even if nobody reads the binding.

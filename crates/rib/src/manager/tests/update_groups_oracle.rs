@@ -4768,11 +4768,14 @@ pub(super) fn peer_context_permit_chain() -> PolicyChain {
             action: PolicyAction::Deny,
             match_community: vec![],
             match_as_path: None,
-            match_neighbor_set: Some(NeighborSetMatch {
-                addresses: vec![],
-                remote_asns: vec![65099],
-                peer_groups: vec![],
-            }),
+            match_neighbor_set: Some(
+                NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![65099],
+                    peer_groups: vec![],
+                }
+                .into(),
+            ),
             match_route_type: None,
             match_evpn_route_type: None,
             match_rpki_validation: None,

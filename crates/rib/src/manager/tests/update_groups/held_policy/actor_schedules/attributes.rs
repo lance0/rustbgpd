@@ -79,11 +79,14 @@ fn leave_group(m: &mut RibManager, peer: PeerId, order: Order) {
         Order::PrivatePolicy => {
             let mut next = rules(NEW, 0);
             let mut other = deny_statement(Ipv4Prefix::new(Ipv4Addr::LOCALHOST, 32));
-            other.match_neighbor_set = Some(NeighborSetMatch {
-                addresses: vec![],
-                remote_asns: vec![65099],
-                peer_groups: vec![],
-            });
+            other.match_neighbor_set = Some(
+                NeighborSetMatch {
+                    addresses: vec![],
+                    remote_asns: vec![65099],
+                    peer_groups: vec![],
+                }
+                .into(),
+            );
             next.entries.insert(0, other);
             m.replace_peer_export_policy_synchronously(peer, Some(PolicyChain::new(vec![next])))
                 .unwrap();

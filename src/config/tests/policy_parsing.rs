@@ -920,6 +920,82 @@ peer_group = "rs-clients"
     assert_eq!(statement.modifications.set_local_pref, Some(250));
 }
 
+/// Every neighbor and direction resolves its own chain. All of them hold the
+/// one compiled set, also after a reload, until its members change.
+#[test]
+fn neighbors_share_a_compiled_neighbor_set() {
+    use rustbgpd_policy::ir::MatchExpr;
+    use rustbgpd_policy::sets::NeighborSet;
+
+    let load = |edited: &str| {
+        let toml_str = format!(
+            r#"
+{GLOBAL_HEADER}
+
+[policy.neighbor_sets.edited]
+remote_asns = [65101, 65102, 65103, 65104, 65105, {edited}]
+
+[policy.neighbor_sets.kept]
+addresses = ["192.0.2.101", "192.0.2.102"]
+
+[policy.definitions.both]
+[[policy.definitions.both.statements]]
+action = "deny"
+match_neighbor_set = "edited"
+[[policy.definitions.both.statements]]
+action = "deny"
+match_neighbor_set = "kept"
+
+[[neighbors]]
+address = "192.0.2.101"
+remote_asn = 65101
+import_policy_chain = ["both"]
+export_policy_chain = ["both"]
+
+[[neighbors]]
+address = "192.0.2.102"
+remote_asn = 65102
+import_policy_chain = ["both"]
+export_policy_chain = ["both"]
+"#,
+            GLOBAL_HEADER = valid_toml()
+        );
+        parse(&toml_str).unwrap().resolved_neighbors().unwrap()
+    };
+    // The set of the given statement in each chain, as configured and compiled.
+    let users = |neighbors: &[ResolvedNeighbor], statement: usize| -> Vec<Arc<NeighborSet>> {
+        neighbors[neighbors.len() - 2..]
+            .iter()
+            .flat_map(|neighbor| [&neighbor.import_policy, &neighbor.export_policy])
+            .flat_map(|chain| {
+                let chain = chain.as_ref().unwrap();
+                let configured = &chain.policies[0].entries[statement].match_neighbor_set;
+                let guard = &chain.compiled().policies[0].terms[statement].guard;
+                let MatchExpr::NeighborIn(compiled) = guard else {
+                    panic!("{guard:?}");
+                };
+                [
+                    Arc::clone(configured.as_ref().unwrap()),
+                    Arc::clone(compiled),
+                ]
+            })
+            .collect()
+    };
+    let one = |sets: &[Arc<NeighborSet>]| {
+        assert_eq!(sets.len(), 8, "two neighbors, two directions, two forms");
+        assert!(sets.iter().all(|set| Arc::ptr_eq(set, &sets[0])));
+        Arc::clone(&sets[0])
+    };
+
+    let before = load("65106");
+    let (edited, kept) = (one(&users(&before, 0)), one(&users(&before, 1)));
+    let after = load("65107");
+    let edited_after = one(&users(&after, 0));
+    assert_eq!(edited_after.remote_asns.last(), Some(&65_107));
+    assert_eq!(edited.remote_asns.last(), Some(&65_106));
+    assert!(Arc::ptr_eq(&kept, &one(&users(&after, 1))));
+}
+
 #[test]
 fn match_next_hop_invalid_rejected() {
     let toml_str = format!(

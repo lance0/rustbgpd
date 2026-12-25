@@ -1410,11 +1410,14 @@ fn a_fallback_finishes_an_outbound_refresh() {
             |rig| {
                 let mut policy = deny_prefixes_chain(&[Prefix::V4(prefix(1))]);
                 let entry = &mut policy.policies[0].policy.entries[0];
-                entry.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-                    addresses: vec![],
-                    remote_asns: vec![u32::MAX],
-                    peer_groups: vec![],
-                });
+                entry.match_neighbor_set = Some(
+                    rustbgpd_policy::NeighborSetMatch {
+                        addresses: vec![],
+                        remote_asns: vec![u32::MAX],
+                        peer_groups: vec![],
+                    }
+                    .into(),
+                );
                 rig.reload_with(PolicyChain::from_named(policy.policies));
             },
             &[REFRESH, ("initial_replay", "group_changed", 1.0)],

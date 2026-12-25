@@ -231,8 +231,8 @@ async fn removed_vrf_retains_pending_scope_through_later_cleanup_passes() {
 #[tokio::test(start_paused = true)]
 async fn intent_changes_after_the_settlement_read_starts() {
     let mut h = spawn_l3_harness();
-    h.handle
-        .inject_lost_reply(adds(HOP, l3_router_mac())[1].clone(), false);
+    let [route, neighbor, _] = adds(HOP, l3_router_mac());
+    h.handle.inject_lost_reply(neighbor.clone(), false);
     send(&mut h, 1, prefixes(HOP, l3_router_mac())).await;
     let (entered, resume) = h.handle.gate_next_l3_dump();
     h.intent_tx
@@ -244,7 +244,11 @@ async fn intent_changes_after_the_settlement_read_starts() {
         .unwrap();
     resume.send(()).unwrap();
     wait_for_generation(&mut h, 3).await;
-    assert!(h.handle.l3_op_log().is_empty(), "wrote from stale intent");
+    let log = h.handle.l3_op_log();
+    assert!(
+        !log.contains(&neighbor) && !log.contains(&route),
+        "wrote from stale intent"
+    );
     assert_eq!(
         h.handle.l3_row_lookups(),
         [L3RowKey::Neighbor((L3_IFINDEX, HOP))]

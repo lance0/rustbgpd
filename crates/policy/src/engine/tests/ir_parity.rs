@@ -217,35 +217,47 @@ fn statement_variants() -> Vec<(&'static str, PolicyStatement)> {
     variants.push(("prefix_community_regex", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
-        remote_asns: vec![],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            remote_asns: vec![],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     variants.push(("neighbor_addr", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65001],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65001],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     variants.push(("neighbor_asn", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![],
-        peer_groups: vec!["leaf".to_string()],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![],
+            peer_groups: vec!["leaf".to_string()],
+        }
+        .into(),
+    );
     variants.push(("neighbor_group", s));
 
     let mut s = base(PolicyAction::Permit);
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))],
-        remote_asns: vec![65001],
-        peer_groups: vec!["spine".to_string()],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 99))],
+            remote_asns: vec![65001],
+            peer_groups: vec!["spine".to_string()],
+        }
+        .into(),
+    );
     variants.push(("neighbor_mixed", s));
 
     let mut s = base(PolicyAction::Permit);
@@ -335,11 +347,14 @@ fn statement_variants() -> Vec<(&'static str, PolicyStatement)> {
         },
     ];
     s.match_as_path = Some(AsPathRegex::new("_65100_").unwrap());
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![],
-        remote_asns: vec![65001],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![],
+            remote_asns: vec![65001],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     s.match_route_type = Some(RouteType::External);
     s.match_rpki_validation = Some(RpkiValidation::NotFound);
     s.match_aspa_validation = Some(AspaValidation::Unknown);
@@ -986,4 +1001,129 @@ fn none_chain_is_implicit_permit() {
         super::super::evaluate_chain(None, &route),
         PolicyResult::permit()
     );
+}
+
+/// `.rpol` policies that read each input the stored answers cover, or none of
+/// them, as lowered: not yet part of a chain.
+fn lowered_rpol_policies() -> Vec<Arc<crate::ir::CompiledChain>> {
+    use crate::datasets::{DatasetBindings, DatasetData, DatasetHandle, DatasetKind};
+    use crate::sets::AsnSet;
+
+    const DONORS: [&str; 9] = [
+        "accept",
+        "if route.as-path matches \"^64512\" { reject }",
+        "if route.as-path in paths { reject }",
+        "if route.rpki == invalid { reject }",
+        "if route.aspa == invalid { reject }",
+        "if peer.asn == 64512 { reject }",
+        "if peer.asn in asns { reject }",
+        "if route.origin-as in asns { reject }",
+        "for asn in route.as-path { if asn == peer.asn { reject } }",
+    ];
+    let source = DONORS.iter().enumerate().fold(
+        "as-path-set paths { \"_64513$\" }\ndataset asn-set asns\n".to_string(),
+        |source, (index, body)| {
+            format!("{source}policy p{index} {{ term t {{ {body} }} term rest {{ accept }} }}\n")
+        },
+    );
+    let file = crate::rpol::RpolFile::parse(&source).unwrap();
+    // Two handles, as after a file is bound to another copy of a dataset.
+    [64_512, 64_513]
+        .into_iter()
+        .flat_map(|asn| {
+            let mut bindings = DatasetBindings::new();
+            bindings.insert(Arc::new(DatasetHandle::new(
+                "asns",
+                DatasetKind::Asn,
+                DatasetData::Asn(AsnSet::new([asn])),
+            )));
+            (0..DONORS.len())
+                .map(|index| {
+                    let compiled = file
+                        .compile_policy_bound(
+                            &format!("p{index}"),
+                            &[],
+                            &mut crate::sets::SetStore::new(),
+                            &bindings,
+                        )
+                        .unwrap()
+                        .unwrap();
+                    assert!(compiled.reads.is_none(), "a lowered file is walked");
+                    Arc::new(compiled)
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// The answers stored with a composed chain equal the ones worked out from
+/// its parts: a field scan of each TOML statement and a walk of each `.rpol`
+/// policy before it was spliced in.
+#[test]
+fn stored_answers_match_the_parts_of_random_chains() {
+    use crate::ir::ChainReads;
+
+    let donors = lowered_rpol_policies();
+    let statements = statement_variants();
+
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        usize::try_from(state % bound as u64).unwrap()
+    };
+    let mut seen = std::collections::HashSet::new();
+    for case in 0..5_000 {
+        let mut expected = ChainReads {
+            as_path_string: false,
+            rpki_validation: false,
+            aspa_validation: false,
+            peer_context: false,
+        };
+        let mut members = Vec::new();
+        for _ in 0..next(5) {
+            let part = if next(2) == 0 {
+                let donor = &donors[next(donors.len())];
+                members.push(NamedPolicy::from_rpol("rpol".into(), Arc::clone(donor)));
+                donor.walk_reads()
+            } else {
+                let entries: Vec<_> = (0..next(4))
+                    .map(|_| statements[next(statements.len())].1.clone())
+                    .collect();
+                let any = |reads: fn(&PolicyStatement) -> bool| entries.iter().any(reads);
+                let part = ChainReads {
+                    as_path_string: any(|e| e.match_as_path.is_some()),
+                    rpki_validation: any(|e| e.match_rpki_validation.is_some()),
+                    aspa_validation: any(|e| e.match_aspa_validation.is_some()),
+                    peer_context: any(|e| e.match_neighbor_set.is_some()),
+                };
+                members.push(named(
+                    "toml",
+                    Policy {
+                        entries,
+                        default_action: PolicyAction::Permit,
+                    },
+                ));
+                part
+            };
+            expected.as_path_string |= part.as_path_string;
+            expected.rpki_validation |= part.rpki_validation;
+            expected.aspa_validation |= part.aspa_validation;
+            expected.peer_context |= part.peer_context;
+        }
+        let chain = PolicyChain::from_named(members);
+        let compiled = chain.compiled();
+        assert_eq!(compiled.reads, Some(expected), "case {case}: {chain:?}");
+        let parts: Vec<_> = (0..compiled.policies.len())
+            .map(|index| (None, compiled, index))
+            .collect();
+        assert_eq!(
+            crate::compile::splice_compiled(&parts).reads,
+            Some(expected),
+            "case {case}, composed again: {chain:?}"
+        );
+        seen.insert(format!("{expected:?}"));
+    }
+    assert_eq!(seen.len(), 16, "every combination of answers occurs");
 }

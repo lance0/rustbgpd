@@ -642,11 +642,14 @@ impl ResidualArm {
         let mut gate = tagging.clone();
         gate.action = rustbgpd_policy::PolicyAction::Deny;
         gate.modifications = rustbgpd_policy::RouteModifications::default();
-        gate.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
-            addresses: vec![],
-            remote_asns: vec![65_099],
-            peer_groups: vec![],
-        });
+        gate.match_neighbor_set = Some(
+            rustbgpd_policy::NeighborSetMatch {
+                addresses: vec![],
+                remote_asns: vec![65_099],
+                peer_groups: vec![],
+            }
+            .into(),
+        );
         rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
             entries: vec![gate, tagging],
             default_action: rustbgpd_policy::PolicyAction::Deny,
@@ -2494,7 +2497,7 @@ fn flowspec_single_rule_churn(
         assert_eq!(
             manager
                 .flowspec_validation
-                .selection_candidates(&key, &manager.ribs, &manager.loc_rib, &|| {})
+                .selection_candidates(&key, &manager.ribs, &mut None, &manager.loc_rib, &|| {})
                 .len(),
             2,
             "size {size}"

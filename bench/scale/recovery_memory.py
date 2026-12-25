@@ -237,15 +237,13 @@ def write_json(path: Path, value: object) -> None:
 
 
 def retirement_control(source: str) -> str:
-    begin = "        for (_, mut stage) in vpn_group_stage.drain() {\n"
-    end = ("        crate::adj_rib_out::release_hash_map(&mut vpn_group_stage, &mut || {\n"
-           "            self.replacement_checkpoint_at(\"selection_vpn\", false);\n"
-           "        });\n")
+    begin = "            stage.retire_with(&mut |force| {\n"
+    end = "            drop(stage);\n"
     require(source.count(begin) == source.count(end) == 1, "VPN retirement control anchor drift")
-    start, stop = source.index(begin), source.index(end) + len(end)
+    start, stop = source.index(begin), source.index(end)
     require(start < stop and source[start:stop].count("stage.retire_with(") == 1,
             "VPN retirement control does not replace exactly one stage retirement")
-    return source[:start] + "        drop(vpn_group_stage);\n" + source[stop:]
+    return source[:start] + source[stop:]
 
 
 def instrument_observer(tree: Path) -> None:
@@ -1741,7 +1739,9 @@ def validate_retirement_log(path: Path, profile: str, cell: str, *, measured: bo
         require(set(phase) == {"calls", "keys", "groups", "elapsed_ns"}, "missing retirement phase")
         calls, retired, groups = (uint(phase[field], field) for field in ("calls", "keys", "groups"))
         eligible = name == "adj_rib_in" or (cell == "retirement-full" and "vpn" in profile)
-        require(calls == int(eligible) and retired == (keys if eligible else 0),
+        # The VPN stage retires once per group; older builds retired all groups at once.
+        allowed = {1, groups} if name == "vpn_stage" and eligible else {int(eligible)}
+        require(calls in allowed and retired == (keys if eligible else 0),
                 "retirement phase missing, empty or wrong cardinality")
         require((1 <= groups <= 2) if name == "vpn_stage" and eligible else groups == 0,
                 "retirement group inventory differs")

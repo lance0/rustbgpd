@@ -8,7 +8,7 @@ use crate::PeerId;
 use std::cmp::Ordering;
 use std::mem::{size_of, size_of_val};
 
-use rustbgpd_wire::{Prefix, VpnPrefix, VpnRouteKey};
+use rustbgpd_wire::{Afi, Prefix, VpnPrefix, VpnRouteKey};
 use smallvec::SmallVec;
 
 use crate::adj_rib_out::{AdjRibOut, VpnKeyVersion};
@@ -242,6 +242,10 @@ struct Snapshot {
     vpn_keys: Option<VpnKeyVersion>,
     indexed: bool,
     keyed: bool,
+    /// The list of the other family, which a later release gave some of this
+    /// one's records, and that family. It counts as one more user of that
+    /// list, and takes no key of that family itself.
+    next: Option<(SnapshotHandle, Afi)>,
 }
 
 /// A pool's VPN positions plus every VPN key change its source table made
@@ -275,14 +279,116 @@ impl Snapshot {
         }
     }
 
-    /// The key buckets of a keyed universe; empty for any other pool.
-    fn key_index(&self) -> &[u32] {
-        if self.keyed {
-            &self.slot_positions
-        } else {
-            &[]
+    /// The first position after this universe's own mask words, where the
+    /// positions of a linked one begin.
+    fn mask_end(&self) -> usize {
+        self.mask_keys().next_multiple_of(64)
+    }
+
+    /// The keys, the key buckets of a keyed universe (empty for any other
+    /// pool) and the mask position of the first key.
+    fn list(&self, base: usize) -> KeyList<'_> {
+        KeyList {
+            keys: &self.keys,
+            index: if self.keyed {
+                &self.slot_positions
+            } else {
+                &[]
+            },
+            base,
         }
     }
+}
+
+/// One list of shared keys. Key `i` has position `base + i` in a mask.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeyList<'a> {
+    keys: &'a [Key],
+    /// The key buckets; empty where lookups binary search.
+    index: &'a [u32],
+    base: usize,
+}
+
+/// The keys a mask stands for: one list, or an IPv4 list and an IPv6 list
+/// that two releases filled. A walk from 0 is in key order.
+#[derive(Clone, Copy, Debug, Default)]
+struct SharedKeys<'a> {
+    /// The only list, or the IPv4 one of two.
+    first: KeyList<'a>,
+    ipv6: Option<KeyList<'a>>,
+}
+
+impl<'a> SharedKeys<'a> {
+    /// A record's own sorted keys.
+    fn own(keys: &'a [Key]) -> Self {
+        Self {
+            first: KeyList {
+                keys,
+                ..KeyList::default()
+            },
+            ipv6: None,
+        }
+    }
+
+    /// The list that `key` can be in.
+    fn list(&self, key: &Key) -> KeyList<'a> {
+        self.ipv6
+            .filter(|_| !matches!(key, Key::Unicast(Prefix::V4(_), _)))
+            .unwrap_or(self.first)
+    }
+
+    fn position(&self, key: &Key) -> Option<usize> {
+        let list = self.list(key);
+        universe_position(list.keys, list.index, key).map(|at| list.base + at)
+    }
+
+    /// The position of `key`, given what a caller found in the record's own
+    /// list. The empty marker says nothing about a linked one.
+    fn resolve(&self, known: Option<u32>, key: &Key) -> Option<usize> {
+        match known {
+            Some(EMPTY_SLOT) if self.ipv6.is_none() => None,
+            Some(EMPTY_SLOT) | None => self.position(key),
+            Some(position) => Some(position as usize),
+        }
+    }
+
+    fn lists(&self) -> impl Iterator<Item = KeyList<'a>> + use<'a> {
+        std::iter::once(self.first).chain(self.ipv6)
+    }
+
+    fn at(&self, position: usize) -> Option<Key> {
+        self.lists()
+            .find_map(|list| list.keys.get(position.checked_sub(list.base)?).copied())
+    }
+
+    fn keyed(&self) -> bool {
+        !self.first.index.is_empty()
+    }
+
+    /// One more than the highest position of a key.
+    fn end(&self) -> usize {
+        let ends = self.lists().map(|list| list.base + list.keys.len());
+        ends.max().unwrap_or(0)
+    }
+
+    /// Key `at` in key order, with its position.
+    fn nth(&self, at: usize) -> Option<(usize, Key)> {
+        let first = self.first.keys.len();
+        let (list, at) = match self.ipv6 {
+            Some(ipv6) if at >= first => (ipv6, at - first),
+            _ => (self.first, at),
+        };
+        list.keys.get(at).map(|&key| (list.base + at, key))
+    }
+}
+
+/// Whether sorted `keys` hold a unicast key of `afi`.
+fn holds_family(keys: &[Key], afi: Afi) -> bool {
+    let ipv4 = |key: &Key| matches!(key, Key::Unicast(Prefix::V4(_), _));
+    if afi == Afi::Ipv4 {
+        return keys.first().is_some_and(ipv4);
+    }
+    matches!(keys.get(keys.partition_point(ipv4)), Some(Key::Unicast(..)))
 }
 
 #[cfg(test)]
@@ -358,9 +464,7 @@ fn universe_position(universe: &[Key], index: &[u32], key: &Key) -> Option<usize
 /// membership in the raw immutable key universe never does.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::manager) struct AdmittedKeyView<'a> {
-    universe: &'a [Key],
-    /// The universe's key buckets; empty where lookups binary search.
-    index: &'a [u32],
+    universe: SharedKeys<'a>,
     words: &'a [u64],
     sparse: &'a [Key],
     masked: usize,
@@ -378,15 +482,20 @@ impl<'a> AdmittedKeyView<'a> {
     /// Whether an empty record may still take its group's pool: it has not
     /// joined a key list that fills in pages.
     pub(in crate::manager) fn takes_group_pool(self) -> bool {
-        self.is_empty() && self.index.is_empty()
+        self.is_empty() && !self.universe.keyed()
     }
 
     fn contains_key(self, key: Key) -> bool {
-        universe_position(self.universe, self.index, &key).is_some_and(|index| {
-            self.words
-                .get(index / 64)
-                .is_some_and(|word| word & (1_u64 << (index % 64)) != 0)
-        }) || self.sparse.binary_search(&key).is_ok()
+        self.universe
+            .position(&key)
+            .is_some_and(|position| self.masked_at(position))
+            || self.sparse.binary_search(&key).is_ok()
+    }
+
+    fn masked_at(self, position: usize) -> bool {
+        self.words
+            .get(position / 64)
+            .is_some_and(|word| word & (1_u64 << (position % 64)) != 0)
     }
 
     pub(in crate::manager) fn contains(self, key: &ExactExportKey) -> bool {
@@ -396,13 +505,10 @@ impl<'a> AdmittedKeyView<'a> {
     /// Whether the unicast key of `prefix` at path ID zero is admitted, given
     /// its position in this view's universe.
     pub(in crate::manager) fn admitted_at(self, position: u32, prefix: Prefix) -> bool {
-        if position == EMPTY_SLOT {
-            !self.sparse.is_empty() && self.sparse.binary_search(&Key::Unicast(prefix, 0)).is_ok()
-        } else {
-            let index = position as usize;
-            self.words
-                .get(index / 64)
-                .is_some_and(|word| word & (1_u64 << (index % 64)) != 0)
+        let key = Key::Unicast(prefix, 0);
+        match self.universe.resolve(Some(position), &key) {
+            Some(position) => self.masked_at(position),
+            None => !self.sparse.is_empty() && self.sparse.binary_search(&key).is_ok(),
         }
     }
 
@@ -427,7 +533,8 @@ impl<'a> AdmittedKeyView<'a> {
             checkpoint(false);
             let mut new = word & !self.words.get(at).copied().unwrap_or(0);
             while new != 0 && keys.len() < limit {
-                let key = self.universe[at * 64 + new.trailing_zeros() as usize];
+                let position = at * 64 + new.trailing_zeros() as usize;
+                let key = self.universe.at(position).expect("a set bit has a key");
                 if lacks(&key) {
                     keys.push(key);
                 }
@@ -453,7 +560,9 @@ impl<'a> AdmittedKeyView<'a> {
     /// is admitted: one lookup serves the admission test and the commit of
     /// the key's row.
     pub(in crate::manager) fn locate_unicast(self, prefix: Prefix) -> (u32, bool) {
-        let position = universe_position(self.universe, self.index, &Key::Unicast(prefix, 0))
+        let position = self
+            .universe
+            .position(&Key::Unicast(prefix, 0))
             .and_then(|position| u32::try_from(position).ok())
             .unwrap_or(EMPTY_SLOT);
         let admitted = self.admitted_at(position, prefix);
@@ -478,8 +587,9 @@ impl<'a> AdmittedKeyView<'a> {
     }
 
     #[cfg(test)]
-    pub(in crate::manager) fn outside(position: Option<u32>) -> bool {
-        position.is_none_or(|position| position == EMPTY_SLOT)
+    pub(in crate::manager) fn outside(self, prefix: Prefix, position: Option<u32>) -> bool {
+        let key = Key::Unicast(prefix, 0);
+        position.is_none_or(|at| self.universe.resolve(Some(at), &key).is_none())
     }
 
     /// Visit one prefix's admitted path IDs without walking unrelated keys.
@@ -492,24 +602,30 @@ impl<'a> AdmittedKeyView<'a> {
         let lower = Key::Unicast(prefix, 0);
         // Path ID zero is the prefix's lowest key: where the universe holds
         // it, its bucket names the lower bound.
-        let begin = (!self.index.is_empty())
-            .then(|| universe_position(self.universe, self.index, &lower))
+        let list = self.universe.list(&lower);
+        let begin = (!list.index.is_empty())
+            .then(|| universe_position(list.keys, list.index, &lower))
             .flatten()
             .unwrap_or_else(|| {
-                self.universe.partition_point(|key| {
+                list.keys.partition_point(|key| {
                     checkpoint(false);
                     *key < lower
                 })
             });
-        for (index, key) in self.universe.iter().enumerate().skip(begin) {
+        // Counted where the list is read, so keys that a walk only skips count too.
+        let keys = list.keys[begin..].iter().inspect(|_| {
             checkpoint(false);
+            #[cfg(test)]
+            crate::manager::slice_timing::record_work("prefix_walk_keys", 1);
+        });
+        for (position, key) in (list.base + begin..).zip(keys) {
             let Key::Unicast(key_prefix, path_id) = key else {
                 break;
             };
             if *key_prefix != prefix {
                 break;
             }
-            if self.words[index / 64] & (1_u64 << (index % 64)) != 0 {
+            if self.masked_at(position) {
                 visit(*path_id);
             }
         }
@@ -540,16 +656,16 @@ impl<'a> AdmittedKeyView<'a> {
     ) -> (Vec<Key>, Option<Key>, usize) {
         let start =
             |keys: &[Key]| after.map_or(0, |after| keys.partition_point(|key| *key <= after));
-        let (mut base, mut sparse) = (start(self.universe), start(self.sparse));
+        let mut base = self.universe.lists().map(|list| start(list.keys)).sum();
+        let mut sparse = start(self.sparse);
         let mut admitted = Vec::new();
         let mut last = None;
         for visited in 0..visits {
-            let (key, admit) = match (self.universe.get(base), self.sparse.get(sparse)) {
+            let (key, admit) = match (self.universe.nth(base), self.sparse.get(sparse)) {
                 (None, None) => return (admitted, None, visited),
-                (Some(&key), next) if next.is_none_or(|next| key < *next) => {
-                    let index = base;
+                (Some((position, key)), next) if next.is_none_or(|next| key < *next) => {
                     base += 1;
-                    (key, self.words[index / 64] & (1_u64 << (index % 64)) != 0)
+                    (key, self.masked_at(position))
                 }
                 (_, next) => {
                     sparse += 1;
@@ -561,7 +677,7 @@ impl<'a> AdmittedKeyView<'a> {
             }
             last = Some(key);
         }
-        let done = base == self.universe.len() && sparse == self.sparse.len();
+        let done = self.universe.nth(base).is_none() && sparse == self.sparse.len();
         (admitted, if done { None } else { last }, visits)
     }
 
@@ -593,13 +709,12 @@ impl<'a> AdmittedKeyView<'a> {
         let mut sparse_index = 0;
         let mut pending_base = None;
         std::iter::from_fn(move || {
-            while pending_base.is_none() && base_index < self.universe.len() {
+            while pending_base.is_none()
+                && let Some((position, key)) = self.universe.nth(base_index)
+            {
                 checkpoint(false);
-                let index = base_index;
                 base_index += 1;
-                if self.words[index / 64] & (1_u64 << (index % 64)) != 0 {
-                    pending_base = Some(self.universe[index]);
-                }
+                pending_base = self.masked_at(position).then_some(key);
             }
             let sparse = self.sparse.get(sparse_index).copied();
             let key = match (pending_base, sparse) {
@@ -621,8 +736,7 @@ impl<'a> AdmittedKeyView<'a> {
 impl AdmittedKeys {
     pub(in crate::manager) fn view(&self) -> AdmittedKeyView<'_> {
         AdmittedKeyView {
-            universe: &[],
-            index: &[],
+            universe: SharedKeys::default(),
             words: &[],
             sparse: &self.0,
             masked: 0,
@@ -804,16 +918,11 @@ impl AdmittedRecovery {
         if record.state != State::Complete(None) {
             return None;
         }
-        let (universe, index) = match record.snapshot {
-            Some(handle) => {
-                let snapshot = self.snapshots.get(self.snapshot_index(handle)?)?;
-                (snapshot.keys.as_slice(), snapshot.key_index())
-            }
-            None => (&[][..], &[][..]),
-        };
+        if let Some(handle) = record.snapshot {
+            self.snapshot_index(handle)?;
+        }
         Some(AdmittedKeyView {
-            universe,
-            index,
+            universe: Self::universe(&self.snapshots, record.snapshot, record.words.len()),
             words: &record.words,
             sparse: &record.keys.0,
             masked: record.masked,
@@ -856,18 +965,42 @@ impl AdmittedRecovery {
             .ok()
     }
 
-    /// A record's universe keys and their key buckets, borrowing only the pool.
-    fn universe(snapshots: &Snapshots, handle: Option<SnapshotHandle>) -> (&[Key], &[u32]) {
-        handle
-            .and_then(|handle| {
-                snapshots
-                    .binary_search_by_key(&handle.0, |snapshot| snapshot.handle.0)
-                    .ok()
-            })
-            .map_or((&[], &[]), |index| {
-                let snapshot = &snapshots[index];
-                (snapshot.keys.as_slice(), snapshot.key_index())
-            })
+    /// The universe `handle` and the one linked to it, if a mask of `words`
+    /// words covers both.
+    fn universe_pair(
+        snapshots: &Snapshots,
+        handle: Option<SnapshotHandle>,
+        words: usize,
+    ) -> Option<(&Snapshot, Option<(&Snapshot, Afi)>)> {
+        let find = |handle: SnapshotHandle| {
+            let at = snapshots.binary_search_by_key(&handle.0, |snapshot| snapshot.handle.0);
+            at.ok().map(|index| &snapshots[index])
+        };
+        let own = find(handle?)?;
+        let next = own
+            .next
+            .filter(|_| words * 64 > own.mask_end())
+            .and_then(|(next, afi)| Some((find(next)?, afi)));
+        Some((own, next))
+    }
+
+    /// The keys a mask of `words` words over `handle` stands for, borrowing
+    /// only the pool.
+    fn universe(
+        snapshots: &Snapshots,
+        handle: Option<SnapshotHandle>,
+        words: usize,
+    ) -> SharedKeys<'_> {
+        let Some((own, next)) = Self::universe_pair(snapshots, handle, words) else {
+            return SharedKeys::default();
+        };
+        let list = own.list(0);
+        let next = next.map(|(next, afi)| (next.list(own.mask_end()), afi));
+        let (first, ipv6) = match next {
+            Some((next, Afi::Ipv4)) => (next, Some(list)),
+            _ => (list, next.map(|(next, _)| next)),
+        };
+        SharedKeys { first, ipv6 }
     }
 
     #[cfg(feature = "bench-internals")]
@@ -888,6 +1021,7 @@ impl AdmittedRecovery {
         &self.records[start..end]
     }
 
+    #[cfg(test)]
     fn pool_charge(&self, handle: SnapshotHandle) -> usize {
         self.snapshots[self.snapshot_index(handle).expect("referenced snapshot")].charge()
     }
@@ -896,16 +1030,33 @@ impl AdmittedRecovery {
         self.charge_records(self.peer_records(index))
     }
 
+    /// What a record's universe adds to its peer's bytes: of two linked ones
+    /// the larger. The daemon's bytes have each universe once.
+    fn list_charge(&self, record: &Record) -> usize {
+        Self::universe_pair(&self.snapshots, record.snapshot, record.words.len())
+            .map_or(0, |(own, next)| {
+                own.charge().max(next.map_or(0, |(next, _)| next.charge()))
+            })
+    }
+
     fn charge_records(&self, records: &[Record]) -> usize {
-        let mut previous = None;
+        let mut previous = (None, 0);
         records
             .iter()
             .map(|r| {
-                let pool = r.snapshot.filter(|&h| Some(h) != previous);
-                previous = r.snapshot;
-                r.charge() + pool.map_or(0, |h| self.pool_charge(h))
+                let list = self.list_charge(r);
+                let counted = previous.1 * usize::from(r.snapshot == previous.0);
+                previous = (r.snapshot, list);
+                r.charge() + list.saturating_sub(counted)
             })
             .sum()
+    }
+
+    /// The peer's bytes with `list` more bytes of a universe. One that this
+    /// record links to its own adds only what it is larger.
+    fn charge_with_list(&self, index: usize, list: usize) -> Option<usize> {
+        self.peer_charge(index)
+            .checked_add(list.saturating_sub(self.list_charge(&self.records[index])))
     }
 
     /// Unicast slots plus VPN buckets for a pool of `count` keys over `table`.
@@ -1007,8 +1158,7 @@ impl AdmittedRecovery {
             .and_then(|n| n.checked_add(size_of::<Keys>()))
             .ok_or_else(Self::overflow)?;
         let attempted_peer = self
-            .peer_charge(index)
-            .checked_add(temporary)
+            .charge_with_list(index, temporary)
             .and_then(|n| n.checked_add(size_of::<Snapshot>()))
             .ok_or_else(Self::overflow)?;
         let daemon = self
@@ -1270,6 +1420,7 @@ impl AdmittedRecovery {
             vpn_keys: slot_source.map(AdjRibOut::vpn_key_version),
             indexed: slot_source.is_some(),
             keyed,
+            next: None,
         });
         checkpoint(true);
         self.next_snapshot = id.checked_add(1);
@@ -1284,12 +1435,18 @@ impl AdmittedRecovery {
         if self.snapshots[index].references != 0 {
             return;
         }
+        let next = self.snapshots[index].next;
         let bytes = self.snapshots[index].keys.capacity() * size_of::<Key>()
             + self.snapshots[index].slot_positions.capacity() * size_of::<u32>();
         checkpoint(true);
         drop(self.snapshots.remove(index));
         self.used -= bytes;
         checkpoint(true);
+        if let Some((next, _)) = next {
+            let index = self.snapshot_index(next).expect("linked universe");
+            self.snapshots[index].references -= 1;
+            self.release_snapshot(next, checkpoint);
+        }
         if self.snapshots.is_empty() {
             let headers = self.snapshots.capacity() * size_of::<Snapshot>();
             checkpoint(true);
@@ -1512,8 +1669,7 @@ impl AdmittedRecovery {
             .checked_mul(size_of::<u64>())
             .ok_or_else(Self::overflow)?;
         let attempted_peer = self
-            .peer_charge(index)
-            .checked_add(snapshot_charge)
+            .charge_with_list(index, snapshot_charge)
             .and_then(|n| n.checked_add(bytes))
             .and_then(|n| n.checked_add(size_of::<Words>()))
             .ok_or_else(Self::overflow)?;
@@ -1524,6 +1680,8 @@ impl AdmittedRecovery {
         self.check(peer, attempted_peer, daemon)?;
         self.used = daemon;
         self.peak = self.peak.max(daemon);
+        // A mask that grows is copied.
+        let old = self.records[index].words.capacity() * size_of::<u64>();
         checkpoint(true);
         let failed = !self.allocation_permitted()
             || self.records[index].words.try_grow(actual_words).is_err();
@@ -1537,7 +1695,7 @@ impl AdmittedRecovery {
                 attempted_daemon_bytes: daemon,
             });
         }
-        self.used -= size_of::<Words>();
+        self.used -= old + size_of::<Words>();
         Ok(())
     }
 
@@ -2540,7 +2698,7 @@ impl AdmittedRecovery {
         table_rows: usize,
         shared: Option<SnapshotHandle>,
     ) -> Result<Option<SnapshotHandle>, Failure> {
-        let handle = self.join_key_list(peer, table_rows, shared, &mut |_| {})?;
+        let handle = self.join_key_list(peer, None, table_rows, shared, &mut |_| {})?;
         if handle.is_some() {
             let index = self.index(peer).expect("joined record");
             self.records[index].initial_replay = true;
@@ -2551,10 +2709,12 @@ impl AdmittedRecovery {
     /// Give `peer`'s empty record one bit per key of the `shared` list, or of
     /// a new list with room for `table_rows` keys if that one is gone. The
     /// list is charged once and goes with the last record that uses it.
-    /// `None` when the record is not complete and empty.
+    /// For a release, which names its `family`, a record can also take the
+    /// list beside the one of the other family. `None` when it takes none.
     pub(in crate::manager) fn join_key_list(
         &mut self,
         peer: PeerId,
+        family: Option<Afi>,
         table_rows: usize,
         shared: Option<SnapshotHandle>,
         checkpoint: &mut impl FnMut(bool),
@@ -2563,10 +2723,15 @@ impl AdmittedRecovery {
             return Ok(None);
         };
         let record = &self.records[index];
-        if record.state != State::Complete(None)
-            || record.entries() != 0
-            || record.snapshot.is_some()
-        {
+        if record.state != State::Complete(None) {
+            return Ok(None);
+        }
+        if record.snapshot.is_some() {
+            return family.map_or(Ok(None), |family| {
+                self.link_key_list(index, family, table_rows, shared, checkpoint)
+            });
+        }
+        if record.entries() != 0 {
             return Ok(None);
         }
         let rows = shared
@@ -2584,6 +2749,65 @@ impl AdmittedRecovery {
         )
     }
 
+    /// Link the `shared` list of `family`, or a new one with room for `rows`
+    /// keys, to the list a record masks, and extend its mask by the whole
+    /// room of the new list. The keys and bits it has stay in place. A
+    /// refusal leaves the record as it was, and it notes its own keys.
+    fn link_key_list(
+        &mut self,
+        index: usize,
+        family: Afi,
+        rows: usize,
+        shared: Option<SnapshotHandle>,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<Option<SnapshotHandle>, Failure> {
+        let record = &self.records[index];
+        let peer = record.peer;
+        let Some(first) = record.snapshot.and_then(|h| self.snapshot_index(h)) else {
+            return Ok(None);
+        };
+        let shared = shared.and_then(|handle| self.snapshot_index(handle));
+        let own = &self.snapshots[first];
+        let end = own.mask_end();
+        // The new list has no link yet, so the references make no circle.
+        // It takes no key that a record on it noted itself, but one that comes
+        // later can have such a key already.
+        if !own.keyed
+            || record.words.len() * 64 > end
+            || holds_family(&own.keys, family)
+            || shared.is_some_and(|i| {
+                let list = &self.snapshots[i];
+                let filled = !list.keys.is_empty();
+                i == first || list.next.is_some() || filled && holds_family(&record.keys.0, family)
+            })
+            || own.next.is_some_and(|(next, _)| {
+                shared.is_none_or(|index| self.snapshots[index].handle != next)
+            })
+        {
+            return Ok(None);
+        }
+        let handle = match shared {
+            Some(shared) => self.snapshots[shared].handle,
+            None => self.create_snapshot(peer, rows, std::iter::empty(), None, true, checkpoint)?,
+        };
+        let next = self.snapshot_index(handle).expect("live universe");
+        let room = self.snapshots[next].mask_end();
+        let charge = self.snapshots[next].charge();
+        let words = (end + room) / 64;
+        if let Err(error) = self.reserve_mask(index, words, charge, checkpoint) {
+            // Only a list without a user goes.
+            self.release_snapshot(handle, checkpoint);
+            return Err(error);
+        }
+        self.records[index].words.resize(words, 0);
+        checkpoint(true);
+        if self.snapshots[first].next.is_none() {
+            self.snapshots[first].next = Some((handle, family));
+            self.snapshots[next].references += 1;
+        }
+        Ok(Some(handle))
+    }
+
     /// Every key any list holds, shared or a client's own.
     #[cfg(test)]
     pub(in crate::manager) fn stored_keys(&self) -> usize {
@@ -2596,12 +2820,45 @@ impl AdmittedRecovery {
     #[cfg(test)]
     pub(in crate::manager) fn keys_noted_twice(&self) -> usize {
         let twice = |record: &Record| {
-            let (list, index) = Self::universe(&self.snapshots, record.snapshot);
+            let list = Self::universe(&self.snapshots, record.snapshot, record.words.len());
             let own = record.keys.0.iter();
-            own.filter(|key| !index.is_empty() && universe_position(list, index, key).is_some())
+            own.filter(|key| list.keyed() && list.position(key).is_some())
                 .count()
         };
         self.records.iter().map(twice).sum()
+    }
+
+    /// The bytes and keys counted are those that exist, and each list has as
+    /// many references as users: records on it and lists linked to it.
+    #[cfg(test)]
+    pub(in crate::manager) fn check_accounting(&self) {
+        let key = size_of::<Key>();
+        let mut bytes = size_of::<Self>()
+            + self.records.capacity() * size_of::<Record>()
+            + self.snapshots.capacity() * size_of::<Snapshot>();
+        let mut entries = 0;
+        for record in &self.records {
+            bytes += record.keys.0.capacity() * key + record.words.capacity() * 8;
+            let bits: u32 = record.words.iter().map(|word| word.count_ones()).sum();
+            assert_eq!(record.masked, bits as usize, "{}: masked keys", record.peer);
+            entries += record.masked + record.keys.0.len();
+        }
+        for list in &self.snapshots {
+            bytes += list.keys.capacity() * key + list.slot_positions.capacity() * 4;
+            let on = |handle: Option<SnapshotHandle>| handle == Some(list.handle);
+            let records = self.records.iter().filter(|r| on(r.snapshot)).count();
+            let links = self.snapshots.iter().filter_map(|other| other.next);
+            let links = links.filter(|(next, _)| on(Some(*next))).count();
+            assert_eq!(list.references, records + links, "users of a list");
+            assert!(list.references > 0, "a list without a user");
+        }
+        assert_eq!((self.used, self.entries), (bytes, entries), "bytes, keys");
+    }
+
+    /// Lists that have another one linked.
+    #[cfg(test)]
+    pub(in crate::manager) fn linked_lists(&self) -> usize {
+        self.snapshots.iter().filter(|s| s.next.is_some()).count()
     }
 
     /// Live replay universes.
@@ -2746,9 +3003,7 @@ impl AdmittedRecovery {
             return ReplayRoom::Never;
         };
         let parked = self.parked_index(peer).map(|i| &self.records[i]);
-        let parked_bytes = parked.map_or(0, |r| {
-            r.charge() + r.snapshot.map_or(0, |h| self.pool_charge(h))
-        });
+        let parked_bytes = parked.map_or(0, |r| r.charge() + self.list_charge(r));
         let peer_growth = shared.map_or(alone, |pool| {
             member.saturating_add(if parked.is_some_and(|r| r.snapshot == Some(pool.handle)) {
                 0
@@ -2850,7 +3105,12 @@ impl AdmittedRecovery {
         let overlays: Vec<_> = self
             .records
             .iter()
-            .filter(|record| record.snapshot == Some(handle))
+            .filter(|record| {
+                record.snapshot == Some(handle)
+                    || Self::universe_pair(&self.snapshots, record.snapshot, record.words.len())
+                        .and_then(|(_, next)| next)
+                        .is_some_and(|(next, _)| next.handle == handle)
+            })
             .map(|record| {
                 let held = &record.keys.0[..];
                 let from = held.partition_point(|key| Some(key) < first);
@@ -2862,13 +3122,15 @@ impl AdmittedRecovery {
         let Snapshot {
             keys: universe,
             slot_positions,
+            next,
             ..
         } = &mut self.snapshots[snapshot];
         for key in keys {
             if universe.len() == universe.capacity() {
                 break;
             }
-            if universe.last().is_some_and(|last| key <= *last)
+            if next.is_some_and(|(_, afi)| holds_family(&[key], afi))
+                || universe.last().is_some_and(|last| key <= *last)
                 || overlays.iter().any(|held| {
                     #[cfg(test)]
                     crate::manager::slice_timing::record_work("overlay_searches", 1);
@@ -2893,40 +3155,43 @@ impl AdmittedRecovery {
         handle: SnapshotHandle,
         prefixes: impl Iterator<Item = Prefix>,
     ) -> Vec<u32> {
-        let (universe, index) = Self::universe(&self.snapshots, Some(handle));
+        let universe = Self::universe(&self.snapshots, Some(handle), 0);
         prefixes
             .map(|prefix| {
-                universe_position(universe, index, &Key::Unicast(prefix, 0))
+                universe
+                    .position(&Key::Unicast(prefix, 0))
                     .and_then(|position| u32::try_from(position).ok())
                     .unwrap_or(EMPTY_SLOT)
             })
             .collect()
     }
 
-    /// The pool `peer`'s complete record masks, if it is not a flat list.
-    pub(in crate::manager) fn record_pool(&self, peer: PeerId) -> Option<SnapshotHandle> {
+    /// The pool `peer`'s complete record masks, if it is not a flat list, and
+    /// the words of that mask: they tell whether it covers a linked list too.
+    pub(in crate::manager) fn record_pool(&self, peer: PeerId) -> Option<(SnapshotHandle, usize)> {
         self.get(&peer)?;
-        self.records[self.index(peer).ok()?].snapshot
+        let record = &self.records[self.index(peer).ok()?];
+        Some((record.snapshot?, record.words.len()))
     }
 
-    /// Resolve announced rows, each with its source, against pool `handle`.
-    /// `own_rows` names the sources that can be members too.
+    /// Resolve announced rows, each with its source, against the keys of a
+    /// [`Self::record_pool`]. `own_rows` names the sources that can be members too.
     pub(in crate::manager) fn pool_keys(
         &self,
-        handle: SnapshotHandle,
+        (handle, words): (SnapshotHandle, usize),
         rows: impl Iterator<Item = (Key, PeerId)>,
         own_rows: impl Fn(&PeerId) -> bool,
         checkpoint: &mut impl FnMut(bool),
     ) -> PoolKeys {
-        let (universe, index) = Self::universe(&self.snapshots, Some(handle));
+        let universe = Self::universe(&self.snapshots, Some(handle), words);
         let mut keys = PoolKeys {
-            words: vec![0; universe.len().div_ceil(64)],
+            words: vec![0; universe.end().div_ceil(64)],
             outside: Vec::new(),
             own: crate::fast_hash::FastMap::default(),
         };
         for (key, source) in rows {
             checkpoint(false);
-            match universe_position(universe, index, &key) {
+            match universe.position(&key) {
                 Some(position) => keys.words[position / 64] |= 1_u64 << (position % 64),
                 None => keys.outside.push(key),
             }
@@ -3121,7 +3386,7 @@ impl AdmittedRecovery {
 
     fn union_len<A>(
         keys: &[Key],
-        (universe, key_index): (&[Key], &[u32]),
+        universe: SharedKeys<'_>,
         announcements: A,
         checkpoint: &mut impl FnMut(bool),
     ) -> Result<usize, Failure>
@@ -3133,9 +3398,7 @@ impl AdmittedRecovery {
         // below any readiness budget, and is not worth a seam per comparison.
         for key in announcements {
             checkpoint(false);
-            if universe_position(universe, key_index, &key).is_none()
-                && keys.binary_search(&key).is_err()
-            {
+            if universe.position(&key).is_none() && keys.binary_search(&key).is_err() {
                 len = len.checked_add(1).ok_or_else(Self::overflow)?;
             }
         }
@@ -3156,10 +3419,10 @@ impl AdmittedRecovery {
         let Some(index) = self.complete_index(peer, checkpoint)? else {
             return Ok(false);
         };
-        let (universe, key_index) = Self::universe(&self.snapshots, self.records[index].snapshot);
+        let record = &self.records[index];
         let len = Self::union_len(
-            &self.records[index].keys.0,
-            (universe, key_index),
+            &record.keys.0,
+            Self::universe(&self.snapshots, record.snapshot, record.words.len()),
             announcements,
             checkpoint,
         );
@@ -3181,10 +3444,11 @@ impl AdmittedRecovery {
         let Some(index) = self.complete_index(peer, checkpoint)? else {
             return Ok(false);
         };
-        let keys = &self.records[index].keys.0;
+        let record = &self.records[index];
+        let keys = &record.keys.0;
+        let universe = Self::universe(&self.snapshots, record.snapshot, record.words.len());
         #[cfg(test)]
         let exact = {
-            let universe = Self::universe(&self.snapshots, self.records[index].snapshot);
             let mut len = None;
             uncounted(|| {
                 let keys_only = rows.clone().map(|(key, _)| key);
@@ -3194,7 +3458,7 @@ impl AdmittedRecovery {
         };
         let outside = rows
             .filter(|(key, position)| {
-                position.is_none_or(|position| position == EMPTY_SLOT)
+                position.is_none_or(|at| universe.resolve(Some(at), key).is_none())
                     && keys.binary_search(key).is_err()
             })
             .count();
@@ -3255,16 +3519,17 @@ impl AdmittedRecovery {
     /// A sorted stream keeps its matched position; only its first lookup needs
     /// a lower bound, so a small withdrawal does not walk the whole universe.
     fn sorted_match(
-        (keys, key_index): (&[Key], &[u32]),
+        universe: SharedKeys<'_>,
         cursor: &mut Option<usize>,
         key: Key,
         paged: bool,
         checkpoint: &mut impl FnMut(bool),
     ) -> Option<usize> {
         // Two repairs can be at opposite ends of a whole shared key list.
-        if paged || !key_index.is_empty() {
-            return universe_position(keys, key_index, &key);
+        if paged || universe.keyed() {
+            return universe.position(&key);
         }
+        let keys = universe.first.keys;
         let position = cursor.get_or_insert_with(|| {
             keys.partition_point(|prior| {
                 checkpoint(false);
@@ -3363,8 +3628,8 @@ impl AdmittedRecovery {
         let Some(index) = self.complete_index(peer, checkpoint)? else {
             return Ok(false);
         };
-        let (universe, key_index) = Self::universe(&self.snapshots, self.records[index].snapshot);
         let record = &self.records[index];
+        let universe = Self::universe(&self.snapshots, record.snapshot, record.words.len());
         let mut previous = None;
         let mut base_cursor = None;
         let mut sparse_cursor = None;
@@ -3374,7 +3639,7 @@ impl AdmittedRecovery {
                 return Err(self.fail(index, self.missing_proof(peer), checkpoint));
             }
             let admitted = if let Some(position) = Self::sorted_match(
-                (universe, key_index),
+                universe,
                 &mut base_cursor,
                 key,
                 record.initial_replay,
@@ -3383,7 +3648,7 @@ impl AdmittedRecovery {
                 record.words[position / 64] & (1_u64 << (position % 64)) != 0
             } else {
                 Self::sorted_match(
-                    (&record.keys.0, &[]),
+                    SharedKeys::own(&record.keys.0),
                     &mut sparse_cursor,
                     key,
                     record.initial_replay,
@@ -3406,21 +3671,16 @@ impl AdmittedRecovery {
         {
             return Ok(false);
         }
-        let (universe, key_index) = Self::universe(&self.snapshots, self.records[index].snapshot);
         let record = &mut self.records[index];
+        let universe = Self::universe(&self.snapshots, record.snapshot, record.words.len());
         let prior = record.entries();
         // Every key the mutation touches passes a checkpoint.
         let mut visits = 0;
-        let applied = Self::apply_reserved_keys(
-            record,
-            (universe, key_index),
-            announcements,
-            withdrawals,
-            &mut |slice| {
+        let applied =
+            Self::apply_reserved_keys(record, universe, announcements, withdrawals, &mut |slice| {
                 visits += 1;
                 checkpoint(slice);
-            },
-        );
+            });
         #[cfg(test)]
         crate::manager::slice_timing::record_work("admitted_proof_visits", visits);
         #[cfg(not(test))]
@@ -3434,7 +3694,7 @@ impl AdmittedRecovery {
 
     fn apply_reserved_keys<A, W>(
         record: &mut Record,
-        (universe, key_index): (&[Key], &[u32]),
+        universe: SharedKeys<'_>,
         announcements: A,
         withdrawals: W,
         checkpoint: &mut impl FnMut(bool),
@@ -3449,7 +3709,7 @@ impl AdmittedRecovery {
         for key in withdrawals.clone() {
             checkpoint(false);
             if let Some(position) = Self::sorted_match(
-                (universe, key_index),
+                universe,
                 &mut base_cursor,
                 key,
                 record.initial_replay,
@@ -3467,13 +3727,8 @@ impl AdmittedRecovery {
         let mut needs_sort = false;
         for (key, known) in announcements {
             checkpoint(false);
-            let position = match known {
-                // The caller resolved the key against this universe.
-                Some(position) => (position != EMPTY_SLOT).then_some(position as usize),
-                None => universe_position(universe, key_index, &key),
-            };
-            if let Some(position) = position {
-                debug_assert_eq!(universe.get(position), Some(&key));
+            if let Some(position) = universe.resolve(known, &key) {
+                debug_assert_eq!(universe.at(position), Some(key));
                 let bit = 1_u64 << (position % 64);
                 let Some(word) = record.words.get_mut(position / 64) else {
                     return false;
@@ -3892,7 +4147,7 @@ mod tests {
         assert_eq!(ledger.replay_universe_capacity(universe), None);
         assert_eq!(ledger.replay_universe_capacity(separate), Some(rows));
         assert!(ledger.get(&who).unwrap().is_empty());
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         ledger.remove(&who);
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
     }
@@ -3942,7 +4197,7 @@ mod tests {
             ledger.get(&who).unwrap().iter().collect::<Vec<_>>(),
             [key(99).into()]
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     /// The hand-written `Key` order must equal the derived order it replaced:
@@ -4078,8 +4333,7 @@ mod tests {
         }
         let sparse = [Key::Unicast(v4, 3)];
         let view = AdmittedKeyView {
-            universe: &universe,
-            index: &[],
+            universe: SharedKeys::own(&universe),
             words: &words,
             sparse: &sparse,
             masked: 2,
@@ -4179,7 +4433,7 @@ mod tests {
                 .iter()
                 .eq((0..=1_025).map(|n| slot_key(n).into()))
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -4203,7 +4457,7 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(ledger.get(&who).unwrap().len(), 11_024);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -4240,7 +4494,7 @@ mod tests {
         assert!(proof.iter().eq((1_024..8_704).map(|n| slot_key(n).into())));
         assert_eq!(proof.sparse.len(), 7_680);
         assert_eq!(ledger.bytes(), before);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -4302,7 +4556,7 @@ mod tests {
             } else {
                 assert_eq!(proof.words.last(), Some(&1));
             }
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
             assert!(ledger.remove(&who));
             assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
         }
@@ -4345,7 +4599,7 @@ mod tests {
             assert!(!view.contains(&slot_key(1).into()));
             assert!(view.contains(&slot_key(rows).into()));
             moved.push((movement() - before) * size_of::<Key>());
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
         }
         assert_eq!(moved, [0, 0], "bytes moved by the same front edit");
     }
@@ -4517,9 +4771,9 @@ mod tests {
         );
         assert_eq!(ledger.initial_replay_sparse_len(who), Some(2));
         assert_eq!(ledger.bytes(), charge);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         assert!(ledger.remove(&who));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
     }
 
@@ -4651,7 +4905,7 @@ mod tests {
         assert_eq!(admitted(&ledger, a), [key(1).into(), outside.into()]);
         assert_eq!(admitted(&ledger, b), [key(2).into(), key(3).into()]);
         assert!(!ledger.get(&b).unwrap().contains(&outside.into()));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
 
         // B withdraws a key only A admitted: B's proof fails closed alone.
         assert_eq!(
@@ -4666,7 +4920,7 @@ mod tests {
             ledger.replay_universe_capacity(universe),
             Some(rows as usize)
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
 
         // A late joiner naming the live universe shares it; a retired one
         // is replaced, never revived.
@@ -4687,7 +4941,7 @@ mod tests {
         assert!(ledger.remove(&late));
         assert_eq!(ledger.replay_universe_capacity(universe), None);
         assert!(ledger.snapshots.is_empty());
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         ledger.insert_empty(late).unwrap();
         let fresh = ledger
             .begin_initial_replay(late, 64, Some(universe))
@@ -4695,6 +4949,243 @@ mod tests {
             .unwrap();
         assert_ne!(fresh, universe);
         assert_eq!(ledger.replay_universe_capacity(fresh), Some(64));
+    }
+
+    /// Every third address of a family, so there are keys between the listed.
+    fn family_key(afi: Afi, n: u32) -> Key {
+        let prefix = match afi {
+            Afi::Ipv4 => Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(n), 32)),
+            _ => Prefix::V6(Ipv6Prefix::new(Ipv6Addr::from(u128::from(n)), 128)),
+        };
+        Key::Unicast(prefix, 0)
+    }
+
+    /// Two members on linked lists of `rows` keys, of which only the first
+    /// `listed` have come. The second member has just the later family.
+    fn linked_ledger(families: [Afi; 2], rows: [u32; 2], listed: [u32; 2]) -> AdmittedRecovery {
+        let mut ledger = AdmittedRecovery::new();
+        for n in 1..=2 {
+            ledger.insert_empty(peer(n)).unwrap();
+        }
+        let mut lists = [None; 2];
+        for (at, afi) in families.into_iter().enumerate() {
+            for who in [peer(1), peer(2)].into_iter().take(at + 1) {
+                let rows = rows[at] as usize;
+                let joined = ledger.join_key_list(who, Some(afi), rows, lists[at], &mut |_| {});
+                lists[at] = joined.unwrap();
+                assert!(lists[at].is_some());
+                ledger.check_accounting();
+            }
+        }
+        for ((afi, list), listed) in families.into_iter().zip(lists).zip(listed) {
+            let keys = (0..listed).map(|n| family_key(afi, 3 * n));
+            assert!(ledger.extend_initial_replay_universe(list.unwrap(), keys));
+        }
+        ledger
+    }
+
+    #[test]
+    fn a_record_on_two_linked_lists_reads_like_one_sorted_set() {
+        use std::collections::BTreeSet;
+
+        let mut rng = 7_u64;
+        let mut pick = |bound: u32| {
+            rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            u32::try_from((rng >> 33) % u64::from(bound)).unwrap()
+        };
+        let orders = [[Afi::Ipv4, Afi::Ipv6], [Afi::Ipv6, Afi::Ipv4]];
+        let shapes = [
+            ([100, 70], [100, 70]),
+            ([64, 200], [40, 130]),
+            ([1, 1], [0, 1]),
+        ];
+        for (families, (rows, listed)) in orders
+            .into_iter()
+            .flat_map(|order| shapes.map(|shape| (order, shape)))
+        {
+            let mut ledger = linked_ledger(families, rows, listed);
+            let mut models = [BTreeSet::new(), BTreeSet::new()];
+            for step in 0..300 {
+                for (at, model) in models.iter_mut().enumerate() {
+                    let who = peer(u8::try_from(at).unwrap() + 1);
+                    let mut keys = BTreeSet::new();
+                    for _ in 0..pick(12) {
+                        let afi = families[if at == 1 { 1 } else { pick(2) as usize }];
+                        keys.insert(family_key(afi, pick(700)));
+                    }
+                    let (gone, new): (Vec<_>, Vec<_>) =
+                        keys.into_iter().partition(|key| model.contains(key));
+                    ledger
+                        .apply_admitted(who, new.iter().copied(), gone.iter().copied())
+                        .unwrap();
+                    model.extend(new);
+                    model.retain(|key| !gone.contains(key));
+                    let view = ledger.get(&who).unwrap();
+                    let expected: Vec<_> = model.iter().copied().collect();
+                    let read: Vec<_> = view.iter().collect();
+                    assert_eq!(
+                        read,
+                        expected.iter().map(|k| (*k).into()).collect::<Vec<_>>()
+                    );
+                    let (mut after, mut swept) = (None, vec![]);
+                    loop {
+                        let (page, last, _) = view.sweep_unicast(after, 17);
+                        swept.extend(page);
+                        let Some(last) = last else { break };
+                        after = Some(last);
+                    }
+                    assert_eq!(swept, expected, "step {step}");
+                    for afi in families {
+                        for n in 0..30 {
+                            let key = family_key(afi, pick(700) + n);
+                            let Key::Unicast(prefix, _) = key else {
+                                unreachable!()
+                            };
+                            let held = model.contains(&key);
+                            assert_eq!(view.contains(&key.into()), held);
+                            assert_eq!(view.locate_unicast(prefix).1, held);
+                            // A cohort resolves its rows against the first list.
+                            if afi != families[at] {
+                                assert_eq!(view.admitted_at(EMPTY_SLOT, prefix), held);
+                            }
+                            let paths = view.unicast_prefix_paths(prefix, &mut |_| {});
+                            assert_eq!(paths, usize::from(held));
+                        }
+                    }
+                    let pool = ledger.record_pool(who).unwrap();
+                    let wanted: BTreeSet<_> = (0..40)
+                        .map(|_| family_key(families[pick(2) as usize], pick(700)))
+                        .collect();
+                    let rows = wanted.iter().map(|key| (*key, peer(9)));
+                    let announced = ledger.pool_keys(pool, rows, |_| false, &mut |_| {});
+                    let missing = view.missing(who, &announced, usize::MAX, &mut |_| {});
+                    let missing: BTreeSet<_> = missing.into_iter().collect();
+                    assert_eq!(missing, wanted.difference(model).copied().collect());
+                    assert_eq!(ledger.keys_noted_twice(), 0);
+                }
+                ledger.check_accounting();
+            }
+        }
+    }
+
+    /// The first list takes no key of the family whose list is linked to it:
+    /// nobody would look it up there, and later keys of its own family sort
+    /// before it.
+    #[test]
+    fn a_first_list_takes_no_key_of_the_linked_family() {
+        let mut ledger = linked_ledger([Afi::Ipv4, Afi::Ipv6], [64, 64], [10, 10]);
+        let who = peer(1);
+        let (first, _) = ledger.record_pool(who).unwrap();
+        let [ipv4, ipv6, next] = [(Afi::Ipv4, 100), (Afi::Ipv6, 100), (Afi::Ipv4, 101)]
+            .map(|(afi, n)| family_key(afi, n));
+        for page in [vec![ipv4, ipv6], vec![next]] {
+            assert!(ledger.extend_initial_replay_universe(first, page.iter().copied()));
+            ledger
+                .apply_admitted(who, page.into_iter(), std::iter::empty())
+                .unwrap();
+            ledger.check_accounting();
+        }
+        let view = ledger.get(&who).unwrap();
+        assert_eq!(view.shape(), [2, 1], "keys on the lists, and its own");
+        assert!(view.iter().eq([ipv4, next, ipv6].map(Into::into)));
+    }
+
+    /// A client is charged for the larger of its two lists. The daemon's
+    /// bytes have both, once, and one can go before the other.
+    #[test]
+    fn two_linked_lists_charge_a_client_for_the_larger_one() {
+        let list = |rows: usize| {
+            size_of::<Snapshot>() + rows * size_of::<Key>() + key_index_len(rows) * size_of::<u32>()
+        };
+        for rows in [[1_000, 700], [700, 1_000]] {
+            let mut ledger = AdmittedRecovery::new();
+            let sizes = rows.map(|rows: u32| rows as usize);
+            for n in 1..=3 {
+                ledger.insert_empty(peer(n)).unwrap();
+            }
+            let join = |ledger: &mut AdmittedRecovery, n, afi, rows, shared| {
+                let joined = ledger.join_key_list(peer(n), Some(afi), rows, shared, &mut |_| {});
+                ledger.check_accounting();
+                joined
+            };
+            let first = join(&mut ledger, 1, Afi::Ipv4, sizes[0], None).unwrap();
+            assert_eq!(join(&mut ledger, 2, Afi::Ipv4, sizes[0], first), Ok(first));
+            let one = ledger.bytes();
+            let words = sizes.map(|rows| rows.div_ceil(64) * 8);
+            let own = size_of::<Record>() + words[0] + words[1];
+            let most = list(sizes[0]).max(list(sizes[1]));
+            // Room for the larger list alone, and for both copies of the bits
+            // while they grow.
+            let room = own + words[0] + size_of::<Words>() + most;
+            let headers = size_of::<Keys>() + size_of::<SlotPositions>() + size_of::<Snapshot>();
+            ledger.set_test_peer_limit(room - 1);
+            let refused = join(&mut ledger, 1, Afi::Ipv6, sizes[1], None).unwrap_err();
+            assert_eq!(refused.cause, FailureCause::PeerLimit);
+            assert_eq!((ledger.bytes(), ledger.linked_lists()), (one, 0));
+            ledger.set_test_peer_limit(room + headers + 2 * size_of::<Snapshot>());
+            let second = join(&mut ledger, 1, Afi::Ipv6, sizes[1], None).unwrap();
+            assert_eq!(
+                join(&mut ledger, 2, Afi::Ipv6, sizes[1], second),
+                Ok(second)
+            );
+            assert_eq!(
+                join(&mut ledger, 3, Afi::Ipv6, sizes[1], second),
+                Ok(second)
+            );
+            // Neither list again, and no link back.
+            assert_eq!(join(&mut ledger, 1, Afi::Ipv6, sizes[1], second), Ok(None));
+            assert_eq!(join(&mut ledger, 3, Afi::Ipv4, sizes[0], first), Ok(None));
+            let charges = [0, 1, 2].map(|index| ledger.peer_charge(index));
+            let third = size_of::<Record>() + words[1] + list(sizes[1]);
+            assert_eq!(charges, [own + most, own + most, third]);
+            let both = ledger.bytes();
+            assert!(both > one + sizes[1] * 38 && both < one + sizes[1] * 38 + 2_000);
+            // The last user of the first list goes. The second one stays.
+            ledger.remove(&peer(1));
+            ledger.check_accounting();
+            assert_eq!(ledger.replay_universes(), 2);
+            ledger.remove(&peer(2));
+            ledger.check_accounting();
+            assert_eq!((ledger.replay_universes(), ledger.linked_lists()), (1, 0));
+            assert_eq!(ledger.peer_charge(0), third);
+            ledger.remove(&peer(3));
+            ledger.check_accounting();
+            assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
+        }
+    }
+
+    /// An allocation that fails leaves the record and the first list as they
+    /// were, whichever of the allocations it is.
+    #[test]
+    fn a_failed_second_list_leaves_the_record_as_it_was() {
+        let mut failed = 0;
+        for countdown in 0..8 {
+            let mut ledger = AdmittedRecovery::new();
+            ledger.insert_empty(peer(1)).unwrap();
+            let join = |ledger: &mut AdmittedRecovery, afi| {
+                ledger.join_key_list(peer(1), Some(afi), 200, None, &mut |_| {})
+            };
+            let list = join(&mut ledger, Afi::Ipv4).unwrap().unwrap();
+            let keys = || (0..200).map(|n| family_key(Afi::Ipv4, n));
+            assert!(ledger.extend_initial_replay_universe(list, keys()));
+            ledger
+                .apply_admitted(peer(1), keys(), std::iter::empty())
+                .unwrap();
+            let before = ledger.bytes();
+            ledger.allocation_countdown = Some(countdown);
+            let joined = join(&mut ledger, Afi::Ipv6);
+            ledger.allocation_countdown = None;
+            ledger.check_accounting();
+            let proof = ledger.get(&peer(1)).unwrap();
+            assert_eq!(proof.len(), 200);
+            assert!(keys().all(|key| proof.contains(&key.into())));
+            if joined.is_err() {
+                failed += 1;
+                assert_eq!((ledger.replay_universes(), ledger.linked_lists()), (1, 0));
+                assert!(ledger.bytes() <= before + 2 * size_of::<Snapshot>());
+            }
+        }
+        assert!(failed >= 3, "{failed}");
     }
 
     #[test]
@@ -4743,7 +5234,7 @@ mod tests {
                 ledger.initial_replay_room(joiner, rows, shared, |_| true),
                 ReplayRoom::AfterReplays
             );
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
         }
     }
 
@@ -4777,7 +5268,7 @@ mod tests {
             );
         }
         assert_eq!(ledger.snapshots.len(), 1);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -4798,7 +5289,7 @@ mod tests {
             assert_eq!(ledger.bytes(), before);
             assert!(ledger.get(&who).unwrap().is_empty());
             assert_eq!(ledger.initial_replay_sparse_len(who), None);
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
         }
         let mut ledger = AdmittedRecovery::with_test_limits(4096, DAEMON_LIMIT_BYTES);
         ledger.insert_empty(who).unwrap();
@@ -5101,7 +5592,8 @@ mod tests {
             let (mut list, mut checkpoints) = (None, 0);
             for n in 0..32 {
                 capture(&mut ledger, peer(n), &[]);
-                let joined = ledger.join_key_list(peer(n), rows, list, &mut |_| checkpoints += 1);
+                let joined =
+                    ledger.join_key_list(peer(n), None, rows, list, &mut |_| checkpoints += 1);
                 list = joined.unwrap();
                 assert!(list.is_some());
             }
@@ -5122,7 +5614,7 @@ mod tests {
         let error = refused.reserve_admitted(who, page.into_iter()).unwrap_err();
         assert_eq!(error.cause, FailureCause::DaemonLimit);
         assert_eq!(error.attempted_daemon_bytes, needed);
-        assert_retained_credit(&refused);
+        refused.check_accounting();
 
         ledger.set_test_daemon_limit(needed);
         ledger
@@ -5136,7 +5628,7 @@ mod tests {
                 .iter()
                 .eq((1..=8).map(|n| key(n).into()))
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -5759,7 +6251,7 @@ mod tests {
             for (position, key) in raw.iter().copied().enumerate() {
                 assert_eq!(
                     AdmittedRecovery::sorted_match(
-                        (&raw, &[]),
+                        SharedKeys::own(&raw),
                         &mut cursor,
                         key,
                         false,
@@ -5782,7 +6274,7 @@ mod tests {
             for (position, key) in raw.iter().copied().enumerate().skip(raw.len() - 2) {
                 assert_eq!(
                     AdmittedRecovery::sorted_match(
-                        (&raw, &[]),
+                        SharedKeys::own(&raw),
                         &mut cursor,
                         key,
                         false,
@@ -6251,7 +6743,7 @@ mod tests {
             ledger.snapshots[0].slot_positions.capacity(),
             COUNT as usize
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         assert_eq!(ledger.get(&peer(1)).unwrap().len(), COUNT as usize + 1);
         assert!(ledger.peer_charge(0) < PEER_LIMIT_BYTES);
         assert!(ledger.peak_bytes() < DAEMON_LIMIT_BYTES);
@@ -6406,7 +6898,7 @@ mod tests {
         assert_eq!(proof.len(), 200);
         assert!((0..200).all(|n| proof.contains(&vpn_exact(n))));
         assert!(!proof.contains(&vpn_exact(200)));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         // A partial projection on a current pool admits only its own rows.
         let partial = capture_vpn_where(&mut ledger, peer(3), hint, &table, true, |route| {
             route.nlri.prefix != VpnPrefix::v4(Ipv4Addr::from(5), 32).unwrap()
@@ -6496,7 +6988,7 @@ mod tests {
                 .filter(|n| *n != 3)
                 .all(|n| proof.contains(&vpn_exact(n)))
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         // A partial projection still probes every row and stays exact.
         let partial = capture_vpn_where(&mut ledger, peer(3), hint, &table, true, |route| {
             route.nlri.prefix != VpnPrefix::v4(Ipv4Addr::from(500), 32).unwrap()
@@ -6621,7 +7113,7 @@ mod tests {
         assert_eq!(proof.len(), 201, "the duplicate sparse key dedups at seal");
         assert!(proof.contains(&vpn_exact(700)));
         assert!((0..200).all(|n| proof.contains(&vpn_exact(n))));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -6734,37 +7226,6 @@ mod tests {
         outcome
     }
 
-    fn assert_retained_credit(ledger: &AdmittedRecovery) {
-        assert_eq!(
-            ledger.entries(),
-            ledger.records.iter().map(Record::entries).sum::<usize>()
-        );
-        let record_buffers = ledger
-            .records
-            .iter()
-            .map(|record| {
-                record.keys.0.capacity() * size_of::<Key>()
-                    + record.words.capacity() * size_of::<u64>()
-            })
-            .sum::<usize>();
-        let pool_buffers = ledger
-            .snapshots
-            .iter()
-            .map(|snapshot| {
-                snapshot.keys.capacity() * size_of::<Key>()
-                    + snapshot.slot_positions.capacity() * size_of::<u32>()
-            })
-            .sum::<usize>();
-        assert_eq!(
-            ledger.bytes(),
-            size_of::<AdmittedRecovery>()
-                + ledger.records.capacity() * size_of::<Record>()
-                + ledger.snapshots.capacity() * size_of::<Snapshot>()
-                + record_buffers
-                + pool_buffers
-        );
-    }
-
     #[test]
     fn indexed_tiny_reordered_old_bounds_work_by_slots_and_exact_lookups() {
         let mut table = slot_table(100_000);
@@ -6808,7 +7269,7 @@ mod tests {
             [slot_key(0), slot_key(99_999)].map(ExactExportKey::from)
         );
         assert_eq!(ledger.get(&peer(1)).unwrap().len(), 100_000);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     /// The bench observer takes a completed walk's projections from the
@@ -6885,7 +7346,7 @@ mod tests {
             let proof = ledger.get(&peer(1)).unwrap();
             assert_eq!(proof.len(), COUNT as usize);
             assert!((0..COUNT).all(|n| proof.contains(&slot_key(n).into())));
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
             ledger.remove(&peer(2));
             ledger.remove(&peer(1));
             assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
@@ -6951,7 +7412,7 @@ mod tests {
                 assert!(proof.contains(&slot_key(COUNT + n).into()));
                 assert!(ledger.get(&peer(1)).unwrap().contains(&slot_key(n).into()));
             }
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
         }
     }
 
@@ -6975,7 +7436,7 @@ mod tests {
                 n < 128
             );
         }
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -7013,7 +7474,7 @@ mod tests {
         assert!(!proof.contains(&slot_key(9_999).into()));
         assert!(proof.contains(&slot_key(20_000).into()));
         assert!(proof.contains(&slot_key(29_999).into()));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         // Adopt the surviving proof, as the paced writer does. A short
         // page removes separated low identities with one bulk mutation.
         assert!(ledger.begin_paged_reconcile(peer(2)));
@@ -7077,7 +7538,7 @@ mod tests {
             "flat NEW outside-universe bulk insert: logical=2 shifted={shifts} bytes={}",
             shifts * size_of::<Key>()
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -7110,7 +7571,7 @@ mod tests {
         assert_eq!(proof.len(), 4_096);
         assert!(proof.contains(&slot_key(0).into()));
         assert!(proof.contains(&slot_key(4_095).into()));
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -7177,7 +7638,7 @@ mod tests {
             );
             assert_eq!(ledger.bytes(), before);
             assert!(ledger.snapshots.is_empty());
-            assert_retained_credit(&ledger);
+            ledger.check_accounting();
             ledger
                 .reserve_capture_with_checkpoint(peer(1), 128, &mut |_| {})
                 .unwrap();
@@ -7236,7 +7697,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(ledger.get(&peer(1)).unwrap().len(), 128);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     #[test]
@@ -7284,7 +7745,7 @@ mod tests {
                 .is_none()
         );
         assert_eq!(ledger.get(&peer(1)).unwrap().len(), 4_096);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
     #[test]
     fn indexed_ipv6_path_identity_and_last_owner_release_remain_exact() {
@@ -7340,7 +7801,7 @@ mod tests {
                 .unwrap()
                 .contains(&ExactExportKey::Unicast(prefix, 0))
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         ledger.remove(&peer(1));
         assert_eq!(ledger.snapshots[0].references, 1);
         assert_eq!(
@@ -7355,14 +7816,14 @@ mod tests {
                 .collect::<std::collections::HashSet<_>>(),
             expected
         );
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         let stale = anchor.handle;
         ledger.remove(&peer(2));
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
         let recreated = capture_slots(&mut ledger, peer(3), stale, &table, &mut |_| {});
         assert_eq!(recreated.strategy, FullCaptureStrategy::Indexed);
         assert_ne!(recreated.handle, stale);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
         ledger.remove(&peer(3));
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
     }
@@ -7384,7 +7845,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(KEY_COMPARISONS.get() - before, 0);
-        assert_retained_credit(&ledger);
+        ledger.check_accounting();
     }
 
     proptest::proptest! {

@@ -23,11 +23,14 @@ fn all_predicates_statement() -> PolicyStatement {
     s.ge = Some(24);
     s.le = Some(32);
     s.match_as_path = Some(AsPathRegex::new("_65100_").unwrap());
-    s.match_neighbor_set = Some(NeighborSetMatch {
-        addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
-        remote_asns: vec![],
-        peer_groups: vec![],
-    });
+    s.match_neighbor_set = Some(
+        NeighborSetMatch {
+            addresses: vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2))],
+            remote_asns: vec![],
+            peer_groups: vec![],
+        }
+        .into(),
+    );
     s.match_route_type = Some(RouteType::External);
     s.match_evpn_route_type = Some(2);
     s.match_rpki_validation = Some(RpkiValidation::Valid);

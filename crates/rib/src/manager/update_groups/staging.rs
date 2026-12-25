@@ -850,23 +850,6 @@ impl RibManager {
             labeled_filtered = per_client_best_result.policy_filtered;
         }
         self.replacement_checkpoint(true);
-        // A replacement also erases the old exemption before we know
-        // whether the helper read the new row.
-        if !speculative && self.helper_stale_may_hold_any() {
-            let withdrawn = out
-                .deltas
-                .iter()
-                .filter(|delta| {
-                    !delta.local_source.is_some_and(|s| s.deferral_exempt)
-                        && delta.withdrawn_exempt()
-                })
-                .map(|delta| (delta.prefix, delta.path_id));
-            self.record_hold_exempt_withdrawn(
-                super::super::HoldWithdrawOwner::Group(gid),
-                withdrawn,
-                "group_commit",
-            );
-        }
         if adjust_rejections {
             self.adjust_staged_unicast_rejections(gid, None, prefixes, false);
         }
@@ -1037,24 +1020,19 @@ impl RibManager {
         out
     }
 
-    /// Run the shared VPN staging pass for every VPN-staging group over
-    /// the pass's changed RD+prefix identities. Deltas are committed to
-    /// the group tables here; `recompute_and_distribute_vpn` emits them
-    /// per member via the RT-pass source-flip matrix (Φ applied at emit
-    /// for RTC-negotiated groups).
+    /// The groups that this VPN pass stages, one at a time
+    /// ([`Self::stage_group_vpn_keys`]). None if no key changed.
     ///
     /// With `targets`, groups with no member in it are skipped.
-    pub(in crate::manager) fn stage_vpn_update_groups(
+    pub(in crate::manager) fn vpn_staging_group_ids(
         &mut self,
         changed: &HashSet<VpnRouteKey>,
         targets: Option<&HashSet<PeerId>>,
-    ) -> HashMap<usize, VpnGroupStageOutput> {
-        let mut staged = HashMap::new();
+    ) -> Vec<usize> {
         if changed.is_empty() || self.group_ribs.is_empty() {
-            return staged;
+            return Vec::new();
         }
-        let gids: Vec<usize> = self
-            .group_ribs
+        self.group_ribs
             .iter()
             .filter(|(_, group)| {
                 self.replacement_checkpoint(false);
@@ -1067,12 +1045,7 @@ impl RibManager {
                     })
             })
             .map(|(gid, _)| *gid)
-            .collect();
-        for gid in gids {
-            self.replacement_checkpoint(false);
-            staged.insert(gid, self.stage_group_vpn_keys(gid, changed));
-        }
-        staged
+            .collect()
     }
 
     /// One shared VPN export-tail pass for `gid` over `keys`, reusing
@@ -1085,7 +1058,7 @@ impl RibManager {
         clippy::too_many_lines,
         reason = "keep staging and its readiness-aware temporary retirement in one transaction"
     )]
-    pub(super) fn stage_group_vpn_keys(
+    pub(in crate::manager) fn stage_group_vpn_keys(
         &mut self,
         gid: usize,
         keys: &HashSet<VpnRouteKey>,
@@ -1095,10 +1068,7 @@ impl RibManager {
             self.advance_advertised_pages_except_flowspec();
         }
         self.replacement_checkpoint(true);
-        let mut out = VpnGroupStageOutput {
-            deltas: Vec::with_capacity(keys.len()),
-            ..VpnGroupStageOutput::default()
-        };
+        let mut out = VpnGroupStageOutput::with_capacity(keys.len());
         self.replacement_checkpoint(true);
         let mut denials: Vec<(VpnRouteKey, VpnDenialRecord)> = Vec::new();
         let adjust_rejections;
@@ -1130,21 +1100,22 @@ impl RibManager {
                 export_pol: chain.as_ref(),
                 force: false,
             };
-            // Reused single-key set: the staging body iterates a key set,
-            // but the delta needs per-key `old` capture and eval labels.
-            let mut key_set: HashSet<VpnRouteKey> = HashSet::with_capacity(1);
+            let mut partition = chain
+                .as_ref()
+                .map(|_| std::mem::take(&mut self.export_intern));
+            let mut partition_ref = partition.as_mut();
+            let mut export = None;
+            let mut start_export =
+                || crate::manager::distribution::TypedExport::new(partition_ref.take(), keys.len());
             for key in keys {
-                self.replacement_checkpoint(false);
-                key_set.clear();
-                key_set.insert(*key);
                 let mut target = crate::manager::distribution::ExportTarget::Group {
                     evals: &mut out.evals,
                     local_role: group.local_role,
                     otc_blocked: &mut ignored_otc_blocked,
                 };
-                Self::stage_vpn_routes(
+                Self::stage_vpn_routes_with_export(
                     &context,
-                    &key_set,
+                    std::iter::once(key),
                     &mut target,
                     // RT gate deferred to member emit: Φ is per-member
                     // state, applied by the RT-pass matrix (the delta
@@ -1152,7 +1123,9 @@ impl RibManager {
                     None,
                     &mut announce,
                     &mut withdraw,
-                    Some(&mut self.export_intern),
+                    &mut export,
+                    &mut start_export,
+                    &mut || self.replacement_checkpoint(false),
                 );
                 // Single-best stages at most one eval per key: a Permit
                 // labels the staged entry; a Deny lands in the persistent
@@ -1262,6 +1235,13 @@ impl RibManager {
                         policy_label: None,
                     });
                 }
+            }
+            if let Some(export) = export {
+                export.retire(&mut || self.replacement_checkpoint(false));
+            }
+            drop(start_export);
+            if let Some(partition) = partition {
+                self.export_intern = partition;
             }
             retire_vec(&mut ignored_otc_blocked, &mut || {
                 self.replacement_checkpoint(false);
