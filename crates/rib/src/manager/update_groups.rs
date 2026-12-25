@@ -4546,12 +4546,17 @@ impl RibManager {
         self.refresh_group_residue_gauge();
     }
 
-    /// The counts of what a clean writer was sent, or `None` for a writer
-    /// that missed a send or a move. A grouped member's host counts stay
-    /// unknown: a successful capture seeds them from the proof, and a recount
-    /// walks the table.
+    /// The counts of what a clean writer was sent, from its group or private
+    /// table. `None` for a writer that missed a send or a move, and for one
+    /// whose admission is retained: a hold may have left out rows that its
+    /// group has, so only its own counts describe it. A grouped member's host
+    /// counts stay unknown: a successful capture seeds them from the proof,
+    /// and a recount walks the table.
     fn clean_admitted_counts(&self, peer: PeerId) -> Option<[usize; 8]> {
-        if self.dirty_peers.contains(&peer) || self.pending_regroup_baseline.contains_key(&peer) {
+        if self.dirty_peers.contains(&peer)
+            || self.pending_regroup_baseline.contains_key(&peer)
+            || self.retain_initial_group_admitted(peer)
+        {
             return None;
         }
         if self.grouped_member_of(peer).is_none() {
