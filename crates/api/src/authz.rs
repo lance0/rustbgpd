@@ -887,6 +887,12 @@ pub const METHODS: &[GrpcMethodAuthz] = &[
     ),
     method(
         "rustbgpd.v1.ControlService",
+        "PrepareRestart",
+        "/rustbgpd.v1.ControlService/PrepareRestart",
+        AuthTier::OperatorOnly,
+    ),
+    method(
+        "rustbgpd.v1.ControlService",
         "CheckLiveness",
         "/rustbgpd.v1.ControlService/CheckLiveness",
         AuthTier::Read,
@@ -1026,8 +1032,8 @@ mod tests {
     const INVENTORY_MD: &str = include_str!("../../../docs/reference/grpc-method-inventory.md");
     const STABLE_SURFACE_JSON: &str =
         include_str!("../../../docs/reference/v1-stable-surface.json");
-    const READ_TOTAL: &str = "| `read` | 1 | 0.8% |";
-    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 75 | 56.4% |";
+    const READ_TOTAL: &str = "| `read` | 1 | 0.7% |";
+    const SENSITIVE_TOTAL: &str = "| `sensitive_read` | 75 | 56.0% |";
     const AUTHZ_SOURCE_PATH: &str = "crates/api/src/authz.rs";
     const PRIMARY_PROTO_PATH: &str = "proto/rustbgpd.proto";
     const ADDITIONAL_PROTO_PATHS: &[&str] =
@@ -1267,7 +1273,7 @@ mod tests {
             .collect::<BTreeSet<_>>();
 
         assert_eq!(matrix_methods, proto_methods);
-        assert_eq!(METHODS.len(), 133);
+        assert_eq!(METHODS.len(), 134);
     }
 
     #[test]
@@ -1326,7 +1332,7 @@ mod tests {
         assert_eq!(method_count_by_tier(AuthTier::Read), 1);
         assert_eq!(method_count_by_tier(AuthTier::SensitiveRead), 75);
         assert_eq!(method_count_by_tier(AuthTier::Mutating), 22);
-        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 35);
+        assert_eq!(method_count_by_tier(AuthTier::OperatorOnly), 36);
     }
 
     /// ADR-0141 §8: renewal shares the adds' tier, so an `automation`
@@ -1789,6 +1795,10 @@ mod tests {
         );
         assert_eq!(
             method_authz("/rustbgpd.v1.ControlService/Shutdown").map(|m| m.tier),
+            Some(AuthTier::OperatorOnly)
+        );
+        assert_eq!(
+            method_authz("/rustbgpd.v1.ControlService/PrepareRestart").map(|m| m.tier),
             Some(AuthTier::OperatorOnly)
         );
         assert_eq!(

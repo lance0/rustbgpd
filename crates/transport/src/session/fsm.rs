@@ -629,16 +629,21 @@ impl PeerSession {
     /// joined, so no later writer exit can refer to this connection.
     pub(super) async fn fail_connection_locally(&mut self, cause: String) {
         if self.fsm.state() == SessionState::Established {
-            self.last_down_reason = Some(PeerDownReason::LocalNoNotification(
-                super::AUTOMATIC_STOP_FSM_EVENT,
-            ));
-            self.session_telemetry_metric_lease
-                .latch_down_reason(SessionDownReason::LocalNoNotification);
+            self.latch_local_no_notification();
         }
         self.record_transport_cause(cause);
         self.abort_connection().await;
         self.handle_tcp_disconnect();
         self.drive_fsm(Event::TcpConnectionFails).await;
+    }
+
+    /// This side ends an Established session without a NOTIFICATION.
+    pub(super) fn latch_local_no_notification(&mut self) {
+        self.last_down_reason = Some(PeerDownReason::LocalNoNotification(
+            super::AUTOMATIC_STOP_FSM_EVENT,
+        ));
+        self.session_telemetry_metric_lease
+            .latch_down_reason(SessionDownReason::LocalNoNotification);
     }
 
     /// Run the check the FSM asked for when the peer's ASN became known.
@@ -1980,43 +1985,17 @@ impl PeerSession {
                             None
                         }
                     });
-                    // The peer, as our helper, holds our routes for the restart
-                    // time we advertised, then the Long-Lived Stale Time we
-                    // advertised when the LLGR capability was exchanged (RFC
-                    // 4724 §4.2, RFC 9494 §4.2): its own stale times bound its
-                    // retention of nothing of ours. Any GR capability makes it
-                    // a helper, listed families or not (RFC 4724 §3). A Hard
-                    // Reset or a NOTIFICATION without the N bit makes it flush
-                    // them (RFC 8538 §3).
-                    let ours_for = self.negotiated.as_ref().and_then(|neg| {
-                        let helper = neg.peer_capabilities.iter().any(|capability| {
-                            matches!(
-                                capability,
-                                rustbgpd_wire::Capability::GracefulRestart { .. }
-                            )
-                        });
-                        (helper
-                            && self.config.peer.graceful_restart
-                            && (!self.notification_teardown || neg.peer_notification_gr)
-                            && !self.received_hard_reset
-                            && !self.sent_hard_reset)
-                            .then(|| {
-                                let llgr = neg.peer_capabilities.iter().any(|capability| {
-                                    matches!(
-                                        capability,
-                                        rustbgpd_wire::Capability::LongLivedGracefulRestart(_)
-                                    )
-                                });
-                                let stale = if llgr {
-                                    u64::from(self.config.llgr_stale_time)
-                                } else {
-                                    0
-                                };
-                                std::time::Duration::from_secs(
-                                    u64::from(self.config.peer.gr_restart_time) + stale,
-                                )
-                            })
-                    });
+                    // A Hard Reset or a NOTIFICATION without the N bit makes
+                    // the peer flush our routes (RFC 8538 §3).
+                    let ours_for = self
+                        .negotiated
+                        .as_ref()
+                        .filter(|neg| {
+                            (!self.notification_teardown || neg.peer_notification_gr)
+                                && !self.received_hard_reset
+                                && !self.sent_hard_reset
+                        })
+                        .and_then(|neg| self.helper_keeps_ours_for(neg));
                     // Remember which connection the retained routes came
                     // from, so a confirmed interface-down that arrives after
                     // this transport loss can still purge them. The session

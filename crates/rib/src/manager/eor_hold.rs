@@ -1337,6 +1337,23 @@ impl RibManager {
         self.service_family_release_markers(budget - spent);
     }
 
+    /// What an earlier restart still owes
+    /// ([`crate::RibUpdate::QueryRestartRecovery`]): routes that may not be back, or
+    /// a helper that may still hold stale routes until our End-of-RIB. A
+    /// helper that loses a session again before it removes those routes.
+    /// `FlowSpec` validation counts through the End-of-RIB it holds back: its
+    /// window stays open to the marker deadline, with or without work.
+    pub(super) fn restart_recovery(&self) -> Option<String> {
+        if self.restart_work_open() {
+            return Some("still waiting for the routes of returning neighbors".to_owned());
+        }
+        let owed = self.eor.owed.keys().copied();
+        let peer = owed
+            .filter(|peer| self.peer_holds_stale_for_eor(*peer))
+            .min()?;
+        Some(format!("{peer} has not been sent all routes yet"))
+    }
+
     fn service_family_release_markers(&mut self, budget: usize) -> usize {
         let mut spent = 0;
         while spent < budget {

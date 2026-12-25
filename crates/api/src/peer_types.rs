@@ -1776,6 +1776,9 @@ pub enum PeerManagerCommand {
     },
     /// Shut down all peers and exit the peer manager task.
     Shutdown,
+    /// [`Self::Shutdown`] for a prepared restart: each session ends in the
+    /// way that keeps our routes at its neighbor, where there is one.
+    ShutdownForRestart,
     /// List configured dynamic neighbor ranges.
     ListDynamicRanges {
         reply: oneshot::Sender<Vec<DynamicNeighborInfo>>,
