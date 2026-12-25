@@ -3934,7 +3934,7 @@ impl RibManager {
         if self
             .pending_group_admitted
             .get(&peer)
-            .is_none_or(|proof| !proof.is_empty())
+            .is_none_or(|proof| !proof.takes_group_pool())
         {
             return;
         }
