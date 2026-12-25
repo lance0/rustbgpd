@@ -560,6 +560,15 @@ old version.
   shutdown` at the stop. Nothing is lost, and you can delete it; until then
   `rbgp doctor` reports a recent crash. See [known
   issues](docs/reference/known-issues.md#resolved).
+- **Taking back a policy reload that denied very many routes can take longer.**
+  The deny itself is much faster than in v0.90.0 and no longer holds up other
+  neighbors. The RIB then writes its records of denied routes in the
+  background, and the next policy reload of the same clients waits for them. In
+  a test with 70 clients and 400,000 routes, an undo sent 5 seconds after the
+  deny had restored all routes after 50 seconds, against 37 in v0.90.0.
+  **Action:** none for ordinary changes. For a policy that could deny most
+  routes, see what it would remove with `rbgp policy compare` before you reload
+  it. See [known issues](docs/reference/known-issues.md#open-issues).
 
 ## [0.90.0] — 2026-12-24
 
