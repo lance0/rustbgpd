@@ -7454,7 +7454,7 @@ IP-VRF carries:
 
 > **Do not use this mode for traffic.** No receiver that we tested or found
 > documented forwards traffic to these prefixes. Use `"interface_less"`, or
-> `"gateway_ip"` with a receiver newer than v0.90.0. rustbgpd accepts the
+> `"gateway_ip"` with a receiver that runs v0.90.1 or later. rustbgpd accepts the
 > configuration and warns about it when it loads it; a reload repeats the
 > warning only if the list of affected IP-VRFs changed. `--check --strict`
 > fails on the warning.
