@@ -396,7 +396,8 @@ impl RemoteIpPrefixEntry {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RemoteIpPrefixTable {
     entries: BTreeMap<(IpVrfId, EvpnIpPrefixValue), RemoteIpPrefixEntry>,
-    /// Lower-ranked installable routes for the same prefix, best next first.
+    /// Fallbacks only for a prefix whose best route is overlay-index, through
+    /// its first ordinary route; best next first.
     fallbacks: BTreeMap<(IpVrfId, EvpnIpPrefixValue), Vec<RemoteIpPrefixEntry>>,
     drops: Vec<DropReason>,
 }
@@ -415,9 +416,8 @@ impl RemoteIpPrefixTable {
         self.entries.iter()
     }
 
-    /// All installable routes for one prefix in preference order: the
-    /// selected entry first, then lower-ranked fallbacks. Empty when the
-    /// prefix is unknown.
+    /// Routes for one prefix in preference order: the selected entry first,
+    /// then the retained fallbacks. Empty when the prefix is unknown.
     pub fn candidates_for(
         &self,
         vrf_id: IpVrfId,
@@ -637,7 +637,10 @@ impl DropReason {
 /// ## Several routes for one prefix
 ///
 /// An IP-VRF gets one entry per prefix: the first route in `routes` that
-/// can be installed there. Pass the preferred route first. The attributes
+/// can be installed there. Pass the preferred route first. When that first
+/// route is an overlay-index gateway, later installable routes are kept as
+/// fallbacks through the first ordinary route, since only an overlay-index
+/// route can be refused later for a Router MAC conflict. The attributes
 /// that decide are not part of [`ProjectedIpPrefixRoute`].
 pub fn project_ip_prefix_routes<I>(
     vrfs: &crate::ip_vrf::IpVrfTable,
@@ -765,8 +768,8 @@ where
                 kind,
             };
             // PEs use different RDs, so a prefix often arrives more than
-            // once. The first installable route stays; later installable
-            // routes remain ordered fallbacks for downstream refusals.
+            // once. A first installable route stays; only an overlay-index
+            // best route retains later routes as conflict fallbacks.
             insert_project_entry(&mut table, (vrf.id, route.prefix), entry);
         }
         if !matched_any_rt {
@@ -780,36 +783,31 @@ where
     table
 }
 
-/// Stores one resolved route, keeping later installable routes as ordered
-/// fallbacks without changing the primary entry.
+/// Stores fallbacks only behind an overlay-index best route, through its
+/// first ordinary route.
 fn insert_project_entry(
     table: &mut RemoteIpPrefixTable,
     key: (IpVrfId, EvpnIpPrefixValue),
     entry: RemoteIpPrefixEntry,
 ) {
-    if entry.is_installable() {
-        match table.entries.entry(key) {
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(entry);
-            }
-            std::collections::btree_map::Entry::Occupied(mut slot) => {
-                if slot.get().is_installable() {
-                    table.fallbacks.entry(key).or_default().push(entry);
-                } else {
-                    slot.insert(entry);
-                    table.fallbacks.remove(&key);
-                }
-            }
-        }
-    } else {
-        match table.entries.get_mut(&key) {
-            Some(kept) if kept.is_installable() => {}
-            Some(kept) => *kept = entry,
-            None => {
-                table.entries.insert(key, entry);
-                table.fallbacks.remove(&key);
-            }
-        }
+    let Some(kept) = table.entries.get_mut(&key) else {
+        table.entries.insert(key, entry);
+        return;
+    };
+    if !kept.is_installable() {
+        *kept = entry;
+        return;
+    }
+    let best_is_gateway = matches!(kept.kind, RemoteIpPrefixKind::Gateway { .. });
+    if entry.is_installable()
+        && best_is_gateway
+        && !table
+            .fallbacks
+            .get(&key)
+            .and_then(|fallbacks| fallbacks.last())
+            .is_some_and(|route| matches!(route.kind, RemoteIpPrefixKind::InterfaceLess))
+    {
+        table.fallbacks.entry(key).or_default().push(entry);
     }
 }
 
