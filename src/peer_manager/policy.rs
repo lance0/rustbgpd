@@ -769,6 +769,12 @@ pub(super) enum ImportRetentionScope {
 struct PolicySnapshotContext {
     /// Shared by every per-peer RIB command of the authoritative forward walk.
     forward: LazyRibBudget,
+    /// The update group each peer was in when the forward walk last asked,
+    /// after that group's place in the walk (a rollback can lack its first
+    /// peer), or `usize::MAX` once its command failed. The rollback only
+    /// batches by them: every peer is restored whatever the label says, so a
+    /// missing or outdated one can only mix groups.
+    forward_labels: BTreeMap<PeerId, (usize, String)>,
     /// A blocked preparation gets one timeout, not one per remaining pair.
     preparation_timed_out: bool,
     /// Shared by every rollback partition's registered RIB aggregate. Anchored
@@ -1172,7 +1178,10 @@ const RESTORE_PROGRESS_LOG_INTERVAL: std::time::Duration = std::time::Duration::
 ///
 /// `replacements` are the captured priors in forward order; the restore runs
 /// newest first. Members returning to the same prior chain go back in
-/// batches of at most `PAIR_BATCH_MEMBERS`, even after a whole-pair commit.
+/// batches of at most `PAIR_BATCH_MEMBERS`, even after a whole-pair commit,
+/// and one update group at a time by `labels` (also in forward order). Those
+/// groups keep the forward walk's order, so one that committed is restored
+/// before the refused one, whose restore may be refused too and end the task.
 /// A batch of two or more is offered first as `RestorePeerExportPolicies`,
 /// the clean transition the forward reload commits in. Its commit is final
 /// and is never resent; members it hands back come back `Deferred`. A
@@ -1196,12 +1205,14 @@ async fn restore_export_policies_in_rib(
     observation: Option<(ReloadPolicyBatches, BgpMetrics)>,
     rib_tx: tokio::sync::mpsc::Sender<RibUpdate>,
     replacements: Vec<PeerExportPolicyReplacement>,
+    labels: Vec<(usize, String)>,
     enqueued: oneshot::Sender<()>,
     progress: tokio::sync::watch::Sender<Option<tokio::time::Instant>>,
 ) -> Result<Vec<PeerExportPolicyRestoreReceipt>, RuntimeConfigPolicyFailureCode> {
     use RuntimeConfigPolicyFailureCode as Code;
     let started = tokio::time::Instant::now();
     let execution: Vec<PeerExportPolicyReplacement> = replacements.into_iter().rev().collect();
+    let labels: Vec<_> = labels.into_iter().rev().collect();
     let members = execution.len();
     // Members by the prior chain they return to, in execution order.
     let mut shapes: Vec<Vec<usize>> = Vec::new();
@@ -1252,13 +1263,25 @@ async fn restore_export_policies_in_rib(
     // The paced walk's estimate and window carry across batches: each command
     // offers at most twice the members the previous one restored.
     let (mut cost, mut window) = (None, 1_usize);
-    // A prior chain larger than `PAIR_BATCH_MEMBERS` goes back in several
+    let mut batches: Vec<Vec<usize>> = Vec::new();
+    for shape in &mut shapes {
+        shape.reverse();
+        let names: Vec<String> = shape.iter().map(|&i| labels[i].1.clone()).collect();
+        let mut groups = PeerManager::planned_update_group_batches(shape.len(), Some(&names));
+        groups.sort_by_key(|group| {
+            let places = group.iter().map(|&member| labels[shape[member]].0);
+            (!names[group[0]].starts_with("group:"), places.max())
+        });
+        for mut group in groups {
+            group.reverse();
+            let group: Vec<usize> = group.into_iter().map(|member| shape[member]).collect();
+            batches.extend(group.chunks(PAIR_BATCH_MEMBERS).map(<[usize]>::to_vec));
+        }
+    }
+    // A group larger than `PAIR_BATCH_MEMBERS` goes back in several
     // batches, newest members first, so no one restore turn grows with the
     // pair: the bound the forward walk keeps for the same reason.
-    for shape in shapes
-        .iter()
-        .flat_map(|shape| shape.chunks(PAIR_BATCH_MEMBERS))
-    {
+    for shape in &batches {
         // The RIB executes a batch in reverse supplied order.
         let batch = shape
             .iter()
@@ -2199,6 +2222,7 @@ impl PeerManager {
         // preflight below); the rollback budget by the first compensation.
         let mut context = PolicySnapshotContext {
             forward: LazyRibBudget::default(),
+            forward_labels: BTreeMap::new(),
             preparation_timed_out: false,
             rollback: LazyRibBudget::default(),
             clean_state_window: CleanStateQueryWindow::default(),
@@ -3840,6 +3864,7 @@ impl PeerManager {
                         &replacements,
                         &mut context.forward,
                         context.operator_reads,
+                        &mut context.forward_labels,
                     )
                     .await
                 {
@@ -4660,6 +4685,7 @@ impl PeerManager {
                             batch,
                             &mut budget,
                             context.operator_reads,
+                            &mut context.forward_labels,
                         )
                         .await;
                     if result.is_err() {
@@ -5222,6 +5248,7 @@ impl PeerManager {
         replacements: &[PeerExportPolicyReplacement],
         budget: &mut LazyRibBudget,
         operator_reads: OperatorReadAdmission,
+        forward_labels: &mut BTreeMap<PeerId, (usize, String)>,
     ) -> Result<(), String> {
         let labels = if replacements.len() > 1 {
             self.peer_policy_update_groups(peer_keys, budget, operator_reads)
@@ -5229,6 +5256,14 @@ impl PeerManager {
         } else {
             None
         };
+        let start = forward_labels.len();
+        let mut places = BTreeMap::new();
+        for (index, (replacement, label)) in
+            (replacements.iter().zip(labels.iter().flatten())).enumerate()
+        {
+            let place = *places.entry(label).or_insert(start + index);
+            forward_labels.insert(replacement.peer, (place, label.clone()));
+        }
         for group in Self::planned_update_group_batches(replacements.len(), labels.as_deref()) {
             let keys: Vec<PeerKey> = group
                 .iter()
@@ -5238,13 +5273,23 @@ impl PeerManager {
                 .iter()
                 .map(|&index| replacements[index].clone())
                 .collect();
-            self.apply_export_policy_replacements_authoritatively(
-                &keys,
-                &batch,
-                budget,
-                operator_reads,
-            )
-            .await?;
+            let applied = self
+                .apply_export_policy_replacements_authoritatively(
+                    &keys,
+                    &batch,
+                    budget,
+                    operator_reads,
+                )
+                .await;
+            if applied.is_err() {
+                // Restored last: its restore can fail for the same reason.
+                for replacement in &batch {
+                    if let Some((place, _)) = forward_labels.get_mut(&replacement.peer) {
+                        *place = usize::MAX;
+                    }
+                }
+                return applied;
+            }
         }
         Ok(())
     }
@@ -5636,6 +5681,7 @@ impl PeerManager {
         let mut logical = BTreeSet::new();
         let mut concrete = BTreeSet::new();
         let mut replacements = Vec::new();
+        let mut labels = Vec::new();
         for plan in plans.iter().rev() {
             if matches!(plan.export_restore, PlannedExport::Unchanged) {
                 continue;
@@ -5648,6 +5694,11 @@ impl PeerManager {
                     return Err(RuntimeConfigPolicyFailureCode::RollbackBatchDuplicate);
                 }
                 replacements.push(replacement.clone());
+                labels.push(
+                    (context.forward_labels.get(&replacement.peer))
+                        .cloned()
+                        .unwrap_or_default(),
+                );
             }
         }
         if replacements.is_empty() {
@@ -5663,6 +5714,7 @@ impl PeerManager {
                 .map(|b| (b, self.metrics.clone())),
             self.rib_tx.clone(),
             replacements,
+            labels,
             enqueued_tx,
             progress_tx,
         ));
