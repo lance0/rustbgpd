@@ -147,7 +147,9 @@ Handle(x, n) ==
       [] n.k = "exit" /\ i = m.pri /\ (~Range \/ ~m.on) ->   \* replace_unstoppable_primary
             LET new == New(x)
                 y == [x EXCEPT !.ses[new] = Spawn(x, "idle", "free"), !.m.pri = new]
-                z == Inherit([y EXCEPT !.ses[new].stop = ~m.on], new, i)
+                \* A stop ends the routes that it inherits for a disabled neighbor.
+                z == Inherit([y EXCEPT !.ses[new].stop = ~m.on,
+                                       !.ses[new].cmd = IF m.on THEN <<>> ELSE <<"stop">>], new, i)
             IN [z EXCEPT !.m.def = Append(@, Msg("down", i, 0, z.full \/ m.def # <<>>))]
       [] OTHER ->
             IF i = m.pend THEN DropCand(x)

@@ -476,6 +476,23 @@ resolved.
   `rbgp rib advertised ADDRESS`, and run `rbgp neighbor ADDRESS reset` for a
   client that has more routes. Versions before v0.90.0 are not affected.
 
+- **An EVPN Type 5 route with a Gateway Address could break ordinary Type 5
+  routes from the same VTEP (fixed after v0.90.0).** In v0.90.0, v0.89.1 and
+  older versions this affects a VTEP that receives both kinds for one IP-VRF
+  from one VTEP. A sender with `overlay_index_mode = "gateway_ip"` sends both:
+  the Gateway Address for routes with a next hop, and ordinary routes for its
+  connected subnets. The MAC of the gateway host could replace the Router MAC
+  of that VTEP, and the ordinary prefixes then lost their traffic. The prefix
+  with the Gateway Address lost its traffic too, because it went out with the
+  L3VNI and not with the VNI of the gateway's Type 2 route. On these versions,
+  advertise all prefixes without a Gateway Address
+  (`overlay_index_mode = "interface_less"`, the default). An upgrade replaces
+  the kernel entries of all prefixes that it installs. Newer versions refuse a
+  prefix with a Gateway Address or an ESI that needs an entry of an ordinary
+  prefix with another value (`router_mac_conflict` in
+  `evpn_ip_vrf_remote_prefix_drops`). The old kernel route of such a prefix can
+  stay after the upgrade until the prefix is withdrawn.
+
 - **A stop could withdraw routes from neighbors that keep them through a
   restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
   neighbors with notification graceful restart (RFC 8538), shown as
@@ -549,10 +566,12 @@ resolved.
   before the reconnect stays in use with its old next hop. It goes at the
   neighbor's End-of-RIB, normally the end of its first table. Without one it
   stays until `gr_stale_routes_time` ends (360 s by default), and longer with
-  long-lived graceful restart. Configured neighbors are not affected, nor are
-  neighbors that set the Restart State bit when they come back. On these
-  versions, `rbgp neighbor ADDRESS reset` removes the old route, but it also
-  interrupts the neighbor's other routes for a moment.
+  long-lived graceful restart. A configured neighbor is affected only if its
+  new session crashes while it comes up or just after
+  (`bgp_session_task_crashes_total`).
+  Neighbors that set the Restart State bit when they come back are not
+  affected. On these versions, `rbgp neighbor ADDRESS reset` removes the old
+  route, but it also interrupts the neighbor's other routes for a moment.
 
 - **After a planned restart, neighbors could drop received FlowSpec rules for
   a while (affected: v0.90.0 and older, only with

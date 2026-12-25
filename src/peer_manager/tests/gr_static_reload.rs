@@ -10,6 +10,8 @@
 
 mod api_pairing;
 mod candidate_rollback;
+mod command_before_crash_notice;
+mod crashed_replacement;
 mod dial_import;
 mod down_import_settle;
 mod established_import_claim;

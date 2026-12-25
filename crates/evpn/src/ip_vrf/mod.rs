@@ -23,8 +23,8 @@ pub use origination::{
 pub use projection::{
     EsiOverlayAllActiveTargetSet, EsiOverlayEadCandidate, EsiOverlayEadIndex,
     EsiOverlayRedundancyMode, EsiOverlayResolvedTargets, ProjectedEsiOverlayEadPerEvi,
-    ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute, RemoteIpPrefixEntry, RemoteIpPrefixTable,
-    RemoteIpPrefixTargets, project_ip_prefix_routes,
+    ProjectedIpPrefixRoute, ProjectedOverlayIndexRoute, RemoteIpPrefixEntry, RemoteIpPrefixKind,
+    RemoteIpPrefixTable, RemoteIpPrefixTargets, project_ip_prefix_routes,
     project_ip_prefix_routes_with_overlay_and_esi_index,
     project_ip_prefix_routes_with_overlay_index,
 };
