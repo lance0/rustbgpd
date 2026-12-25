@@ -1953,7 +1953,9 @@ released family; when no awaited neighbor has connected yet; when a family other
 than IPv4 and IPv6 unicast is held; and when the release of a family is over
 except for a neighbor's refresh after a session collision, or still waits for a
 validation walk. In these states the same turn can release the family, or a
-page would only add prefixes to the hold's record.
+page would only add prefixes to the hold's record. After a collision, a client
+at its outbound prefix limit also gets no withheld route until the refresh ends,
+so pages that withdraw first would leave it with fewer routes until then.
 
 A restart that only sets flags needs none of these conditions. It does so if BMP
 Loc-RIB monitoring is off, each unicast family with routes enters the restart

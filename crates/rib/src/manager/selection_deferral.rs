@@ -670,6 +670,8 @@ impl SelectionDeferral {
 
     /// The families whose release has not started. One that is being released
     /// is selected like any other, only its first delivery is still under way.
+    /// One that is selected but waits for a refresh after a session collision
+    /// counts as unreleased: until its hold ends, no prefix limit recovers.
     pub(super) fn unreleased_families(&self) -> impl Iterator<Item = (Afi, Safi)> + '_ {
         self.active
             .iter()

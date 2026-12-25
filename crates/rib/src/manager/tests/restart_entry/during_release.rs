@@ -403,6 +403,47 @@ async fn one_step_retirements_in_a_hold_are_counted() {
     }
 }
 
+/// The neighbor that a family waits for collides with itself. The family is
+/// selected and sent, but its hold stays until a refresh ends, and a client at
+/// its prefix limit gets no withheld route before. Pages would withdraw first
+/// and leave it with fewer routes until then, so a lost source takes one step,
+/// which can fill the slots it frees.
+#[tokio::test]
+async fn a_source_lost_while_a_hold_waits_for_a_refresh_takes_one_step() {
+    let waiter = peer_v4(WAITER);
+    for selected in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _out = join_groups(&mut manager, 2);
+        announce(&mut manager, SOURCE, rows(SOURCE, 2048, 100));
+        announce_others(&mut manager);
+        for message in receive_only_waiter(waiter, 2, &[FAMILY]) {
+            manager.handle_update(message);
+        }
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: waiter,
+            session_id: 2,
+        });
+        while manager.loc_rib.len() < 4 || manager.release_delivery_pending() {
+            manager.advance_unicast_release();
+        }
+        if selected {
+            drain_unicast_release(&mut manager);
+        }
+        assert_eq!(manager.unicast_release_in_progress(FAMILY.0), !selected);
+        assert!(manager.selection_convergence_held(FAMILY) && !manager.selection_deferred(FAMILY));
+
+        manager.handle_update(RibUpdate::PeerDown {
+            peer: peer_v4(SOURCE),
+            session_id: 1,
+        });
+        assert!(!manager.paging_source_input(), "selected={selected}");
+        let labels = [("job", "source_departure"), ("cause", "selection_release")];
+        let counted =
+            counter_metric_value(&manager.metrics, "bgp_rib_paced_fallback_total", &labels);
+        assert!((counted - 1.0).abs() < f64::EPSILON, "selected={selected}");
+    }
+}
+
 /// A source that withdrew most of its paths keeps their slots, so its restart
 /// goes in pages although few routes are left. If it is the last neighbor that
 /// the family waits for, the release is small enough for the turn that starts

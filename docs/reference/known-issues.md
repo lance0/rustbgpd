@@ -469,6 +469,8 @@ resolved.
     and IPv6 routes on one session also has the changes of the released family
     in this step, and those do;
   - no neighbor that a family waits for has connected yet;
+  - two sessions of a neighbor that the family waits for collided, and the
+    family now waits for that neighbor's route refresh;
   - a family other than IPv4 and IPv6 unicast still waits, for example FlowSpec
     or EVPN;
   - the source has routes in a unicast family that its Graceful Restart does

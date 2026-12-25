@@ -2809,8 +2809,9 @@ than the limit while the pages run. Recovery fills the free slots,
 normally within about one second after the departure. A backlog or a slow
 reader can delay recovery. `slot_busy` means another departure owns the cursor.
 `selection_release` means that route selection still waits after a planned
-restart, and that a family of the source is among those that wait, a family
-other than IPv4 and IPv6 unicast waits, or no awaited neighbor has connected.
+restart, and that a family of the source is among those that wait (also for a
+route refresh after a session collision), a family other than IPv4 and IPv6
+unicast waits, or no awaited neighbor has connected.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
