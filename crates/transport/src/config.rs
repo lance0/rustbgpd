@@ -757,6 +757,9 @@ pub struct RibPeerSlot {
     cell: Arc<std::sync::OnceLock<rustbgpd_rib::PeerId>>,
     allocate: bool,
     resume: Option<(rustbgpd_rib::PeerId, u32)>,
+    /// The RIB may hold stale routes under the handle to resume, until a
+    /// session of this slot establishes.
+    stale_routes: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl RibPeerSlot {
@@ -765,8 +768,7 @@ impl RibPeerSlot {
     pub fn assigned(peer: rustbgpd_rib::PeerId) -> Self {
         Self {
             cell: Arc::new(std::sync::OnceLock::from(peer)),
-            allocate: false,
-            resume: None,
+            ..Self::default()
         }
     }
 
@@ -774,9 +776,8 @@ impl RibPeerSlot {
     #[must_use]
     pub fn allocate_after_open() -> Self {
         Self {
-            cell: Arc::default(),
             allocate: true,
-            resume: None,
+            ..Self::default()
         }
     }
 
@@ -784,14 +785,30 @@ impl RibPeerSlot {
     /// neighbor's handle, on first use when its OPEN comes from `peer_asn`;
     /// an OPEN from another AS is another speaker and gets a new handle.
     /// Until its OPEN validates the session names no RIB peer, as with
-    /// [`Self::allocate_after_open`].
+    /// [`Self::allocate_after_open`]. `stale_routes`: the RIB may hold routes
+    /// under that handle for graceful restart, so the session withdraws each
+    /// one whose new version it refuses.
     #[must_use]
-    pub fn resume_after_open(peer: rustbgpd_rib::PeerId, peer_asn: u32) -> Self {
+    pub fn resume_after_open(
+        peer: rustbgpd_rib::PeerId,
+        peer_asn: u32,
+        stale_routes: bool,
+    ) -> Self {
         Self {
-            cell: Arc::default(),
             allocate: true,
             resume: Some((peer, peer_asn)),
+            stale_routes: Arc::new(stale_routes.into()),
+            ..Self::default()
         }
+    }
+
+    /// Whether the RIB may hold stale routes for the session that establishes
+    /// now as `peer`: it resumed the retained handle. Answers `true` once,
+    /// since what a later session of this slot finds is what this one left.
+    pub(crate) fn take_stale_routes(&self, peer: rustbgpd_rib::PeerId) -> bool {
+        self.stale_routes
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
+            && self.resume.is_some_and(|(retained, _)| retained == peer)
     }
 
     /// Whether `other` is a clone of this slot.
@@ -1270,6 +1287,24 @@ impl TransportConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stale routes belong to the retained handle: a session from another
+    /// AS has a new one, and a session after the first has its own past.
+    #[test]
+    fn a_resumed_slot_reports_stale_routes_once_and_only_to_the_same_as() {
+        let endpoint = || rustbgpd_rib::PeerEndpoint::new("192.0.2.1".parse().unwrap(), None);
+        let retained = rustbgpd_rib::PeerId::allocate(endpoint());
+        for (asn, stale_routes, expected) in [
+            (65002, true, true),
+            (65002, false, false),
+            (65099, true, false),
+        ] {
+            let slot = RibPeerSlot::resume_after_open(retained, 65002, stale_routes);
+            let peer = slot.resolve(endpoint, asn);
+            assert_eq!(slot.clone().take_stale_routes(peer), expected);
+            assert!(!slot.take_stale_routes(peer), "only the first session");
+        }
+    }
 
     #[test]
     fn transport_auth_secret_clones_independently_redacts_and_zeroizes() {
