@@ -355,11 +355,11 @@ def allocated_slope_gate(rows: list[dict], min_slope_seconds: float) -> dict:
     A client flap can start threads that keep free pages in more allocator
     arenas, so one late burst moves RSS without any growth in live data.
     """
-    points = [(float(r["elapsed_sec"]) / 3600, float(r["allocated_mb"])) for r in rows]
+    points = [(float(r["elapsed_sec"]), float(r["allocated_mb"])) for r in rows]
     late = [p for p in points if p[0] >= 0.75 * points[-1][0]]
-    span = (late[-1][0] - late[0][0]) * 3600
+    span = late[-1][0] - late[0][0]
     evaluated = len(late) >= 2 and span >= min_slope_seconds
-    slope = rs.linreg(*map(list, zip(*late))) if evaluated else None
+    slope = rs.linreg([t / 3600 for t, _ in late], [mb for _, mb in late]) if evaluated else None
     return {
         "value": slope, "limit": rs.RSS_LATE_SLOPE_LIMIT,
         "pass": slope is None or slope < rs.RSS_LATE_SLOPE_LIMIT,

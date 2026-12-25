@@ -6,6 +6,7 @@ Every scenario-specific gate gets a plausible broken run that must fail."""
 import csv
 import gzip
 import hashlib
+import importlib.util
 import json
 import subprocess
 import tempfile
@@ -314,6 +315,17 @@ class EvpnRrAnalyzerContracts(unittest.TestCase):
         gate = payload["gates"]["allocated_late_slope_per_hour"]
         self.assertFalse(gate["pass"])
         self.assertAlmostEqual(gate["value"], 20.0)
+
+    def test_late_window_of_exactly_the_minimum_is_evaluated(self):
+        spec = importlib.util.spec_from_file_location("evpn_rr_analyzer", ANALYZER)
+        analyzer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(analyzer)
+        # In hours, this window of 3600 s comes out a little too short.
+        rows = [{"elapsed_sec": t, "allocated_mb": 90 + 20 * t / 3600}
+                for t in range(240, 14641, 120)]
+        gate = analyzer.allocated_slope_gate(rows, 3600)
+        self.assertAlmostEqual(gate["value"], 20)
+        self.assertFalse(gate["pass"])
 
     def test_late_rss_jump_with_flat_allocated_memory_passes_and_is_reported(self):
         _, payload = run_analyzer(rows=slope_rows(rss=rss_jump))
