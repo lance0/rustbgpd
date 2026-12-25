@@ -1738,6 +1738,8 @@ mod tests {
         let vrf_id = IpVrfId::new(101).unwrap();
         let ip_vrfs = one_vrf_table(101, 201, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let intent = all_active_intent(vrf_id, prefix, vec![ip4(10, 0, 0, 2)], rmac);
+        // The projection leaves the prefix to another route in this case.
+        assert!(intent.iter().all(|(_, entry)| !entry.is_installable()));
         let ready = BTreeMap::from([(vrf_id, 42_u32)]);
 
         let plan = compute_l3_diff(

@@ -2172,7 +2172,11 @@ pub fn evpn_stale_rank(route: &EvpnRibRoute) -> u8 {
 /// advertising peer's BGP Identifier (RFC 4456 §9), and ranks a locally
 /// originated VTEP route ahead of every received route: its
 /// `peer_router_id` is an injection placeholder, not a BGP Identifier.
-fn evpn_tiebreak_simple(a: &EvpnRibRoute, b: &EvpnRibRoute) -> Ordering {
+///
+/// Two routes with different RDs both stay in the Loc-RIB. The dataplane
+/// uses this order too when only one of them can go into the kernel.
+#[must_use]
+pub fn evpn_tiebreak_simple(a: &EvpnRibRoute, b: &EvpnRibRoute) -> Ordering {
     evpn_cmp_with_reason(a, b).0
 }
 
