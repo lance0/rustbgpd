@@ -3087,6 +3087,16 @@ fn unbound_state(h: &Harness) -> Option<AdminDownReason> {
     rows[0].admin_down_reason
 }
 
+/// `bgp_peer_admin_enabled` of the neighbor on `swp1`.
+fn admin_gauge(h: &Harness) -> Option<bool> {
+    let gauge = sample(
+        h,
+        "bgp_peer_admin_enabled",
+        &[("peer", "interface:swp1"), ("interface", "swp1")],
+    );
+    gauge.map(|value| value > 0.0)
+}
+
 /// An `admin_down` edit takes effect while the neighbor has no endpoint: a
 /// later clear neither revives the countdown nor lifts the latch.
 #[tokio::test(start_paused = true)]
@@ -3125,6 +3135,7 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         for edit in edits {
             h.reload(config(edit)).await;
             assert_eq!(unbound_state(&h), Some(AdminDownReason::MaxPrefixLatched));
+            assert_eq!(admin_gauge(&h), Some(false));
         }
         assert_eq!(remaining(&h), None);
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
@@ -3158,10 +3169,11 @@ async fn an_unbound_neighbor_follows_each_admin_down_edit() {
         }
         h.links_changed(snapshot(true, &[("swp1", 7, false)]));
         h.reconcile().await;
+        let case = format!("{before:?} {operator:?} {edits:?}");
         for edit in edits {
             h.reload(config(edit)).await;
+            assert_eq!(admin_gauge(&h), Some(unbound_state(&h).is_none()), "{case}");
         }
-        let case = format!("{before:?} {operator:?} {edits:?}");
         assert_eq!(unbound_state(&h), held, "{case}");
         h.links_changed(snapshot(true, &[("swp1", 7, true)]));
         h.bind("swp1", Some(endpoint(3, 7))).await;
