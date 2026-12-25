@@ -11,6 +11,29 @@ resolved.
 
 ## Open issues
 
+- **Taking back a policy reload that denied very many routes can take longer.**
+  This affects v0.90.1. After an export policy reload denies routes to clients
+  of an update group, the RIB writes a record for every denied route and client
+  in the background. The next reload that gives these clients another policy
+  starts only when the records are complete. Other neighbors' updates go on
+  meanwhile. In a test with 70 clients and 400,000 denied routes, writing the
+  records took 44 seconds. The test undid the deny 5 seconds after it was sent:
+
+  | | v0.90.0 | v0.90.1 |
+  |---|---|---|
+  | All clients have their routes again, counted from the deny | 37 s | 50 s |
+  | Longest wait of another neighbor's update | 28 s | 2.6 s |
+
+  In v0.90.1 the deny reaches all clients within seconds, so they are also
+  without the routes for longer than most were in v0.90.0. An undo sent 75
+  seconds after the deny had arrived took 4 seconds. The wait grows with the
+  number of denied routes times the number of clients, so ordinary policy
+  changes hardly notice it. A reload that waits for more than 2 minutes fails,
+  and the clients keep the policy they have. **What to do:** before you reload a
+  policy that could deny most routes, see what it would remove with
+  [`rbgp policy compare`](../how-to/explain.md). If a reload failed this way,
+  send it again.
+
 - **Traffic to an EVPN Type 5 prefix with an ESI is lost at a Linux VTEP.**
   This affects a rustbgpd VTEP that receives such prefixes, for example from a
   sender with `overlay_index_mode = "esi"`, in v0.40.0 and later. The prefix is
@@ -465,7 +488,8 @@ resolved.
   slowed down.
 
   A client whose connection takes changes more slowly than they arrive now gets
-  End-of-RIB too once it has the table. Until the changes slow down, it stays
+  End-of-RIB too, once it has the table and the changes that were queued by
+  then. Until the changes slow down, it stays
   one of at most 64 clients that get their first table in pages. A client that
   waits for End-of-RIB, for example after its own restart, uses its own timer.
 
@@ -517,19 +541,19 @@ resolved.
   client that has more routes. Versions before v0.90.0 are not affected.
 
 - **Clients that connected during a restart release got their routes one per
-  second (fixed after v0.90.0).** After a planned restart, the daemon first
+  second (fixed in v0.90.1).** After a planned restart, the daemon first
   waits for its neighbors and then sends out the routes of each family. In
   v0.90.0, a client that connected while those routes were going out got the
   rest of its table and End-of-RIB only later: one second after the end for
   the first client, two seconds for the second, and so on. With 32 such
-  clients the last one waited 32 seconds. A route refresh that a client asked
+  clients the last one waited 34 seconds. A route refresh that a client asked
   for in that time was answered up to one second late. Clients whose export
   policy changed during the wait could be served as slowly, if their part of
   the release had to pause. No route was wrong or lost. Versions from v0.84.0
   have the same code. There is no setting that avoids it.
 
 - **An EVPN Type 5 route with a Gateway Address could break ordinary Type 5
-  routes from the same VTEP (fixed after v0.90.0).** In v0.90.0, v0.89.1 and
+  routes from the same VTEP (fixed in v0.90.1).** In v0.90.0, v0.89.1 and
   older versions this affects a VTEP that receives both kinds for one IP-VRF
   from one VTEP. A sender with `overlay_index_mode = "gateway_ip"` sends both:
   the Gateway Address for routes with a next hop, and ordinary routes for its
@@ -547,7 +571,7 @@ resolved.
   or later if other IP-VRF kernel writes keep failing.
 
 - **A stop could withdraw routes from neighbors that keep them through a
-  restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  restart (fixed in v0.90.1).** In v0.90.0 and v0.89.1, this affects
   neighbors with notification graceful restart (RFC 8538), shown as
   `Notification GR: true` in `rbgp neighbor <addr>`, on a daemon with more than
   64 neighbors. A stop closes 64 sessions at a time. A neighbor that was still
@@ -560,7 +584,7 @@ resolved.
   must not be interrupted to another router.
 
 - **Clients that connected early after a planned restart could wait minutes for
-  a full table (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this affects
+  a full table (fixed in v0.90.1).** In v0.90.0 and v0.89.1, this affects
   clients that connect before the first neighbor that rustbgpd waits for is
   back. They get their routes when the wait ends, and the time grows faster
   than the table: with 70 clients on one shared policy it took about 30 s at
@@ -598,7 +622,7 @@ resolved.
   prefix until that prefix changed again. The routes sent were right.
 
 - **A client could stay without a route after a route refresh between two
-  policy changes (fixed after v0.90.0).** In v0.90.0 and v0.89.1, this needs a
+  policy changes (fixed in v0.90.1).** In v0.90.0 and v0.89.1, this needs a
   client outside an update group whose export policy reads a dataset. A dataset
   change denies a route, and the client asks for a route refresh in the moment
   before rustbgpd applies the change to it. The answer leaves the route out, so
@@ -613,20 +637,21 @@ resolved.
 - **After a planned restart, a client could keep a route that a dataset change
   denied, or that was withdrawn behind a blackhole (affected: v0.90.0; older
   versions were not tested).** This needs a client with both IPv4 and IPv6 in a
-  shared update group, and a daemon that ran out of space to record what it sent
-  to the client, which happens with about 70 clients and 400,000 routes. While
-  one family waited for End-of-RIB, one of two things happened to a learned route
-  that the client already had. Either a refreshed dataset made its export policy
-  deny the route, or a blackhole was injected for the same prefix, export policy
-  or Only to Customer kept the blackhole from the client, and the learned route
-  was then withdrawn. The client still had the route after the wait. A policy
+  shared update group, and a daemon that ran out of space to record what it
+  sent to the client, which happens with about 70 clients and 400,000 routes.
+  While one family waited for End-of-RIB, one of two things happened to a
+  learned route that the client already had. Either a refreshed dataset made
+  its export policy deny the route, or a blackhole was injected for the same
+  prefix, export policy, Only to Customer or a control community kept the
+  blackhole from the client, and the learned route was then withdrawn or lost
+  to the blackhole. The client still had the route after the wait. A policy
   reload or `rbgp neighbor ADDRESS refresh-out` did not take it away. It left
-  when the prefix was announced and withdrawn again, or when the session reset. A
-  client with Enhanced Route Refresh can also drop it by asking for its routes
-  again. On v0.90.0, refresh datasets and inject such blackholes only when
-  `bgp_selection_deferral_active` is 0 for both families. If one of these was
-  done earlier, look at `bgp_update_group_recovery_fallback_total`. If it rose
-  during the restart with the cause `daemon_limit`, `peer_limit` or
+  when the prefix was announced and withdrawn again, or when the session reset.
+  A client with Enhanced Route Refresh can also drop it by asking for its
+  routes again. On v0.90.0, refresh datasets and inject such blackholes only
+  when `bgp_selection_deferral_active` is 0 for both families. If one of these
+  was done earlier, look at `bgp_update_group_recovery_fallback_total`. If it
+  rose during the restart with the cause `daemon_limit`, `peer_limit` or
   `allocation_failure`, look for the denied or blackholed prefix on the client
   and in `rbgp rib --prefix PREFIX advertised ADDRESS`. If only the client has
   it, run `rbgp neighbor ADDRESS reset`.
@@ -651,7 +676,7 @@ resolved.
   the withdrawal of that route could go out before the wait ended.
 
 - **A dynamic neighbor's old route could stay in use after a reconnect although
-  rustbgpd refused the new version (fixed after v0.90.0).** In v0.90.0 and
+  rustbgpd refused the new version (fixed in v0.90.1).** In v0.90.0 and
   v0.89.1, this affects neighbors from `[[dynamic_neighbors]]` that use graceful
   restart, lose their connection and come back. If such a neighbor announces a
   route again and a prefix limit with `max_prefix_action = "block"`, import
@@ -713,7 +738,7 @@ resolved.
   expected stop, up to 4095 seconds. The neighbor then prefers the stale
   routes for longer too.
 
-- **An ordinary stop could leave a panic report (fixed after v0.90.0).** In
+- **An ordinary stop could leave a panic report (fixed in v0.90.1).** In
   v0.90.0 and older, the last log lines of a stop, after `rustbgpd exiting`,
   can be a panic with the text
   `A Tokio 1.x context was found, but it is being shutdown`. A report with the
@@ -722,8 +747,8 @@ resolved.
   lost: the sessions are closed, the restart state is saved, and the exit code
   is 0. You can delete a report with this text.
 
-- **A restarting neighbor's routes lost to every other route (fixed after
-  v0.90.0).** In v0.90.0 and v0.89.1, routes kept by Graceful Restart rank below
+- **A restarting neighbor's routes lost to every other route (fixed in
+  v0.90.1).** In v0.90.0 and older, routes kept by Graceful Restart rank below
   all fresh routes, before LOCAL_PREF and AS_PATH are compared. If another
   neighbor has the same prefix, clients switch to its route when the session
   drops, and back when the restarted neighbor announces the prefix again.
@@ -732,7 +757,7 @@ resolved.
   versions keep the normal rank until the routes become long-lived stale.
 
 - **The daemon could refuse to start after a confirmed `[[fib_tables]]`
-  change (fixed after v0.90.0).** In v0.90.0 and v0.89.1, a confirmed
+  change (fixed in v0.90.1).** In v0.90.0 and v0.89.1, a confirmed
   transaction that changes only `[[fib_tables]]` is accepted even if a dataset
   file was edited, or a symlink to a policy or dataset file was moved, without a
   reload. If the daemon then stops before you confirm, the next start fails with
@@ -742,7 +767,7 @@ resolved.
   back and start again. Newer versions refuse such a transaction.
 
 - **A neighbor that dropped twice could lose routes in spite of long-lived
-  graceful restart (fixed after v0.90.0).** In v0.90.0 and v0.89.1, if it drops
+  graceful restart (fixed in v0.90.1).** In v0.90.0 and v0.89.1, if it drops
   again before its End-of-RIB, the routes it had not sent again are withdrawn at
   once, unless `rbgp neighbor ADDRESS` shows `Notification GR: true`. They return
   when the neighbor sends them again; do not reset the session. If the long-lived
@@ -750,7 +775,7 @@ resolved.
   can also stay until End-of-RIB or until `gr_stale_routes_time` ends.
 
 - **An RPKI or ASPA change could close a session that was within its prefix
-  limits (fixed after v0.90.0).** In v0.90.0 this can happen with
+  limits (fixed in v0.90.1).** In v0.90.0 this can happen with
   `max_prefix_action = "shutdown"` (the default) if you use
   `[rpki] local_revalidation` or `retain_pre_policy`, which are off by default:
   when the import policy or a dataset that it uses changes before the session is
@@ -766,14 +791,14 @@ resolved.
   `rbgp neighbor ADDRESS enable`.
 
 - **A dynamic neighbor could miss its timed restart after a prefix limit stop
-  (fixed after v0.90.0).** In v0.90.0 this needs a rare sequence: a confirmed
+  (fixed in v0.90.1).** In v0.90.0 this needs a rare sequence: a confirmed
   transaction deletes a static neighbor that an operator had disabled, a dynamic
   neighbor connects from the same address before you confirm, and a later change
   that removes `max_prefix_restart_seconds` is undone. Bring the neighbor back
   with `rbgp neighbor ADDRESS enable`.
 
 - **A confirmed transaction could not be undone while a neighbor's interface was
-  missing (fixed after v0.90.0).** In v0.90.0 and v0.89.1, the abort or timeout
+  missing (fixed in v0.90.1).** In v0.90.0 and v0.89.1, the abort or timeout
   fails if the transaction edited or deleted a neighbor with an IPv6 link-local
   address and its `interface` is gone by then. The unconfirmed change stays
   active, and `rbgp config status` shows `abort_failed` or `auto_revert_failed`.
@@ -781,7 +806,7 @@ resolved.
   daemon, which starts with the earlier config.
 
 - **Raising an outbound prefix limit could leave a client above it for a moment
-  (fixed after v0.90.0).** In v0.88.0 to v0.90.0, this needs a slow client
+  (fixed in v0.90.1).** In v0.88.0 to v0.90.0, this needs a slow client
   whose sent routes rustbgpd could not record (`peer_limit`, `daemon_limit` or
   `allocation_failure` in `bgp_update_group_recovery_fallback_total`), a first
   `max_prefixes_out_*` for it, and a raise before the client caught up. The next
@@ -799,7 +824,7 @@ resolved.
   v0.90.0, `rbgp neighbor ADDRESS refresh-out` ends it too.
 
 - **With EVPN Type 5 routes from two PEs for one prefix, the kernel route could
-  point to the wrong PE (fixed after v0.90.0).** This affects a VTEP with
+  point to the wrong PE (fixed in v0.90.1).** This affects a VTEP with
   `[[evpn_ip_vrfs]]` when both PEs use their own RD, in v0.90.0, v0.89.1 and
   older versions. LOCAL_PREF and the other best-path steps were ignored, and the
   choice could change when unrelated routes were added. If one PE was down and
@@ -810,7 +835,7 @@ resolved.
   [best-path order](../how-to/evpn-vtep-setup.md#several-type-5-routes-for-one-prefix).
 
 - **With a primary and a backup static route, the EVPN Type 5 route carried the
-  backup's gateway (fixed after v0.90.0).** In v0.90.0, v0.89.1 and older
+  backup's gateway (fixed in v0.90.1).** In v0.90.0, v0.89.1 and older
   versions this affects an IP-VRF with `overlay_index_mode = "gateway_ip"` that
   has two routes for one prefix with different metrics. The kernel uses the
   lowest metric, but rustbgpd advertised the gateway of the highest one. Remote
@@ -819,7 +844,7 @@ resolved.
   prefix in the VRF, or use `overlay_index_mode = "interface_less"`.
 
 - **Entries of a removed EVPN instance could stay on a detached VXLAN device
-  without a warning (fixed after v0.90.0).** In v0.90.0, this happens if the
+  without a warning (fixed in v0.90.1).** In v0.90.0, this happens if the
   device is taken off its bridge before the reload that deletes or moves the
   instance. Traffic can go to the old VTEP once you attach it again. Newer
   versions try again and warn, but cannot always remove the entries, so on every
