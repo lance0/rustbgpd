@@ -129,7 +129,7 @@ impl RibManager {
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
-            ribs,
+            ref ribs,
             rib_out,
             peer_is_rr_client,
             target_is_ebgp,
@@ -210,7 +210,9 @@ impl RibManager {
                 // that survives SRv6 eligibility, split horizon and RFC 4456 reflection),
                 // rank it, and stage the top N with path IDs 1..=N.
                 let mut candidates: Vec<&VpnRibRoute> = ribs
-                    .values()
+                    .with_vpn()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_vpn_for_nlri(key)
@@ -396,7 +398,9 @@ impl RibManager {
             // next-hop. A plain peer keeps the Loc-RIB best, unchanged.
             let best = if let Some((orr_topology, orr_spf)) = orr_ctx {
                 let winner = ribs
-                    .values()
+                    .with_vpn()
+                    .iter()
+                    .copied()
                     .flat_map(|rib| {
                         checkpoint.borrow_mut()();
                         rib.iter_vpn_for_nlri(key)
@@ -1280,7 +1284,7 @@ impl RibManager {
 
             let context = crate::manager::VpnLabeledStagingContext {
                 loc_rib: &self.loc_rib,
-                ribs: &self.ribs,
+                ribs: crate::manager::StagingRibs::new(&self.ribs),
                 rib_out,
                 peer_is_rr_client: &self.peer_is_rr_client,
                 target_is_ebgp,
