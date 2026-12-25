@@ -864,6 +864,64 @@ fn distribution_clones_metrics_once_per_pass() {
     }
 }
 
+/// What a chain's statements read is worked out when the chain is compiled.
+/// Sending more routes to a group asks again for each route, but must not
+/// walk the statements again.
+#[test]
+fn distribution_walks_no_policy_statements_per_route() {
+    let walks = |routes: u8| {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let peers = [1, 2].map(|host| peer_v4(Ipv4Addr::new(10, 63, 2, host)));
+        let mut outbound = peers.map(|peer| {
+            let (outbound_tx, outbound_rx) = mpsc::channel(8);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: 65_000,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: Some(deny_chain(Ipv4Prefix::new(
+                    Ipv4Addr::new(198, 18, 0, 0),
+                    24,
+                ))),
+                sendable_families: ipv4_sendable(),
+                is_ebgp: false,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            });
+            outbound_rx
+        });
+        assert!(
+            peers
+                .iter()
+                .all(|&peer| manager.grouped_member_of(peer).is_some())
+        );
+        let before = rustbgpd_policy::ir::CHAIN_READ_WALKS.get();
+        distribute_direct_routes(
+            &mut manager,
+            Ipv4Addr::new(192, 0, 2, 6),
+            (0..routes).map(|index| Ipv4Prefix::new(Ipv4Addr::new(203, 0, index, 0), 24)),
+        );
+        let walks = rustbgpd_policy::ir::CHAIN_READ_WALKS.get() - before;
+        for receiver in &mut outbound {
+            let mut announced = 0;
+            while let Ok(update) = receiver.try_recv().map(delivered) {
+                announced += update.announce.len();
+            }
+            assert_eq!(announced, usize::from(routes));
+        }
+        walks
+    };
+    assert_eq!([walks(8), walks(32)], [0, 0]);
+}
+
 /// A plain route-server-shaped group whose members are also route sources
 /// must keep the ordinary delta on the shared fanout path. Split horizon is
 /// represented by transport-side source exclusion, so one announce `Arc`,

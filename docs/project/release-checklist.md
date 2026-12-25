@@ -743,7 +743,7 @@ containerlab deploy -t tests/interop/m70-evpn-vlan-aware-bridge-frr.clab.yml
 bash tests/interop/scripts/test-m70-evpn-vlan-aware-bridge-frr.sh
 containerlab destroy -t tests/interop/m70-evpn-vlan-aware-bridge-frr.clab.yml --cleanup
 
-# M71 — RFC 9136 §4.3 ESI overlay-index Type 5 single-active receive
+# M71 — RFC 9136 §4.3 ESI overlay-index Type 5 is not installed
 containerlab deploy -t tests/interop/m71-evpn-esi-overlay-type5-receive-gobgp.clab.yml
 bash tests/interop/scripts/test-m71-evpn-esi-overlay-type5-receive-gobgp.sh
 containerlab destroy -t tests/interop/m71-evpn-esi-overlay-type5-receive-gobgp.clab.yml --cleanup

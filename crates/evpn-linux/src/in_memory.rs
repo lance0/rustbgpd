@@ -2185,7 +2185,7 @@ fn collect_l3_neighbor(
     out: &mut L3AdoptionDump,
 ) {
     if !row.marked {
-        out.foreign_neighbors.insert(key);
+        out.foreign_neighbors.insert(key, Some(row.router_mac));
         out.unstamped_neighbors.insert(key, Some(row.router_mac));
         return;
     }
@@ -4708,8 +4708,8 @@ mod tests {
             "the observed device name must make its marked rows visible"
         );
         assert_eq!(
-            dump.foreign_neighbors,
-            BTreeSet::from([(12, ip("10.0.0.3"))])
+            dump.foreign_neighbors.keys().copied().collect::<Vec<_>>(),
+            [(12, ip("10.0.0.3"))]
         );
         assert_eq!(dump.foreign_fdb, BTreeSet::from([(12, mac(2))]));
 

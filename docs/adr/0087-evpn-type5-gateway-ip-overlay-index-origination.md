@@ -250,6 +250,9 @@ least one linked L2VNI, multiple linked L2VNIs require
 the selected ESI. The pure origination and daemon-originator tests pin
 the wire shape.
 
+> **Update 2026-12-25:** the receive side described below is withdrawn. See the
+> [amendment to ADR-0090](0090-evpn-all-active-esi-overlay-index-type5-receive.md#amendment-2026-12-25).
+
 Receive-side ESI protected recursion now has a deliberately bounded v1:
 non-zero-ESI RT-5s import only when the matched IP-VRF has a linked
 L2VNI whose EAD-per-EVI state matches the RT-5 `(ESI, Ethernet Tag)` and
