@@ -7,6 +7,7 @@ use crate::PeerId;
 use crate::attr_set::AttrSet;
 use crate::manager::LocalEvpnOwner;
 use crate::manager::helpers::evpn_routes_equal_for_target;
+use crate::manager::source_departure::{DELIVERY_UNIT_BUDGET, quiet_clock};
 use crate::update::LocalEvpnOrigin;
 
 impl RibManager {
@@ -427,6 +428,8 @@ impl RibManager {
 
         for key in keys {
             checkpoint();
+            #[cfg(test)]
+            crate::manager::source_departure::inspect_receiver_row();
             if !peer_supports_evpn {
                 target.gate(
                     "family",
@@ -1159,7 +1162,10 @@ impl RibManager {
         let Some(mut fanout) = self.pending_evpn_fanout.take() else {
             return false;
         };
-        let budget = self.remaining_poll_budget();
+        let mut budget = self.remaining_poll_budget();
+        if self.source_departure.is_some() {
+            budget = budget.min(DELIVERY_UNIT_BUDGET);
+        }
         let parked = self.evpn_fanout_step(&mut fanout, Some(budget));
         if parked {
             self.pending_evpn_fanout = Some(fanout);
@@ -1207,7 +1213,7 @@ impl RibManager {
         let mut checkpoint = || {
             super::super::replacement_readiness_checkpoint_at(&readiness, "selection_evpn", false);
         };
-        let started = std::time::Instant::now();
+        let started = quiet_clock();
         while let Some(peer) = fanout.peers.pop_front() {
             checkpoint();
             // Without a readiness owner, one receiver's Adj-RIB-Out commit
@@ -1225,7 +1231,8 @@ impl RibManager {
             {
                 self.distribute_evpn_keys(peer, &fanout.keys, true, &mut checkpoint);
             }
-            if !fanout.peers.is_empty() && budget.is_some_and(|budget| started.elapsed() >= budget)
+            if !fanout.peers.is_empty()
+                && budget.is_some_and(|budget| quiet_clock() - started >= budget)
             {
                 return true;
             }

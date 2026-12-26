@@ -2816,28 +2816,36 @@ waits for has connected, the RIB has already selected a route of a unicast
 family that waits (such as an injected one), a unicast family waits only for a
 route refresh after a session collision, or a family other than IPv4 and IPv6
 unicast waits. It is counted instead of `ineligible_shape` if both apply.
-`ineligible_shape` covers other route families (including retained EVPN, VPN
-or labeled storage), configured conditional advertisements, and enabled RFC
-9117 FlowSpec validation. The last two read several prefixes together, and a
+`ineligible_shape` covers BGP-LS routes, more than 1,024 labeled, FlowSpec and
+RT-Constrain routes together (including retained labeled storage), configured
+conditional advertisements, and enabled RFC 9117 FlowSpec validation.
+Conditional advertisements and validation read several prefixes together, and a
 page-by-page view can show them a state that never existed as a whole. These
 causes count synchronous input selection. Receiver delivery can still run in
 pages. If the detached input was refused, its subsequent receiver delivery adds
 no second departure count. Deletion, failover, session replacement and GR entry
 count `ineligible_shape` when they synchronously remove routes, with the
-exceptions below. Cleanup of an empty peer adds zero.
+exceptions below. The EVPN and VPN routes of a session that ends leave in the
+same pages, and up to 1,024 labeled, FlowSpec and RT-Constrain routes in the
+turn before them, with the FlowSpec withdrawals in the first pages. A table that
+stays in place, as at GR entry, still counts `ineligible_shape` if it holds
+routes that are not unicast. Cleanup of an empty peer adds zero.
 
 When the restart timer or the last long-lived stale time ends and the neighbor
-is still away, a table of more than 1,024 slots leaves in the same pages. An
-expiry that removes routes in one turn counts `selection_release` in the states
-above, and `ineligible_shape` otherwise.
+is still away, a table that is larger than one page leaves in the same pages,
+if all of its routes expire. An expiry that removes routes in one turn counts
+`selection_release` in the states above, and `ineligible_shape` otherwise.
 
 A departure that is not otherwise counted adds one `ineligible_shape` if its
 pages cannot look up the refused routes of clients with more than 1,024
 export refusals. Each of those clients then has all its refusals read in one
 turn. This happens while selection deferral holds a family, when the source
-had FlowSpec rules, or when the number of those clients times the highest
-path ID ever refused, plus one, exceeds 4,096. That highest path ID does not
-go down again until the daemon restarts. A restart that keeps every route
+had FlowSpec, labeled or RT-Constrain routes, or when the number of those
+clients times the highest path ID ever refused, plus one, exceeds 4,096. An
+UPDATE during the departure can raise that path ID, which has the same effect.
+For a source with VPN routes, path IDs refused for VPN and labeled routes count
+too.
+That highest path ID does not go down again until the daemon restarts. A restart that keeps every route
 reads no refusals and adds zero.
 
 GR entry and GR-to-LLGR promotion of more than 1,024 physical unicast slots
@@ -2930,7 +2938,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
-| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
+| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers), or its EVPN and VPN routes fit into one page each and it has at most 1,024 labeled and RT-Constrain routes |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
 | `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 

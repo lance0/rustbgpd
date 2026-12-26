@@ -474,9 +474,12 @@ resolved.
   - a family other than IPv4 and IPv6 unicast waits, for example FlowSpec or
     EVPN.
 
-  These steps are counted as above. A source with routes of other families,
-  conditional advertisements or RFC 9117 FlowSpec validation takes one step with
-  or without a planned restart, counted as `ineligible_shape` in any other state.
+  These steps are counted as above. A source with BGP-LS routes or with more than
+  1,024 labeled, FlowSpec and RT-Constrain routes together, conditional
+  advertisements or RFC 9117 FlowSpec validation takes one step with or without a
+  planned restart, counted as `ineligible_shape` in any other state. So does the
+  start of Graceful Restart, or a unicast End-of-RIB after it, for a source that
+  also has routes that are not unicast.
   [Session ends](rib-lifecycle.md#session-ends) lists all such cases.
 
 - **Some forced outbound resends beside a waiting family still take one step.**
