@@ -2490,7 +2490,7 @@ fn undo_restores_the_rpol_policy_that_ran_before() {
 }
 
 /// An edit that a transaction can make in place keeps the session on every
-/// path of the transaction. The plan says so.
+/// path of the transaction. The plan says so, and names the reset of any other.
 #[test]
 fn an_edit_in_place_keeps_the_session_through_a_transaction() {
     let policy = PolicyLab::new(40);
@@ -2521,19 +2521,23 @@ fn an_edit_in_place_keeps_the_session_through_a_transaction() {
         let plan = rbgp(&lab.grpc_addr, &["config", "plan", candidate]);
         String::from_utf8_lossy(&plan.stdout).into_owned()
     };
+    const RESET: &str = "effective neighbor session reshape";
     label("max_prefixes = 200\n");
     let limit = plan();
+    assert!(limit.contains(RESET), "{limit}");
     assert!(limit.contains("1 session will reset"), "{limit}");
 
     label("description = \"rack 1\"\n");
     let labeled = plan();
     lab.apply_plain(&lab.candidate_path);
     check("apply", "rack 1");
+    assert!(!labeled.contains(RESET), "{labeled}");
     assert!(labeled.contains("no session resets expected"), "{labeled}");
 
     label(
         "description = \"rack 2\"\nlog_level = \"debug\"\nadmin_down_reason = \"moved\"\n\
-         gr_eor_grace_time = 60\n",
+         gr_eor_grace_time = 60\ngr_peer_restart_time_max = 80\ngr_stale_routes_time = 200\n\
+         local_ipv6_nexthop = \"2001:db8::1\"\nremove_private_as = \"all\"\n",
     );
     assert!(policy.apply("600").status.success());
     check("confirmed apply", "rack 2");

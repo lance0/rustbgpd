@@ -3794,6 +3794,7 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 .any(|s| s == TRANSACTION_POLICY_LIVE_IMPACT_SECTION)
                 && sections.iter().all(|s| {
                     s == TRANSACTION_POLICY_LIVE_IMPACT_SECTION
+                        || s == TRANSACTION_SESSION_RESHAPE_SECTION
                         || s == TRANSACTION_INTERFACE_ONLY_SECTION
                         || s == TRANSACTION_PEER_GROUP_CATALOG_SECTION
                         || s == TRANSACTION_POLICY_DEFINITIONS_SECTION
@@ -3802,6 +3803,21 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 }) =>
         {
             Some(ApplyFamily::LivePolicyImpact)
+        }
+        // Direct edits only. The reshape section says that some of them reset
+        // a session.
+        sections
+            if sections
+                .iter()
+                .any(|s| s != TRANSACTION_SESSION_RESHAPE_SECTION)
+                && sections.iter().all(|s| {
+                    s == TRANSACTION_NEIGHBOR_ADD_SECTION
+                        || s == TRANSACTION_NEIGHBOR_DELETE_SECTION
+                        || s == TRANSACTION_NEIGHBOR_MODIFY_SECTION
+                        || s == TRANSACTION_SESSION_RESHAPE_SECTION
+                }) =>
+        {
+            Some(ApplyFamily::StaticNeighbors)
         }
         sections
             if sections
@@ -3830,16 +3846,6 @@ fn apply_family(sections: &[String]) -> Option<ApplyFamily> {
                 }) =>
         {
             Some(ApplyFamily::CatalogSnapshot)
-        }
-        sections
-            if !sections.is_empty()
-                && sections.iter().all(|s| {
-                    s == TRANSACTION_NEIGHBOR_ADD_SECTION
-                        || s == TRANSACTION_NEIGHBOR_DELETE_SECTION
-                        || s == TRANSACTION_NEIGHBOR_MODIFY_SECTION
-                }) =>
-        {
-            Some(ApplyFamily::StaticNeighbors)
         }
         _ => None,
     }
@@ -4010,6 +4016,7 @@ async fn commit_static_neighbors_locked(
         s != TRANSACTION_NEIGHBOR_ADD_SECTION
             && s != TRANSACTION_NEIGHBOR_DELETE_SECTION
             && s != TRANSACTION_NEIGHBOR_MODIFY_SECTION
+            && s != TRANSACTION_SESSION_RESHAPE_SECTION
     }) {
         let error = ConfigTransactionApplyError::Internal(
             "static-neighbor transaction executor received a non-static-neighbor diff".to_string(),

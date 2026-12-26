@@ -1244,8 +1244,11 @@ a daemon that started without any tables requires a restart.
 
 Dynamic-neighbor transactions replace the complete `[[dynamic_neighbors]]` set
 from the candidate TOML. Static-neighbor transactions support add/delete/modify:
-modifies use the same delete/re-add session-reconfigure semantics as SIGHUP,
-then roll back on apply or persistence failure.
+a modify applies
+[some fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session)
+and rebuilds the session for any other, then rolls back on apply or persistence
+failure. A plan that rebuilds a session lists `effective neighbor session
+reshape` in `supported_sections`.
 
 Catalog-only transactions can stage named policy definitions, policy
 `neighbor_sets`, peer groups, and global named policy-chain assignments before a
@@ -1266,8 +1269,8 @@ import chain requires Route Refresh, so every impacted Established peer must
 have negotiated the Route Refresh capability; otherwise the apply is rejected
 and rolled back without committing the candidate.
 
-Peer-group/session reshape transactions commit peer-group field edits or
-static-neighbor peer-group reassignments that rebuild existing sessions. The
+Peer-group/session reshape transactions commit peer-group field edits that
+rebuild existing sessions. The
 executor stages the candidate on disk and the snapshot, reconfigures affected
 static peers with the same delete/re-add semantics as SIGHUP, captures prior
 peer configs for rollback, publishes the staged candidate with an

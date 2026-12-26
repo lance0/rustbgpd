@@ -241,15 +241,25 @@ best-effort.
 
 ### Neighbor fields that keep the session
 
-A transaction that changes only `description`, `admin_down_reason`, `log_level`
-or `gr_eor_grace_time` of a static `[[neighbors]]` entry applies them in place,
-as SIGHUP does, and the session stays up. The same holds when the transaction is
-aborted, times out or fails.
+A transaction that changes only these fields of a static `[[neighbors]]` entry
+applies them in place, as SIGHUP does, and the session stays up:
+
+- `description`, `admin_down_reason`, `log_level`, `gr_eor_grace_time`
+- `gr_peer_restart_time_max`, `gr_stale_routes_time`
+- `local_ipv6_nexthop`, `remove_private_as`
+
+The same holds when the transaction is aborted, times out or fails. An edit of
+the last four can be refused, with no effect, while the RIB has no room for the
+routes that the neighbor sent. Its undo is not refused: it then rebuilds the
+neighbor, which resets the session.
 
 For any other field a transaction rebuilds the neighbor and so resets its
-session, although SIGHUP applies many of them in place. The text of
-`rbgp config plan` ends with the number of sessions. To change such a field
-without a reset, edit the config file and send SIGHUP.
+session, although SIGHUP applies many of them in place, such as the prefix
+limits and `admin_down`. The plan then lists `effective neighbor session
+reshape` among its supported sections, as it does for a peer-group edit that
+resets members, and the text of `rbgp config plan` ends with the number of
+sessions. To change such a field without a reset, edit the config file and send
+SIGHUP.
 
 A transaction refuses a direct edit of a neighbor's import or export policy or
 chain (`mixed transaction families`). Edit the policy definition instead, or use

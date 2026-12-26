@@ -830,7 +830,10 @@ route_server_client = true
         plan.status,
         rustbgpd_api::peer_types::RuntimeConfigTransactionStatus::Committable
     );
-    assert_eq!(plan.supported_sections, vec!["[[neighbors]] modify"]);
+    assert_eq!(
+        plan.supported_sections,
+        ["[[neighbors]] modify", "effective neighbor session reshape"]
+    );
     let diff_json: serde_json::Value = serde_json::from_str(&plan.diff.diff_json).unwrap();
     let changes = diff_json["reload_applied"]["neighbors"]["changed"][0]["changes"]
         .as_array()

@@ -10932,7 +10932,10 @@ async fn static_neighbor_modify_persistence_failure_rolls_back_peer_and_snapshot
 /// marker. It can see the undo of an edit that rewrites its routes.
 #[tokio::test]
 async fn failed_publication_undoes_an_edit_in_place() {
-    for (edit, seen) in [("description = \"rack 1\"", false)] {
+    for (edit, seen) in [
+        ("description = \"rack 1\"", false),
+        ("remove_private_as = \"all\"", true),
+    ] {
         failed_publication_undoes(edit, seen).await;
     }
 }
@@ -14470,6 +14473,23 @@ fn interface_only_sections_join_the_snapshot_staging_families() {
             section(TRANSACTION_SESSION_RESHAPE_SECTION),
         ]),
         Some(ApplyFamily::PeerSessionReshape)
+    );
+    // A direct edit that resets sessions keeps its executor.
+    assert_eq!(
+        apply_family(&[
+            section(TRANSACTION_INTERFACE_ONLY_SECTION),
+            section(TRANSACTION_POLICY_LIVE_IMPACT_SECTION),
+            section(TRANSACTION_SESSION_RESHAPE_SECTION),
+        ]),
+        Some(ApplyFamily::LivePolicyImpact)
+    );
+    assert_eq!(
+        apply_family(&[
+            section(TRANSACTION_NEIGHBOR_DELETE_SECTION),
+            section(TRANSACTION_NEIGHBOR_MODIFY_SECTION),
+            section(TRANSACTION_SESSION_RESHAPE_SECTION),
+        ]),
+        Some(ApplyFamily::StaticNeighbors)
     );
     // Static neighbor executors do not stage a snapshot.
     assert_eq!(

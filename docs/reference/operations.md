@@ -857,9 +857,10 @@ example `hold_time`, `max_prefixes`, or ORF receive), run
 import or export chain is refused in a transaction: use SIGHUP, or change the
 policy, peer group or global chain that it uses. The transaction stages the
 candidate on disk first, so a config directory the daemon cannot write refuses
-the change before the peer is touched; it then reconfigures that peer using the
-same delete/re-add semantics as SIGHUP and rolls back if apply or publication
-fails.
+the change before the peer is touched. It then rebuilds that peer, which resets
+its session, unless it can apply
+[the changed fields in place](reload-matrix.md#neighbor-fields-that-keep-the-session),
+and rolls back if apply or publication fails.
 
 The live API returns redacted text / JSON diff buckets and never exports the
 daemon's full config snapshot. Transaction apply is intentionally narrower than
