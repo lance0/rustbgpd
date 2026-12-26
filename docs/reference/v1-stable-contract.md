@@ -350,6 +350,11 @@ behavior.
 | CLI | Command paths `rbgp evpn received PEER` and `rbgp evpn advertised PEER` used with `--route-type` 1–5, and the `evpn-peer-page-v1` key/type floor of their `--json` page: `view`, `neighbor`, `routes`, `next_page_token`, `total_count`, `page_version` (`epoch`, `generation`), and each row's 17 route keys. | Other flags, human-readable output, unfiltered or Type 6 output, the conditional `prefix_sid`, `smet`, `stale`, and `llgr_stale` row keys (omitted when absent/false and outside the `evpn-peer-page-v1` key/type floor), base `rbgp evpn`, `rbgp evpn explain`, and injection, runtime, instance, segment and dataplane commands. |
 | Metrics | Names, types and label sets of the nine series in the inventory's `metrics.scoped_rr_only_series`, including `family="l2vpn_evpn"` on `bgp_rib_prefixes`, `bgp_rib_loc_prefixes`, `bgp_rib_adj_out_prefixes` and `bgp_route_refresh_stale_entries`. | The EVPN table gauges count the whole table, including any Type 6 routes. `bgp_gr_stale_routes` sums the routes a peer currently holds GR- or LLGR-stale across all families; it falls as routes are re-advertised, withdrawn or swept, while per-route GR and LLGR stale state is reported on `EvpnRouteEntry.stale` and `EvpnRouteEntry.llgr_stale`. VTEP `evpn_*` series stay alpha. |
 
+As a one-time pre-freeze exception, `page_version.epoch` changed in place
+from a number to a decimal string in both plain `-j` and `--json-version 1`
+for these peer views. Like the extended-communities correction, this keeps
+all 64 bits exact in readers that use floating-point numbers.
+
 `RibService.ListBestEvpnRoutes` supplies the bounded selected Loc-RIB view.
 Base `rbgp evpn` prints the whole best table by walking every
 `ListBestEvpnRoutes` page and remains outside v1.

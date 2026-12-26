@@ -336,7 +336,7 @@
         "required_json_types": {"neighbor": "string", "next_page_token": "string", "page_version": ["null", "object"], "routes": "array", "total_count": "number", "view": "string"},
         "optional_json_types": {},
         "nested_json_contracts": [
-          {"path": "page_version", "required_json_types": {"epoch": "number", "generation": "number"}, "optional_json_types": {}},
+          {"path": "page_version", "required_json_types": {"epoch": "string", "generation": "number"}, "optional_json_types": {}},
           {"path": "routes[]", "required_json_types": {"as_path": "array", "communities": "array", "esi": "string", "ethernet_tag": "string", "extended_communities": "array", "gateway": "string", "ip": "string", "label": "number", "label2": "number", "mac": "string", "next_hop": "string", "peer_address": "string", "prefix": "string", "rd": "string", "route_type": "number", "route_type_name": "string", "tunnel_type": "number"}, "optional_json_types": {}}
         ]
       },

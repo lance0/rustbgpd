@@ -322,7 +322,7 @@ fn peer_page_to_json(
         "next_page_token": response.next_page_token,
         "total_count": response.total_count,
         "page_version": response.page_version.as_ref().map(|version| serde_json::json!({
-            "epoch": version.epoch,
+            "epoch": version.epoch.to_string(),
             "generation": version.generation,
         })),
     })
@@ -2341,7 +2341,7 @@ mod tests {
             super::peer_page_to_json(&page, "fe80::2%eth0", true),
             serde_json::json!({
                 "view":"received","neighbor":"fe80::2%eth0","routes":[row("first"),row("second")],
-                "next_page_token":"opaque","total_count":u64::MAX,"page_version":{"epoch":17,"generation":19}
+                "next_page_token":"opaque","total_count":u64::MAX,"page_version":{"epoch":"17","generation":19}
             })
         );
         page.routes.clear();
