@@ -423,6 +423,9 @@ jobs:
         with:
           body_path: release-notes.md
           files: artifacts/*
+          # A candidate tag (`vX.Y.Z-rc.N`) becomes a prerelease, which GitHub
+          # never serves as `releases/latest`. Empty leaves the input unset.
+          prerelease: ${{ contains(github.ref_name, '-') || '' }}
 
       - name: Notify rbgp.rs
         # Private site; default GITHUB_TOKEN cannot dispatch across
@@ -430,7 +433,8 @@ jobs:
         # write on lance0/rbgp.rs (POST /dispatches). Actions write
         # 403s. If unset, rbgp.rs still ingests main nightly and
         # bumps identity only if the latest GitHub tag is newer.
-        if: github.event_name == 'push'
+        # The site describes stable releases, so a candidate stays silent.
+        if: github.event_name == 'push' && !contains(github.ref_name, '-')
         env:
           GH_TOKEN: ${{ secrets.RBGP_RS_TOKEN }}
         run: |

@@ -830,7 +830,13 @@ fn supports_outbound_registration(version: Option<&str>) -> bool {
     let Some(version) = version else {
         return false;
     };
-    let mut parts = version.split('.');
+    // A prerelease precedes its release, so the first one past v0.50.0 belongs
+    // to v0.50.1.
+    let (release, minimum) = match version.split_once('-') {
+        Some((release, prerelease)) if !prerelease.is_empty() => (release, (0, 50, 1)),
+        _ => (version, (0, 50, 0)),
+    };
+    let mut parts = release.split('.');
     let mut next = || {
         parts
             .next()
@@ -840,7 +846,7 @@ fn supports_outbound_registration(version: Option<&str>) -> bool {
     let (Some(major), Some(minor), Some(patch)) = (next(), next(), next()) else {
         return false;
     };
-    parts.next().is_none() && (major, minor, patch) >= (0, 50, 0)
+    parts.next().is_none() && (major, minor, patch) >= minimum
 }
 
 fn rib_status_incomplete(status: &str) -> bool {
@@ -8512,7 +8518,14 @@ remote_asn = 65003
 
     #[test]
     fn outbound_registration_version_support_is_conservative() {
-        for version in ["0.50.0", "0.50.1", "0.72.0", "1.0.0"] {
+        for version in [
+            "0.50.0",
+            "0.50.1",
+            "0.50.1-rc.1",
+            "0.72.0",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ] {
             assert!(supports_outbound_registration(Some(version)), "{version}");
         }
         for version in [
@@ -8524,6 +8537,9 @@ remote_asn = 65003
             Some("0.50.0.1"),
             Some("v0.50.0"),
             Some("0.50.0-rc1"),
+            Some("0.49.0-rc.1"),
+            Some("1.0.0-"),
+            Some("1.0-rc.1"),
             Some("0.72.0+custom"),
             Some("+1.0.0"),
             Some("1..0"),

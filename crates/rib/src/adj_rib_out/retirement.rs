@@ -1,9 +1,9 @@
 //! Detached private advertisement storage. All readers and writers use the live table.
 use super::{
-    AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnIndex, EvpnRibRoute, FamilyPrefixMap, FlowSpecKey,
+    AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FamilyPrefixMap, FlowSpecKey,
     FlowSpecRoute, LabeledBodySlab, LabeledRibRouteKey, LocalExportSource, NextHopAction, PathCell,
-    PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route, RouteRows, RouteSlab,
-    RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog, VpnRibRoute, VpnRibRouteKey,
+    PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route, RouteIndex, RouteRows,
+    RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog, VpnRibRoute,
 };
 use std::collections::hash_map;
 
@@ -176,10 +176,11 @@ pub(crate) struct RetiringAdjRibOut {
     prefixes: Option<FamilyPrefixMap<PathCell>>,
     path_lists: Option<RouteSlab<PathList>>,
     flowspec: Option<hash_map::IntoIter<FlowSpecKey, FlowSpecRoute>>,
-    evpn_index: Option<EvpnIndex>,
+    evpn_index: Option<RouteIndex>,
     evpn_bodies: Option<RouteSlab<EvpnRibRoute>>,
     bgpls: Option<hash_map::IntoIter<BgpLsRouteKey, BgpLsRibRoute>>,
-    vpn: Option<ShardedMap<VpnRibRouteKey, VpnRibRoute>>,
+    vpn: Option<RouteIndex>,
+    vpn_bodies: Option<RouteSlab<VpnRibRoute>>,
     vpn_paths: Option<ShardedMap<rustbgpd_wire::VpnRouteKey, SmallVec<[u32; 1]>>>,
     labeled_index: Option<ShardedMap<LabeledRibRouteKey, u32>>,
     labeled_bodies: Option<LabeledBodySlab>,
@@ -193,12 +194,23 @@ impl AdjRibOut {
     /// A group has exactly one VPN slot (path ID zero) per NLRI.
     pub(crate) fn retire_group_vpn_row(
         &mut self,
-        cursor: &mut BucketCursor,
         budget: &mut usize,
     ) -> Option<(rustbgpd_wire::VpnRouteKey, crate::PeerId)> {
-        let (key, route) = cursor.next(&mut self.vpn_routes, budget)?;
-        self.vpn_key_path_ids.remove(&key.nlri_key);
-        Some((key.nlri_key, route.peer))
+        while *budget > 0 && !self.vpn_bodies.retirement_finished() {
+            *budget -= 1;
+            if let Some(route) = self.vpn_bodies.pop_retiring_slot() {
+                let key = route.key();
+                self.vpn_routes
+                    .unlink_popped(&key, self.vpn_bodies.slot_count());
+                self.vpn_key_path_ids.remove(&key.nlri_key);
+                return Some((key.nlri_key, route.peer));
+            }
+        }
+        None
+    }
+
+    pub(crate) fn group_vpn_retired(&self) -> bool {
+        self.vpn_bodies.retirement_finished()
     }
 
     pub(crate) fn retire_group_vpn_log(&mut self, budget: &mut usize) -> bool {
@@ -230,6 +242,7 @@ impl RetiringAdjRibOut {
             evpn_bodies: Some(rib.evpn_bodies),
             bgpls: Some(rib.bgpls_routes.into_iter()),
             vpn: Some(rib.vpn_routes),
+            vpn_bodies: Some(rib.vpn_bodies),
             vpn_paths: Some(rib.vpn_key_path_ids),
             labeled_index: Some(rib.labeled_index),
             labeled_bodies: Some(rib.labeled_bodies),
@@ -245,7 +258,7 @@ impl RetiringAdjRibOut {
             + self.flowspec.as_ref().map_or(0, ExactSizeIterator::len)
             + self.evpn_bodies.as_ref().map_or(0, RouteSlab::len)
             + self.bgpls.as_ref().map_or(0, ExactSizeIterator::len)
-            + self.vpn.as_ref().map_or(0, ShardedMap::len)
+            + self.vpn_bodies.as_ref().map_or(0, RouteSlab::len)
             + self.labeled_bodies.as_ref().map_or(0, LabeledBodySlab::len)
             + self.rtc.as_ref().map_or(0, ExactSizeIterator::len)
     }
@@ -284,6 +297,7 @@ impl RetiringAdjRibOut {
             && retire_slab(&mut self.evpn_bodies, budget, checkpoint)
             && retire_owned_iter(&mut self.bgpls, budget, checkpoint)
             && self.cursor.release(&mut self.vpn, budget, checkpoint)
+            && retire_slab(&mut self.vpn_bodies, budget, checkpoint)
             && self.cursor.release(&mut self.vpn_paths, budget, checkpoint)
             && self.retire_labeled(budget, checkpoint)
             && self

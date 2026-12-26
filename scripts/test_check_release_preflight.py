@@ -71,6 +71,15 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(mode, "release")
         self.assertEqual(statuses, ["ok"] * 6 + ["skipped [--heavy]"] * 3)
 
+    def test_candidate_version_needs_its_own_changelog_section(self):
+        manifest = RELEASE_TREE["Cargo.toml"].replace('"1.2.3"', '"1.2.3-rc.1"')
+        changelog = RELEASE_TREE["CHANGELOG.md"].replace("[1.2.3]", "[1.2.3-rc.1]")
+        candidate = self.tree(**{"Cargo.toml": manifest, "CHANGELOG.md": changelog})
+        self.assertEqual(self.statuses(candidate, "auto")[1][:6], ["ok"] * 6)
+        # Neither version's section stands in for the other's.
+        for other in ({"Cargo.toml": manifest}, {"CHANGELOG.md": changelog}):
+            self.assertIn("has no `## [1.2.3", check.root_changelog_errors(self.tree(**other))[0])
+
     def test_staging_tree_passes_and_reports_the_release_only_skips(self):
         mode, statuses = self.statuses(self.tree(**STAGING), "auto")
         self.assertEqual(mode, "staging")

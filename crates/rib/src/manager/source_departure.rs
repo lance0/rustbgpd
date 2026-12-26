@@ -256,7 +256,7 @@ struct LaterPages {
     scan: usize,
     /// Next index bucket (shard, bucket) of the source's EVPN table.
     bucket: (usize, usize),
-    /// The same position in the source's VPN index.
+    /// The same position in the source's VPN indexes, path ID zero first.
     vpn_bucket: (usize, usize),
     /// EVPN keys whose delivery is not complete.
     page: HashSet<EvpnRouteKey>,

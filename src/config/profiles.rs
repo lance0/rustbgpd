@@ -251,6 +251,8 @@ export_chain = ["rs-transparent-export"]
 [policy.explain]
 enabled = false
 
+# An FRR member must set `no neighbor <this route server> enforce-first-as`,
+# or it silently drops every route: this server does not add its own AS.
 [[neighbors]]
 address = "198.51.100.2"
 remote_asn = 64501

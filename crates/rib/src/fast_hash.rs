@@ -414,11 +414,22 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
         K: std::borrow::Borrow<Q>,
         Q: std::hash::Hash + Eq + ?Sized,
     {
+        self.remove_if(key, |_| true)
+    }
+
+    /// Update a value and optionally remove it without probing the shard again.
+    #[inline]
+    pub(crate) fn remove_if<Q>(&mut self, key: &Q, remove: impl FnOnce(&mut V) -> bool) -> Option<V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         let hash = hash_of(key);
-        self.shard_mut(hash)
+        let mut entry = self
+            .shard_mut(hash)
             .find_entry(hash, |(stored, _)| stored.borrow() == key)
-            .ok()
-            .map(|entry| entry.remove().0.1)
+            .ok()?;
+        remove(&mut entry.get_mut().1).then(|| entry.remove().0.1)
     }
 
     /// Pre-grow for a batch inserting `keys`, so committing it never
@@ -432,12 +443,31 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
         keys: impl IntoIterator<Item = K>,
         checkpoint: &mut impl FnMut(),
     ) {
+        self.reserve_missing_with(
+            keys,
+            |map, key| (!map.contains_key(&key)).then(|| hash_of(&key)),
+            checkpoint,
+        );
+    }
+}
+
+impl<K: std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESIZE: usize>
+    ShardedMap<K, V, SPLIT, N, PRESIZE>
+{
+    /// A fingerprint alone cannot determine membership. Let the owner
+    /// check the full key and supply the hash only for missing rows.
+    fn reserve_missing_with<Q>(
+        &mut self,
+        keys: impl IntoIterator<Item = Q>,
+        missing_hash: impl Fn(&Self, Q) -> Option<u64>,
+        checkpoint: &mut impl FnMut(),
+    ) -> usize {
         let mut missing = [0_usize; N];
         let mut total = 0_usize;
         for key in keys {
             checkpoint();
-            if !self.contains_key(&key) {
-                missing[shard_of::<N>(hash_of(&key))] += 1;
+            if let Some(hash) = missing_hash(self, key) {
+                missing[shard_of::<N>(hash)] += 1;
                 total += 1;
             }
         }
@@ -453,6 +483,7 @@ impl<K: Eq + std::hash::Hash, V, const SPLIT: usize, const N: usize, const PRESI
                 }
             }
         }
+        total
     }
 }
 

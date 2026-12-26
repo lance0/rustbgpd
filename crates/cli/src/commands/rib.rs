@@ -1819,6 +1819,20 @@ pub(crate) fn advertised_path_id_line(
     }
 }
 
+/// No route is left to advertise: import policy may have denied it.
+fn missing_candidate_hint(
+    explain: &crate::proto::ExplainAdvertisedRouteResponse,
+) -> Option<&'static str> {
+    let missing = explain.decision == ExplainDecision::NoBestRoute as i32
+        || explain.reasons.iter().any(|reason| {
+            matches!(
+                reason.code.as_str(),
+                "no_per_client_candidate" | "no_orr_candidate"
+            )
+        });
+    missing.then_some(crate::error::REJECTED_ROUTES_HINT)
+}
+
 fn print_explain_advertised(
     explain: &crate::proto::ExplainAdvertisedRouteResponse,
     json: bool,
@@ -1903,6 +1917,9 @@ fn print_explain_advertised(
         for reason in &explain.reasons {
             outln!("- {}: {}", reason.code, reason.message)?;
         }
+    }
+    if let Some(hint) = missing_candidate_hint(explain) {
+        outln!("{hint}")?;
     }
     if let Some(mods) = explain.modifications.as_ref()
         && (mods.set_local_pref.is_some()
@@ -4849,6 +4866,30 @@ mod tests {
             serde_json::to_value(explain_to_json(&resp)).unwrap()["orr_candidates"][0]["path_id"],
             0
         );
+    }
+
+    #[test]
+    fn an_export_without_a_candidate_points_to_the_rejected_routes() {
+        use crate::proto::{ExplainAdvertisedRouteResponse, ExplainReason};
+        let explain = |decision: ExplainDecision, code: &str| {
+            missing_candidate_hint(&ExplainAdvertisedRouteResponse {
+                decision: decision as i32,
+                reasons: vec![ExplainReason {
+                    code: code.to_string(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        };
+        for hint in [
+            explain(ExplainDecision::NoBestRoute, ""),
+            explain(ExplainDecision::Deny, "no_per_client_candidate"),
+            explain(ExplainDecision::Deny, "no_orr_candidate"),
+        ] {
+            assert!(hint.unwrap().contains("rbgp rib received PEER --rejected"));
+        }
+        assert!(explain(ExplainDecision::Deny, "policy_denied").is_none());
+        assert!(explain(ExplainDecision::Advertise, "").is_none());
     }
 
     #[test]

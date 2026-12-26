@@ -1201,9 +1201,9 @@ class VerifiedInstallerTest(unittest.TestCase):
             ["sha256sum", path.name], cwd=self.assets, text=True
         ).split()[0]
 
-    def create_assets(self) -> None:
+    def create_assets(self, version: str = "0.69.0") -> None:
         payload = self.root / "payload"
-        (payload / "share").mkdir(parents=True)
+        (payload / "share").mkdir(parents=True, exist_ok=True)
         (payload / "rbgp").write_text("#!/bin/sh\necho rbgp\n")
         (payload / "rbgp").chmod(0o755)
         (payload / "share" / "release-note").write_text("verified payload\n")
@@ -1217,8 +1217,8 @@ class VerifiedInstallerTest(unittest.TestCase):
                 ["tar", "-C", str(payload), "-czf", str(self.assets / tarball), "rbgp", "share"],
                 check=True,
             )
-            deb = f"rustbgpd_0.69.0_{deb_arch}.deb"
-            rpm = f"rustbgpd-0.69.0-1.{rpm_arch}.rpm"
+            deb = f"rustbgpd_{version}_{deb_arch}.deb"
+            rpm = f"rustbgpd-{version}-1.{rpm_arch}.rpm"
             (self.assets / deb).write_text(f"{deb}\n")
             (self.assets / rpm).write_text(f"{rpm}\n")
             manifest = "\n".join(
@@ -1450,10 +1450,49 @@ class VerifiedInstallerTest(unittest.TestCase):
                 self.assertEqual(self.curl_log.read_text(), "")
                 self.assertEqual(self.package_log.read_text(), "")
 
+    def test_tag_without_the_leading_v_selects_the_same_release(self) -> None:
+        for version in ("0.90.3", "1.0.0-rc.1"):
+            with self.subTest(version=version):
+                self.create_assets(version)
+                result = self.run_installer("--tag", version)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"/releases/download/v{version}/rustbgpd_{version}_amd64.deb\n",
+                    self.curl_log.read_text(),
+                )
+
+    def test_candidate_installs_only_by_explicit_tag(self) -> None:
+        self.create_assets("0.70.0-rc.1")
+        for distribution, version, package in (
+            ("debian", "12", "rustbgpd_0.70.0-rc.1_amd64.deb"),
+            ("rocky", "9.5", "rustbgpd-0.70.0-rc.1-1.x86_64.rpm"),
+        ):
+            with self.subTest(distribution=distribution):
+                self.set_os_release(distribution, version)
+                self.package_log.write_text("")
+                result = self.run_installer("--tag", "v0.70.0-rc.1")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"/releases/download/v0.70.0-rc.1/{package}\n", self.curl_log.read_text()
+                )
+                self.assertIn(package, self.package_log.read_text())
+
+        # Without --tag a candidate is refused even if `latest` names one.
+        self.curl_log.write_text("")
+        latest = self.run_installer(
+            FAKE_LATEST_URL="https://github.com/lance0/rustbgpd/releases/tag/v0.70.0-rc.1"
+        )
+        self.assertNotEqual(latest.returncode, 0)
+        self.assertIn("non-stable release tag", latest.stderr)
+        self.assertNotIn("releases/download/", self.curl_log.read_text())
+
     def test_non_stable_or_untrusted_tag_stops_before_artifact_download(self) -> None:
-        unsafe = self.run_installer("--tag", "v0.70.0-rc.1")
-        self.assertNotEqual(unsafe.returncode, 0)
-        self.assertEqual(self.curl_log.read_text(), "")
+        for unsafe in ("v0.70", "v0.70.0-", "v0.70.0-rc..1", "v0.70.0-rc/1", "v0.70-rc.1", "0.90"):
+            with self.subTest(unsafe=unsafe):
+                result = self.run_installer("--tag", unsafe)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires a release tag", result.stderr)
+                self.assertEqual(self.curl_log.read_text(), "")
 
         untrusted = self.run_installer(FAKE_LATEST_URL="https://example.invalid/tag/v0.69.0")
         self.assertNotEqual(untrusted.returncode, 0)
