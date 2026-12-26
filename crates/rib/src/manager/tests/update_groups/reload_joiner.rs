@@ -1282,9 +1282,8 @@ async fn run(case: Case) -> Outcome {
     }
     drop(private_feed);
     let denials = run.feeds.iter().map(|feed| {
-        let history = manager.policy_filtered_routes.get(&feed.peer);
-        let buckets = history.into_iter().flat_map(BTreeMap::values);
-        buckets.map(|bucket| bucket.iter().count()).sum()
+        let denied = manager.recorded_denials(feed.peer);
+        denied.values().map(|bucket| bucket.iter().count()).sum()
     });
     let denials = denials.collect();
     let units = crate::manager::tests::histogram_sample_counts_by_label(

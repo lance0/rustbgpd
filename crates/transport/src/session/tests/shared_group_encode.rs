@@ -736,6 +736,7 @@ async fn assert_shared_group_failed_stream_keeps_mutation_before_later_query(can
                 // An ordering probe, not a policy change: exempt from the
                 // Route Refresh refusal.
                 install: crate::handle::ImportPolicyInstall::Restore,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .unwrap();
@@ -1042,6 +1043,7 @@ async fn shared_group_elected_encoder_queues_routine_commands_and_stops_for_a_cl
                     // An ordering probe, not a policy change: exempt from the
                     // Route Refresh refusal.
                     install: crate::handle::ImportPolicyInstall::Restore,
+                    ticket: crate::CommandTicket::default(),
                     reply,
                 })
                 .unwrap();
@@ -1452,6 +1454,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_read() {
             // An ordering probe, not a policy change: exempt from the
             // Route Refresh refusal.
             install: crate::handle::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();
@@ -4314,6 +4317,7 @@ async fn shared_group_elected_encoder_keeps_mutation_before_later_route_refresh(
             // An ordering probe, not a policy change: exempt from the
             // Route Refresh refusal.
             install: crate::handle::ImportPolicyInstall::Restore,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .unwrap();

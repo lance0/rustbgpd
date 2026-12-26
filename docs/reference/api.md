@@ -1326,7 +1326,7 @@ added at runtime.
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
 | `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR). `DEADLINE_EXCEEDED` with `peer <addr> is disabled, but its session has not taken the stop yet` means the peer is disabled and its session is still up: the session's command queue was full for 500 ms. The daemon marks this error with `rustbgpd-neighbor-outcome: disabled`. With that marker, `rbgp` reports the late stop without saying the outcome is unknown. The stop stays queued and ends the session once the session takes it, so there is no need to repeat the call. `GetNeighborState` shows when the state leaves `Established`. An `EnableNeighbor` sent meanwhile takes effect after the stop. `INTERNAL` with `peer <addr> is disabled, but its session had already ended` means the peer is disabled, its session task was already gone, and `PeerDisabled` was still published |
-| `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
+| `SoftResetIn` | Request inbound route refresh (RFC 2918/7313) for one or more families. A peer that cannot refresh (not Established, Route Refresh not negotiated, or a family the request names was not negotiated) or a session that exited or closed its writer before anything was sent returns `FAILED_PRECONDITION`; a request that timed out or lost its reply returns `DEADLINE_EXCEEDED` (the refresh may or may not have been sent, and repeating it is safe); an unknown peer is `NOT_FOUND`; a bad family name is `INVALID_ARGUMENT`; a closed peer-manager channel is `UNAVAILABLE`; other failures stay `INTERNAL`. With several families, a later refusal after an earlier family was accepted is `INTERNAL`, because delivery cannot be excluded. |
 | `RefreshOutbound` | Re-emit one peer's current exportable outbound inventory across all negotiated families, without resetting the session |
 | `ReplayOutbound` | Schedule one Established peer's negotiated IPv4/IPv6 unicast replay with terminal UPDATE EoRs; outside the v1 contract |
 | `ResetNeighbor` | Administratively reset one enabled peer's session (Cease/Administrative Reset with an optional shutdown communication); any pending inbound collision connection is withdrawn before the primary reset command and is not restored if that command fails |
@@ -2788,6 +2788,8 @@ causes no event. Read `stale` from the route instead.
 Policy-filtered events are route-level export-policy denials: `peer_address`
 is the source route peer, `target_peer_address` is the outbound peer whose
 export policy denied the route, and `reason` is currently `policy_denied`.
+They do not count denials: one that ends within seconds may not be reported,
+and one that lasts can be reported again.
 
 Each `RouteEvent` carries an `event_id`, a monotonic process-local cursor that
 is assigned before the event is written to history and broadcast to live
@@ -3804,12 +3806,21 @@ category, type, peer, family, and prefix filters after compatibility validation.
 | EVPN | `BGP_EVENT_TYPE_EVPN_ROUTE_ADDED`, `BGP_EVENT_TYPE_EVPN_ROUTE_WITHDRAWN`, `BGP_EVENT_TYPE_EVPN_ROUTE_BEST_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 | BFD | `BGP_EVENT_TYPE_BFD_SESSION_UP`, `BGP_EVENT_TYPE_BFD_SESSION_DOWN`, `BGP_EVENT_TYPE_BFD_SESSION_STATE_CHANGED`, `BGP_EVENT_TYPE_STREAM_LAGGED` |
 
-Route events are sourced from the structured RIB broadcast,
-including export-policy denial events (`route_policy_filtered`) for unicast
-routes present in Loc-RIB but filtered from an outbound peer (reported once
-per session with that peer while the route stays denied; after a policy reload
-shared by a group these follow in pages, and a path that is withdrawn before
-its page gets none);
+Route events are sourced from the structured RIB broadcast, including
+export-policy denial events (`route_policy_filtered`) for unicast routes
+present in Loc-RIB but filtered from an outbound peer, reported once per
+session with that peer while the route stays denied. Many denials at once
+follow in pages, and a path that is permitted or withdrawn before its page gets
+none. A denial that ends within seconds may therefore not be reported, for
+example when a policy change is undone quickly, and counting these events does
+not count denials. An event reports the policy decision, whether or not the
+peer can take updates at the time. A peer without an update group, such as an
+Add-Path peer or one that left its group because it is slow, is told only when
+its writer takes the update. An event can repeat for a path that stays denied
+when a peer's policy changes again before the events of the last change are
+out, when the update group that the peer left permits the path before that, or
+when a selection hold ends. A consumer must therefore accept repeated denial
+events;
 session events are sourced from the peer manager's session broadcast and cover
 both lifecycle transitions and metadata-only BGP NOTIFICATION sent/received
 events; policy events are sourced from the peer manager after a runtime policy

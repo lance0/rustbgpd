@@ -800,6 +800,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
                 limits: None,
                 policy: Some(Box::new(chain)),
                 install: crate::handle::ImportPolicyInstall::Change,
+                ticket: crate::CommandTicket::default(),
                 reply: reply_tx,
             })
             .await;
@@ -927,6 +928,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
             limits: None,
             policy: Some(Box::new(candidate)),
             install: crate::handle::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -953,6 +955,7 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
             limits: None,
             policy: None,
             install: crate::handle::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1214,6 +1217,7 @@ async fn explain_statement_trace_attributes_hit_and_skips_stale() {
             limits: None,
             policy: Some(Box::new(chain)),
             install: crate::handle::ImportPolicyInstall::Change,
+            ticket: crate::CommandTicket::default(),
             reply: reply_tx,
         })
         .await;
@@ -1909,6 +1913,7 @@ async fn import_change_without_route_refresh_is_refused_by_the_session() {
                 limits: None,
                 policy: policy.map(Box::new),
                 install,
+                ticket: crate::CommandTicket::default(),
                 reply,
             })
             .await;

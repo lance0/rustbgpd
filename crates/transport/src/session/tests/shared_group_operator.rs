@@ -257,6 +257,7 @@ async fn operator_reads_hold_behind_a_mutation_or_close_at_the_seam() {
         limits: None,
         policy: None,
         install: crate::handle::ImportPolicyInstall::Restore,
+        ticket: crate::CommandTicket::default(),
         reply,
     });
     let (command, mut read) = read_command(kind, prefix);

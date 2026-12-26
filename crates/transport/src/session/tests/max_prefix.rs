@@ -1832,6 +1832,7 @@ async fn lower_with_import(session: &mut PeerSession) {
             }]))),
             install: crate::ImportPolicyInstall::Change,
             limits: Some(Box::new(limits)),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;
@@ -1914,6 +1915,7 @@ async fn another_joint_edit_keeps_the_first_replay_deadline() {
             policy: None,
             install: crate::ImportPolicyInstall::Change,
             limits: Some(Box::new(limits)),
+            ticket: crate::CommandTicket::default(),
             reply,
         })
         .await;

@@ -14,14 +14,24 @@ fn input_visits() -> usize {
 #[tokio::test(start_paused = true)]
 async fn a_lost_source_reselects_a_page_at_a_time() {
     let mut peaks = Vec::new();
-    for clients in [8, 32] {
-        for rows in [2_048, 4_096] {
-            let (m, tx, mut outputs) = setup(clients, rows);
+    // `both`: the source has as many routes of the family that waits.
+    for both in [false, true] {
+        for (clients, rows) in [(8, 2_048), (8, 4_096), (32, 2_048), (32, 4_096)] {
+            let (mut m, tx, mut outputs) = setup(clients, rows);
+            if both {
+                let mut held = v6_rows(rows.try_into().unwrap());
+                for route in &mut held {
+                    set_peer(route, peer_v4(SOURCE));
+                }
+                m.handle_update(update(SOURCE, held));
+                drain_route_chunks(&mut m);
+            }
             let mut tables = initial(&mut outputs);
             tx.try_send(down(SOURCE)).unwrap();
             let mut actor = std::pin::pin!(m.run_actor());
             let mut peak = 0;
             let start = input_visits();
+            let input = rows as usize * (usize::from(both) + 1);
             for _ in 0..10_000 {
                 let before = input_visits();
                 step(actor.as_mut());
@@ -29,21 +39,21 @@ async fn a_lost_source_reselects_a_page_at_a_time() {
                 for (t, rx) in tables.iter_mut().zip(&mut outputs) {
                     t.read(rx, true);
                 }
-                if tables.iter().all(|t| t.rows.is_empty()) {
+                if tables.iter().all(|t| t.rows.is_empty()) && input_visits() - start >= input {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
             assert!(tables.iter().all(|t| t.rows.is_empty()));
-            assert!(input_visits() - start >= rows as usize);
-            peaks.push((clients, rows, peak));
+            assert!(input_visits() - start >= input);
+            peaks.push((clients, rows, both, peak));
         }
     }
     eprintln!("source input visits per poll: {peaks:?}");
     assert!(
         peaks
             .iter()
-            .all(|&(_, _, n)| n <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
+            .all(|&(.., n)| n <= crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
     );
 }
 
