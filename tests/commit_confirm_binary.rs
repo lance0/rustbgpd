@@ -42,13 +42,14 @@ struct Daemon {
 }
 
 impl Daemon {
-    fn spawn(config_path: &Path, stderr_path: PathBuf) -> Self {
+    fn spawn(config_path: &Path, stderr_path: PathBuf, env: &[(&str, &Path)]) -> Self {
         let stderr = File::create(&stderr_path).expect("failed to create daemon stderr log");
         let stdout = stderr
             .try_clone()
             .expect("failed to clone daemon audit log handle");
         let child = Command::new(env!("CARGO_BIN_EXE_rustbgpd"))
             .arg(config_path)
+            .envs(env.iter().copied())
             .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .spawn()
@@ -357,7 +358,11 @@ fn write_v2_pending_authority(lab: &Lab, envelope: &serde_json::Value, confirm_i
 
 impl Lab {
     fn spawn(&self, stderr_name: &str) -> Daemon {
-        let mut daemon = Daemon::spawn(&self.config_path, self.dir.join(stderr_name));
+        self.spawn_with_env(stderr_name, &[])
+    }
+
+    fn spawn_with_env(&self, stderr_name: &str, env: &[(&str, &Path)]) -> Daemon {
+        let mut daemon = Daemon::spawn(&self.config_path, self.dir.join(stderr_name), env);
         wait_until_serving(&self.grpc_addr, &mut daemon);
         daemon
     }
@@ -866,7 +871,7 @@ fn damaged_v3_locator_refuses_boot_untouched_after_orderly_stop() {
         &lab.locator_path,
     ];
     let before = files.map(|path| std::fs::read(path).unwrap());
-    let mut refused = Daemon::spawn(&lab.config_path, lab.dir.join("refusal.stderr.log"));
+    let mut refused = Daemon::spawn(&lab.config_path, lab.dir.join("refusal.stderr.log"), &[]);
     let exit = refused.wait_for_exit();
     let stderr = refused.stderr();
     assert_eq!(exit.code(), Some(1), "{stderr}");
@@ -991,6 +996,11 @@ impl Lab {
 
     /// SIGHUP the daemon and return the record of that reload.
     fn reload(&self, daemon: &Daemon) -> serde_json::Value {
+        self.reload_with(daemon, || {})
+    }
+
+    /// As [`Self::reload`], with a call of `during` after the signal.
+    fn reload_with(&self, daemon: &Daemon, during: impl FnOnce()) -> serde_json::Value {
         let record = || {
             let last = rbgp_json(&self.grpc_addr, &["--json", "config", "last-reload"]);
             last["record"].clone()
@@ -1001,6 +1011,7 @@ impl Lab {
             nix::sys::signal::Signal::SIGHUP,
         )
         .unwrap();
+        during();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let now = record();
@@ -3046,7 +3057,8 @@ impl SourcesLab {
 
     /// Start the daemon and return why it refuses.
     fn refusal(&self) -> String {
-        let mut refused = Daemon::spawn(&self.lab.config_path, self.lab.dir.join("refused.log"));
+        let mut refused =
+            Daemon::spawn(&self.lab.config_path, self.lab.dir.join("refused.log"), &[]);
         let exit = refused.wait_for_exit();
         assert_eq!(exit.code(), Some(1), "{}", refused.stderr());
         refused.stderr()
@@ -3243,6 +3255,72 @@ fn a_waiting_derived_cluster_id_stays_in_last_reload() {
 
     apply(&plain, &[]);
     assert!(lab.waiting_fields().is_empty(), "without the client");
+}
+
+/// A reload that runs has no record yet. Until it has one, `last-reload` must
+/// not list an edit again that a transaction took out of the file.
+#[test]
+fn a_running_reload_does_not_list_a_removed_edit_again() {
+    use std::io::{Read as _, Write as _};
+
+    const DERIVED: &str = "[global].cluster_id (derived)";
+    const THREADS: &str = "[global].worker_threads";
+    let temp = tempfile::tempdir().unwrap();
+    let lab = lab(temp.path());
+    let plain = format!(
+        "{}\n[[neighbors]]\naddress = \"192.0.2.9\"\nremote_asn = 65001\n",
+        std::fs::read_to_string(&lab.config_path).unwrap()
+    );
+    std::fs::write(&lab.config_path, &plain).unwrap();
+
+    // Every reload stops after it read the file, until it gets a byte.
+    let hold = temp.path().join("read.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&hold).unwrap();
+    let (arrive, arrived) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        while let Ok((mut stream, _)) = listener.accept() {
+            stream.read_exact(&mut [0]).unwrap();
+            if arrive.send(stream).is_err() {
+                break;
+            }
+        }
+    });
+    let daemon = lab.spawn_with_env(
+        "daemon.stderr.log",
+        &[("RUSTBGPD_TEST_SIGHUP_READ_HOLD", &hold)],
+    );
+    let reload = |while_held: Option<&[&str]>| {
+        lab.reload_with(&daemon, || {
+            let mut stream = arrived.recv_timeout(Duration::from_secs(30)).unwrap();
+            if let Some(waiting) = while_held {
+                assert_eq!(lab.waiting_fields(), waiting, "while the reload runs");
+            }
+            stream.write_all(&[1]).unwrap();
+        })
+    };
+
+    let client = format!("{plain}route_reflector_client = true\n");
+    let both = client.replace("listen_port = 0", "listen_port = 0\nworker_threads = 3");
+    std::fs::write(&lab.config_path, &both).unwrap();
+    assert_eq!(reload(None)["outcome"], "complete");
+    assert_eq!(lab.waiting_fields(), [DERIVED, THREADS]);
+
+    // The document keeps the client, so only the other edit goes.
+    std::fs::write(&lab.candidate_path, &client).unwrap();
+    let applied = lab.apply_with(lab.candidate_path.to_str().unwrap(), &[]);
+    assert!(applied.status.success(), "{applied:?}");
+    assert_eq!(lab.waiting_fields(), [DERIVED]);
+
+    // A reload that fails before it compares the file lists nothing.
+    let written = std::fs::read_to_string(&lab.config_path).unwrap();
+    std::fs::write(&lab.config_path, "not a config").unwrap();
+    let failed = reload(Some(&[DERIVED]));
+    assert_eq!(failed["outcome"], "rejected_no_effect", "{failed}");
+    assert_eq!(lab.waiting_fields(), [""; 0]);
+
+    std::fs::write(&lab.config_path, written).unwrap();
+    assert_eq!(reload(Some(&[]))["outcome"], "complete");
+    assert_eq!(lab.waiting_fields(), [DERIVED]);
 }
 
 /// The token of a plan stands for the accepted config file too: after a SIGHUP
