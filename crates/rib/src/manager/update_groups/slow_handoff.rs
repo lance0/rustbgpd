@@ -232,7 +232,11 @@ impl RibManager {
     }
 
     fn start_slow_handoff(&mut self, peer: PeerId, session: u64, slow: bool) -> bool {
-        if self.loc_rib.len() < self.initial_member_replay_min_routes() {
+        // A client that has its own table with or without the mark moves nothing.
+        if self.loc_rib.len() < self.initial_member_replay_min_routes()
+            || (self.grouped_member_of(peer).is_none()
+                && (slow || self.slow_rejoin_key(peer).is_none()))
+        {
             return false;
         }
         let Some(gid) = self.handoff_group(peer, slow) else {

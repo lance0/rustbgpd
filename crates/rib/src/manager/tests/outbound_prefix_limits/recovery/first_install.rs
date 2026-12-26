@@ -103,9 +103,11 @@ fn rechecking_a_regroup_never_withdraws_retained_paths_in_either_family() {
             assert!(m.group_recovery_fallback(peer).is_some());
             assert_eq!(m.pending_regroup_baseline[&peer].unicast.len(), wire.len());
         } else {
-            // Add-Path send always stays private. Miss a new prefix so
-            // the same first limit has to run on its dirty resync.
-            assert!(m.grouped_member_of(peer).is_none());
+            // Add-Path send always stays private, so the mark leaves its table
+            // alone. Miss a new prefix on a client that waits for a resync, so
+            // that the same first limit has to run on it.
+            assert!(m.grouped_member_of(peer).is_none() && !m.dirty_peers.contains(&peer));
+            assert!(m.mark_outbound_dirty(peer));
             announce(&mut m, peer_v4(IP), source_routes(IP, &[3]));
             assert!(m.dirty_peers.contains(&peer));
         }

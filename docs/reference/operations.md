@@ -2827,9 +2827,11 @@ no second departure count. Deletion, failover, session replacement and GR entry
 count `ineligible_shape` when they synchronously remove routes, with the
 exceptions below. The EVPN and VPN routes of a session that ends leave in the
 same pages, and up to 1,024 labeled, FlowSpec and RT-Constrain routes in the
-turn before them, with the FlowSpec withdrawals in the first pages. A table that
-stays in place, as at GR entry, still counts `ineligible_shape` if it holds
-routes that are not unicast. Cleanup of an empty peer adds zero.
+turn before them, with the FlowSpec withdrawals in the first pages. More than
+1,024 of them count one `ineligible_shape`, also when the source has only
+FlowSpec rules, whose withdrawals still go out in pages. A table that stays in
+place, as at GR entry, still counts `ineligible_shape` if it holds routes that
+are not unicast. Cleanup of an empty peer adds zero.
 
 When the restart timer or the last long-lived stale time ends and the neighbor
 is still away, a table that is larger than one page leaves in the same pages,
@@ -2938,7 +2940,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, holding an exact-export refusal, or named by more control-tagged routes than the shared turn may still look up could not take the shared move and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
 | `exact_export` | The cohort could not prove exact export of its announcements |
-| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers), or its EVPN and VPN routes fit into one page each and it has at most 1,024 labeled and RT-Constrain routes |
+| `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers), or its EVPN and VPN routes fit into one page each. It had at most 1,024 labeled, FlowSpec and RT-Constrain routes together |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
 | `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 
